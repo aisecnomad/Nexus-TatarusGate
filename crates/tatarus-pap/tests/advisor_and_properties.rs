@@ -443,3 +443,123 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn advisor_enforces_shared_step3_step5_budget_and_preapproved_collision_denial() {
+    let keyring = make_keyring();
+    let backend = make_payments_backend(true);
+    let schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    let finance = Namespace::parse("finance").unwrap();
+    let inventory = TeamInventory::from_owned_backends([(finance.clone(), backend)]);
+    let team_cedar = r#"
+        @id("allow-refund")
+        permit (principal, action, resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance"
+        };
+    "#;
+    let (store, _) = tatarus_pap::prove_platform_bundle(&tatarus_pap::proofs::PlatformProofInput {
+        trust_domain: &keyring.trust_domain,
+        version: BundleVersion(1),
+        schema: &schema,
+        floor_cedar: "",
+        teams: &[(finance, team_cedar.to_owned())],
+        previous_floor: None,
+        floor_exceptions: &[],
+        distinct_signer_count: 2,
+        inventory: &inventory,
+        recorded_corpus: &[],
+    })
+    .unwrap();
+
+    let cfg = AdvisorConfig::same_host(NonZeroU32::new(2).unwrap()); // 5 ms total budget
+
+    // 1. Shared budget across Step 3 (3 ms) + Step 5 (3 ms) = 6 ms > 5 ms -> 503 DependencyUnavailable (`F105-5`, `AG-AUD-027`).
+    let two_pass_slow = StubAdvisor::new(|_| {
+        Ok(AdvisorReply {
+            raw_body: serde_json::to_vec(&json!({
+                "schema": ADVISOR_RESPONSE_SCHEMA,
+                "decision": "require_approval",
+                "holds": [{ "rule": "opa::hold-one", "approvers": "self" }]
+            }))
+            .unwrap(),
+            elapsed_ms: 3,
+        })
+    });
+    let small = make_refund_input("50.0000");
+    assert!(matches!(
+        evaluate_with_advisor(&store, &small, Some((&cfg, &two_pass_slow))),
+        ComposedOutcome::DependencyUnavailable {
+            http_status: 503,
+            ..
+        }
+    ));
+
+    // 2. Duplicate advisor rule IDs MUST fail closed (`PolicyError`) even when pre-approved in `approved_rules` (`AG-AUD-027`, `NTG-SWARM-004`).
+    let mut preapproved_input = make_refund_input("50.0000");
+    let mut approved_set = std::collections::BTreeSet::new();
+    approved_set.insert(tatarus_core::RuleId::parse("opa::dup-hold").unwrap());
+    preapproved_input.context.approved_rules =
+        tatarus_policy::VerifiedApprovals::from_verified_assertions(approved_set);
+    let dup_advisor = StubAdvisor::new(|_| {
+        Ok(AdvisorReply {
+            raw_body: serde_json::to_vec(&json!({
+                "schema": ADVISOR_RESPONSE_SCHEMA,
+                "decision": "require_approval",
+                "holds": [
+                    { "rule": "opa::dup-hold", "approvers": "self" },
+                    { "rule": "opa::dup-hold", "approvers": "self" }
+                ]
+            }))
+            .unwrap(),
+            elapsed_ms: 1,
+        })
+    });
+    assert!(matches!(
+        evaluate_with_advisor(&store, &preapproved_input, Some((&cfg, &dup_advisor))),
+        ComposedOutcome::Decision(ComposedDecision::Deny {
+            reason: tatarus_core::Reason::PolicyError,
+            ..
+        })
+    ));
+
+    // 3. Pass-2 advisor escalating `approver_count` on the same rule ID fails closed (`PolicyError`, `AG-AUD-027`).
+    let calls = std::cell::Cell::new(0_u32);
+    let mutating_advisor = StubAdvisor::new(move |_| {
+        let n = calls.get();
+        calls.set(n + 1);
+        let body = if n == 0 {
+            json!({
+                "schema": ADVISOR_RESPONSE_SCHEMA,
+                "decision": "require_approval",
+                "holds": [{
+                    "rule": "opa::escalating",
+                    "approvers": { "group": "sec-leads", "rota": "sec-oncall" },
+                    "approver_count": 1
+                }]
+            })
+        } else {
+            json!({
+                "schema": ADVISOR_RESPONSE_SCHEMA,
+                "decision": "require_approval",
+                "holds": [{
+                    "rule": "opa::escalating",
+                    "approvers": { "group": "sec-leads", "rota": "sec-oncall" },
+                    "approver_count": 2
+                }]
+            })
+        };
+        Ok(AdvisorReply {
+            raw_body: serde_json::to_vec(&body).unwrap(),
+            elapsed_ms: 1,
+        })
+    });
+    assert!(matches!(
+        evaluate_with_advisor(&store, &small, Some((&cfg, &mutating_advisor))),
+        ComposedOutcome::Decision(ComposedDecision::Deny {
+            reason: tatarus_core::Reason::PolicyError,
+            ..
+        })
+    ));
+}

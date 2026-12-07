@@ -429,6 +429,9 @@ fn truth(
             }
         }
         "||" => {
+            if schema.is_some() && is_or_tautology(expression, schema) {
+                return Ok(Tri::constant(true, &space.all));
+            }
             let (left, right) = (operand("left")?, operand("right")?);
             Tri {
                 t: left.t.or(&right.t),
@@ -464,6 +467,9 @@ fn truth(
                 match attr {
                     Value::String(name) => tested.push(name.clone()),
                     Value::Array(names) => {
+                        if names.iter().any(|n| !n.is_string()) {
+                            return Ok(Tri::unknown());
+                        }
                         tested.extend(names.iter().filter_map(Value::as_str).map(str::to_owned));
                     }
                     Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {
@@ -475,6 +481,9 @@ fn truth(
                         t: space.all.without(missing),
                         f: missing.clone(),
                     },
+                    None if schema.is_some() && is_always_present_path(&tested) => {
+                        Tri::constant(true, &space.all)
+                    }
                     None => Tri::unknown(),
                 }
             }
@@ -495,14 +504,43 @@ fn truth(
             (Some(schema), Some("resource"), Some(ty), None) => {
                 Tri::constant(ty == schema.tool_type().to_string(), &space.all)
             }
+            (Some(schema), Some(var @ ("principal" | "resource")), Some(ty), Some(in_rhs))
+                if scope_var(Some(in_rhs)) == Some(var) =>
+            {
+                let expected = if var == "principal" {
+                    schema.agent_type().to_string()
+                } else {
+                    schema.tool_type().to_string()
+                };
+                Tri::constant(ty == expected, &space.all)
+            }
             _ => Tri::unknown(),
         },
         // Under this library's schema, `action` is always one of the two
-        // declared actions (`tools/call`, `tools/list`). An `action in [...]`
-        // test containing both holds on every request.
+        // declared actions (`tools/call`, `tools/list`), and `x in x` is
+        // reflexive on entity variables (`principal`, `action`, `resource`).
         "in" => match (schema, scope_var(body.get("left")), body.get("right")) {
             (Some(schema), Some("action"), Some(right))
                 if covers_all_schema_actions(right, schema) =>
+            {
+                Tri::constant(true, &space.all)
+            }
+            (Some(_), Some(left_var), Some(right)) if scope_var(Some(right)) == Some(left_var) => {
+                Tri::constant(true, &space.all)
+            }
+            _ => Tri::unknown(),
+        },
+        "like" => match (schema, body.get("left"), body.get("pattern")) {
+            (Some(_), Some(left), Some(pattern))
+                if is_total_pure_expr(left, 0) && is_all_star_like_pattern(pattern) =>
+            {
+                Tri::constant(true, &space.all)
+            }
+            _ => Tri::unknown(),
+        },
+        "containsAll" => match (schema, body.get("left"), body.get("right")) {
+            (Some(_), Some(left), Some(right))
+                if is_total_pure_expr(left, 0) && is_empty_set_literal(right) =>
             {
                 Tri::constant(true, &space.all)
             }
@@ -518,12 +556,14 @@ fn truth(
             if let (Some(left), Some(right)) = (scalar(body.get("left")), scalar(body.get("right")))
             {
                 equal = Tri::constant(left == right, &space.all);
-            } else if let (Some(left), Some(right)) =
-                (scope_var(body.get("left")), scope_var(body.get("right")))
-                && left == right
+            } else if let (Some(l_node), Some(r_node)) = (body.get("left"), body.get("right"))
+                && l_node == r_node
+                && ((scope_var(Some(l_node)).is_some())
+                    || (schema.is_some() && is_total_pure_expr(l_node, 0)))
             {
-                // `principal == principal`, `action == action`, `resource == resource`
-                // are unconditionally true on every request.
+                // Reflexive equality on any total, error-free pure expression
+                // (`principal == principal`, `principal.namespace == principal.namespace`,
+                // `decimal("1.0") == decimal("1.0")`, etc.) holds on every request.
                 equal = Tri::constant(true, &space.all);
             }
             if operator == "==" { equal } else { equal.not() }
@@ -542,6 +582,16 @@ fn truth(
                     },
                     &space.all,
                 ),
+                _ if schema.is_some() => {
+                    match eval_bounded_int_comparison(
+                        operator.as_str(),
+                        body.get("left"),
+                        body.get("right"),
+                    ) {
+                        Some(val) => Tri::constant(val, &space.all),
+                        None => Tri::unknown(),
+                    }
+                }
                 _ => Tri::unknown(),
             }
         }
@@ -560,6 +610,389 @@ fn scope_var(expression: Option<&Value>) -> Option<&str> {
         name @ ("principal" | "action" | "resource") => Some(name),
         _ => None,
     }
+}
+
+/// Whether `path` names a base attribute guaranteed to be present on every
+/// request under `tatarus-policy`'s Cedar schema (never raising `AttrDoesNotExist`).
+fn is_always_present_path(path: &[String]) -> bool {
+    match path {
+        [v] => matches!(v.as_str(), "principal" | "action" | "resource" | "context"),
+        [root, attr] => match root.as_str() {
+            "principal" => matches!(
+                attr.as_str(),
+                "namespace" | "trust_domain" | "entry" | "trust_tier" | "autonomy_level"
+            ),
+            "resource" => matches!(
+                attr.as_str(),
+                "namespace"
+                    | "backend"
+                    | "name"
+                    | "classes"
+                    | "effect"
+                    | "high_impact"
+                    | "server_trust_tier"
+                    | "agentic"
+            ),
+            "context" => matches!(
+                attr.as_str(),
+                "sub"
+                    | "sub_is_user"
+                    | "scope"
+                    | "tree"
+                    | "input"
+                    | "arg_zones"
+                    | "record_in_task_scope"
+                    | "mode"
+                    | "boundary"
+                    | "high_assurance"
+                    | "hops_left"
+                    | "key_custody"
+                    | "approved_rules"
+            ),
+            _ => false,
+        },
+        [root, mid, leaf] => {
+            root == "context"
+                && mid == "tree"
+                && matches!(leaf.as_str(), "untrusted_content" | "sensitive_data")
+        }
+        _ => false,
+    }
+}
+
+/// Known inclusive `[min, max]` integer bounds enforced by Rust domain types
+/// (`u8` for `hops_left`, `TrustTier` `0..=3`, `AutonomyLevel` `1..=4`).
+fn known_int_bounds(path: &[String]) -> Option<(i64, i64)> {
+    match path {
+        [root, attr] if root == "context" && attr == "hops_left" => Some((0, 255)),
+        [root, attr] if root == "principal" && attr == "trust_tier" => Some((0, 3)),
+        [root, attr] if root == "resource" && attr == "server_trust_tier" => Some((0, 3)),
+        [root, attr] if root == "principal" && attr == "autonomy_level" => Some((1, 4)),
+        _ => None,
+    }
+}
+
+fn eval_bounded_int_comparison(
+    op: &str,
+    left: Option<&Value>,
+    right: Option<&Value>,
+) -> Option<bool> {
+    if let (Some(path), Some(lit)) = (
+        left.and_then(path_of),
+        scalar(right).and_then(Value::as_i64),
+    ) && let Some((min_v, max_v)) = known_int_bounds(&path)
+    {
+        return match op {
+            ">=" => {
+                if min_v >= lit {
+                    Some(true)
+                } else if max_v < lit {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ">" => {
+                if min_v > lit {
+                    Some(true)
+                } else if max_v <= lit {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            "<=" => {
+                if max_v <= lit {
+                    Some(true)
+                } else if min_v > lit {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            "<" => {
+                if max_v < lit {
+                    Some(true)
+                } else if min_v >= lit {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+    }
+    if scalar(left).and_then(Value::as_i64).is_some() && right.and_then(path_of).is_some() {
+        let flipped = match op {
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            ">=" => "<=",
+            _ => return None,
+        };
+        return eval_bounded_int_comparison(flipped, right, left);
+    }
+    None
+}
+
+/// Checks whether `expr` is deterministic and guaranteed never to raise an
+/// evaluation error (reads only always-present schema attributes or literals).
+fn is_total_pure_expr(expr: &Value, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if scalar(Some(expr)).is_some() || entity_uid_literal(expr).is_some() {
+        return true;
+    }
+    if let Some(path) = path_of(expr) {
+        return is_always_present_path(&path);
+    }
+    let Some(obj) = expr.as_object() else {
+        return false;
+    };
+    if obj.len() != 1 {
+        return false;
+    }
+    let Some((op, body)) = obj.iter().next() else {
+        return false;
+    };
+    let next = depth.saturating_add(1);
+    match op.as_str() {
+        "!" => body.get("arg").is_some_and(|a| is_total_pure_expr(a, next)),
+        "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "contains" | "containsAll"
+        | "containsAny" => {
+            body.get("left")
+                .is_some_and(|l| is_total_pure_expr(l, next))
+                && body
+                    .get("right")
+                    .is_some_and(|r| is_total_pure_expr(r, next))
+        }
+        "has" => body
+            .get("left")
+            .and_then(path_of)
+            .is_some_and(|p| is_always_present_path(&p)),
+        "is" => body
+            .get("left")
+            .and_then(path_of)
+            .is_some_and(|p| is_always_present_path(&p)),
+        "like" => body
+            .get("left")
+            .is_some_and(|l| is_total_pure_expr(l, next)),
+        "Set" => body
+            .as_array()
+            .is_some_and(|items| items.iter().all(|i| is_total_pure_expr(i, next))),
+        "decimal" => extract_valid_decimal_arg(body).is_some(),
+        _ => false,
+    }
+}
+
+fn extract_valid_decimal_arg(body: &Value) -> Option<&str> {
+    let s = match body {
+        Value::Array(items) if items.len() == 1 => scalar(items.first())?.as_str()?,
+        Value::Object(map) => {
+            let args = map.get("args")?.as_array()?;
+            if args.len() != 1 {
+                return None;
+            }
+            scalar(args.first())?.as_str()?
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            return None;
+        }
+    };
+    let rest = s.strip_prefix('-').unwrap_or(s);
+    let (whole, frac) = rest.split_once('.')?;
+    (!whole.is_empty()
+        && whole.chars().all(|c| c.is_ascii_digit())
+        && !frac.is_empty()
+        && frac.len() <= 4
+        && frac.chars().all(|c| c.is_ascii_digit())
+        && whole.parse::<i64>().is_ok())
+    .then_some(s)
+}
+
+fn is_all_star_like_pattern(pattern: &Value) -> bool {
+    match pattern {
+        Value::String(s) => !s.is_empty() && s.chars().all(|c| c == '*'),
+        Value::Array(elems) => {
+            !elems.is_empty()
+                && elems.iter().all(|el| {
+                    el == &Value::String("Wildcard".to_owned())
+                        || el
+                            .as_object()
+                            .is_some_and(|m| m.len() == 1 && m.contains_key("Wildcard"))
+                })
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
+    }
+}
+
+fn is_empty_set_literal(expr: &Value) -> bool {
+    let Some(obj) = expr.as_object() else {
+        return false;
+    };
+    if obj.len() != 1 {
+        return false;
+    }
+    obj.get("Set")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        || obj
+            .get("Value")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+}
+
+fn flatten_or<'a>(expr: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
+    if depth <= 64
+        && let Some(obj) = expr.as_object()
+        && obj.len() == 1
+        && let Some(or_body) = obj.get("||").and_then(Value::as_object)
+        && let (Some(l), Some(r)) = (or_body.get("left"), or_body.get("right"))
+    {
+        flatten_or(l, out, depth.saturating_add(1));
+        flatten_or(r, out, depth.saturating_add(1));
+        return;
+    }
+    out.push(expr);
+}
+
+/// Detects structural boolean tautologies across flattened `||` disjuncts:
+/// - `P || !P` for total error-free `P`
+/// - `A == B || A != B` for total error-free `A, B`
+/// - `A < B || A >= B` and `A <= B || A > B` for total error-free `A, B`
+/// - Exhaustive `action == tools/call || action == tools/list` (or mixed `in`)
+fn is_or_tautology(expr: &Value, schema: Option<&PolicySchema>) -> bool {
+    let mut disjuncts = Vec::new();
+    flatten_or(expr, &mut disjuncts, 0);
+    if disjuncts.len() < 2 {
+        return false;
+    }
+
+    // 1. `P || !P`
+    for d in &disjuncts {
+        if let Some(neg_arg) = d
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.get("!"))
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("arg"))
+            && is_total_pure_expr(neg_arg, 0)
+            && disjuncts.contains(&neg_arg)
+        {
+            return true;
+        }
+    }
+
+    // 2. `A == B || A != B` and complementary integer inequalities (`<` vs `>=`, `<=` vs `>`).
+    let mut eq_pairs: Vec<(&Value, &Value)> = Vec::new();
+    let mut neq_pairs: Vec<(&Value, &Value)> = Vec::new();
+    let mut lt_pairs: Vec<(&Value, &Value)> = Vec::new();
+    let mut ge_pairs: Vec<(&Value, &Value)> = Vec::new();
+    for d in &disjuncts {
+        let Some(obj) = d.as_object().filter(|o| o.len() == 1) else {
+            continue;
+        };
+        let Some((op, body)) = obj.iter().next() else {
+            continue;
+        };
+        let Some(bmap) = body.as_object() else {
+            continue;
+        };
+        let (Some(l), Some(r)) = (bmap.get("left"), bmap.get("right")) else {
+            continue;
+        };
+        if !is_total_pure_expr(l, 0) || !is_total_pure_expr(r, 0) {
+            continue;
+        }
+        match op.as_str() {
+            "==" => eq_pairs.push((l, r)),
+            "!=" => neq_pairs.push((l, r)),
+            "<" => lt_pairs.push((l, r)),
+            ">" => lt_pairs.push((r, l)),
+            ">=" => ge_pairs.push((l, r)),
+            "<=" => ge_pairs.push((r, l)),
+            _ => {}
+        }
+    }
+    for (el, er) in &eq_pairs {
+        if neq_pairs
+            .iter()
+            .any(|(nl, nr)| (nl == el && nr == er) || (nl == er && nr == el))
+        {
+            return true;
+        }
+    }
+    for (ll, lr) in &lt_pairs {
+        if ge_pairs.iter().any(|(gl, gr)| gl == ll && gr == lr) {
+            return true;
+        }
+    }
+
+    // 3. Exhaustive schema action coverage across `action == ...` / `action in [...]`.
+    if let Some(schema) = schema {
+        let call_type = schema.tools_call().type_name().to_string();
+        let call_id = schema.tools_call().id().escaped();
+        let list_type = schema.tools_list().type_name().to_string();
+        let list_id = schema.tools_list().id().escaped();
+        let mut has_call = false;
+        let mut has_list = false;
+        for d in &disjuncts {
+            let Some(obj) = d.as_object().filter(|o| o.len() == 1) else {
+                continue;
+            };
+            if let Some(eq_b) = obj.get("==").and_then(Value::as_object) {
+                let uid = if scope_var(eq_b.get("left")) == Some("action") {
+                    eq_b.get("right").and_then(entity_uid_literal)
+                } else if scope_var(eq_b.get("right")) == Some("action") {
+                    eq_b.get("left").and_then(entity_uid_literal)
+                } else {
+                    None
+                };
+                if let Some((ty, id)) = uid {
+                    if ty == call_type && id == call_id {
+                        has_call = true;
+                    }
+                    if ty == list_type && id == list_id {
+                        has_list = true;
+                    }
+                }
+            } else if let Some(in_b) = obj.get("in").and_then(Value::as_object)
+                && scope_var(in_b.get("left")) == Some("action")
+                && let Some(rhs) = in_b.get("right")
+            {
+                if let Some((ty, id)) = entity_uid_literal(rhs) {
+                    if ty == call_type && id == call_id {
+                        has_call = true;
+                    }
+                    if ty == list_type && id == list_id {
+                        has_list = true;
+                    }
+                } else if let Some(ro) = rhs.as_object()
+                    && let Some(items) = ro
+                        .get("Set")
+                        .and_then(Value::as_array)
+                        .or_else(|| ro.get("Value").and_then(Value::as_array))
+                {
+                    for item in items {
+                        if let Some((ty, id)) = entity_uid_literal(item) {
+                            if ty == call_type && id == call_id {
+                                has_call = true;
+                            }
+                            if ty == list_type && id == list_id {
+                                has_list = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if has_call && has_list {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Whether `expression` is a literal set of entity UIDs that includes every

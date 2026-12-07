@@ -57,13 +57,28 @@ pub struct TokenFacts {
     pub txn: Txn,
     /// The user the tree acts for.
     pub subject: Subject,
+    /// Immutable timestamp when the root session / delegation tree started,
+    /// used to decide V23 `SessionCutoff` revocation without relying on a
+    /// renewed child token's `iat` (`NTG-SWARM-003`).
+    pub session_started_at: Option<tatarus_core::UnixMillis>,
 }
 
 impl TokenFacts {
     /// The facts of a token the verifier accepted.
     #[must_use]
     pub const fn new(txn: Txn, subject: Subject) -> Self {
-        Self { txn, subject }
+        Self {
+            txn,
+            subject,
+            session_started_at: None,
+        }
+    }
+
+    /// Attaches the root session / delegation-tree start timestamp (`NTG-SWARM-003`).
+    #[must_use]
+    pub const fn with_session_started_at(mut self, started_at: tatarus_core::UnixMillis) -> Self {
+        self.session_started_at = Some(started_at);
+        self
     }
 }
 
