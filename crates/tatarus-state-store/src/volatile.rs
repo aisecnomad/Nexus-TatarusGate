@@ -10,6 +10,15 @@ use thiserror::Error;
 /// Deadline for calls to the Valkey security/replay instance (`DEP-153`): 10 ms.
 pub const VALKEY_DEADLINE: Duration = Duration::from_millis(10);
 
+/// Maximum lifetime allowed between replay-proof creation and expiration (`NTG-SWARM-025`).
+pub const MAX_REPLAY_PROOF_TTL: Duration = Duration::from_secs(300);
+
+/// Maximum positive clock skew tolerated on replay-proof creation timestamps (`NTG-SWARM-025`).
+pub const MAX_REPLAY_CLOCK_SKEW: Duration = Duration::from_secs(30);
+
+/// Hard upper bound on live entries tracked by [`VolatileReplayCache`] (`NTG-SWARM-025`).
+pub const MAX_REPLAY_CACHE_ENTRIES: usize = 65_536;
+
 /// Errors returned by [`VolatileReplayCache::check_and_record`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ReplayCacheError {
@@ -25,6 +34,9 @@ pub enum ReplayCacheError {
     /// Proof is already expired (`proof_expires_at <= now`).
     #[error("proof is expired")]
     ExpiredProof,
+    /// Proof timestamps are inverted, far in the future, or exceed [`MAX_REPLAY_PROOF_TTL`].
+    #[error("proof validity window is malformed, skewed, or exceeds maximum TTL")]
+    InvalidProofWindow,
 }
 
 impl ReplayCacheError {
@@ -33,7 +45,10 @@ impl ReplayCacheError {
     pub const fn http_status(self) -> u16 {
         match self {
             Self::Unavailable503 => 503,
-            Self::PredatesFailoverRebuild | Self::ReplayDetected | Self::ExpiredProof => 401,
+            Self::PredatesFailoverRebuild
+            | Self::ReplayDetected
+            | Self::ExpiredProof
+            | Self::InvalidProofWindow => 401,
         }
     }
 }
@@ -89,7 +104,8 @@ impl VolatileReplayCache {
     ///
     /// # Errors
     /// Returns [`ReplayCacheError`] if unreachable/late (`503`), created before
-    /// `rebuilt_at`, expired (`proof_expires_at <= now`), or already seen.
+    /// `rebuilt_at`, malformed/oversized validity window, expired (`proof_expires_at <= now`),
+    /// capacity-exhausted (`503`), or already seen.
     pub fn check_and_record(
         &mut self,
         proof_digest: Sha256Digest,
@@ -104,6 +120,12 @@ impl VolatileReplayCache {
         if proof_created_at.0 < self.rebuilt_at.0 {
             return Err(ReplayCacheError::PredatesFailoverRebuild);
         }
+        if proof_expires_at.0 <= proof_created_at.0
+            || proof_created_at > now.plus(MAX_REPLAY_CLOCK_SKEW)
+            || proof_expires_at.since(proof_created_at) > MAX_REPLAY_PROOF_TTL
+        {
+            return Err(ReplayCacheError::InvalidProofWindow);
+        }
         if proof_expires_at.0 <= now.0 {
             return Err(ReplayCacheError::ExpiredProof);
         }
@@ -111,6 +133,9 @@ impl VolatileReplayCache {
         self.seen.retain(|_, exp| exp.0 > now.0);
         if self.seen.contains_key(&proof_digest) {
             return Err(ReplayCacheError::ReplayDetected);
+        }
+        if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
+            return Err(ReplayCacheError::Unavailable503);
         }
         self.seen.insert(proof_digest, proof_expires_at);
         Ok(())

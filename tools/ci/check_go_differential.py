@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DIFFERENTIAL = "github.com/aisecnomad/Nexus-TatarusGate/controller/internal/"
-MAIN_DEPS = '{{if eq .Name "main"}}{{.ImportPath}} {{join .Deps " "}}{{end}}'
+ALL_DEPS = '{{.ImportPath}} {{join .Deps " "}}'
 
 
 def main():
@@ -16,17 +16,19 @@ def main():
         if not manifest:
             continue
         graph = subprocess.check_output(
-            ["go", "list", "-buildvcs=false", "-mod=readonly", "-f", MAIN_DEPS, "./..."],
+            ["go", "list", "-buildvcs=false", "-mod=readonly", "-f", ALL_DEPS, "./..."],
             cwd=(ROOT / manifest).parent, text=True)
         for line in graph.splitlines():
             if line.strip():
-                binary, *dependencies = line.split()
-                for package in [binary, *dependencies]:
-                    if package.startswith(DIFFERENTIAL):
-                        violations.append(f"{binary} imports {package}")
+                package, *dependencies = line.split()
+                if package.startswith(DIFFERENTIAL):
+                    continue
+                for dep in dependencies:
+                    if dep.startswith(DIFFERENTIAL):
+                        violations.append(f"{package} imports {dep}")
     if violations:
         raise SystemExit("\n".join(violations))
-    print("Go binary dependency graphs exclude the differential packages.")
+    print("Go production package dependency graphs exclude the differential packages.")
 
 
 if __name__ == "__main__":

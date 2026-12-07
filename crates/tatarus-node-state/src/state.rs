@@ -191,6 +191,12 @@ impl NodeStateSigner {
         self.certified.serial()
     }
 
+    /// Underlying enrolment certificate chain carried on signed states.
+    #[must_use]
+    pub const fn chain(&self) -> &NodeChain {
+        &self.chain
+    }
+
     /// Signs `state` under this node's certified Ed25519 key at `now`.
     ///
     /// # Errors
@@ -240,6 +246,17 @@ pub fn verify_node_state(
     if certified.public_key().algorithm() != SignatureAlgorithm::Ed25519 {
         return Err(NodeStateError::KeyMismatch);
     }
+    let enrolment_certified = tatarus_trust::verify_key_certificate(
+        &signed.chain.enrolment_certificate,
+        roots,
+        tatarus_trust::WorkingKeyClass::EnrolmentSigning,
+        certified.issued_at(),
+    )?;
+    if revocations.is_revoked(&enrolment_certified.key_id(), enrolment_certified.serial()) {
+        return Err(NodeStateError::KeyRevoked {
+            key_id: enrolment_certified.key_id(),
+        });
+    }
     let key_id = certified.key_id();
     let serial = *certified.serial();
     if revocations.is_revoked(&key_id, &serial) {
@@ -284,6 +301,9 @@ pub fn verify_node_state(
     }
     if state.expires_at <= state.signed_at || state.signed_at > now || now >= state.expires_at {
         return Err(NodeStateError::TimeWindow);
+    }
+    if !certified.is_valid_at(state.signed_at) {
+        return Err(NodeStateError::KeyNotInForce);
     }
 
     Ok(VerifiedNodeState {
