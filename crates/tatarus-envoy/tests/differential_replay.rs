@@ -813,3 +813,102 @@ fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() 
         answer: ResponseAnswer::Release(b"ok".to_vec()),
     };
 }
+
+#[test]
+fn gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failure() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use tatarus_envoy::{
+        DispatchIntentPort, DispatchIntentRequest, run_envoy_request_path_with_intent,
+    };
+
+    struct OrderedIntent<'a> {
+        log: &'a Rc<RefCell<Vec<&'static str>>>,
+        result: Port<()>,
+    }
+
+    impl DispatchIntentPort for OrderedIntent<'_> {
+        fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
+            self.log.borrow_mut().push("wal_intent");
+            self.result
+        }
+    }
+
+    struct OrderedExchange<'a> {
+        log: &'a Rc<RefCell<Vec<&'static str>>>,
+        inner: CountingExchange,
+    }
+
+    impl TokenExchangePort for OrderedExchange<'_> {
+        fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
+            self.log.borrow_mut().push("token_exchange");
+            self.inner.exchange(request)
+        }
+    }
+
+    let binding = sample_binding();
+    let call = sample_call(Some("tok"), true, true);
+
+    // 1. Happy path: WAL intent is durably recorded strictly BEFORE token exchange.
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut ports = base_ports(true);
+    let mut intent = OrderedIntent {
+        log: &log,
+        result: Ok(()),
+    };
+    let mut exchange = OrderedExchange {
+        log: &log,
+        inner: CountingExchange::ok("backend-jwt-ordered"),
+    };
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path_with_intent(
+        &call,
+        &valid_stream_settings(),
+        &binding,
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    ) else {
+        panic!("expected Forward");
+    };
+    assert_eq!(log.borrow().as_slice(), &["wal_intent", "token_exchange"]);
+    let (_payload, dispatched) = fwd.forward.dispatch();
+    let mut closed = dispatched.not_sent();
+    assert!(closed.take_debt().is_some());
+
+    // 2. WAL outage: Token Service is NEVER called (`0` mints), returns 503
+    //    `RecordUnavailable`, and exposes `OperationId` for Engine cleanup.
+    let log_fail = Rc::new(RefCell::new(Vec::new()));
+    let mut ports_fail = base_ports(true);
+    let mut intent_fail = OrderedIntent {
+        log: &log_fail,
+        result: Err(PortFailure::Unavailable),
+    };
+    let mut exchange_fail = OrderedExchange {
+        log: &log_fail,
+        inner: CountingExchange::ok("must-never-mint"),
+    };
+    let ExtProcRequestOutcome::TokenExchangeFailed {
+        response,
+        mut exchange_refusal,
+    } = run_envoy_request_path_with_intent(
+        &call,
+        &valid_stream_settings(),
+        &binding,
+        &mut ports_fail,
+        &mut intent_fail,
+        &mut exchange_fail,
+    )
+    else {
+        panic!("expected TokenExchangeFailed on WAL outage");
+    };
+    assert_eq!(log_fail.borrow().as_slice(), &["wal_intent"]);
+    assert_eq!(exchange_fail.inner.calls, 0);
+    assert_eq!(response.http_status, 503);
+    assert_eq!(response.refusal.reason, Reason::RecordUnavailable);
+    assert_eq!(
+        *exchange_refusal.operation(),
+        OperationId::from_random([0x33; 16])
+    );
+    assert_eq!(exchange_refusal.outcome(), Outcome::NotSent);
+    assert!(exchange_refusal.take_debt().is_some());
+}
