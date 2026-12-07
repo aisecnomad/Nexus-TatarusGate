@@ -172,12 +172,18 @@ impl Page {
 struct Index {
     slots: HashMap<Sha256Digest, Arc<OnceCell<u64>>>,
     claims: HashMap<StatementKey, Sha256Digest>,
+    intent_nodes: HashMap<OperationId, tatarus_core::SpiffeId>,
     by_operation: HashMap<OperationId, Vec<u64>>,
     by_jti: HashMap<Jti, Vec<u64>>,
 }
 
 impl Index {
     fn note(&mut self, position: u64, statement: &Statement) {
+        if let Statement::Intent(intent) = statement {
+            self.intent_nodes
+                .entry(intent.operation_id.clone())
+                .or_insert_with(|| intent.node.clone());
+        }
         if let Some(operation_id) = statement.operation_id() {
             self.by_operation
                 .entry(operation_id.clone())
@@ -354,6 +360,16 @@ impl WalStore {
                 }
                 Some(_) => {}
                 None => {
+                    if let Statement::Outcome(outcome) = record.statement()
+                        && outcome.resolved_by.is_none()
+                        && let Some(intent_node) = index.intent_nodes.get(&outcome.operation_id)
+                        && intent_node != &outcome.node
+                    {
+                        self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
+                        return Err(StoreError::Conflict {
+                            kind: StatementKind::DispatchOutcome,
+                        });
+                    }
                     index.claims.insert(key.clone(), digest);
                 }
             }

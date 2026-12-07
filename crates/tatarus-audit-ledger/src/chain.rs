@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
@@ -34,6 +35,9 @@ pub const CHECKPOINT_SCHEMA: &str = "tatarusgate/audit-checkpoint/v1";
 
 /// Maximum serialized DSSE receipt or checkpoint envelope size (`64 KiB`).
 pub const MAX_AUDIT_ENVELOPE_BYTES: usize = 64 * 1024;
+
+/// Maximum allowed skew between a receipt or checkpoint timestamp and the ledger clock (`60 s`).
+pub const MAX_RECEIPT_CLOCK_SKEW: Duration = Duration::from_secs(60);
 
 const JSON_LIMITS: Limits = Limits::new(MAX_AUDIT_ENVELOPE_BYTES, 12, 2048);
 
@@ -382,8 +386,8 @@ pub struct CountersignedCheckpoint {
     pub node_envelope: Envelope,
     /// Timestamp when the Audit Ledger received this checkpoint.
     pub received_at: UnixMillis,
-    /// `OBS-085`: Set to `true` when `received_at` is strictly after the next checkpoint was due
-    /// (`> previous_expected_at + CHECKPOINT_INTERVAL`).
+    /// `OBS-085`: Set to `true` when `received_at` reaches or exceeds two checkpoint intervals
+    /// after the prior checkpoint or enrolment (`>= previous + 2 * CHECKPOINT_INTERVAL`).
     pub arrived_late: bool,
     /// Receipt verification and ledger countersignature status.
     pub status: CheckpointStatus,
@@ -631,9 +635,25 @@ pub enum LedgerError {
         /// Tree size where equivocation was caught.
         tree_size: u64,
     },
+    /// Replica stream is closed after clean flush and refuses further live appends or checkpoints (`OBS-064`).
+    #[error("node `{0}` stream is closed after flush")]
+    StreamClosed(SpiffeId),
     /// Underlying RFC 6962 Merkle proof error.
     #[error(transparent)]
     Merkle(#[from] MerkleError),
+}
+
+#[derive(Debug, Clone)]
+struct EnrolledKeyEntry {
+    chain: NodeChain,
+    activated_at: UnixMillis,
+    retired_at: Option<UnixMillis>,
+}
+
+impl EnrolledKeyEntry {
+    fn is_valid_at(&self, at: UnixMillis) -> bool {
+        at.0 >= self.activated_at.0 && self.retired_at.is_none_or(|r| at.0 < r.0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -649,9 +669,9 @@ struct NodeLedgerState {
     active_key_id: KeyId,
     active_issued_at: UnixMillis,
     /// Preserves both the active `NodeChain` and every historical rotated `NodeChain` for this
-    /// exact `(node_id, pod_uid)` instance so historical checkpoints and pre-rotation spooled
-    /// receipts continue to verify cleanly.
-    chains_by_kid: BTreeMap<KeyId, NodeChain>,
+    /// exact `(node_id, pod_uid)` instance together with its active/retired window so retired keys
+    /// cannot backdate live or post-rotation spooled records (`AG-AUD-016`).
+    chains_by_kid: BTreeMap<KeyId, EnrolledKeyEntry>,
     stream_state: NodeStreamState,
     receipts: Vec<VerifiedStoredReceipt>,
     merkle: MerkleTree,
@@ -717,7 +737,7 @@ impl AuditLedger {
         match self.nodes.get_mut(&instance) {
             Some(existing) => {
                 if let Some(previous) = existing.chains_by_kid.get(&kid) {
-                    if kid == existing.active_key_id && previous == &chain {
+                    if kid == existing.active_key_id && previous.chain == chain {
                         return Ok(certified);
                     }
                     return Err(LedgerError::InvalidKeyRotation);
@@ -725,16 +745,35 @@ impl AuditLedger {
                 if certified.issued_at() <= existing.active_issued_at {
                     return Err(LedgerError::InvalidKeyRotation);
                 }
-                existing.active_issued_at = certified.issued_at();
+                let rotation_at = certified.issued_at();
+                let activated_at = rotation_at.max(certified.not_before());
+                if let Some(prev_entry) = existing.chains_by_kid.get_mut(&existing.active_key_id) {
+                    prev_entry.retired_at = Some(rotation_at);
+                }
+                existing.active_issued_at = rotation_at;
                 existing.active_key_id = kid.clone();
-                existing.chains_by_kid.insert(kid, chain);
+                existing.chains_by_kid.insert(
+                    kid,
+                    EnrolledKeyEntry {
+                        chain,
+                        activated_at,
+                        retired_at: None,
+                    },
+                );
                 if existing.stream_state == NodeStreamState::FlushedClosed {
                     existing.stream_state = NodeStreamState::Connected;
                 }
             }
             None => {
                 let mut chains_by_kid = BTreeMap::new();
-                chains_by_kid.insert(kid.clone(), chain);
+                chains_by_kid.insert(
+                    kid.clone(),
+                    EnrolledKeyEntry {
+                        chain,
+                        activated_at: certified.not_before().min(certified.issued_at()),
+                        retired_at: None,
+                    },
+                );
                 self.nodes.insert(
                     instance,
                     NodeLedgerState {
@@ -881,13 +920,23 @@ impl AuditLedger {
             .get(&instance)
             .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
 
-        if mode == KeyUsageMode::LiveActiveOnly && only_sig.keyid != state.active_key_id {
-            return Err(LedgerError::InvalidSignature(
-                "receipt keyid does not match replica's active enrolled audit key".to_owned(),
-            ));
+        if mode == KeyUsageMode::LiveActiveOnly {
+            if state.stream_state == NodeStreamState::FlushedClosed {
+                return Err(LedgerError::StreamClosed(instance.node_id.clone()));
+            }
+            if only_sig.keyid != state.active_key_id {
+                return Err(LedgerError::InvalidSignature(
+                    "receipt keyid does not match replica's active enrolled audit key".to_owned(),
+                ));
+            }
+            if untrusted_payload.body.timestamp > as_of.plus(MAX_RECEIPT_CLOCK_SKEW) {
+                return Err(LedgerError::InvalidNodeChain(
+                    CertificateError::IssuedInFuture,
+                ));
+            }
         }
 
-        let chain_for_kid = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
+        let entry = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
             LedgerError::InvalidSignature(
                 "receipt keyid is not enrolled for this (node_id, pod_uid) replica".to_owned(),
             )
@@ -909,7 +958,7 @@ impl AuditLedger {
             }
         };
 
-        let certified = verify_node_chain(chain_for_kid, roots, check_at)?;
+        let certified = verify_node_chain(&entry.chain, roots, check_at)?;
         if certified.subject() != &instance.node_id
             || certified.pod_uid() != instance.pod_uid.as_ref()
         {
@@ -927,6 +976,12 @@ impl AuditLedger {
             .map_err(|e| LedgerError::CanonicalEncoding(e.to_string()))?;
         if verified.payload() != reencoded {
             return Err(LedgerError::NonCanonicalPayload);
+        }
+
+        if !entry.is_valid_at(untrusted_payload.body.timestamp) {
+            return Err(LedgerError::InvalidSignature(
+                "receipt timestamp is outside key active validity window".to_owned(),
+            ));
         }
 
         let recomputed_body_hash = untrusted_payload.body.canonical_hash()?;
@@ -982,18 +1037,22 @@ impl AuditLedger {
             .get(&instance)
             .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
 
+        if state.stream_state == NodeStreamState::FlushedClosed {
+            return Err(LedgerError::StreamClosed(node_id));
+        }
+
         if only_sig.keyid != state.active_key_id {
             return Err(LedgerError::InvalidSignature(
                 "checkpoint keyid does not match replica's active enrolled audit key".to_owned(),
             ));
         }
-        let chain_for_kid = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
+        let entry = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
             LedgerError::InvalidSignature(
                 "checkpoint keyid is not enrolled for this replica".to_owned(),
             )
         })?;
 
-        let certified = verify_node_chain(chain_for_kid, roots, received_at)?;
+        let certified = verify_node_chain(&entry.chain, roots, received_at)?;
         if certified.subject() != &instance.node_id
             || certified.pod_uid() != instance.pod_uid.as_ref()
         {
@@ -1013,6 +1072,18 @@ impl AuditLedger {
             return Err(LedgerError::NonCanonicalPayload);
         }
 
+        if parsed.signed_at > received_at.plus(MAX_RECEIPT_CLOCK_SKEW) {
+            return Err(LedgerError::InvalidNodeChain(
+                CertificateError::IssuedInFuture,
+            ));
+        }
+        if !entry.is_valid_at(parsed.signed_at) {
+            return Err(LedgerError::InvalidSignature(
+                "checkpoint signed_at is outside key active validity window".to_owned(),
+            ));
+        }
+        let _ = verify_node_chain(&entry.chain, roots, parsed.signed_at)?;
+
         let expected_cp_seq = u64::try_from(state.checkpoints.len())
             .unwrap_or(u64::MAX)
             .saturating_add(1);
@@ -1023,7 +1094,7 @@ impl AuditLedger {
             });
         }
 
-        // Split-view & monotonic tree_size check against prior checkpoints of this replica.
+        // Split-view & monotonic tree_size / signed_at checks against prior checkpoints of this replica.
         if let Some(prev_cp) = state.checkpoints.last() {
             if parsed.tree_size < prev_cp.payload.tree_size {
                 return Err(LedgerError::SplitViewDetected {
@@ -1035,6 +1106,12 @@ impl AuditLedger {
                 && (parsed.merkle_root != prev_cp.payload.merkle_root
                     || parsed.last_receipt_link_hash != prev_cp.payload.last_receipt_link_hash)
             {
+                return Err(LedgerError::SplitViewDetected {
+                    node_id,
+                    tree_size: parsed.tree_size,
+                });
+            }
+            if parsed.signed_at < prev_cp.payload.signed_at {
                 return Err(LedgerError::SplitViewDetected {
                     node_id,
                     tree_size: parsed.tree_size,
@@ -1117,26 +1194,33 @@ impl AuditLedger {
                 "stored checkpoint missing node signature".to_owned(),
             ));
         };
-        let chain_for_kid = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
+        let entry = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
             LedgerError::InvalidSignature(
                 "stored checkpoint keyid missing from replica key history".to_owned(),
             )
         })?;
-        let certified = verify_node_chain(chain_for_kid, roots, cp.payload.signed_at)?;
+        if !entry.is_valid_at(cp.payload.signed_at) {
+            return Err(LedgerError::InvalidSignature(
+                "stored checkpoint signed_at is outside key active validity window".to_owned(),
+            ));
+        }
+        let certified = verify_node_chain(&entry.chain, roots, cp.payload.signed_at)?;
         cp.verify_signatures(certified.public_key(), roots)
     }
 
     /// Verify deferred checkpoints once their receipts arrive and retry countersigning
     /// after a Key Manager outage (`OBS-075`). Returns the number newly countersigned.
+    /// Isolates failures per node so a corrupt node does not block healthy nodes (`AG-AUD-071`).
     ///
     /// # Errors
-    /// Returns [`LedgerError`] if receipt verification fails or the Key Manager refuses access or fails.
+    /// Returns the first [`LedgerError`] encountered after processing all other replicas cleanly.
     pub fn countersign_pending_checkpoints(
         &mut self,
         key_manager: &dyn KeyManager,
         as_of: UnixMillis,
     ) -> Result<usize, LedgerError> {
         let mut count: usize = 0;
+        let mut first_error: Option<LedgerError> = None;
         for state in self.nodes.values_mut() {
             let mut previous = None;
             for cp in &mut state.checkpoints {
@@ -1145,22 +1229,42 @@ impl AuditLedger {
                         // Checkpoint sizes are nondecreasing on each replica.
                         break;
                     }
-                    cp.payload.verify_prefix(
+                    if let Err(err) = cp.payload.verify_prefix(
                         &state.merkle,
                         receipt_link_at(cp.payload.tree_size, &state.receipts, &[]),
                         previous,
-                    )?;
+                    ) {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                        break;
+                    }
                     cp.status = CheckpointStatus::PendingCountersignature;
                 }
                 if matches!(cp.status, CheckpointStatus::PendingCountersignature) {
-                    let canonical = canonical_bytes_of(&cp.payload)
-                        .map_err(|e| LedgerError::CanonicalEncoding(e.to_string()))?;
-                    let new_status = try_countersign_bytes(
+                    let canonical = match canonical_bytes_of(&cp.payload) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(LedgerError::CanonicalEncoding(err.to_string()));
+                            }
+                            break;
+                        }
+                    };
+                    let new_status = match try_countersign_bytes(
                         &self.ledger_identity,
                         key_manager,
                         &canonical,
                         as_of,
-                    )?;
+                    ) {
+                        Ok(status) => status,
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                            break;
+                        }
+                    };
                     if matches!(new_status, CheckpointStatus::Countersigned { .. }) {
                         cp.status = new_status;
                         count = count.saturating_add(1);
@@ -1168,6 +1272,9 @@ impl AuditLedger {
                 }
                 previous = Some(&cp.payload);
             }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
         Ok(count)
     }
@@ -1388,16 +1495,28 @@ impl AuditLedger {
     }
 
     /// Evaluates checkpoint lag across all enrolled `(node_id, pod_uid)` replicas (`OBS-084`,
-    /// `OBS-086`), emitting a [`LagAlert`] for every replica whose lag strictly exceeds
-    /// [`CHECKPOINT_LAG_ALERT`] (`30 s`).
+    /// `OBS-086`, `AG-AUD-038`, `NTG-SWARM-031`), emitting a [`LagAlert`] for every active replica
+    /// whose last receipt-verified checkpoint (or enrolment time) lags `now` by strictly more than
+    /// [`CHECKPOINT_LAG_ALERT`] (`30 s`). Cleanly flushed-closed replicas without pending
+    /// unverified checkpoints are skipped; unverified `PendingReceiptVerification` checkpoints do
+    /// not reset the lag clock.
     #[must_use]
     pub fn evaluate_checkpoint_lag(&self, now: UnixMillis) -> Vec<LagAlert> {
         let threshold_ms = u64::try_from(CHECKPOINT_LAG_ALERT.as_millis()).unwrap_or(30_000);
         let mut alerts = Vec::new();
         for (instance, state) in &self.nodes {
+            let has_pending_verification = state
+                .checkpoints
+                .iter()
+                .any(|cp| cp.status == CheckpointStatus::PendingReceiptVerification);
+            if state.stream_state == NodeStreamState::FlushedClosed && !has_pending_verification {
+                continue;
+            }
             let last_cp_time = state
                 .checkpoints
-                .last()
+                .iter()
+                .rev()
+                .find(|cp| cp.status != CheckpointStatus::PendingReceiptVerification)
                 .map_or(state.enrolled_at, |cp| cp.received_at);
             let lag_dur = now.since(last_cp_time);
             let lag_ms = u64::try_from(lag_dur.as_millis()).unwrap_or(u64::MAX);
@@ -1607,6 +1726,16 @@ impl AuditLedger {
                 if let Some(jti) = &r.payload.body.minted_jti {
                     out.insert(jti.clone());
                 }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn verified_receipt_bodies(&self) -> Vec<&ReceiptBody> {
+        let mut out = Vec::new();
+        for state in self.nodes.values() {
+            for r in &state.receipts {
+                out.push(&r.payload.body);
             }
         }
         out

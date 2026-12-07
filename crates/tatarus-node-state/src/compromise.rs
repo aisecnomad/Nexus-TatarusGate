@@ -102,6 +102,41 @@ pub fn execute_compromise_resign_drill(
         ));
     }
 
+    let repl_cert = tatarus_trust::verify_node_chain(replacement_signer.chain(), roots, now)?;
+    if !repl_cert.is_valid_at(now) {
+        return Err(NodeStateError::KeyNotInForce);
+    }
+    let repl_enrol = tatarus_trust::verify_key_certificate(
+        &replacement_signer.chain().enrolment_certificate,
+        roots,
+        tatarus_trust::WorkingKeyClass::EnrolmentSigning,
+        repl_cert.issued_at(),
+    )?;
+    if revocations.is_revoked(&repl_cert.key_id(), repl_cert.serial()) {
+        return Err(NodeStateError::KeyRevoked {
+            key_id: repl_cert.key_id(),
+        });
+    }
+    if revocations.is_revoked(&repl_enrol.key_id(), repl_enrol.serial()) {
+        return Err(NodeStateError::KeyRevoked {
+            key_id: repl_enrol.key_id(),
+        });
+    }
+    if verified_before
+        .iter()
+        .any(|prior| prior.state.pod_uid.as_ref() != replacement_signer.pod_uid())
+    {
+        return Err(NodeStateError::DrillPrecondition(
+            "replacement signer pod_uid does not match prior state",
+        ));
+    }
+    if verified_before
+        .iter()
+        .any(|prior| prior.state.expires_at <= now)
+    {
+        return Err(NodeStateError::TimeWindow);
+    }
+
     // 2. Revoke the compromised node key.
     revocations.revoke(revoked_key_id.clone(), revoked_serial);
 
