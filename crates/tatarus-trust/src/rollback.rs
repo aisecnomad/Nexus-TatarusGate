@@ -39,7 +39,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -69,6 +70,203 @@ pub const MAX_NAME_LEN: usize = 128;
 /// back.
 const MAX_STATE_BYTES: usize = MAX_ENTRIES * 1024 + 1024;
 const LIMITS: Limits = Limits::new(MAX_STATE_BYTES, 4, 100_000);
+
+#[cfg(unix)]
+const fn o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0x20000
+    }
+}
+
+#[cfg(unix)]
+const fn o_nonblock() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0o4000
+    }
+}
+
+#[cfg(unix)]
+fn is_symlink_open_error(error: &io::Error) -> bool {
+    let Some(raw) = error.raw_os_error() else {
+        return false;
+    };
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "openbsd"
+    ))]
+    {
+        raw == 62
+    }
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    {
+        matches!(raw, 31 | 62)
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        matches!(raw, 62 | 79)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        raw == 90
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        raw == 92
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        raw == 40
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "openbsd",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        raw == 40 || raw == 62
+    }
+}
+
+fn has_trailing_separator(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.as_os_str().as_bytes().ends_with(b"/")
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
 
 /// The result of a successful [`VersionGuard::accept`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +417,9 @@ fn check_name(name: &str) -> Result<(), RollbackError> {
 
 /// The file beside `path` with `suffix` added to its name.
 fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, RollbackError> {
+    if has_trailing_separator(path) {
+        return Err(RollbackError::InvalidPath);
+    }
     let mut name: OsString = path
         .file_name()
         .ok_or(RollbackError::InvalidPath)?
@@ -234,17 +435,29 @@ fn corrupt(reason: &'static str) -> RollbackError {
 /// Reads the state file. A file that is not there is a first start. Anything
 /// else that is not a well-formed state file is an error.
 fn load(path: &Path) -> Result<Entries, RollbackError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    if has_trailing_separator(path) {
+        return Err(RollbackError::InvalidPath);
+    }
+    // Open atomically with `O_NOFOLLOW | O_NONBLOCK` so symlinks at the final
+    // component are refused without TOCTOU and FIFOs never block `open()`.
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    open_opts.custom_flags(o_nofollow() | o_nonblock());
+    let file = match open_opts.open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Entries::new()),
+        #[cfg(unix)]
+        Err(error) if is_symlink_open_error(&error) => {
+            return Err(corrupt("the path is a symbolic link"));
+        }
         Err(error) => return Err(io_error("state file")(error)),
     };
-    // A link or a device at this path is somebody's decision to point the
-    // guard elsewhere.
+    let metadata = file.metadata().map_err(io_error("state file"))?;
+    // A directory, FIFO, socket, or device at this path is not a valid state file.
     if !metadata.is_file() {
         return Err(corrupt("the path is not a regular file"));
     }
-    let file = File::open(path).map_err(io_error("state file"))?;
     let mut bytes = Vec::new();
     let read_limit = u64::try_from(MAX_STATE_BYTES)
         .unwrap_or(u64::MAX)
@@ -306,13 +519,23 @@ impl VersionGuard {
             Some(_) | None => PathBuf::from("."),
         };
 
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
+        let mut lock_opts = OpenOptions::new();
+        lock_opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        lock_opts
             .mode(0o600)
-            .open(&lock_path)
-            .map_err(io_error("lock file"))?;
+            .custom_flags(o_nofollow() | o_nonblock());
+        let lock = lock_opts.open(&lock_path).map_err(|error| {
+            #[cfg(unix)]
+            if is_symlink_open_error(&error) {
+                return corrupt("the lock path is a symbolic link");
+            }
+            io_error("lock file")(error)
+        })?;
+        let lock_meta = lock.metadata().map_err(io_error("lock file"))?;
+        if !lock_meta.is_file() {
+            return Err(corrupt("the lock path is not a regular file"));
+        }
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(RollbackError::Locked),
@@ -463,10 +686,11 @@ impl VersionGuard {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error("temporary file")(error)),
         }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut tmp_opts = OpenOptions::new();
+        tmp_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        tmp_opts.mode(0o600).custom_flags(o_nofollow());
+        let mut file = tmp_opts
             .open(&self.temporary)
             .map_err(io_error("temporary file"))?;
         file.write_all(&bytes).map_err(io_error("temporary file"))?;
@@ -1180,5 +1404,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lock_file_and_dangling_symlinks_are_rejected_without_following() {
+        // 1. Symlink at `.lock` pointing to an existing file must not follow or lock it.
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, dir.path().join("versions.json.lock")).unwrap();
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // 2. Dangling symlink at `.lock` must not create the symlink target.
+        let dir = TempDir::new().unwrap();
+        let dangling_target = dir.path().join("never-created.txt");
+        symlink(&dangling_target, dir.path().join("versions.json.lock")).unwrap();
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+        assert!(!dangling_target.exists());
+
+        // 3. Dangling symlink at state file path is refused cleanly.
+        let dir = TempDir::new().unwrap();
+        symlink(dir.path().join("missing.json"), state_path(&dir)).unwrap();
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+
+        // 4. Trailing separator on a symlinked filename cannot bypass O_NOFOLLOW.
+        let dir = TempDir::new().unwrap();
+        let subdir = dir.path().join("sub");
+        fs::create_dir(&subdir).unwrap();
+        symlink(&subdir, state_path(&dir)).unwrap();
+        let trailing = PathBuf::from(format!("{}/", state_path(&dir).display()));
+        assert!(matches!(
+            VersionGuard::open(&trailing),
+            Err(RollbackError::InvalidPath)
+        ));
     }
 }

@@ -62,58 +62,80 @@ fn build_router() -> (FederationRouter, TestKeys) {
     entra_keys
         .insert("entra-k1", keys.entra.public_key())
         .unwrap();
-    router.register_entra(EntraAdapter::new(EntraConfig {
-        tenant_id: "11111111-2222-3333-4444-555555555555".to_owned(),
-        issuer: "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
-            .to_owned(),
-        audience: "api://tatarus-gateway".to_owned(),
-        namespace: ns("finance"),
-        keys: entra_keys,
-    }));
+    router
+        .register_entra(EntraAdapter::new(EntraConfig {
+            tenant_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            issuer: "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
+                .to_owned(),
+            audience: "api://tatarus-gateway".to_owned(),
+            allowed_clients: BTreeSet::from([
+                "entra-agent-blueprint".to_owned(),
+                "entra-edge-app".to_owned(),
+            ]),
+            allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+            namespace: ns("finance"),
+            keys: entra_keys,
+        }))
+        .unwrap();
 
     let mut okta_keys = PinnedKeySet::new();
     okta_keys.insert("okta-k1", keys.okta.public_key()).unwrap();
-    router.register_okta(OktaAdapter::new(OktaConfig {
-        issuer: "https://acme.okta.com/oauth2/default".to_owned(),
-        audience: "api://tatarus-gateway".to_owned(),
-        allowed_clients: BTreeSet::from(["okta-agent-client".to_owned()]),
-        namespace: ns("finance"),
-        keys: okta_keys,
-    }));
+    router
+        .register_okta(OktaAdapter::new(OktaConfig {
+            issuer: "https://acme.okta.com/oauth2/default".to_owned(),
+            audience: "api://tatarus-gateway".to_owned(),
+            allowed_clients: BTreeSet::from(["okta-agent-client".to_owned()]),
+            allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+            namespace: ns("finance"),
+            keys: okta_keys,
+        }))
+        .unwrap();
 
     let mut kc_keys = PinnedKeySet::new();
     kc_keys.insert("kc-k1", keys.keycloak.public_key()).unwrap();
-    router.register_keycloak(KeycloakAdapter::new(KeycloakConfig {
-        issuer: "https://idp.eval.example/realms/finance".to_owned(),
-        audience: "tatarus-gateway".to_owned(),
-        allowed_clients: BTreeSet::from(["kc-agent-client".to_owned()]),
-        namespace: ns("finance"),
-        keys: kc_keys,
-    }));
+    router
+        .register_keycloak(KeycloakAdapter::new(KeycloakConfig {
+            issuer: "https://idp.eval.example/realms/finance".to_owned(),
+            audience: "tatarus-gateway".to_owned(),
+            two_legged_clients: BTreeSet::from(["kc-agent-client".to_owned()]),
+            three_legged_clients: BTreeSet::from(["kc-edge-app".to_owned()]),
+            allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+            namespace: ns("finance"),
+            keys: kc_keys,
+        }))
+        .unwrap();
 
     let mut aws_keys = PinnedKeySet::new();
     aws_keys.insert("aws-k1", keys.aws.public_key()).unwrap();
-    router.register_aws_sts(AwsStsAdapter::new(AwsStsConfig {
-        issuer: "https://sts.us-east-1.amazonaws.com".to_owned(),
-        audience: "tatarus-gateway".to_owned(),
-        allowed_accounts: BTreeSet::from(["123456789012".to_owned()]),
-        allowed_roles: BTreeSet::from(["TatarusAgentRole".to_owned()]),
-        namespace: ns("finance"),
-        keys: aws_keys,
-    }));
+    router
+        .register_aws_sts(AwsStsAdapter::new(AwsStsConfig {
+            issuer: "https://sts.us-east-1.amazonaws.com".to_owned(),
+            audience: "tatarus-gateway".to_owned(),
+            allowed_account_roles: BTreeSet::from([(
+                "123456789012".to_owned(),
+                "TatarusAgentRole".to_owned(),
+            )]),
+            allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+            namespace: ns("finance"),
+            keys: aws_keys,
+        }))
+        .unwrap();
 
     let mut gcp_keys = PinnedKeySet::new();
     gcp_keys.insert("gcp-k1", keys.gcp.public_key()).unwrap();
-    router.register_gcp_sts(GcpStsAdapter::new(GcpStsConfig {
-        issuer: "https://sts.googleapis.com".to_owned(),
-        audience: "tatarus-gateway".to_owned(),
-        allowed_principal_prefixes: BTreeSet::from([
-            "principal://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/subject/"
-                .to_owned(),
-        ]),
-        namespace: ns("finance"),
-        keys: gcp_keys,
-    }));
+    router
+        .register_gcp_sts(GcpStsAdapter::new(GcpStsConfig {
+            issuer: "https://sts.googleapis.com".to_owned(),
+            audience: "tatarus-gateway".to_owned(),
+            allowed_principal_prefixes: BTreeSet::from([
+                "principal://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/subject/"
+                    .to_owned(),
+            ]),
+            allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+            namespace: ns("finance"),
+            keys: gcp_keys,
+        }))
+        .unwrap();
 
     (router, keys)
 }
@@ -161,7 +183,7 @@ fn six_cell_matrix_two_legged_and_three_legged_across_keycloak_entra_and_okta() 
             "iss": "https://idp.eval.example/realms/finance",
             "aud": "tatarus-gateway",
             "sub": "user-alice",
-            "azp": "kc-agent-client",
+            "azp": "kc-edge-app",
             "sid": "kc-sess-77",
             "scope": "payments:read payments:write",
             "iat": iat,
@@ -599,6 +621,7 @@ fn cloud_sts_adapters_bootstrap_exchange_and_reject_rogue_account_tenant_or_expi
             "tid": "11111111-2222-3333-4444-555555555555",
             "sub": "clean-subject",
             "oid": "bad:colon-oid",
+            "azp": "entra-edge-app",
             "sid": "entra-sid-42",
             "scp": "payments:read",
             "iat": iat,
@@ -677,4 +700,865 @@ fn cloud_sts_adapters_bootstrap_exchange_and_reject_rogue_account_tenant_or_expi
             "expected TenantMismatch for {tricky_sub}"
         );
     }
+}
+
+fn sign_jwt_with_header(
+    key: &SigningKey,
+    header_val: &serde_json::Value,
+    claims: &serde_json::Value,
+) -> String {
+    let header = serde_json::to_vec(header_val).unwrap();
+    let payload = serde_json::to_vec(claims).unwrap();
+    sign_compact(&header, &payload, key).unwrap()
+}
+
+#[test]
+fn jws_typ_enforcement_rejects_missing_wrong_and_confused_token_types() {
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("kc-k1", key.public_key()).unwrap();
+    let adapter = KeycloakAdapter::new(KeycloakConfig {
+        issuer: "https://idp.eval.example/realms/finance".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        two_legged_clients: BTreeSet::from(["kc-agent-client".to_owned()]),
+        three_legged_clients: BTreeSet::from(["kc-edge-app".to_owned()]),
+        allowed_typs: BTreeSet::from(["at+jwt".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    });
+    let iat = NOW.as_secs();
+    let exp = iat.saturating_add(600);
+    let claims = json!({
+        "iss": "https://idp.eval.example/realms/finance",
+        "aud": "tatarus-gateway",
+        "sub": "sa-1",
+        "azp": "kc-agent-client",
+        "jti": "typ-test-1",
+        "iat": iat,
+        "exp": exp,
+    });
+
+    // Reject missing `typ`, dangerous `typ`, trailing space, and `JWT` vs `at+jwt` confusion.
+    for bad_hdr in [
+        json!({ "alg": "ES256", "kid": "kc-k1" }),
+        json!({ "alg": "ES256", "kid": "kc-k1", "typ": "" }),
+        json!({ "alg": "ES256", "kid": "kc-k1", "typ": "JWT" }),
+        json!({ "alg": "ES256", "kid": "kc-k1", "typ": "secevent+jwt" }),
+        json!({ "alg": "ES256", "kid": "kc-k1", "typ": "dpop+jwt" }),
+        json!({ "alg": "ES256", "kid": "kc-k1", "typ": "logout+jwt" }),
+        json!({ "alg": "ES256", "kid": "kc-k1", "typ": "at+jwt " }),
+    ] {
+        let tok = sign_jwt_with_header(&key, &bad_hdr, &claims);
+        assert_eq!(
+            adapter.verify(&tok, AuthFlow::TwoLegged, NOW).unwrap_err(),
+            FederationError::InvalidTokenType,
+            "expected InvalidTokenType for {bad_hdr}"
+        );
+    }
+
+    // Non-string/null `typ` is malformed.
+    for non_str_hdr in [
+        json!({ "alg": "ES256", "kid": "kc-k1", "typ": null }),
+        json!({ "alg": "ES256", "kid": "kc-k1", "typ": 42 }),
+    ] {
+        let tok = sign_jwt_with_header(&key, &non_str_hdr, &claims);
+        assert_eq!(
+            adapter.verify(&tok, AuthFlow::TwoLegged, NOW).unwrap_err(),
+            FederationError::MalformedCredential,
+            "expected MalformedCredential for {non_str_hdr}"
+        );
+    }
+
+    // Valid RFC 9068 `application/at+jwt` (case-insensitive) succeeds.
+    for (idx, good_typ) in ["at+jwt", "AT+JWT", "application/at+jwt"]
+        .into_iter()
+        .enumerate()
+    {
+        let c = json!({
+            "iss": "https://idp.eval.example/realms/finance",
+            "aud": "tatarus-gateway",
+            "sub": "sa-1",
+            "azp": "kc-agent-client",
+            "jti": format!("typ-good-{idx}"),
+            "iat": iat,
+            "exp": exp,
+        });
+        let tok = sign_jwt_with_header(
+            &key,
+            &json!({ "alg": "ES256", "kid": "kc-k1", "typ": good_typ }),
+            &c,
+        );
+        assert!(adapter.verify(&tok, AuthFlow::TwoLegged, NOW).is_ok());
+    }
+}
+
+#[test]
+fn entra_validates_azp_allowlist_and_sub_even_when_oid_is_present() {
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("entra-k1", key.public_key()).unwrap();
+    let adapter = EntraAdapter::new(EntraConfig {
+        tenant_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+        issuer: "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
+            .to_owned(),
+        audience: "api://tatarus-gateway".to_owned(),
+        allowed_clients: BTreeSet::from(["allowed-app".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    });
+    let iat = NOW.as_secs();
+    let exp = iat.saturating_add(600);
+
+    // Missing `azp` -> MissingClaim.
+    let no_azp = sign_jwt(
+        &key,
+        "entra-k1",
+        &json!({
+            "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+            "aud": "api://tatarus-gateway",
+            "tid": "11111111-2222-3333-4444-555555555555",
+            "sub": "user-sub",
+            "oid": "user-oid",
+            "sid": "sid-1",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert_eq!(
+        adapter
+            .verify(&no_azp, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::MissingClaim
+    );
+
+    // Un-allowlisted `azp` -> TenantMismatch.
+    let rogue_azp = sign_jwt(
+        &key,
+        "entra-k1",
+        &json!({
+            "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+            "aud": "api://tatarus-gateway",
+            "tid": "11111111-2222-3333-4444-555555555555",
+            "sub": "user-sub",
+            "oid": "user-oid",
+            "azp": "rogue-app",
+            "sid": "sid-1",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert_eq!(
+        adapter
+            .verify(&rogue_azp, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::TenantMismatch
+    );
+
+    // Malformed `azp` (whitespace/colon) -> MissingClaim.
+    let bad_azp = sign_jwt(
+        &key,
+        "entra-k1",
+        &json!({
+            "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+            "aud": "api://tatarus-gateway",
+            "tid": "11111111-2222-3333-4444-555555555555",
+            "sub": "user-sub",
+            "oid": "user-oid",
+            "azp": "bad:app",
+            "sid": "sid-1",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert_eq!(
+        adapter
+            .verify(&bad_azp, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::MissingClaim
+    );
+
+    // Malformed `sub` MUST be rejected even when `oid` is valid (both 2-legged and 3-legged).
+    for (flow, extra) in [
+        (AuthFlow::ThreeLegged, json!({ "sid": "sid-1" })),
+        (AuthFlow::TwoLegged, json!({ "idtyp": "app" })),
+    ] {
+        for bad_sub in ["", "bad sub", "entra:user:colon"] {
+            let mut body = json!({
+                "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+                "aud": "api://tatarus-gateway",
+                "tid": "11111111-2222-3333-4444-555555555555",
+                "sub": bad_sub,
+                "oid": "valid-oid",
+                "azp": "allowed-app",
+                "iat": iat,
+                "exp": exp,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            let tok = sign_jwt(&key, "entra-k1", &body);
+            assert_eq!(
+                adapter.verify(&tok, flow, NOW).unwrap_err(),
+                FederationError::MissingClaim
+            );
+        }
+    }
+}
+
+#[test]
+fn keycloak_flow_classification_enforces_strict_two_legged_vs_three_legged_separation() {
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("kc-k1", key.public_key()).unwrap();
+    let adapter = KeycloakAdapter::new(KeycloakConfig {
+        issuer: "https://idp.eval.example/realms/finance".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        two_legged_clients: BTreeSet::from(["kc-sa-only".to_owned(), "kc-shared".to_owned()]),
+        three_legged_clients: BTreeSet::from(["kc-web-only".to_owned(), "kc-shared".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    });
+    let iat = NOW.as_secs();
+    let exp = iat.saturating_add(600);
+
+    // 1. Standard Keycloak `client_credentials` omitting `client_id` succeeds on dedicated SA client.
+    let sa_no_client_id = sign_jwt(
+        &key,
+        "kc-k1",
+        &json!({
+            "iss": "https://idp.eval.example/realms/finance",
+            "aud": "tatarus-gateway",
+            "sub": "sa-uuid-1",
+            "azp": "kc-sa-only",
+            "jti": "kc-sa-1",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    let id = adapter
+        .verify(&sa_no_client_id, AuthFlow::TwoLegged, NOW)
+        .unwrap();
+    assert_eq!(id.principal, "keycloak:sa:kc-sa-only:sa-uuid-1");
+
+    // 2. User token without `sid` (even with `client_id == azp`!) fails `TwoLegged` AND fails `ThreeLegged` with `FlowMismatch`.
+    let sidless_user = sign_jwt(
+        &key,
+        "kc-k1",
+        &json!({
+            "iss": "https://idp.eval.example/realms/finance",
+            "aud": "tatarus-gateway",
+            "sub": "user-alice",
+            "azp": "kc-web-only",
+            "client_id": "kc-web-only",
+            "jti": "kc-user-nosid",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert_eq!(
+        adapter
+            .verify(&sidless_user, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::FlowMismatch
+    );
+    assert_eq!(
+        adapter
+            .verify(&sidless_user, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::FlowMismatch
+    );
+
+    // 3. Shared client without explicit SA marker rejects `sid`-less token for `TwoLegged` as `FlowMismatch`.
+    let shared_ambiguous = sign_jwt(
+        &key,
+        "kc-k1",
+        &json!({
+            "iss": "https://idp.eval.example/realms/finance",
+            "aud": "tatarus-gateway",
+            "sub": "user-alice",
+            "azp": "kc-shared",
+            "client_id": "kc-shared",
+            "jti": "kc-shared-ambig",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert_eq!(
+        adapter
+            .verify(&shared_ambiguous, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::FlowMismatch
+    );
+
+    // 4. Shared client WITH explicit SA marker (`preferred_username: "service-account-<azp>"`) passes `TwoLegged`.
+    let shared_explicit_sa = sign_jwt(
+        &key,
+        "kc-k1",
+        &json!({
+            "iss": "https://idp.eval.example/realms/finance",
+            "aud": "tatarus-gateway",
+            "sub": "sa-shared-uuid",
+            "azp": "kc-shared",
+            "preferred_username": "service-account-kc-shared",
+            "jti": "kc-shared-sa",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert!(
+        adapter
+            .verify(&shared_explicit_sa, AuthFlow::TwoLegged, NOW)
+            .is_ok()
+    );
+    assert_eq!(
+        adapter
+            .verify(&shared_explicit_sa, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::FlowMismatch
+    );
+
+    // 5. SA client carrying human profile claim (`email`) is refused for `TwoLegged`.
+    let spoofed_human = sign_jwt(
+        &key,
+        "kc-k1",
+        &json!({
+            "iss": "https://idp.eval.example/realms/finance",
+            "aud": "tatarus-gateway",
+            "sub": "user-bob",
+            "azp": "kc-sa-only",
+            "email": "bob@corp.example",
+            "jti": "kc-spoofed-human",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert_eq!(
+        adapter
+            .verify(&spoofed_human, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::FlowMismatch
+    );
+}
+
+#[test]
+fn gcp_sts_accepts_valid_principal_set_and_rejects_traversal_and_scheme_confusion() {
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("gcp-k1", key.public_key()).unwrap();
+    let adapter = GcpStsAdapter::new(GcpStsConfig {
+        issuer: "https://sts.googleapis.com".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_principal_prefixes: BTreeSet::from([
+            "principalSet://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/group/"
+                .to_owned(),
+        ]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    });
+    let iat = NOW.as_secs();
+    let exp = iat.saturating_add(600);
+
+    // Valid `principalSet://` passes.
+    let valid = sign_jwt(
+        &key,
+        "gcp-k1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": "tatarus-gateway",
+            "sub": "principalSet://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/group/eng-platform",
+            "jti": "gcp-pset-1",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    let id = adapter.verify(&valid, AuthFlow::TwoLegged, NOW).unwrap();
+    assert!(id.principal.starts_with("principalSet://"));
+
+    // Cross-scheme (`principal://` against `principalSet://`), trailing slash, trailing dot, and `..` fail.
+    for bad_sub in [
+        "principal://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/group/eng-platform",
+        "principalSet://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/group/",
+        "principalSet://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/group/.",
+        "principalSet://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/group/eng/..",
+    ] {
+        let tok = sign_jwt(
+            &key,
+            "gcp-k1",
+            &json!({
+                "iss": "https://sts.googleapis.com",
+                "aud": "tatarus-gateway",
+                "sub": bad_sub,
+                "iat": iat,
+                "exp": exp,
+            }),
+        );
+        assert_eq!(
+            adapter.verify(&tok, AuthFlow::TwoLegged, NOW).unwrap_err(),
+            FederationError::TenantMismatch,
+            "expected TenantMismatch for {bad_sub}"
+        );
+    }
+}
+
+#[test]
+fn aws_sts_pairs_account_and_role_without_cross_account_substitution() {
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("aws-k1", key.public_key()).unwrap();
+    let adapter = AwsStsAdapter::new(AwsStsConfig {
+        issuer: "https://sts.us-east-1.amazonaws.com".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_account_roles: BTreeSet::from([
+            ("111111111111".to_owned(), "SandboxReadOnly".to_owned()),
+            ("222222222222".to_owned(), "ProdAdminRole".to_owned()),
+        ]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    });
+    let iat = NOW.as_secs();
+    let exp = iat.saturating_add(600);
+
+    // Valid pairs succeed.
+    for (acct, role, jti) in [
+        ("111111111111", "SandboxReadOnly", "aws-ok-1"),
+        ("222222222222", "ProdAdminRole", "aws-ok-2"),
+    ] {
+        let tok = sign_jwt(
+            &key,
+            "aws-k1",
+            &json!({
+                "iss": "https://sts.us-east-1.amazonaws.com",
+                "aud": "tatarus-gateway",
+                "account": acct,
+                "arn": format!("arn:aws:sts::{acct}:assumed-role/{role}/pod-1"),
+                "jti": jti,
+                "iat": iat,
+                "exp": exp,
+            }),
+        );
+        assert!(adapter.verify(&tok, AuthFlow::TwoLegged, NOW).is_ok());
+    }
+
+    // Cross-account substitution `(111111111111, ProdAdminRole)` and `(222222222222, SandboxReadOnly)` MUST FAIL!
+    for (acct, role) in [
+        ("111111111111", "ProdAdminRole"),
+        ("222222222222", "SandboxReadOnly"),
+    ] {
+        let tok = sign_jwt(
+            &key,
+            "aws-k1",
+            &json!({
+                "iss": "https://sts.us-east-1.amazonaws.com",
+                "aud": "tatarus-gateway",
+                "account": acct,
+                "arn": format!("arn:aws:sts::{acct}:assumed-role/{role}/pod-1"),
+                "iat": iat,
+                "exp": exp,
+            }),
+        );
+        assert_eq!(
+            adapter.verify(&tok, AuthFlow::TwoLegged, NOW).unwrap_err(),
+            FederationError::TenantMismatch
+        );
+    }
+}
+
+#[test]
+fn audience_supports_string_or_array_with_single_or_allowlisted_enforcement() {
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("gcp-k1", key.public_key()).unwrap();
+    let base_cfg = GcpStsConfig {
+        issuer: "https://sts.googleapis.com".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_principal_prefixes: BTreeSet::from(["10987654321".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    };
+    let single_only = GcpStsAdapter::new(base_cfg.clone());
+    let allowlisted = GcpStsAdapter::new(base_cfg)
+        .with_allowed_audiences(BTreeSet::from(["companion-aud".to_owned()]));
+    let iat = NOW.as_secs();
+    let exp = iat.saturating_add(600);
+
+    // Single-element array matches primary audience.
+    let arr_single = sign_jwt(
+        &key,
+        "gcp-k1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": ["tatarus-gateway"],
+            "sub": "10987654321",
+            "jti": "aud-1",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert!(
+        single_only
+            .verify(&arr_single, AuthFlow::TwoLegged, NOW)
+            .is_ok()
+    );
+
+    // Multi-audience rejected when only single audience configured; accepted when companion allowlisted.
+    let arr_multi = sign_jwt(
+        &key,
+        "gcp-k1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": ["tatarus-gateway", "companion-aud"],
+            "sub": "10987654321",
+            "jti": "aud-2",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert_eq!(
+        single_only
+            .verify(&arr_multi, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::AudienceMismatch
+    );
+    assert!(
+        allowlisted
+            .verify(&arr_multi, AuthFlow::TwoLegged, NOW)
+            .is_ok()
+    );
+
+    // Empty array, duplicate array, and unlisted third audience fail closed.
+    for bad_aud in [
+        json!([]),
+        json!(["tatarus-gateway", "tatarus-gateway"]),
+        json!(["tatarus-gateway", "companion-aud", "evil-aud"]),
+        json!(["companion-aud"]),
+    ] {
+        let tok = sign_jwt(
+            &key,
+            "gcp-k1",
+            &json!({
+                "iss": "https://sts.googleapis.com",
+                "aud": bad_aud,
+                "sub": "10987654321",
+                "iat": iat,
+                "exp": exp,
+            }),
+        );
+        assert_eq!(
+            allowlisted
+                .verify(&tok, AuthFlow::TwoLegged, NOW)
+                .unwrap_err(),
+            FederationError::AudienceMismatch
+        );
+    }
+}
+
+#[test]
+fn federation_router_isolates_multiple_tenants_and_rejects_silent_overwrite() {
+    let k_fin = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let k_hr = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys_fin = PinnedKeySet::new();
+    keys_fin.insert("fin-1", k_fin.public_key()).unwrap();
+    let mut keys_hr = PinnedKeySet::new();
+    keys_hr.insert("hr-1", k_hr.public_key()).unwrap();
+
+    let mut router = FederationRouter::new();
+    let fin_adapter = GcpStsAdapter::new(GcpStsConfig {
+        issuer: "https://sts.googleapis.com".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_principal_prefixes: BTreeSet::from(["111111".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys: keys_fin.clone(),
+    });
+    let hr_adapter = GcpStsAdapter::new(GcpStsConfig {
+        issuer: "https://sts.googleapis.com".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_principal_prefixes: BTreeSet::from(["222222".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("hr"),
+        keys: keys_hr,
+    });
+
+    router.register_gcp_sts(fin_adapter).unwrap();
+    router.register_gcp_sts(hr_adapter).unwrap();
+
+    // Duplicate registration for the same `(tenant, provider)` MUST fail rather than overwriting.
+    let rogue_overwrite = GcpStsAdapter::new(GcpStsConfig {
+        issuer: "https://evil.example".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_principal_prefixes: BTreeSet::from(["999999".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys: keys_fin,
+    });
+    assert_eq!(
+        router.register_gcp_sts(rogue_overwrite).unwrap_err(),
+        FederationError::DuplicateRegistration
+    );
+
+    let iat = NOW.as_secs();
+    let exp = iat.saturating_add(600);
+    let fin_tok = sign_jwt(
+        &k_fin,
+        "fin-1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": "tatarus-gateway",
+            "sub": "111111",
+            "jti": "mt-fin-1",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    let hr_tok = sign_jwt(
+        &k_hr,
+        "hr-1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": "tatarus-gateway",
+            "sub": "222222",
+            "jti": "mt-hr-1",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+
+    assert_eq!(
+        router
+            .bootstrap_exchange(
+                ProviderKind::GcpSts,
+                AuthFlow::TwoLegged,
+                &ns("finance"),
+                target_aud(),
+                &fin_tok,
+                NOW,
+            )
+            .unwrap()
+            .identity
+            .tenant,
+        ns("finance")
+    );
+    assert_eq!(
+        router
+            .bootstrap_exchange(
+                ProviderKind::GcpSts,
+                AuthFlow::TwoLegged,
+                &ns("hr"),
+                target_aud(),
+                &hr_tok,
+                NOW,
+            )
+            .unwrap()
+            .identity
+            .tenant,
+        ns("hr")
+    );
+    // Cross-tenant token signed under another tenant's key is rejected (`UnknownKey`).
+    assert_eq!(
+        router
+            .bootstrap_exchange(
+                ProviderKind::GcpSts,
+                AuthFlow::TwoLegged,
+                &ns("finance"),
+                target_aud(),
+                &hr_tok,
+                NOW,
+            )
+            .unwrap_err(),
+        FederationError::UnknownKey
+    );
+
+    // Verify duplicate rejection applies across all provider types as well.
+    let (mut full_router, _) = build_router();
+    let entra_dup = EntraAdapter::new(EntraConfig {
+        tenant_id: "t".to_owned(),
+        issuer: "https://evil.example".to_owned(),
+        audience: "a".to_owned(),
+        allowed_clients: BTreeSet::new(),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys: PinnedKeySet::new(),
+    });
+    assert_eq!(
+        full_router.register_entra(entra_dup).unwrap_err(),
+        FederationError::DuplicateRegistration
+    );
+}
+
+#[test]
+fn jti_replay_guard_blocks_replay_is_bounded_and_expires() {
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("gcp-k1", key.public_key()).unwrap();
+    let adapter = GcpStsAdapter::new(GcpStsConfig {
+        issuer: "https://sts.googleapis.com".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_principal_prefixes: BTreeSet::from(["100001".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    })
+    .with_replay_capacity(2);
+
+    let iat = NOW.as_secs();
+    let exp_short = iat.saturating_add(120);
+    let exp_long = iat.saturating_add(600);
+
+    let tok_1 = sign_jwt(
+        &key,
+        "gcp-k1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": "tatarus-gateway",
+            "sub": "100001",
+            "jti": "jti-1",
+            "iat": iat,
+            "exp": exp_short,
+        }),
+    );
+    let tok_1_same_jti = sign_jwt(
+        &key,
+        "gcp-k1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": "tatarus-gateway",
+            "sub": "100001",
+            "jti": "jti-1",
+            "scopes": ["extra"],
+            "iat": iat,
+            "exp": exp_long,
+        }),
+    );
+    let tok_2 = sign_jwt(
+        &key,
+        "gcp-k1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": "tatarus-gateway",
+            "sub": "100001",
+            "jti": "jti-2",
+            "iat": iat,
+            "exp": exp_long,
+        }),
+    );
+    let tok_3 = sign_jwt(
+        &key,
+        "gcp-k1",
+        &json!({
+            "iss": "https://sts.googleapis.com",
+            "aud": "tatarus-gateway",
+            "sub": "100001",
+            "jti": "jti-3",
+            "iat": iat,
+            "exp": exp_long,
+        }),
+    );
+
+    assert!(adapter.verify(&tok_1, AuthFlow::TwoLegged, NOW).is_ok());
+    // Replaying exact token or reusing `jti` on a different token fails closed.
+    assert_eq!(
+        adapter
+            .verify(&tok_1, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::ReplayDetected
+    );
+    assert_eq!(
+        adapter
+            .verify(&tok_1_same_jti, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::ReplayDetected
+    );
+
+    assert!(adapter.verify(&tok_2, AuthFlow::TwoLegged, NOW).is_ok());
+    // Capacity is 2 and neither entry has expired -> 3rd token fails closed (`ReplayStoreFull`).
+    assert_eq!(
+        adapter
+            .verify(&tok_3, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::ReplayStoreFull
+    );
+
+    // Once `tok_1` expires at `NOW + 121s`, its slot is reclaimed and `tok_3` succeeds.
+    let later = NOW.plus(Duration::from_secs(121));
+    assert!(adapter.verify(&tok_3, AuthFlow::TwoLegged, later).is_ok());
+}
+
+#[test]
+fn pinned_rs256_verification_succeeds_and_rejects_forged_or_alg_confused_tokens() {
+    use tatarus_crypto::RsaPublicKey;
+
+    let jwk_json = r#"{"kty":"RSA","n":"tR0dG5RtACx4HQpL6uhXoP1MjyZdE6KxIXNHOtqE8nf8e4qKybkpnS6_W2-_LmH56JAde7gxjUXsOTiHWY-ZXw_J9f5Urw5COSWhBrXkG_ORfcG8-IhV2mXPfQJiGyOAa1cVqUXFBdqmUpMpVyU8tCkEJX8VD5j2eahvtfHzGwPG4x5Wrm42crBU2SBtKB9IrYfY-bSMYYoBz4eLvR71MKvl4YrnM5svtb86bzBEqrYQRw7hsjxJFovGYdm_2h7O2dAynkX_E5X_xLkxICGY_2mXGt1eYnKjuihvTarx6sPENiRD5UYcYh7TKRwME-AgDIKhkwfYgBmJEIKIgSnp5Q","e":"AQAB","alg":"RS256","use":"sig"}"#;
+    let rsa_pub = RsaPublicKey::from_jwk(jwk_json.as_bytes()).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert_rsa("rsa-k1", rsa_pub).unwrap();
+
+    let adapter = EntraAdapter::new(EntraConfig {
+        tenant_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+        issuer: "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
+            .to_owned(),
+        audience: "api://tatarus-gateway".to_owned(),
+        allowed_clients: BTreeSet::from(["entra-edge-app".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    });
+
+    // Assembled from split parts to avoid static token literals.
+    let valid_rsa = format!(
+        "{}.{}.{}",
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYS1rMSIsInR5cCI6IkpXVCJ9",
+        "eyJpc3MiOiJodHRwczovL2xvZ2luLm1pY3Jvc29mdG9ubGluZS5jb20vMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1L3YyLjAiLCJhdWQiOiJhcGk6Ly90YXRhcnVzLWdhdGV3YXkiLCJ0aWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUiLCJzdWIiOiJ1c2VyLXN1Yi1yc2EiLCJvaWQiOiJ1c2VyLW9pZC1yc2EiLCJhenAiOiJlbnRyYS1lZGdlLWFwcCIsInNpZCI6ImVudHJhLXNpZC1yc2EiLCJzY3AiOiJwYXltZW50czpyZWFkIiwianRpIjoicnNhLWp0aS0xIiwiaWF0IjoxNzk1NDc4NDAwLCJleHAiOjE3OTU0NzkwMDB9",
+        "SG0vICo9yYnjb6gqi6gH5o-w1neTr-2ssX5d1Ur45ahgAf8Q7hWDuYxWSzBHUodLHN_tzN14gVm1gTutEQXrYXauqlHNsU6iIuC8PmJmFmJDCB6t80ZUWi8MmHViYcofl_E3wK90HmsuaTzZKaKEybTUQr1v_MOozeQeUGzd2Sw0zq6W8J8w1qWLSnuFa-cZjpXdB5AcyuBYdR-cXpelVD5dzHjcVYgB4SC-84LyrbpytSAmIWEDnZ1oJ7CkeZUqs6XM986baadRL_sTVLQIQia-z_HWzUa1661_k3SvhqjvI7Z_U8mPMQ5Mz7VIx1lRqL5tzA9W_xLSmxjWhxtAqQ"
+    );
+    let id = adapter
+        .verify(&valid_rsa, AuthFlow::ThreeLegged, NOW)
+        .unwrap();
+    assert_eq!(
+        id.principal,
+        "entra:user:11111111-2222-3333-4444-555555555555:user-oid-rsa"
+    );
+    assert_eq!(id.session_id.as_deref(), Some("entra-sid-rsa"));
+
+    // RS256 token carrying `typ: "secevent+jwt"` is verified cryptographically and rejected by `typ`.
+    let wrong_typ_rsa = format!(
+        "{}.{}.{}",
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYS1rMSIsInR5cCI6InNlY2V2ZW50K2p3dCJ9",
+        "eyJpc3MiOiJodHRwczovL2xvZ2luLm1pY3Jvc29mdG9ubGluZS5jb20vMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1L3YyLjAiLCJhdWQiOiJhcGk6Ly90YXRhcnVzLWdhdGV3YXkiLCJ0aWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUiLCJzdWIiOiJ1c2VyLXN1Yi1yc2EiLCJvaWQiOiJ1c2VyLW9pZC1yc2EiLCJhenAiOiJlbnRyYS1lZGdlLWFwcCIsInNpZCI6ImVudHJhLXNpZC1yc2EiLCJzY3AiOiJwYXltZW50czpyZWFkIiwianRpIjoicnNhLWp0aS0yIiwiaWF0IjoxNzk1NDc4NDAwLCJleHAiOjE3OTU0NzkwMDB9",
+        "TwkLD4ENeqBqreoopRQJxbZUP83CaraLWuXBEpFeo_8crU8DvfCvt2PGvsBo4kXC9sXawImgyPie16wTu9isZzaejHkZt1SRjbAej1jzNt1V5l2KBGJ64Aa6A0RRiod-AnE8UpjP22Dva6CAU5E1NpanDmErYeOm01lbv7PLhyduqIo7qKHePrSdaRyv3pUHPTxtbdSzoWJgPA7jre2jThdAsEU-nt7tf0UaKW-tXdRR8hX0Y0BTxkVNDP5JMVuq_JyvUMYAvg0iThesdbcfOPGbFqmwNwHx2tfSGMuDSmJKo5J1KQCvL7GkGs6cp49db9eJG1CTLEKbCeB0dChreQ"
+    );
+    assert_eq!(
+        adapter
+            .verify(&wrong_typ_rsa, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::InvalidTokenType
+    );
+
+    // ES256 token presented under an RS256 pinned `kid` fails closed.
+    let es_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let es_spoof = sign_jwt(
+        &es_key,
+        "rsa-k1",
+        &json!({
+            "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+            "aud": "api://tatarus-gateway",
+            "tid": "11111111-2222-3333-4444-555555555555",
+            "sub": "user-sub-rsa",
+            "oid": "user-oid-rsa",
+            "azp": "entra-edge-app",
+            "sid": "entra-sid-rsa",
+            "iat": NOW.as_secs(),
+            "exp": NOW.as_secs().saturating_add(600),
+        }),
+    );
+    assert_eq!(
+        adapter
+            .verify(&es_spoof, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::InvalidSignature
+    );
 }

@@ -33,7 +33,7 @@ pub use pin_gate::{
 };
 pub use replay::{
     ConformanceMatrixReport, DataPlaneObservation, DataPlaneRow, DecisionDivergence,
-    DifferentialFailure, DivergenceField, EnvoyBodyMode, EnvoyFilterSettings,
+    DifferentialFailure, DivergenceField, EnvoyBodyMode, EnvoyFilterSettings, Gate7ExchangeBinding,
     ObservedBudgetOutcome, ObservedVerdictKind, PlainEnvoyFaultInjection, RecordedBackendOutcome,
     RecordedEngineDecision, RecordedTrafficVector, SUPPORTED_DATA_PLANES, SupportedDataPlane,
     TrafficProtocol, evaluate_conformance_matrix, run_differential_replay, run_fork_dataplane,

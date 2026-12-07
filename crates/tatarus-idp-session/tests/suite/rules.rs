@@ -20,7 +20,7 @@ fn an_answer_stands_for_one_interval_plus_the_timeout_and_no_longer() {
     assert_eq!(policy.proof_lifetime(), Duration::from_secs(70));
     let mut s = session(Duration::from_secs(30));
     s.start_tree(txn(1), T0, &policy).unwrap();
-    s.record(Answer::Active, at(100));
+    s.record(Answer::Active { exp: None }, at(100));
     let just_before = at(170).minus(Duration::from_millis(1));
     assert_eq!(
         s.ceiling(just_before, &policy),
@@ -51,7 +51,7 @@ fn a_live_session_is_never_held_to_less_than_its_edge_token() {
     // a proof. The ceiling is the later of the two.
     let policy = polled();
     let mut s = session(Duration::from_secs(3600));
-    s.record(Answer::Active, at(10));
+    s.record(Answer::Active { exp: None }, at(10));
     assert_eq!(
         s.ceiling(at(20), &policy),
         Ok(Ceiling::Until {
@@ -87,7 +87,7 @@ fn a_good_answer_after_a_failure_restores_the_session() {
     let mut s = session(Duration::from_secs(30));
     s.record(Answer::Failed(CheckFailure::NoAnswer), at(40));
     assert!(s.ceiling(at(41), &policy).is_err());
-    s.record(Answer::Active, at(100));
+    s.record(Answer::Active { exp: None }, at(100));
     assert!(s.ceiling(at(101), &policy).is_ok());
 }
 
@@ -101,7 +101,7 @@ fn an_ended_session_stays_ended() {
         Effect::EndTrees(vec![txn(1)])
     );
     // A later good answer, a new edge token and a new tree change nothing.
-    assert_eq!(s.record(Answer::Active, at(6)), Effect::None);
+    assert_eq!(s.record(Answer::Active { exp: None }, at(6)), Effect::None);
     s.present_edge_token(at(7200));
     assert_eq!(
         s.ceiling(at(10), &policy),
@@ -196,7 +196,7 @@ fn a_check_follows_the_last_attempt_whatever_it_showed() {
     assert_eq!(s.next_check(&policy), Some(T0));
     s.record(Answer::Failed(CheckFailure::Status), at(5));
     assert_eq!(s.next_check(&policy), Some(at(65)));
-    s.record(Answer::Active, at(65));
+    s.record(Answer::Active { exp: None }, at(65));
     assert_eq!(s.next_check(&policy), Some(at(125)));
 }
 
@@ -281,9 +281,11 @@ fn an_answer_of_exactly_the_limit_is_read_and_one_byte_more_is_not() {
     assert_eq!(MAX_ANSWER_LEN, 16_384);
     let expect = Expectation::new(IDP, SUBJECT, CLIENT).unwrap();
     let padded = |len: usize| {
-        let bare = r#"{"active":true,"pad":""}"#;
+        let bare = format!(
+            r#"{{"active":true,"sub":"{SUBJECT}","iss":"{IDP}","client_id":"{CLIENT}","pad":""}}"#
+        );
         let body = format!(
-            r#"{{"active":true,"pad":"{}"}}"#,
+            r#"{{"active":true,"sub":"{SUBJECT}","iss":"{IDP}","client_id":"{CLIENT}","pad":"{}"}}"#,
             "p".repeat(len - bare.len())
         );
         assert_eq!(body.len(), len);
@@ -291,7 +293,7 @@ fn an_answer_of_exactly_the_limit_is_read_and_one_byte_more_is_not() {
     };
     assert_eq!(
         judge(&padded(MAX_ANSWER_LEN), &expect, at(1)),
-        Answer::Active
+        Answer::Active { exp: None }
     );
     assert_eq!(
         judge(&padded(MAX_ANSWER_LEN + 1), &expect, at(1)),
@@ -356,4 +358,108 @@ fn a_sink_lent_by_reference_or_shared_reports_its_failure() {
         assert!(!pending);
         assert_eq!(ends.trees(), [txn(1)]);
     }
+}
+
+#[test]
+fn ntg_swarm_007_facts_exp_clamps_ceiling_on_long_lived_session() {
+    let policy = polled();
+    let mut s = session(Duration::from_secs(30));
+    s.start_tree(txn(1), T0, &policy).unwrap();
+    // Edge token has expired by t=100; IdP reports active with exp = t+10 (110).
+    let answer = tatarus_idp_session::judge(
+        &reply(
+            200,
+            &format!(
+                r#"{{"active":true,"sub":"{SUBJECT}","iss":"{IDP}","client_id":"{CLIENT}","exp":{}}}"#,
+                at(110).as_secs()
+            ),
+        ),
+        &s.identity().expect,
+        at(100),
+    );
+    assert_eq!(answer, Answer::Active { exp: Some(at(110)) });
+    s.record(answer, at(100));
+    // Proof lifetime is 70s (to at(170)), but ceiling must clamp at facts.exp = at(110).
+    assert_eq!(
+        s.ceiling(at(105), &policy),
+        Ok(Ceiling::Until {
+            at: at(110),
+            basis: Basis::SessionCheck { at: at(100) }
+        })
+    );
+    // At and after facts.exp (110), the long-lived session must not keep serving.
+    assert_eq!(
+        s.ceiling(at(110), &policy),
+        Err(Refusal::EdgeTokenExpired {
+            expired_at: at(30),
+            failed_check: Some(CheckFailure::Expired),
+        })
+    );
+    assert_eq!(
+        s.ceiling(at(120), &policy),
+        Err(Refusal::EdgeTokenExpired {
+            expired_at: at(30),
+            failed_check: Some(CheckFailure::Expired),
+        })
+    );
+}
+
+#[test]
+fn ntg_swarm_007_token_generation_invalidates_stale_introspection_replies() {
+    let policy = polled();
+    let mut s = session(Duration::from_secs(30));
+    s.start_tree(txn(1), T0, &policy).unwrap();
+    let gen1 = s.token_generation();
+    assert_eq!(gen1, 1);
+
+    // Gen 1 gets an active check at t=10.
+    s.record_for_generation(gen1, Answer::Active { exp: None }, at(10));
+    assert_eq!(s.next_check(&policy), Some(at(70)));
+
+    // User rotates edge token at t=20 (exp=500, jti="jti-2").
+    s.present_edge_token_claims(at(500), Some("sid-1"), Some("jti-2"))
+        .unwrap();
+    let gen2 = s.token_generation();
+    assert_eq!(gen2, 2);
+    // Rotation makes next_check immediately due and stops gen1's proof from carrying gen2.
+    assert!(s.next_check(&policy).is_some_and(|due| due <= at(20)));
+    assert_eq!(
+        s.ceiling(at(20), &policy),
+        Ok(Ceiling::Until {
+            at: at(500),
+            basis: Basis::EdgeToken
+        })
+    );
+
+    // A late Inactive reply for gen1 must NOT kill gen2.
+    assert_eq!(
+        s.record_for_generation(gen1, Answer::Inactive, at(21)),
+        Effect::None
+    );
+    assert!(!s.is_ended());
+    assert!(!s.live_trees().is_empty());
+
+    // Now gen2 actually becomes Inactive; a late Active reply for gen1 cannot revive it.
+    assert_eq!(
+        s.record_for_generation(gen2, Answer::Inactive, at(22)),
+        Effect::EndTrees(vec![txn(1)])
+    );
+    assert!(s.is_ended());
+    assert_eq!(
+        s.record_for_generation(gen1, Answer::Active { exp: Some(at(900)) }, at(23)),
+        Effect::None
+    );
+    assert!(s.is_ended());
+
+    // Conflicting sid on rotation is rejected cleanly without mutating generation.
+    let mut s2 = session(Duration::from_secs(300));
+    s2.present_edge_token_claims(at(400), Some("sid-a"), Some("j-a"))
+        .unwrap();
+    assert!(
+        s2.present_edge_token_claims(at(500), Some("sid-b"), Some("j-b"))
+            .is_err()
+    );
+    assert_eq!(s2.token_generation(), 2);
+    assert_eq!(s2.identity().expect.sid(), Some("sid-a"));
+    assert_eq!(s2.identity().expect.jti(), Some("j-a"));
 }

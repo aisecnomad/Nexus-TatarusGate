@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tatarus_core::{KeyId, Namespace, ResourceUri, ScopeName, Sha256Digest, UnixMillis};
+use tatarus_crypto::pinned::IssuerKey;
+use tatarus_crypto::rsa::RsaPublicKey;
 use tatarus_crypto::sig::{PublicKey, SignatureAlgorithm};
 
 /// Maximum compact credential size accepted at the federation boundary (16 KiB).
@@ -10,6 +12,10 @@ pub const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 
 /// Maximum accepted federated credential lifetime (1 hour, 3600 s).
 pub const MAX_FEDERATED_LIFETIME_SECS: i64 = 3600;
+
+/// Default maximum number of active `jti` / credential digests retained in an
+/// adapter's bounded replay guard.
+pub const MAX_REPLAY_ENTRIES: usize = 16_384;
 
 /// Supported federation providers (`RMP-032`, `RMP-034`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,10 +42,20 @@ pub enum AuthFlow {
     ThreeLegged,
 }
 
+#[derive(Debug, Clone)]
+enum PinnedKeyEntry {
+    EcOrEd(PublicKey),
+    Rs256(RsaPublicKey),
+}
+
 /// Pinned public keys for one federation provider, keyed by exact `kid`.
 #[derive(Debug, Clone, Default)]
 pub struct PinnedKeySet {
-    keys: BTreeMap<String, PublicKey>,
+    keys: BTreeMap<String, PinnedKeyEntry>,
+}
+
+fn valid_kid(kid: &str) -> bool {
+    !kid.is_empty() && kid.len() <= 128 && !kid.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 impl PinnedKeySet {
@@ -49,30 +65,84 @@ impl PinnedKeySet {
         Self::default()
     }
 
-    /// Inserts a pinned public key under `kid`.
+    /// Inserts a pinned `ES256` or `Ed25519` public key under `kid`.
     ///
     /// # Errors
-    /// Refuses empty `kid` values or unsupported algorithms (only `ES256` and `Ed25519` are accepted).
+    /// Refuses empty, oversized, or whitespace/control-bearing `kid` values.
     pub fn insert(
         &mut self,
         kid: impl Into<String>,
         key: PublicKey,
     ) -> Result<(), FederationError> {
         let kid = kid.into();
-        if kid.is_empty() || kid.len() > 128 {
+        if !valid_kid(&kid) {
             return Err(FederationError::MalformedCredential);
         }
         match key.algorithm() {
             SignatureAlgorithm::Es256 | SignatureAlgorithm::Ed25519 => {}
         }
-        self.keys.insert(kid, key);
+        self.keys.insert(kid, PinnedKeyEntry::EcOrEd(key));
         Ok(())
     }
 
-    /// Looks up a pinned key by exact `kid`.
+    /// Inserts a pinned `RS256` public key under `kid` (standard OIDC IdPs such as
+    /// Microsoft Entra ID, Okta, and Keycloak).
+    ///
+    /// # Errors
+    /// Refuses empty, oversized, or whitespace/control-bearing `kid` values.
+    pub fn insert_rsa(
+        &mut self,
+        kid: impl Into<String>,
+        key: RsaPublicKey,
+    ) -> Result<(), FederationError> {
+        let kid = kid.into();
+        if !valid_kid(&kid) {
+            return Err(FederationError::MalformedCredential);
+        }
+        self.keys.insert(kid, PinnedKeyEntry::Rs256(key));
+        Ok(())
+    }
+
+    /// Inserts a validated [`IssuerKey`] (`RS256` or `ES256`) under `kid`.
+    ///
+    /// # Errors
+    /// Refuses invalid `kid` values or non-admissible keys.
+    pub fn insert_issuer_key(
+        &mut self,
+        kid: impl Into<String>,
+        key: IssuerKey,
+    ) -> Result<(), FederationError> {
+        if !key.is_admissible() {
+            return Err(FederationError::UnsupportedAlgorithm);
+        }
+        match key {
+            IssuerKey::Rs256(rsa) => self.insert_rsa(kid, rsa),
+            IssuerKey::Es256(ec) => self.insert(kid, ec),
+        }
+    }
+
+    /// Looks up a pinned `ES256`/`Ed25519` public key by exact `kid`.
     #[must_use]
     pub fn get(&self, kid: &str) -> Option<&PublicKey> {
-        self.keys.get(kid)
+        match self.keys.get(kid) {
+            Some(PinnedKeyEntry::EcOrEd(key)) => Some(key),
+            Some(PinnedKeyEntry::Rs256(_)) | None => None,
+        }
+    }
+
+    /// Looks up a pinned `RS256` public key by exact `kid`.
+    #[must_use]
+    pub fn get_rsa(&self, kid: &str) -> Option<&RsaPublicKey> {
+        match self.keys.get(kid) {
+            Some(PinnedKeyEntry::Rs256(key)) => Some(key),
+            Some(PinnedKeyEntry::EcOrEd(_)) | None => None,
+        }
+    }
+
+    /// Whether any pinned key (`ES256`, `Ed25519`, or `RS256`) is registered under `kid`.
+    #[must_use]
+    pub fn contains_kid(&self, kid: &str) -> bool {
+        self.keys.contains_key(kid)
     }
 
     /// Number of pinned keys.
@@ -144,13 +214,16 @@ pub enum FederationError {
     /// Cryptographic signature verification failed.
     #[error("federated credential signature verification failed")]
     InvalidSignature,
+    /// JWS `typ` header is missing, disallowed, or mismatches the provider profile.
+    #[error("unexpected or missing token type")]
+    InvalidTokenType,
     /// `iss` does not exactly match the configured pinned issuer.
     #[error("issuer mismatch")]
     IssuerMismatch,
-    /// `aud` does not match the configured audience.
+    /// `aud` does not match the configured audience allowlist.
     #[error("audience mismatch")]
     AudienceMismatch,
-    /// Tenant / AWS account / GCP project / role allowlist mismatch.
+    /// Tenant / AWS account / GCP project / role / client allowlist mismatch.
     #[error("tenant or account scope mismatch")]
     TenantMismatch,
     /// Credential does not match the expected two-legged or three-legged flow.
@@ -162,4 +235,13 @@ pub enum FederationError {
     /// Credential is expired, not yet valid, or exceeds the maximum accepted lifetime.
     #[error("federated credential is outside its validity window")]
     TimeWindow,
+    /// Credential `jti` or signed input was already accepted within its validity window.
+    #[error("federated credential replay detected")]
+    ReplayDetected,
+    /// Replay guard capacity is saturated with unexpired tokens (fail closed).
+    #[error("federation replay guard capacity exceeded")]
+    ReplayStoreFull,
+    /// An adapter is already registered for this `(tenant, provider)` pair.
+    #[error("federation adapter already registered for this tenant and provider")]
+    DuplicateRegistration,
 }

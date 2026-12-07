@@ -25,6 +25,21 @@ pub struct StoreUnavailable;
 /// store: about 140 requests a second, sustained, for one client key.
 pub const DEFAULT_PROOFS_PER_KEY: usize = 10_000;
 
+/// The default number of live held sessions one key may hold in the in-memory
+/// session store, preventing a single key from exhausting global capacity.
+pub const DEFAULT_SESSIONS_PER_KEY: usize = 10_000;
+
+/// Why a batch session hold could not be validated or recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SessionHoldError {
+    /// The key already holds as many live sessions as the store allows one key.
+    #[error("the key holds the most live sessions the edge store allows")]
+    OverQuota,
+    /// The session store cannot answer or is globally full of live holds.
+    #[error("the edge's session store cannot answer")]
+    Unavailable,
+}
+
 /// A proof to record: the key that made it, its `jti`, and the span of
 /// clock time in which a gate could accept it.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +77,21 @@ pub enum ProofUse {
 
 /// Remembers DPoP proofs until their window closes.
 pub trait ProofReplayStore: Send + Sync {
+    /// Non-mutating pre-check of `proof` before mutating or validating
+    /// downstream session state. Default implementations return
+    /// [`ProofUse::First`] and enforce checks in [`ProofReplayStore::use_proof`].
+    ///
+    /// # Errors
+    /// [`StoreUnavailable`] when the store cannot answer or is full of live
+    /// proofs.
+    fn check_proof(
+        &self,
+        _proof: &SeenProof<'_>,
+        _now: UnixMillis,
+    ) -> Result<ProofUse, StoreUnavailable> {
+        Ok(ProofUse::First)
+    }
+
     /// Records `proof` and says whether it was new. Must be atomic: two
     /// concurrent uses of one proof get one [`ProofUse::First`].
     ///
@@ -73,6 +103,11 @@ pub trait ProofReplayStore: Send + Sync {
         proof: &SeenProof<'_>,
         now: UnixMillis,
     ) -> Result<ProofUse, StoreUnavailable>;
+
+    /// Rolls back a proof just recorded by [`ProofReplayStore::use_proof`] if a
+    /// subsequent atomic session hold fails concurrently, so a transient `503`
+    /// or `429` does not burn the client's valid proof.
+    fn release_proof(&self, _proof: &SeenProof<'_>, _now: UnixMillis) {}
 }
 
 /// The sessions that have presented a DPoP proof, which may not fall back
@@ -95,6 +130,45 @@ pub trait DpopSessions: Send + Sync {
     /// # Errors
     /// [`StoreUnavailable`] when the store cannot answer.
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable>;
+
+    /// Non-mutating validation that `sessions` can be held atomically for
+    /// `key` at `now`, checked before mutating the proof replay store.
+    ///
+    /// # Errors
+    /// [`SessionHoldError`] when the store cannot answer, is full, or `key`
+    /// has exhausted its per-key quota.
+    fn validate_sessions_hold(
+        &self,
+        _key: &KeyId,
+        sessions: &[SessionId],
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        for session in sessions {
+            self.is_held(session, now)
+                .map_err(|_| SessionHoldError::Unavailable)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically holds every session in `sessions` for `key` until at least
+    /// `until`. Either all sessions are held or none are modified.
+    ///
+    /// # Errors
+    /// [`SessionHoldError`] when the store cannot answer, is full, or `key`
+    /// exceeds its per-key quota.
+    fn hold_sessions(
+        &self,
+        _key: &KeyId,
+        sessions: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        for session in sessions {
+            self.hold(session, until, now)
+                .map_err(|_| SessionHoldError::Unavailable)?;
+        }
+        Ok(())
+    }
 }
 
 /// A session at the edge: the identity provider's session if the token names
@@ -141,6 +215,14 @@ impl fmt::Debug for SessionId {
 }
 
 impl<T: ProofReplayStore + ?Sized> ProofReplayStore for &T {
+    fn check_proof(
+        &self,
+        proof: &SeenProof<'_>,
+        now: UnixMillis,
+    ) -> Result<ProofUse, StoreUnavailable> {
+        (**self).check_proof(proof, now)
+    }
+
     fn use_proof(
         &self,
         proof: &SeenProof<'_>,
@@ -148,15 +230,31 @@ impl<T: ProofReplayStore + ?Sized> ProofReplayStore for &T {
     ) -> Result<ProofUse, StoreUnavailable> {
         (**self).use_proof(proof, now)
     }
+
+    fn release_proof(&self, proof: &SeenProof<'_>, now: UnixMillis) {
+        (**self).release_proof(proof, now);
+    }
 }
 
 impl<T: ProofReplayStore + ?Sized> ProofReplayStore for Arc<T> {
+    fn check_proof(
+        &self,
+        proof: &SeenProof<'_>,
+        now: UnixMillis,
+    ) -> Result<ProofUse, StoreUnavailable> {
+        (**self).check_proof(proof, now)
+    }
+
     fn use_proof(
         &self,
         proof: &SeenProof<'_>,
         now: UnixMillis,
     ) -> Result<ProofUse, StoreUnavailable> {
         (**self).use_proof(proof, now)
+    }
+
+    fn release_proof(&self, proof: &SeenProof<'_>, now: UnixMillis) {
+        (**self).release_proof(proof, now);
     }
 }
 
@@ -173,6 +271,25 @@ impl<T: DpopSessions + ?Sized> DpopSessions for &T {
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable> {
         (**self).is_held(session, now)
     }
+
+    fn validate_sessions_hold(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        (**self).validate_sessions_hold(key, sessions, now)
+    }
+
+    fn hold_sessions(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        (**self).hold_sessions(key, sessions, until, now)
+    }
 }
 
 impl<T: DpopSessions + ?Sized> DpopSessions for Arc<T> {
@@ -187,6 +304,25 @@ impl<T: DpopSessions + ?Sized> DpopSessions for Arc<T> {
 
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable> {
         (**self).is_held(session, now)
+    }
+
+    fn validate_sessions_hold(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        (**self).validate_sessions_hold(key, sessions, now)
+    }
+
+    fn hold_sessions(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        (**self).hold_sessions(key, sessions, until, now)
     }
 }
 
@@ -284,7 +420,51 @@ impl fmt::Debug for MemoryProofReplay {
     }
 }
 
+fn proof_digests(proof: &SeenProof<'_>) -> (Sha256Digest, Sha256Digest) {
+    let key = sha256(&frame_fields(&[
+        b"tatarusgate/edge/dpop-replay/key/v1",
+        proof.key.as_str().as_bytes(),
+    ]));
+    let id = sha256(&frame_fields(&[
+        b"tatarusgate/edge/dpop-replay/v1",
+        proof.key.as_str().as_bytes(),
+        proof.jti.as_bytes(),
+    ]));
+    (key, id)
+}
+
 impl ProofReplayStore for MemoryProofReplay {
+    fn check_proof(
+        &self,
+        proof: &SeenProof<'_>,
+        now: UnixMillis,
+    ) -> Result<ProofUse, StoreUnavailable> {
+        if proof.accepted_from < self.memory_since {
+            return Ok(ProofUse::PredatesMemory);
+        }
+        let (key, id) = proof_digests(proof);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.seen.get(&id) {
+            Some((until, _)) if *until >= now => return Ok(ProofUse::Replayed),
+            Some(_) => return Ok(ProofUse::First),
+            None => {}
+        }
+        if self.per_key == 0 {
+            return Ok(ProofUse::OverQuota);
+        }
+        let held = |state: &ReplayState| state.per_key.get(&key).copied().unwrap_or(0);
+        if state.seen.len() >= self.capacity || held(&state) >= self.per_key {
+            state.sweep(now);
+        }
+        if held(&state) >= self.per_key {
+            return Ok(ProofUse::OverQuota);
+        }
+        if state.seen.len() >= self.capacity {
+            return Err(StoreUnavailable);
+        }
+        Ok(ProofUse::First)
+    }
+
     fn use_proof(
         &self,
         proof: &SeenProof<'_>,
@@ -293,15 +473,7 @@ impl ProofReplayStore for MemoryProofReplay {
         if proof.accepted_from < self.memory_since {
             return Ok(ProofUse::PredatesMemory);
         }
-        let key = sha256(&frame_fields(&[
-            b"tatarusgate/edge/dpop-replay/key/v1",
-            proof.key.as_str().as_bytes(),
-        ]));
-        let id = sha256(&frame_fields(&[
-            b"tatarusgate/edge/dpop-replay/v1",
-            proof.key.as_str().as_bytes(),
-            proof.jti.as_bytes(),
-        ]));
+        let (key, id) = proof_digests(proof);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.seen.get(&id) {
             Some((until, _)) if *until >= now => return Ok(ProofUse::Replayed),
@@ -311,6 +483,9 @@ impl ProofReplayStore for MemoryProofReplay {
                 return Ok(ProofUse::First);
             }
             None => {}
+        }
+        if self.per_key == 0 {
+            return Ok(ProofUse::OverQuota);
         }
         let held = |state: &ReplayState| state.per_key.get(&key).copied().unwrap_or(0);
         if state.seen.len() >= self.capacity || held(&state) >= self.per_key {
@@ -329,31 +504,227 @@ impl ProofReplayStore for MemoryProofReplay {
         *count = count.saturating_add(1);
         Ok(ProofUse::First)
     }
+
+    fn release_proof(&self, proof: &SeenProof<'_>, _now: UnixMillis) {
+        let (_key, id) = proof_digests(proof);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, owner)) = state.seen.remove(&id)
+            && let Some(count) = state.per_key.get_mut(&owner)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.per_key.remove(&owner);
+            }
+        }
+    }
 }
 
-/// Session holds in memory, bounded.
+/// Session holds in memory, bounded globally and per key, with throttled
+/// expired-entry sweeps.
 pub struct MemoryDpopSessions {
-    held: Mutex<HashMap<SessionId, UnixMillis>>,
+    state: Mutex<SessionsState>,
     capacity: usize,
+    per_key: usize,
+}
+
+#[derive(Default)]
+struct SessionsState {
+    held: HashMap<SessionId, (UnixMillis, Option<Sha256Digest>)>,
+    per_key: HashMap<Sha256Digest, usize>,
+    unkeyed_count: usize,
+    last_sweep: Option<UnixMillis>,
+}
+
+fn session_key_digest(key: &KeyId) -> Sha256Digest {
+    sha256(&frame_fields(&[
+        b"tatarusgate/edge/dpop-sessions/key/v1",
+        key.as_str().as_bytes(),
+    ]))
+}
+
+fn dedup_sessions(sessions: &[SessionId]) -> Vec<SessionId> {
+    let mut unique = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if !unique.contains(session) {
+            unique.push(*session);
+        }
+    }
+    unique
+}
+
+impl SessionsState {
+    fn sweep(&mut self, now: UnixMillis) {
+        if self
+            .last_sweep
+            .is_some_and(|last| now < last.plus(SWEEP_INTERVAL))
+        {
+            return;
+        }
+        self.last_sweep = Some(now);
+        let per_key = &mut self.per_key;
+        let unkeyed_count = &mut self.unkeyed_count;
+        self.held.retain(|_, (until, owner)| {
+            let live = *until >= now;
+            if !live {
+                match owner {
+                    Some(key) => {
+                        if let Some(count) = per_key.get_mut(key) {
+                            *count = count.saturating_sub(1);
+                        }
+                    }
+                    None => {
+                        *unkeyed_count = unkeyed_count.saturating_sub(1);
+                    }
+                }
+            }
+            live
+        });
+        per_key.retain(|_, count| *count > 0);
+    }
+
+    fn decrement_owner(&mut self, owner: Option<Sha256Digest>) {
+        match owner {
+            Some(key) => {
+                if let Some(count) = self.per_key.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.per_key.remove(&key);
+                    }
+                }
+            }
+            None => {
+                self.unkeyed_count = self.unkeyed_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn increment_owner(&mut self, owner: Option<Sha256Digest>) {
+        match owner {
+            Some(key) => {
+                let count = self.per_key.entry(key).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            None => {
+                self.unkeyed_count = self.unkeyed_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn needed_slots(
+        &self,
+        owner: Option<Sha256Digest>,
+        unique: &[SessionId],
+        now: UnixMillis,
+    ) -> (usize, usize) {
+        let mut needed_global = 0_usize;
+        let mut needed_owner = 0_usize;
+        for session in unique {
+            match self.held.get(session) {
+                None => {
+                    needed_global = needed_global.saturating_add(1);
+                    if owner.is_some() {
+                        needed_owner = needed_owner.saturating_add(1);
+                    }
+                }
+                Some((existing_until, old_owner)) => {
+                    if *existing_until < now && owner.is_some() && *old_owner != owner {
+                        needed_owner = needed_owner.saturating_add(1);
+                    }
+                }
+            }
+        }
+        (needed_global, needed_owner)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_holds(
+        &mut self,
+        owner: Option<Sha256Digest>,
+        unique: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+        capacity: usize,
+        per_key: usize,
+        mutate: bool,
+    ) -> Result<(), SessionHoldError> {
+        if owner.is_some() && per_key == 0 {
+            return Err(SessionHoldError::OverQuota);
+        }
+        let (mut needed_global, mut needed_owner) = self.needed_slots(owner, unique, now);
+        let mut current_owner = owner
+            .as_ref()
+            .map_or(0, |key| self.per_key.get(key).copied().unwrap_or(0));
+        let over_quota = owner.is_some() && current_owner.saturating_add(needed_owner) > per_key;
+        let over_capacity = self.held.len().saturating_add(needed_global) > capacity;
+        if over_quota || over_capacity {
+            self.sweep(now);
+            (needed_global, needed_owner) = self.needed_slots(owner, unique, now);
+            current_owner = owner
+                .as_ref()
+                .map_or(0, |key| self.per_key.get(key).copied().unwrap_or(0));
+            if owner.is_some() && current_owner.saturating_add(needed_owner) > per_key {
+                return Err(SessionHoldError::OverQuota);
+            }
+            if self.held.len().saturating_add(needed_global) > capacity {
+                return Err(SessionHoldError::Unavailable);
+            }
+        }
+        if !mutate {
+            return Ok(());
+        }
+        for session in unique {
+            match self.held.get_mut(session) {
+                Some((existing_until, _)) if *existing_until >= now => {
+                    // A live hold only ever lengthens.
+                    *existing_until = (*existing_until).max(until);
+                }
+                Some((existing_until, old_owner)) => {
+                    let prev = *old_owner;
+                    *existing_until = until;
+                    *old_owner = owner;
+                    if prev != owner {
+                        self.decrement_owner(prev);
+                        self.increment_owner(owner);
+                    }
+                }
+                None => {
+                    self.held.insert(*session, (until, owner));
+                    self.increment_owner(owner);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl MemoryDpopSessions {
-    /// A store that holds at most `capacity` live sessions.
+    /// A store that holds at most `capacity` live sessions, and at most
+    /// [`DEFAULT_SESSIONS_PER_KEY`] attributed to any one key.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
-            held: Mutex::new(HashMap::new()),
+            state: Mutex::new(SessionsState::default()),
             capacity,
+            per_key: DEFAULT_SESSIONS_PER_KEY,
         }
+    }
+
+    /// The same store with at most `per_key` live held sessions attributed
+    /// to any one key.
+    #[must_use]
+    pub fn with_per_key_limit(mut self, per_key: usize) -> Self {
+        self.per_key = per_key;
+        self
     }
 
     /// How many sessions are held, expired ones included until the next
     /// sweep.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.held
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .held
             .len()
     }
 
@@ -386,29 +757,61 @@ impl DpopSessions for MemoryDpopSessions {
         until: UnixMillis,
         now: UnixMillis,
     ) -> Result<(), StoreUnavailable> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = held.get_mut(session) {
-            // A hold only ever lengthens.
-            *existing = (*existing).max(until);
-            return Ok(());
-        }
-        if held.len() >= self.capacity {
-            held.retain(|_, held_until| *held_until >= now);
-            if held.len() >= self.capacity {
-                return Err(StoreUnavailable);
-            }
-        }
-        held.insert(*session, until);
-        Ok(())
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .apply_holds(
+                None,
+                &[*session],
+                until,
+                now,
+                self.capacity,
+                self.per_key,
+                true,
+            )
+            .map_err(|_| StoreUnavailable)
     }
 
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable> {
         Ok(self
-            .held
+            .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .held
             .get(session)
-            .is_some_and(|until| *until >= now))
+            .is_some_and(|(until, _)| *until >= now))
+    }
+
+    fn validate_sessions_hold(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        let unique = dedup_sessions(sessions);
+        let owner = Some(session_key_digest(key));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.apply_holds(owner, &unique, now, now, self.capacity, self.per_key, false)
+    }
+
+    fn hold_sessions(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        let unique = dedup_sessions(sessions);
+        let owner = Some(session_key_digest(key));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.apply_holds(
+            owner,
+            &unique,
+            until,
+            now,
+            self.capacity,
+            self.per_key,
+            true,
+        )
     }
 }
 
@@ -628,5 +1031,66 @@ mod tests {
             format!("{:?}", SessionId::of_sid("iss", "secret")),
             "SessionId(..)"
         );
+    }
+
+    #[test]
+    fn a_full_session_store_sweeps_at_most_once_a_second() {
+        let sessions = MemoryDpopSessions::new(1);
+        let first = SessionId::of_sid("iss", "first");
+        let next = SessionId::of_sid("iss", "next");
+        let ms = UnixMillis;
+        assert_eq!(sessions.hold(&first, ms(5_200), ms(0)), Ok(()));
+        // At 5.0 s the entry is still live; sweep runs and sets last_sweep = 5.0 s.
+        assert_eq!(
+            sessions.hold(&next, ms(60_000), ms(5_000)),
+            Err(StoreUnavailable)
+        );
+        // At 5.5 s the entry expired, but SWEEP_INTERVAL (1 s) throttles the sweep.
+        assert_eq!(
+            sessions.hold(&next, ms(60_000), ms(5_500)),
+            Err(StoreUnavailable)
+        );
+        // At 6.0 s the sweep runs and makes room.
+        assert_eq!(sessions.hold(&next, ms(60_000), ms(6_000)), Ok(()));
+        assert_eq!(sessions.len(), 1);
+    }
+
+    #[test]
+    fn one_key_cannot_exhaust_session_holds_and_batch_holds_are_atomic() {
+        let sessions = MemoryDpopSessions::new(100).with_per_key_limit(2);
+        let (a, b) = (key(1), key(2));
+        let s1 = SessionId::of_sid("iss", "s1");
+        let s2 = SessionId::of_sid("iss", "s2");
+        let s3 = SessionId::of_sid("iss", "s3");
+        let s4 = SessionId::of_sid("iss", "s4");
+
+        // Key A holds 1 session.
+        assert_eq!(sessions.hold_sessions(&a, &[s1], at(100), at(0)), Ok(()));
+        // Batch of 2 more for Key A exceeds per-key limit (1 + 2 > 2); neither s2 nor s3 may land.
+        assert_eq!(
+            sessions.hold_sessions(&a, &[s2, s3], at(100), at(0)),
+            Err(SessionHoldError::OverQuota)
+        );
+        assert_eq!(sessions.is_held(&s2, at(0)), Ok(false));
+        assert_eq!(sessions.is_held(&s3, at(0)), Ok(false));
+
+        // Key B is completely unaffected by Key A's quota exhaustion.
+        assert_eq!(
+            sessions.hold_sessions(&b, &[s2, s3], at(100), at(0)),
+            Ok(())
+        );
+        assert_eq!(sessions.is_held(&s2, at(0)), Ok(true));
+        assert_eq!(sessions.is_held(&s3, at(0)), Ok(true));
+
+        // Global capacity exhaustion is also atomic across a 2-session batch.
+        let tight = MemoryDpopSessions::new(2);
+        assert_eq!(tight.hold_sessions(&a, &[s1], at(100), at(0)), Ok(()));
+        assert_eq!(
+            tight.hold_sessions(&b, &[s3, s4], at(100), at(0)),
+            Err(SessionHoldError::Unavailable)
+        );
+        assert_eq!(tight.is_held(&s3, at(0)), Ok(false));
+        assert_eq!(tight.is_held(&s4, at(0)), Ok(false));
+        assert_eq!(tight.len(), 1);
     }
 }

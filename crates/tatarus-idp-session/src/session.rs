@@ -7,7 +7,7 @@ use std::fmt;
 use tatarus_core::{Namespace, Txn, UnixMillis, UserHandle};
 use tatarus_idp_events::IssuerName;
 
-use crate::introspection::{Answer, CheckFailure, Expectation};
+use crate::introspection::{Answer, CheckFailure, Expectation, ExpectationError};
 use crate::policy::SessionPolicy;
 
 /// The most live trees one session may hold. A tree lives 15 minutes by
@@ -73,12 +73,17 @@ pub struct SessionIdentity {
 enum Liveness {
     /// No check has been recorded.
     Unchecked,
-    /// The last check answered `active` at this time.
-    Alive { at: UnixMillis },
-    /// The last check, at this time, proved nothing.
+    /// The last check answered `active` at this time for `generation`.
+    Alive {
+        at: UnixMillis,
+        exp: Option<UnixMillis>,
+        generation: u64,
+    },
+    /// The last check, at this time, proved nothing for `generation`.
     Unconfirmed {
         at: UnixMillis,
         failure: CheckFailure,
+        generation: u64,
     },
     /// The provider said the session was over at this time. Final.
     Ended { at: UnixMillis },
@@ -104,7 +109,7 @@ pub enum Ceiling {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Basis {
     /// An `active` answer at this time, good for one interval plus the
-    /// check timeout.
+    /// check timeout (clamped by any `exp` reported by the provider).
     SessionCheck {
         /// When the answer came.
         at: UnixMillis,
@@ -155,6 +160,7 @@ pub struct Session {
     identity: SessionIdentity,
     started_at: UnixMillis,
     edge_token_expires: UnixMillis,
+    token_generation: u64,
     live: BTreeSet<Txn>,
     liveness: Liveness,
     to_end: Vec<Txn>,
@@ -169,6 +175,7 @@ impl Session {
             identity,
             started_at: now,
             edge_token_expires,
+            token_generation: 1,
             live: BTreeSet::new(),
             liveness: Liveness::Unchecked,
             to_end: Vec::new(),
@@ -179,6 +186,13 @@ impl Session {
     #[must_use]
     pub fn identity(&self) -> &SessionIdentity {
         &self.identity
+    }
+
+    /// The monotonic generation of the currently active edge token.
+    /// Incremented whenever a newer access token is presented at the edge.
+    #[must_use]
+    pub fn token_generation(&self) -> u64 {
+        self.token_generation
     }
 
     /// The session's live trees.
@@ -195,11 +209,38 @@ impl Session {
 
     /// The session presented another access token at the edge. The expiry
     /// rule uses the last token presented, as the specification words it,
-    /// not the latest-expiring one. Nothing revives an ended session.
+    /// not the latest-expiring one. Advances [`Session::token_generation`]
+    /// so older tokens and in-flight introspection replies for them are
+    /// invalidated. Nothing revives an ended session.
     pub fn present_edge_token(&mut self, expires: UnixMillis) {
         if !self.is_ended() {
             self.edge_token_expires = expires;
+            self.token_generation = self.token_generation.saturating_add(1);
+            self.identity.expect.clear_jti();
         }
+    }
+
+    /// Like [`Session::present_edge_token`], additionally updating the
+    /// expected `sid` and `jti` for introspection correlation.
+    ///
+    /// # Errors
+    /// [`ExpectationError`] if `sid` or `jti` is invalid, or if `sid` differs
+    /// from an already-bound `sid` on this session.
+    pub fn present_edge_token_claims(
+        &mut self,
+        expires: UnixMillis,
+        sid: Option<&str>,
+        jti: Option<&str>,
+    ) -> Result<(), ExpectationError> {
+        if self.is_ended() {
+            let mut probe = self.identity.expect.clone();
+            probe.update_token_claims(sid, jti)?;
+            return Ok(());
+        }
+        self.identity.expect.update_token_claims(sid, jti)?;
+        self.edge_token_expires = expires;
+        self.token_generation = self.token_generation.saturating_add(1);
+        Ok(())
     }
 
     /// How far a tree of the session may be renewed or started at `now`.
@@ -216,8 +257,13 @@ impl Session {
             // rule only "where the IdP offers neither".
             _ if !signals.polls() && signals.pushes() => return Ok(Ceiling::Unbounded),
             _ if !signals.polls() => None,
-            Liveness::Alive { at } => {
-                let horizon = at.plus(policy.proof_lifetime());
+            Liveness::Alive {
+                at,
+                exp,
+                generation,
+            } if generation == self.token_generation => {
+                let proof_horizon = at.plus(policy.proof_lifetime());
+                let horizon = exp.map_or(proof_horizon, |exp| proof_horizon.min(exp));
                 // Strictly before: at the horizon itself the proof has run
                 // out, and a ceiling equal to now would allow nothing.
                 if now < horizon {
@@ -233,10 +279,18 @@ impl Session {
                         }
                     });
                 }
-                Some(CheckFailure::Overdue)
+                if exp.is_some_and(|exp| now >= exp && exp < proof_horizon) {
+                    Some(CheckFailure::Expired)
+                } else {
+                    Some(CheckFailure::Overdue)
+                }
             }
-            Liveness::Unconfirmed { failure, .. } => Some(failure),
-            Liveness::Unchecked => None,
+            Liveness::Unconfirmed {
+                failure,
+                generation,
+                ..
+            } if generation == self.token_generation => Some(failure),
+            Liveness::Alive { .. } | Liveness::Unconfirmed { .. } | Liveness::Unchecked => None,
         };
         if now < self.edge_token_expires {
             Ok(Ceiling::Until {
@@ -285,29 +339,58 @@ impl Session {
         match self.liveness {
             Liveness::Ended { .. } => None,
             Liveness::Unchecked => Some(self.started_at),
-            Liveness::Alive { at } | Liveness::Unconfirmed { at, .. } => {
-                Some(at.plus(policy.check_interval()))
+            Liveness::Alive { at, generation, .. }
+            | Liveness::Unconfirmed { at, generation, .. } => {
+                if generation == self.token_generation {
+                    Some(at.plus(policy.check_interval()))
+                } else {
+                    Some(self.started_at)
+                }
             }
         }
     }
 
-    /// Records the answer of a check made at `now`.
+    /// Records the answer of a check made at `now` for the current token
+    /// generation.
     ///
     /// An `active` answer is a proof of life; a failed check moves the
     /// session under the expiry rule at once; an `inactive` answer ends the
     /// session for good and asks the caller to end its live trees. An answer
     /// that arrives after the session ended changes nothing.
     pub fn record(&mut self, answer: Answer, now: UnixMillis) -> Effect {
-        if self.is_ended() {
+        self.record_for_generation(self.token_generation, answer, now)
+    }
+
+    /// Records the answer of a check made at `now` for `generation`.
+    ///
+    /// If `generation` does not match [`Session::token_generation`] (because a
+    /// newer edge token was presented while the check was in flight), or if
+    /// the session has already ended, the stale answer is ignored and
+    /// [`Effect::None`] is returned.
+    pub fn record_for_generation(
+        &mut self,
+        generation: u64,
+        answer: Answer,
+        now: UnixMillis,
+    ) -> Effect {
+        if self.is_ended() || generation != self.token_generation {
             return Effect::None;
         }
         match answer {
-            Answer::Active => {
-                self.liveness = Liveness::Alive { at: now };
+            Answer::Active { exp } => {
+                self.liveness = Liveness::Alive {
+                    at: now,
+                    exp,
+                    generation,
+                };
                 Effect::None
             }
             Answer::Failed(failure) => {
-                self.liveness = Liveness::Unconfirmed { at: now, failure };
+                self.liveness = Liveness::Unconfirmed {
+                    at: now,
+                    failure,
+                    generation,
+                };
                 Effect::None
             }
             Answer::Inactive => {

@@ -4,13 +4,14 @@
 //! record-present gating (`ARCH-183`, `LIFE-051`), and the conjunction of user
 //! relationship AND task-scope membership (`POL-010`, `POL-129`).
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use tatarus_core::{Effect, Reason, Subject, UnixMillis};
+use tatarus_core::{Effect, Namespace, Reason, Subject, UnixMillis};
 use thiserror::Error;
 
-use crate::types::{RecordRef, Relation, TaskId, TaskScope};
+use crate::types::{RecordRef, Relation, StoreId, TaskId, TaskScope};
 
 /// Fixed deadline for every OpenFGA relationship-store query (`DEP-126`): 50 ms.
 pub const RELATIONSHIP_DEADLINE: Duration = Duration::from_millis(50);
@@ -30,6 +31,10 @@ pub const DEFAULT_RETRY_AFTER_SECS: u32 = 5;
 /// Input to a Gate 5 relationship and task-scope check (`LIFE-051`, `POL-010`, `POL-129`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationshipQuery<'a> {
+    /// Tenant namespace owning this authorization request (isolates cache keys).
+    pub tenant: &'a Namespace,
+    /// OpenFGA store identifier owning this authorization tuple store (isolates cache keys).
+    pub store_id: &'a StoreId,
     /// Whether the active route requires a relationship check (`ARCH-183`).
     pub route_requires_check: bool,
     /// Authenticated user or service subject.
@@ -122,7 +127,10 @@ pub struct RelationshipOutage {
 pub enum RelationshipOutcome {
     /// Route does not require a check or call named no record (`ARCH-183`, `LIFE-051`):
     /// zero queries were sent to OpenFGA.
-    Skipped,
+    Skipped {
+        /// Always `false`: no record membership was verified against OpenFGA (`NTG-SWARM-027`).
+        record_in_task_scope: bool,
+    },
     /// Both user-to-record relationship and task-scope membership hold (`POL-129`).
     Allowed {
         /// Value to populate `context.record_in_task_scope` (`POL-130`).
@@ -138,16 +146,41 @@ pub enum RelationshipOutcome {
         reason: Reason,
         /// Specific missing condition (`POL-129`).
         detail: RelationshipDenyReason,
-        /// Value to populate `context.record_in_task_scope`.
+        /// Always `false` on `Denied` (`TG-AUD-025`): denied records never leak into task scope.
         record_in_task_scope: bool,
     },
     /// OpenFGA down/late and cache cannot be used (`503 DependencyUnavailable` + `Retry-After`).
     Outage(RelationshipOutage),
 }
 
-/// Cache key scoping cached entries strictly to `(subject, relation, record, task_id)`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+impl RelationshipOutcome {
+    /// Returns `true` only when the outcome allowed access to a verified in-scope record.
+    /// Always `false` for `Skipped`, `Denied`, and `Outage`.
+    #[must_use]
+    pub const fn record_in_task_scope(&self) -> bool {
+        match self {
+            Self::Allowed {
+                record_in_task_scope,
+                ..
+            } => *record_in_task_scope,
+            Self::Skipped {
+                record_in_task_scope,
+            }
+            | Self::Denied {
+                record_in_task_scope,
+                ..
+            } => *record_in_task_scope,
+            Self::Outage(_) => false,
+        }
+    }
+}
+
+/// Cache key scoping cached entries strictly to
+/// `(tenant, store_id, subject, relation, record, task_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
+    tenant: Namespace,
+    store_id: StoreId,
     subject: String,
     relation: Relation,
     record: RecordRef,
@@ -161,13 +194,15 @@ struct CacheEntry {
     recorded_at: UnixMillis,
 }
 
-/// Fail-closed OpenFGA relationship adapter with bounded 5-second read-only
+/// Fail-closed OpenFGA relationship adapter with O(1) bounded 5-second read-only
 /// outage cache (`DEP-126..129`, `POL-010`, `POL-129`, `LIFE-051`).
 #[derive(Debug, Clone)]
 pub struct RelationshipAdapter {
     cache_ttl: Duration,
     max_entries: usize,
-    cache: BTreeMap<CacheKey, CacheEntry>,
+    bound_scope: Option<(Namespace, StoreId)>,
+    cache: HashMap<Arc<CacheKey>, CacheEntry>,
+    fifo_order: VecDeque<Arc<CacheKey>>,
 }
 
 impl Default for RelationshipAdapter {
@@ -184,8 +219,19 @@ impl RelationshipAdapter {
         Self {
             cache_ttl: cache_ttl.min(MAX_CACHE_TTL),
             max_entries: max_entries.min(MAX_CACHE_ENTRIES),
-            cache: BTreeMap::new(),
+            bound_scope: None,
+            cache: HashMap::new(),
+            fifo_order: VecDeque::new(),
         }
+    }
+
+    /// Binds this adapter strictly to a single `(tenant, store_id)` pair; any
+    /// query for another tenant or store fails closed with `403 PolicyDenied`
+    /// without querying OpenFGA or touching the cache.
+    #[must_use]
+    pub fn bind_scope(mut self, tenant: Namespace, store_id: StoreId) -> Self {
+        self.bound_scope = Some((tenant, store_id));
+        self
     }
 
     /// Configured cache TTL (never exceeds 5 seconds per `DEP-129`).
@@ -209,30 +255,75 @@ impl RelationshipAdapter {
         store: &mut dyn RelationshipStorePort,
         now: UnixMillis,
     ) -> RelationshipOutcome {
-        // 1. Optional per route (`ARCH-183`) and only when a record is named (`LIFE-051`).
+        // 0. If the adapter is bound to one `(tenant, store_id)`, reject mismatches fail-closed.
+        if let Some((ref bound_tenant, ref bound_store)) = self.bound_scope
+            && (query.tenant != bound_tenant || query.store_id != bound_store)
+        {
+            return RelationshipOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: RelationshipDenyReason::NoRelationshipAndOutsideTaskScope,
+                record_in_task_scope: false,
+            };
+        }
+
+        // 1. Bind `token_task_scope` consistently even on routes/calls that skip OpenFGA
+        //    queries (`NTG-SWARM-027`).
+        if let Some(scope) = query.token_task_scope {
+            if scope.task_id() != query.task_id {
+                return RelationshipOutcome::Denied {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: RelationshipDenyReason::RecordOutsideTaskScope,
+                    record_in_task_scope: false,
+                };
+            }
+            if let Some(record) = query.record
+                && !scope.contains(record)
+            {
+                return RelationshipOutcome::Denied {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: RelationshipDenyReason::RecordOutsideTaskScope,
+                    record_in_task_scope: false,
+                };
+            }
+        }
+
+        // 2. Optional per route (`ARCH-183`) and only when a record is named (`LIFE-051`).
         if !query.route_requires_check {
-            return RelationshipOutcome::Skipped;
+            return RelationshipOutcome::Skipped {
+                record_in_task_scope: false,
+            };
         }
         let Some(record) = query.record else {
-            return RelationshipOutcome::Skipped;
+            return RelationshipOutcome::Skipped {
+                record_in_task_scope: false,
+            };
         };
 
         let key = CacheKey {
+            tenant: query.tenant.clone(),
+            store_id: query.store_id.clone(),
             subject: query.subject.as_str().to_owned(),
             relation: query.relation.clone(),
             record: record.clone(),
             task_id: query.task_id.clone(),
         };
 
-        // 2. Query OpenFGA with strict 50 ms deadline (`DEP-126`).
-        let live_result = match store.check(
+        // 3. Query OpenFGA with strict 50 ms deadline (`DEP-126`), verifying BOTH
+        //    wall-clock elapsed time and store-reported elapsed time (`TG-AUD-096`).
+        let started = Instant::now();
+        let store_reply = store.check(
             query.subject,
             query.relation,
             record,
             query.task_id,
             RELATIONSHIP_DEADLINE,
-        ) {
-            Ok(reply) if reply.elapsed <= RELATIONSHIP_DEADLINE => Ok(reply),
+        );
+        let wall_elapsed = started.elapsed();
+        let live_result = match store_reply {
+            Ok(reply) if reply.elapsed.max(wall_elapsed) <= RELATIONSHIP_DEADLINE => Ok(reply),
             Ok(_) => Err(StoreError::Timeout),
             Err(err) => Err(err),
         };
@@ -259,7 +350,7 @@ impl RelationshipAdapter {
                 )
             }
             Err(store_err) => {
-                // 3. Outage/timeout fallback: ONLY for `Effect::ReadOnly` (`DEP-128`)
+                // 4. Outage/timeout fallback: ONLY for `Effect::ReadOnly` (`DEP-128`)
                 //    AND ONLY while entry age <= 5 s (`DEP-129`) with non-zero TTL.
                 if query.tool_effect == Effect::ReadOnly
                     && !self.cache_ttl.is_zero()
@@ -296,18 +387,18 @@ impl RelationshipAdapter {
         if self.max_entries == 0 {
             return;
         }
-        if self.cache.len() >= self.max_entries && !self.cache.contains_key(&key) {
-            // Evict oldest entry by timestamp (bounded memory).
-            if let Some(oldest_key) = self
-                .cache
-                .iter()
-                .min_by_key(|(_, v)| v.recorded_at)
-                .map(|(k, _)| k.clone())
-            {
-                self.cache.remove(&oldest_key);
-            }
+        if let Some(existing) = self.cache.get_mut(&key) {
+            *existing = entry;
+            return;
         }
-        self.cache.insert(key, entry);
+        if self.cache.len() >= self.max_entries
+            && let Some(oldest_key) = self.fifo_order.pop_front()
+        {
+            self.cache.remove(&oldest_key);
+        }
+        let shared_key = Arc::new(key);
+        self.fifo_order.push_back(Arc::clone(&shared_key));
+        self.cache.insert(shared_key, entry);
     }
 }
 
@@ -345,7 +436,7 @@ fn decide_conjunction(
             http_status: 403,
             reason: Reason::PolicyDenied,
             detail: RelationshipDenyReason::NoUserRelationship,
-            record_in_task_scope: true,
+            record_in_task_scope: false,
         },
         (false, false) => RelationshipOutcome::Denied {
             http_status: 403,

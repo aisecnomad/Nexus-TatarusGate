@@ -321,6 +321,9 @@ pub fn verify_assertion(
     if !constant_time_eq(credential.rp_id.as_bytes(), rp.rp_id.as_bytes()) {
         return Err(AssertionError::CredentialRpIdMismatch);
     }
+    if !approver.credentials.iter().any(|c| c == credential) {
+        return Err(AssertionError::UnknownCredential);
+    }
 
     verify_client_data(rp, ceremony, response.client_data_json)?;
     let (flags, sign_count) = verify_authenticator_data(rp, response.authenticator_data)?;

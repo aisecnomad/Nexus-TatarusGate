@@ -6,10 +6,10 @@
 use std::time::Duration;
 
 use proptest::prelude::*;
-use tatarus_core::{Effect, Subject, UnixMillis};
+use tatarus_core::{Effect, Namespace, Subject, UnixMillis};
 use tatarus_relationship::{
     InMemoryOpenFga, MAX_CACHE_TTL, RecordRef, Relation, RelationshipAdapter, RelationshipOutcome,
-    RelationshipQuery, StoreError, TaskId,
+    RelationshipQuery, StoreError, StoreId, TaskId,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -18,17 +18,21 @@ proptest! {
     #[test]
     fn deadline_is_strictly_50_ms(latency_ms in 0u64..150) {
         let mut store = InMemoryOpenFga::new();
+        let tenant = Namespace::parse("finance").unwrap();
+        let sid = StoreId::parse("store-1").unwrap();
         let subj = Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap();
         let rel = Relation::parse("viewer").unwrap();
         let tid = TaskId::parse("task_1").unwrap();
         let rec = RecordRef::parse("doc:d1").unwrap();
-        store.grant_direct(subj.as_str(), rel.clone(), rec.clone());
+        store.grant_user(&subj, rel.clone(), rec.clone());
         store.add_task_record(tid.clone(), rec.clone());
         store.simulated_latency = Duration::from_millis(latency_ms);
 
         let mut adapter = RelationshipAdapter::default();
         let outcome = adapter.evaluate(
             &RelationshipQuery {
+                tenant: &tenant,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -62,11 +66,13 @@ proptest! {
             _ => Effect::Destructive,
         };
         let mut store = InMemoryOpenFga::new();
+        let tenant = Namespace::parse("finance").unwrap();
+        let sid = StoreId::parse("store-1").unwrap();
         let subj = Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap();
         let rel = Relation::parse("viewer").unwrap();
         let tid = TaskId::parse("task_1").unwrap();
         let rec = RecordRef::parse("doc:d1").unwrap();
-        store.grant_direct(subj.as_str(), rel.clone(), rec.clone());
+        store.grant_user(&subj, rel.clone(), rec.clone());
         store.add_task_record(tid.clone(), rec.clone());
 
         let mut adapter = RelationshipAdapter::new(Duration::from_millis(configured_ttl_ms), 64);
@@ -75,6 +81,8 @@ proptest! {
         // Warm cache at T0.
         let _ = adapter.evaluate(
             &RelationshipQuery {
+                tenant: &tenant,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -91,6 +99,8 @@ proptest! {
         store.forced_error = Some(StoreError::Unavailable);
         let outcome = adapter.evaluate(
             &RelationshipQuery {
+                tenant: &tenant,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -123,6 +133,8 @@ proptest! {
         let valid_chars = |s: &str| {
             !s.is_empty()
                 && s.len() <= 128
+                && s != "."
+                && !s.contains("..")
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         };
         let expected_ok = match raw.split_once(':') {

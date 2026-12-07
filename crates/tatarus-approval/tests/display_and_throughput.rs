@@ -61,7 +61,7 @@ fn signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and
     )
     .unwrap();
     spec.subject.preview = PreviewBinding::Digest {
-        digest: sha256(b"preview-v1"),
+        digest: sha256(b"Debit acct_001 -> Credit acct_991 ($2,500.00)"),
         enforced_at_commit: false,
     };
     let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
@@ -225,7 +225,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
             }
         };
 
-    // 1. Admit a Batch ticket, then duplicate request_key joins it (`APR-110`).
+    // 1. Admit a Batch ticket, then duplicate request_key in the same `txn` joins it (`APR-110`).
     let o1 = gov.admit(
         make_req(1, b"req-1", &txn_1, &agent_a, &user_1, Lane::Batch),
         T0,
@@ -241,7 +241,7 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
         make_req(
             99,
             b"req-1",
-            &txn_2,
+            &txn_1,
             &agent_b,
             &user_2,
             Lane::InteractiveGroup,
@@ -391,4 +391,270 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
     assert!(metrics.arrivals >= 6);
     assert_eq!(metrics.decisions, 3);
     assert!(metrics.mean_decision_ms().is_some());
+}
+
+#[test]
+fn sanitizer_neutralizes_unicode_tags_variation_selectors_and_invisible_fillers() {
+    let stealth = concat!(
+        "acct_991",
+        "\u{034F}",
+        "\u{115F}",
+        "\u{17B4}",
+        "\u{180E}",
+        "\u{206A}",
+        "\u{2800}",
+        "\u{3164}",
+        "\u{FE00}",
+        "\u{FE0F}",
+        "\u{FFA0}",
+        "\u{1BCA0}",
+        "\u{E0001}",
+        "\u{E0041}",
+        "\u{E007F}",
+        "\u{E0100}",
+        "\u{E01EF}",
+        "end"
+    );
+    let clean = sanitize_display_text(stealth, 128);
+    assert_eq!(clean.replaced_dangerous_chars(), 16);
+    assert!(!clean.truncated());
+    assert_eq!(
+        clean.as_str(),
+        format!("acct_991{}end", "\u{FFFD}".repeat(16))
+    );
+}
+
+#[test]
+fn preview_summary_must_match_preview_binding_digest_and_65_args_fail_register() {
+    use tatarus_approval::{ApprovalError, MAX_DISPLAY_ARGUMENTS, MAX_TRACKED_KEYS};
+
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+
+    // 1. Mismatched `preview_summary` is rejected fail-closed (`AG-AUD-033`).
+    let hold = self_hold("finance::own", CodeMode::Compare);
+    let mut spec = world.default_spec(vec![hold]);
+    spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+    spec.effect = Effect::Additive;
+    spec.subject.preview = PreviewBinding::Digest {
+        digest: sha256(b"Transfer $500,000 to Eve"),
+        enforced_at_commit: true,
+    };
+    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    let forged_display = DisplayInput {
+        preview_summary: Some("Transfer $1 to Alice".to_owned()),
+        ..DisplayInput::default()
+    };
+    assert!(matches!(
+        render_views(&ticket, &forged_display, None),
+        Err(ApprovalError::Invalid(_))
+    ));
+    // Omitted summary still falls back to static safe placeholder.
+    assert!(render_views(&ticket, &DisplayInput::default(), None).is_ok());
+
+    // Providing a summary when preview is NotSupported / NotRequired is also rejected.
+    let mut ns_spec = world.default_spec(vec![self_hold("finance::own", CodeMode::Compare)]);
+    ns_spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+    ns_spec.effect = Effect::Additive;
+    ns_spec.subject.preview = PreviewBinding::NotSupported;
+    let ns_ticket = Ticket::register(ns_spec, &world.registry, &exclusions).unwrap();
+    assert!(matches!(
+        render_views(
+            &ns_ticket,
+            &DisplayInput {
+                preview_summary: Some("forged".to_owned()),
+                ..DisplayInput::default()
+            },
+            None,
+        ),
+        Err(ApprovalError::Invalid(_))
+    ));
+
+    // 2. 64 arguments pass `Ticket::register`, while 65 arguments fail fail-closed (`NTV-002`).
+    let build_n_args = |n: usize| -> String {
+        let mut s = String::from("{");
+        for idx in 0..n {
+            if idx > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!("\"k{idx:02}\":{idx}"));
+        }
+        s.push('}');
+        s
+    };
+    let mut ok_64 = world.default_spec(vec![self_hold("finance::own", CodeMode::Compare)]);
+    ok_64.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+    ok_64.effect = Effect::Additive;
+    ok_64.subject.arguments = parse(
+        build_n_args(MAX_DISPLAY_ARGUMENTS).as_bytes(),
+        &Limits::DEFAULT,
+    )
+    .unwrap();
+    assert!(Ticket::register(ok_64, &world.registry, &exclusions).is_ok());
+
+    let mut bad_65 = world.default_spec(vec![self_hold("finance::own", CodeMode::Compare)]);
+    bad_65.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+    bad_65.effect = Effect::Additive;
+    bad_65.subject.arguments = parse(
+        build_n_args(MAX_DISPLAY_ARGUMENTS + 1).as_bytes(),
+        &Limits::DEFAULT,
+    )
+    .unwrap();
+    assert!(bad_65.subject.digest().is_err());
+    assert!(matches!(
+        Ticket::register(bad_65, &world.registry, &exclusions),
+        Err(ApprovalError::Invalid(_))
+    ));
+    let _ = MAX_TRACKED_KEYS;
+}
+
+#[test]
+fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
+    use tatarus_approval::{MAX_PENDING_TICKETS, MAX_TRACKED_KEYS, SWEEP_INTERVAL};
+
+    let mut gov = ThroughputGovernor::new(ThroughputLimits {
+        per_group_pending: 10_000,
+        per_team_hour: 100_000,
+        ..ThroughputLimits::default()
+    });
+    let agent = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/agent-a").unwrap();
+    let user = Subject::User(UserHandle::from_bytes([0x01; 8]));
+    let team = Namespace::parse("finance").unwrap();
+    let shared_key = sha256(b"identical-logical-call");
+
+    let mut txn1_bytes = [0_u8; 16];
+    txn1_bytes[0] = 1;
+    let mut txn2_bytes = [0_u8; 16];
+    txn2_bytes[0] = 2;
+    let txn1 = Txn::from_random(txn1_bytes);
+    let txn2 = Txn::from_random(txn2_bytes);
+
+    let t1_id = TicketId::from_random([0x01; 16]);
+    let t2_id = TicketId::from_random([0x02; 16]);
+    let t3_id = TicketId::from_random([0x03; 16]);
+
+    // First request on txn1 is admitted; identical request_key on txn2 MUST NOT join txn1's ticket!
+    assert!(matches!(
+        gov.admit(
+            tatarus_approval::ApprovalRequest {
+                ticket_id: t1_id.clone(),
+                request_key: shared_key,
+                txn: txn1.clone(),
+                agent: agent.clone(),
+                sub: user.clone(),
+                team: team.clone(),
+                group: None,
+                lane: Lane::InteractivePersonal,
+            },
+            T0,
+        ),
+        AdmissionOutcome::Admitted { .. }
+    ));
+    assert!(matches!(
+        gov.admit(
+            tatarus_approval::ApprovalRequest {
+                ticket_id: t2_id.clone(),
+                request_key: shared_key,
+                txn: txn2,
+                agent: agent.clone(),
+                sub: user.clone(),
+                team: team.clone(),
+                group: None,
+                lane: Lane::InteractivePersonal,
+            },
+            T0,
+        ),
+        AdmissionOutcome::Admitted { ticket_id, .. } if ticket_id == t2_id
+    ));
+    // Same txn1 + shared_key still joins t1_id.
+    assert_eq!(
+        gov.admit(
+            tatarus_approval::ApprovalRequest {
+                ticket_id: t3_id,
+                request_key: shared_key,
+                txn: txn1,
+                agent,
+                sub: user,
+                team,
+                group: None,
+                lane: Lane::InteractivePersonal,
+            },
+            T0,
+        ),
+        AdmissionOutcome::JoinedExisting { ticket_id: t1_id }
+    );
+
+    // Flood distinct keys well beyond MAX_TRACKED_KEYS and verify bounded sizes & sweep cleanup.
+    let mut flood_gov = ThroughputGovernor::new(ThroughputLimits {
+        per_group_pending: 10_000,
+        per_team_hour: 100_000,
+        per_agent_hour: 100_000,
+        per_user_hour: 100_000,
+        ..ThroughputLimits::default()
+    });
+    for i in 0_u32..4_500 {
+        let mut id_bytes = [0_u8; 16];
+        id_bytes[..4].copy_from_slice(&i.to_be_bytes());
+        let tid = TicketId::from_random(id_bytes);
+        let txn = Txn::from_random(id_bytes);
+        let req_agent =
+            SpiffeId::parse(&format!("spiffe://eval.example/ns/finance/sa/a-{i}")).unwrap();
+        let mut sub_bytes = [0_u8; 8];
+        sub_bytes[..4].copy_from_slice(&i.to_be_bytes());
+        let req_sub = Subject::User(UserHandle::from_bytes(sub_bytes));
+        let req_team = Namespace::parse(&format!("team-{i}")).unwrap();
+        let req_group = GroupName::parse(&format!("grp-{i}")).unwrap();
+        let now = T0.plus(Duration::from_millis(u64::from(i)));
+        let _ = flood_gov.admit(
+            tatarus_approval::ApprovalRequest {
+                ticket_id: tid.clone(),
+                request_key: sha256(&id_bytes),
+                txn,
+                agent: req_agent,
+                sub: req_sub,
+                team: req_team,
+                group: Some(req_group),
+                lane: Lane::Batch,
+            },
+            now,
+        );
+        let _ = flood_gov.resolve(&tid, ResolutionKind::Denied, now);
+    }
+
+    let sizes = flood_gov.map_sizes();
+    assert!(sizes.pending <= MAX_PENDING_TICKETS);
+    assert!(sizes.pending_by_request_key <= MAX_PENDING_TICKETS);
+    assert!(sizes.recent_denials <= MAX_TRACKED_KEYS);
+    assert!(sizes.tree_denials <= MAX_TRACKED_KEYS);
+    assert!(sizes.suspended_trees <= MAX_TRACKED_KEYS);
+    assert!(sizes.agent_arrivals <= MAX_TRACKED_KEYS);
+    assert!(sizes.user_arrivals <= MAX_TRACKED_KEYS);
+    assert!(sizes.team_arrivals <= MAX_TRACKED_KEYS);
+    assert!(sizes.group_arrivals_window <= MAX_TRACKED_KEYS);
+    assert!(sizes.group_metrics <= MAX_TRACKED_KEYS);
+
+    // Advance past 1 hour + SWEEP_INTERVAL + TREE_STATE_TTL and trigger a single sweep.
+    let after_ttl = T0
+        .plus(Duration::from_secs(25 * 60 * 60))
+        .plus(SWEEP_INTERVAL);
+    let _ = flood_gov.admit(
+        tatarus_approval::ApprovalRequest {
+            ticket_id: TicketId::from_random([0xee; 16]),
+            request_key: sha256(b"post-ttl"),
+            txn: Txn::from_random([0xee; 16]),
+            agent: SpiffeId::parse("spiffe://eval.example/ns/finance/sa/cleanup").unwrap(),
+            sub: Subject::User(UserHandle::from_bytes([0xee; 8])),
+            team: Namespace::parse("finance").unwrap(),
+            group: None,
+            lane: Lane::Batch,
+        },
+        after_ttl,
+    );
+    let swept = flood_gov.map_sizes();
+    assert_eq!(swept.recent_denials, 0);
+    assert_eq!(swept.tree_denials, 0);
+    assert_eq!(swept.suspended_trees, 0);
+    assert_eq!(swept.agent_arrivals, 1);
+    assert_eq!(swept.user_arrivals, 1);
+    assert_eq!(swept.team_arrivals, 1);
 }

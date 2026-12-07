@@ -27,7 +27,8 @@ pub use adapter::{
     RelationshipAdapter, RelationshipDenyReason, RelationshipOutage, RelationshipOutcome,
     RelationshipQuery, RelationshipStorePort, StoreCheckReply, StoreError,
 };
-pub use evaluator::{InMemoryOpenFga, MAX_TRAVERSAL_DEPTH, MAX_VISITED_NODES};
+pub use evaluator::{InMemoryOpenFga, MAX_TRAVERSAL_DEPTH, MAX_VISITED_NODES, Principal};
 pub use types::{
-    MAX_IDENT_LEN, MAX_TASK_RECORDS, RecordRef, Relation, TaskId, TaskScope, TypeError,
+    GroupId, MAX_IDENT_LEN, MAX_TASK_RECORDS, RecordRef, Relation, StoreId, TaskId, TaskScope,
+    TypeError,
 };

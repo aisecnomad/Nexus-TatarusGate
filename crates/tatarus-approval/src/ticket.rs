@@ -16,8 +16,12 @@ use tatarus_registry::Registry;
 use tatarus_wal::statement::{ApprovalUse, Approver as WalApprover, Approvers as WalApprovers};
 
 use crate::ApprovalError;
-use crate::code::{EntryCodeKey, effective_code_mode};
+use crate::code::{
+    DEFAULT_CROSS_MIDNIGHT_GRACE, EntryCodeKey, duration_since_utc_midnight, effective_code_mode,
+    utc_day_for,
+};
 use crate::digest::{ApprovalSubject, PreviewBinding};
+use crate::display::MAX_DISPLAY_ARGUMENTS;
 use crate::webauthn::{VerifiedAssertion, encoded_webauthn_challenge};
 
 /// Default ticket lifetime for a single-approver hold (`15 minutes`, `APR-085`).
@@ -456,6 +460,13 @@ impl Ticket {
                 "max_wrong_code_attempts must be at least 1",
             ));
         }
+        if let tatarus_canon::Value::Object(arg_map) = &spec.subject.arguments
+            && arg_map.len() > MAX_DISPLAY_ARGUMENTS
+        {
+            return Err(ApprovalError::Invalid(
+                "arguments exceed maximum displayable argument count",
+            ));
+        }
         let ttl = spec.effective_ttl()?;
         let expected_expiry = spec.created_at.plus(ttl);
         if spec.subject.expires_at != expected_expiry {
@@ -520,6 +531,12 @@ impl Ticket {
     #[must_use]
     pub fn tenant(&self) -> &Namespace {
         &self.tenant
+    }
+
+    /// UTC day index (`unix_ms / 86_400_000`) when this ticket was registered.
+    #[must_use]
+    pub fn created_utc_day(&self) -> u64 {
+        utc_day_for(self.created_at)
     }
 
     /// Stored canonical approval subject.
@@ -652,6 +669,72 @@ impl Ticket {
         exclusions: &ExclusionContext,
         now: UnixMillis,
     ) -> Result<TicketProgress, ApprovalError> {
+        self.record_assertion_inner(
+            verified,
+            typed_entry_code,
+            entry_key,
+            None,
+            Duration::ZERO,
+            registry,
+            exclusions,
+            now,
+        )
+    }
+
+    /// Records a cryptographically verified WebAuthn assertion while allowing a
+    /// previous-day [`EntryCodeKey`] during a bounded cross-midnight UTC grace window
+    /// (`AG-AUD-058`).
+    ///
+    /// `previous_entry_key` is accepted **only** when the ticket was created on
+    /// UTC day `D`, `now` falls on UTC day `D + 1`, `duration_since_utc_midnight(now) < grace_window`,
+    /// `grace_window <= DEFAULT_CROSS_MIDNIGHT_GRACE`, and `previous_entry_key`
+    /// matches tenant `self.tenant()` and day `D`.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError`] on any violation; voids the ticket on `H` mismatch
+    /// or once `wrong_code_attempts` reaches `max_wrong_code_attempts`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit current and previous-day EntryCodeKeys keep rotation and grace boundaries auditable."
+    )]
+    pub fn record_assertion_with_grace(
+        &mut self,
+        verified: VerifiedAssertion,
+        typed_entry_code: Option<&str>,
+        current_entry_key: Option<&EntryCodeKey>,
+        previous_entry_key: Option<&EntryCodeKey>,
+        grace_window: Duration,
+        registry: &Registry,
+        exclusions: &ExclusionContext,
+        now: UnixMillis,
+    ) -> Result<TicketProgress, ApprovalError> {
+        self.record_assertion_inner(
+            verified,
+            typed_entry_code,
+            current_entry_key,
+            previous_entry_key,
+            grace_window,
+            registry,
+            exclusions,
+            now,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared internal implementation for record_assertion and record_assertion_with_grace."
+    )]
+    fn record_assertion_inner(
+        &mut self,
+        verified: VerifiedAssertion,
+        typed_entry_code: Option<&str>,
+        current_entry_key: Option<&EntryCodeKey>,
+        previous_entry_key: Option<&EntryCodeKey>,
+        grace_window: Duration,
+        registry: &Registry,
+        exclusions: &ExclusionContext,
+        now: UnixMillis,
+    ) -> Result<TicketProgress, ApprovalError> {
         self.refresh_expiry(now)?;
         if !matches!(self.state, TicketState::Pending) {
             return Err(ApprovalError::NotPending);
@@ -720,13 +803,36 @@ impl Ticket {
             ch.used = true;
         }
 
-        // Enforce keyed entry code when required (`APR-033`, `APR-068`).
+        // Enforce keyed entry code when required (`APR-033`, `APR-068`, `AG-AUD-058`).
         if self.code_mode == CodeMode::Entry {
-            let Some(key) = entry_key else {
+            if current_entry_key.is_none() && previous_entry_key.is_none() {
                 return Err(ApprovalError::EntryCodeInvalid);
-            };
-            let code_ok = typed_entry_code.is_some_and(|typed| key.verify(&self.h, typed));
-            if !code_ok {
+            }
+            if current_entry_key
+                .and_then(EntryCodeKey::tenant)
+                .is_some_and(|t| t != &self.tenant)
+                || previous_entry_key
+                    .and_then(EntryCodeKey::tenant)
+                    .is_some_and(|t| t != &self.tenant)
+            {
+                return Err(ApprovalError::EntryCodeInvalid);
+            }
+            let created_day = self.created_utc_day();
+            let current_ok = current_entry_key.is_some_and(|key| {
+                typed_entry_code
+                    .is_some_and(|typed| key.verify_at(&self.h, typed, created_day, now))
+            });
+            let grace_ok = !current_ok
+                && !grace_window.is_zero()
+                && grace_window <= DEFAULT_CROSS_MIDNIGHT_GRACE
+                && utc_day_for(now) == created_day.saturating_add(1)
+                && duration_since_utc_midnight(now) < grace_window
+                && previous_entry_key.is_some_and(|prev| {
+                    prev.utc_day().is_none_or(|d| d == created_day)
+                        && typed_entry_code
+                            .is_some_and(|typed| prev.verify_at(&self.h, typed, created_day, now))
+                });
+            if !current_ok && !grace_ok {
                 self.wrong_code_attempts = self.wrong_code_attempts.saturating_add(1);
                 if self.wrong_code_attempts >= self.max_wrong_code_attempts {
                     self.state = TicketState::Void(VoidReason::TooManyWrongCodes);

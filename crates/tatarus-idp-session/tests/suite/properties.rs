@@ -18,7 +18,7 @@ enum Step {
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         (1_u64..400).prop_map(Step::Wait),
-        Just(Step::Answer(Answer::Active)),
+        Just(Step::Answer(Answer::Active { exp: None })),
         Just(Step::Answer(Answer::Failed(CheckFailure::NoAnswer))),
         Just(Step::Answer(Answer::Failed(CheckFailure::Disagrees))),
         (0_u64..1).prop_map(|_| Step::Answer(Answer::Inactive)),
@@ -69,7 +69,7 @@ proptest! {
                     s.record(answer, now);
                     if !ended {
                         match answer {
-                            Answer::Active => {
+                            Answer::Active { .. } => {
                                 last_active = Some(now);
                                 last_failed = false;
                             }
@@ -109,5 +109,39 @@ proptest! {
                 Err(other) => prop_assert!(false, "unexpected refusal {:?}", other),
             }
         }
+    }
+
+    /// An introspection `exp` always clamps the proof-of-life horizon, and a
+    /// stale-generation reply never alters a rotated session.
+    #[test]
+    fn active_exp_clamps_horizon_and_stale_generation_cannot_mutate(
+        exp_secs in 1_u64..120,
+        wait_secs in 1_u64..150,
+    ) {
+        let policy = SessionPolicy::with_defaults(Signals::IntrospectionOnly);
+        let mut s = session(Duration::from_secs(0));
+        let gen1 = s.token_generation();
+        let reported_exp = T0.plus(Duration::from_secs(exp_secs));
+        s.record_for_generation(gen1, Answer::Active { exp: Some(reported_exp) }, T0);
+        let now = T0.plus(Duration::from_secs(wait_secs));
+        let expected_horizon = T0.plus(policy.proof_lifetime()).min(reported_exp);
+        match s.ceiling(now, &policy) {
+            Ok(Ceiling::Until { at, .. }) => {
+                prop_assert!(now < expected_horizon);
+                prop_assert!(at <= reported_exp);
+                prop_assert_eq!(at, expected_horizon);
+            }
+            Err(Refusal::EdgeTokenExpired { .. }) => {
+                prop_assert!(now >= expected_horizon);
+            }
+            other => prop_assert!(false, "unexpected result: {:?}", other),
+        }
+
+        // Rotate token; stale Inactive for gen1 cannot end gen2.
+        s.present_edge_token(now.plus(Duration::from_secs(60)));
+        prop_assert_ne!(s.token_generation(), gen1);
+        s.record_for_generation(gen1, Answer::Inactive, now);
+        prop_assert!(!s.is_ended());
+        prop_assert!(s.ceiling(now, &policy).is_ok());
     }
 }
