@@ -57,6 +57,12 @@ development CA signs any pod UID, so the cap is not a security control there.
 | M5 | Info | Debug redaction is a convention. `Cursor`, `TraceContext` and `ModernMeta` still derive `Debug`. Implementation names reject control characters only. | Do not log these types raw. | Hand-written `Debug`; stricter name check. |
 | M6 | Info | The refusal code `-32080` lies inside MCP's reserved `-32020..-32099` range (spec issue S4). | None. | Pick a code outside the reserved range. |
 
+## tatarus-node-state (dormant)
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| M-144-1 | Medium | DORMANT (2026-12-07): `NodeKeyRevocationList` (`crates/tatarus-node-state/src/state.rs:107-109`) has no production consumer — single commit `f1b86d21` (PR #144, 11 files, crate + tests + docs only) and no workspace crate depends on `tatarus-node-state`. The revocation list is in-memory only (`BTreeSet`s, no `Serialize`/`Deserialize`, no save/load): a restart un-revokes a compromised key. | Do not rely on node-state revocation until it is wired into a delegation-tree consumer. | Wire `verify_node_state` into the delegation-tree consumer; persist the revocation list durably and reload it before any verification; test restart-does-not-un-revoke. |
+
 ## tatarus-wal
 
 | # | Severity | Limit | Do now | Structural fix |
