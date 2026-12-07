@@ -55,6 +55,8 @@ jobs:
       - name: Install the pinned nightly toolchain and cargo-fuzz
         run: |
           rustup toolchain install nightly-2026-12-06 --profile minimal --no-self-update
+          # The minimal profile has no rustfmt; the fmt check below needs it.
+          rustup component add rustfmt --toolchain nightly-2026-12-06
           cargo install --locked --version 0.13.2 cargo-fuzz
       - name: The targets' formatting is checked like the workspace's
         run: cargo +nightly-2026-12-06 fmt --manifest-path fuzz/Cargo.toml --check
