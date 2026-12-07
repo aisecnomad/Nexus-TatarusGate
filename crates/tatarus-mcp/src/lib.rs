@@ -125,8 +125,8 @@ pub use forward::{
     forward_initialized, forward_tools_call, forward_tools_list,
 };
 pub use handshake::{
-    ClientInitialize, HandshakeError, ServerInitialize, filter_client_initialize,
-    filter_server_initialize,
+    ClientInitialize, HandshakeError, ServerInitialize, VerifiedInstructions,
+    compute_instructions_digest, filter_client_initialize, filter_server_initialize,
 };
 pub use header::{
     APPROVAL_TICKET_HEADER, BindingError, HeaderBinding, HeaderBindings, METHOD_HEADER,

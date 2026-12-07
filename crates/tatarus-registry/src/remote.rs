@@ -148,11 +148,14 @@ impl RemoteSaasMcpEntry {
     }
 
     /// Evaluates this entry's review status at `now` (`MED-021..MED-027`).
+    ///
+    /// Third-party `remote_saas_mcp` entries that omit `review` fail closed to
+    /// [`ReviewStatus::Quarantined`] (`Grok-5`, `TG-AUD-101`).
     #[must_use]
     pub fn review_status(&self, now: UnixMillis) -> ReviewStatus {
         match &self.review {
             Some(policy) => policy.evaluate(self.trust_tier(), now),
-            None => ReviewStatus::Approved,
+            None => ReviewStatus::Quarantined,
         }
     }
 }

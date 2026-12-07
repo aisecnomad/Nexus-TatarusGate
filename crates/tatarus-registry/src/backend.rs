@@ -288,11 +288,18 @@ impl BackendEntry {
     }
 
     /// Evaluates this backend's gradual review expiry stage at `now`.
+    ///
+    /// An entry that omits `review` fails closed (`Unknown means dangerous`):
+    /// Trust Tier 3 (`UNTRUSTED`) entries are [`crate::review::ReviewStatus::Quarantined`],
+    /// and Tier 0–2 entries have new deployments/upgrades blocked
+    /// ([`crate::review::ReviewStatus::DeploymentsBlocked`]).
     #[must_use]
     pub fn review_status(&self, now: tatarus_core::UnixMillis) -> crate::review::ReviewStatus {
+        let tier = self.trust_tier();
         match &self.review {
-            Some(policy) => policy.evaluate(self.trust_tier(), now),
-            None => crate::review::ReviewStatus::Approved,
+            Some(policy) => policy.evaluate(tier, now),
+            None if tier == TrustTier::UNTRUSTED => crate::review::ReviewStatus::Quarantined,
+            None => crate::review::ReviewStatus::DeploymentsBlocked,
         }
     }
 

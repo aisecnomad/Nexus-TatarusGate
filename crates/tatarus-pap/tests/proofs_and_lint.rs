@@ -528,3 +528,174 @@ fn non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold() {
         Decision::Deny(_)
     ));
 }
+
+#[test]
+fn pol070_currency_bypass_pol123_cross_tool_velocity_and_tools_list_floor_probes_fail_closed() {
+    let keyring = make_keyring();
+    let mut backend = make_payments_backend(true);
+    let finance = Namespace::parse("finance").unwrap();
+
+    // Add a second financial tool (`wire_transfer`) to test POL-123 across multiple financial tools (`NTG-SWARM-011`).
+    let raw_wire = br#"{
+        "name": "wire_transfer",
+        "description": "Send wire transfer",
+        "inputSchema": {
+            "type": "object",
+            "required": ["invoice_id"],
+            "properties": {
+                "invoice_id": { "type": "string" },
+                "amount_usd": { "type": "number" },
+                "currency": { "type": "string" }
+            }
+        }
+    }"#;
+    let val_wire = parse(raw_wire, &Limits::DEFAULT).unwrap();
+    let pin_wire = pin_tool_definition(&val_wire).unwrap();
+    let wire_tool = ToolEntry::new(
+        ToolName::parse("wire_transfer").unwrap(),
+        val_wire,
+        pin_wire,
+        ScopeName::parse("payments:wire").unwrap(),
+    )
+    .with_action_classes(vec![tatarus_core::ActionClass::FinancialTransaction]);
+    backend.tools.push(wire_tool);
+
+    let schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    assert!(
+        schema.text().contains("type ListContext"),
+        "schema must declare ListContext with optional input fields for tools/list (AG-AUD-026)"
+    );
+
+    // 1. POL-070: Unqualified `amount` with negated currency (`currency != "USD"`), invalid ISO-4217 (`"BOGUS"`),
+    // or `if ... then ... else true` on a `permit` MUST all fail closed (`Grok-2`, `AG-AUD-004`, `NTG-SWARM-010`).
+    for bad_currency_cedar in [
+        r#"
+            @id("negated-currency")
+            permit (principal, action == Tatarus::Action::"tools/call", resource)
+            when {
+                principal.namespace == "finance" &&
+                resource.namespace == "finance" &&
+                context.input has amount &&
+                context.input has currency &&
+                context.input.amount.lessThan(decimal("100.0000")) &&
+                context.input.currency != "USD"
+            };
+        "#,
+        r#"
+            @id("invalid-iso-currency")
+            permit (principal, action == Tatarus::Action::"tools/call", resource)
+            when {
+                principal.namespace == "finance" &&
+                resource.namespace == "finance" &&
+                context.input has amount &&
+                context.input has currency &&
+                context.input.amount.lessThan(decimal("100.0000")) &&
+                context.input.currency == "BOGUS"
+            };
+        "#,
+        r#"
+            @id("else-true-permit-bypass")
+            permit (principal, action == Tatarus::Action::"tools/call", resource)
+            when {
+                principal.namespace == "finance" &&
+                resource.namespace == "finance" &&
+                context.input has amount &&
+                context.input.amount.lessThan(decimal("100.0000")) &&
+                (if context.input has currency then context.input.currency == "USD" else true)
+            };
+        "#,
+    ] {
+        let inv = TeamInventory::from_owned_backends([(finance.clone(), backend.clone())]);
+        let err = prove_team_bundle(
+            &keyring.trust_domain,
+            &finance,
+            BundleVersion(1),
+            &schema,
+            bad_currency_cedar,
+            &inv,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+            "expected UnqualifiedAmountWithoutCurrency, got {err:?}"
+        );
+    }
+
+    // 2. POL-123: `issue_refund` has `cumulative_limit` (from `make_payments_backend(true)`),
+    // while `wire_transfer` does NOT. A wildcard team financial threshold rule matching both
+    // tools MUST fail closed with `ThresholdWithoutVelocityLimit` on `wire_transfer` (`F105-2..3`, `NTG-SWARM-011`).
+    let partial_vel_inv = TeamInventory::from_owned_backends([(finance.clone(), backend.clone())]);
+    let wildcard_threshold_rule = r#"
+        @id("allow-small-usd-finance")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            context.input has amount_usd &&
+            context.input.amount_usd.lessThan(decimal("100.0000"))
+        };
+    "#;
+    let vel_err = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &schema,
+        wildcard_threshold_rule,
+        &partial_vel_inv,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            vel_err,
+            ProofError::ThresholdWithoutVelocityLimit { ref tool, .. } if tool.as_str().contains("wire_transfer")
+        ),
+        "expected ThresholdWithoutVelocityLimit for wire_transfer, got {vel_err:?}"
+    );
+
+    // 3. AG-AUD-005: Narrowing a platform floor forbid from unconstrained `action` (covering
+    // both `tools/call` and `tools/list`) to `action == Action::"tools/call"` without a
+    // two-signer floor exception MUST fail floor monotonicity!
+    let base_backend = make_payments_backend(true);
+    let full_vel_inv = TeamInventory::from_owned_backends([(finance.clone(), base_backend)]);
+    let wildcard_permit = r#"
+        @id("allow-all-finance")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance"
+        };
+    "#;
+    let prev_floor = r#"
+        @id("block-untrusted-taint")
+        forbid (principal, action, resource)
+        when { context.tree.untrusted_content };
+    "#;
+    let narrowed_floor = r#"
+        @id("block-untrusted-taint")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when { context.tree.untrusted_content };
+    "#;
+    let two_signers: [&dyn Signer; 2] = [&keyring.alice, &keyring.bob];
+    let mono_err = sign_platform_bundle(SignPlatformRequest {
+        trust_domain: keyring.trust_domain.clone(),
+        version: BundleVersion(2),
+        schema: &schema,
+        floor_cedar: narrowed_floor.to_owned(),
+        teams: vec![TeamBundleEntry {
+            namespace: finance,
+            cedar: wildcard_permit.to_owned(),
+        }],
+        previous_floor: Some((prev_floor, &schema)),
+        floor_exceptions: Vec::new(),
+        inventory: &full_vel_inv,
+        recorded_corpus: &[],
+        roots: &keyring.roots,
+        signers: &two_signers,
+        as_of: UnixMillis(NOW_MS),
+    })
+    .unwrap_err();
+    assert!(matches!(
+        mono_err,
+        tatarus_pap::BundleSignError::Proof(ProofError::FloorMonotonicityViolation(_))
+    ));
+}
