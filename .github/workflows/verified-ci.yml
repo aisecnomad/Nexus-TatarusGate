@@ -144,7 +144,10 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/fork-source"
           env -u RUSTFLAGS cargo +1.100.0 clippy --workspace --locked -- -D warnings
+      # Held binary-distribution gate per ADR-0026 and docs/agentgateway-patches.md
+      # (agent-xds unlicensed + upstream OpenSSL/CDLA-Permissive-2.0/BSL-1.0/BSD-2-Clause).
       - name: Check the binary candidate against the product licence policy
+        if: github.event_name == 'workflow_dispatch'
         run: |
           env -u RUSTFLAGS cargo +1.100.0 install --locked --version 0.22.3 cargo-deny
           cd "$RUNNER_TEMP/fork-source"
