@@ -116,18 +116,26 @@ pub fn reconcile_verified_records(
             .push(attested);
     }
 
-    let receipts = ledger.verified_receipt_bodies();
-    let mut receipts_by_op: BTreeMap<&OperationId, Vec<&ReceiptBody>> = BTreeMap::new();
-    let mut receipts_by_jti: BTreeMap<&Jti, Vec<&ReceiptBody>> = BTreeMap::new();
+    let receipts = ledger.verified_receipts_with_instance();
+    let mut receipts_by_op: BTreeMap<
+        &OperationId,
+        Vec<(&crate::chain::NodeInstanceId, &ReceiptBody)>,
+    > = BTreeMap::new();
+    let mut receipts_by_jti: BTreeMap<&Jti, Vec<(&crate::chain::NodeInstanceId, &ReceiptBody)>> =
+        BTreeMap::new();
     let mut valid_execution_ops: BTreeSet<OperationId> = BTreeSet::new();
 
-    for r in &receipts {
+    for (inst, r) in &receipts {
         if let Some(op_id) = &r.operation_id {
-            receipts_by_op.entry(op_id).or_default().push(*r);
-            let intent_ok = intents_by_op.get(op_id).is_none_or(|intents| {
+            receipts_by_op.entry(op_id).or_default().push((*inst, *r));
+            let intent_ok = intents_by_op.get(op_id).is_some_and(|intents| {
                 intents.iter().any(|attested| {
                     let i = attested.statement();
-                    r.txn == i.txn && r.sub == i.sub && r.actor == i.actor
+                    inst.node_id == i.node
+                        && r.node_id == i.node
+                        && r.txn == i.txn
+                        && r.sub == i.sub
+                        && r.actor == i.actor
                 })
             });
             if is_valid_execution_receipt(r) && intent_ok {
@@ -135,7 +143,7 @@ pub fn reconcile_verified_records(
             }
         }
         if let Some(jti) = &r.minted_jti {
-            receipts_by_jti.entry(jti).or_default().push(*r);
+            receipts_by_jti.entry(jti).or_default().push((*inst, *r));
         }
     }
 
@@ -194,6 +202,8 @@ pub fn reconcile_verified_records(
     }
 
     let mut mints_by_op: BTreeMap<&OperationId, BTreeSet<&Jti>> = BTreeMap::new();
+    let mut mint_nodes_by_op: BTreeMap<&OperationId, BTreeSet<&tatarus_core::SpiffeId>> =
+        BTreeMap::new();
     let mut mints_by_jti: BTreeMap<&Jti, Vec<_>> = BTreeMap::new();
     for attested_mint in &verified.mints {
         let mint = attested_mint.statement();
@@ -203,16 +213,23 @@ pub fn reconcile_verified_records(
             .push(attested_mint);
         if let Some(op_id) = &mint.operation_id {
             mints_by_op.entry(op_id).or_default().insert(&mint.jti);
+            mint_nodes_by_op
+                .entry(op_id)
+                .or_default()
+                .insert(&mint.node);
         }
         let settled = now >= mint.time.plus(RECEIPT_GRACE);
         match &mint.operation_id {
             None => {
                 let has_mint_receipt = receipts_by_jti.get(&mint.jti).is_some_and(|rs| {
-                    rs.iter().any(|r| {
-                        matches!(
-                            r.decision,
-                            ReceiptDecision::TokenMint | ReceiptDecision::Allow
-                        ) && r.txn == mint.txn
+                    rs.iter().any(|(inst, r)| {
+                        inst.node_id == mint.node
+                            && r.node_id == mint.node
+                            && matches!(
+                                r.decision,
+                                ReceiptDecision::TokenMint | ReceiptDecision::Allow
+                            )
+                            && r.txn == mint.txn
                             && r.sub == mint.sub
                             && r.actor == mint.actor
                     })
@@ -228,10 +245,16 @@ pub fn reconcile_verified_records(
                 }
             }
             Some(op_id) => {
-                // Check that once settled, a valid matching receipt exists for this operation or its minted jti.
+                let intent_nodes: BTreeSet<&tatarus_core::SpiffeId> = intents_by_op
+                    .get(op_id)
+                    .map(|list| list.iter().map(|a| &a.statement().node).collect())
+                    .unwrap_or_default();
+                // Check that once settled, a valid matching receipt from the issuing node exists.
                 let matched_via_op = receipts_by_op.get(op_id).is_some_and(|rs| {
-                    rs.iter().any(|r| {
-                        is_valid_execution_receipt(r)
+                    rs.iter().any(|(inst, r)| {
+                        intent_nodes.contains(&inst.node_id)
+                            && r.node_id == inst.node_id
+                            && is_valid_execution_receipt(r)
                             && r.txn == mint.txn
                             && r.sub == mint.sub
                             && r.actor == mint.actor
@@ -239,11 +262,18 @@ pub fn reconcile_verified_records(
                     })
                 });
                 let matched_via_jti = receipts_by_jti.get(&mint.jti).is_some_and(|rs| {
-                    rs.iter().any(|r| {
-                        matches!(
-                            r.decision,
-                            ReceiptDecision::Allow | ReceiptDecision::TokenMint
-                        ) && r.operation_id.as_ref() == Some(op_id)
+                    rs.iter().any(|(inst, r)| {
+                        let issuer_ok = match r.decision {
+                            ReceiptDecision::Allow => intent_nodes.contains(&inst.node_id),
+                            ReceiptDecision::TokenMint => inst.node_id == mint.node,
+                            ReceiptDecision::Deny
+                            | ReceiptDecision::RequireApproval
+                            | ReceiptDecision::Revocation
+                            | ReceiptDecision::AdminAction => false,
+                        };
+                        issuer_ok
+                            && r.node_id == inst.node_id
+                            && r.operation_id.as_ref() == Some(op_id)
                             && r.txn == mint.txn
                             && r.sub == mint.sub
                             && r.actor == mint.actor
@@ -287,6 +317,7 @@ pub fn reconcile_verified_records(
 
         let op_outcomes = outcomes_by_op.get(op_id);
         let op_mints = mints_by_op.get(op_id);
+        let op_mint_nodes = mint_nodes_by_op.get(op_id);
         let mut op_digests: Vec<Sha256Digest> = op_intents.iter().map(|a| a.digest()).collect();
         if let Some(outcomes) = op_outcomes {
             op_digests.extend(outcomes.iter().map(|a| a.digest()));
@@ -294,14 +325,28 @@ pub fn reconcile_verified_records(
         op_digests.sort();
         op_digests.dedup();
 
-        for receipt in op_receipts {
+        for (inst, receipt) in op_receipts {
             let decision_ok = receipt.decision == ReceiptDecision::Allow
                 || (receipt.decision == ReceiptDecision::TokenMint
                     && receipt.minted_jti.is_some()
                     && receipt.dispatch_outcome.is_none());
             let intent_match = op_intents.iter().any(|attested| {
                 let i = attested.statement();
-                receipt.txn == i.txn && receipt.sub == i.sub && receipt.actor == i.actor
+                let issuer_matches = match receipt.decision {
+                    ReceiptDecision::TokenMint => {
+                        op_mint_nodes.is_some_and(|nodes| nodes.contains(&inst.node_id))
+                    }
+                    ReceiptDecision::Allow
+                    | ReceiptDecision::Deny
+                    | ReceiptDecision::RequireApproval
+                    | ReceiptDecision::Revocation
+                    | ReceiptDecision::AdminAction => inst.node_id == i.node,
+                };
+                issuer_matches
+                    && receipt.node_id == inst.node_id
+                    && receipt.txn == i.txn
+                    && receipt.sub == i.sub
+                    && receipt.actor == i.actor
             });
             let outcome_match = match (receipt.dispatch_outcome, op_outcomes) {
                 (Some(r_out), Some(outcomes)) => outcomes
@@ -330,7 +375,7 @@ pub fn reconcile_verified_records(
     // Check every `minted_jti` recorded in the Audit Ledger against verified WAL `MintRecord`s.
     for (jti, jti_receipts) in &receipts_by_jti {
         let Some(wal_mints) = mints_by_jti.get(jti) else {
-            for receipt in jti_receipts {
+            for (_inst, receipt) in jti_receipts {
                 alerts.push(AuditAlert {
                     kind: AuditAlertKind::StructuralDiscrepancy,
                     operation_id: receipt.operation_id.clone(),
@@ -346,10 +391,21 @@ pub fn reconcile_verified_records(
         mint_digests.sort();
         mint_digests.dedup();
 
-        for receipt in jti_receipts {
+        for (inst, receipt) in jti_receipts {
             let matches_mint = wal_mints.iter().any(|attested| {
                 let m = attested.statement();
-                receipt.txn == m.txn
+                let issuer_ok = match (&m.operation_id, receipt.decision) {
+                    (None, _) | (_, ReceiptDecision::TokenMint) => inst.node_id == m.node,
+                    (Some(op_id), ReceiptDecision::Allow) => {
+                        intents_by_op.get(op_id).is_some_and(|list| {
+                            list.iter().any(|i| i.statement().node == inst.node_id)
+                        })
+                    }
+                    _ => false,
+                };
+                issuer_ok
+                    && receipt.node_id == inst.node_id
+                    && receipt.txn == m.txn
                     && receipt.sub == m.sub
                     && receipt.actor == m.actor
                     && receipt.operation_id == m.operation_id

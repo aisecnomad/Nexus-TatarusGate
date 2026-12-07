@@ -1731,11 +1731,39 @@ impl AuditLedger {
         out
     }
 
-    pub(crate) fn verified_receipt_bodies(&self) -> Vec<&ReceiptBody> {
-        let mut out = Vec::new();
-        for state in self.nodes.values() {
+    /// Returns all `(issuing_instance, operation_id)` pairs referenced by verified receipts (`TG-AUD-064`).
+    #[must_use]
+    pub fn recorded_operation_ids_by_instance(&self) -> BTreeSet<(NodeInstanceId, OperationId)> {
+        let mut out = BTreeSet::new();
+        for (inst, state) in &self.nodes {
             for r in &state.receipts {
-                out.push(&r.payload.body);
+                if let Some(op_id) = &r.payload.body.operation_id {
+                    out.insert((inst.clone(), op_id.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns all `(issuing_instance, minted_jti)` pairs recorded in verified receipts (`TG-AUD-064`).
+    #[must_use]
+    pub fn recorded_minted_jtis_by_instance(&self) -> BTreeSet<(NodeInstanceId, Jti)> {
+        let mut out = BTreeSet::new();
+        for (inst, state) in &self.nodes {
+            for r in &state.receipts {
+                if let Some(jti) = &r.payload.body.minted_jti {
+                    out.insert((inst.clone(), jti.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn verified_receipts_with_instance(&self) -> Vec<(&NodeInstanceId, &ReceiptBody)> {
+        let mut out = Vec::new();
+        for (inst, state) in &self.nodes {
+            for r in &state.receipts {
+                out.push((inst, &r.payload.body));
             }
         }
         out

@@ -912,3 +912,89 @@ fn gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failu
     assert_eq!(exchange_refusal.outcome(), Outcome::NotSent);
     assert!(exchange_refusal.take_debt().is_some());
 }
+
+#[test]
+fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
+    use tatarus_envoy::{
+        DispatchIntentPort, DispatchIntentRequest, run_envoy_request_path_with_headers,
+    };
+
+    struct NoopIntent;
+    impl DispatchIntentPort for NoopIntent {
+        fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
+            Ok(())
+        }
+    }
+
+    let call = sample_call(Some("tok-valid"), true, false);
+    let mut ports = base_ports(false);
+    let binding = sample_binding();
+    let mut intent = NoopIntent;
+    let mut exchange = CountingExchange::ok("minted-gate7-jwt");
+    let inbound_headers = [
+        "X_Tatarus_Subject",
+        "X-Tatarus-Spiffe-Id",
+        "X-Tatarus-Approval-Ticket",
+        "Mcp-Param-Amount",
+        "Mcp_Method",
+        "X-Envoy-Original-Path",
+        "X_Forwarded_For",
+        "X-Client-Cert",
+        "Forwarded",
+        "Authoriza_tion",
+        "Proxy_Authorization",
+        "Content-Type",
+    ];
+
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path_with_headers(
+        &call,
+        &inbound_headers,
+        &valid_stream_settings(),
+        &binding,
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    ) else {
+        panic!("expected Forward");
+    };
+
+    for must_strip in [
+        "x_tatarus_subject",
+        "x-tatarus-spiffe-id",
+        "x-tatarus-approval-ticket",
+        "mcp-param-amount",
+        "mcp_method",
+        "x-envoy-original-path",
+        "x_forwarded_for",
+        "x-client-cert",
+        "forwarded",
+        "authoriza_tion",
+        "proxy_authorization",
+    ] {
+        assert!(
+            fwd.header_mutation
+                .remove_headers
+                .contains(&must_strip.to_owned()),
+            "missing `{must_strip}` in remove_headers: {:?}",
+            fwd.header_mutation.remove_headers
+        );
+    }
+    assert!(
+        !fwd.header_mutation
+            .remove_headers
+            .contains(&"content-type".to_owned())
+    );
+    assert!(
+        !fwd.header_mutation
+            .remove_headers
+            .contains(&"authorization".to_owned()),
+        "freshly injected Gate 7 authorization must not remain in remove_headers"
+    );
+    assert_eq!(
+        fwd.header_mutation.authorization(),
+        Some("Bearer minted-gate7-jwt")
+    );
+    let (_payload, dispatched) = fwd.forward.dispatch();
+    let mut closed = dispatched.not_sent();
+    assert!(closed.take_debt().is_some());
+}

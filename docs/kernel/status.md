@@ -24,7 +24,7 @@ fix the page.
   `16` `none` — `2,285` requirements upper-bound, `1,604` naming unbuilt
   components); `evidence.py --check` verifies **342** requirements with
   test-backed evidence (`5` `full`, `337` `partial`, `0` `qualified` over
-  `484` named tests); all **29** traceability unit tests pass.
+  `488` named tests); all **29** traceability unit tests pass.
 - **CI gates on `main`:** [`Verified CI`](../../.github/workflows/verified-ci.yml)
   enforces `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
@@ -129,7 +129,9 @@ adopted in Go in
 - from 10^21 up it is accepted only when the canonical spelling of its double
   has exactly the value that was written, so a number written as plain digits,
   whose canonical spelling has an exponent, is refused;
-- a spelling of such a number is at most 64 characters.
+- a spelling of an exponentiated number from 10^21 up is at most 64 characters
+  (and raw JSON number tokens across all magnitudes are capped at 4,096
+  characters before conversion).
 
 `1e+21`, `1e23`, `1E30` and `1.1805916207174113e+21` are accepted;
 `9007199254740992`, `9007199254740992.0`, `1e17`, `100000000000000000` and
@@ -179,22 +181,22 @@ What backs it, all in `tatarus-canon` unless said otherwise:
   one of 10^21 or more reaches it as a float and is denied
   (`permit_binding.rs`).
 
-What is not established. The rule before V9 was implemented in this crate and
-in Go and checked against each other. The V9 band has been implemented here
-only: the Go package and the other Rust crate (`zealous-bardeen`) have not
-adopted it, so they accept plain-digit numbers from 2^53 up to 10^21 that this
-crate refuses, and the differential run above would now report those as
-differences. The Nexus-Symbiote verifier is reported (by the Go session, not
-checked here) to refuse every plain-digit number from 2^53 up. A document
-refused here and accepted elsewhere fails closed at this crate. No claim of
-support for a requirement rests on the rule until the other implementations
-adopt it or the ledger records the differences as accepted.
+Cross-implementation alignment and what remains open. The V9 `[2^53, 10^21)`
+refused band and the 4,096-character raw number token ceiling are now enforced
+across `tatarus-canon`, the Go controller and JCS contract oracle
+(`controller/internal/jcs`, `contracts/jcs/go`), and the Python reference
+gateway and JCS oracle (`reference/tatarusgate/protocol.py`,
+`contracts/jcs/python`), verified against `tests/fixtures/numbers/vectors.json`
+in CI. What remains unverified here is a live differential replay against an
+external Nexus-Symbiote verifier binary (whose plain-digit refusal from 2^53 up
+was reported by the Go session rather than executed in this repository) and a
+post-V9 rerun of the 645,388-input `tools/differential` corpus.
 
 ## Traceability
 
 No requirement is marked qualified yet. [Evidence](../traceability/evidence.md)
 exists for **342 of 3,889** requirements (**303 of 2,757** security-critical:
-`5` `full`, `337` `partial`, `0` `qualified` over `484` named tests), by name of
+`5` `full`, `337` `partial`, `0` `qualified` over `488` named tests), by name of
 test and with what each test does not show. Beyond that is an upper bound
 ([coverage](../traceability/coverage.md), generated from the hand-kept
 [component map](../traceability/component-code.yaml)): of the **3,889**

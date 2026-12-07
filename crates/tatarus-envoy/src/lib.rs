@@ -71,6 +71,7 @@ pub use server::{
     DispatchIntentPort, DispatchIntentRequest, EnvoyForward, EnvoyImmediateResponse,
     ExchangeBinding, ExtAuthzOutcome, ExtProcRequestOutcome, ExtProcResponseOutcome,
     TokenExchangePort, TokenExchangeRefusal, TokenExchangeRequest, check_ext_authz,
-    process_ext_proc_request, process_ext_proc_request_with_intent, process_ext_proc_response,
-    run_envoy_request_path, run_envoy_request_path_with_intent,
+    check_ext_authz_with_headers, process_ext_proc_request, process_ext_proc_request_with_headers,
+    process_ext_proc_request_with_intent, process_ext_proc_response, run_envoy_request_path,
+    run_envoy_request_path_with_headers, run_envoy_request_path_with_intent,
 };

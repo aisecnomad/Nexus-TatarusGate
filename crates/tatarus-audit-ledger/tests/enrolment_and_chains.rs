@@ -1248,3 +1248,73 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
     );
     assert!(ledger.chain_len_for_instance(&inst_a) == 2);
 }
+
+#[test]
+fn backdated_enrolment_request_is_refused_and_valid_enrolment_clamps_not_before() {
+    use tatarus_audit_ledger::enrolment::MAX_ENROLMENT_REQUEST_AGE;
+
+    let world = AuditTestWorld::new();
+    let node_id = spiffe("gateway-enrol-clamp");
+    let svid_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let audit_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let as_of = T0.plus(Duration::from_secs(3_600));
+    let svid = VerifiedSvidAttestation {
+        spiffe_id: node_id.clone(),
+        svid_public_key: svid_key.public_key(),
+        svid_not_before: T0,
+        svid_not_after: as_of.plus(Duration::from_secs(3_600)),
+        pod_uid: None,
+    };
+
+    // 1. Backdated `requested_at` (> 5 minutes before `as_of`) is refused (`TG-AUD-063`).
+    let stale_requested_at =
+        as_of.minus(MAX_ENROLMENT_REQUEST_AGE.saturating_add(Duration::from_secs(1)));
+    let stale_req = sign_enrolment_request(
+        node_id.clone(),
+        None,
+        &svid_key,
+        &audit_key,
+        stale_requested_at,
+        as_of.plus(Duration::from_secs(7 * 24 * 3_600)),
+    )
+    .unwrap();
+    assert_eq!(
+        enrol_node_audit_key(
+            &stale_req,
+            Some(&svid),
+            &world.enrolment_signing_key,
+            &world.enrolment_cert,
+            &world.roots,
+            as_of,
+        ),
+        Err(EnrolmentError::InvalidAuditLifetime)
+    );
+
+    // 2. Fresh request within skew (2 minutes before `as_of`) enrols cleanly, AND its issued
+    //    certificate `not_before` is clamped to `as_of` (so it is NOT valid 1 minute before `as_of`).
+    let recent_requested_at = as_of.minus(Duration::from_secs(120));
+    let recent_req = sign_enrolment_request(
+        node_id,
+        None,
+        &svid_key,
+        &audit_key,
+        recent_requested_at,
+        as_of.plus(Duration::from_secs(7 * 24 * 3_600)),
+    )
+    .unwrap();
+    let enrolled = enrol_node_audit_key(
+        &recent_req,
+        Some(&svid),
+        &world.enrolment_signing_key,
+        &world.enrolment_cert,
+        &world.roots,
+        as_of,
+    )
+    .unwrap();
+    assert!(
+        !enrolled
+            .certified
+            .is_valid_at(as_of.minus(Duration::from_secs(60)))
+    );
+    assert!(enrolled.certified.is_valid_at(as_of));
+}

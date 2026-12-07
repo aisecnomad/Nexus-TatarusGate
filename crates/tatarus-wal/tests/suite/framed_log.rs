@@ -614,6 +614,53 @@ async fn a_frame_that_announces_more_than_the_limit_is_damage_and_is_not_allocat
 }
 
 #[tokio::test]
+async fn lowering_max_record_bytes_refuses_to_open_without_truncating_acknowledged_records() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let initial = FramedLogOptions {
+        max_segment_bytes: 16 * 1024,
+        max_record_bytes: 1024,
+    };
+    let (log, _, _) = open(&path, initial);
+    log.append(record(1, 100)).await.unwrap();
+    log.append(record(2, 800)).await.unwrap();
+    log.append(record(3, 120)).await.unwrap();
+    drop(log);
+
+    let file = last_segment(&path);
+    let durable_len = len_of(&file);
+
+    // Reopening with a smaller `max_record_bytes` (`512 < 800`) MUST fail closed
+    // with `RecordTooLarge` and leave all acknowledged records intact on disk (`TG-AUD-021`).
+    let shrunk = FramedLogOptions {
+        max_segment_bytes: 16 * 1024,
+        max_record_bytes: 512,
+    };
+    assert!(matches!(
+        open_err(&path, shrunk),
+        LogError::RecordTooLarge { max: 512 }
+    ));
+    assert_eq!(
+        len_of(&file),
+        durable_len,
+        "durable segment must not be truncated"
+    );
+
+    // Reopening with the original `max_record_bytes` recovers all 3 acknowledged records.
+    let (_, report, seen) = open(&path, initial);
+    assert_eq!(report.records, 3);
+    assert_eq!(report.dropped_bytes, 0);
+    assert_eq!(
+        seen,
+        vec![
+            (1, record(1, 100)),
+            (2, record(2, 800)),
+            (3, record(3, 120))
+        ]
+    );
+}
+
+#[tokio::test]
 async fn damage_before_the_last_segment_refuses_to_open() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("log");

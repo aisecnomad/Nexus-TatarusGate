@@ -164,6 +164,16 @@ pub enum StateStoreError {
     /// Delegation tree has zero remaining call budget (`AG-AUD-035`).
     #[error("delegation tree call budget exhausted")]
     CallBudgetExhausted,
+    /// Caller attempted to raise an established bucket's authoritative `hard_limit` (`F111-1`, `TG-AUD-061`).
+    #[error(
+        "mint transaction attempted to raise authoritative bucket hard limit from {configured} to {requested}"
+    )]
+    HardLimitTampered {
+        /// Authoritative bucket ceiling stored in the database.
+        configured: u64,
+        /// Higher ceiling supplied by the caller.
+        requested: u64,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -171,6 +181,7 @@ struct ZoneReplicaState {
     online: bool,
     commit_seq: u64,
     running_totals: BTreeMap<(String, String), u64>,
+    bucket_limits: BTreeMap<(String, String), u64>,
     consumed_approvals: BTreeSet<TicketId>,
     txns: BTreeMap<Txn, TxnRecord>,
 }
@@ -280,6 +291,7 @@ impl FencedTokenDatabase {
         if !target.online {
             target.commit_seq = source.commit_seq;
             target.running_totals = source.running_totals;
+            target.bucket_limits = source.bucket_limits;
             target.consumed_approvals = source.consumed_approvals;
             target.txns = source.txns;
             target.online = true;
@@ -365,6 +377,53 @@ impl FencedTokenDatabase {
         Ok(())
     }
 
+    /// Pins the authoritative `hard_limit` for `(tenant_id, limit_bucket)` across
+    /// all online zones (`F111-1`, `TG-AUD-061`, `DEP-097`).
+    ///
+    /// Once configured, any subsequent [`Self::commit_mint_tx`] call attempting
+    /// to pass a higher `hard_limit` fails closed with
+    /// [`StateStoreError::HardLimitTampered`], and narrowing cannot drop below
+    /// already-committed spend.
+    ///
+    /// # Errors
+    /// Returns [`StateStoreError`] if fenced, timed out, failing over, or below
+    /// already-committed spend.
+    pub fn configure_bucket_limit(
+        &mut self,
+        lease: &PrimaryLease,
+        tenant_id: impl Into<String>,
+        limit_bucket: impl Into<String>,
+        hard_limit: u64,
+        observed_latency: Duration,
+    ) -> Result<(), StateStoreError> {
+        self.verify_write_lease(lease, observed_latency)?;
+        let key = (tenant_id.into(), limit_bucket.into());
+        let primary_replica = self
+            .zones
+            .get(&self.active_lease.zone)
+            .filter(|r| r.online)
+            .ok_or(StateStoreError::ZoneUnavailable)?;
+        let current = primary_replica
+            .running_totals
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        if current > hard_limit {
+            return Err(StateStoreError::HighImpactLimitExceeded {
+                current,
+                requested: 0,
+                limit: hard_limit,
+            });
+        }
+        for replica in self.zones.values_mut() {
+            if replica.online {
+                replica.bucket_limits.insert(key.clone(), hard_limit);
+                replica.commit_seq = replica.commit_seq.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
     /// Registers a new delegation tree (`Txn`) record across all online zones (`DEP-086`, `DEP-168`).
     ///
     /// # Errors
@@ -393,6 +452,28 @@ impl FencedTokenDatabase {
         Ok(())
     }
 
+    /// Executes `io_work` under a monotonic [`std::time::Instant`] stopwatch and
+    /// commits `tx` only if wall-clock elapsed time stays within
+    /// [`PRIMARY_DB_DEADLINE`] (`50 ms`, `DEP-165`, `TG-AUD-061`).
+    ///
+    /// # Errors
+    /// Fails closed with [`StateStoreError::DeadlineExceeded`] without mutating
+    /// any state if `io_work` exceeds 50 ms.
+    pub fn commit_mint_tx_measured<F>(
+        &mut self,
+        lease: &PrimaryLease,
+        tx: &MintTransaction,
+        io_work: F,
+    ) -> Result<MintCommitReceipt, StateStoreError>
+    where
+        F: FnOnce() -> Result<(), StateStoreError>,
+    {
+        let started = std::time::Instant::now();
+        io_work()?;
+        let elapsed = started.elapsed();
+        self.commit_mint_tx(lease, tx, elapsed)
+    }
+
     /// Commits an atomic mint transaction updating high-impact running totals,
     /// single-use approval consumption, and monotonic taint watermark together
     /// across all online zones (`RMP-037`, `RMP-038`, `DEP-076`, `DEP-077`,
@@ -401,7 +482,9 @@ impl FencedTokenDatabase {
     /// # Errors
     /// Returns [`StateStoreError`] without mutating any state if the primary is
     /// fenced, the 50 ms deadline is exceeded, failover/loss is active, the
-    /// approval was already consumed, or the hard limit would be exceeded.
+    /// approval was already consumed, the caller attempted to raise an
+    /// established bucket's `hard_limit` (`F111-1`), or the hard limit would be
+    /// exceeded.
     pub fn commit_mint_tx(
         &mut self,
         lease: &PrimaryLease,
@@ -434,8 +517,18 @@ impl FencedTokenDatabase {
             return Err(StateStoreError::ApprovalAlreadyConsumed);
         }
 
-        // 2. Validate hard high-impact running total (`RMP-037`, `DEP-097`).
+        // 2. Validate authoritative high-impact running total (`RMP-037`, `DEP-097`, `F111-1`).
         let total_key = (tx.tenant_id.clone(), tx.limit_bucket.clone());
+        let effective_limit = match primary_replica.bucket_limits.get(&total_key).copied() {
+            Some(configured) if tx.hard_limit > configured => {
+                return Err(StateStoreError::HardLimitTampered {
+                    configured,
+                    requested: tx.hard_limit,
+                });
+            }
+            Some(configured) => configured.min(tx.hard_limit),
+            None => tx.hard_limit,
+        };
         let current = primary_replica
             .running_totals
             .get(&total_key)
@@ -445,14 +538,14 @@ impl FencedTokenDatabase {
             return Err(StateStoreError::HighImpactLimitExceeded {
                 current,
                 requested: tx.spend_amount,
-                limit: tx.hard_limit,
+                limit: effective_limit,
             });
         };
-        if new_total > tx.hard_limit {
+        if new_total > effective_limit {
             return Err(StateStoreError::HighImpactLimitExceeded {
                 current,
                 requested: tx.spend_amount,
-                limit: tx.hard_limit,
+                limit: effective_limit,
             });
         }
 
@@ -468,6 +561,10 @@ impl FencedTokenDatabase {
         let mut replicated_zones = 0_usize;
         for replica in self.zones.values_mut() {
             if replica.online {
+                replica
+                    .bucket_limits
+                    .entry(total_key.clone())
+                    .or_insert(effective_limit);
                 replica.running_totals.insert(total_key.clone(), new_total);
                 if let Some(ticket) = &tx.consume_approval {
                     replica.consumed_approvals.insert(ticket.clone());
