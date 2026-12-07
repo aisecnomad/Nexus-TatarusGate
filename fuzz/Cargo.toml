@@ -1,0 +1,62 @@
+[package]
+name = "tatarus-fuzz"
+version = "0.1.0"
+publish = false
+edition = "2021"
+# The fuzz crate is its own workspace root: it builds on a pinned nightly
+# with sanitizer instrumentation, which the main workspace does not pin, and
+# nothing in it ships in a release.
+[workspace]
+
+# cargo-fuzz marker: the fuzz directory is deliberately its own workspace,
+# not a member or excludee of the main one.
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# The libFuzzer runtime and the `fuzz_target!` macro, exact-pinned like every
+# other dependency in this repository (see docs/how-to/add-a-dependency.md).
+libfuzzer-sys = "=0.4.13"
+
+# The crates under test, from this checkout. `cargo fuzz` compiles them with
+# `--cfg fuzzing` and sanitizer coverage; their own limits bound every input.
+tatarus-canon = { path = "../crates/tatarus-canon" }
+tatarus-schema = { path = "../crates/tatarus-schema" }
+tatarus-mcp = { path = "../crates/tatarus-mcp" }
+
+# One binary per target. `cargo fuzz run <name>` selects one; the names match
+# the targets listed in .github/workflows/fuzz.yml.
+[[bin]]
+name = "fuzz_canon_parse"
+path = "fuzz_targets/fuzz_canon_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_schema_compile"
+path = "fuzz_targets/fuzz_schema_compile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_schema_validate"
+path = "fuzz_targets/fuzz_schema_validate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mcp_sse"
+path = "fuzz_targets/fuzz_mcp_sse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mcp_response"
+path = "fuzz_targets/fuzz_mcp_response.rs"
+test = false
+doc = false
+bench = false
