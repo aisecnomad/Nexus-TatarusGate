@@ -6,7 +6,7 @@ check it yourself. Measured latency numbers (on shared cloud runners, not the
 a hardware key store. If this page and the code disagree, the code is right:
 fix the page.
 
-**Current workspace snapshot (`main@6170939`, pinned Rust `1.100.0` via
+**Current workspace snapshot (`main@a8f6150`, pinned Rust `1.100.0` via
 `rust-toolchain.toml`, MSRV `1.97.0`):**
 
 - **38 Rust crates** under `crates/` (expanded from the original 11 foundation
@@ -205,7 +205,7 @@ named component on `main`.
 
 Each crate is implemented against its specification/ADR contract and reviewed
 with adversarial negative tests; unfixed findings remain recorded in
-[known limits](known-limits.md). The workspace on `main@6170939` contains **38
+[known limits](known-limits.md). The workspace on `main@a8f6150` contains **38
 Rust crates** under `crates/` (grouped below), plus the Go stdlib off-path
 reconciler under `controller/` and the Python reference gateway under
 `reference/`:

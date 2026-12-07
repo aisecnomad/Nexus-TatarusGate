@@ -52,6 +52,9 @@ go -C controller vet ./... && go -C controller test -race -count=1 ./...
 # Decision conformance vectors (TypeScript)
 (cd conformance && npm ci && npm test)
 
+# Reference gateway (Python oracle; see reference/README.md for venv setup)
+(cd reference && .venv/bin/python -m pytest tests/)
+
 # Local Phase 0 revocation drill & contract fixtures
 python3 examples/local_drill.py
 python3 tests/check_contracts.py

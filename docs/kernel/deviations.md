@@ -6,7 +6,7 @@ specification asks for that this release does not build. Each deviation
 links to the decision record that argues for it. If something here is wrong,
 the code is what runs. Read the code and fix this page.
 
-**What exists on `main@6170939`.** The Rust workspace under `crates/` contains
+**What exists on `main@a8f6150`.** The Rust workspace under `crates/` contains
 **38 crates** covering the foundation kernel plus all Phase 0–2 libraries
 (Engine, Policy, PAP, Registry, Token Service, Exchange Proof, Edge Auth,
 Federation, IdP Events/Session, Revocation + Global tier, Receipt WAL, Dispatch
