@@ -16,7 +16,7 @@ from .identity import AUDIENCE, ISSUER
 from .oauth import ProtectedResourceHandler
 from .backend import Egress
 from .transport import TLSServer, traced_request
-from .tracing import Tracing, http_status
+from .tracing import Tracing, http_status, remote_trace_id
 from .config import Snapshot
 from .protocol import TOOL, Refusal, admission_pin, read_rpc
 
@@ -56,9 +56,16 @@ class Node:
             return status, response, receipt
 
     def _decide(self, read_request, headers, identity, span):
+        caller_trace = None if isinstance(identity, Refusal) else remote_trace_id(headers)
+        if caller_trace is None:
+            decision_id = format_trace_id(span.get_span_context().trace_id)
+        else:
+            decision_id = format_trace_id(self.tracing.ids.generate_trace_id())
         event = {"policy": self.bundle, "route_generation": self.snapshot.generation,
                  "route_reviewers": self.snapshot.reviewers, "pin": self.pin,
-                 "mode": "reference", "trace": format_trace_id(span.get_span_context().trace_id)}
+                 "mode": "reference", "decision_id": decision_id, "trace": decision_id}
+        if caller_trace is not None:
+            event["caller_trace"] = {"id": caller_trace, "trusted": False}
         claims = None
         policy_sample = None
         try:
@@ -97,7 +104,7 @@ class Node:
                     if backend_method == "tools/list":
                         mint_event.pop("arguments_mac", None)
                     mint_receipt = evidence.append(conn, self.signer, mint_event)
-                get_current_span().set_attributes({"user.id": claims["sub"], "tatarus.receipt_hash": mint_receipt})
+                get_current_span().set_attribute("tatarus.receipt_hash", mint_receipt)
                 return token
 
             result = self.egress.forward(request, self.pin, mint)

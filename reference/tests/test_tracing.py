@@ -93,7 +93,13 @@ class TraceRoute(unittest.TestCase):
         self.assertEqual(len({s.context.span_id for s in (*gateway, *catalog)}), 5)
         records = [event for event in self.records() if event.get("txn") == self.txn]
         self.assertEqual([event["reason"] for event in records], ["token_mint", "token_mint", "allow"])
-        self.assertEqual({event["trace"] for event in records}, {TRACE_ID})
+        decision_ids = {event["decision_id"] for event in records}
+        self.assertEqual(len(decision_ids), 1)
+        decision_id, = decision_ids
+        self.assertEqual(len(decision_id), 32)
+        self.assertNotIn(decision_id, ("0" * 32, TRACE_ID))
+        self.assertEqual({event["trace"] for event in records}, {decision_id})
+        self.assertEqual([event["caller_trace"] for event in records], [{"id": TRACE_ID, "trusted": False}] * 3)
         self.assertEqual(digest(records[-1]), receipt)
 
         for call, event in zip(received.call_args_list, records[:2], strict=True):
@@ -114,16 +120,29 @@ class TraceRoute(unittest.TestCase):
             self.assertEqual(span.context.trace_id, int(TRACE_ID, 16))
             self.assertEqual(span.attributes["http.response.status_code"], 200)
             self.assertEqual(set(span.resource.attributes), {"service.name"})
-            self.assertEqual(span.attributes["user.id"], "usr_0123456789abcdef")
-            allowed = {"http.request.method", "http.response.status_code", "mcp.method.name", "user.id"}
+            self.assertNotIn("user.id", span.attributes)
+            allowed = {"http.request.method", "http.response.status_code", "mcp.method.name"}
             if span in gateway:
                 allowed.add("tatarus.receipt_hash")
             if span is server:
                 allowed.update(("tatarus.enforcement_mode", "tatarus.policy_bundle_version"))
             self.assertEqual(set(span.attributes), allowed)
             self.assertFalse(span.events)
-            for private in ("private-", self.txn, "Model Context Protocol", "Bearer "):
+            for private in ("private-", self.txn, "usr_0123456789abcdef", "Model Context Protocol", "Bearer "):
                 self.assertNotIn(private, span.to_json())
+
+    def test_replayed_caller_traceparent_cannot_collide_signed_decision_ids(self):
+        txn_a, txn_b = lab.new_txn(), lab.new_txn()
+        status_a, _, receipt_a = self.post({"traceparent": PARENT}, txn=txn_a)
+        status_b, _, receipt_b = self.post({"traceparent": PARENT}, txn=txn_b)
+        self.assertEqual((status_a, status_b), (200, 200))
+        by_digest = {digest(e): e for e in self.records()}
+        rec_a, rec_b = by_digest[receipt_a], by_digest[receipt_b]
+        self.assertNotEqual(rec_a["decision_id"], rec_b["decision_id"])
+        self.assertNotEqual(rec_a["trace"], TRACE_ID)
+        self.assertNotEqual(rec_b["trace"], TRACE_ID)
+        self.assertEqual(rec_a["caller_trace"], {"id": TRACE_ID, "trusted": False})
+        self.assertEqual(rec_b["caller_trace"], {"id": TRACE_ID, "trusted": False})
 
     def test_denials_with_absent_ambiguous_or_invalid_context_start_fresh_traces(self):
         cases = ({}, {"traceparent": PARENT, "TraceParent": PARENT},
@@ -145,11 +164,14 @@ class TraceRoute(unittest.TestCase):
         self.assertEqual({s.attributes["tatarus.receipt_hash"] for s in gateway}, receipts)
         for span in gateway:
             record = signed[span.attributes["tatarus.receipt_hash"]]
-            self.assertEqual(record["trace"], trace.format_trace_id(span.context.trace_id))
+            self.assertEqual(record["decision_id"], trace.format_trace_id(span.context.trace_id))
+            self.assertEqual(record["trace"], record["decision_id"])
+            self.assertNotIn("caller_trace", record)
             self.assertNotIn(record["trace"], ("0" * 32, TRACE_ID))
             self.assertIsNone(span.parent)
             self.assertEqual(span.attributes["http.response.status_code"], 403)
-            self.assertEqual(span.attributes["user.id"], record["sub"])
+            self.assertNotIn("user.id", span.attributes)
+            self.assertNotIn(record["sub"], span.to_json())
 
     def test_pre_authentication_refusals_use_local_roots_at_both_listeners(self):
         receipts = {}
@@ -172,7 +194,9 @@ class TraceRoute(unittest.TestCase):
         for span in gateway:
             receipt = span.attributes["tatarus.receipt_hash"]
             record = signed[receipt]
-            self.assertEqual(record["trace"], trace.format_trace_id(span.context.trace_id))
+            self.assertEqual(record["decision_id"], trace.format_trace_id(span.context.trace_id))
+            self.assertEqual(record["trace"], record["decision_id"])
+            self.assertNotIn("caller_trace", record)
             self.assertEqual(record["status"], receipts[receipt])
             self.assertFalse({"txn", "sub", "actor"} & record.keys())
 
@@ -187,9 +211,13 @@ class TraceRoute(unittest.TestCase):
         span, = gateway
         self.assertEqual(span.parent.span_id, int(PARENT_ID, 16))
         self.assertEqual(span.attributes["tatarus.receipt_hash"], receipt)
-        self.assertEqual(span.attributes["user.id"], "usr_0123456789abcdef")
+        self.assertNotIn("user.id", span.attributes)
+        self.assertNotIn("usr_0123456789abcdef", span.to_json())
         record, = [e for e in self.records() if digest(e) == receipt]
-        self.assertEqual((record["trace"], record["txn"], record["status"]), (TRACE_ID, self.txn, 403))
+        self.assertNotIn(record["decision_id"], ("0" * 32, TRACE_ID))
+        self.assertEqual(record["trace"], record["decision_id"])
+        self.assertEqual(record["caller_trace"], {"id": TRACE_ID, "trusted": False})
+        self.assertEqual((record["txn"], record["status"]), (self.txn, 403))
 
     def test_concurrent_calls_keep_their_own_receipt_and_parent(self):
         def invoke(n):
@@ -201,14 +229,22 @@ class TraceRoute(unittest.TestCase):
             replies = list(pool.map(invoke, range(1, 5)))
         gateway, catalog = self.spans()
         records = self.records()
+        seen_decisions = set()
         for n, (txn, (status, _, receipt)) in enumerate(replies, 1):
             self.assertEqual(status, 200)
             spans = [s for s in (*gateway, *catalog) if s.context.trace_id == n]
             self.assertEqual(len(spans), 5)
             local = [e for e in records if e.get("txn") == txn]
             self.assertEqual(len(local), 3)
-            self.assertEqual({e["trace"] for e in local}, {f"{n:032x}"})
+            decision_ids = {e["decision_id"] for e in local}
+            self.assertEqual(len(decision_ids), 1)
+            decision_id, = decision_ids
+            self.assertNotEqual(decision_id, f"{n:032x}")
+            seen_decisions.add(decision_id)
+            self.assertEqual({e["trace"] for e in local}, {decision_id})
+            self.assertEqual([e["caller_trace"] for e in local], [{"id": f"{n:032x}", "trusted": False}] * 3)
             self.assertEqual(digest(local[-1]), receipt)
+        self.assertEqual(len(seen_decisions), 4)
 
 
 class RecordingControls(unittest.TestCase):
