@@ -28,7 +28,7 @@ a line.
    update.
 
 5. **One cryptography provider.** All cryptography goes through
-   `tatarus-crypto`, the only crate that names `aws-lc-rs` (ADR-2). `ring`,
+   `tatarus-crypto`, the only crate that names `aws-lc-rs` (ADR 0004). `ring`,
    `openssl`, `openssl-sys` and `native-tls` are banned in `[bans]`, as are
    `rustls-native-certs` and `webpki-roots` (ambient trust) and `reqwest`
    (its own TLS and proxy behaviour).

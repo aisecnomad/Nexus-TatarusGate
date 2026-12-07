@@ -20,8 +20,9 @@ ignore = [
     # It is transitive only — `cedar-policy-core` and `serde_with` pull it —
     # and the workspace pins `cedar-policy =4.15.0` exactly. Revisit when the
     # Cedar dependency chain moves off `chrono` or an advisory with impact
-    # lands. Recorded 2026-12-07 (repository grade follow-up, F5).
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained-only, transitive via cedar-policy-core/serde_with; revisit on the next cedar-policy pin" },
+    # lands. Recorded 2026-12-07 as known limit SUP-1 in
+    # docs/kernel/known-limits.md.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained-only, transitive via cedar-policy-core/serde_with (SUP-1); revisit on the next cedar-policy pin" },
 ]
 
 [licenses]
