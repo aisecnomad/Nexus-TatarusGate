@@ -18,7 +18,7 @@ Every decision leaves a signed, chained receipt. The controls sit outside the mo
 [![Dependency Review][dep-review-badge]][dep-review-url]
 
 [![License: MIT][license-badge]][license-url]
-[![Tests: 2,880+][tests-badge]](#current-implementation-status)
+[![Tests: 2,990+][tests-badge]](#current-implementation-status)
 
 <br/>
 
@@ -58,7 +58,7 @@ Principles: deterministic policy evaluation, cryptographic delegation, hardware-
 
 ## Current Implementation Status
 
-> **Pre-Release 1a (active engineering on `main`):** TatarusGate currently ships **38 Rust crates** under `crates/`, a Go stdlib off-path reconciler under `controller/`, a Python reference gateway under `reference/`, and **2,880+ automated checks** (`2,542` passed, `7` ignored across `169` Rust workspace test/doctest suites, `34` Go `-race` tests, `123` Python reference tests, `158` CI Python tests, and `29` traceability tests). Library code exists for **20 of 36** specified components (`58.8%` upper-bound coverage of the 3,889-requirement specification; **342 requirements** with test-backed entries in [`docs/traceability/evidence.md`](docs/traceability/evidence.md)). **No release (`1a`, `1b`, or `2`) has exited operational qualification yet.**
+> **Pre-Release 1a (active engineering on `main`):** TatarusGate currently ships **38 Rust crates** under `crates/`, a Go stdlib off-path reconciler under `controller/`, a Python reference gateway under `reference/`, a TypeScript conformance suite under `conformance/`, five `cargo-fuzz` parse targets under `fuzz/`, and **2,990+ automated checks** (`2,549` passed, `7` ignored across `170` Rust workspace test/doctest suites, `114` Go `-race` test runs, `25` TypeScript conformance tests, `123` Python reference tests, `158` CI Python tests, and `29` traceability tests). Library code exists for **20 of 36** specified components (`58.8%` upper-bound coverage of the 3,889-requirement specification; **342 requirements** with test-backed entries in [`docs/traceability/evidence.md`](docs/traceability/evidence.md)). **No release (`1a`, `1b`, or `2`) has exited operational qualification yet.**
 
 | Phase | Scope | Code / Library Status | Operational Exit Gate | Details |
 |-------|-------|-----------------------|-----------------------|---------|
@@ -278,4 +278,4 @@ TatarusGate's own code is released under the [MIT License](LICENSE). Dependencie
 [dep-review-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/dependency-review.yml
 [license-badge]: https://img.shields.io/badge/License-MIT-blue.svg
 [license-url]: LICENSE
-[tests-badge]: https://img.shields.io/badge/tests-2%2C880%2B-brightgreen
+[tests-badge]: https://img.shields.io/badge/tests-2%2C990%2B-brightgreen

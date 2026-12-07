@@ -6,16 +6,18 @@ check it yourself. Measured latency numbers (on shared cloud runners, not the
 a hardware key store. If this page and the code disagree, the code is right:
 fix the page.
 
-**Current workspace snapshot (`main@a8f6150`, pinned Rust `1.100.0` via
+**Current workspace snapshot (`main@79ec7cb`, pinned Rust `1.100.0` via
 `rust-toolchain.toml`, MSRV `1.97.0`):**
 
 - **38 Rust crates** under `crates/` (expanded from the original 11 foundation
-  crates across Phases 0–2 and early Phases 3a/3b), passing **`2,542`** tests
-  (`0` failed, `7` ignored) across `169` test and doctest suites via
+  crates across Phases 0–2 and early Phases 3a/3b), passing **`2,549`** tests
+  (`0` failed, `7` ignored) across `170` test and doctest suites via
   `cargo test --workspace --locked`.
-- **Go off-path controller** (`controller/`, Go stdlib-only, `34` `-race` tests),
-  **Python reference gateway** (`reference/`, `123` unit tests), and **CI
-  verification suite** (`tools/ci/tests`, `158` unit tests).
+- **Go off-path controller & JCS oracle** (`controller/` `110` test runs,
+  `contracts/jcs/go` `4` tests — `114` Go `-race` test runs total, Go
+  stdlib-only), **TypeScript decision conformance suite** (`conformance/`, `25`
+  tests), **Python reference gateway** (`reference/`, `123` unit tests), and
+  **CI verification suite** (`tools/ci/tests`, `158` unit tests).
 - **Traceability register:** `python3 tools/traceability/validate.py` accepts
   all **3,889** normative requirements across 23 files; `coverage.py --check`
   reports **20 of 36** components with code (`18` `library`, `2` `primitives`,
@@ -205,7 +207,7 @@ named component on `main`.
 
 Each crate is implemented against its specification/ADR contract and reviewed
 with adversarial negative tests; unfixed findings remain recorded in
-[known limits](known-limits.md). The workspace on `main@a8f6150` contains **38
+[known limits](known-limits.md). The workspace on `main@79ec7cb` contains **38
 Rust crates** under `crates/` (grouped below), plus the Go stdlib off-path
 reconciler under `controller/` and the Python reference gateway under
 `reference/`:
@@ -240,8 +242,11 @@ service binaries, Helm packaging, and GPU/auditor inference services).
   closed by design.
 - **Real-disk power-cut durability:** `fsync` ordering is tested by fault
   injection, not by a physical power cut.
-- **Continuous fuzzing:** Beyond the `67` `proptest!` suites in the workspace,
-  dedicated continuous fuzzing corpora are not yet wired into CI.
+- **Long-horizon fuzzing campaigns:** Beyond the `67` `proptest!` suites in the
+  workspace, `fuzz/` now provides five `libFuzzer` targets for untrusted parse
+  surfaces (`tatarus-canon`, `tatarus-schema`, `tatarus-mcp`) wired into
+  `.github/workflows/fuzz.yml` for short PR checks and weekly scheduled runs;
+  multi-day/distributed production corpus campaigns remain open.
 - **Live cluster operational gates:** `Verified CI` runs on every PR and push
   to `main`, including local/kind rehearsals (`revocation-cluster.yml`,
   `envoy-wire-baseline.yml`, `spire-workload-api.yml`, `upstream-baseline.yml`,

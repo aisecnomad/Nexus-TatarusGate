@@ -15,6 +15,7 @@ TatarusGate follows [ADR 0001 — Language follows the plane](docs/adr/0001-lang
 | Decision conformance suite (`conformance/`) | TypeScript (`Node 20+`) | `(cd conformance && npm ci && npm test)` |
 | Contract oracles (`contracts/`) | Go + Python | `(cd contracts/jcs/go && go test ./...)` |
 | Reference gateway (`reference/`), local drills (`examples/`), and traceability tooling (`tools/traceability/`) | Python `3.11+` | `python3 examples/local_drill.py` |
+| Parse-surface fuzz targets (`fuzz/`) | Rust nightly (`nightly-2026-12-06`) + `cargo-fuzz` | `(cd fuzz && cargo +nightly-2026-12-06 fuzz run fuzz_canon_parse -- -max_total_time=60)` |
 | Admin console *(planned — Phase 5)* | TypeScript | *Not yet built* |
 
 ### Prerequisites

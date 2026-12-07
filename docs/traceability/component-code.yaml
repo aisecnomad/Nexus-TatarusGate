@@ -19,15 +19,16 @@ components:
   pep:
     level: primitives
     crates:
+    - tatarus-pep
     - tatarus-mcp
     - tatarus-net
     - tatarus-schema
     - tatarus-edge-auth
-    note: 'No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries,
-      and so do gates 1 and 2 for a user''s token at the edge (tatarus-edge-auth, ADR 0025): RFC 9068
-      tokens against pinned issuers, DPoP proofs with the replay cache and the session hold, requireDpop,
-      maxAuthAge, the challenges and the RFC 9728 metadata. The level stays primitives: the workload side
-      of gate 1, the other gates and a running enforcement point are not here.'
+    note: 'tatarus-pep provides the typed 8-gate enforcement hook shared by both data planes
+      and exercised end-to-end against tatarus-engine in crates/tatarus-engine/tests/eight_gate_slice.rs
+      (PR #151), alongside strict MCP mediation, transport, and edge OAuth 2.1 validation
+      (tatarus-edge-auth, ADR 0025). The level stays primitives until a running network enforcement
+      point binary closes live proxy execution.'
   token-service:
     level: library
     crates:
@@ -185,10 +186,10 @@ components:
       anti-rollback, shadow diffing, staged canary auto-rollback, and 15-minute rollout freshness.
   controller:
     level: none
-    note: 'Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
-      fail-closed Envoy/Gateway API route admission, two-reviewer Registry admission & quarantine, policy
-      canary rollback & Engine convergence). Held at level: none in this Rust crate map until coverage.py
-      indexes Go packages alongside crates.'
+    note: 'Go stdlib-only off-path control plane packages exist at controller/pkg/reconcile and
+      controller/pkg/rollout (ADR-M001: fail-closed Envoy/Gateway API route admission, two-reviewer
+      Registry admission & quarantine, policy canary rollback & Engine convergence). Held at
+      level: none in this Rust crate map until coverage.py indexes Go packages alongside crates.'
   sandbox:
     level: none
   shim:
