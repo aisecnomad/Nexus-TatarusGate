@@ -225,7 +225,7 @@ See the [Getting Started](docs/getting-started.md) guide for deployment instruct
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code standards, and the pull request process.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code standards, and the pull request process. Who writes this code and what every line passes before it reaches `main` is on the [code provenance](docs/governance/code-provenance.md) page.
 
 ## Security
 
