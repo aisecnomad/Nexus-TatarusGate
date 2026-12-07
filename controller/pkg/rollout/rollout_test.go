@@ -10,6 +10,26 @@ import (
 
 var baseTime = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 
+// fakeClock is a controllable Clock for lifecycle tests: the test advances it
+// in step with the fake wall-clock timestamps passed to the stage methods,
+// so the promotion window is measured on the injected clock (M-140-2).
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (f *fakeClock) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.t
+}
+
+func (f *fakeClock) set(t time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.t = t
+}
+
 func highErrorRateTrigger(maxErrorBPS uint64) RollbackTrigger {
 	return func(s TelemetrySnapshot) (bool, string) {
 		if s.TotalRequests == 0 {
@@ -76,9 +96,10 @@ func TestPhase0FoundationsCannotEnterOffOrAuditMode(t *testing.T) {
 }
 
 func TestTunableControlFullLifecycleOffAuditEnforceAndAutoRollback(t *testing.T) {
-	c, err := NewController(baseTime)
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
 	if err != nil {
-		t.Fatalf("NewController: %v", err)
+		t.Fatalf("NewControllerWithClock: %v", err)
 	}
 
 	const ctrl = "dlp_outbound_scanner"
@@ -103,6 +124,7 @@ func TestTunableControlFullLifecycleOffAuditEnforceAndAutoRollback(t *testing.T)
 
 	// 2. Enter StageAudit; would-be refusals are recorded without refusing traffic.
 	tAudit := baseTime.Add(time.Hour)
+	fc.set(tAudit)
 	if err := c.EnterAudit(ctrl, tAudit); err != nil {
 		t.Fatalf("EnterAudit: %v", err)
 	}
@@ -117,12 +139,14 @@ func TestTunableControlFullLifecycleOffAuditEnforceAndAutoRollback(t *testing.T)
 
 	// Promotion 1 second short of 14 days MUST fail closed.
 	almostTwoWeeks := tAudit.Add(MinAuditPeriod - time.Second)
+	fc.set(almostTwoWeeks)
 	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), almostTwoWeeks); !errors.Is(err, ErrAuditWindowIncomplete) {
 		t.Fatalf("premature promote = %v, want ErrAuditWindowIncomplete", err)
 	}
 
 	// Promotion without a rollback trigger MUST fail closed.
 	twoWeeks := tAudit.Add(MinAuditPeriod)
+	fc.set(twoWeeks)
 	if err := c.PromoteToEnforce(ctrl, nil, twoWeeks); !errors.Is(err, ErrMissingRollbackTrigger) {
 		t.Fatalf("nil trigger promote = %v, want ErrMissingRollbackTrigger", err)
 	}
@@ -153,6 +177,7 @@ func TestTunableControlFullLifecycleOffAuditEnforceAndAutoRollback(t *testing.T)
 
 	// 4. Elevated error rate trips automatic rollback to StageAudit and resets audit clock.
 	tRollback := twoWeeks.Add(2 * time.Minute)
+	fc.set(tRollback)
 	ev, err = c.CheckRollback(ctrl, TelemetrySnapshot{
 		ObservedAt:    tRollback,
 		TotalRequests: 1000,
@@ -174,6 +199,40 @@ func TestTunableControlFullLifecycleOffAuditEnforceAndAutoRollback(t *testing.T)
 	res, err = c.Evaluate(ctrl, "req-post-rollback", true, "dlp_secret_detected", tRollback.Add(time.Second))
 	if err != nil || !res.Allow || !res.WouldRefuse || res.Stage != StageAudit {
 		t.Fatalf("post-rollback Evaluate = %+v, err=%v", res, err)
+	}
+}
+
+func TestPromoteToEnforceIgnoresCallerSuppliedFutureWallClock(t *testing.T) {
+	// M-140-2 regression: a caller-supplied future `now` must not satisfy the
+	// 14-day audit window. Only time elapsed on the Controller's own clock
+	// counts.
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+
+	const ctrl = "future_wall_clock_probe"
+	if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	tAudit := baseTime.Add(time.Hour)
+	fc.set(tAudit)
+	if err := c.EnterAudit(ctrl, tAudit); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+
+	// Only 1 hour has elapsed on the Controller clock, but the caller claims
+	// 15 days have passed on the wall clock. Promotion MUST fail closed.
+	fc.set(tAudit.Add(time.Hour))
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), tAudit.Add(15*24*time.Hour)); !errors.Is(err, ErrAuditWindowIncomplete) {
+		t.Fatalf("future wall-clock promote = %v, want ErrAuditWindowIncomplete", err)
+	}
+
+	// After a genuine 14 days on the Controller clock, promotion succeeds.
+	fc.set(tAudit.Add(MinAuditPeriod))
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), tAudit.Add(MinAuditPeriod)); err != nil {
+		t.Fatalf("PromoteToEnforce after genuine window: %v", err)
 	}
 }
 
