@@ -5,10 +5,12 @@
 //! provider lease continuation for model routes only (`DEP-122`).
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use tatarus_core::{BackendName, Reason, Sha256Digest, UnixMillis};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 use crate::auth::{CallerRole, ReleaseProof, VaultSecretRef};
 use crate::credential::{
@@ -64,7 +66,6 @@ pub struct CredentialReleaseRequest<'a> {
 
 /// Raw credential response returned by an [`ExternalVaultPort`] adapter before
 /// [`VaultBroker`] validates its kind, characters and short-lived ceiling.
-#[derive(Debug)]
 pub struct RawVaultReply {
     /// Outbound HTTP header name (e.g. `"authorization"` or `"x-api-key"`).
     pub header_name: String,
@@ -78,6 +79,25 @@ pub struct RawVaultReply {
     pub expires_at: UnixMillis,
     /// Measured adapter call latency (`DEP-120`: must be `<= 250 ms`).
     pub elapsed: Duration,
+}
+
+impl Drop for RawVaultReply {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl fmt::Debug for RawVaultReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawVaultReply")
+            .field("header_name", &self.header_name)
+            .field("header_prefix", &self.header_prefix)
+            .field("secret", &"<redacted>")
+            .field("kind", &self.kind)
+            .field("expires_at", &self.expires_at)
+            .field("elapsed", &self.elapsed)
+            .finish()
+    }
 }
 
 /// Transport/adapter failures from an external vault (`DEP-120`, `DEP-121`).
@@ -306,10 +326,10 @@ impl VaultBroker {
 
         // 4. Call external vault with strict 250 ms deadline (`DEP-120`).
         let live_res = match vault.fetch_short_lived_credential(secret_ref, VAULT_DEADLINE) {
-            Ok(raw) if raw.elapsed <= VAULT_DEADLINE => EgressCredential::new(
+            Ok(mut raw) if raw.elapsed <= VAULT_DEADLINE => EgressCredential::new(
                 &raw.header_name,
                 &raw.header_prefix,
-                raw.secret,
+                std::mem::take(&mut raw.secret),
                 raw.kind,
                 raw.expires_at,
                 now,
@@ -398,7 +418,7 @@ impl VaultBroker {
 }
 
 /// Stored entry inside [`InMemoryExternalVault`] for deterministic testing.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StoredVaultSecret {
     /// Outbound HTTP header name.
     pub header_name: String,
@@ -410,6 +430,24 @@ pub struct StoredVaultSecret {
     pub kind: CredentialKind,
     /// Expiration timestamp.
     pub expires_at: UnixMillis,
+}
+
+impl Drop for StoredVaultSecret {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl fmt::Debug for StoredVaultSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredVaultSecret")
+            .field("header_name", &self.header_name)
+            .field("header_prefix", &self.header_prefix)
+            .field("secret", &"<redacted>")
+            .field("kind", &self.kind)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Deterministic in-memory external vault adapter for testing HashiCorp Vault,

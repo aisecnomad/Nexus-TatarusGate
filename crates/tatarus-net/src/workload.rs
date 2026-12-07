@@ -16,7 +16,7 @@ use tokio::net::UnixStream;
 use tokio::task::AbortHandle;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{IdentityError, IdentitySource, WorkloadIdentity};
+use crate::{IdentityError, IdentitySource, PeerCredPolicy, UdsPeer, WorkloadIdentity};
 
 const ENDPOINT: &str = "http://localhost/SpiffeWorkloadAPI/FetchX509SVID";
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
@@ -45,6 +45,10 @@ pub enum WorkloadApiError {
     /// The agent delivered an X.509 certificate revocation list.
     #[error("the Workload API requires X.509 CRL enforcement")]
     RevocationList,
+    /// The peer process on the Unix socket did not satisfy the configured
+    /// `SO_PEERCRED` policy.
+    #[error("the Workload API peer credentials did not satisfy the configured policy")]
+    PeerCredentials,
     /// The selected credential failed local key or certificate validation.
     #[error("the Workload API returned invalid identity material")]
     Identity(#[from] IdentityError),
@@ -54,9 +58,10 @@ pub(crate) async fn connect_and_read(
     socket: &Path,
     expected: &SpiffeId,
     timeout: Duration,
+    peer_policy: Option<PeerCredPolicy>,
 ) -> Result<(WorkloadApi, WorkloadIdentity), WorkloadApiError> {
     tokio::time::timeout(timeout, async {
-        WorkloadApi::connect(socket)
+        WorkloadApi::connect_with_peer_policy(socket, peer_policy)
             .await?
             .next_identity(expected)
             .await
@@ -70,6 +75,7 @@ pub(crate) async fn follow(
     socket: PathBuf,
     expected: SpiffeId,
     stream: WorkloadApi,
+    peer_policy: Option<PeerCredPolicy>,
 ) {
     let mut stream = Some(stream);
     loop {
@@ -87,7 +93,7 @@ pub(crate) async fn follow(
             .unwrap_or(Err(WorkloadApiError::Deadline))
         } else {
             tokio::time::sleep(RECONNECT_DELAY).await;
-            connect_and_read(&socket, &expected, RECONNECT_TIMEOUT).await
+            connect_and_read(&socket, &expected, RECONNECT_TIMEOUT, peer_policy).await
         };
         let Some(identity) = source.upgrade() else {
             return;
@@ -96,11 +102,31 @@ pub(crate) async fn follow(
             Ok((next, credentials)) => {
                 stream = Some(next);
                 if let Err(error) = identity.replace_workload(credentials) {
-                    identity.withdraw_workload();
-                    tracing::warn!(%error, "Workload API credential refused");
+                    if matches!(error, IdentityError::NotYetValid)
+                        && identity.presentable().is_some()
+                    {
+                        tracing::warn!(
+                            %error,
+                            "Workload API credential not yet valid; retaining active identity"
+                        );
+                    } else {
+                        identity.withdraw_workload();
+                        tracing::warn!(%error, "Workload API credential refused");
+                    }
                 }
             }
             Err(WorkloadApiError::Unavailable | WorkloadApiError::Deadline) => {}
+            Err(ref error)
+                if matches!(
+                    error,
+                    WorkloadApiError::Identity(IdentityError::NotYetValid)
+                ) && identity.presentable().is_some() =>
+            {
+                tracing::warn!(
+                    %error,
+                    "Workload API credential not yet valid; retaining active identity"
+                );
+            }
             Err(error) => {
                 identity.withdraw_workload();
                 tracing::warn!(%error, "Workload API credential withdrawn");
@@ -122,12 +148,31 @@ impl WorkloadApi {
     /// # Errors
     /// Fails on an unusable local socket or an invalid gRPC response.
     pub async fn connect(socket: &Path) -> Result<Self, WorkloadApiError> {
+        Self::connect_with_peer_policy(socket, None).await
+    }
+
+    /// Opens the local agent's X.509-SVID stream, enforcing an optional Unix
+    /// `SO_PEERCRED` peer-credential policy before negotiating HTTP/2.
+    ///
+    /// # Errors
+    /// Fails on an unusable local socket, `SO_PEERCRED` peer policy rejection,
+    /// or an invalid gRPC response.
+    pub async fn connect_with_peer_policy(
+        socket: &Path,
+        peer_policy: Option<PeerCredPolicy>,
+    ) -> Result<Self, WorkloadApiError> {
         if !socket.is_absolute() {
             return Err(WorkloadApiError::SocketPath);
         }
         let socket = UnixStream::connect(socket)
             .await
             .map_err(|_| WorkloadApiError::Unavailable)?;
+        if let Some(policy) = peer_policy {
+            let peer = UdsPeer::of(&socket).map_err(|_| WorkloadApiError::PeerCredentials)?;
+            if !policy.permits(&peer) {
+                return Err(WorkloadApiError::PeerCredentials);
+            }
+        }
         let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
             .await
             .map_err(|_| WorkloadApiError::Unavailable)?;

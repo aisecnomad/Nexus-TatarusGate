@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
@@ -336,6 +336,7 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
 
     let receipt = approved
         .injection_receipt
+        .as_ref()
         .expect("credential injection must emit a receipt");
     assert_eq!(receipt.pinned_origin, "https://api.saas-a.example:443");
     assert_eq!(receipt.provider_ttl_secs, 180);
@@ -767,4 +768,102 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
             1
         );
     }
+}
+
+#[test]
+fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks_rebound_redirect()
+{
+    let origin = PinnedOrigin::parse("https://api.public-tool.example").unwrap();
+    let mut gw = EgressGateway::new();
+    gw.register_route(EgressRoutePolicy {
+        origin: origin.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        partner_id: None,
+    });
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/uncred-caller");
+    let tree = txn("del-00000000-0000-4000-8000-000000000099");
+    let ips = public_ip();
+
+    let EgressOutcome::Allow(approved) = gw.prepare_outbound(
+        &EgressRequest {
+            tenant_id: "tenant-a",
+            workload: &workload,
+            txn: &tree,
+            pool: EgressPool::UntrustedTier,
+            traffic_kind: EgressTrafficKind::ToolCall,
+            method: "GET",
+            destination: &origin,
+            path_and_query: "/v1/public/status",
+            resolved_ips: &ips,
+            inbound_headers: &[
+                ("authorization".to_owned(), "Bearer leaked".to_owned()),
+                ("authoriza_tion".to_owned(), "Bearer smuggled".to_owned()),
+                (
+                    "proxy-authorization".to_owned(),
+                    "Basic c2VjcmV0".to_owned(),
+                ),
+                ("cookie".to_owned(), "session=secret-cookie".to_owned()),
+                (
+                    "x-tatarus-internal-actor".to_owned(),
+                    "forged-admin".to_owned(),
+                ),
+                ("x-forwarded-for".to_owned(), "127.0.0.1".to_owned()),
+                ("accept".to_owned(), "application/json".to_owned()),
+            ],
+            body: b"",
+            credential: None,
+            partner_nonce: None,
+            break_glass_bypass: false,
+        },
+        None,
+        T0,
+    ) else {
+        panic!("expected Allow with sanitized headers");
+    };
+
+    for forbidden in [
+        "authorization",
+        "authoriza_tion",
+        "proxy-authorization",
+        "cookie",
+        "x-tatarus-internal-actor",
+        "x-forwarded-for",
+    ] {
+        assert!(
+            !approved.headers.iter().any(|(k, _)| k == forbidden),
+            "forbidden inbound header {forbidden} leaked to external destination"
+        );
+    }
+    assert!(
+        approved
+            .headers
+            .iter()
+            .any(|(k, v)| k == "accept" && v == "application/json")
+    );
+    assert!(
+        approved
+            .headers
+            .iter()
+            .any(|(k, v)| k == "host" && v == "api.public-tool.example:443")
+    );
+
+    let rebind_ip = [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))];
+    assert!(matches!(
+        gw.validate_redirect_target_with_ips(
+            &origin,
+            "https://api.public-tool.example",
+            &rebind_ip,
+            false
+        ),
+        Err(EgressDenyReason::SsrfBlocked(_))
+    ));
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &origin,
+            "https://api.public-tool.example",
+            &ips,
+            false
+        ),
+        Ok(())
+    );
 }

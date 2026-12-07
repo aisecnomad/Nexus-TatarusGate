@@ -789,11 +789,25 @@ impl Client {
         }
         let mut pooled = self.inner.checkout(destination);
         let mut request = request;
+        let mut retried_stale_link = false;
         loop {
             let connection = match pooled.take() {
                 Some(connection) => connection,
                 None => self.connect(destination, deadline).await?,
             };
+            let now = self.inner.source.clock().now();
+            let presenting = Generation::of(&self.inner.source);
+            if !connection.link.usable(now, &presenting) {
+                self.inner.retire_rotated(now, &presenting);
+                if !retried_stale_link {
+                    retried_stale_link = true;
+                    continue;
+                }
+                if connection.link.server.is_expired_at(now) {
+                    return Err(ClientError::Handshake(HandshakeError::server_expired()));
+                }
+                return Err(ClientError::Handshake(HandshakeError::OwnIdentityExpired));
+            }
             let reused = connection.reused;
             match self
                 .exchange(destination, connection, &target, request, deadline)

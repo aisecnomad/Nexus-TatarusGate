@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::provider;
+use crate::uds::PeerCredPolicy;
 use crate::workload::{WorkloadApiError, connect_and_read, follow};
 
 /// The largest identity file that is read, in bytes. A certificate chain or a
@@ -511,10 +512,35 @@ impl IdentitySource {
         clock: Arc<dyn Clock>,
         startup_timeout: Duration,
     ) -> Result<Arc<Self>, WorkloadApiError> {
-        let (stream, identity) = connect_and_read(&socket, &expected, startup_timeout).await?;
+        Self::from_workload_api_with_peer_policy(socket, expected, clock, startup_timeout, None)
+            .await
+    }
+
+    /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving,
+    /// enforcing an optional Unix `SO_PEERCRED` peer-credential policy.
+    ///
+    /// # Errors
+    /// Fails if the agent violates `peer_policy` or cannot supply a currently
+    /// valid credential with the requested SPIFFE identity by the startup
+    /// timeout.
+    pub async fn from_workload_api_with_peer_policy(
+        socket: PathBuf,
+        expected: SpiffeId,
+        clock: Arc<dyn Clock>,
+        startup_timeout: Duration,
+        peer_policy: Option<PeerCredPolicy>,
+    ) -> Result<Arc<Self>, WorkloadApiError> {
+        let (stream, identity) =
+            connect_and_read(&socket, &expected, startup_timeout, peer_policy).await?;
         validate_workload_time(&identity, clock.as_ref())?;
         let source = Self::fixed(identity, clock);
-        let task = tokio::spawn(follow(Arc::downgrade(&source), socket, expected, stream));
+        let task = tokio::spawn(follow(
+            Arc::downgrade(&source),
+            socket,
+            expected,
+            stream,
+            peer_policy,
+        ));
         if let Err(handle) = source.workload_task.set(task.abort_handle()) {
             handle.abort();
             return Err(WorkloadApiError::Unavailable);
@@ -708,10 +734,7 @@ fn validate_workload_time(
     clock: &dyn Clock,
 ) -> Result<(), IdentityError> {
     ensure_not_expired(identity, clock)?;
-    if identity.not_before() > clock.now() {
-        return Err(IdentityError::NotYetValid);
-    }
-    Ok(())
+    ensure_started(identity, clock)
 }
 
 impl fmt::Debug for IdentitySource {
@@ -733,9 +756,7 @@ fn ensure_not_expired(identity: &WorkloadIdentity, clock: &dyn Clock) -> Result<
     }
 }
 
-/// Refuses a replacement that starts later than the skew allowance. Not
-/// applied at start-up: with no previous identity there is nothing to protect,
-/// and the same certificate becomes valid by itself a moment later.
+/// Refuses a certificate that starts later than [`MAX_NOT_BEFORE_SKEW`] allows.
 fn ensure_started(identity: &WorkloadIdentity, clock: &dyn Clock) -> Result<(), IdentityError> {
     if identity.not_before() > clock.now().plus(MAX_NOT_BEFORE_SKEW) {
         Err(IdentityError::NotYetValid)
@@ -849,4 +870,80 @@ fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, I
         return Err(IdentityError::TooLarge { part });
     }
     Ok(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_core::{ManualClock, TrustDomain};
+    use tatarus_devpki::{DevCa, LeafTemplate};
+
+    #[test]
+    fn workload_api_replacement_honors_not_before_skew_and_keeps_valid_identity_on_refusal() {
+        let now = UnixMillis(1_800_000_000_000);
+        let clock = Arc::new(ManualClock::new(now));
+        let domain = TrustDomain::parse("dev.example").unwrap();
+        let id = SpiffeId::parse("spiffe://dev.example/ns/agents/sa/worker").unwrap();
+        let ca = DevCa::generate(&domain).unwrap();
+
+        let initial_issued = ca
+            .issue_unchecked(&LeafTemplate::workload(
+                &id,
+                None,
+                Duration::from_secs(3600),
+                now,
+            ))
+            .unwrap();
+        let initial = WorkloadIdentity::from_pem(
+            initial_issued.cert_chain_pem().as_bytes(),
+            initial_issued.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let initial_thumbprint = *initial.certificate_thumbprint();
+        let source = IdentitySource::fixed(initial, clock);
+
+        // Replacement starting within MAX_NOT_BEFORE_SKEW (+30s <= 60s) is accepted.
+        let mut within_skew_template =
+            LeafTemplate::workload(&id, None, Duration::from_secs(3600), now);
+        within_skew_template.not_before = now.plus(Duration::from_secs(30));
+        within_skew_template.not_after = now.plus(Duration::from_secs(3600));
+        let within_skew_issued = ca.issue_unchecked(&within_skew_template).unwrap();
+        let within_skew = WorkloadIdentity::from_pem(
+            within_skew_issued.cert_chain_pem().as_bytes(),
+            within_skew_issued.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let accepted_thumbprint = *within_skew.certificate_thumbprint();
+        assert!(source.replace_workload(within_skew).is_ok());
+        assert_eq!(
+            source.current().certificate_thumbprint(),
+            &accepted_thumbprint
+        );
+        assert_ne!(accepted_thumbprint, initial_thumbprint);
+
+        // Replacement beyond MAX_NOT_BEFORE_SKEW (+120s > 60s) is rejected while keeping
+        // the current unexpired presentable identity intact.
+        let mut over_skew_template =
+            LeafTemplate::workload(&id, None, Duration::from_secs(3600), now);
+        over_skew_template.not_before = now.plus(Duration::from_secs(120));
+        over_skew_template.not_after = now.plus(Duration::from_secs(3600));
+        let over_skew_issued = ca.issue_unchecked(&over_skew_template).unwrap();
+        let over_skew = WorkloadIdentity::from_pem(
+            over_skew_issued.cert_chain_pem().as_bytes(),
+            over_skew_issued.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            source.replace_workload(over_skew),
+            Err(IdentityError::NotYetValid)
+        ));
+        assert!(source.presentable().is_some());
+        assert_eq!(
+            source.current().certificate_thumbprint(),
+            &accepted_thumbprint
+        );
+    }
 }

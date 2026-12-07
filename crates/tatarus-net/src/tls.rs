@@ -201,6 +201,10 @@ impl HandshakeError {
             Self::Tls(tls)
         }
     }
+
+    pub(crate) fn server_expired() -> Self {
+        Self::Certificate(rustls::Error::InvalidCertificate(CertificateError::Expired))
+    }
 }
 
 /// Wraps an identity refusal so that it travels through the TLS library and

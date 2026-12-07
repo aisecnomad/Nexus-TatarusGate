@@ -175,6 +175,13 @@ impl EgressCredential {
         }
     }
 
+    /// Formats the outbound HTTP header value wrapped in [`Zeroizing`] so the
+    /// formatted credential buffer is wiped from memory on drop (`AG-AUD-032`).
+    #[must_use]
+    pub fn format_zeroizing_header_value(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.format_egress_header_value())
+    }
+
     /// Defense-in-depth egress scrubber (`PRIN-133`, `ARCH-072`): if a
     /// third-party upstream API echoes the injected credential back in a
     /// response body or error message, scrubs every occurrence before any byte
