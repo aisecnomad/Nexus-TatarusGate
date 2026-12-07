@@ -76,7 +76,7 @@ TatarusGate is software the organization runs. Its auditors see three parties.
 
 ## Evidence Pack
 
-`tatarusctl evidence export` builds a signed bundle for a given period. It is in the Core edition.
+`tatarusctl evidence export` builds a signed bundle for a given period (planned CLI subcommand; the core signed evidence pack builder is implemented as a library in `tatarus-audit-ledger`). It is in the Core edition.
 
 | # | Contents |
 |---|----------|

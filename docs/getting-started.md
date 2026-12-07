@@ -1,6 +1,8 @@
 # Getting Started
 
-> TatarusGate is in active development. This guide describes the target onboarding experience as of Release 1a. Steps marked **[future]** are not yet available.
+> TatarusGate is in active pre-Release 1a development. This guide describes the target onboarding experience as of Release 1a. Steps marked **[future]** are not yet available as packaged Helm charts or `tatarusctl` cluster subcommands.
+>
+> **What runs today on `main`:** Build and test all 38 Rust crates (`cargo test --workspace --locked`), test the Go off-path controller (`(cd controller && go test -race ./...)`), run the local revocation authority/watcher drills (`python3 examples/local_drill.py` — see [Phase 0 Foundations](phase-0.md#run-the-local-drill)), and run existing `tatarusctl` subcommands (`init-key`, `init-journal`, `repair-journal`, `serve`, `kill`, `watch`, `revocation-checkpoint`, `receipt-append`, `receipt-verify`, `policy rollback`, `policy verify`).
 
 ## Prerequisites
 
@@ -11,13 +13,13 @@
 | Key manager | FIPS 140-3 Level 3 (AWS KMS, Azure Key Vault Managed HSM, Cloud KMS HSM, or on-premises HSM) | Root key custody |
 | Cedar CLI | Latest | Policy authoring and local validation |
 | `tatarusctl` | Matches your release | Cluster management, diagnostics, evidence export |
-| PostgreSQL | 16+ | Registry, delegation records, audit index |
+| PostgreSQL | 17+ | Registry, delegation records, audit index |
 | Valkey | 8+ | Security state, rate counters, caches |
 | Helm | 3.14+ | Installation |
 
 For evaluation only, a software key store can replace the HSM. It is labelled non-production, and the platform refuses high-impact routes on it.
 
-## Step 1: Deploy the Foundation
+## Step 1: Deploy the Foundation **[future]**
 
 Install the enforcement point and Engine. The Helm chart deploys both in a single release.
 
@@ -59,14 +61,14 @@ tokenService:
     name: tatarusgate
 ```
 
-Verify the deployment:
+Verify the deployment **[future — `tatarusctl health` not yet implemented]**:
 
 ```bash
 kubectl get pods -n tatarusgate-system
 tatarusctl health --namespace tatarusgate-system
 ```
 
-## Step 2: Configure Identity
+## Step 2: Configure Identity **[future]**
 
 ### Register the enforcement point with SPIRE
 
@@ -130,25 +132,25 @@ when { resource.classes.contains("financial_transaction") }
 unless { context.approved_rules.contains("demo::financial-needs-approval") };
 ```
 
-### Deploy the policy
+### Deploy the policy **[future — `policy build`/`apply` planned; `policy verify` & `policy rollback` are implemented today]**
 
 ```bash
 # Validate locally
 cedar validate --schema tatarusgate-schema.cedarschema --policies team-policy.cedar
 
-# Build and sign a bundle
+# Build and sign a bundle [future]
 tatarusctl policy build \
   --policies team-policy.cedar \
   --sign-with key1.pem \
   --output bundle.tar.gz
 
-# Apply (requires a second signature for platform-floor changes)
+# Apply (requires a second signature for platform-floor changes) [future]
 tatarusctl policy apply bundle.tar.gz --namespace my-team
 ```
 
 Policy changes deploy through shadow evaluation first: the new bundle evaluates alongside the live one, and differences are logged before the switch. See the [Policy Guide](policy-guide.md) for the full Cedar schema, action classes, and typed values.
 
-## Step 4: Register Your First Agent
+## Step 4: Register Your First Agent **[future]**
 
 ### Create an AgentBOM
 
@@ -162,7 +164,7 @@ nexus-symbiote scan \
   --output agentbom.json
 ```
 
-### Register with the gateway
+### Register with the gateway **[future — `tatarusctl registry` CLI planned; library implemented in `tatarus-registry`]**
 
 ```bash
 # Submit the AgentBOM for review
@@ -179,7 +181,7 @@ tatarusctl registry approve assistant-v1 \
 
 The controller verifies the AgentBOM signature, checks that the image digest matches the SPIRE registration, and pins every tool definition by its `rfc8785-jcs-v2` hash.
 
-## Step 5: Route Traffic Through TatarusGate
+## Step 5: Route Traffic Through TatarusGate **[future]**
 
 ### Configure a Gateway API route
 
@@ -221,24 +223,24 @@ spec:
     stateIsolation: per_txn_pod
 ```
 
-## Step 6: Verify
+## Step 6: Verify **[future — use `tatarusctl receipt-verify` and `examples/local_drill.py` today]**
 
-### Check a decision receipt
+### Check a decision receipt **[future]**
 
 ```bash
-# List recent receipts
+# List recent receipts [future]
 tatarusctl receipts list --namespace my-team --last 10
 
-# Explain a specific trace
+# Explain a specific trace [future]
 tatarusctl explain --trace-id abc123def456
 ```
 
 The `explain` command joins the trace, the decision receipt, and the policy rule that decided, showing exactly why a call was allowed or denied.
 
-### Run the kill drill
+### Run the kill drill **[future — use `python3 examples/revocation_latency.py` today]**
 
 ```bash
-# Revoke a test identity and measure propagation
+# Revoke a test identity and measure propagation [future]
 tatarusctl drill kill --namespace my-team
 ```
 

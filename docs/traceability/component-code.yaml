@@ -1,5 +1,5 @@
 schema_version: 1
-branch: claude/confident-mayer-zdjd86
+branch: main
 components:
   engine:
     level: library
@@ -10,13 +10,6 @@ components:
     - tatarus-mcp
     - tatarus-policy
     - tatarus-engine
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarus-engine
-      - tatarus-dataflow
-      - tatarus-pin
-      - tatarus-policy
     note: Phase 2 Local Decision Engine wiring Gate 4 canonical schema validation and typed projection,
       Gate 5 Cedar platform floor and team Cedar/JSON rules with restrict-only external advisor port and
       fail-closed errors-deny, action-class decision recording, identity-keyed multi-tenant budgets (reserve/settle/release,
@@ -26,15 +19,16 @@ components:
   pep:
     level: primitives
     crates:
+    - tatarus-pep
     - tatarus-mcp
     - tatarus-net
     - tatarus-schema
     - tatarus-edge-auth
-    note: 'No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries,
-      and so do gates 1 and 2 for a user''s token at the edge (tatarus-edge-auth, ADR 0025): RFC 9068
-      tokens against pinned issuers, DPoP proofs with the replay cache and the session hold, requireDpop,
-      maxAuthAge, the challenges and the RFC 9728 metadata. The level stays primitives: the workload side
-      of gate 1, the other gates and a running enforcement point are not here.'
+    note: 'tatarus-pep provides the typed 8-gate enforcement hook shared by both data planes
+      and exercised end-to-end against tatarus-engine in crates/tatarus-engine/tests/eight_gate_slice.rs
+      (PR #151), alongside strict MCP mediation, transport, and edge OAuth 2.1 validation
+      (tatarus-edge-auth, ADR 0025). The level stays primitives until a running network enforcement
+      point binary closes live proxy execution.'
   token-service:
     level: library
     crates:
@@ -47,10 +41,6 @@ components:
     - tatarus-postgres-replay
     - tatarus-idp-session
     - tatarus-federation
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarus-token
     note: ADR 0001 places the Token Service in Rust. tatarus-token supplies the transactional exchange
       and mint core (RFC 9068 ES256 profile with certified replica keys, lineage narrowing, hop/call
       budgets, CAS tree/lineage/mint-log transactions, sliding-window cumulative running totals,
@@ -88,12 +78,9 @@ components:
     level: library
     crates:
     - tatarus-registry
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarus-pin
-    note: Entries, two-reviewer load, drift verdicts, isolation rules. The pin module is a stand-in for
-      tatarus-pin. No service, no store, no controller.
+    note: Entries, two-reviewer load, rfc8785-jcs-v2 tool pins, SPIRE image-digest registrations,
+      remote_saas_mcp track, gradual review expiry, drift verdicts, and isolation rules. Live Registry
+      service and database storage remain separate.
   key-manager:
     level: library
     crates:
@@ -105,13 +92,8 @@ components:
     crates:
     - tatarus-wal
     - tatarus-dispatch-record
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarus-receipt
     note: Framed log, signed statements, replica server, quorum client, reconciliation, and the dispatch-boundary
-      recorder (intent durable before forward payload release, outcome after). Receipts as the specification
-      defines them (two layers, chain) are on the other branch.
+      recorder (intent durable before forward payload release, outcome after).
   audit-ledger:
     level: library
     crates:
@@ -204,10 +186,10 @@ components:
       anti-rollback, shadow diffing, staged canary auto-rollback, and 15-minute rollout freshness.
   controller:
     level: none
-    note: 'Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
-      fail-closed Envoy/Gateway API route admission, two-reviewer Registry admission & quarantine, policy
-      canary rollback & Engine convergence). Held at level: none in this Rust crate map until coverage.py
-      indexes Go packages alongside crates.'
+    note: 'Go stdlib-only off-path control plane packages exist at controller/pkg/reconcile and
+      controller/pkg/rollout (ADR-M001: fail-closed Envoy/Gateway API route admission, two-reviewer
+      Registry admission & quarantine, policy canary rollback & Engine convergence). Held at
+      level: none in this Rust crate map until coverage.py indexes Go packages alongside crates.'
   sandbox:
     level: none
   shim:
@@ -228,7 +210,10 @@ components:
     level: none
   release-pipeline:
     level: none
-    note: The CI lane is proposed on the ledger and not merged.
+    note: 'Verified CI, SLSA provenance, SBOM, dependency review, Scorecard, and fork/Envoy/SPIRE/revocation
+      rehearsal workflows are merged under .github/workflows/. Held at level: none in this Rust crate map
+      until coverage.py indexes CI workflow artifacts alongside crates and the second administrative-domain
+      builder and live 8-vCPU performance gate close.'
   operations:
     level: none
   docs:
@@ -241,10 +226,11 @@ components:
     crates:
     - tatarus-envoy
     - tatarus-pep
+    - tatarus-dataplane-diff
     note: Fail-closed Envoy 1.40+ configuration and per-stream conformance audit, ext_authz (gates 1-3),
       ext_proc (gates 4-8 + gate 7 Token Service credential injection with inbound Authorization stripping),
-      and cross-data-plane differential replay against tatarus-pep. gRPC wire server glue and live upstream
-      Envoy 1.40 deployment are separate.
+      and cross-data-plane differential replay (`tatarus-dataplane-diff`) against tatarus-pep. gRPC wire
+      server glue and live upstream Envoy 1.40 deployment are separate.
   sdk:
     level: none
   behaviour-detector:
