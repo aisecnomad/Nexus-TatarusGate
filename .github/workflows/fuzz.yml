@@ -1,0 +1,86 @@
+# Continuous fuzzing for the untrusted parse surfaces.
+#
+# Five libFuzzer targets (fuzz/fuzz_targets/) drive the code that first
+# touches untrusted bytes: canonical-JSON parsing and canonicalisation
+# (tatarus-canon), JSON-Schema compile and validate (tatarus-schema), and
+# MCP SSE streams and tool-call responses (tatarus-mcp). Their bounds are
+# the same limits the gateway applies; a crash, a hang or a stack overflow
+# is a finding, a clean refusal is not.
+#
+# The crate builds on a pinned nightly with sanitizer instrumentation, so
+# it lives in its own workspace under fuzz/ (see fuzz/README.md); nothing in
+# it is shipped and it is not a required check. This workflow runs short
+# confirmation runs when the targets or the fuzzed crates change, and a
+# longer weekly campaign on the schedule. Verified CI remains the gate.
+name: Fuzz
+
+on:
+  pull_request:
+    paths:
+      - fuzz/**
+      - .github/workflows/fuzz.yml
+      - crates/tatarus-canon/**
+      - crates/tatarus-schema/**
+      - crates/tatarus-mcp/**
+  schedule:
+    # Weekly, Saturday early morning UTC.
+    - cron: '41 2 * * 6'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to run each target
+        type: number
+        default: 60
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: cargo-fuzz (canon, schema, mcp)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Path indirection for the dispatch input keeps the shell script free
+      # of workflow expressions.
+      SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '60' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install nightly-2026-12-06 --profile minimal --no-self-update
+          # The minimal profile has no rustfmt; the fmt check below needs it.
+          rustup component add rustfmt --toolchain nightly-2026-12-06
+          cargo install --locked --version 0.13.2 cargo-fuzz
+      - name: The targets' formatting is checked like the workspace's
+        run: cargo +nightly-2026-12-06 fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Build every target before any run
+        run: cargo +nightly-2026-12-06 fuzz build
+      - name: Choose the campaign budget
+        id: budget
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            echo "seconds=300" >> "$GITHUB_OUTPUT"
+          else
+            echo "seconds=$SECONDS_PER_TARGET" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run every target for the budget
+        run: |
+          set -euo pipefail
+          for target in fuzz_canon_parse fuzz_schema_compile fuzz_schema_validate fuzz_mcp_sse fuzz_mcp_response; do
+            cargo +nightly-2026-12-06 fuzz run "$target" -- \
+              -max_total_time="${{ steps.budget.outputs.seconds }}" -timeout=5 -rss_limit_mb=4096
+          done
+      - name: Keep any crash artifact
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash
+          path: fuzz/artifacts/
+          retention-days: 7
