@@ -77,7 +77,7 @@ To propose a design change, open a pull request with a new ADR. Discussion happe
 
 Every PR runs the `Verified CI` aggregate (`.github/workflows/verified-ci.yml`): the Rust lane (build, test, clippy with warnings denied, rustfmt), `cargo-deny` advisories/bans/licences/sources against `deny.toml`, the declared-MSRV build, the controller, contracts, conformance and traceability lanes, plus workflow-hygiene and secret-scan jobs. The dependency-review action runs on every pull request, and CodeQL (default setup) runs SAST on every commit.
 
-Until there is a second maintainer, these gates are a process rule: branch protection requires the PR but does not yet require `Verified CI` in its status-check list. `docs/governance/branch-protection.md` has the recommended ruleset that closes that gap.
+Branch protection requires the `Verified CI` check before a merge, in strict mode (green on a head up to date with `main`); `docs/governance/branch-protection.md` records the rulesets as applied. What stays a process rule until there is a second maintainer is review: required approving reviews are zero, so the single maintainer can merge a pull request they opened themselves.
 
 ### Review requirements
 
