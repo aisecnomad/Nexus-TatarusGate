@@ -1,30 +1,37 @@
-# Recommended protection for `main`
+# Protection for `main`
 
-This document is a recommendation. Applying it is an owner action in the GitHub settings. Nothing in this repository's workflows changes rulesets, branch protection, or any other repository setting.
+This document records what the repository's rulesets enforce, and what they deliberately do not. Applying or changing a ruleset is an owner action in the GitHub settings. Nothing in this repository's workflows changes rulesets, branch protection, or any other repository setting.
 
 ## What is true today
 
-Read from the API on 4 December 2026 at 16:05 UTC (`GET /repos/{owner}/{repo}/rulesets/28669761`). The ruleset `main` was last changed that day at 07:44 UTC. It is the only ruleset in the repository.
+Read from the API on 7 December 2026 at 14:20 UTC (`GET /repos/{owner}/{repo}/rulesets`). The repository has two rulesets.
+
+### Ruleset `main` (28669761), applied 2026-12-07
 
 | Setting | Value |
 | --- | --- |
 | Targets | `~DEFAULT_BRANCH` and `refs/heads/main`; no excludes |
 | Enforcement | active, no bypass actors |
 | Deletion and force-push | blocked |
-| Pull request | required; 0 approving reviews; review threads need not be resolved; stale reviews are not dismissed; merge, squash and rebase allowed |
+| Pull request | required; 0 approving reviews; review threads must be resolved; stale reviews are dismissed on push; merge, squash and rebase allowed |
 | Code scanning | CodeQL results required; a security alert of high or higher, or an error, blocks |
 | Code quality | errors block |
 | Copilot code review | requested on pull requests, including drafts; not on push |
-| Required status checks | strict (up to date with `main`) is on, **and the list of required checks is empty** |
-| Tags | no ruleset; a `v*` tag can be created, moved or deleted |
+| Required status checks | strict (up to date with `main`) is on; the list names **`Verified CI`**, posted by the GitHub Actions app (`integration_id` 15368) |
 
-What that enforces: no push to `main` except through a pull request, no force-push or deletion, and no merge that CodeQL or code quality fails. What it does not: a head that is behind `main`, or a head whose `Verified CI` is red or missing, can still be merged, because strict mode applies only to the checks in the list, and the list is empty. Until the list names `Verified CI`, the ledger's conditions for a merge are a process rule, not a platform one.
+What that enforces: no push to `main` except through a pull request, no force-push or deletion, no merge that CodeQL or code quality fails, no merge with an unresolved review thread, and no merge whose `Verified CI` is red or missing on a head that is not up to date with `main`. The ledger's conditions for a merge are now platform rules.
+
+What it still does not: 0 approving reviews are required, so a pull request can be merged by its own author under the same account. That stays until there is a second maintainer who can review (see below).
+
+### Ruleset `release tags` (28939859), applied 2026-12-07
+
+Targets `refs/tags/v*` with no excludes. Creation of a new tag is open; **deletion, non-fast-forward and update of an existing tag are all blocked**, so a release tag is immutable once cut. No tag exists yet; the ruleset was applied before the first release so no tag is ever mutable. `recommended-tag-ruleset.json` beside this file is the file this ruleset was applied from.
 
 Two statements in the coordination ledger disagree on merge method. One says to bring `main` into a branch with a merge commit. Another says to squash-merge with the pull request title. Pull request #4 landed as a merge commit. This recommendation does not choose a merge method. That choice is a repository setting, and the ledger does not contain a single rule.
 
-## Ruleset to apply
+## The recommended files
 
-`recommended-ruleset.json` beside this file is the ruleset to create or to edit the existing one into. It:
+`recommended-ruleset.json` beside this file is the file the `main` rules were applied from (the applied ruleset additionally retains the CodeQL, code-quality and Copilot rules that the recommended file does not list). It:
 
 - Targets `refs/heads/main` and no other branch
 - Blocks deletion and force-pushes
@@ -56,9 +63,9 @@ Code-owner review is not required yet. `CODEOWNERS` names the paths that should 
 
 These are separate owner actions. This repository does not perform them.
 
-- Turn on secret scanning and push protection for this repository. Pull request #11's secret scan covers history reachable from the pull request. Push protection stops a secret before it is pushed, which a CI scan cannot do.
+- Secret scanning, secret-scanning push protection and Dependabot security updates are on (read from the API on 7 December 2026). Pull request #11's secret scan covers history reachable from the pull request; push protection stops a secret before it is pushed, which a CI scan cannot do.
 - Keep private vulnerability reporting enabled. The ledger records it as enabled. Confirm that in the Security settings.
 - CodeQL default setup is already enabled. Pull request #16's first run uploaded an advanced-setup analysis and GitHub rejected it: advanced setup cannot be processed while default setup is on. This repository therefore does not add `.github/workflows/codeql.yml`. Turning default setup off, in order to use an advanced workflow, is an owner action. The default setup's `Analyze (python)` check is the SAST that runs today.
 - Choose one merge method. Until the ledger's two statements are reconciled, do not describe either as the rule.
-- Before the first release, apply `recommended-tag-ruleset.json`. It makes a `v*` tag immutable: it cannot be moved, force-pushed or deleted once it exists. The release gate (`.github/workflows/slsa-provenance.yml`) binds an attestation to a tag name and refuses a tag on a commit that `main` does not contain. It cannot stop a tag that is moved after the attestation was made, and only this ruleset can.
+- `recommended-tag-ruleset.json` is applied (ruleset `release tags`, 28939859, applied 2026-12-07 before the first release). It makes a `v*` tag immutable: it cannot be moved, force-pushed or deleted once it exists. The release gate (`.github/workflows/slsa-provenance.yml`) binds an attestation to a tag name and refuses a tag on a commit that `main` does not contain. It cannot stop a tag that is moved after the attestation was made, and only this ruleset can.
 - Every agent session acts as the owner's GitHub login. No ruleset can tell a session's tag from the maintainer's, so creating a `v*` tag is not restricted here; a separate publication identity is what would separate them (see `SECURITY.md`).
