@@ -68,7 +68,7 @@ function take(value: unknown, where: string, required: readonly string[], option
 }
 
 function text(value: unknown, where: string): string {
-  if (typeof value !== "string" || value.length > 4096) fail(where);
+  if (typeof value !== "string" || value.length > 4096 || !value.isWellFormed()) fail(where);
   return value;
 }
 
@@ -97,7 +97,7 @@ function has(record: Record<string, unknown>, key: string): boolean {
 }
 
 function decodeActor(value: unknown, depth = 0): Actor {
-  if (depth > 8) fail("actor chain is too deep");
+  if (depth >= 8) fail("actor chain is too deep");
   const record = take(value, "actor", ["sub"], ["act"]);
   const actor: Actor = { sub: text(record.sub, "actor.sub") };
   if (has(record, "act")) actor.act = decodeActor(record.act, depth + 1);
@@ -114,7 +114,7 @@ function decodeScopeMap(value: unknown, where: string): Record<string, string[]>
   if (keys.length > 32) fail(where);
   const out: Record<string, string[]> = Object.create(null);
   for (const key of keys) {
-    if (isPrototypeKey(key) || key.length > 512) fail(where);
+    if (isPrototypeKey(key) || key.length > 512 || !key.isWellFormed()) fail(where);
     out[key] = decodeStringList(record[key], `${where}.${key}`);
   }
   return out;
@@ -203,11 +203,17 @@ function decodeRule(value: unknown, index: number): Rule {
   };
   if (has(record, "action_class")) rule.action_class = text(record.action_class, `${where}.action_class`);
   if (has(record, "tool")) rule.tool = text(record.tool, `${where}.tool`);
+  if (rule.effect === "permit" && !rule.action_class && !rule.tool) {
+    fail(`${where} unscoped permit requires tool or action_class`);
+  }
   if (has(record, "when")) {
     const when = plain(record.when, `${where}.when`);
+    const whenKeys = Object.keys(when);
+    if (whenKeys.length > 64) fail(`${where}.when`);
     const decoded: NonNullable<Rule["when"]> = Object.create(null);
-    for (const key of Object.keys(when)) {
+    for (const key of whenKeys) {
       if (isPrototypeKey(key)) fail(`${where}.when contains ${key}`);
+      if (key.length > 256 || !key.isWellFormed()) fail(`${where}.when.${key}`);
       const clause = take(when[key], `${where}.when.${key}`, [], ["gt", "lt", "eq"]);
       if (!has(clause, "gt") && !has(clause, "lt") && !has(clause, "eq")) fail(`${where}.when.${key} is empty`);
       decoded[key] = {};
@@ -224,10 +230,10 @@ function decodeArguments(value: unknown): Record<string, string | number | boole
   const record = plain(value, "arguments");
   const out: Record<string, string | number | boolean | null> = Object.create(null);
   for (const key of Object.keys(record)) {
-    if (isPrototypeKey(key) || key.length > 256) fail("arguments");
+    if (isPrototypeKey(key) || key.length > 256 || !key.isWellFormed()) fail("arguments");
     const item = record[key];
     if (typeof item === "string") {
-      if (item.length > 4096) fail("arguments");
+      if (item.length > 4096 || !item.isWellFormed()) fail("arguments");
       out[key] = item;
     } else if (typeof item === "boolean" || item === null) {
       out[key] = item;
@@ -257,14 +263,28 @@ function decodePresented(value: unknown): PresentedToken | null {
 }
 
 function normalize(value: unknown): unknown {
-  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    if (!value.isWellFormed()) fail("strings require paired Unicode surrogates");
+    return value;
+  }
   if (typeof value === "number") return integer(value, "number");
   if (Array.isArray(value)) return list(value, "array").map(normalize);
   if (typeof value === "object") {
     const record = plain(value, "value");
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(record).sort()) {
-      if (record[key] !== undefined) out[key] = normalize(record[key]);
+      if (!key.isWellFormed()) fail("strings require paired Unicode surrogates");
+      if (!Object.hasOwn(record, key)) continue;
+      const desc = Object.getOwnPropertyDescriptor(record, key);
+      if (desc && desc.value !== undefined) {
+        Object.defineProperty(out, key, {
+          value: normalize(desc.value),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
     }
     return out;
   }

@@ -1,6 +1,7 @@
 """Track verified user sessions in the single-node identity reference rig."""
 
 import hashlib
+import http.client
 import time
 from dataclasses import dataclass
 
@@ -101,7 +102,7 @@ class SessionTrees:
                 return "idle"
         try:
             answer = introspect(grant.token)
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             return "unavailable"
         if not isinstance(answer, dict) or type(answer.get("active")) is not bool:
             return "unavailable"

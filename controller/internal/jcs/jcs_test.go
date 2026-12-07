@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/jcs"
 )
@@ -355,11 +356,113 @@ func TestLoneSurrogatesAreRefused(t *testing.T) {
 	}
 }
 
+type namedText string
+
+type embeddedInvalid struct {
+	Inner string `json:"inner"`
+}
+
+type badTextMarshaler string
+
+func (b badTextMarshaler) MarshalText() ([]byte, error) {
+	return []byte(string(b)), nil
+}
+
 func TestInvalidUTF8GoStringsAreRefused(t *testing.T) {
-	for _, v := range []any{"a\xffb", map[string]any{"a\xff": 1}, []any{"\xc3"}} {
-		if out, err := jcs.Canonicalize(v); !errors.Is(err, jcs.ErrInvalidUTF8) {
-			t.Errorf("%q: want ErrInvalidUTF8, got out=%q err=%v", v, out, err)
-		}
+	type payloadStruct struct {
+		Name    string   `json:"name"`
+		Tags    []string `json:"tags,omitempty"`
+		Ignored string   `json:"-"`
+		Nested  *struct {
+			Note string `json:"note"`
+		} `json:"nested,omitempty"`
+		embeddedInvalid
+	}
+
+	badStr := "bad\xffutf8"
+	badCases := map[string]any{
+		"plain string":                  "a\xffb",
+		"named string type":             namedText("a\xc3b"),
+		"map[string]any invalid key":    map[string]any{"a\xff": 1},
+		"map[string]any invalid value":  map[string]any{"ok": "a\xff"},
+		"[]any invalid element":         []any{"\xc3"},
+		"typed slice []string":          []string{"ok", "a\xff"},
+		"typed slice []namedText":       []namedText{"ok", namedText("\xed\xa0\x80")},
+		"typed array [2]string":         [2]string{"ok", "a\xff"},
+		"typed map[string]string value": map[string]string{"k": "v\xff"},
+		"typed map[string]string key":   map[string]string{"k\xff": "v"},
+		"typed map[namedText]int key":   map[namedText]int{namedText("k\xc3"): 1},
+		"struct string field":           payloadStruct{Name: "a\xffb"},
+		"struct pointer string field":   struct{ Ptr *string }{Ptr: &badStr},
+		"struct slice field":            payloadStruct{Name: "ok", Tags: []string{"x\xff"}},
+		"struct nested pointer field": payloadStruct{Name: "ok", Nested: &struct {
+			Note string `json:"note"`
+		}{Note: "\xfe"}},
+		"struct unexported embedded":      payloadStruct{Name: "ok", embeddedInvalid: embeddedInvalid{Inner: "bad\xff"}},
+		"map[string]any with typed slice": map[string]any{"items": []string{"ok", "bad\xff"}},
+		"map[string]any with struct":      map[string]any{"obj": payloadStruct{Name: "bad\xff"}},
+		"[]any with typed map":            []any{map[string]string{"k": "v\xff"}},
+		"json.RawMessage invalid utf-8":   struct{ Raw json.RawMessage }{Raw: json.RawMessage(`"bad` + "\xff" + `"`)},
+		"TextMarshaler invalid utf-8":     struct{ TM badTextMarshaler }{TM: badTextMarshaler("bad\xff")},
+		"map[TextMarshaler]int invalid":   map[badTextMarshaler]int{badTextMarshaler("bad\xff"): 1},
+	}
+
+	for name, v := range badCases {
+		t.Run(name, func(t *testing.T) {
+			out, err := jcs.Canonicalize(v)
+			if !errors.Is(err, jcs.ErrInvalidUTF8) || out != nil {
+				t.Fatalf("%s: want ErrInvalidUTF8 with nil output, got out=%q err=%v", name, out, err)
+			}
+		})
+	}
+
+	// Ignored struct fields (json:"-") and raw binary []byte (base64) must remain valid.
+	validStruct := struct {
+		OK      string         `json:"ok"`
+		Ignored string         `json:"-"`
+		Data    []byte         `json:"data"`
+		Typed   map[string]int `json:"typed"`
+		List    []namedText    `json:"list"`
+	}{
+		OK:      "hello",
+		Ignored: "unserialized\xff",
+		Data:    []byte{0xff, 0x00, 0xfe},
+		Typed:   map[string]int{"b": 2, "a": 1},
+		List:    []namedText{"x", "y"},
+	}
+	got, err := jcs.Canonicalize(validStruct)
+	if err != nil {
+		t.Fatalf("valid struct failed: %v", err)
+	}
+	want := `{"data":"/wD+","list":["x","y"],"ok":"hello","typed":{"a":1,"b":2}}`
+	if string(got) != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+
+	// Shared pointer DAG must succeed, while cyclic pointers must fail safely without stack overflow.
+	shared := "shared"
+	dag := struct {
+		A *string `json:"a"`
+		B *string `json:"b"`
+	}{A: &shared, B: &shared}
+	if out, err := jcs.Canonicalize(dag); err != nil || string(out) != `{"a":"shared","b":"shared"}` {
+		t.Fatalf("DAG canonicalization failed: out=%q err=%v", out, err)
+	}
+	type cycleNode struct {
+		Next *cycleNode `json:"next"`
+	}
+	cyc := &cycleNode{}
+	cyc.Next = cyc
+	if out, err := jcs.Canonicalize(cyc); err == nil || out != nil {
+		t.Fatalf("expected cycle rejection, got out=%q err=%v", out, err)
+	}
+
+	// Standard library time.Time marshaler must continue canonicalizing cleanly.
+	ts := struct {
+		At time.Time `json:"at"`
+	}{At: time.Date(2026, 12, 7, 1, 2, 3, 0, time.UTC)}
+	if out, err := jcs.Canonicalize(ts); err != nil || string(out) != `{"at":"2026-12-07T01:02:03Z"}` {
+		t.Fatalf("time.Time struct canonicalization failed: out=%q err=%v", out, err)
 	}
 }
 

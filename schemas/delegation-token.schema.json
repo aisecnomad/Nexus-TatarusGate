@@ -4,36 +4,110 @@
   "title": "TatarusGate delegation token claims",
   "type": "object",
   "additionalProperties": false,
-  "required": ["iss", "sub", "client_id", "aud", "iat", "exp", "jti", "txn", "scope", "hops_left", "pod_uid", "cnf", "act"],
+  "required": ["iss", "sub", "client_id", "aud", "iat", "exp", "jti", "txn", "scope", "hops_left", "pod_uid", "cnf"],
   "properties": {
     "iss": { "type": "string", "format": "uri" },
-    "sub": { "type": "string", "description": "Opaque originating principal. Never an email." },
-    "client_id": { "type": "string" },
+    "sub": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(usr_[0-9a-f]{16}|spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+)$",
+      "description": "Opaque originating principal. Never an email or display name."
+    },
+    "client_id": { "type": "string", "minLength": 1 },
     "aud": { "type": "string", "format": "uri", "description": "Exactly one audience." },
-    "iat": { "type": "integer" },
-    "exp": { "type": "integer", "description": "At most 60 seconds after iat." },
-    "jti": { "type": "string" },
-    "txn": { "type": "string" },
+    "iat": { "type": "integer", "minimum": 1 },
+    "exp": { "type": "integer", "minimum": 1, "description": "At most 60 seconds after iat." },
+    "jti": { "type": "string", "minLength": 1 },
+    "txn": { "type": "string", "pattern": "^del-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
     "scope": { "type": "string", "description": "Meaningful only at aud." },
     "hops_left": { "type": "integer", "minimum": 0, "maximum": 3 },
-    "pod_uid": { "type": "string" },
+    "pod_uid": { "type": "string", "minLength": 1 },
     "cnf": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["x5t#S256"],
-      "properties": { "x5t#S256": { "type": "string", "minLength": 1 } }
+      "properties": {
+        "x5t#S256": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+        "jkt": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }
+      },
+      "oneOf": [
+        { "required": ["x5t#S256"] },
+        { "required": ["jkt"] }
+      ]
     },
     "act": { "$ref": "#/$defs/actor" },
     "approval": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "H, present only on an approved mint." }
   },
   "$defs": {
-    "actor": {
+    "actor": { "$ref": "#/$defs/actor1" },
+    "actor1": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
       "properties": {
-        "sub": { "type": "string" },
-        "act": { "$ref": "#/$defs/actor" }
+        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
+        "act": { "$ref": "#/$defs/actor2" }
+      }
+    },
+    "actor2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
+        "act": { "$ref": "#/$defs/actor3" }
+      }
+    },
+    "actor3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
+        "act": { "$ref": "#/$defs/actor4" }
+      }
+    },
+    "actor4": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
+        "act": { "$ref": "#/$defs/actor5" }
+      }
+    },
+    "actor5": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
+        "act": { "$ref": "#/$defs/actor6" }
+      }
+    },
+    "actor6": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
+        "act": { "$ref": "#/$defs/actor7" }
+      }
+    },
+    "actor7": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
+        "act": { "$ref": "#/$defs/actor8" }
+      }
+    },
+    "actor8": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" }
       }
     }
   }

@@ -26,7 +26,7 @@ test("policy condition fixtures refuse reserved object keys", () => {
 
 test("the fixture decoder preserves a validated condition in a null-prototype map", () => {
   const fixture = decodeCall(callWithRule({
-    id: "condition", layer: "team", effect: "permit", when: { amount: { eq: 1 } },
+    id: "condition", layer: "team", effect: "permit", tool: "lookup", when: { amount: { eq: 1 } },
   }));
   const conditions = fixture.rules[0]?.when;
   assert.ok(conditions);
@@ -36,11 +36,40 @@ test("the fixture decoder preserves a validated condition in a null-prototype ma
 
 test("inherited attributes cannot satisfy a permit", () => {
   const rules = [{
-    id: "condition", layer: "team", effect: "permit", when: { amount: { eq: 1 } },
+    id: "condition", layer: "team", effect: "permit", tool: "lookup", when: { amount: { eq: 1 } },
   }] as const;
   const target = { tool: "lookup", action_class: "internal_record" };
   assert.equal(evaluatePolicy({ ...target, attributes: { amount: 1 } }, [...rules]).kind, "allow");
   const decision = evaluatePolicy({ ...target, attributes: Object.create({ amount: 1 }) }, [...rules]);
   assert.equal(decision.kind, "deny");
   if (decision.kind === "deny") assert.equal(decision.reason, "no_permit");
+});
+
+test("unscoped permit rules are rejected by decodeCall and evaluatePolicy", () => {
+  assert.throws(() => decodeCall(callWithRule({
+    id: "unscoped", layer: "team", effect: "permit",
+  })), {
+    name: FixtureError.name,
+    message: /unscoped permit/,
+  });
+  assert.throws(() => decodeCall(callWithRule({
+    id: "unscoped-when", layer: "team", effect: "permit", when: { amount: { eq: 1 } },
+  })), {
+    name: FixtureError.name,
+    message: /unscoped permit/,
+  });
+  const direct = evaluatePolicy(
+    { tool: "lookup", action_class: "internal_record", attributes: {} },
+    [{ id: "unscoped", layer: "team", effect: "permit" }],
+  );
+  assert.deepEqual(direct, { kind: "deny", reason: "policy_error", ruleId: undefined, http: 403 });
+});
+
+test("fixture decoder rejects lone surrogates and prototype keys in arguments without stripping __proto__", () => {
+  const input = decisionVectors()[0]?.input;
+  assert.ok(input && typeof input === "object" && !Array.isArray(input));
+  assert.throws(() => decodeCall({ ...input, arguments: { note: "\ud800" } }), FixtureError);
+  assert.throws(() => decodeCall({ ...input, arguments: { ["\udc00"]: 1 } }), FixtureError);
+  const protoArgs = JSON.parse('{"__proto__":1}');
+  assert.throws(() => decodeCall({ ...input, arguments: protoArgs }), FixtureError);
 });

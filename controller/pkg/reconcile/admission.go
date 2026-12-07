@@ -15,13 +15,35 @@ import (
 )
 
 const (
+	// EngineDeadlineMS is the Engine policy and schema evaluation deadline: 20 ms.
+	EngineDeadlineMS uint64 = 20
 	// FastPathDeadlineMS is the fast-path inspection deadline (MODE-077): 250 ms.
 	FastPathDeadlineMS uint64 = 250
+	// TokenExchangeDeadlineMS is the Gate 7 Token Service exchange deadline (MODE-086): 250 ms.
+	TokenExchangeDeadlineMS uint64 = 250
 	// InlineDeepPathDeadlineMS is the inline deep-path inspection deadline (MODE-078): 1,000 ms.
 	InlineDeepPathDeadlineMS uint64 = 1000
+	// HoldDeadlineMS is the hold-mode deep-path inspection deadline: 2,000 ms.
+	HoldDeadlineMS uint64 = 2000
 	// EnvoyDefaultMessageTimeoutMS is Envoy's unsafe default ext_proc timeout (MODE-079): 200 ms.
 	EnvoyDefaultMessageTimeoutMS uint64 = 200
+	// MinEnvoyMajor is the minimum supported unmodified Envoy major version (MODE-074).
+	MinEnvoyMajor uint16 = 1
+	// MinEnvoyMinor is the minimum supported unmodified Envoy minor version (MODE-074).
+	MinEnvoyMinor uint16 = 40
 )
+
+// EnvoyVersion identifies an unmodified Envoy proxy version (MODE-074).
+type EnvoyVersion struct {
+	Major uint16 `json:"major"`
+	Minor uint16 `json:"minor"`
+	Patch uint16 `json:"patch"`
+}
+
+// IsSupported reports whether v meets MODE-074 (Envoy 1.40.0 or later).
+func (v EnvoyVersion) IsSupported() bool {
+	return v.Major > MinEnvoyMajor || (v.Major == MinEnvoyMajor && v.Minor >= MinEnvoyMinor)
+}
 
 // BodyMode represents the configured Envoy ext_proc body processing mode (MODE-081, MODE-082).
 type BodyMode string
@@ -52,11 +74,15 @@ const (
 	RouteClassA2A RouteClass = "a2a"
 )
 
-// UntrustedHeadersStrippedAtEdge lists headers Envoy must unconditionally
-// remove before forwarding upstream (MODE-087).
+// UntrustedHeadersStrippedAtEdge lists exact headers Envoy must unconditionally
+// remove before forwarding upstream (MODE-087, OBS-126, SEAM-3).
 var UntrustedHeadersStrippedAtEdge = []string{
 	"authorization",
+	"baggage",
 	"x-forwarded-client-cert",
+	"x-forwarded-for",
+	"x-forwarded-host",
+	"x-forwarded-proto",
 	"x-forwarded-user",
 	"x-forwarded-email",
 	"x-tatarus-subject",
@@ -64,6 +90,41 @@ var UntrustedHeadersStrippedAtEdge = []string{
 	"x-tatarus-zone",
 	"x-tatarus-taint",
 	"x-tatarus-approved",
+	"x-tatarus-operation-id",
+	"x-tatarus-trace-id",
+	"x-tatarus-approval-ticket",
+	"mcp-method",
+	"mcp-name",
+	"mcp-protocol-version",
+	"mcp-session-id",
+}
+
+// UntrustedHeaderPrefixesStrippedAtEdge lists header prefixes stripped at the
+// Envoy edge so callers cannot spoof internal TatarusGate, partner-signature,
+// or mirrored MCP headers (x-tatarus-*, mcp-*).
+var UntrustedHeaderPrefixesStrippedAtEdge = []string{
+	"x-tatarus-",
+	"mcp-",
+}
+
+// IsUntrustedEdgeHeader reports whether header name must be stripped at the
+// Envoy edge under UntrustedHeadersStrippedAtEdge or UntrustedHeaderPrefixesStrippedAtEdge.
+func IsUntrustedEdgeHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, h := range UntrustedHeadersStrippedAtEdge {
+		if lower == h {
+			return true
+		}
+	}
+	for _, prefix := range UntrustedHeaderPrefixesStrippedAtEdge {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // RouteSpec is the Gateway API / CRD desired specification for a governed route.
@@ -74,7 +135,9 @@ type RouteSpec struct {
 	PathPrefix                  string
 	BackendName                 string
 	Class                       RouteClass
+	EnvoyVersion                EnvoyVersion
 	UseInlineDeepPath           bool
+	UseHoldMode                 bool
 	BodyMode                    BodyMode
 	ServerHoldsBodyUntilChecked bool
 	// MessageTimeoutMS is the explicit Envoy ext_proc per-message timeout.
@@ -83,6 +146,7 @@ type RouteSpec struct {
 	ExtAuthzFailureModeAllow  bool
 	ExtProcFailureModeAllow   bool
 	ObservabilityMode         bool
+	AllowModeOverride         bool
 	DisableExtAuthzOverride   bool
 	DisableExtProcOverride    bool
 	StripInboundAuthorization bool
@@ -103,31 +167,48 @@ func (v AdmissionViolation) Error() string {
 // EnvoyXdsRoute is the validated, fail-closed Envoy route configuration emitted
 // by the controller only after all admission checks pass.
 type EnvoyXdsRoute struct {
-	Namespace                string   `json:"namespace"`
-	Name                     string   `json:"name"`
-	Host                     string   `json:"host"`
-	PathPrefix               string   `json:"path_prefix"`
-	BackendCluster           string   `json:"backend_cluster"`
-	RouteClass               string   `json:"route_class"`
-	ExtAuthzFailureModeAllow bool     `json:"ext_authz_failure_mode_allow"`
-	ExtProcFailureModeAllow  bool     `json:"ext_proc_failure_mode_allow"`
-	BodyMode                 BodyMode `json:"body_mode"`
-	ObservabilityMode        bool     `json:"observability_mode"`
-	MessageTimeoutMS         uint64   `json:"message_timeout_ms"`
-	RequestHeadersToRemove   []string `json:"request_headers_to_remove"`
+	Namespace                     string       `json:"namespace"`
+	Name                          string       `json:"name"`
+	Host                          string       `json:"host"`
+	PathPrefix                    string       `json:"path_prefix"`
+	BackendCluster                string       `json:"backend_cluster"`
+	RouteClass                    string       `json:"route_class"`
+	EnvoyVersion                  EnvoyVersion `json:"envoy_version"`
+	ExtAuthzFailureModeAllow      bool         `json:"ext_authz_failure_mode_allow"`
+	ExtProcFailureModeAllow       bool         `json:"ext_proc_failure_mode_allow"`
+	AllowModeOverride             bool         `json:"allow_mode_override"`
+	BodyMode                      BodyMode     `json:"body_mode"`
+	ObservabilityMode             bool         `json:"observability_mode"`
+	UseInlineDeepPath             bool         `json:"use_inline_deep_path"`
+	UseHoldMode                   bool         `json:"use_hold_mode"`
+	MessageTimeoutMS              uint64       `json:"message_timeout_ms"`
+	RequestHeadersToRemove        []string     `json:"request_headers_to_remove"`
+	RequestHeaderPrefixesToRemove []string     `json:"request_header_prefixes_to_remove"`
 }
 
-// RequiredInspectionDeadlineMS returns the sum of inspection deadlines an
-// explicit buffered message timeout must exceed (MODE-077..079).
+// RequiredInspectionDeadlineMS returns the sum of inspection and exchange
+// deadlines an explicit buffered message timeout must exceed without hold mode:
+// Engine (20 ms) + FastPath (250 ms) + TokenExchange (250 ms) = 520 ms,
+// plus InlineDeepPath (1,000 ms) = 1,520 ms when enabled (MODE-077..079).
 func RequiredInspectionDeadlineMS(useInlineDeepPath bool) uint64 {
+	return RequiredRouteDeadlineMS(useInlineDeepPath, false)
+}
+
+// RequiredRouteDeadlineMS returns the full deadline floor (520 / 1520 / 2520 /
+// 3520 ms) aligned with tatarus-envoy::config::required_route_deadline (MODE-077..079).
+func RequiredRouteDeadlineMS(useInlineDeepPath, useHoldMode bool) uint64 {
+	total := EngineDeadlineMS + FastPathDeadlineMS + TokenExchangeDeadlineMS
 	if useInlineDeepPath {
-		return FastPathDeadlineMS + InlineDeepPathDeadlineMS
+		total += InlineDeepPathDeadlineMS
 	}
-	return FastPathDeadlineMS
+	if useHoldMode {
+		total += HoldDeadlineMS
+	}
+	return total
 }
 
 // ValidateAndEmitEnvoyRoute validates a governed RouteSpec against all
-// fail-closed Envoy boundary invariants (MODE-079..083, MODE-087) and Registry
+// fail-closed Envoy boundary invariants (MODE-074, MODE-079..083, MODE-087) and Registry
 // registration rules (RMP-051). If any violation exists, it returns a nil
 // route and the complete list of violations.
 func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (*EnvoyXdsRoute, []AdmissionViolation) {
@@ -178,6 +259,15 @@ func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (
 		})
 	}
 
+	// MODE-074: unmodified Envoy version must be 1.40.0 or later.
+	if !spec.EnvoyVersion.IsSupported() {
+		violations = append(violations, AdmissionViolation{
+			Requirement: "MODE-074",
+			Field:       "envoy_version",
+			Message:     fmt.Sprintf("Envoy version %d.%d.%d is below minimum %d.%d.0", spec.EnvoyVersion.Major, spec.EnvoyVersion.Minor, spec.EnvoyVersion.Patch, MinEnvoyMajor, MinEnvoyMinor),
+		})
+	}
+
 	// MODE-080: both filters must fail closed.
 	if spec.ExtAuthzFailureModeAllow {
 		violations = append(violations, AdmissionViolation{
@@ -210,12 +300,19 @@ func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (
 		})
 	}
 
-	// MODE-081, MODE-082: body mode & observability mode invariants.
+	// MODE-081, MODE-082: body mode, observability mode, and allow_mode_override invariants.
 	if spec.ObservabilityMode {
 		violations = append(violations, AdmissionViolation{
 			Requirement: "MODE-082",
 			Field:       "observability_mode",
 			Message:     "observability_mode is forbidden on governed routes",
+		})
+	}
+	if spec.AllowModeOverride {
+		violations = append(violations, AdmissionViolation{
+			Requirement: "MODE-082",
+			Field:       "allow_mode_override",
+			Message:     "allow_mode_override=true is forbidden on governed routes",
 		})
 	}
 	usesFullDuplex := false
@@ -247,7 +344,7 @@ func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (
 
 	// MODE-079: explicit message_timeout above summed deadlines unless full-duplex streamed.
 	if !usesFullDuplex {
-		required := RequiredInspectionDeadlineMS(spec.UseInlineDeepPath)
+		required := RequiredRouteDeadlineMS(spec.UseInlineDeepPath, spec.UseHoldMode)
 		if spec.MessageTimeoutMS == 0 {
 			violations = append(violations, AdmissionViolation{
 				Requirement: "MODE-079",
@@ -278,20 +375,27 @@ func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (
 
 	removed := make([]string, len(UntrustedHeadersStrippedAtEdge))
 	copy(removed, UntrustedHeadersStrippedAtEdge)
+	removedPrefixes := make([]string, len(UntrustedHeaderPrefixesStrippedAtEdge))
+	copy(removedPrefixes, UntrustedHeaderPrefixesStrippedAtEdge)
 
 	return &EnvoyXdsRoute{
-		Namespace:                spec.Namespace,
-		Name:                     spec.Name,
-		Host:                     strings.ToLower(spec.Host),
-		PathPrefix:               spec.PathPrefix,
-		BackendCluster:           "tatarus_" + spec.BackendName,
-		RouteClass:               string(spec.Class),
-		ExtAuthzFailureModeAllow: false,
-		ExtProcFailureModeAllow:  false,
-		BodyMode:                 spec.BodyMode,
-		ObservabilityMode:        false,
-		MessageTimeoutMS:         spec.MessageTimeoutMS,
-		RequestHeadersToRemove:   removed,
+		Namespace:                     spec.Namespace,
+		Name:                          spec.Name,
+		Host:                          strings.ToLower(spec.Host),
+		PathPrefix:                    spec.PathPrefix,
+		BackendCluster:                "tatarus_" + spec.BackendName,
+		RouteClass:                    string(spec.Class),
+		EnvoyVersion:                  spec.EnvoyVersion,
+		ExtAuthzFailureModeAllow:      false,
+		ExtProcFailureModeAllow:       false,
+		AllowModeOverride:             false,
+		BodyMode:                      spec.BodyMode,
+		ObservabilityMode:             false,
+		UseInlineDeepPath:             spec.UseInlineDeepPath,
+		UseHoldMode:                   spec.UseHoldMode,
+		MessageTimeoutMS:              spec.MessageTimeoutMS,
+		RequestHeadersToRemove:        removed,
+		RequestHeaderPrefixesToRemove: removedPrefixes,
 	}, nil
 }
 

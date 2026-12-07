@@ -12,6 +12,7 @@ package jcs
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,7 +179,8 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) (any, er
 // RFC 8785 JSON Canonicalization Scheme (JCS) bytes.
 func Canonicalize(v any) ([]byte, error) {
 	// If v is already a primitive/map/slice produced by ParseStrict, serialize directly;
-	// otherwise marshal to JSON first so structs respect their json tags.
+	// otherwise validate UTF-8 across reflected Go types before marshaling so
+	// encoding/json cannot silently replace invalid UTF-8 with U+FFFD.
 	switch v.(type) {
 	case nil, bool, string, json.Number, float64, float32, int, int64, int32, uint, uint64, uint32, []any, map[string]any:
 		var buf bytes.Buffer
@@ -186,6 +189,9 @@ func Canonicalize(v any) ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	default:
+		if err := validateReflectUTF8(v); err != nil {
+			return nil, err
+		}
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return nil, err
@@ -276,6 +282,9 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 	case map[string]any:
 		keys := make([]string, 0, len(val))
 		for k := range val {
+			if !utf8.ValidString(k) {
+				return ErrInvalidUTF8
+			}
 			keys = append(keys, k)
 		}
 		// RFC 8785 §3.2.3: sort property names by UTF-16 code units.
@@ -287,9 +296,6 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			if !utf8.ValidString(k) {
-				return ErrInvalidUTF8
-			}
 			writeCanonicalString(buf, k)
 			buf.WriteByte(':')
 			if err := writeCanonical(buf, val[k]); err != nil {
@@ -298,6 +304,9 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		}
 		buf.WriteByte('}')
 	default:
+		if err := validateReflectUTF8(v); err != nil {
+			return err
+		}
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return fmt.Errorf("jcs: unsupported value type %T: %w", v, err)
@@ -309,6 +318,188 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		return writeCanonical(buf, parsed)
 	}
 	return nil
+}
+
+var (
+	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+)
+
+type visitKey struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
+func validateReflectUTF8(v any) error {
+	if v == nil {
+		return nil
+	}
+	seen := make(map[visitKey]struct{})
+	return validateReflectValue(reflect.ValueOf(v), seen)
+}
+
+func validateReflectValue(rv reflect.Value, seen map[visitKey]struct{}) error {
+	for rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return nil
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return nil
+	}
+	if rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return nil
+	}
+	if m, ok := asJSONMarshaler(rv); ok {
+		b, err := m.MarshalJSON()
+		if err == nil && !utf8.Valid(b) {
+			return ErrInvalidUTF8
+		}
+		return nil
+	}
+	if tm, ok := asTextMarshaler(rv); ok {
+		b, err := tm.MarshalText()
+		if err == nil && !utf8.Valid(b) {
+			return ErrInvalidUTF8
+		}
+		return nil
+	}
+
+	switch rv.Kind() {
+	case reflect.String:
+		if !utf8.ValidString(rv.String()) {
+			return ErrInvalidUTF8
+		}
+		return nil
+	case reflect.Ptr:
+		key := visitKey{typ: rv.Type(), ptr: rv.Pointer()}
+		if _, active := seen[key]; active {
+			return nil
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		return validateReflectValue(rv.Elem(), seen)
+	case reflect.Slice:
+		if rv.IsNil() || rv.Len() == 0 {
+			return nil
+		}
+		if elem := rv.Type().Elem(); elem.Kind() == reflect.Uint8 &&
+			!elem.Implements(jsonMarshalerType) &&
+			!elem.Implements(textMarshalerType) {
+			return nil
+		}
+		key := visitKey{typ: rv.Type(), ptr: rv.Pointer(), len: rv.Len()}
+		if _, active := seen[key]; active {
+			return nil
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		for i := 0; i < rv.Len(); i++ {
+			if err := validateReflectValue(rv.Index(i), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Array:
+		if elem := rv.Type().Elem(); elem.Kind() == reflect.Uint8 &&
+			!elem.Implements(jsonMarshalerType) &&
+			!elem.Implements(textMarshalerType) {
+			return nil
+		}
+		for i := 0; i < rv.Len(); i++ {
+			if err := validateReflectValue(rv.Index(i), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+		key := visitKey{typ: rv.Type(), ptr: rv.Pointer()}
+		if _, active := seen[key]; active {
+			return nil
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		iter := rv.MapRange()
+		for iter.Next() {
+			if err := validateReflectMapKey(iter.Key()); err != nil {
+				return err
+			}
+			if err := validateReflectValue(iter.Value(), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Struct:
+		t := rv.Type()
+		for i := 0; i < rv.NumField(); i++ {
+			sf := t.Field(i)
+			if !sf.IsExported() && !(sf.Anonymous && isEmbeddedStruct(sf.Type)) {
+				continue
+			}
+			if sf.Tag.Get("json") == "-" {
+				continue
+			}
+			if err := validateReflectValue(rv.Field(i), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func validateReflectMapKey(rv reflect.Value) error {
+	if !rv.IsValid() {
+		return nil
+	}
+	if tm, ok := asTextMarshaler(rv); ok {
+		b, err := tm.MarshalText()
+		if err == nil && !utf8.Valid(b) {
+			return ErrInvalidUTF8
+		}
+		return nil
+	}
+	if rv.Kind() == reflect.String && !utf8.ValidString(rv.String()) {
+		return ErrInvalidUTF8
+	}
+	return nil
+}
+
+func asJSONMarshaler(rv reflect.Value) (json.Marshaler, bool) {
+	if rv.Type().Implements(jsonMarshalerType) {
+		m, ok := rv.Interface().(json.Marshaler)
+		return m, ok
+	}
+	if rv.CanAddr() && rv.Addr().Type().Implements(jsonMarshalerType) {
+		m, ok := rv.Addr().Interface().(json.Marshaler)
+		return m, ok
+	}
+	return nil, false
+}
+
+func asTextMarshaler(rv reflect.Value) (encoding.TextMarshaler, bool) {
+	if rv.Type().Implements(textMarshalerType) {
+		m, ok := rv.Interface().(encoding.TextMarshaler)
+		return m, ok
+	}
+	if rv.CanAddr() && rv.Addr().Type().Implements(textMarshalerType) {
+		m, ok := rv.Addr().Interface().(encoding.TextMarshaler)
+		return m, ok
+	}
+	return nil, false
+}
+
+func isEmbeddedStruct(t reflect.Type) bool {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct
 }
 
 func writeSafeInt(buf *bytes.Buffer, v int64) error {

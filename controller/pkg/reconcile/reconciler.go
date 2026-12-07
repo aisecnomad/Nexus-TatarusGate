@@ -23,13 +23,15 @@ var (
 	// than two verified distinct reviewers.
 	ErrInsufficientReviewers = errors.New("reconcile: registry snapshot requires at least 2 distinct verified reviewers")
 	// ErrRollbackRefused is returned when a Registry or policy version is older
-	// than the currently active version or presents a conflicting digest.
+	// than the currently active version, reuses a rejected version, or presents a conflicting digest.
 	ErrRollbackRefused = errors.New("reconcile: version rollback or conflicting digest refused")
 	// ErrCanaryNotPassed is returned when policy publication is attempted before
 	// the canary stage has passed (POL-141).
 	ErrCanaryNotPassed = errors.New("reconcile: cannot publish policy bundle before canary passes")
 	// ErrInvalidTransition is returned on an invalid rollout state transition.
 	ErrInvalidTransition = errors.New("reconcile: invalid rollout state transition")
+	// ErrInvalidThresholds is returned when canary rollout thresholds are invalid (e.g., MinSamples == 0).
+	ErrInvalidThresholds = errors.New("reconcile: canary MinSamples must be at least 1")
 )
 
 // BackendStatus represents the reconciled health/drift status of a registered backend.
@@ -160,20 +162,23 @@ type ControlPlaneReconciler struct {
 	routes   map[string]EnvoyXdsRoute // key: namespace/name
 	revision uint64
 
-	rollout        RolloutStatus
-	thresholds     CanaryThresholds
-	rolloutWindow  time.Duration
-	engineVersions map[string]uint64
+	rollout              RolloutStatus
+	thresholds           CanaryThresholds
+	rolloutWindow        time.Duration
+	highestPolicyVersion uint64
+	rejectedVersions     map[uint64]bool
+	engineVersions       map[string]uint64
 }
 
 // NewControlPlaneReconciler creates an initialized reconciler with no active
 // backends or routes (fail-closed empty state).
 func NewControlPlaneReconciler(rolloutWindow time.Duration) *ControlPlaneReconciler {
 	return &ControlPlaneReconciler{
-		backends:       make(map[string]BackendStatus),
-		routes:         make(map[string]EnvoyXdsRoute),
-		rolloutWindow:  rolloutWindow,
-		engineVersions: make(map[string]uint64),
+		backends:         make(map[string]BackendStatus),
+		routes:           make(map[string]EnvoyXdsRoute),
+		rolloutWindow:    rolloutWindow,
+		rejectedVersions: make(map[uint64]bool),
+		engineVersions:   make(map[string]uint64),
 		rollout: RolloutStatus{
 			Stage: RolloutStageIdle,
 		},
@@ -252,8 +257,8 @@ func (r *ControlPlaneReconciler) QuarantineBackend(backendName string) {
 }
 
 // ReconcileRoute validates a RouteSpec against all Envoy fail-closed rules
-// (MODE-079..083, MODE-087) and active Registry backends (RMP-051), updating
-// the xDS snapshot on success.
+// (MODE-074, MODE-079..083, MODE-087) and active Registry backends (RMP-051),
+// rejecting cross-namespace (Host, PathPrefix) collisions before updating the xDS snapshot.
 func (r *ControlPlaneReconciler) ReconcileRoute(spec RouteSpec) (*EnvoyXdsRoute, []AdmissionViolation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -271,6 +276,16 @@ func (r *ControlPlaneReconciler) ReconcileRoute(spec RouteSpec) (*EnvoyXdsRoute,
 	}
 
 	key := emitted.Namespace + "/" + emitted.Name
+	for existingKey, existing := range r.routes {
+		if existingKey != key && existing.Host == emitted.Host && existing.PathPrefix == emitted.PathPrefix {
+			return nil, []AdmissionViolation{{
+				Requirement: "RMP-051",
+				Field:       "host/path_prefix",
+				Message:     fmt.Sprintf("route (%s, %s) collides with existing route %s", emitted.Host, emitted.PathPrefix, existingKey),
+			}}
+		}
+	}
+
 	r.routes[key] = *emitted
 	r.revision++
 	cp := *emitted
@@ -280,18 +295,34 @@ func (r *ControlPlaneReconciler) ReconcileRoute(spec RouteSpec) (*EnvoyXdsRoute,
 // BeginPolicyRollout starts a staged rollout of candidateVersion replacing
 // the currently active version (POL-135, POL-141).
 func (r *ControlPlaneReconciler) BeginPolicyRollout(candidateVersion uint64, thresholds CanaryThresholds) error {
+	if thresholds.MinSamples == 0 {
+		return ErrInvalidThresholds
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if candidateVersion == 0 || candidateVersion <= r.rollout.ActiveVersion {
-		return fmt.Errorf("%w: candidate %d <= active %d", ErrRollbackRefused, candidateVersion, r.rollout.ActiveVersion)
+	switch r.rollout.Stage {
+	case RolloutStageIdle, RolloutStagePublished, RolloutStageRolledBack:
+	default:
+		return fmt.Errorf("%w: cannot start rollout while stage is %s", ErrInvalidTransition, r.rollout.Stage)
 	}
+
+	if candidateVersion == 0 ||
+		candidateVersion <= r.rollout.ActiveVersion ||
+		candidateVersion <= r.highestPolicyVersion ||
+		r.rejectedVersions[candidateVersion] {
+		return fmt.Errorf("%w: candidate %d refused (active=%d highest=%d)", ErrRollbackRefused, candidateVersion, r.rollout.ActiveVersion, r.highestPolicyVersion)
+	}
+
+	r.highestPolicyVersion = candidateVersion
 	r.thresholds = thresholds
 	r.rollout = RolloutStatus{
 		Stage:            RolloutStageDraft,
 		LastGoodVersion:  r.rollout.ActiveVersion,
 		CandidateVersion: candidateVersion,
 		ActiveVersion:    r.rollout.ActiveVersion,
+		PublishedAt:      r.rollout.PublishedAt,
 	}
 	return nil
 }
@@ -318,9 +349,31 @@ func (r *ControlPlaneReconciler) StartCanary() error {
 	return nil
 }
 
+// AbortPolicyRollout transitions an in-flight rollout back to RolloutStageRolledBack,
+// marking CandidateVersion as rejected while preserving ActiveVersion and PublishedAt.
+func (r *ControlPlaneReconciler) AbortPolicyRollout(reason string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch r.rollout.Stage {
+	case RolloutStageDraft, RolloutStageShadowEvaluated, RolloutStageCanaryRunning, RolloutStageCanaryPassed:
+	default:
+		return ErrInvalidTransition
+	}
+	if reason == "" {
+		reason = "operator_aborted"
+	}
+	r.rejectedVersions[r.rollout.CandidateVersion] = true
+	r.rollout.Stage = RolloutStageRolledBack
+	r.rollout.ActiveVersion = r.rollout.LastGoodVersion
+	r.rollout.RollbackCause = reason
+	r.revision++
+	return nil
+}
+
 // ObserveCanary evaluates canary telemetry against baseline metrics (POL-135).
 // Any denial or error rate jump triggers automatic rollback to LastGoodVersion
-// with no operator action required.
+// with no operator action required, preserving PublishedAt and banning reuse
+// of the rejected candidate version.
 func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) (RolloutStatus, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -328,11 +381,15 @@ func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) 
 	if r.rollout.Stage != RolloutStageCanaryRunning {
 		return r.rollout, ErrInvalidTransition
 	}
+	if r.thresholds.MinSamples == 0 {
+		return r.rollout, ErrInvalidThresholds
+	}
 
 	if canary.TotalRequests > 0 {
 		baseErr := baseline.ErrorRateBPS()
 		canErr := canary.ErrorRateBPS()
 		if canErr > baseErr && (canErr-baseErr) > r.thresholds.MaxErrorRateIncreaseBPS {
+			r.rejectedVersions[r.rollout.CandidateVersion] = true
 			r.rollout.Stage = RolloutStageRolledBack
 			r.rollout.ActiveVersion = r.rollout.LastGoodVersion
 			r.rollout.RollbackCause = fmt.Sprintf("error_jump: baseline=%dbps canary=%dbps max_delta=%dbps", baseErr, canErr, r.thresholds.MaxErrorRateIncreaseBPS)
@@ -343,6 +400,7 @@ func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) 
 		baseDeny := baseline.DenialRateBPS()
 		canDeny := canary.DenialRateBPS()
 		if canDeny > baseDeny && (canDeny-baseDeny) > r.thresholds.MaxDenialRateIncreaseBPS {
+			r.rejectedVersions[r.rollout.CandidateVersion] = true
 			r.rollout.Stage = RolloutStageRolledBack
 			r.rollout.ActiveVersion = r.rollout.LastGoodVersion
 			r.rollout.RollbackCause = fmt.Sprintf("denial_jump: baseline=%dbps canary=%dbps max_delta=%dbps", baseDeny, canDeny, r.thresholds.MaxDenialRateIncreaseBPS)
@@ -365,6 +423,9 @@ func (r *ControlPlaneReconciler) PublishPolicy(now time.Time) (RolloutStatus, er
 	if r.rollout.Stage != RolloutStageCanaryPassed {
 		return r.rollout, ErrCanaryNotPassed
 	}
+	if now.IsZero() || (!r.rollout.PublishedAt.IsZero() && now.Before(r.rollout.PublishedAt)) {
+		return r.rollout, ErrInvalidTransition
+	}
 	r.rollout.Stage = RolloutStagePublished
 	r.rollout.ActiveVersion = r.rollout.CandidateVersion
 	r.rollout.PublishedAt = now.UTC()
@@ -377,12 +438,18 @@ func (r *ControlPlaneReconciler) RegisterEngines(engines map[string]uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, ver := range engines {
+		if id == "" {
+			continue
+		}
 		r.engineVersions[id] = ver
 	}
 }
 
 // ReportEngineVersion records the latest policy version reported by an Engine (POL-142).
 func (r *ControlPlaneReconciler) ReportEngineVersion(engineID string, version uint64) {
+	if engineID == "" {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.engineVersions[engineID] = version
@@ -393,6 +460,14 @@ func (r *ControlPlaneReconciler) ReportEngineVersion(engineID string, version ui
 func (r *ControlPlaneReconciler) CheckConvergence(now time.Time) ConvergenceResult {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+
+	alert := !r.rollout.PublishedAt.IsZero() && now.Sub(r.rollout.PublishedAt) > r.rolloutWindow
+	if len(r.engineVersions) == 0 {
+		return ConvergenceResult{
+			Converged:      false,
+			AlertTriggered: alert,
+		}
+	}
 
 	target := r.rollout.ActiveVersion
 	var lagging []string
@@ -406,7 +481,6 @@ func (r *ControlPlaneReconciler) CheckConvergence(now time.Time) ConvergenceResu
 		return ConvergenceResult{Converged: true}
 	}
 
-	alert := !r.rollout.PublishedAt.IsZero() && now.Sub(r.rollout.PublishedAt) > r.rolloutWindow
 	return ConvergenceResult{
 		Converged:      false,
 		AlertTriggered: alert,
