@@ -122,6 +122,7 @@ pub struct AuthenticatedTimeGuard {
     last_authority_at: Option<UnixMillis>,
     last_verified_at: Option<UnixMillis>,
     last_revocation_seq: u64,
+    last_bundle_version: u64,
 }
 
 impl AuthenticatedTimeGuard {
@@ -135,6 +136,7 @@ impl AuthenticatedTimeGuard {
             last_authority_at: None,
             last_verified_at: None,
             last_revocation_seq: 0,
+            last_bundle_version: 0,
         }
     }
 
@@ -184,7 +186,7 @@ impl AuthenticatedTimeGuard {
     ///
     /// # Errors
     /// Fails closed on bad signature, wrong cluster, unauthenticated `time_source`,
-    /// excessive skew, or sequence/time rollback.
+    /// excessive skew, or sequence/bundle/time rollback (`TG-AUD-074`).
     pub fn accept_freshness_statement(
         &mut self,
         envelope: &Envelope,
@@ -228,17 +230,20 @@ impl AuthenticatedTimeGuard {
         {
             return Err(TimeError::Signature);
         }
+        if statement.revocation_seq < self.last_revocation_seq
+            || statement.bundle_version < self.last_bundle_version
+        {
+            return Err(TimeError::Rollback);
+        }
         let _ = self.accept_time_sample(
             &TimeSourceKind::SignedFreshnessStatement,
             statement.authenticated_at,
             local_now,
         )?;
-        if statement.revocation_seq < self.last_revocation_seq {
-            return Err(TimeError::Rollback);
-        }
         let floor = statement.authenticated_at.min(local_now);
         self.last_verified_at = Some(self.last_verified_at.map_or(floor, |prev| prev.max(floor)));
         self.last_revocation_seq = statement.revocation_seq;
+        self.last_bundle_version = statement.bundle_version;
         Ok(statement)
     }
 
@@ -269,5 +274,11 @@ impl AuthenticatedTimeGuard {
     #[must_use]
     pub const fn last_revocation_seq(&self) -> u64 {
         self.last_revocation_seq
+    }
+
+    /// Last verified policy bundle version (`TG-AUD-074`).
+    #[must_use]
+    pub const fn last_bundle_version(&self) -> u64 {
+        self.last_bundle_version
     }
 }

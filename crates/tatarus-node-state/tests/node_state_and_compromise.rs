@@ -479,3 +479,196 @@ fn handles_positive_skew_untrusted_nts_keys_enrolment_revocation_and_atomic_dril
     assert!(matches!(err, NodeStateError::DrillPrecondition(_)));
     assert_eq!(intact_revocations.revoked_count(), 0);
 }
+
+#[test]
+fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_defeat_forgeries() {
+    use std::collections::BTreeMap;
+    use tatarus_node_state::{
+        AuthoritativeTreeRecord, MAX_NODE_STATE_TTL, NodeStateVerifier,
+        execute_compromise_resign_from_authority,
+    };
+
+    let pki = TestPki::new();
+    let node_id = spiffe("gateway", "node-hardened");
+    let compromised_signer = pki.enroll_node(&node_id, Some(pod(5)));
+    let replacement_signer = pki.enroll_node(&node_id, Some(pod(5)));
+
+    // 1. `TG-AUD-068`: Over-TTL state (> 8h) is refused at signing time.
+    let mut ten_hour_state = tree_state(&node_id, Some(pod(5)), 1);
+    ten_hour_state.expires_at = NOW.plus(MAX_NODE_STATE_TTL.saturating_add(Duration::from_secs(1)));
+    assert!(matches!(
+        compromised_signer.sign_tree_state(&ten_hour_state, NOW),
+        Err(NodeStateError::TimeWindow)
+    ));
+
+    // 2. `TG-AUD-003` (High): Attacker with compromised node key signs `tainted: false`,
+    //    spoofed `sub`, and `revocation_seq: 1`, plus a state inside the compromise window.
+    let honest_sub = Subject::User(UserHandle::from_bytes([0x11; 8]));
+    let spoofed_sub = Subject::User(UserHandle::from_bytes([0x99; 8]));
+    let mut forged_clean = tree_state(&node_id, Some(pod(5)), 7);
+    forged_clean.sub = spoofed_sub;
+    forged_clean.tainted = false;
+    forged_clean.revocation_seq = 1;
+    forged_clean.signed_at = NOW;
+    forged_clean.expires_at = NOW.plus(Duration::from_secs(3_600));
+    let signed_forged_clean = compromised_signer
+        .sign_tree_state(&forged_clean, NOW)
+        .unwrap();
+
+    let mut auth_trees = BTreeMap::new();
+    auth_trees.insert(
+        txn(7),
+        AuthoritativeTreeRecord {
+            txn: txn(7),
+            sub: honest_sub.clone(),
+            min_revocation_seq: 88,
+            max_expires_at: NOW.plus(Duration::from_secs(600)),
+            tainted: false,
+            state_digest: None,
+        },
+    );
+
+    // State signed inside `suspected_compromise_since` (`NOW`) is refused without revoking prematurely.
+    let mut rev_window = NodeKeyRevocationList::new();
+    let drill_now = NOW.plus(Duration::from_secs(30));
+    assert!(matches!(
+        execute_compromise_resign_from_authority(
+            std::slice::from_ref(&signed_forged_clean),
+            &auth_trees,
+            Some(NOW),
+            &replacement_signer,
+            &pki.roots,
+            &mut rev_window,
+            drill_now,
+        ),
+        Err(NodeStateError::CompromiseWindow)
+    ));
+    assert_eq!(rev_window.revoked_count(), 0);
+
+    // Pre-window state is rebuilt strictly from `auth_trees` (restoring `honest_sub`,
+    // `revocation_seq: 88`, clamped `max_expires_at`, recomputed `state_digest`, and forced `tainted: true`).
+    let mut revocations = NodeKeyRevocationList::new();
+    let (resigned, _report) = execute_compromise_resign_from_authority(
+        std::slice::from_ref(&signed_forged_clean),
+        &auth_trees,
+        Some(NOW.plus(Duration::from_secs(5))),
+        &replacement_signer,
+        &pki.roots,
+        &mut revocations,
+        drill_now,
+    )
+    .unwrap();
+    let mut verifier = NodeStateVerifier::new();
+    let verified_rebuilt = verifier
+        .verify_and_advance(
+            &resigned[0],
+            Some(&node_id),
+            None,
+            &pki.roots,
+            &revocations,
+            drill_now,
+        )
+        .unwrap();
+    assert_eq!(verified_rebuilt.state.sub, honest_sub);
+    assert_eq!(verified_rebuilt.state.revocation_seq, 88);
+    assert_eq!(
+        verified_rebuilt.state.expires_at,
+        NOW.plus(Duration::from_secs(600))
+    );
+    assert!(
+        verified_rebuilt.state.tainted,
+        "compromise re-sign must force tainted = true"
+    );
+
+    // 3. `TG-AUD-068`: `NodeStateVerifier` refuses `tainted: false` regression, epoch rollback, and bad `state_digest`.
+    let untainted_regression = TreeSecurityState {
+        txn: txn(7),
+        sub: honest_sub.clone(),
+        node_id: node_id.clone(),
+        pod_uid: Some(pod(5)),
+        key_epoch: 3,
+        revocation_seq: 90,
+        signed_at: drill_now.plus(Duration::from_secs(1)),
+        expires_at: NOW.plus(Duration::from_secs(600)),
+        tainted: false,
+        state_digest: Sha256Digest::from_bytes([0u8; 32]),
+    }
+    .with_computed_digest()
+    .unwrap();
+    let signed_regression = replacement_signer
+        .sign_tree_state(
+            &untainted_regression,
+            drill_now.plus(Duration::from_secs(1)),
+        )
+        .unwrap();
+    assert!(matches!(
+        verifier.verify_and_advance(
+            &signed_regression,
+            Some(&node_id),
+            None,
+            &pki.roots,
+            &revocations,
+            drill_now.plus(Duration::from_secs(1)),
+        ),
+        Err(NodeStateError::StateRollback)
+    ));
+
+    let bad_digest_state = TreeSecurityState {
+        txn: txn(8),
+        sub: honest_sub,
+        node_id: node_id.clone(),
+        pod_uid: Some(pod(5)),
+        key_epoch: 1,
+        revocation_seq: 90,
+        signed_at: drill_now,
+        expires_at: drill_now.plus(Duration::from_secs(300)),
+        tainted: true,
+        state_digest: Sha256Digest::from_bytes([0xAA; 32]),
+    };
+    let signed_bad_digest = replacement_signer
+        .sign_tree_state(&bad_digest_state, drill_now)
+        .unwrap();
+    assert!(matches!(
+        verifier.verify_and_advance(
+            &signed_bad_digest,
+            Some(&node_id),
+            None,
+            &pki.roots,
+            &revocations,
+            drill_now,
+        ),
+        Err(NodeStateError::DigestMismatch)
+    ));
+
+    // 4. `TG-AUD-074`: `AuthenticatedTimeGuard` refuses `bundle_version` rollback.
+    let mut guard = AuthenticatedTimeGuard::new("cluster-b", MAX_AUTH_TIME_SKEW);
+    let stmt_v5 = FreshnessStatement {
+        cluster: "cluster-b".to_owned(),
+        revocation_seq: 10,
+        bundle_version: 5,
+        authenticated_at: NOW,
+        time_source: "signed-freshness".to_owned(),
+    };
+    let env_v5 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_v5).unwrap();
+    guard
+        .accept_freshness_statement(&env_v5, &pki.roots, NOW)
+        .unwrap();
+    assert_eq!(guard.last_bundle_version(), 5);
+
+    let stmt_v4 = FreshnessStatement {
+        cluster: "cluster-b".to_owned(),
+        revocation_seq: 11,
+        bundle_version: 4,
+        authenticated_at: NOW.plus(Duration::from_secs(1)),
+        time_source: "signed-freshness".to_owned(),
+    };
+    let env_v4 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_v4).unwrap();
+    assert_eq!(
+        guard
+            .accept_freshness_statement(&env_v4, &pki.roots, NOW.plus(Duration::from_secs(1)))
+            .unwrap_err(),
+        TimeError::Rollback
+    );
+    assert_eq!(guard.last_bundle_version(), 5);
+    assert_eq!(guard.last_revocation_seq(), 10);
+}

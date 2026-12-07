@@ -15,10 +15,14 @@ pub mod compromise;
 pub mod state;
 pub mod time;
 
-pub use compromise::{ResignDrillReport, execute_compromise_resign_drill};
+pub use compromise::{
+    AuthoritativeTreeRecord, ResignDrillReport, execute_compromise_resign_drill,
+    execute_compromise_resign_from_authority,
+};
 pub use state::{
-    NODE_STATE_PAYLOAD_TYPE, NodeKeyRevocationList, NodeStateError, NodeStateSigner,
-    SignedNodeState, TreeSecurityState, VerifiedNodeState, verify_node_state,
+    MAX_NODE_STATE_TTL, MAX_TRACKED_TREE_WATERMARKS, NODE_STATE_PAYLOAD_TYPE,
+    NodeKeyRevocationList, NodeStateError, NodeStateSigner, NodeStateVerifier, SignedNodeState,
+    TreeSecurityState, VerifiedNodeState, verify_node_state,
 };
 pub use time::{
     AuthenticatedTimeGuard, FreshnessStatement, MAX_AUTH_TIME_SKEW, TimeError, TimeSourceKind,

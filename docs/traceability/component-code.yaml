@@ -218,7 +218,9 @@ components:
     level: none
   docs:
     level: none
-    note: ADRs, a status page and known limits exist; the tutorial, how-to and reference sets do not.
+    note: 'Architecture, security-model, policy, deployment, compliance and phase guides, ADRs, kernel
+      status and known limits exist under docs/; full end-to-end operator tutorials, runbooks and generated
+      API reference sets remain open.'
   deployment:
     level: none
   envoy-servers:

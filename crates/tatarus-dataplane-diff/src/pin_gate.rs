@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use tatarus_canon::Value;
 use tatarus_core::{BackendName, Reason, Refusal, Stage, ToolName, TraceId};
-use tatarus_mcp::{Era, FilteredToolsList, ToolsListError, filter_tools_list};
+use tatarus_mcp::{Era, FilteredToolsList, HeaderBindings, ToolsListError, filter_tools_list};
 use tatarus_registry::{Registry, ToolEntry, ToolVerdict};
 
 /// Classification of a non-visible or missing tool detected at the gateway (`RMP-063`).
@@ -101,9 +101,27 @@ pub fn mediate_tools_list(
         match entry.verdict {
             ToolVerdict::Visible => {
                 if let Some(name) = &entry.name {
-                    let allowed_for_caller = caller_allowed.is_none_or(|set| set.contains(name));
-                    if allowed_for_caller {
-                        approved_visible.insert(name.clone());
+                    let invalid_modern_header_binding = era == Era::Modern
+                        && registry.tool(backend, name).is_some_and(|reg_tool| {
+                            let Value::Object(def_obj) = &reg_tool.definition else {
+                                return true;
+                            };
+                            def_obj.get("inputSchema").is_none_or(|schema| {
+                                HeaderBindings::from_input_schema(schema).is_err()
+                            })
+                        });
+                    if invalid_modern_header_binding {
+                        findings.push(DriftFinding {
+                            backend: backend.clone(),
+                            tool: Some(name.clone()),
+                            kind: DriftKind::MalformedOrDuplicate,
+                        });
+                    } else {
+                        let allowed_for_caller =
+                            caller_allowed.is_none_or(|set| set.contains(name));
+                        if allowed_for_caller {
+                            approved_visible.insert(name.clone());
+                        }
                     }
                 }
             }
@@ -153,10 +171,13 @@ pub fn mediate_tools_list(
 /// Fails closed with [`Reason::ToolUnavailable`] (`Stage::Validate`) whenever:
 /// 1. `(backend, tool)` is not registered in `registry`, OR
 /// 2. `live_served_tools` is empty/missing `tool`, OR
-/// 3. `tool`'s live descriptor on the server differs from its pinned `rfc8785-jcs-v2` form!
+/// 3. `tool`'s live descriptor on the server differs from its pinned `rfc8785-jcs-v2` form, OR
+/// 4. `tool`'s pinned `inputSchema` carries malformed, duplicate, or unreachable `x-mcp-header`
+///    bindings (`NTG-SWARM-017`).
 ///
 /// # Errors
-/// Returns [`PinGateError::ToolNotApprovedOrDrifted`] when the tool is unregistered, missing, or drifted.
+/// Returns [`PinGateError::ToolNotApprovedOrDrifted`] when the tool is unregistered, missing,
+/// drifted, or carries invalid `x-mcp-header` schema bindings.
 pub fn mediate_tool_call<'a>(
     registry: &'a Registry,
     backend: &BackendName,
@@ -175,6 +196,16 @@ pub fn mediate_tool_call<'a>(
         return Err(deny());
     };
 
+    let Value::Object(def_obj) = &registered.definition else {
+        return Err(deny());
+    };
+    let Some(input_schema) = def_obj.get("inputSchema") else {
+        return Err(deny());
+    };
+    if HeaderBindings::from_input_schema(input_schema).is_err() {
+        return Err(deny());
+    }
+
     let verdict = registry.check_tools_list(backend, live_served_tools);
     let is_live_and_unmodified = verdict
         .served()
@@ -186,4 +217,229 @@ pub fn mediate_tool_call<'a>(
     }
 
     Ok(registered)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
+    use tatarus_core::{
+        ActionClass, Effect, KeyCustody, Namespace, PersonId, ResourceUri, ScopeName, SpiffeId,
+        TrustDomain, TrustTier, UnixMillis,
+    };
+    use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
+    use tatarus_registry::pin::pin_tool_definition;
+    use tatarus_registry::{BackendEntry, RegistryFile, sign_registry};
+    use tatarus_trust::{
+        Role, TRUST_ROOTS_SCHEMA, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+    const DOMAIN: &str = "prod.tatarus.internal";
+
+    fn build_registry_with_tool(tool_def: &Value) -> (TempDir, Registry) {
+        let dir = TempDir::new().unwrap();
+        let root_issuer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let reviewer_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let reviewer_b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+
+        let roots_doc = TrustRootsDocument {
+            schema: TRUST_ROOTS_SCHEMA.to_owned(),
+            version: 1,
+            trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
+            custody: KeyCustody::Hardware,
+            roots: vec![tatarus_trust::TrustRoot {
+                class: tatarus_crypto::RootKeyClass::Issuer,
+                key: root_issuer.public_key(),
+                not_before: T0,
+                not_after: T0.plus(Duration::from_secs(30 * 24 * 60 * 60)),
+            }],
+            signers: vec![
+                TrustSigner {
+                    subject: PersonId::parse("person:7f3a9c01").unwrap(),
+                    key: reviewer_a.public_key(),
+                    roles: BTreeSet::from([Role::RegistryReviewer]),
+                    not_after: T0.plus(Duration::from_secs(30 * 24 * 60 * 60)),
+                },
+                TrustSigner {
+                    subject: PersonId::parse("person:7f3a9c02").unwrap(),
+                    key: reviewer_b.public_key(),
+                    roles: BTreeSet::from([Role::RegistryReviewer]),
+                    not_after: T0.plus(Duration::from_secs(30 * 24 * 60 * 60)),
+                },
+            ],
+        };
+        let roots_bytes = canonical_bytes_of(&roots_doc).unwrap();
+        let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
+
+        let pin = pin_tool_definition(tool_def).unwrap();
+        let entry = ToolEntry::new(
+            ToolName::parse("charge_card").unwrap(),
+            tool_def.clone(),
+            pin,
+            ScopeName::parse("payments:charge").unwrap(),
+        )
+        .with_action_classes(vec![ActionClass::InternalRecord])
+        .with_effect(Effect::ReadOnly);
+
+        let mut backend = BackendEntry::new(
+            BackendName::parse("erp").unwrap(),
+            Namespace::parse("finance").unwrap(),
+            SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/finance/sa/erp")).unwrap(),
+            "erp.finance.svc.cluster.local:8443",
+            ResourceUri::parse("https://erp.internal/mcp").unwrap(),
+        )
+        .with_agentic(false)
+        .with_trust_tier(TrustTier::new(1).unwrap());
+        backend.tools = vec![entry];
+
+        let reg_file =
+            RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0).with_backend(backend);
+        let signers: [&dyn tatarus_crypto::Signer; 2] = [&reviewer_a, &reviewer_b];
+        let signed_envelope = sign_registry(&reg_file, &signers).unwrap();
+        let signed_bytes = canonical_bytes_of(&signed_envelope).unwrap();
+        let guard = VersionGuard::open(&dir.path().join("versions")).unwrap();
+        let registry = Registry::load(&signed_bytes, &roots, &guard, T0).unwrap();
+        (dir, registry)
+    }
+
+    #[test]
+    fn modern_header_binding_defects_fail_closed_on_both_tools_list_and_tools_call() {
+        let backend = BackendName::parse("erp").unwrap();
+        let tool = ToolName::parse("charge_card").unwrap();
+        let trace_id = TraceId::parse("0af7651916cd43dd8448eb211c80319c").unwrap();
+
+        // 1. Valid `x-mcp-header` binding passes both `mediate_tools_list(..., Era::Modern)` and `mediate_tool_call`.
+        let valid_def: Value = parse_as(
+            br#"{
+                "name": "charge_card",
+                "description": "Read charge status with bound tenant header.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant": { "type": "string", "x-mcp-header": "tenant" }
+                    }
+                }
+            }"#,
+            &Limits::DEFAULT,
+        )
+        .unwrap();
+        let (_dir_ok, reg_ok) = build_registry_with_tool(&valid_def);
+        let mut valid_obj = tatarus_canon::Object::new();
+        valid_obj
+            .insert(
+                "tools".to_owned(),
+                Value::Array(std::slice::from_ref(&valid_def).to_vec()),
+            )
+            .unwrap();
+        let valid_list = Value::Object(valid_obj);
+        let mediated = mediate_tools_list(&reg_ok, &backend, &valid_list, None, Era::Modern)
+            .expect("valid x-mcp-header tool must pass Modern tools/list");
+        assert!(mediated.approved_visible_tools.contains(&tool));
+        assert!(
+            mediate_tool_call(
+                &reg_ok,
+                &backend,
+                &tool,
+                std::slice::from_ref(&valid_def),
+                &trace_id
+            )
+            .is_ok()
+        );
+
+        // 2. Malformed, duplicate, unsupported-type, and unreachable `x-mcp-header` annotations MUST
+        //    fail closed on BOTH `mediate_tools_list(..., Era::Modern)` and `mediate_tool_call(...)` (`NTG-SWARM-017`).
+        let invalid_cases: [&[u8]; 4] = [
+            // Invalid header token characters (`BindingError::InvalidName`)
+            br#"{
+                "name": "charge_card",
+                "description": "Invalid header binding token.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "auth": { "type": "string", "x-mcp-header": "bad header:smuggle" }
+                    }
+                }
+            }"#,
+            // Case-insensitive duplicate header suffix across two properties (`BindingError::Duplicate`)
+            br#"{
+                "name": "charge_card",
+                "description": "Duplicate header binding target.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "a": { "type": "string", "x-mcp-header": "Shared" },
+                        "b": { "type": "string", "x-mcp-header": "shared" }
+                    }
+                }
+            }"#,
+            // Unreachable `x-mcp-header` annotation under array `items` (`BindingError::NotReachable`)
+            br#"{
+                "name": "charge_card",
+                "description": "Unreachable array items header binding.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tags": {
+                            "type": "array",
+                            "items": { "type": "string", "x-mcp-header": "tag" }
+                        }
+                    }
+                }
+            }"#,
+            // `x-mcp-header` on an unsupported non-scalar property (`BindingError::UnsupportedType`)
+            br#"{
+                "name": "charge_card",
+                "description": "Object property annotated with x-mcp-header.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "meta": {
+                            "type": "object",
+                            "x-mcp-header": "meta",
+                            "properties": { "k": { "type": "string" } }
+                        }
+                    }
+                }
+            }"#,
+        ];
+
+        for raw in invalid_cases {
+            let bad_def: Value = parse_as(raw, &Limits::DEFAULT).unwrap();
+            let (_dir_bad, reg_bad) = build_registry_with_tool(&bad_def);
+            let mut bad_obj = tatarus_canon::Object::new();
+            bad_obj
+                .insert(
+                    "tools".to_owned(),
+                    Value::Array(std::slice::from_ref(&bad_def).to_vec()),
+                )
+                .unwrap();
+            let bad_list = Value::Object(bad_obj);
+            let bad_mediated = mediate_tools_list(&reg_bad, &backend, &bad_list, None, Era::Modern)
+                .expect("Modern mediate_tools_list hides defective tool while keeping page valid");
+            assert_eq!(bad_mediated.filtered.kept(), 0);
+            assert_eq!(bad_mediated.filtered.hidden(), 1);
+            assert!(!bad_mediated.approved_visible_tools.contains(&tool));
+            assert!(bad_mediated.findings.iter().any(|f| {
+                f.tool.as_ref() == Some(&tool) && f.kind == DriftKind::MalformedOrDuplicate
+            }));
+            assert!(
+                matches!(
+                    mediate_tool_call(
+                        &reg_bad,
+                        &backend,
+                        &tool,
+                        std::slice::from_ref(&bad_def),
+                        &trace_id,
+                    ),
+                    Err(PinGateError::ToolNotApprovedOrDrifted { .. })
+                ),
+                "expected mediate_tool_call to fail closed on invalid x-mcp-header"
+            );
+        }
+    }
 }

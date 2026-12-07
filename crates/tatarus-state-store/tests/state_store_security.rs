@@ -715,3 +715,94 @@ fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_c
         TopologyError::InvalidEndpoint { .. }
     ));
 }
+
+#[test]
+fn authoritative_bucket_limit_refuses_caller_inflation_and_measures_monotonic_deadline() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    let txn_id = Txn::parse("del-00000000-0000-4000-8000-0000000000c9").unwrap();
+    db.open_txn(
+        &lease,
+        TxnRecord {
+            txn: txn_id.clone(),
+            tenant_id: "tenant-limit".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 10,
+            remaining_hops: 2,
+            created_at: T0,
+        },
+        Duration::from_millis(3),
+    )
+    .unwrap();
+
+    db.configure_bucket_limit(
+        &lease,
+        "tenant-limit",
+        "daily_refunds",
+        1_000,
+        Duration::from_millis(3),
+    )
+    .unwrap();
+
+    db.commit_mint_tx_measured(
+        &lease,
+        &MintTransaction {
+            tenant_id: "tenant-limit".to_owned(),
+            txn: txn_id.clone(),
+            limit_bucket: "daily_refunds".to_owned(),
+            spend_amount: 700,
+            hard_limit: 1_000,
+            consume_approval: None,
+            raise_taint: TaintFlags::CLEAN,
+        },
+        || Ok(()),
+    )
+    .unwrap();
+
+    // `F111-1` / `TG-AUD-061`: Caller supplying `hard_limit: u64::MAX` cannot bypass the pinned 1,000 cap.
+    assert_eq!(
+        db.commit_mint_tx(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-limit".to_owned(),
+                txn: txn_id.clone(),
+                limit_bucket: "daily_refunds".to_owned(),
+                spend_amount: 500,
+                hard_limit: u64::MAX,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(3),
+        ),
+        Err(StateStoreError::HardLimitTampered {
+            configured: 1_000,
+            requested: u64::MAX,
+        })
+    );
+    assert_eq!(db.running_total("tenant-limit", "daily_refunds"), 700);
+
+    // Wall-clock deadline breach (> 50 ms) fails closed without mutating running_total.
+    assert_eq!(
+        db.commit_mint_tx_measured(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-limit".to_owned(),
+                txn: txn_id,
+                limit_bucket: "daily_refunds".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(55));
+                Ok(())
+            },
+        ),
+        Err(StateStoreError::DeadlineExceeded)
+    );
+    assert_eq!(db.running_total("tenant-limit", "daily_refunds"), 700);
+}

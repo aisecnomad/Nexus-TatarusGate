@@ -34,18 +34,35 @@ fn table_entry(index: usize) -> u32 {
     crc
 }
 
-/// The CRC-32 of the concatenation of `parts`, without joining them.
-pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
-    let table = &*TABLE;
-    let mut crc = u32::MAX;
-    for part in parts {
-        for byte in *part {
+/// Incremental CRC-32/ISO-HDLC hasher for zero-allocation frame verification (`TG-AUD-021`).
+pub(crate) struct Crc32Hasher(u32);
+
+impl Crc32Hasher {
+    pub(crate) const fn new() -> Self {
+        Self(u32::MAX)
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        let table = &*TABLE;
+        for byte in bytes {
             // The index is masked to eight bits, so it always fits.
-            let index = usize::try_from((crc ^ u32::from(*byte)) & 0xff).unwrap_or(0);
-            crc = (crc >> 8) ^ table.get(index).copied().unwrap_or(0);
+            let index = usize::try_from((self.0 ^ u32::from(*byte)) & 0xff).unwrap_or(0);
+            self.0 = (self.0 >> 8) ^ table.get(index).copied().unwrap_or(0);
         }
     }
-    !crc
+
+    pub(crate) const fn finalize(self) -> u32 {
+        !self.0
+    }
+}
+
+/// The CRC-32 of the concatenation of `parts`, without joining them.
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut hasher = Crc32Hasher::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize()
 }
 
 #[cfg(test)]
