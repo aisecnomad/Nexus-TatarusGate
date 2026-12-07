@@ -915,3 +915,336 @@ fn two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_a
     assert_eq!(pack.checkpoints_by_instance.get(&inst_1).unwrap().len(), 2);
     assert_eq!(pack.checkpoints_by_instance.get(&inst_2).unwrap().len(), 1);
 }
+
+#[test]
+fn retired_key_cannot_sign_post_rotation_spooled_receipt_during_recovery() {
+    let world = AuditTestWorld::new();
+    let pod = Some(default_pod_uid());
+    let (node, key_a, enrolled_a) = world.enrol_node_pod("gw-rot", pod.clone(), T0);
+    let inst = NodeInstanceId {
+        node_id: node.clone(),
+        pod_uid: pod.clone(),
+    };
+
+    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    ledger
+        .register_node_chain(enrolled_a.chain, &world.roots, T0)
+        .unwrap();
+
+    let (r1, link1) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(
+            &node,
+            pod.clone(),
+            1,
+            T0.plus(Duration::from_secs(1)),
+            None,
+            None,
+        ),
+        None,
+        &key_a,
+    )
+    .unwrap();
+    ledger
+        .append_receipt(&r1, &world.roots, T0.plus(Duration::from_secs(1)))
+        .unwrap();
+
+    ledger
+        .mark_unflushed_disconnect_instance(&inst, T0.plus(Duration::from_secs(2)))
+        .unwrap();
+
+    // Rotate from key_a -> key_b at T0 + 10s.
+    let rot_at = T0.plus(Duration::from_secs(10));
+    let (_, _key_b, enrolled_b) = world.enrol_node_pod("gw-rot", pod.clone(), rot_at);
+    ledger
+        .register_node_chain(enrolled_b.chain, &world.roots, rot_at)
+        .unwrap();
+
+    // Forged/compromised old key_a attempts to sign a spooled receipt timestamped AFTER rotation!
+    let (post_rot_old_key, _) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(&node, pod, 2, T0.plus(Duration::from_secs(12)), None, None),
+        Some(link1),
+        &key_a,
+    )
+    .unwrap();
+    let res = ledger.recover_spool_gap_instance(
+        &inst,
+        &[post_rot_old_key],
+        &world.roots,
+        T0.plus(Duration::from_secs(15)),
+    );
+    assert!(
+        matches!(res, Err(LedgerError::InvalidSignature(_))),
+        "expected retired key post-rotation spool receipt to be rejected, got {res:?}"
+    );
+}
+
+#[test]
+fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isolation() {
+    use tatarus_audit_ledger::chain::MAX_RECEIPT_CLOCK_SKEW;
+
+    let world = AuditTestWorld::new();
+    let (node_a, key_a, enrolled_a) = world.enrol_node("gw-a-sec", T0);
+    let (node_b, key_b, enrolled_b) = world.enrol_node("gw-b-sec", T0);
+    let inst_a = NodeInstanceId {
+        node_id: node_a.clone(),
+        pod_uid: Some(default_pod_uid()),
+    };
+    let inst_b = NodeInstanceId {
+        node_id: node_b.clone(),
+        pod_uid: Some(default_pod_uid()),
+    };
+
+    let mut ledger = AuditLedger::new(world.ledger_id);
+    ledger
+        .register_node_chain(enrolled_a.chain, &world.roots, T0)
+        .unwrap();
+    ledger
+        .register_node_chain(enrolled_b.chain, &world.roots, T0)
+        .unwrap();
+
+    // 1. Future-dated live receipt beyond MAX_RECEIPT_CLOCK_SKEW is refused (`AG-AUD-038`).
+    let (future_r, _) = SignedReceipt::sign(
+        sample_receipt_body(
+            &node_a,
+            1,
+            T0.plus(MAX_RECEIPT_CLOCK_SKEW + Duration::from_secs(5)),
+            None,
+            None,
+        ),
+        None,
+        &key_a,
+    )
+    .unwrap();
+    assert!(matches!(
+        ledger.append_receipt(&future_r, &world.roots, T0),
+        Err(LedgerError::InvalidNodeChain(_))
+    ));
+
+    // Append valid receipt #1 on both A and B.
+    let (r1_a, link1_a) = SignedReceipt::sign(
+        sample_receipt_body(&node_a, 1, T0.plus(Duration::from_secs(1)), None, None),
+        None,
+        &key_a,
+    )
+    .unwrap();
+    ledger
+        .append_receipt(&r1_a, &world.roots, T0.plus(Duration::from_secs(1)))
+        .unwrap();
+
+    let (r1_b, link1_b) = SignedReceipt::sign(
+        sample_receipt_body(&node_b, 1, T0.plus(Duration::from_secs(1)), None, None),
+        None,
+        &key_b,
+    )
+    .unwrap();
+    ledger
+        .append_receipt(&r1_b, &world.roots, T0.plus(Duration::from_secs(1)))
+        .unwrap();
+
+    // 2. `NTG-SWARM-015`: Checkpoint `signed_at` outside key validity (before enrolment/not_before) is refused.
+    let mut tree_a = MerkleTree::new();
+    tree_a.push_leaf(&r1_a.envelope.payload);
+    let backdated_cp = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_a.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 1,
+            tree_size: 1,
+            merkle_root: tree_a.root(),
+            last_receipt_link_hash: Some(link1_a),
+            signed_at: tatarus_core::UnixMillis(T0.0.saturating_sub(1_000)),
+        },
+        &key_a,
+    )
+    .unwrap();
+    assert!(matches!(
+        ledger.submit_checkpoint(
+            &backdated_cp,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(2))
+        ),
+        Err(LedgerError::InvalidSignature(_))
+    ));
+
+    // 3. `NTG-SWARM-031`: A `PendingReceiptVerification` future checkpoint does NOT suppress lag alerts!
+    let (r2_a, link2_a) = SignedReceipt::sign(
+        sample_receipt_body(&node_a, 2, T0.plus(Duration::from_secs(2)), None, None),
+        Some(link1_a),
+        &key_a,
+    )
+    .unwrap();
+    tree_a.push_leaf(&r2_a.envelope.payload);
+    let pending_a = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_a.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 1,
+            tree_size: 2,
+            merkle_root: tree_a.root(),
+            last_receipt_link_hash: Some(link2_a),
+            signed_at: T0.plus(Duration::from_secs(25)),
+        },
+        &key_a,
+    )
+    .unwrap();
+    let cp_a = ledger
+        .submit_checkpoint(
+            &pending_a,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(25)),
+        )
+        .unwrap();
+    assert_eq!(cp_a.status, CheckpointStatus::PendingReceiptVerification);
+
+    let lag_alerts = ledger.evaluate_checkpoint_lag(T0.plus(Duration::from_secs(35)));
+    assert!(
+        lag_alerts.iter().any(|a| a.node_id == node_a),
+        "PendingReceiptVerification checkpoint must not suppress lag alert on node A"
+    );
+
+    // 4. `AG-AUD-071`: KeyManager refusal on node A does NOT block countersigning healthy node B!
+    let (r2_b, link2_b) = SignedReceipt::sign(
+        sample_receipt_body(&node_b, 2, T0.plus(Duration::from_secs(2)), None, None),
+        Some(link1_b),
+        &key_b,
+    )
+    .unwrap();
+    let mut tree_b = MerkleTree::new();
+    tree_b.push_leaf(&r1_b.envelope.payload);
+    tree_b.push_leaf(&r2_b.envelope.payload);
+    let pending_b = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_b.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 1,
+            tree_size: 2,
+            merkle_root: tree_b.root(),
+            last_receipt_link_hash: Some(link2_b),
+            signed_at: T0.plus(Duration::from_secs(3)),
+        },
+        &key_b,
+    )
+    .unwrap();
+    let cp_b = ledger
+        .submit_checkpoint(
+            &pending_b,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(3)),
+        )
+        .unwrap();
+    assert_eq!(cp_b.status, CheckpointStatus::PendingReceiptVerification);
+
+    ledger
+        .append_receipt(&r2_a, &world.roots, T0.plus(Duration::from_secs(4)))
+        .unwrap();
+    ledger
+        .append_receipt(&r2_b, &world.roots, T0.plus(Duration::from_secs(4)))
+        .unwrap();
+
+    struct FailFirstSignKm<'a, K: KeyManager> {
+        inner: &'a K,
+        tripped: std::sync::atomic::AtomicBool,
+    }
+    impl<K: KeyManager> KeyManager for FailFirstSignKm<'_, K> {
+        fn custody(&self) -> tatarus_core::KeyCustody {
+            self.inner.custody()
+        }
+        fn root_public_key(
+            &self,
+            class: tatarus_crypto::RootKeyClass,
+        ) -> Result<tatarus_crypto::PublicKey, KeyManagerError> {
+            self.inner.root_public_key(class)
+        }
+        fn sign_with_root(
+            &self,
+            class: tatarus_crypto::RootKeyClass,
+            caller: &tatarus_core::SpiffeId,
+            message: &[u8],
+        ) -> Result<Vec<u8>, KeyManagerError> {
+            if !self.tripped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(KeyManagerError::AccessDenied);
+            }
+            self.inner.sign_with_root(class, caller, message)
+        }
+        fn derive(
+            &self,
+            master: tatarus_crypto::DerivationMaster,
+            caller: &tatarus_core::SpiffeId,
+            info: &[&[u8]],
+        ) -> Result<tatarus_crypto::Secret<32>, KeyManagerError> {
+            self.inner.derive(master, caller, info)
+        }
+    }
+
+    let fail_first_km = FailFirstSignKm {
+        inner: &world.km,
+        tripped: std::sync::atomic::AtomicBool::new(false),
+    };
+    let cs_res =
+        ledger.countersign_pending_checkpoints(&fail_first_km, T0.plus(Duration::from_secs(5)));
+    assert!(matches!(
+        cs_res,
+        Err(LedgerError::KeyManager(KeyManagerError::AccessDenied))
+    ));
+    assert_eq!(
+        ledger.checkpoints_for_instance(&inst_a)[0].status,
+        CheckpointStatus::PendingCountersignature
+    );
+    assert!(matches!(
+        ledger.checkpoints_for_instance(&inst_b)[0].status,
+        CheckpointStatus::Countersigned { .. }
+    ));
+
+    // 5. `AG-AUD-038`: `FlushedClosed` on node B excludes it from lag alerts and refuses live appends/checkpoints.
+    ledger.close_stream_flushed_instance(&inst_b).unwrap();
+    let post_close_alerts = ledger.evaluate_checkpoint_lag(T0.plus(Duration::from_secs(120)));
+    assert!(
+        post_close_alerts.iter().all(|a| a.node_id != node_b),
+        "cleanly FlushedClosed node B must not raise lag alerts"
+    );
+    assert!(
+        post_close_alerts.iter().any(|a| a.node_id == node_a),
+        "node A must still raise lag alert"
+    );
+
+    let (r3_b, _) = SignedReceipt::sign(
+        sample_receipt_body(&node_b, 3, T0.plus(Duration::from_secs(6)), None, None),
+        Some(link2_b),
+        &key_b,
+    )
+    .unwrap();
+    assert_eq!(
+        ledger.append_receipt(&r3_b, &world.roots, T0.plus(Duration::from_secs(6))),
+        Err(LedgerError::StreamClosed(node_b.clone()))
+    );
+    let closed_cp = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_b.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 2,
+            tree_size: 2,
+            merkle_root: tree_b.root(),
+            last_receipt_link_hash: Some(link2_b),
+            signed_at: T0.plus(Duration::from_secs(6)),
+        },
+        &key_b,
+    )
+    .unwrap();
+    assert_eq!(
+        ledger.submit_checkpoint(
+            &closed_cp,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(6))
+        ),
+        Err(LedgerError::StreamClosed(node_b))
+    );
+    assert!(ledger.chain_len_for_instance(&inst_a) == 2);
+}

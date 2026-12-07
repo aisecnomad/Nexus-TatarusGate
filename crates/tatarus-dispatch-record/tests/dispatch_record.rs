@@ -63,6 +63,37 @@ fn mint_for_high_impact(rig: &common::Rig) -> tatarus_wal::VerifiedRecord {
         .unwrap()
 }
 
+fn approval_for_high_impact(rig: &common::Rig) -> tatarus_wal::VerifiedRecord {
+    use tatarus_core::{KeyId, PersonId, TicketId};
+    use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+    use tatarus_wal::statement::{ApprovalUse, Approver, Approvers};
+
+    let ts_node = rig.pki.node(&token_service());
+    let key_id: KeyId = SigningKey::generate(SignatureAlgorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .key_id();
+    let approval = ApprovalUse {
+        ticket_id: TicketId::parse("apr-7d4f9c40-83a0-4f31-8e4d-9a5b3c7d0001").unwrap(),
+        h: digest(200),
+        txn: txn(),
+        approvers: Approvers::new(vec![Approver {
+            person: PersonId::parse("person:alice").unwrap(),
+            key_id,
+        }])
+        .unwrap(),
+        time: NOW,
+        operation_id: operation(),
+    };
+    let signer = rig.pki.signer(&ts_node);
+    let record = signer
+        .sign(&Statement::ApprovalUse(approval), rig.clock.as_ref())
+        .unwrap();
+    record
+        .verify_with_chain(&ts_node.chain, &rig.pki.roots, NOW)
+        .unwrap()
+}
+
 #[tokio::test]
 async fn high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile()
  {
@@ -154,6 +185,7 @@ async fn high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_
     // even well after the call deadline and receipt grace window.
     let mut records = rig.replicas.verified(&rig.pki.roots);
     records.push(mint_for_high_impact(&rig));
+    records.push(approval_for_high_impact(&rig));
     let all = tatarus_wal::reconcile::VerifiedRecords::from_verified(records);
     let receipts = ReceiptSummary::new([operation()]);
     let later = NOW.plus(HOUR);
@@ -532,6 +564,7 @@ async fn outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_
     // Reconciliation now reports zero findings.
     let mut records_after = rig.replicas.verified(&rig.pki.roots);
     records_after.push(mint_for_high_impact(&rig));
+    records_after.push(approval_for_high_impact(&rig));
     let after = tatarus_wal::reconcile::VerifiedRecords::from_verified(records_after);
     let findings_after = reconcile(
         &after.intents,
@@ -659,4 +692,63 @@ async fn state_changing_or_high_impact_policy_skips_harmless_and_records_externa
         .unwrap_err(),
         ConfigError::CallWindow
     );
+}
+
+#[tokio::test]
+async fn rotate_signer_allows_open_inflight_outcomes_to_close_across_key_expiry_and_rejects_invalid_rotations()
+ {
+    let rig = rig();
+
+    // Wrong node identity is rejected.
+    let wrong_node = rig.pki.node(&spiffe("gateway", "other-engine"));
+    let wrong_signer = rig.pki.signer(&wrong_node);
+    assert!(matches!(
+        rig.recorder.rotate_signer(wrong_signer),
+        Err(tatarus_wal::SignerError::NodeMismatch)
+    ));
+
+    // Shorter validity window is rejected.
+    let shorter_node = rig.pki.node_with_window(&engine(), NOW, NOW.plus(HOUR));
+    let shorter_signer = rig.pki.signer(&shorter_node);
+    assert!(matches!(
+        rig.recorder.rotate_signer(shorter_signer),
+        Err(tatarus_wal::SignerError::KeyNotInForce)
+    ));
+
+    // Open an intent before original key expiry.
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_, open) = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .unwrap()
+        .into_parts();
+
+    // Rotate to an extended key before advancing past the original 9-hour expiry,
+    // then advance past original expiry: open intent STILL closes cleanly!
+    let rotated_node = rig
+        .pki
+        .node_with_window(&engine(), NOW, NOW.plus(HOUR.saturating_mul(24)));
+    let rotated_signer = rig.pki.signer_at(&rotated_node, NOW);
+    rig.recorder.rotate_signer(rotated_signer).unwrap();
+
+    rig.clock.advance(HOUR.saturating_mul(10));
+    let answered = open.answered();
+    let reply = Ok(ResponseReply {
+        tag: echo(answered.tag()),
+        operation: operation(),
+        answer: ResponseAnswer::Release(b"{\"status\":\"ok\"}".to_vec()),
+    });
+    let (_, outcome_rec) = answered
+        .record(
+            BackendResult {
+                outcome: BackendOutcome::Committed,
+                reference: None,
+            },
+            reply,
+        )
+        .await
+        .into_parts();
+    assert!(matches!(outcome_rec, OutcomeRecord::Durable(_)));
 }

@@ -2,7 +2,7 @@
 //! `DEP-072`, `DEP-074`, `DEP-206`, `DEP-207`, `DEP-233`, `DEP-234`,
 //! `DEP-268`, `OPS-026`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,9 @@ pub const MAX_GLOBAL_KILL_PROPAGATION: Duration = Duration::from_secs(5);
 
 /// Domain tag for signed global revocation entries.
 pub const GLOBAL_REVOCATION_DOMAIN: &[u8] = b"tatarus.revocation.global.entry.v1";
+
+/// Maximum offline revocation targets buffered in [`ClusterRevocationNode`] before failing closed (`AG-AUD-036`).
+pub const MAX_PENDING_OUTBOX: usize = 4_096;
 
 /// Target covered by a global revocation entry (`OPS-026`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -137,6 +140,9 @@ pub enum GlobalTierError {
     /// Named region does not exist in this tier.
     #[error("unknown region")]
     UnknownRegion,
+    /// Cluster local revocation outbox reached capacity while disconnected (`AG-AUD-036`).
+    #[error("cluster revocation outbox is full")]
+    OutboxFull,
 }
 
 /// Operational health of a global-tier region (`DEP-074`, `DEP-207`).
@@ -327,6 +333,7 @@ pub struct ClusterRevocationNode {
     connected_to_global: bool,
     local_revocations: BTreeSet<RevocationTarget>,
     applied_sequences: BTreeMap<u64, UnixMillis>,
+    pending_outbox: VecDeque<(RevocationTarget, UnixMillis)>,
 }
 
 impl ClusterRevocationNode {
@@ -338,6 +345,7 @@ impl ClusterRevocationNode {
             connected_to_global: true,
             local_revocations: BTreeSet::new(),
             applied_sequences: BTreeMap::new(),
+            pending_outbox: VecDeque::new(),
         }
     }
 
@@ -358,16 +366,41 @@ impl ClusterRevocationNode {
         self.connected_to_global
     }
 
-    /// Issues a kill on this cluster, forwarding to the global tier if connected
-    /// (`DEP-233`) or flagging [`KillPropagationStatus::LocalOnlyNotYetGlobal`]
-    /// immediately to the operator if disconnected or quorum is lost (`DEP-234`).
-    pub fn issue_kill(
+    /// Number of offline-issued revocations currently waiting in the local outbox (`AG-AUD-036`).
+    #[must_use]
+    pub fn pending_outbox_len(&self) -> usize {
+        self.pending_outbox.len()
+    }
+
+    fn enqueue_outbox(
+        &mut self,
+        target: RevocationTarget,
+        issued_at: UnixMillis,
+    ) -> Result<(), GlobalTierError> {
+        if self.pending_outbox.iter().any(|(t, _)| t == &target) {
+            return Ok(());
+        }
+        if self.pending_outbox.len() >= MAX_PENDING_OUTBOX {
+            return Err(GlobalTierError::OutboxFull);
+        }
+        self.pending_outbox.push_back((target, issued_at));
+        Ok(())
+    }
+
+    /// Fallible kill dispatch that enforces locally immediately and returns
+    /// [`GlobalTierError::OutboxFull`] if disconnected/quorum-lost and the bounded local
+    /// outbox is already saturated (`AG-AUD-036`).
+    ///
+    /// # Errors
+    /// Returns [`GlobalTierError::OutboxFull`] when global propagation fails and `pending_outbox`
+    /// is at [`MAX_PENDING_OUTBOX`].
+    pub fn try_issue_kill(
         &mut self,
         tier: &mut GlobalRevocationTier,
         signer: &dyn Signer,
         target: RevocationTarget,
         issued_at: UnixMillis,
-    ) -> KillDispatchReceipt {
+    ) -> Result<KillDispatchReceipt, GlobalTierError> {
         // Always enforce locally immediately.
         self.local_revocations.insert(target.clone());
 
@@ -380,18 +413,70 @@ impl ClusterRevocationNode {
                         committed_regions,
                     }
                 }
-                Err(_) => KillPropagationStatus::LocalOnlyNotYetGlobal,
+                Err(_) => {
+                    self.enqueue_outbox(target.clone(), issued_at)?;
+                    KillPropagationStatus::LocalOnlyNotYetGlobal
+                }
             }
         } else {
+            self.enqueue_outbox(target.clone(), issued_at)?;
             KillPropagationStatus::LocalOnlyNotYetGlobal
         };
 
-        KillDispatchReceipt {
+        Ok(KillDispatchReceipt {
             target,
             origin_cluster: self.cluster_id.clone(),
             issued_at,
             status,
+        })
+    }
+
+    /// Issues a kill on this cluster, forwarding to the global tier if connected
+    /// (`DEP-233`) or flagging [`KillPropagationStatus::LocalOnlyNotYetGlobal`]
+    /// immediately to the operator and queuing into the bounded local outbox (`DEP-234`, `AG-AUD-036`).
+    pub fn issue_kill(
+        &mut self,
+        tier: &mut GlobalRevocationTier,
+        signer: &dyn Signer,
+        target: RevocationTarget,
+        issued_at: UnixMillis,
+    ) -> KillDispatchReceipt {
+        match self.try_issue_kill(tier, signer, target.clone(), issued_at) {
+            Ok(receipt) => receipt,
+            Err(_) => KillDispatchReceipt {
+                target,
+                origin_cluster: self.cluster_id.clone(),
+                issued_at,
+                status: KillPropagationStatus::LocalOnlyNotYetGlobal,
+            },
         }
+    }
+
+    /// Reconciles buffered local-only revocations to the global tier once connectivity and quorum
+    /// return, then synchronizes remaining authoritative global entries (`AG-AUD-036`).
+    ///
+    /// # Errors
+    /// Returns [`GlobalTierError`] if disconnected or if global commit fails (leaving unpushed
+    /// entries in the outbox).
+    pub fn reconcile_with_global(
+        &mut self,
+        tier: &mut GlobalRevocationTier,
+        signer: &dyn Signer,
+        now: UnixMillis,
+    ) -> Result<usize, GlobalTierError> {
+        if !self.connected_to_global {
+            return Err(GlobalTierError::QuorumUnavailable);
+        }
+        let mut pushed = 0_usize;
+        while let Some((target, issued_at)) = self.pending_outbox.front().cloned() {
+            let (entry, _) =
+                tier.commit_global_kill(signer, &self.cluster_id, target, issued_at)?;
+            self.applied_sequences.insert(entry.sequence, now);
+            let _ = self.pending_outbox.pop_front();
+            pushed = pushed.saturating_add(1);
+        }
+        let synced = self.sync_from_global(tier, now)?;
+        Ok(pushed.saturating_add(synced))
     }
 
     /// Synchronizes all authoritative global revocations into this cluster (`DEP-268`, `RMP-065`),

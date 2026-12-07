@@ -158,6 +158,12 @@ pub enum StateStoreError {
     /// Delegation tree (`Txn`) already exists and cannot be overwritten (`DEP-086`).
     #[error("delegation tree already exists and cannot be overwritten")]
     DuplicateTxn,
+    /// Fewer than 2 of 3 zones are online to satisfy database write quorum (`DEP-077`).
+    #[error("fenced token database lost zone write quorum")]
+    QuorumUnavailable,
+    /// Delegation tree has zero remaining call budget (`AG-AUD-035`).
+    #[error("delegation tree call budget exhausted")]
+    CallBudgetExhausted,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -352,6 +358,10 @@ impl FencedTokenDatabase {
                 current_epoch: self.active_lease.epoch.0,
             });
         }
+        let online_zones = self.zones.values().filter(|r| r.online).count();
+        if online_zones < 2 {
+            return Err(StateStoreError::QuorumUnavailable);
+        }
         Ok(())
     }
 
@@ -413,6 +423,9 @@ impl FencedTokenDatabase {
         if existing_txn.tenant_id != tx.tenant_id {
             return Err(StateStoreError::TenantMismatch);
         }
+        if existing_txn.remaining_calls == 0 {
+            return Err(StateStoreError::CallBudgetExhausted);
+        }
 
         // 1. Validate single-use approval consumption (`DEP-076`).
         if let Some(ticket) = &tx.consume_approval
@@ -461,6 +474,7 @@ impl FencedTokenDatabase {
                 }
                 if let Some(rec) = replica.txns.get_mut(&tx.txn) {
                     rec.taint_watermark = new_watermark;
+                    rec.remaining_calls = rec.remaining_calls.saturating_sub(1);
                 }
                 replica.commit_seq = replica.commit_seq.saturating_add(1);
                 replicated_zones = replicated_zones.saturating_add(1);
