@@ -242,11 +242,13 @@ service binaries, Helm packaging, and GPU/auditor inference services).
   closed by design.
 - **Real-disk power-cut durability:** `fsync` ordering is tested by fault
   injection, not by a physical power cut.
-- **Long-horizon fuzzing campaigns:** Beyond the `67` `proptest!` suites in the
-  workspace, `fuzz/` now provides five `libFuzzer` targets for untrusted parse
-  surfaces (`tatarus-canon`, `tatarus-schema`, `tatarus-mcp`) wired into
-  `.github/workflows/fuzz.yml` for short PR checks and weekly scheduled runs;
-  multi-day/distributed production corpus campaigns remain open.
+- **Continuous fuzzing:** Five `libFuzzer` targets covering untrusted parse
+  surfaces (`tatarus-canon`, `tatarus-schema`, `tatarus-mcp`) live under
+  [`fuzz/`](../../fuzz/README.md) and run on PRs and a weekly schedule via
+  [`.github/workflows/fuzz.yml`](../../.github/workflows/fuzz.yml) alongside
+  the `67` `proptest!` suites; dedicated persistent corpus minimization,
+  long-horizon production campaigns, and fuzzing of later-phase crates remain
+  open.
 - **Live cluster operational gates:** `Verified CI` runs on every PR and push
   to `main`, including local/kind rehearsals (`revocation-cluster.yml`,
   `envoy-wire-baseline.yml`, `spire-workload-api.yml`, `upstream-baseline.yml`,
