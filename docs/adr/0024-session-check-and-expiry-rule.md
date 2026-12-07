@@ -1,8 +1,8 @@
 # 0024. The session check and the expiry rule
 
-Status: Proposed. Put to the ledger for objection in the claim of
+Status: Accepted (merged in PR #143 at `953f604` after ledger notice in
 [7449915129](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449915129),
-with one correction recorded below. Decides IDN-Q8 of the register for the
+with one correction recorded below). Decides IDN-Q8 of the register for the
 second and third identity-provider signals. No deviation from the
 specification.
 
