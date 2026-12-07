@@ -1,4 +1,12 @@
 //! Per-node certified security state signing and verification (`RMP-039`, `RMP-046`).
+//!
+//! DORMANT (2026-12-07, M-144-1): this crate has no production consumer on
+//! main — single commit `f1b86d21` (PR #144, 11 files, crate + tests + docs
+//! only) and no workspace crate depends on `tatarus-node-state`.
+//! `NodeKeyRevocationList` is in-memory only: a restart un-revokes a
+//! compromised key. Do not rely on it until it is wired into a
+//! delegation-tree consumer with durable, reloaded revocation state.
+//! See `docs/kernel/known-limits.md`.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
