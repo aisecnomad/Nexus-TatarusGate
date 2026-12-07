@@ -55,6 +55,8 @@ class TraceRoute(unittest.TestCase):
             cls.addClassCleanup(listener.shutdown)
 
     def setUp(self):
+        self.assertTrue(self.gateway_trace.provider.force_flush())
+        self.assertTrue(self.catalog_trace.provider.force_flush())
         self.gateway_export.clear()
         self.catalog_export.clear()
         self.txn = lab.new_txn()
@@ -136,6 +138,10 @@ class TraceRoute(unittest.TestCase):
         status_a, _, receipt_a = self.post({"traceparent": PARENT}, txn=txn_a)
         status_b, _, receipt_b = self.post({"traceparent": PARENT}, txn=txn_b)
         self.assertEqual((status_a, status_b), (200, 200))
+        gateway, catalog = self.spans()
+        self.assertEqual((len(gateway), len(catalog)), (6, 4))
+        for span in (*gateway, *catalog):
+            self.assertNotIn("user.id", span.attributes)
         by_digest = {digest(e): e for e in self.records()}
         rec_a, rec_b = by_digest[receipt_a], by_digest[receipt_b]
         self.assertNotEqual(rec_a["decision_id"], rec_b["decision_id"])
