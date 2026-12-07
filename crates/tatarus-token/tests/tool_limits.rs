@@ -293,6 +293,24 @@ fn an_amount_that_a_reader_ignoring_case_could_take_from_another_member_is_refus
 }
 
 #[test]
+fn envelope_case_fold_ambiguity_is_rejected() {
+    let names = Names::transfer();
+    let limit = names.limit(DAY);
+    for text in [
+        r#"{"Method":"tools/list","id":7,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"amount_minor":1},"name":"transfer_funds"}}"#,
+        r#"{"Params":{"arguments":{"amount_minor":999},"name":"transfer_funds"},"id":7,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"amount_minor":1},"name":"transfer_funds"}}"#,
+        r#"{"id":7,"jsonrpc":"2.0","method":"tools/call","params":{"Name":"other","arguments":{"amount_minor":1},"name":"transfer_funds"}}"#,
+        r#"{"id":7,"jsonrpc":"2.0","method":"tools/call","params":{"Arguments":{"amount_minor":999},"arguments":{"amount_minor":1},"name":"transfer_funds"}}"#,
+    ] {
+        assert_eq!(
+            limit.amount(&canonical(text)),
+            Err(SpendError::Ambiguous),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn only_the_canonical_bytes_of_one_value_are_read() {
     let names = Names::transfer();
     let limit = names.limit(DAY);

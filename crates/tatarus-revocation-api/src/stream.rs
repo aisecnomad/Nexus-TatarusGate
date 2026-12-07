@@ -56,7 +56,7 @@ impl Subscriptions {
         let check = {
             let authority = authority.clone();
             tokio::task::spawn_blocking(move || {
-                let valid = authority.lock().map_err(|_| ())?.can_resume(&head);
+                let valid = crate::lock_authority(&authority).can_resume(&head);
                 Ok::<_, ()>((valid, permit))
             })
         };
@@ -99,9 +99,7 @@ async fn deliver(
     loop {
         let authority = authority.clone();
         let event = tokio::task::spawn_blocking(move || {
-            authority
-                .lock()
-                .map_err(|_| ())?
+            crate::lock_authority(&authority)
                 .stream_event_after(cursor, last_heartbeat)
                 .map_err(|_| ())
         })

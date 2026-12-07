@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -193,6 +193,10 @@ async fn read_json<T: DeserializeOwned>(
     parse_as(&body, &REQUEST_LIMITS).map_err(|_| (Reason::MalformedRequest, Stage::Validate))
 }
 
+pub(crate) fn lock_authority(authority: &Mutex<Authority>) -> MutexGuard<'_, Authority> {
+    authority.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 async fn pull_page(
     request: PullRequest,
     state: &Distribution,
@@ -204,9 +208,7 @@ async fn pull_page(
     let authority = state.authority.clone();
     let snapshot = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let page = authority
-            .lock()
-            .map_err(|_| ())?
+        let page = lock_authority(&authority)
             .pull_page(&request)
             .map_err(|_| ())?;
         page.as_ref()
