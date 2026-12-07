@@ -215,7 +215,7 @@ fn neither_key_can_verify_statements_for_the_other_role() -> Result<()> {
     replica.apply_entry(&authority.kill(kill(target.clone()))?)?;
     replica.apply_heartbeat(&authority.heartbeat(TIME + 2)?, TIME + 2, now)?;
     assert_eq!(
-        replica.check(&[target], Operation::ReadOnly, true, now),
+        replica.check(&[target], Operation::ReadOnly, now),
         Err(Block::Revoked)
     );
     Ok(())
@@ -280,7 +280,7 @@ fn journal_restart_recovers_kills_and_does_not_duplicate_retries() -> Result<()>
 
     for denied in [target, selector("finance", Kind::Transaction, "other")] {
         assert_eq!(
-            replica.check(&[denied], Operation::ReadOnly, true, now),
+            replica.check(&[denied], Operation::ReadOnly, now),
             Err(Block::Revoked)
         );
     }
@@ -289,7 +289,6 @@ fn journal_restart_recovers_kills_and_does_not_duplicate_retries() -> Result<()>
             .check(
                 &[selector("research", Kind::Transaction, "txn-1")],
                 Operation::HighImpact,
-                true,
                 now
             )
             .is_ok()
@@ -357,7 +356,6 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
         replica.check(
             std::slice::from_ref(&target),
             Operation::ReadOnly,
-            true,
             now
         ),
         Err(Block::Revoked)
@@ -370,7 +368,6 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
         replica.check(
             std::slice::from_ref(&target),
             Operation::HighImpact,
-            true,
             now
         ),
         Err(Block::Revoked)
@@ -418,7 +415,6 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
         guarded.check(
             std::slice::from_ref(&target),
             Operation::HighImpact,
-            true,
             now
         ),
         Err(Block::Unavailable)
@@ -427,7 +423,6 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
         guarded.check(
             &[first.body.payload.selector],
             Operation::ReadOnly,
-            true,
             now
         ),
         Err(Block::Revoked)
@@ -601,7 +596,7 @@ fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
     let target = [selector("finance", Kind::Transaction, "txn-1")];
     let now = Instant::now();
     assert_eq!(
-        replica.check(&target, Operation::ReadOnly, true, now),
+        replica.check(&target, Operation::ReadOnly, now),
         Err(Block::Unavailable)
     );
     replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
@@ -619,16 +614,16 @@ fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
     }
     for operation in [Operation::HighImpact, Operation::NewDelegation] {
         assert_eq!(
-            replica.check(&target, operation, true, now + Duration::from_secs(5)),
+            replica.check(&target, operation, now + Duration::from_secs(5)),
             Err(Block::Unavailable)
         );
     }
     assert!(
         replica
-            .check(
+            .check_with_tree_start(
                 &target,
+                Some(TIME - 1),
                 Operation::AdditiveInternalWrite,
-                true,
                 now + Duration::from_secs(5)
             )
             .is_ok()
@@ -637,17 +632,16 @@ fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
         replica.check(
             &target,
             Operation::AdditiveInternalWrite,
-            true,
             now + Duration::from_secs(900)
         ),
         Err(Block::Unavailable)
     );
     assert!(
         replica
-            .check(
+            .check_with_tree_start(
                 &target,
+                Some(TIME - 1),
                 Operation::ReadOnly,
-                true,
                 now + Duration::from_secs(900)
             )
             .is_ok()
@@ -656,9 +650,55 @@ fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
         replica.check(
             &target,
             Operation::ReadOnly,
-            false,
             now + Duration::from_secs(5)
         ),
+        Err(Block::Unavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn check_with_tree_start_refuses_a_stale_tree_without_a_caller_claim() -> Result<()> {
+    // LA-8-H1: `check`/`check_with_tree_start` used to trust a caller-supplied
+    // `live_tree` flag. A tree that started after the last trusted heartbeat
+    // must be refused once the freshness budget has elapsed, even though a
+    // caller would previously have claimed it live.
+    let dir = tempfile::tempdir()?;
+    let key = signing_key_from_seed(&[21; 32])?;
+    let public = key.public_key();
+    let path = dir.path().join("kills");
+    Authority::initialize(&path)?;
+    let authority = Authority::open(&path, "cluster-a", key, freshness_signer()?)?;
+    let mut replica = Replica::new("cluster-a", public, freshness_signer()?.public_key())?;
+    let target = [selector("finance", Kind::Transaction, "txn-1")];
+    let now = Instant::now();
+    replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
+    let restricted = now + Duration::from_secs(5);
+    assert_eq!(replica.freshness(restricted), Freshness::Restricted);
+    // Tree started before the heartbeat: live, so a read is permitted.
+    assert_eq!(
+        replica.check_with_tree_start(
+            &target,
+            Some(TIME - 1),
+            Operation::ReadOnly,
+            restricted
+        ),
+        Ok(())
+    );
+    // Tree started after the heartbeat: stale, so the same read is refused.
+    // Before this fix a caller passing `live_tree = true` got `Ok(())` here.
+    assert_eq!(
+        replica.check_with_tree_start(
+            &target,
+            Some(TIME + 1),
+            Operation::ReadOnly,
+            restricted
+        ),
+        Err(Block::Unavailable)
+    );
+    // No tree start at all: liveness cannot be established, same refusal.
+    assert_eq!(
+        replica.check(&target, Operation::ReadOnly, restricted),
         Err(Block::Unavailable)
     );
     Ok(())
@@ -1053,7 +1093,6 @@ fn replays_and_extends_the_previous_clis_revocation_journal() -> Result<()> {
             replica.check(
                 std::slice::from_ref(&record.body.payload.selector),
                 Operation::ReadOnly,
-                true,
                 Instant::now(),
             ),
             Err(Block::Revoked)
