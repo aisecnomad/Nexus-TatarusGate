@@ -108,6 +108,7 @@ fn run_with(
             .saturating_add(1)
             .saturating_mul(schema.nodes.len())
             .saturating_mul(values)
+            .min(MAX_EVALUATION_STEPS)
     });
     let mut run = Run {
         schema,
@@ -116,9 +117,10 @@ fn run_with(
         mute: 0,
         stopped: false,
         memo: HashMap::new(),
+        folded_keys: HashMap::new(),
         steps: 0,
-        // The bound of the documentation of `validate`. It is a theorem while
-        // the memory of verdicts has room, and a limit once it has not.
+        // The bound of the documentation of `validate`, capped at
+        // `MAX_EVALUATION_STEPS` so memo saturation can never reach 10^10 steps.
         limit: step_limit,
         value_work: 0,
         value_work_limit: limit
@@ -182,9 +184,15 @@ fn count_values(instance: &Value) -> Option<usize> {
 /// bytes, so this is about 30 MiB.
 const MEMO_CAPACITY: usize = 1 << 20;
 
-/// Maximum cumulative JSON nodes inspected across `uniqueItems`, `enum`, and
-/// `const` comparisons in one validation run. Prevents quadratic deep-value
-/// DoS when `uniqueItems` or large `enum`s are nested across deep instances.
+/// Hard upper bound on subschema-value evaluations per [`validate`] run (`AG-AUD-022`).
+const MAX_EVALUATION_STEPS: usize = 5_000_000;
+
+/// Maximum cached case-folded object keys per [`validate`] run (`AG-AUD-009`).
+const FOLD_CACHE_CAPACITY: usize = 65_536;
+
+/// Maximum cumulative JSON nodes and byte-weighted work units inspected across
+/// `uniqueItems`, `enum`, `const`, `minLength`/`maxLength`, and Unicode key
+/// folding in one validation run (`AG-AUD-009`).
 const MAX_VALUE_WORK: usize = 2_000_000;
 
 struct Run<'s, 'i> {
@@ -200,10 +208,13 @@ struct Run<'s, 'i> {
     /// The verdicts for (target of a `$ref`, value), keyed by the address of
     /// the value, which lives as long as the run.
     memo: HashMap<(NodeId, usize), bool>,
+    /// Cached `fold_key(name)` outputs keyed by `(name.as_ptr().addr(), name.len())`
+    /// so repeated `allOf`/`anyOf`/`$ref` branches do not re-fold object keys.
+    folded_keys: HashMap<(usize, usize), String>,
     steps: usize,
     /// The most evaluations of a subschema against a value that one run makes.
     limit: usize,
-    /// Cumulative value nodes hashed or compared by `uniqueItems`, `enum`, and `const`.
+    /// Cumulative value nodes and byte-weighted units charged across deep/string operations.
     value_work: usize,
     /// Ceiling for `value_work`.
     value_work_limit: usize,
@@ -385,6 +396,9 @@ impl<'s, 'i> Run<'s, 'i> {
         if rules.min_length.is_none() && rules.max_length.is_none() {
             return true;
         }
+        if !self.charge_value_work(1_usize.saturating_add(text.len() / 32)) {
+            return false;
+        }
         // Length is counted in code points, as the standard says.
         let length = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
         let mut ok = true;
@@ -477,12 +491,18 @@ impl<'s, 'i> Run<'s, 'i> {
         for (name, member) in object {
             let verdict = if let Some(subschema) = rules.properties.get(name) {
                 self.member(*subschema, name, member)
-            } else if aliases_a_declared_name(rules, name) {
-                self.aliased(name)
-            } else if let Some(subschema) = rules.additional_properties {
-                self.additional(subschema, name, member)
             } else {
-                continue;
+                let is_alias = self.aliases_a_declared_name(rules, name);
+                if self.stopped {
+                    return false;
+                }
+                if is_alias {
+                    self.aliased(name)
+                } else if let Some(subschema) = rules.additional_properties {
+                    self.additional(subschema, name, member)
+                } else {
+                    continue;
+                }
             };
             if !verdict {
                 ok = false;
@@ -492,6 +512,38 @@ impl<'s, 'i> Run<'s, 'i> {
             }
         }
         ok
+    }
+
+    /// Whether `name` is not a name that `rules` declares, and a reader that
+    /// ignores case would take it for one. Caches `fold_key(name)` per instance
+    /// key slice and charges byte-proportional Unicode folding work (`AG-AUD-009`).
+    fn aliases_a_declared_name(&mut self, rules: &Rules, name: &'i str) -> bool {
+        if rules.declared_by_fold.is_empty() {
+            return false;
+        }
+        let cache_key = (name.as_ptr().addr(), name.len());
+        if let Some(folded) = self.folded_keys.get(&cache_key) {
+            return rules
+                .declared_by_fold
+                .get(folded)
+                .is_some_and(|declared| declared != name);
+        }
+        let fold_cost = 1_usize.saturating_add(name.len() / 16);
+        if !self.charge_value_work(fold_cost) {
+            return false;
+        }
+        let folded = fold_key(name);
+        let hit = rules
+            .declared_by_fold
+            .get(&folded)
+            .is_some_and(|declared| declared != name);
+        if self.folded_keys.len() >= FOLD_CACHE_CAPACITY
+            && let Some(evict) = self.folded_keys.keys().next().copied()
+        {
+            self.folded_keys.remove(&evict);
+        }
+        self.folded_keys.insert(cache_key, folded);
+        hit
     }
 
     fn member(&mut self, subschema: NodeId, name: &'i str, member: &'i Value) -> bool {
@@ -610,22 +662,20 @@ impl<'s, 'i> Run<'s, 'i> {
         }
         let verdict = self.check(target, value);
         // After the limit is reached the verdicts are cut short and mean
-        // nothing.
-        if !self.stopped && self.memo.len() < MEMO_CAPACITY {
+        // nothing. At `MEMO_CAPACITY`, evict an older entry so active `$ref`
+        // DAG nodes on the current value remain memoized without exceeding
+        // bounded memory (`AG-AUD-022`).
+        if !self.stopped {
+            if self.memo.len() >= MEMO_CAPACITY
+                && !self.memo.contains_key(&key)
+                && let Some(evict) = self.memo.keys().next().copied()
+            {
+                self.memo.remove(&evict);
+            }
             self.memo.insert(key, verdict);
         }
         verdict
     }
-}
-
-/// Whether `name` is not a name that `rules` declares, and a reader that
-/// ignores case would take it for one. See [`fold_key`].
-fn aliases_a_declared_name(rules: &Rules, name: &str) -> bool {
-    !rules.declared_by_fold.is_empty()
-        && rules
-            .declared_by_fold
-            .get(&fold_key(name))
-            .is_some_and(|declared| declared != name)
 }
 
 /// Orders two numbers exactly: two integers as integers, anything else as the
@@ -683,7 +733,16 @@ impl Run<'_, '_> {
             }
             false
         } else {
-            members.iter().any(|member| member == value)
+            let (_, nodes) = hash_value_counted(&self.unique_hasher, value);
+            for member in members {
+                if !self.charge_value_work(nodes) {
+                    return false;
+                }
+                if member == value {
+                    return true;
+                }
+            }
+            false
         }
     }
 
@@ -971,5 +1030,50 @@ mod tests {
             })
             .unwrap();
         assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn large_strings_and_folded_keys_charge_byte_proportional_work_budget() {
+        // AG-AUD-009: 64 KiB string validated across repeated `allOf` branches
+        // with `minLength` / `const` or folded undeclared keys must charge
+        // byte-proportional work and hit `WorkLimit` under a tight budget, while
+        // folded object keys are cached across branches.
+        let branches: Vec<Json> = (0..32)
+            .map(|_| {
+                json!({
+                    "type": "object",
+                    "properties": { "declaredName": { "type": "string", "minLength": 1 } }
+                })
+            })
+            .collect();
+        let schema = compiled(&json!({ "allOf": branches }));
+        let big_str = "a".repeat(65_536);
+        let inst = instance(json!({
+            "declaredName": big_str,
+            "undeclared_extra_key": "ok"
+        }));
+        // Succeeds under default budget (with `undeclared_extra_key` folded once and cached).
+        assert!(validate(&schema, &inst).is_ok());
+
+        // Fails closed with `WorkLimit` when the byte-weighted work budget is tight.
+        let (res, _) = run_with(&schema, &inst, Some(20));
+        let err = res.unwrap_err();
+        assert!(
+            err.as_slice()
+                .iter()
+                .any(|v| v.keyword == Keyword::WorkLimit),
+            "expected WorkLimit on large string byte work, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn enum_index_structural_equality_rejects_mismatched_counts() {
+        // L-145-1: `EnumIndex::PartialEq` checks indexed item counts rather than
+        // unconditionally returning `true`.
+        let idx_two = crate::model::EnumIndex::build(&[instance(json!(1)), instance(json!(2))]);
+        let idx_two_b = crate::model::EnumIndex::build(&[instance(json!(1)), instance(json!(2))]);
+        let idx_one = crate::model::EnumIndex::build(&[instance(json!(1))]);
+        assert_eq!(idx_two, idx_two_b);
+        assert_ne!(idx_two, idx_one);
     }
 }

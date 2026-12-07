@@ -121,15 +121,27 @@ pub enum SchemaGenError {
     CedarSchema(#[from] SchemaError),
 }
 
-/// Generates a strict [`PolicySchema`] from all approved backends and tools in `registry` (`POL-021`).
+/// Generates a strict [`PolicySchema`] from all approved backends, `remote_saas_mcp`
+/// servers, and tools in `registry` (`POL-021`, `AG-AUD-008`).
 ///
 /// # Errors
 /// Returns [`SchemaGenError`] if any tool's `inputSchema` uses an unsupported or
 /// invalid attribute declaration, if two tools give one argument conflicting types,
 /// or if strict [`PolicySchema::parse`] rejects the generated schema.
 pub fn generate_policy_schema(registry: &Registry) -> Result<PolicySchema, SchemaGenError> {
-    let backends: Vec<&BackendEntry> = registry.backends().iter().collect();
-    generate_policy_schema_from_backends(&backends)
+    let mut tool_sets: Vec<(&str, &[ToolEntry])> = Vec::with_capacity(
+        registry
+            .backends()
+            .len()
+            .saturating_add(registry.remote_saas_mcp().len()),
+    );
+    for backend in registry.backends() {
+        tool_sets.push((backend.name.as_str(), &backend.tools));
+    }
+    for remote in registry.remote_saas_mcp() {
+        tool_sets.push((remote.name.as_str(), &remote.tools));
+    }
+    generate_policy_schema_from_tool_sets(&tool_sets)
 }
 
 /// Generates a strict [`PolicySchema`] from an explicit slice of approved [`BackendEntry`] items.
@@ -139,13 +151,23 @@ pub fn generate_policy_schema(registry: &Registry) -> Result<PolicySchema, Schem
 pub fn generate_policy_schema_from_backends(
     backends: &[&BackendEntry],
 ) -> Result<PolicySchema, SchemaGenError> {
+    let tool_sets: Vec<(&str, &[ToolEntry])> = backends
+        .iter()
+        .map(|b| (b.name.as_str(), b.tools.as_slice()))
+        .collect();
+    generate_policy_schema_from_tool_sets(&tool_sets)
+}
+
+fn generate_policy_schema_from_tool_sets(
+    tool_sets: &[(&str, &[ToolEntry])],
+) -> Result<PolicySchema, SchemaGenError> {
     let mut tool_count: usize = 0;
     let mut merged_args: BTreeMap<String, (CedarAttrType, usize)> = BTreeMap::new();
 
-    for backend in backends {
-        for tool in &backend.tools {
+    for (owner_name, tools) in tool_sets {
+        for tool in *tools {
             tool_count = tool_count.saturating_add(1);
-            let tool_args = extract_tool_arguments(backend.name.as_str(), tool)?;
+            let tool_args = extract_tool_arguments(owner_name, tool)?;
             for (name, decl) in tool_args {
                 let req_inc = usize::from(decl.required);
                 match merged_args.get_mut(&name) {
@@ -163,14 +185,22 @@ pub fn generate_policy_schema_from_backends(
     }
 
     let mut final_input = BTreeMap::new();
+    let mut optional_input = BTreeMap::new();
     let mut final_zones = BTreeMap::new();
     for (name, (attr_type, required_count)) in merged_args {
         let required_everywhere = tool_count > 0 && required_count == tool_count;
         final_input.insert(
             name.clone(),
             DeclaredToolArgument {
-                attr_type,
+                attr_type: attr_type.clone(),
                 required: required_everywhere,
+            },
+        );
+        optional_input.insert(
+            name.clone(),
+            DeclaredToolArgument {
+                attr_type: make_record_fields_optional(attr_type),
+                required: false,
             },
         );
         final_zones.insert(
@@ -183,8 +213,15 @@ pub fn generate_policy_schema_from_backends(
     }
 
     let input_record = render_record_fields(&final_input);
+    let list_input_record = render_record_fields(&optional_input);
     let zones_record = render_record_fields(&final_zones);
 
+    // AG-AUD-026: `tools/list` never carries tool call arguments (`input` and
+    // `arg_zones` are `{}`), while policies with unconstrained `action` may guard
+    // `context.input has <field>` across both actions. Binding `"tools/list"` to
+    // `ListContext` where every `input` attribute is optional (`?`) lets both
+    // `PolicyAction::ToolsList` (`input: {}`) and unconstrained guarded policies
+    // validate cleanly!
     let text = format!(
         r#"namespace Tatarus {{
   entity Agent = {{
@@ -227,16 +264,62 @@ pub fn generate_policy_schema_from_backends(
     approved_rules: Set<String>,
   }};
 
-  action "tools/call", "tools/list" appliesTo {{
+  type ListContext = {{
+    sub: String,
+    sub_is_user: Bool,
+    scope: Set<String>,
+    tree: Tree,
+    input: {list_input_record},
+    arg_zones: {zones_record},
+    record_in_task_scope: Bool,
+    mode: String,
+    boundary: Bool,
+    high_assurance: Bool,
+    hops_left: Long,
+    key_custody: String,
+    approved_rules: Set<String>,
+  }};
+
+  action "tools/call" appliesTo {{
     principal: [Agent],
     resource: [Tool],
     context: CallContext,
+  }};
+
+  action "tools/list" appliesTo {{
+    principal: [Agent],
+    resource: [Tool],
+    context: ListContext,
   }};
 }}
 "#
     );
 
     PolicySchema::parse(&text).map_err(SchemaGenError::CedarSchema)
+}
+
+fn make_record_fields_optional(attr_type: CedarAttrType) -> CedarAttrType {
+    match attr_type {
+        CedarAttrType::Record(fields) => CedarAttrType::Record(
+            fields
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        DeclaredToolArgument {
+                            attr_type: make_record_fields_optional(v.attr_type),
+                            required: false,
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        other @ (CedarAttrType::String
+        | CedarAttrType::Long
+        | CedarAttrType::Bool
+        | CedarAttrType::Decimal
+        | CedarAttrType::Set(_)) => other,
+    }
 }
 
 fn extract_tool_arguments(
