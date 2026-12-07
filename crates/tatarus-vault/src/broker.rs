@@ -4,15 +4,15 @@
 //! `Retry-After` on tool-route outages (`DEP-121`), and a single 60-second
 //! provider lease continuation for model routes only (`DEP-122`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tatarus_core::{BackendName, Reason, Sha256Digest, UnixMillis};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-use crate::auth::{CallerRole, ReleaseProof, VaultSecretRef};
+use crate::auth::{CallerRole, ReleaseProof, VaultSecretRef, compute_call_approval_digest};
 use crate::credential::{
     CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,
     MAX_SHORT_LIVED_CREDENTIAL_TTL,
@@ -32,6 +32,9 @@ pub const DEFAULT_VAULT_RETRY_AFTER_SECS: u32 = 5;
 
 /// Maximum number of model-route leases held in memory (bounded-memory guard).
 pub const MAX_MODEL_LEASES: usize = 4_096;
+
+/// Maximum number of redeemed single-use call handles tracked in memory (`NTG-SWARM-002`).
+pub const MAX_TRACKED_CALL_HANDLES: usize = 16_384;
 
 /// Whether the governed egress route targets a tool backend or an LLM provider
 /// (`DEP-121`, `DEP-122`).
@@ -60,7 +63,7 @@ pub struct CredentialReleaseRequest<'a> {
     /// Delegation token or call handle authorizing release (`ARCH-176`).
     pub proof: Option<&'a ReleaseProof>,
     /// When the route requires human approval, the expected verified approval
-    /// digest `H` that the delegation token must carry.
+    /// digest `H` that the delegation token or call handle must carry.
     pub required_approval_digest: Option<Sha256Digest>,
 }
 
@@ -150,6 +153,8 @@ pub enum VaultDenyReason {
     AudienceMismatch,
     /// Proof's tenant does not match the requested secret's tenant.
     TenantMismatch,
+    /// Requested secret is bound to a different backend (`TG-AUD-017`).
+    SecretBackendMismatch,
     /// Required verified approval digest `H` is missing or mismatched.
     MissingOrMismatchedApprovalDigest,
     /// Route declared `requires_brokered_credential` without naming a `VaultSecretRef`.
@@ -205,11 +210,33 @@ struct ModelLeaseEntry {
     lease_expires_at: UnixMillis,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SecretBindingKey {
+    vault_kind: crate::auth::ExternalVaultKind,
+    tenant_id: String,
+    secret_path: String,
+}
+
+impl SecretBindingKey {
+    fn of(sref: &VaultSecretRef) -> Self {
+        Self {
+            vault_kind: sref.vault_kind(),
+            tenant_id: sref.tenant_id().to_owned(),
+            secret_path: sref.secret_path().to_owned(),
+        }
+    }
+}
+
 /// Egress credential broker coordinating external vault adapters (`PRIN-133`,
 /// `ARCH-071`, `ARCH-072`, `ARCH-176..179`, `DEP-120..122`, `RMP-058`).
 pub struct VaultBroker {
     max_credential_ttl: Duration,
     model_leases: BTreeMap<VaultSecretRef, ModelLeaseEntry>,
+    secret_backend_bindings: BTreeMap<SecretBindingKey, BackendName>,
+    strict_backend_binding: bool,
+    approval_required_routes: BTreeSet<(BackendName, SecretBindingKey)>,
+    route_approval_digests: BTreeMap<(BackendName, SecretBindingKey), Sha256Digest>,
+    consumed_call_handles: BTreeMap<(String, String), UnixMillis>,
 }
 
 impl Default for VaultBroker {
@@ -226,7 +253,85 @@ impl VaultBroker {
         Self {
             max_credential_ttl: max_credential_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL),
             model_leases: BTreeMap::new(),
+            secret_backend_bindings: BTreeMap::new(),
+            strict_backend_binding: false,
+            approval_required_routes: BTreeSet::new(),
+            route_approval_digests: BTreeMap::new(),
+            consumed_call_handles: BTreeMap::new(),
         }
+    }
+
+    /// Requires every released [`VaultSecretRef`] to have an explicit backend
+    /// binding registered via [`Self::bind_secret_to_backend`] or
+    /// [`VaultSecretRef::with_bound_backend`] (`TG-AUD-017`).
+    #[must_use]
+    pub const fn with_strict_backend_binding(mut self, strict: bool) -> Self {
+        self.strict_backend_binding = strict;
+        self
+    }
+
+    /// Pins `secret_ref` exclusively to `allowed_backend` so a delegation token
+    /// or call handle issued for any other backend cannot release this secret
+    /// (`TG-AUD-017`).
+    pub fn bind_secret_to_backend(
+        &mut self,
+        secret_ref: &VaultSecretRef,
+        allowed_backend: BackendName,
+    ) {
+        self.secret_backend_bindings
+            .insert(SecretBindingKey::of(secret_ref), allowed_backend);
+    }
+
+    /// Marks `(backend, secret_ref)` as requiring a verified human-approval
+    /// digest `H` on every release (`NTG-SWARM-002`), preventing a confused or
+    /// compromised caller from omitting `required_approval_digest`.
+    pub fn require_approval_for_route(
+        &mut self,
+        backend: BackendName,
+        secret_ref: &VaultSecretRef,
+    ) {
+        self.approval_required_routes
+            .insert((backend, SecretBindingKey::of(secret_ref)));
+    }
+
+    /// Pins a server-derived expected approval digest `H` for `(backend, secret_ref)`
+    /// (`NTG-SWARM-002`).
+    pub fn bind_route_approval_digest(
+        &mut self,
+        backend: BackendName,
+        secret_ref: &VaultSecretRef,
+        expected_digest: Sha256Digest,
+    ) {
+        let key = SecretBindingKey::of(secret_ref);
+        self.approval_required_routes
+            .insert((backend.clone(), key.clone()));
+        self.route_approval_digests
+            .insert((backend, key), expected_digest);
+    }
+
+    /// Derives and pins the server-side expected approval digest `H` for
+    /// `(backend, secret_ref)` from `action_digest` via
+    /// [`compute_call_approval_digest`] and the caller's vetted SHA-256 function
+    /// (`NTG-SWARM-002`).
+    pub fn bind_route_approval_action_with<F>(
+        &mut self,
+        backend: BackendName,
+        secret_ref: &VaultSecretRef,
+        action_digest: &Sha256Digest,
+        sha256_fn: F,
+    ) -> Sha256Digest
+    where
+        F: FnOnce(&[u8]) -> Sha256Digest,
+    {
+        let expected = compute_call_approval_digest(
+            secret_ref.tenant_id(),
+            &backend,
+            secret_ref,
+            action_digest,
+            sha256_fn,
+        );
+        self.bind_route_approval_digest(backend, secret_ref, expected);
+        expected
     }
 
     /// Configured short-lived credential ceiling (`<= 15 minutes`).
@@ -287,8 +392,13 @@ impl VaultBroker {
                 detail: VaultDenyReason::ExpiredProof,
             };
         }
+        self.evict_expired_call_handles(now);
         if let ReleaseProof::CallHandle(handle) = proof
-            && handle.already_consumed
+            && (handle.already_consumed
+                || self
+                    .consumed_call_handles
+                    .get(&(handle.tenant_id.clone(), handle.handle_id.clone()))
+                    .is_some_and(|exp| exp.0 > now.0))
         {
             return ReleaseOutcome::Denied {
                 http_status: 401,
@@ -310,38 +420,107 @@ impl VaultBroker {
                 detail: VaultDenyReason::TenantMismatch,
             };
         }
-        if let Some(expected_digest) = request.required_approval_digest {
-            let matches = match proof {
-                ReleaseProof::DelegationToken(tok) => tok.approval_digest == Some(expected_digest),
-                ReleaseProof::CallHandle(_) => false,
+
+        // 3b. Enforce `VaultSecretRef` -> `BackendName` binding (`TG-AUD-017`).
+        let binding_key = SecretBindingKey::of(secret_ref);
+        let registered_backend = self.secret_backend_bindings.get(&binding_key);
+        let ref_bound_backend = secret_ref.bound_backend();
+        if let Some(bound) = ref_bound_backend
+            && bound != request.target_backend
+        {
+            return ReleaseOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: VaultDenyReason::SecretBackendMismatch,
             };
-            if !matches {
-                return ReleaseOutcome::Denied {
-                    http_status: 403,
-                    reason: Reason::PolicyDenied,
-                    detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-                };
-            }
+        }
+        if let Some(bound) = registered_backend
+            && bound != request.target_backend
+        {
+            return ReleaseOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: VaultDenyReason::SecretBackendMismatch,
+            };
+        }
+        if self.strict_backend_binding
+            && ref_bound_backend.is_none()
+            && registered_backend.is_none()
+        {
+            return ReleaseOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: VaultDenyReason::SecretBackendMismatch,
+            };
         }
 
-        // 4. Call external vault with strict 250 ms deadline (`DEP-120`).
+        // 3c. Enforce server-side approval policy + CallHandle/DelegationToken parity (`NTG-SWARM-002`).
+        let route_key = (request.target_backend.clone(), binding_key);
+        let effective_expected_digest =
+            if let Some(&pinned_digest) = self.route_approval_digests.get(&route_key) {
+                if let Some(caller_digest) = request.required_approval_digest
+                    && caller_digest != pinned_digest
+                {
+                    return ReleaseOutcome::Denied {
+                        http_status: 403,
+                        reason: Reason::PolicyDenied,
+                        detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+                    };
+                }
+                Some(pinned_digest)
+            } else if self.approval_required_routes.contains(&route_key) {
+                let Some(caller_digest) = request.required_approval_digest else {
+                    return ReleaseOutcome::Denied {
+                        http_status: 403,
+                        reason: Reason::PolicyDenied,
+                        detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+                    };
+                };
+                Some(caller_digest)
+            } else {
+                request.required_approval_digest
+            };
+
+        if let Some(expected_digest) = effective_expected_digest
+            && proof.approval_digest() != Some(expected_digest)
+        {
+            return ReleaseOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            };
+        }
+
+        // 4. Call external vault with strict 250 ms monotonic deadline (`DEP-120`, `TG-AUD-057`).
+        let started = Instant::now();
         let live_res = match vault.fetch_short_lived_credential(secret_ref, VAULT_DEADLINE) {
-            Ok(mut raw) if raw.elapsed <= VAULT_DEADLINE => EgressCredential::new(
-                &raw.header_name,
-                &raw.header_prefix,
-                std::mem::take(&mut raw.secret),
-                raw.kind,
-                raw.expires_at,
-                now,
-                self.max_credential_ttl,
-            )
-            .map_err(VaultError::NonCompliantCredential),
+            Ok(mut raw) if raw.elapsed.max(started.elapsed()) <= VAULT_DEADLINE => {
+                EgressCredential::new(
+                    &raw.header_name,
+                    &raw.header_prefix,
+                    std::mem::take(&mut raw.secret),
+                    raw.kind,
+                    raw.expires_at,
+                    now,
+                    self.max_credential_ttl,
+                )
+                .map(|mut cred| {
+                    if request.route_kind == RouteKind::ToolBackend {
+                        cred.clamp_expiry(proof.expires_at());
+                    }
+                    cred
+                })
+                .map_err(VaultError::NonCompliantCredential)
+            }
             Ok(_) => Err(VaultError::Timeout),
             Err(err) => Err(err),
         };
 
         match live_res {
             Ok(cred) => {
+                if let ReleaseProof::CallHandle(handle) = proof {
+                    self.record_consumed_call_handle(handle, now);
+                }
                 // Only model routes record a single 60-second outage lease (`DEP-122`).
                 if request.route_kind == RouteKind::ModelProvider {
                     let max_lease_end = now.plus(MODEL_ROUTE_OUTAGE_LEASE);
@@ -374,15 +553,25 @@ impl VaultBroker {
                 }
                 if request.route_kind == RouteKind::ModelProvider
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
-                    && let Some(entry) = self.model_leases.get(secret_ref)
                 {
-                    if entry.issued_at <= now
-                        && now <= entry.lease_expires_at
-                        && now < entry.credential.expires_at()
-                    {
-                        let cred = entry
-                            .credential
-                            .clone_for_model_lease(entry.lease_expires_at);
+                    let lease_hit = self.model_leases.get(secret_ref).and_then(|entry| {
+                        if entry.issued_at <= now
+                            && now <= entry.lease_expires_at
+                            && now < entry.credential.expires_at()
+                        {
+                            Some(
+                                entry
+                                    .credential
+                                    .clone_for_model_lease(entry.lease_expires_at),
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(cred) = lease_hit {
+                        if let ReleaseProof::CallHandle(handle) = proof {
+                            self.record_consumed_call_handle(handle, now);
+                        }
                         return ReleaseOutcome::Released {
                             credential: cred,
                             served_from_model_lease: true,
@@ -400,6 +589,30 @@ impl VaultBroker {
                 })
             }
         }
+    }
+
+    fn evict_expired_call_handles(&mut self, now: UnixMillis) {
+        self.consumed_call_handles.retain(|_, exp| exp.0 > now.0);
+    }
+
+    fn record_consumed_call_handle(
+        &mut self,
+        handle: &crate::auth::CallHandleProof,
+        now: UnixMillis,
+    ) {
+        self.evict_expired_call_handles(now);
+        let key = (handle.tenant_id.clone(), handle.handle_id.clone());
+        if self.consumed_call_handles.len() >= MAX_TRACKED_CALL_HANDLES
+            && !self.consumed_call_handles.contains_key(&key)
+            && let Some(oldest) = self
+                .consumed_call_handles
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+        {
+            self.consumed_call_handles.remove(&oldest);
+        }
+        self.consumed_call_handles.insert(key, handle.expires_at);
     }
 
     fn store_model_lease(&mut self, key: VaultSecretRef, entry: ModelLeaseEntry) {

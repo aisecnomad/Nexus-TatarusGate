@@ -119,6 +119,11 @@ impl EgressCredential {
         {
             return Err(CredentialError::InvalidHeaderName);
         }
+        let lower_name = header_name.to_ascii_lowercase();
+        let folded_name = lower_name.replace('_', "-");
+        if forbidden_credential_header(&folded_name) {
+            return Err(CredentialError::InvalidHeaderName);
+        }
         if !header_prefix.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(CredentialError::InvalidHeaderName);
         }
@@ -138,7 +143,7 @@ impl EgressCredential {
         }
 
         Ok(Self {
-            header_name: header_name.to_ascii_lowercase(),
+            header_name: lower_name,
             header_prefix: header_prefix.to_owned(),
             secret,
             kind,
@@ -162,6 +167,15 @@ impl EgressCredential {
     #[must_use]
     pub const fn expires_at(&self) -> UnixMillis {
         self.expires_at
+    }
+
+    /// Clamps the credential's expiration timestamp so a released credential
+    /// never outlives the authorization proof (`DelegationToken` / `CallHandle`)
+    /// that authorized its release (`TG-AUD-057`).
+    pub(crate) fn clamp_expiry(&mut self, ceiling: UnixMillis) {
+        if ceiling.0 < self.expires_at.0 {
+            self.expires_at = ceiling;
+        }
     }
 
     /// Formats the outbound HTTP header value exclusively for egress injection
@@ -206,6 +220,31 @@ impl EgressCredential {
             expires_at: capped_expiry,
         }
     }
+}
+
+fn forbidden_credential_header(folded_lower: &str) -> bool {
+    matches!(
+        folded_lower,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "te"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "upgrade"
+            | "trailer"
+            | "signature"
+            | "signature-input"
+            | "content-digest"
+            | "baggage"
+            | "traceparent"
+            | "tracestate"
+            | "forwarded"
+    ) || folded_lower.starts_with("x-tatarus-")
+        || folded_lower.starts_with("x-forwarded-")
+        || folded_lower.starts_with("x-envoy-")
+        || folded_lower.starts_with("mcp-")
 }
 
 #[cfg(test)]
