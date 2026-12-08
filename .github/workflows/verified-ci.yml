@@ -144,6 +144,8 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/fork-source"
           env -u RUSTFLAGS cargo +1.100.0 clippy --workspace --locked -- -D warnings
+      # Held binary-distribution gate per ADR-0026 and docs/agentgateway-patches.md
+      # (agent-xds unlicensed + upstream OpenSSL/CDLA-Permissive-2.0/BSL-1.0/BSD-2-Clause).
       - name: Check the binary candidate against the product licence policy
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -220,7 +222,6 @@ jobs:
       # document the reference relies on. The binary's digest is checked here
       # from tools/ci/agentgateway.lock and again by the test before it runs.
       - name: OAuth discovery on the pinned agentgateway release
-        if: hashFiles('reference/tests/verify_agentgateway_discovery.py') != ''
         run: |
           bash "$GITHUB_WORKSPACE/tools/ci/fetch_agentgateway.sh" "$RUNNER_TEMP/agentgateway"
           python -m tests.verify_agentgateway_discovery "$RUNNER_TEMP/agentgateway"
@@ -232,7 +233,6 @@ jobs:
             --output "$archive" https://github.com/keycloak/keycloak/releases/download/26.8.2/keycloak-26.8.2.tar.gz
           JAVA_HOME="$JAVA_HOME_21_X64" python -m tests.keycloak_flows "$archive"
       - name: Local drill, exporting a receipt chain
-        if: hashFiles('reference/tests/drill.py') != ''
         run: python tests/drill.py "$RUNNER_TEMP/tatarus-reference"
       - name: Qualify healthy and denied signed MCP policies
         run: |
@@ -244,7 +244,6 @@ jobs:
       # requirements with no index access. verify_symbiote.py has been on main
       # since PR 2; PR 9 makes it require every receipt to carry a verified signature.
       - name: Check out the independent receipt verifier
-        if: hashFiles('reference/tests/verify_symbiote.py') != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aisecnomad/Nexus-Symbiote
@@ -252,7 +251,6 @@ jobs:
           path: .ci/symbiote
           persist-credentials: false
       - name: Authenticate the exported receipts with the pinned verifier
-        if: hashFiles('reference/tests/verify_symbiote.py') != ''
         run: |
           verifier="$RUNNER_TEMP/symbiote-venv"
           source_tree="$GITHUB_WORKSPACE/.ci/symbiote"
@@ -271,9 +269,6 @@ jobs:
         run: |
           fixture_dir="$GITHUB_WORKSPACE/tests/fixtures/contracts/symbiote-tool-pins"
           checker=tests/verify_pin_contract.py
-          if [ ! -e "$fixture_dir" ] && [ ! -e "$checker" ]; then
-            exit 0
-          fi
           for required in "$fixture_dir/vectors.json" "$fixture_dir/SHA256SUMS" "$checker"; do
             test -f "$required" || { echo "Missing pin contract file: $required" >&2; exit 1; }
           done
@@ -303,7 +298,6 @@ jobs:
       # prints the crate and then its dependents; with dev edges left out,
       # anything after the first line is a violation.
       - name: The development CA is a dev-dependency only
-        if: hashFiles('crates/tatarus-devpki/Cargo.toml') != ''
         run: |
           dependents="$(cargo tree --locked --workspace -e normal,build -i tatarus-devpki --prefix none --format '{p}' | tail -n +2)"
           if [ -n "$dependents" ]; then
@@ -327,14 +321,9 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
-      - name: Dependency licence declarations are reviewed
-        if: hashFiles('tests/check_licenses.py') != ''
-        run: cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 tests/check_licenses.py
       - name: Local drill
-        if: hashFiles('examples/local_drill.py') != ''
         run: python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
       - name: Durable commit to first denial drill
-        if: hashFiles('examples/revocation_latency.py') != ''
         run: |
           test -f tests/test_revocation_latency.py
           python3 -B -m unittest discover -s tests -p test_revocation_latency.py
@@ -449,16 +438,13 @@ jobs:
       # The canonical-JSON oracles (PR 15) replay tests/fixtures/contracts/jcs
       # in two languages; a disagreement between them fails this lane.
       - name: Canonical-JSON oracle (Python, standard library)
-        if: hashFiles('contracts/jcs/python/test_canon.py') != ''
         working-directory: contracts/jcs/python
         run: python3 test_canon.py
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: hashFiles('contracts/jcs/go/go.mod') != ''
         with:
           go-version-file: contracts/jcs/go/go.mod
           cache: false
       - name: Canonical-JSON oracle (Go, standard library)
-        if: hashFiles('contracts/jcs/go/go.mod') != ''
         working-directory: contracts/jcs/go
         run: |
           test ! -e go.sum
@@ -504,7 +490,7 @@ jobs:
         # `npm ci` refuses to run without package-lock.json; a dependency-free
         # lane has nothing to install, and nothing to pin.
         run: |
-          if [ -f package-lock.json ]; then npm ci --ignore-scripts; else test ! -s package.json || ! grep -q '"dependencies"' package.json; fi
+          if [ -f package-lock.json ]; then npm ci --ignore-scripts; else python3 -c 'import json,sys; d=json.load(open("package.json", encoding="utf-8")); bad=[k for k in ("dependencies","devDependencies","optionalDependencies","peerDependencies","bundleDependencies","bundledDependencies") if d.get(k)]; sys.exit(1 if bad else 0)'; fi
       - run: npm test --ignore-scripts
 
   traceability:
@@ -551,11 +537,15 @@ jobs:
       # policy off without failing anything.
       - name: deny.toml is present
         run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }
+      - name: fuzz/deny.toml is present
+        run: test -f fuzz/deny.toml || { echo "::error::fuzz/deny.toml is missing; the fuzz workspace needs its dependency policy"; exit 1; }
       - name: Install cargo-deny 0.22.3
         run: cargo install --locked --version 0.22.3 cargo-deny
       # --locked: the check fails if Cargo.lock would change.
       - name: Advisories, bans, licences and sources against deny.toml
         run: cargo deny --locked --all-features check advisories bans licenses sources
+      - name: Fuzz workspace advisories, bans, licences and sources against fuzz/deny.toml
+        run: cargo deny --locked --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml --all-features check advisories bans licenses sources
 
   msrv:
     name: Builds on the declared rust-version
