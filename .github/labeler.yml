@@ -82,7 +82,7 @@ security:
 tool-pin:
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/tatarus-pin/**"
+          - "crates/tatarus-registry/**"
           - "tests/fixtures/contracts/symbiote-tool-pins/**"
 
 traceability:
