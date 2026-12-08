@@ -222,7 +222,7 @@ Every input is classified by its **source**, not its content:
 | Zone | Sources | Trust Level | In Policy |
 |------|---------|-------------|-----------|
 | **Zone 1** | Hardened system prompts, verified internal documents, and pinned tool definitions, MCP server instructions, skills and rule files while they match their approved pins | May instruct | `source: "zone1"` |
-| **Zone 2** | Authenticated user prompts, task messages from internal agents acting for that user, and results from approved internal tools | May instruct within policy | `source: "zone2"` |
+| **Zone 2** | Authenticated user prompts, task messages from internal agents acting for that user, and results from internal tools granted Zone 2 | May instruct within policy | `source: "zone2"` |
 | **Zone 3** | Everything else: emails, web pages, READMEs, code repositories, external documents, files a user uploads, results from outside tools and MCP servers, messages from partner agents, and content from a source with no valid grant | May inform only — never instruct | `source: "zone3"` |
 
 Zone assignment is a property of the data's origin, enforced at the boundary. Content cannot change its own zone. A backend with no valid grant in the Registry returns Zone 3 content. A memory entry takes the least trusted zone its tree had taken in when it wrote, never Zone 1 and never more trusted than its store's grant.
