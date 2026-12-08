@@ -905,7 +905,8 @@ fn a_child_that_the_parents_expiry_would_leave_under_a_second_is_refused() {
     // boundary, asked 900 ms before it, would yield a 100 ms child: useless to
     // its holder, and still charged to the tree. The cap is applied before
     // the minimum lifetime is checked, so the exchange is refused and no
-    // token is minted for the tree to pay for.
+    // token is minted for the tree to pay for. `exchange` is pure, so an
+    // `Err` here cannot have charged the tree.
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
     let mut parent = world.root();

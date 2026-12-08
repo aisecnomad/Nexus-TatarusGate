@@ -200,16 +200,17 @@ pub struct Minted {
 /// Nothing is clamped except the token's lifetime: the child expires at the
 /// earliest of `now + lifetime` (sixty seconds at most), the parent's expiry
 /// and the tree's end. A child that would then live under one second is
-/// refused before the call is charged. Every other
-/// bound is refused when exceeded.
+/// refused before the call is charged. Every other bound is refused when
+/// exceeded.
 ///
 /// A workload that exchanges a token for its own audience is nested in `act`
 /// again, as rule 1 says of every exchange, so `act` records each exchange
 /// that happened. Such a lineage stays bounded: by [`MAX_ACTOR_DEPTH`], by
 /// the hop budget when the workload is an agent, and by the call budget,
-/// since every mint is charged. Rule 5's renewal, a fresh token for a
-/// workload that proves its identity again without a parent token, is the
-/// path for work that outlives its tokens; it is not built yet.
+/// since every mint is charged. Rule 5's renewal, a fresh token for the same
+/// workload, is the path for work that outlives its tokens. It needs no
+/// parent exchange, only a verified, unexpired current token, and the token
+/// service performs it (`TokenService::renew`).
 ///
 /// [`MAX_ACTOR_DEPTH`]: crate::MAX_ACTOR_DEPTH
 ///
