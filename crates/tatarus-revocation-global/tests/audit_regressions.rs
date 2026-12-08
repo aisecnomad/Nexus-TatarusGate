@@ -988,6 +988,28 @@ fn renewals_continue_a_use_and_a_declaration_after_it_ended_waits_for_its_review
     desk.ctrl
         .activate_partition_mode(second, &signatures, at(3_605))
         .unwrap();
+    // A review signed in the gap before the renewal was activated is not
+    // recorded while the renewal is in force.
+    let gap = at(3_602);
+    let ic = review(
+        &desk.ic.0,
+        &desk.ic.1,
+        ReviewRole::IncidentCommander,
+        gap,
+        REPORT,
+    );
+    let sec = review(
+        &desk.sec.0,
+        &desk.sec.1,
+        ReviewRole::SecurityReviewer,
+        gap,
+        REPORT,
+    );
+    assert_eq!(
+        desk.ctrl
+            .record_post_use_review(INCIDENT, &ic, &sec, at(3_700)),
+        Err(PartitionModeError::ReviewNotAfterModeEnded)
+    );
     let third = PartitionDeclaration {
         incident_id: "INC-2026-307".to_owned(),
         declared_at: at(7_000),
@@ -1000,10 +1022,15 @@ fn renewals_continue_a_use_and_a_declaration_after_it_ended_waits_for_its_review
         .unwrap();
     assert!(desk.ctrl.is_in_partition_mode("cluster-ap", at(7_205)));
 
-    // Contact returns: the next cut waits for all three reviews.
+    // Contact returns: the next cut waits for all three reviews. The first
+    // use's review is recorded now, and two remain.
     let contact = at(8_000);
     desk.ctrl.end_partition_mode("cluster-ap", contact).unwrap();
     assert_eq!(desk.ctrl.outstanding_reviews(contact).len(), 3);
+    desk.ctrl
+        .record_post_use_review(INCIDENT, &ic, &sec, contact)
+        .unwrap();
+    assert_eq!(desk.ctrl.outstanding_reviews(contact).len(), 2);
     let next = PartitionDeclaration {
         incident_id: "INC-2026-308".to_owned(),
         declared_at: at(8_100),
