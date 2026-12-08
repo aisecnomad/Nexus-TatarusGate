@@ -379,13 +379,19 @@ impl<'c> Admitted<'c> {
     /// The tag to send with the Engine request. The Engine's reply must
     /// carry it back.
     ///
-    /// Send the request once. A client that sends it again after a broken
+    /// Send the request **once**. A client that sends it again after a broken
     /// connection, as a transport-level retry does, can make the Engine
     /// decide the call twice and open two operations under one tag. Either
     /// reply matches here, and the operation of the other is never closed.
     /// Turn automatic retries off for this request. A request that failed
     /// is a [`PortFailure`]: the call is refused as an outage, and the
     /// caller's retry is a new call with a new tag.
+    ///
+    /// `TG-AUD B2-002`: `Forward<P>` deliberately has no `Clone` or `Copy`,
+    /// so the type system prevents replaying a completed forward.  The
+    /// once-only constraint here covers the *Engine request* path before a
+    /// `Forward` is produced, where duplication is a convention-level
+    /// invariant that adapters must uphold.
     #[must_use]
     pub const fn tag(&self) -> CallTag {
         self.tag

@@ -646,6 +646,23 @@ mod tests {
         );
     }
 
+    /// `B8-001`: headers carry a handful of members; the cap of `MAX_HEADER_PARAMS`
+    /// refuses one that packs unique keys to burn memory and CPU before any is read.
+    #[test]
+    fn a_header_with_too_many_parameters_is_refused() {
+        let key = es256();
+        let mut params: Vec<String> = Vec::new();
+        params.push(r#""alg":"ES256""#.to_string());
+        for i in 0..MAX_HEADER_PARAMS {
+            params.push(format!(r#""x{i}":"v""#));
+        }
+        let header = format!("{{{}}}", params.join(","));
+        assert_eq!(
+            pinned(&signed_with_header(&key, header.as_bytes()), &key).unwrap_err(),
+            JwsError::Header
+        );
+    }
+
     #[test]
     fn unencoded_payload_and_duplicate_or_malformed_headers_are_refused() {
         let key = es256();

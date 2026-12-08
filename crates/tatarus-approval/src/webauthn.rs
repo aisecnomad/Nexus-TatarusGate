@@ -355,6 +355,12 @@ pub fn verify_assertion(
 
     // Checked strictly AFTER cryptographic verification so unauthenticated noise
     // cannot raise false cloned-authenticator alerts.
+    //
+    // TG-AUD M-92-1: the timing difference between "signature invalid" and
+    // "signature valid, clone detected" is an accepted side-channel.  It is
+    // impractical to exploit: tickets are single-use and challenges expire
+    // after 5 minutes, so an attacker cannot accumulate enough timing
+    // samples to distinguish the two paths.
     if (stored_sign_count != 0 || sign_count != 0) && sign_count <= stored_sign_count {
         return Err(AssertionError::ClonedAuthenticator);
     }
