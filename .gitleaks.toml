@@ -67,3 +67,33 @@ condition = "AND"
 paths = ['''(^|/)tools/ci/tests/test_spire_rehearsal_log\.py$''']
 regexTarget = "secret"
 regexes = ['''^eyJhbGciOiJFUzI1NiJ9\.eyJzdWIiOiJzcGlmZmU6Ly9leGFtcGxlIn0\.c2lnbmF0dXJlLWJ5dGVzLWhlcmU$''']
+
+[[rules.allowlists]]
+description = "Synthetic HS256 JWT in historical CCA-001 test fixture commit cebb7ae4dc"
+condition = "AND"
+commits = ["cebb7ae4dc9d4bbde6c94d383eb0a5e1920a32a1"]
+paths = ['''(^|/)crates/tatarus-inspection/tests/adversarial_security\.rs$''']
+regexTarget = "secret"
+regexes = ['''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.abcdefghijklmnop$''']
+
+[[rules]]
+id = "github-pat"
+
+[[rules.allowlists]]
+description = "Synthetic GitHub PAT prefix test string in historical CCA-001 fixture commit cebb7ae4dc"
+condition = "AND"
+commits = ["cebb7ae4dc9d4bbde6c94d383eb0a5e1920a32a1"]
+paths = ['''(^|/)crates/tatarus-inspection/tests/adversarial_security\.rs$''']
+regexTarget = "secret"
+regexes = ['''^ghp_1234567890abcdefghijklmnopqrstuvwx99$''']
+
+[[rules]]
+id = "slack-bot-token"
+
+[[rules.allowlists]]
+description = "Synthetic Slack bot token prefix test string in historical CCA-001 fixture commit cebb7ae4dc"
+condition = "AND"
+commits = ["cebb7ae4dc9d4bbde6c94d383eb0a5e1920a32a1"]
+paths = ['''(^|/)crates/tatarus-inspection/tests/adversarial_security\.rs$''']
+regexTarget = "secret"
+regexes = ['''^xoxb-123456789012-123456789012-abcdefgh$''']

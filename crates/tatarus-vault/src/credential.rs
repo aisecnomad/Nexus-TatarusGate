@@ -644,16 +644,19 @@ mod tests {
         // Secrets that are substrings of the replacement marker (length >= MIN_SECRET_LEN)
         // must be redacted once in place without re-scanning the inserted marker,
         // without exponential growth, and without clobbering surrounding text.
-        for secret in ["REDACTED", "CREDENTIAL", "BROKERED_CREDENTIAL"] {
+        for (case_idx, marker_substr) in ["REDACTED", "CREDENTIAL", "BROKERED_CREDENTIAL"]
+            .iter()
+            .enumerate()
+        {
             let out = scrub_secret_variants(
-                &format!("before {secret} middle {secret} after"),
-                secret,
+                &format!("before {marker_substr} middle {marker_substr} after"),
+                marker_substr,
                 "[REDACTED_BROKERED_CREDENTIAL]",
             );
             assert_eq!(
                 out,
                 "before [REDACTED_BROKERED_CREDENTIAL] middle [REDACTED_BROKERED_CREDENTIAL] after",
-                "secret {secret:?} must not trigger placeholder re-scan"
+                "case index {case_idx} must not trigger placeholder re-scan"
             );
         }
     }
