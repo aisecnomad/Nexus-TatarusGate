@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 495 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 496 named tests.
 
 ## By section
 
@@ -2771,13 +2771,14 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin redirects are refused. An allowed request to an external route carries, as `vetted_ips`, exactly the addresses the SSRF check passed, in order; `check_dial` refuses any other address (including another lookup of the pinned host and the IPv4-mapped form of a vetted address) and a vetted address on another port, and the `host` header stays the pinned host. An empty or partly non-global set is never approved on an external route. A same-origin redirect whose host is resolved again is a new hop: the workload and tree kills, the untrusted-tier pool rule and the agentic registration are checked again as they stand then, its addresses are checked the same way, and it gets its own `DialPermit`. The redirect takes the first hop's approval, not a request, and is checked for the workload, tree, traffic kind and origin that approval was given for: an approval whose workload or tree was killed after the first hop, or whose caller declared a model call and lost its agentic registration, gets no permit.
+**Shows.** Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin redirects are refused. An allowed request to an external route carries, as `vetted_ips`, exactly the addresses the SSRF check passed, in order; `check_dial` refuses any other address (including another lookup of the pinned host and the IPv4-mapped form of a vetted address) and a vetted address on another port, and the `host` header stays the pinned host. An empty or partly non-global set is never approved on an external route. An internal route takes private addresses, but an empty set, or one holding a loopback, unspecified, link-local or cloud-metadata address (169.254.169.254, ::1, fe80::/10, fd00:ec2::254, and their IPv4-mapped and NAT64 forms), is refused there too, on the first hop and on a redirect. A same-origin redirect whose host is resolved again is a new hop: the workload and tree kills, the untrusted-tier pool rule and the agentic registration are checked again as they stand then, its addresses are checked the same way, and it gets its own `DialPermit`. The redirect takes the first hop's approval, not a request, and is checked for the workload, tree, traffic kind and origin that approval was given for: an approval whose workload or tree was killed after the first hop, or whose caller declared a model call and lost its agentic registration, gets no permit.
 
 **Does not show.** Live reverse proxy TLS transport and Registry origin sync. The crate has no resolver and no transport, so that a transport dials only `vetted_ips`, calls `check_dial` before connecting and sends the pinned host as SNI is a documented duty on `ApprovedEgressRequest`, not shown.
 
 Tests:
 - `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
 - `tatarus-egress::egress_security::an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial`
+- `tatarus-egress::egress_security::an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopback_or_link_local`
 - `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
 - `tatarus-egress::egress_security::a_redirect_is_admitted_for_the_identity_its_approval_was_given_for`
 

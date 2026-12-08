@@ -25,6 +25,12 @@ pub enum OriginError {
     /// Resolved IP address set is empty or contains a non-globally-routable IP (SSRF defense).
     #[error("resolved destination IP is empty or non-globally-routable")]
     NonGlobalResolvedIp,
+    /// Resolved IP address set of an internal destination contains a loopback,
+    /// unspecified, link-local or cloud-metadata address (SSRF defense).
+    #[error(
+        "resolved destination IP is a loopback, unspecified, link-local or cloud-metadata address"
+    )]
+    LocalOrMetadataResolvedIp,
 }
 
 /// Canonical, SSRF-hardened HTTPS origin (`https://<lowercase-hostname>:<port>`).
@@ -304,6 +310,65 @@ pub fn validate_resolved_ips(resolved: &[IpAddr]) -> Result<(), OriginError> {
     } else {
         Err(OriginError::NonGlobalResolvedIp)
     }
+}
+
+/// Verifies the resolved address set of an internal destination
+/// (`DestinationClass::InternalBackend`, `DEP-035`).
+///
+/// Private addresses (RFC 1918, unique local) are allowed, since that is
+/// where internal backends live, but the set must not be empty and no address
+/// may reach the gateway's own host, the link it sits on or a cloud
+/// instance-metadata service: IPv4 loopback (`127.0.0.0/8`), unspecified
+/// (`0.0.0.0/8`, which a connect treats as this host), link-local and cloud
+/// metadata (`169.254.0.0/16`, including `169.254.169.254`); IPv6 loopback
+/// (`::1`), unspecified (`::`), link-local (`fe80::/10`) and the AWS IPv6
+/// metadata address (`fd00:ec2::254`); and any of those IPv4 addresses mapped
+/// into IPv6 (`::ffff:0:0/96`) or carried in the NAT64 well-known prefix
+/// (`64:ff9b::/96`). No exception is made for tests.
+///
+/// # Errors
+/// Returns [`OriginError::NonGlobalResolvedIp`] if `resolved` is empty, as
+/// [`validate_resolved_ips`] does, and
+/// [`OriginError::LocalOrMetadataResolvedIp`] if any entry is a loopback,
+/// unspecified, link-local or cloud-metadata address.
+pub fn validate_internal_resolved_ips(resolved: &[IpAddr]) -> Result<(), OriginError> {
+    if resolved.is_empty() {
+        return Err(OriginError::NonGlobalResolvedIp);
+    }
+    if resolved.iter().any(|ip| is_local_or_metadata_ip(*ip)) {
+        return Err(OriginError::LocalOrMetadataResolvedIp);
+    }
+    Ok(())
+}
+
+/// AWS instance-metadata service over IPv6 (`fd00:ec2::254`).
+const AWS_METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+/// Whether `ip` reaches this host, its link or a cloud metadata service (see
+/// [`validate_internal_resolved_ips`]).
+fn is_local_or_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_local_or_metadata_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_local_or_metadata_v4(mapped);
+            }
+            if let [0x0064, 0xff9b, 0, 0, 0, 0, high, low] = v6.segments() {
+                let [a, b] = high.to_be_bytes();
+                let [c, d] = low.to_be_bytes();
+                return is_local_or_metadata_v4(Ipv4Addr::new(a, b, c, d));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6 == AWS_METADATA_V6
+        }
+    }
+}
+
+fn is_local_or_metadata_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    a == 127 || a == 0 || (a == 169 && b == 254)
 }
 
 #[cfg(test)]

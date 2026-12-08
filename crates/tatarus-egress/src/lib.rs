@@ -3,7 +3,9 @@
 //! - **SSRF-hardened canonical HTTPS origins** ([`PinnedOrigin`],
 //!   [`is_globally_routable_ip`], [`validate_resolved_ips`]) blocking RFC 1918,
 //!   loopback, CGNAT, link-local / cloud metadata (`169.254.169.254`,
-//!   `fd00:ec2::254`), IPv4-mapped IPv6 and NAT64 bypasses.
+//!   `fd00:ec2::254`), IPv4-mapped IPv6 and NAT64 bypasses. Internal routes
+//!   ([`validate_internal_resolved_ips`]) allow private addresses but still
+//!   refuse an empty set and any loopback, link-local or cloud-metadata address.
 //! - **Partner-route cryptographic message signatures** (`RMP-055`):
 //!   RFC 9421 Ed25519/ES256 outbound signing ([`sign_partner_message`])
 //!   and replay-safe inbound verification ([`PartnerMessageVerifier`]).
@@ -27,7 +29,10 @@ pub use gateway::{
     EgressRoutePolicy, EgressTrafficKind, MAX_IN_MEMORY_RECEIPTS, PinnedCredentialError,
     PinnedEgressCredential, RouteRegistrationError,
 };
-pub use origin::{OriginError, PinnedOrigin, is_globally_routable_ip, validate_resolved_ips};
+pub use origin::{
+    OriginError, PinnedOrigin, is_globally_routable_ip, validate_internal_resolved_ips,
+    validate_resolved_ips,
+};
 pub use partner::{
     DEFAULT_MAX_CLOCK_SKEW, DEFAULT_MAX_SIGNATURE_TTL, DEFAULT_REPLAY_CACHE_CAPACITY,
     PartnerKeyRing, PartnerMessage, PartnerMessageSignature, PartnerMessageVerifier,

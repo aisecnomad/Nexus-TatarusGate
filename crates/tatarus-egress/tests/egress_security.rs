@@ -1536,13 +1536,16 @@ fn an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial() {
     }
 }
 
-/// `CCA-002`, `DEP-035`: an internal-backend route skips the resolved-IP check,
-/// as before, but its approval still names the only addresses a transport may
-/// dial: the ones the request supplied, bound unchanged.
+/// `CCA-002`, `DEP-035`: an internal-backend route is not held to the
+/// globally-routable check, since internal backends live on private addresses,
+/// but its approval still names the only addresses a transport may dial, and
+/// never none. An empty set is refused as on an external route, and so is any
+/// set holding a loopback, unspecified, link-local or cloud-metadata address,
+/// in whatever IP spelling, on the first hop and on a redirect.
 #[test]
-fn an_internal_backend_approval_binds_the_supplied_addresses_unchecked() {
+fn an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopback_or_link_local() {
     use std::net::SocketAddr;
-    use tatarus_egress::EgressDialError;
+    use tatarus_egress::{EgressDialError, OriginError};
 
     let internal = PinnedOrigin::parse("https://ledger.corp.example").unwrap();
     let mut gw = EgressGateway::new(EgressPool::Trusted);
@@ -1556,24 +1559,32 @@ fn an_internal_backend_approval_binds_the_supplied_addresses_unchecked() {
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/ledger-reader");
     let tree = txn("del-00000000-0000-4000-8000-000000000201");
     let private: IpAddr = "10.20.30.40".parse().unwrap();
-    let supplied = vec![private];
-
-    let outcome = gw.prepare_outbound(
-        &request(
-            &workload,
-            &tree,
-            EgressTrafficKind::ToolCall,
-            &internal,
-            &supplied,
-        ),
-        None,
-        T0,
-    );
-    let EgressOutcome::Allow(approved) = outcome else {
-        panic!("expected Allow: {outcome:?}");
+    let supplied: Vec<IpAddr> = vec![
+        private,
+        "192.168.7.8".parse().unwrap(),
+        "fd12:3456:789a::10".parse().unwrap(),
+    ];
+    let tool = EgressTrafficKind::ToolCall;
+    let refused = |outcome: &EgressOutcome, why: OriginError| {
+        matches!(
+            outcome,
+            EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: EgressDenyReason::SsrfBlocked(got),
+            } if *got == why
+        )
     };
+
+    // 1. Private addresses are allowed and bound unchanged, in order.
+    let approved = approve(
+        &mut gw,
+        &request(&workload, &tree, tool, &internal, &supplied),
+    );
     assert_eq!(approved.vetted_ips(), supplied.as_slice());
-    assert_eq!(approved.check_dial(SocketAddr::new(private, 443)), Ok(()));
+    for ip in &supplied {
+        assert_eq!(approved.check_dial(SocketAddr::new(*ip, 443)), Ok(()));
+    }
     for other in ["10.20.30.41", "93.184.216.34", "169.254.169.254"] {
         let ip: IpAddr = other.parse().unwrap();
         assert_eq!(
@@ -1582,26 +1593,71 @@ fn an_internal_backend_approval_binds_the_supplied_addresses_unchecked() {
         );
     }
 
-    // A request that supplies no address is still allowed, as before, but leaves
-    // nothing a transport may dial.
-    let outcome = gw.prepare_outbound(
-        &request(
-            &workload,
-            &tree,
-            EgressTrafficKind::ToolCall,
-            &internal,
-            &[],
-        ),
-        None,
-        T0,
+    // 2. A request that supplies no address is refused, as on an external route.
+    let outcome = gw.prepare_outbound(&request(&workload, &tree, tool, &internal, &[]), None, T0);
+    assert!(
+        refused(&outcome, OriginError::NonGlobalResolvedIp),
+        "{outcome:?}"
     );
-    let EgressOutcome::Allow(empty) = outcome else {
-        panic!("expected Allow: {outcome:?}");
-    };
-    assert!(empty.vetted_ips().is_empty());
+
+    // 3. A loopback, unspecified, link-local or cloud-metadata address is
+    //    refused, alone or next to a private one, however it is written.
+    for local in [
+        "127.0.0.1",
+        "127.9.9.9",
+        "0.0.0.0",
+        "169.254.169.254",
+        "169.254.1.1",
+        "::1",
+        "::",
+        "fe80::1",
+        "febf:ffff::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:0.0.0.0",
+        "64:ff9b::169.254.169.254",
+        "fd00:ec2::254",
+    ] {
+        let ip: IpAddr = local.parse().unwrap();
+        for set in [vec![ip], vec![private, ip]] {
+            let outcome =
+                gw.prepare_outbound(&request(&workload, &tree, tool, &internal, &set), None, T0);
+            assert!(
+                refused(&outcome, OriginError::LocalOrMetadataResolvedIp),
+                "{set:?}: {outcome:?}"
+            );
+            assert_eq!(
+                gw.validate_redirect_target_with_ips(
+                    &approved,
+                    "https://ledger.corp.example",
+                    &set,
+                    false
+                ),
+                Err(EgressDenyReason::SsrfBlocked(
+                    OriginError::LocalOrMetadataResolvedIp
+                )),
+                "redirect to {set:?}"
+            );
+        }
+    }
+
+    // 4. A redirect to no address is refused too, and one to private
+    //    addresses gets its permit.
     assert_eq!(
-        empty.check_dial(SocketAddr::new(private, 443)),
-        Err(EgressDialError::AddressNotVetted(private))
+        gw.validate_redirect_target_with_ips(&approved, "https://ledger.corp.example", &[], false),
+        Err(EgressDenyReason::SsrfBlocked(
+            OriginError::NonGlobalResolvedIp
+        ))
+    );
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &approved,
+            "https://ledger.corp.example",
+            &supplied,
+            false
+        )
+        .map(|permit| permit.vetted_ips().to_vec()),
+        Ok(supplied.clone())
     );
 }
 
@@ -1936,11 +1992,11 @@ fn register_route_returns_the_refusal_to_change_an_existing_origins_class() {
     }
 
     // 2. An origin registered as internal by mistake stays internal after a
-    //    refused re-registration, so the resolved-IP check still does not apply,
-    //    and the caller is told.
+    //    refused re-registration, so the globally-routable check still does not
+    //    apply and a private address is allowed, and the caller is told.
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/reclassify");
     let tree = txn("del-00000000-0000-4000-8000-000000000016");
-    let imds: Vec<IpAddr> = vec!["169.254.169.254".parse().unwrap()];
+    let private: Vec<IpAddr> = vec!["10.20.30.40".parse().unwrap()];
     let mut gw = EgressGateway::new(EgressPool::Trusted);
     gw.register_route(policy(DestinationClass::InternalBackend))
         .unwrap();
@@ -1957,7 +2013,7 @@ fn register_route_returns_the_refusal_to_change_an_existing_origins_class() {
             &tree,
             EgressTrafficKind::ToolCall,
             &origin,
-            &imds,
+            &private,
         ),
         None,
         T0,
@@ -1980,7 +2036,7 @@ fn register_route_returns_the_refusal_to_change_an_existing_origins_class() {
             &tree,
             EgressTrafficKind::ToolCall,
             &origin,
-            &imds,
+            &private,
         ),
         None,
         T0,

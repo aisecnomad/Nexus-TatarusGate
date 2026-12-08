@@ -16,7 +16,9 @@ use tatarus_crypto::Signer;
 use thiserror::Error;
 use zeroize::Zeroize;
 
-use crate::origin::{OriginError, PinnedOrigin, validate_resolved_ips};
+use crate::origin::{
+    OriginError, PinnedOrigin, validate_internal_resolved_ips, validate_resolved_ips,
+};
 use crate::partner::{
     PartnerMessage, PartnerMessageSignature, PartnerSignatureError, sign_partner_message,
     valid_request_target,
@@ -248,7 +250,9 @@ pub enum EgressDenyReason {
     TreeKilled,
     /// Destination origin is not on the default-deny allowlist (`REL-074`).
     DestinationNotAllowlisted,
-    /// Resolved IP set was empty or contained a private/loopback/metadata IP (SSRF defense).
+    /// Resolved IP set was empty, or held an address the route's class refuses:
+    /// any non-global address on an external route, a loopback, unspecified,
+    /// link-local or cloud-metadata address on an internal one (SSRF defense).
     SsrfBlocked(OriginError),
     /// Untrusted-tier pool attempted to reach an internal backend (`DEP-035`).
     UntrustedPoolInternalBackendForbidden,
@@ -286,8 +290,10 @@ pub struct EgressRequest<'a> {
     pub destination: &'a PinnedOrigin,
     /// Request path and optional query string starting with `'/'`.
     pub path_and_query: &'a str,
-    /// DNS-resolved IP addresses for `destination`. On an external route they
-    /// must all be globally routable. On an allow they become the approval's
+    /// DNS-resolved IP addresses for `destination`. They must not be empty. On
+    /// an external route they must all be globally routable; on an internal
+    /// route none may be a loopback, unspecified, link-local or cloud-metadata
+    /// address. On an allow they become the approval's
     /// [`ApprovedEgressRequest::vetted_ips`], the only addresses a transport may
     /// dial.
     pub resolved_ips: &'a [IpAddr],
@@ -343,11 +349,12 @@ pub enum EgressDialError {
 /// - On an external route (`ExternalRemoteSaas`, `ExternalPartner`) they are
 ///   exactly the addresses that passed [`validate_resolved_ips`]. The set is
 ///   never empty and every address is globally routable.
-/// - On an `InternalBackend` route the resolved-IP check does not apply:
-///   internal backends live on private addresses, and an untrusted-tier gateway
-///   never reaches them (`DEP-035`). The addresses are the ones the request
-///   supplied, bound unchanged and not checked. A request that supplied none
-///   is still allowed, but leaves no address a transport may dial.
+/// - On an `InternalBackend` route they are exactly the addresses that passed
+///   [`validate_internal_resolved_ips`]. Internal backends live on private
+///   addresses, so these need not be globally routable, and an untrusted-tier
+///   gateway never reaches them (`DEP-035`). The set is still never empty,
+///   and no address is a loopback, unspecified, link-local or cloud-metadata
+///   address, `169.254.169.254` included.
 ///
 /// A transport MUST dial only [`vetted_ips`](Self::vetted_ips), on the pinned
 /// origin's port, and MUST check every address with
@@ -399,7 +406,9 @@ impl DialPermit {
             DestinationClass::ExternalRemoteSaas | DestinationClass::ExternalPartner => {
                 validate_resolved_ips(resolved_ips)?;
             }
-            DestinationClass::InternalBackend => {}
+            DestinationClass::InternalBackend => {
+                validate_internal_resolved_ips(resolved_ips)?;
+            }
         }
         Ok(Self {
             hop,
@@ -534,9 +543,10 @@ impl ApprovedEgressRequest {
         self.dial.pinned_origin()
     }
 
-    /// The only addresses a transport may dial for this request: on an external
-    /// route, exactly the addresses that passed [`validate_resolved_ips`]
-    /// (see [`DialPermit`]).
+    /// The only addresses a transport may dial for this request: exactly the
+    /// addresses that passed [`validate_resolved_ips`] on an external route, or
+    /// [`validate_internal_resolved_ips`] on an internal one (see
+    /// [`DialPermit`]). Never empty.
     #[must_use]
     pub fn vetted_ips(&self) -> &[IpAddr] {
         self.dial.vetted_ips()
@@ -862,8 +872,9 @@ impl EgressGateway {
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin
     /// mismatch, the refusal of the first of steps 1 to 5 that fails, and
-    /// [`EgressDenyReason::SsrfBlocked`] if an external route resolves to a
-    /// non-globally-routable IP set.
+    /// [`EgressDenyReason::SsrfBlocked`] if the IP set is empty, or holds a
+    /// non-globally-routable address on an external route or a loopback,
+    /// unspecified, link-local or cloud-metadata address on an internal one.
     pub fn validate_redirect_target_with_ips(
         &self,
         approved: &ApprovedEgressRequest,
@@ -939,7 +950,9 @@ impl EgressGateway {
     /// 4. Untrusted-tier pool isolation, on the gateway's own pool (`DEP-035`).
     /// 5. Non-agentic caller refusal on a route registered as a model or an
     ///    agent, or a call the data plane classified as one (`DEL-080`).
-    /// 6. SSRF check on resolved IP addresses for external destinations. On an
+    /// 6. SSRF check on the resolved IP addresses: never empty, globally
+    ///    routable on an external route, and no loopback, unspecified,
+    ///    link-local or cloud-metadata address on an internal one. On an
     ///    allow, the addresses checked are the approval's
     ///    [`ApprovedEgressRequest::vetted_ips`], the only ones a transport may dial.
     /// 7. Pinned-origin credential verification (`SUP-056`, `OPS-030` — immune to bypass!).
@@ -975,9 +988,10 @@ impl EgressGateway {
             };
         }
 
-        // 6. External destinations MUST resolve strictly to globally routable IPs (SSRF defense).
-        //    The addresses checked are bound to the approval as the only ones a
-        //    transport may dial, so no later lookup can swap them.
+        // 6. External destinations MUST resolve strictly to globally routable IPs,
+        //    and internal ones to no loopback, link-local or metadata address (SSRF
+        //    defense). The addresses checked are bound to the approval as the only
+        //    ones a transport may dial, so no later lookup can swap them.
         let is_external = matches!(
             route.class,
             DestinationClass::ExternalRemoteSaas | DestinationClass::ExternalPartner
