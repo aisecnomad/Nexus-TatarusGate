@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use tatarus_core::{
     ActionClass, ActionClasses, BackendName, Effect, KeyCustody, ManualClock, Namespace,
-    OperationId, ResourceUri, RouteId, Sha256Digest, SpiffeId, Subject, ToolName, TraceId,
+    OperationId, PodUid, ResourceUri, RouteId, Sha256Digest, SpiffeId, Subject, ToolName, TraceId,
     TrustDomain, Txn, UnixMillis,
 };
 use tatarus_crypto::{
@@ -38,9 +38,10 @@ use tatarus_trust::{
 use tatarus_wal::client::{BoxFuture, ReplicaSpec};
 use tatarus_wal::reconcile::VerifiedRecords;
 use tatarus_wal::statement::BundleVersions;
+use tatarus_wal::store::{Appended, default_log_options};
 use tatarus_wal::{
-    NodeSigner, ReplicaAck, Replication, Transport, TransportError, VerifiedRecord, WalClient,
-    WalRecord,
+    NodeSigner, ReplicaAck, Replication, StatementKind, StoreError, Transport, TransportError,
+    VerifiedRecord, WalAccess, WalClient, WalRecord, WalStore,
 };
 use tempfile::TempDir;
 use tokio::time::Instant;
@@ -64,6 +65,31 @@ pub fn engine() -> SpiffeId {
 
 pub fn token_service() -> SpiffeId {
     spiffe("tatarus-system", "token-service")
+}
+
+/// Which workload may write which kind of statement: what the replicas are
+/// configured with, and what a reader holds each record's signer to.
+pub fn writers() -> WalAccess {
+    WalAccess::new()
+        .allow_writer(
+            engine(),
+            [
+                StatementKind::DispatchIntent,
+                StatementKind::DispatchOutcome,
+            ],
+        )
+        .allow_writer(
+            token_service(),
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        )
+}
+
+/// Sorts verified records as a reader does. Every record in these tests is
+/// one its writer may write.
+pub fn sort(records: impl IntoIterator<Item = VerifiedRecord>) -> VerifiedRecords {
+    let (sorted, refused) = VerifiedRecords::from_verified(records, &writers());
+    assert!(refused.is_empty(), "a writer has no grant: {refused:?}");
+    sorted
 }
 
 // ---- The authority ------------------------------------------------------------
@@ -182,9 +208,31 @@ impl Pki {
         self.node_with_window(subject, NOW.minus(HOUR), NOW.plus(HOUR.saturating_mul(9)))
     }
 
+    /// A node audit key whose certificate names no pod.
     pub fn node_with_window(
         &self,
         subject: &SpiffeId,
+        not_before: UnixMillis,
+        not_after: UnixMillis,
+    ) -> Node {
+        self.certify(subject, None, not_before, not_after)
+    }
+
+    /// A node audit key certified for the pod `pod`.
+    pub fn node_for_pod(
+        &self,
+        subject: &SpiffeId,
+        pod: &PodUid,
+        not_before: UnixMillis,
+        not_after: UnixMillis,
+    ) -> Node {
+        self.certify(subject, Some(pod.clone()), not_before, not_after)
+    }
+
+    fn certify(
+        &self,
+        subject: &SpiffeId,
+        pod_uid: Option<PodUid>,
         not_before: UnixMillis,
         not_after: UnixMillis,
     ) -> Node {
@@ -195,7 +243,7 @@ impl Pki {
             NodeCertificateRequest {
                 key: key.public_key(),
                 subject: subject.clone(),
-                pod_uid: None,
+                pod_uid,
                 issued_at: not_before,
                 not_before,
                 not_after,
@@ -301,7 +349,40 @@ impl Replicas {
     }
 
     pub fn sorted(&self, roots: &TrustRoots) -> VerifiedRecords {
-        VerifiedRecords::from_verified(self.verified(roots))
+        sort(self.verified(roots))
+    }
+
+    /// What a replica's own store answers for each record the first replica
+    /// acknowledged, in the order it acknowledged them.
+    ///
+    /// The scripted replicas hold whatever they are sent. A real store
+    /// holds an operation to one instance of its writer, so this is the
+    /// check that a record a recorder signed is one a replica keeps.
+    pub async fn stored_by_a_real_replica(
+        &self,
+        roots: &TrustRoots,
+    ) -> Vec<Result<Appended, StoreError>> {
+        let acknowledged: Vec<WalRecord> = {
+            let held = self.held.lock().unwrap();
+            self.timeline
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Acked { replica: 0, digest } => held[0].get(digest).cloned(),
+                    Event::Acked { .. } | Event::PayloadSent(_) => None,
+                })
+                .collect()
+        };
+        let dir = TempDir::new().unwrap();
+        let (store, _) = WalStore::open(&dir.path().join("wal"), default_log_options()).unwrap();
+        let mut answers = Vec::new();
+        for record in acknowledged {
+            let chain = record.chain().unwrap().clone();
+            let verified = record.verify_with_chain(&chain, roots, NOW).unwrap();
+            answers.push(store.append(&verified).await);
+        }
+        answers
     }
 
     pub fn client(self: &Arc<Self>, quorum: usize, deadline: Duration) -> WalClient {
