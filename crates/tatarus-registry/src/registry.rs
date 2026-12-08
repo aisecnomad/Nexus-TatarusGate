@@ -23,7 +23,7 @@ use crate::error::{EntryKind, RegistryError};
 use crate::file::RegistryFile;
 use crate::pin::pinned_members;
 use crate::remote::RemoteSaasMcpEntry;
-use crate::review::ReviewAlert;
+use crate::review::{ReviewAlert, ReviewStatus};
 use crate::rules::{Callee, Index, build};
 use crate::spire::{SpireRegistration, SpireRegistrationError};
 
@@ -505,8 +505,26 @@ impl Registry {
         alerts
     }
 
+    /// Evaluates the gradual review status of `backend` (either an internal [`BackendEntry`]
+    /// or a [`RemoteSaasMcpEntry`]) at `now`, returning `None` if no matching backend exists.
+    #[must_use]
+    pub fn backend_review_status(
+        &self,
+        backend: &BackendName,
+        now: UnixMillis,
+    ) -> Option<ReviewStatus> {
+        if let Some(entry) = self.backend_by_name(backend) {
+            return Some(entry.review_status(now));
+        }
+        self.remote_saas_mcp_by_name(backend)
+            .map(|entry| entry.review_status(now))
+    }
+
     /// The tool `tool` of `backend` (either an internal `BackendEntry` or a
     /// `remote_saas_mcp` server), as the reviewers approved it (`AG-AUD-008`).
+    ///
+    /// For call-path / time-aware lookups that hide tools of quarantined entries
+    /// (`review_status(now).tools_hidden()`), prefer [`Registry::tool_at`].
     #[must_use]
     pub fn tool(&self, backend: &BackendName, tool: &ToolName) -> Option<&ToolEntry> {
         if let Some(position) = self.index.backends_by_name.get(backend) {
@@ -516,18 +534,50 @@ impl Registry {
         self.remote_tool(backend, tool)
     }
 
+    /// The tool `tool` of `backend` (internal [`BackendEntry`] or [`RemoteSaasMcpEntry`])
+    /// as approved by reviewers at `now`, failing closed (`None`) when `backend` is quarantined
+    /// ([`ReviewStatus::tools_hidden`]; `MED-026`, `MED-027`).
+    #[must_use]
+    pub fn tool_at(
+        &self,
+        backend: &BackendName,
+        tool: &ToolName,
+        now: UnixMillis,
+    ) -> Option<&ToolEntry> {
+        if self.backend_review_status(backend, now)?.tools_hidden() {
+            return None;
+        }
+        self.tool(backend, tool)
+    }
+
     /// The definition that a model may see for a tool: the approved definition reduced to
     /// the members the pin covers, never the server's live text. `None` for an unknown
     /// tool, and for a stored definition that cannot be pinned, which a loaded Registry
     /// does not hold.
+    ///
+    /// For time-aware quarantine enforcement, prefer [`Registry::approved_definition_at`].
     #[must_use]
     pub fn approved_definition(&self, backend: &BackendName, tool: &ToolName) -> Option<Value> {
         pinned_members(&self.tool(backend, tool)?.definition).ok()
     }
 
+    /// The approved, pinned tool definition at `now`, returning `None` when `backend` is
+    /// unknown or quarantined (`MED-026`, `MED-027`).
+    #[must_use]
+    pub fn approved_definition_at(
+        &self,
+        backend: &BackendName,
+        tool: &ToolName,
+        now: UnixMillis,
+    ) -> Option<Value> {
+        pinned_members(&self.tool_at(backend, tool, now)?.definition).ok()
+    }
+
     /// The tools of `backend` (internal `BackendEntry` or `remote_saas_mcp` server) that
     /// `scope` covers, ordered by name. Empty for a scope that no tool has and for an
     /// unknown backend (`AG-AUD-008`).
+    ///
+    /// For time-aware quarantine enforcement, prefer [`Registry::tools_in_scope_at`].
     #[must_use]
     pub fn tools_in_scope(&self, backend: &BackendName, scope: &ScopeName) -> Vec<&ToolEntry> {
         let (tools_slice, scopes_map) =
@@ -558,10 +608,42 @@ impl Registry {
         tools
     }
 
+    /// The tools of `backend` covered by `scope` at `now`, ordered by name, returning an empty
+    /// list when `backend` is unknown or quarantined (`MED-026`, `MED-027`).
+    #[must_use]
+    pub fn tools_in_scope_at(
+        &self,
+        backend: &BackendName,
+        scope: &ScopeName,
+        now: UnixMillis,
+    ) -> Vec<&ToolEntry> {
+        if self
+            .backend_review_status(backend, now)
+            .is_none_or(ReviewStatus::tools_hidden)
+        {
+            return Vec::new();
+        }
+        self.tools_in_scope(backend, scope)
+    }
+
     /// The scope that covers `tool` at `backend`. A tool is in exactly one scope.
+    ///
+    /// For time-aware quarantine enforcement, prefer [`Registry::scope_of_at`].
     #[must_use]
     pub fn scope_of(&self, backend: &BackendName, tool: &ToolName) -> Option<&ScopeName> {
         self.tool(backend, tool).map(|entry| &entry.scope)
+    }
+
+    /// The scope that covers `tool` at `backend` at `now`, failing closed (`None`) when
+    /// `backend` is unknown or quarantined (`MED-026`, `MED-027`).
+    #[must_use]
+    pub fn scope_of_at(
+        &self,
+        backend: &BackendName,
+        tool: &ToolName,
+        now: UnixMillis,
+    ) -> Option<&ScopeName> {
+        self.tool_at(backend, tool, now).map(|entry| &entry.scope)
     }
 
     /// The route named `id`.
