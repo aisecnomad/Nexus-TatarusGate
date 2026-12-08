@@ -41,8 +41,10 @@ pub enum OriginListError {
     Null,
     /// An entry is not a serialised origin: a scheme, `://` and a host with an
     /// optional port, in lower-case visible ASCII, with no user, path, query
-    /// or fragment. A browser sends nothing else, so the entry could never
-    /// match.
+    /// or fragment, and the port, when there is one, in decimal with no
+    /// leading zero and not the scheme's default, which a browser leaves out
+    /// (`https://app.example:443` is sent as `https://app.example`). A
+    /// browser sends nothing else, so the entry could never match.
     #[error("an entry of the origin list is not a serialised origin")]
     Malformed,
 }
@@ -115,7 +117,13 @@ impl AllowedOrigins {
 
 /// Whether `text` is an origin as a browser serialises it: a scheme that
 /// starts with a letter, `://`, and a host with an optional port, all in
-/// lower-case visible ASCII, with no user, path, query or fragment.
+/// lower-case visible ASCII, with no user, path, query or fragment. The host
+/// is a bracketed IPv6 address or has no colon or bracket in it; the port is
+/// decimal with no leading zero, at most 65535, and not the scheme's default.
+///
+/// A host that ends in a dot, and a scheme other than the web's own, such as
+/// `chrome-extension`, are kept: a browser sends both, for a page loaded from
+/// such a host and for an extension's own pages.
 fn is_serialised_origin(text: &str) -> bool {
     let Some((scheme, authority)) = text.split_once("://") else {
         return false;
@@ -133,7 +141,61 @@ fn is_serialised_origin(text: &str) -> bool {
                 && !b.is_ascii_uppercase()
                 && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')
         });
-    scheme_ok && authority_ok
+    if !(scheme_ok && authority_ok) {
+        return false;
+    }
+    let Some((host, port)) = split_host_port(authority) else {
+        return false;
+    };
+    !host.is_empty() && port.is_none_or(|port| is_serialised_port(port, scheme))
+}
+
+/// Splits an authority into its host and the text after the port's colon. A
+/// bracketed IPv6 host keeps its brackets and holds only hex digits, colons
+/// and dots; any other host holds no colon or bracket.
+fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(inner) = authority.strip_prefix('[') {
+        let (address, rest) = inner.split_once(']')?;
+        let address_ok = !address.is_empty()
+            && address
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+        if !address_ok {
+            return None;
+        }
+        let host = authority.get(..address.len().checked_add(2)?)?;
+        return match rest {
+            "" => Some((host, None)),
+            _ => rest.strip_prefix(':').map(|port| (host, Some(port))),
+        };
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.contains(['[', ']']) {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// Whether `port` is a port as a browser writes it in an origin for `scheme`:
+/// decimal digits with no leading zero, at most 65535, and not the scheme's
+/// default port, which a browser leaves out.
+fn is_serialised_port(port: &str, scheme: &str) -> bool {
+    let digits = !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && (port == "0" || !port.starts_with('0'));
+    let default = match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    };
+    digits
+        && port
+            .parse::<u16>()
+            .is_ok_and(|value| Some(value) != default)
 }
 
 #[cfg(test)]

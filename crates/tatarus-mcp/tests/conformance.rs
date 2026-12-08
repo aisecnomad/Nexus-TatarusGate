@@ -570,6 +570,15 @@ fn a_route_list_holds_serialised_origins_and_never_null() {
     for listed in [
         vec!["https://app.example"],
         vec!["http://localhost:8080", "https://[::1]:8443"],
+        // Another scheme's default port is no default here.
+        vec!["http://app.example:443", "https://app.example:80"],
+        vec!["https://[2001:db8::1]", "https://app.example:0"],
+        // A browser sends both: a page loaded from a host that ends in a dot,
+        // and an extension's own pages.
+        vec![
+            "https://app.example.",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+        ],
         vec![],
     ] {
         assert!(
@@ -600,6 +609,27 @@ fn a_route_list_holds_serialised_origins_and_never_null() {
         "https://App.example",
         "https://app example",
         "https://app.example\u{e9}",
+        // A browser leaves the scheme's default port out.
+        "https://app.example:443",
+        "http://app.example:80",
+        "wss://app.example:443",
+        "ws://app.example:80",
+        "ftp://app.example:21",
+        "https://[::1]:443",
+        // A port a browser never writes.
+        "https://app.example:",
+        "https://app.example:0443",
+        "https://app.example:+8443",
+        "https://app.example:65536",
+        "https://app.example:8443:1",
+        "https://:8443",
+        // A host that is neither a name nor a bracketed IPv6 address.
+        "https://::1",
+        "https://[::1",
+        "https://[::1]8443",
+        "https://[]",
+        "https://[::g]",
+        "https://app[1].example",
     ] {
         assert_eq!(
             AllowedOrigins::new([bad]),

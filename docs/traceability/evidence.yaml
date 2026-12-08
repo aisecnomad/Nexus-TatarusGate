@@ -3226,7 +3226,9 @@ evidence:
     check on a route that lists no origin, so every request that carries `Origin`, `null` included, is
     refused, as in the reference gateway. The value is compared byte for byte: other cases, a trailing
     slash, an explicit port, white space, bytes outside visible ASCII and a repeated header are refused.
-    A route''s list refuses `null` and entries that are not serialised origins.
+    A route''s list refuses `null` and entries that are not serialised origins, among them an entry that
+    writes out its scheme''s default port (`https://app.example:443`), which a browser leaves out, and a
+    port or host a browser never writes.
 
     '
   not_shown: 'The Engine and the PEP, which are the components the requirement names, are built to the
