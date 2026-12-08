@@ -103,36 +103,49 @@ func TestTatarusCanonStrictAndNumberVectors(t *testing.T) {
 		}
 	}
 
-	numPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-canon", "number-rule-vectors.json")
-	numRaw, err := os.ReadFile(numPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var numbers vectorFile
-	if err := json.Unmarshal(numRaw, &numbers); err != nil {
-		t.Fatal(err)
-	}
-	if len(numbers.Vectors) < 40 {
-		t.Fatalf("expected number-rule vectors, got %d", len(numbers.Vectors))
-	}
-	for _, item := range numbers.Vectors {
-		got, err := Canonicalize([]byte(item.Input))
-		if item.Accepted {
-			if err != nil {
-				t.Fatalf("number %s (%s): %v", item.Input, item.Note, err)
-			}
-			if string(got) != item.Canonical {
-				t.Fatalf("number %s (%s): got %s want %s", item.Input, item.Note, got, item.Canonical)
-			}
-			again, err := Canonicalize(got)
-			if err != nil || string(again) != string(got) {
-				t.Fatalf("number not fixed point: %s (%v)", got, err)
-			}
-			continue
+	for _, numPath := range []string{
+		filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-canon", "number-rule-vectors.json"),
+		filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json"),
+	} {
+		numRaw, err := os.ReadFile(numPath)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if err == nil {
-			t.Fatalf("number %s (%s) accepted as %s", item.Input, item.Note, got)
+		var numbers vectorFile
+		if err := json.Unmarshal(numRaw, &numbers); err != nil {
+			t.Fatal(err)
 		}
+		if len(numbers.Vectors) < 40 {
+			t.Fatalf("expected number-rule vectors in %s, got %d", numPath, len(numbers.Vectors))
+		}
+		for _, item := range numbers.Vectors {
+			got, err := Canonicalize([]byte(item.Input))
+			if item.Accepted {
+				if err != nil {
+					t.Fatalf("%s number %s (%s): %v", numPath, item.Input, item.Note, err)
+				}
+				if string(got) != item.Canonical {
+					t.Fatalf("%s number %s (%s): got %s want %s", numPath, item.Input, item.Note, got, item.Canonical)
+				}
+				again, err := Canonicalize(got)
+				if err != nil || string(again) != string(got) {
+					t.Fatalf("%s number not fixed point: %s (%v)", numPath, got, err)
+				}
+				continue
+			}
+			if err == nil {
+				t.Fatalf("%s number %s (%s) accepted as %s", numPath, item.Input, item.Note, got)
+			}
+		}
+	}
+
+	exact4096 := "[1." + strings.Repeat("0", 4094) + "]"
+	if got, err := Canonicalize([]byte(exact4096)); err != nil || string(got) != "[1]" {
+		t.Fatalf("expected 4096-char number literal to canonicalize to [1], got %q err=%v", got, err)
+	}
+	over4097 := "[1." + strings.Repeat("0", 4095) + "]"
+	if got, err := Canonicalize([]byte(over4097)); err == nil {
+		t.Fatalf("accepted 4097-char number literal as %s", got)
 	}
 }
 

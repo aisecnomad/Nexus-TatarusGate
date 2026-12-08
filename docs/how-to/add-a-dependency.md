@@ -1,23 +1,27 @@
 # How to add a dependency
 
 Every dependency is a supply-chain decision. This page is the procedure the
-root `Cargo.toml` points at. The workspace enforces the result in CI
-(`cargo deny check advisories bans licenses sources`, the `deny` lane of
-`Verified CI`); this page explains the decision you are making when you add
-a line.
+root `Cargo.toml` points at. CI enforces advisory, ban, licence, registry-source,
+wildcard-ban, and lockfile-consistency checks (`cargo deny --locked --all-features
+check advisories bans licenses sources` in the `deny` lane and `--locked` across
+build/test lanes of `Verified CI`), while manifest structure conventions (rules 1–2
+below) are verified during pull-request review.
 
 ## The rules
 
-1. **One line, one review.** Every third-party crate is declared exactly once,
-   in the `[workspace.dependencies]` table of the root `Cargo.toml`. A member
-   crate writes `foo.workspace = true` and never adds features of its own.
-   A dependency change is therefore one reviewable line, and every member
-   builds each dependency with the same features.
+1. **One line, one review (review convention).** Declare third-party crates once,
+   in the `[workspace.dependencies]` table of the root `Cargo.toml`. Member
+   crates write `foo.workspace = true` and avoid adding member-level features
+   unless keeping an optional feature out of the rest of the workspace is
+   explicitly justified in review (for example, `serde_json/raw_value` or
+   `http-body-util/channel`). Keeping declarations centralized makes dependency
+   changes easy to audit in a single place.
 
-2. **Exact pin, fixed features.** Declare `version = "=x.y.z"` and set
-   `default-features = false`, then name the smallest feature set that
-   compiles. No caret or tilde ranges: the lock file and the manifest agree,
-   and `--locked` fails if they do not.
+2. **Exact pin, fixed features (review convention + `--locked` / `wildcards = "deny"`).**
+   Declare `version = "=x.y.z"` and set `default-features = false`, then name the
+   smallest feature set that compiles. Avoid caret or tilde ranges in review; CI
+   rejects wildcard requirements via `deny.toml` (`wildcards = "deny"`) and fails
+   `--locked` builds whenever `Cargo.toml` and `Cargo.lock` diverge.
 
 3. **One registry.** crates.io only. `deny.toml` refuses git dependencies and
    every other registry (`[sources]`), so an un-vetted mirror cannot slip in.

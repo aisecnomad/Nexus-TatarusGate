@@ -531,3 +531,67 @@ func TestCheckRollbackTriggerCanInspectControllerWithoutDeadlockAndBoundsStrings
 		t.Fatalf("RollbackEvent.Reason len = %d, want %d", len(ev.Reason), MaxRolloutReasonBytes)
 	}
 }
+
+func TestFuturePromotionTimestampCannotWedgeDisableOrCheckRollback(t *testing.T) {
+	// CCA-048 regression: after a genuine 14-day audit window on the Controller
+	// clock, passing a far-future `now` (+30 days) to PromoteToEnforce must not
+	// poison enforcedAt/lastTransition or wedge subsequent Disable and
+	// CheckRollback calls made at the true Controller time (or after a wall-clock
+	// step-back).
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+
+	const ctrlA = "cca048_disable_probe"
+	const ctrlB = "cca048_rollback_probe"
+	for _, id := range []string{ctrlA, ctrlB} {
+		if err := c.RegisterTunable(id, MinAuditPeriod, StageAudit, baseTime.Add(45*24*time.Hour)); err != nil {
+			t.Fatalf("RegisterTunable(%s): %v", id, err)
+		}
+	}
+
+	tAudit := baseTime.Add(time.Hour)
+	fc.set(tAudit)
+	for _, id := range []string{ctrlA, ctrlB} {
+		if err := c.EnterAudit(id, tAudit.Add(30*24*time.Hour)); err != nil {
+			t.Fatalf("EnterAudit(%s): %v", id, err)
+		}
+	}
+
+	tEnforce := tAudit.Add(MinAuditPeriod)
+	fc.set(tEnforce)
+	farFuture := tEnforce.Add(30 * 24 * time.Hour)
+	for _, id := range []string{ctrlA, ctrlB} {
+		if err := c.PromoteToEnforce(id, highErrorRateTrigger(100), farFuture); err != nil {
+			t.Fatalf("PromoteToEnforce(%s): %v", id, err)
+		}
+		st, err := c.State(id)
+		if err != nil {
+			t.Fatalf("State(%s): %v", id, err)
+		}
+		if !st.EnforcedAt.Equal(tEnforce) || !st.LastTransition.Equal(tEnforce) {
+			t.Fatalf("%s timestamps not clamped to controller clock %v: enforcedAt=%v lastTransition=%v",
+				id, tEnforce, st.EnforcedAt, st.LastTransition)
+		}
+	}
+
+	// Disable at true Controller time (and even 5 minutes behind it) MUST succeed.
+	if err := c.Disable(ctrlA, tEnforce.Add(-5*time.Minute)); err != nil {
+		t.Fatalf("Disable(%s) wedged: %v", ctrlA, err)
+	}
+	if st, err := c.State(ctrlA); err != nil || st.Stage != StageOff {
+		t.Fatalf("expected StageOff after Disable, got %+v err=%v", st, err)
+	}
+
+	// Automatic CheckRollback at true Controller time (and behind it) MUST succeed.
+	ev, err := c.CheckRollback(ctrlB, TelemetrySnapshot{
+		ObservedAt:    tEnforce.Add(-2 * time.Minute),
+		TotalRequests: 100,
+		Errors:        50,
+	})
+	if err != nil || ev == nil || ev.ToStage != StageAudit {
+		t.Fatalf("CheckRollback(%s) wedged: ev=%+v err=%v", ctrlB, ev, err)
+	}
+}
