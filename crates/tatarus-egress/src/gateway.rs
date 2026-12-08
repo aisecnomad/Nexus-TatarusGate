@@ -471,28 +471,61 @@ impl DialPermit {
 /// [`vetted_ips`](Self::vetted_ips), MUST check every address with
 /// [`check_dial`](Self::check_dial) before connecting, and MUST NOT resolve
 /// the host again. The TLS server name (SNI) is the host of
-/// [`pinned_origin`](Self::pinned_origin), which is the permit's own copy:
-/// `destination` is a public field and changing it after approval changes
-/// neither the permit nor the `host` header. A redirect is followed only after
+/// [`pinned_origin`](Self::pinned_origin). A redirect is followed only after
 /// [`EgressGateway::validate_redirect_target`], dialing these same addresses,
 /// or [`EgressGateway::validate_redirect_target_with_ips`] on this approval,
 /// dialing only the addresses of the [`DialPermit`] it returns.
+///
+/// The destination and the headers, `host` included, are read-only: a
+/// transport reads them through [`destination`](Self::destination) and
+/// [`headers`](Self::headers) and cannot point the approval at another host
+/// after the gateway approved it. Neither of these compiles:
+///
+/// ```compile_fail
+/// fn retarget(
+///     approved: &mut tatarus_egress::ApprovedEgressRequest,
+///     other: tatarus_egress::PinnedOrigin,
+/// ) {
+///     approved.destination = other;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn rewrite_host(approved: &mut tatarus_egress::ApprovedEgressRequest) {
+///     approved.headers[0].1 = "attacker.example:443".to_owned();
+/// }
+/// ```
 pub struct ApprovedEgressRequest {
-    /// Target origin.
-    pub destination: PinnedOrigin,
     /// Sanitized outbound headers (zero `baggage` on external routes; credential injected if applicable).
-    pub headers: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
     /// Optional partner-route signature envelope (`RMP-055`).
     pub partner_signature: Option<PartnerMessageSignature>,
     /// Exactly one receipt if a credential was injected (`IDN-142`, `OBS-008`), else `None`.
     pub injection_receipt: Option<CredentialInjectionReceipt>,
     /// Number of `baggage` headers stripped (`OBS-126`).
     pub stripped_baggage_count: usize,
-    /// The only addresses a transport may dial for this request.
+    /// The only addresses a transport may dial for this request, and the
+    /// origin they are for.
     dial: DialPermit,
 }
 
 impl ApprovedEgressRequest {
+    /// Target origin: the origin the gateway approved, the same as
+    /// [`pinned_origin`](Self::pinned_origin).
+    #[must_use]
+    pub const fn destination(&self) -> &PinnedOrigin {
+        self.dial.pinned_origin()
+    }
+
+    /// Sanitized outbound headers, in the order to send them: the `host`
+    /// header first, set to the pinned host and port, then the caller's
+    /// headers that survived sanitization (no `baggage` on an external route),
+    /// then the partner signature fields and the injected credential, if any.
+    #[must_use]
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
     /// The origin the gateway approved: its host is the TLS server name and
     /// its port the only port a transport may dial (see
     /// [`DialPermit::pinned_origin`]).
@@ -522,7 +555,7 @@ impl ApprovedEgressRequest {
 impl fmt::Debug for ApprovedEgressRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApprovedEgressRequest")
-            .field("destination", &self.destination)
+            .field("destination", self.destination())
             .field("header_count", &self.headers.len())
             .field("has_partner_signature", &self.partner_signature.is_some())
             .field("injection_receipt", &self.injection_receipt)
@@ -1118,7 +1151,6 @@ impl EgressGateway {
         };
 
         EgressOutcome::Allow(Box::new(ApprovedEgressRequest {
-            destination: req.destination.clone(),
             headers,
             partner_signature,
             injection_receipt,

@@ -85,11 +85,11 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
 
     // Baggage stripped toward external partner (`OBS-126`).
     assert_eq!(approved.stripped_baggage_count, 1);
-    assert!(!approved.headers.iter().any(|(k, _)| k == "baggage"));
+    assert!(!approved.headers().iter().any(|(k, _)| k == "baggage"));
 
-    let sig = PartnerMessageSignature::from_headers(&approved.headers).unwrap();
+    let sig = PartnerMessageSignature::from_headers(approved.headers()).unwrap();
     assert_eq!(Some(&sig), approved.partner_signature.as_ref());
-    let mut repeated = approved.headers.clone();
+    let mut repeated = approved.headers().to_vec();
     repeated.push(("Signature".into(), "duplicate".into()));
     assert!(PartnerMessageSignature::from_headers(&repeated).is_err());
 
@@ -319,11 +319,16 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
     };
 
     assert_eq!(approved.stripped_baggage_count, 1);
-    assert!(!approved.headers.iter().any(|(k, _)| k == "baggage"));
-    assert!(!approved.headers.iter().any(|(_, value)| value == "caller"));
+    assert!(!approved.headers().iter().any(|(k, _)| k == "baggage"));
+    assert!(
+        !approved
+            .headers()
+            .iter()
+            .any(|(_, value)| value == "caller")
+    );
     assert_eq!(
         approved
-            .headers
+            .headers()
             .iter()
             .filter(|(k, _)| k == "host")
             .map(|(_, v)| v.as_str())
@@ -331,7 +336,7 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
         ["api.saas-a.example:443"]
     );
     let auth_headers: Vec<&str> = approved
-        .headers
+        .headers()
         .iter()
         .filter(|(k, _)| k == "authorization")
         .map(|(_, v)| v.as_str())
@@ -769,13 +774,13 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
     };
     assert!(
         !approved
-            .headers
+            .headers()
             .iter()
             .any(|(k, _)| k.starts_with("x-tatarus-partner-"))
     );
     for name in ["signature", "signature-input", "content-digest"] {
         assert_eq!(
-            approved.headers.iter().filter(|(k, _)| k == name).count(),
+            approved.headers().iter().filter(|(k, _)| k == name).count(),
             1
         );
     }
@@ -842,19 +847,19 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
         "x-forwarded-for",
     ] {
         assert!(
-            !approved.headers.iter().any(|(k, _)| k == forbidden),
+            !approved.headers().iter().any(|(k, _)| k == forbidden),
             "forbidden inbound header {forbidden} leaked to external destination"
         );
     }
     assert!(
         approved
-            .headers
+            .headers()
             .iter()
             .any(|(k, v)| k == "accept" && v == "application/json")
     );
     assert!(
         approved
-            .headers
+            .headers()
             .iter()
             .any(|(k, v)| k == "host" && v == "api.public-tool.example:443")
     );
@@ -992,7 +997,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
             "forwarded",
         ] {
             assert!(
-                !approved.headers.iter().any(|(k, _)| k == stripped),
+                !approved.headers().iter().any(|(k, _)| k == stripped),
                 "header `{stripped}` must not leak to external destination"
             );
         }
@@ -1402,11 +1407,11 @@ fn an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial() {
     // 1. The approval exposes exactly the list the SSRF check passed, in order,
     //    with the credential attached and SNI / Host still the pinned host.
     assert_eq!(approved.vetted_ips(), lookup.as_slice());
-    assert_eq!(approved.destination, saas);
+    assert_eq!(approved.destination(), &saas);
     assert_eq!(approved.pinned_origin(), &saas);
     assert_eq!(
         approved
-            .headers
+            .headers()
             .iter()
             .filter(|(k, _)| k == "host")
             .map(|(_, v)| v.as_str())
@@ -1415,7 +1420,7 @@ fn an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial() {
     );
     assert!(
         approved
-            .headers
+            .headers()
             .iter()
             .any(|(k, v)| k == "authorization" && v == "Bearer dial-bound-tok")
     );
@@ -1480,18 +1485,9 @@ fn an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial() {
         Err(EgressDialError::AddressNotVetted(other_lookup[0]))
     );
 
-    // Rewriting the public `destination` after approval moves neither the
-    // pinned origin (SNI, port) nor the dial check.
-    let mut approved = approved;
-    approved.destination = partner.clone();
-    assert_eq!(approved.pinned_origin(), &saas);
-    assert_eq!(
-        approved.check_dial(SocketAddr::new(v4, 443)),
-        Err(EgressDialError::PortNotPinned {
-            pinned: 8443,
-            attempted: 443,
-        })
-    );
+    // The destination and the headers are read-only (the `compile_fail`
+    // examples on `ApprovedEgressRequest` show that neither can be assigned),
+    // so the `host` header, the pinned origin and the dial check agree.
 
     // 6. A partner route binds its vetted addresses the same way.
     let mut req = request(
