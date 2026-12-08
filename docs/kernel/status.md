@@ -190,9 +190,10 @@ gateway and JCS oracle (`reference/tatarusgate/protocol.py`,
 JCS corpus (`tests/fixtures/contracts/jcs/vectors.json`, which includes the
 numeric vectors of `crates/tatarus-canon/tests/fixtures/numbers/vectors.json`)
 is replayed by `controller/internal/jcs` and by both contract oracles, and no
-vector in either file is near the ceiling. The 4,096/4,097-character boundary itself is exercised by
-named tests only in `tatarus-canon` (`contract_vectors.rs`),
-`controller/internal/jcs` (`TestNumberSpellingCeilingBoundary`) and the Python
+vector in either file is near the ceiling. The 4,096/4,097-character boundary
+itself is exercised by named tests only in `tatarus-canon`
+(`contract_vectors.rs`), `controller/internal/jcs`
+(`TestNumberSpellingCeilingBoundary`) and the Python
 reference (`reference/tests/test_number_profile.py`); `contracts/jcs/go` and
 `contracts/jcs/python` enforce the ceiling without a boundary test of their
 own. What remains unverified here is a live differential replay against an

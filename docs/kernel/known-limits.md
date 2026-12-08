@@ -128,7 +128,7 @@ Gates 1 and 2 for a user's token at the edge (ADR 0025).
 
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |
-| D-ROLL-1 | Medium | DORMANT (2026-12-07, M-140-1): the rollout Controller has no production caller — no Go file imports `controller/pkg/rollout`, and `controller/pkg/reconcile` runs its own unrelated policy-version rollout. RMP-002 is scaffolding, not a live control. | Do not rely on it as an enforcement control until it is wired into an enforcement path. | Wire `NewController` into the enforcement path. (M-140-2 fixed 2026-12-07: the audit window is now measured on the Controller's own monotonic clock, not caller-supplied wall clock.) |
+| D-ROLL-1 | Medium | DORMANT (2026-12-07, M-140-1): the rollout Controller has no production caller — no Go file imports `controller/pkg/rollout`, and `controller/pkg/reconcile` runs its own unrelated policy-version rollout. RMP-002 is scaffolding, not a live control. | Do not rely on it as an enforcement control until it is wired into an enforcement path. | Wire `NewController` into the enforcement path. (M-140-2 fixed 2026-12-07: the audit window is now measured on the Controller's own monotonic clock, not caller-supplied wall clock. Caller-supplied times more than 5 minutes ahead of the Controller clock are refused with `ErrClockAhead`, and Disable and automatic rollback no longer fail with `ErrClockRollback` on a stale or skewed time. A time inside the 5-minute skew is still recorded as the last transition, so a true-time EnterAudit or PromoteToEnforce may be refused for at most 5 minutes; CheckRollback refuses a snapshot whose `ObservedAt` is more than 5 minutes ahead.) |
 
 ## The workspace as a whole
 

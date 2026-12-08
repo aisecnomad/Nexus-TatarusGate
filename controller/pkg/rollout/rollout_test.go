@@ -556,10 +556,12 @@ func auditedAndEnforcing(t *testing.T, ctrl string) (*Controller, *fakeClock, ti
 	return c, fc, tPromote
 }
 
-func TestFutureCallerTimeCannotWedgeDisableOrRollback(t *testing.T) {
+func TestFutureCallerTimePromoteRefusedThenTrueTimeDisableSucceeds(t *testing.T) {
 	// CCA-048 regression: a future caller-supplied `now` used to be recorded
 	// as lastTransition, after which every real-time Disable and CheckRollback
-	// failed with ErrClockRollback while enforcement continued.
+	// failed with ErrClockRollback while enforcement continued. This test
+	// covers the promote-then-Disable path; rollback is covered by
+	// TestFutureCallerTimeCannotPoisonDisableOrRollbackTimestamp.
 	const ctrl = "wedge_probe"
 	fc := &fakeClock{t: baseTime}
 	c, err := NewControllerWithClock(baseTime, fc.Now)
@@ -578,7 +580,7 @@ func TestFutureCallerTimeCannotWedgeDisableOrRollback(t *testing.T) {
 	// A promotion stamped far in the future is refused and leaves the stage
 	// untouched; the true-time promotion then succeeds.
 	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), tTrue.Add(400*24*time.Hour)); !errors.Is(err, ErrClockAhead) {
-		t.Fatalf("future-stamped promote = nil; want ErrClockAhead")
+		t.Fatalf("future-stamped promote = %v; want ErrClockAhead", err)
 	}
 	if st, _ := c.State(ctrl); st.Stage != StageAudit {
 		t.Fatalf("stage after refused promote = %v, want %v", st.Stage, StageAudit)
