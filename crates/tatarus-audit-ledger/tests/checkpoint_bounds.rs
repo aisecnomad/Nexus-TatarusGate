@@ -13,14 +13,20 @@ mod common;
 
 use std::time::Duration;
 
-use common::{AuditTestWorld, T0, default_pod_uid, sample_receipt_body};
+use common::{AuditTestWorld, T0, default_pod_uid, sample_receipt_body, spiffe};
 use tatarus_audit_ledger::{
-    AuditLedger, CHECKPOINT_SCHEMA, CheckpointPayload, CheckpointStatus, GapStatus, LedgerError,
-    MerkleTree, NodeInstanceId, ReplicaLimits, SignedCheckpoint, SignedReceipt,
+    AuditLedger, CHECKPOINT_SCHEMA, CheckpointPayload, CheckpointStatus, GapStatus,
+    LEDGER_QUARANTINE_PAYLOAD_TYPE, LedgerError, MerkleTree, NodeInstanceId, QuarantineRefusal,
+    ReplicaLimits, SignedCheckpoint, SignedReceipt,
 };
 use tatarus_core::limits::audit::{CHECKPOINT_INTERVAL, CHECKPOINT_LAG_ALERT};
 use tatarus_core::{Sha256Digest, SpiffeId, UnixMillis};
-use tatarus_crypto::{SigningKey, sha256};
+use tatarus_crypto::{KeyManagerError, SigningKey, sha256};
+
+/// The operator every order in this file is attributed to.
+fn operator() -> SpiffeId {
+    spiffe("audit-operator")
+}
 
 /// A node-signed checkpoint beside the payload it signed.
 struct Signed {
@@ -185,26 +191,34 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
     ));
     node.checkpoint_seq = node.checkpoint_seq.saturating_sub(1);
 
-    // The operator looks and sets the unverifiable checkpoint aside.
+    // The operator looks and names the unverifiable checkpoint; the ledger signs the order.
     let set_aside = ledger
-        .quarantine_pending_checkpoints(&node.instance, at(6))
+        .quarantine_checkpoints(&node.instance, &[1], &operator(), &world.km, at(6))
         .unwrap();
     assert_eq!(set_aside.len(), 1);
     assert_eq!(set_aside[0].checkpoint, stored);
     assert_eq!(set_aside[0].chain_len_at_quarantine, 3);
+    assert_eq!(set_aside[0].operator, operator());
     assert_eq!(set_aside[0].quarantined_at, at(6));
     assert_eq!(set_aside[0].instance_id(), node.instance);
+    assert_eq!(
+        set_aside[0].ledger_statement.payload_type,
+        LEDGER_QUARANTINE_PAYLOAD_TYPE
+    );
+    set_aside[0].verify_statement(&world.roots).unwrap();
     assert!(ledger.checkpoints_for_instance(&node.instance).is_empty());
     assert_eq!(
         ledger.quarantined_checkpoints_for_instance(&node.instance),
         set_aside.as_slice()
     );
-    // Setting aside is idempotent and never touches a replica with nothing pending.
-    assert!(
-        ledger
-            .quarantine_pending_checkpoints(&node.instance, at(6))
-            .unwrap()
-            .is_empty()
+    // Naming it again is refused by name, and changes nothing.
+    assert_eq!(
+        ledger.quarantine_checkpoints(&node.instance, &[1], &operator(), &world.km, at(6)),
+        Err(LedgerError::CheckpointNotQuarantinable {
+            node_id: node.id.clone(),
+            checkpoint_seq: 1,
+            reason: QuarantineRefusal::AlreadySetAside,
+        })
     );
 
     // Receipt 4 now appends on the hash chain alone, and the chain goes on.
@@ -246,14 +260,34 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
         Err(LedgerError::InvalidCheckpointSequence { got: 1, .. })
     ));
 
-    // The evidence pack carries the set-aside checkpoint beside the chain it could not pin, and
-    // a pack for a window that closes before the quarantine does not.
+    // The evidence pack carries the set-aside checkpoint beside the chain it could not pin. It
+    // is listed by the instant the ledger received it, as stored checkpoints are: a window that
+    // holds its arrival shows it whether or not it also holds the order, and a window that
+    // closes before it arrived does not.
     let pack = ledger.export_evidence_pack(T0, at(10));
     assert_eq!(pack.quarantined_checkpoints, set_aside);
     assert_eq!(pack.checkpoints_by_instance[&node.instance].len(), 1);
-    assert!(
+    assert_eq!(
         ledger
             .export_evidence_pack(T0, at(5))
+            .quarantined_checkpoints,
+        set_aside
+    );
+    assert_eq!(
+        ledger
+            .export_evidence_pack(at(4), at(4))
+            .quarantined_checkpoints,
+        set_aside
+    );
+    assert!(
+        ledger
+            .export_evidence_pack(T0, at(3))
+            .quarantined_checkpoints
+            .is_empty()
+    );
+    assert!(
+        ledger
+            .export_evidence_pack(at(5), at(10))
             .quarantined_checkpoints
             .is_empty()
     );
@@ -261,17 +295,27 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
     assert_eq!(json.as_array().unwrap().len(), 1);
     assert_eq!(json[0]["chain_len_at_quarantine"], serde_json::json!(3));
     assert_eq!(
+        json[0]["operator"],
+        serde_json::json!(operator().to_string())
+    );
+    assert_eq!(
+        json[0]["ledger_statement"]["payloadType"],
+        serde_json::json!(LEDGER_QUARANTINE_PAYLOAD_TYPE)
+    );
+    assert_eq!(
         json[0]["checkpoint"]["status"],
         serde_json::to_value(&CheckpointStatus::PendingReceiptVerification).unwrap()
     );
 
     // Verified checkpoints are never set aside, and the lag clock still rests on the last
     // verified checkpoint, never on one that was set aside.
-    assert!(
-        ledger
-            .quarantine_pending_checkpoints(&node.instance, at(8))
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(8)),
+        Err(LedgerError::CheckpointNotQuarantinable {
+            node_id: node.id.clone(),
+            checkpoint_seq: 2,
+            reason: QuarantineRefusal::Verified,
+        })
     );
     assert_eq!(ledger.checkpoints_for_instance(&node.instance).len(), 1);
     assert!(
@@ -321,7 +365,7 @@ fn quarantine_frees_a_spool_recovery_the_pending_checkpoint_blocked() {
     );
 
     let set_aside = ledger
-        .quarantine_pending_checkpoints(&node.instance, at(6))
+        .quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(6))
         .unwrap();
     assert_eq!(set_aside.len(), 1);
     assert_eq!(set_aside[0].checkpoint.payload.checkpoint_seq, 2);
@@ -474,7 +518,7 @@ fn receipts_and_checkpoints_are_capped_per_replica_and_the_cap_counts_what_was_s
     // Setting the wrong one aside frees no room: the evidence is still held for the replica.
     assert_eq!(
         ledger
-            .quarantine_pending_checkpoints(&node.instance, at(6))
+            .quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(6))
             .unwrap()
             .len(),
         1
@@ -527,6 +571,192 @@ fn receipts_and_checkpoints_are_capped_per_replica_and_the_cap_counts_what_was_s
             recovered_through_seq: 3,
             ..
         }
+    ));
+}
+
+/// A pending checkpoint whose receipts have all landed waits for nothing but the next
+/// countersigning pass: it does not count against the number that may await receipts, and an
+/// operator cannot set it aside, because the ledger can verify it.
+#[test]
+fn a_checkpoint_whose_receipts_have_landed_waits_for_nothing_and_is_not_set_aside() {
+    let world = AuditTestWorld::new();
+    let mut ledger = AuditLedger::with_limits(
+        world.ledger_id.clone(),
+        limits(1 << 10, 1 << 10, 1, 1 << 16),
+    );
+    let mut node = Node::enrol(&world, &mut ledger, "gateway-h", 6);
+    for seq in 1..=3 {
+        node.append(&mut ledger, &world, seq).unwrap();
+    }
+
+    // One ahead: it waits, and it is the one checkpoint that may.
+    let four = node.honest_checkpoint(4, at(4));
+    assert_eq!(
+        ledger
+            .submit_checkpoint(&four.signed, &world.roots, &world.km, at(4))
+            .unwrap()
+            .status,
+        CheckpointStatus::PendingReceiptVerification
+    );
+    // Its receipt lands and matches. The checkpoint is still recorded as pending until the next
+    // countersigning pass, but it claims nothing the ledger lacks.
+    node.append(&mut ledger, &world, 4).unwrap();
+    assert_eq!(ledger.chain_len_for_instance(&node.instance), 4);
+    assert_eq!(
+        ledger.checkpoints_for_instance(&node.instance)[0].status,
+        CheckpointStatus::PendingReceiptVerification
+    );
+
+    // So the next honest checkpoint that runs ahead is not one too many...
+    let five = node.honest_checkpoint(5, at(5));
+    assert_eq!(
+        ledger
+            .submit_checkpoint(&five.signed, &world.roots, &world.km, at(5))
+            .unwrap()
+            .status,
+        CheckpointStatus::PendingReceiptVerification
+    );
+    // ...and the matched one cannot be set aside: the ledger verifies it instead.
+    assert_eq!(
+        ledger.quarantine_checkpoints(&node.instance, &[1], &operator(), &world.km, at(6)),
+        Err(LedgerError::CheckpointNotQuarantinable {
+            node_id: node.id.clone(),
+            checkpoint_seq: 1,
+            reason: QuarantineRefusal::ReceiptsHeld,
+        })
+    );
+    assert_eq!(ledger.checkpoints_for_instance(&node.instance).len(), 2);
+    assert_eq!(
+        ledger
+            .countersign_pending_checkpoints(&world.km, at(6))
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        ledger.checkpoints_for_instance(&node.instance)[0].status,
+        CheckpointStatus::Countersigned { .. }
+    ));
+    node.append(&mut ledger, &world, 5).unwrap();
+    assert_eq!(
+        ledger
+            .countersign_pending_checkpoints(&world.km, at(7))
+            .unwrap(),
+        1
+    );
+    assert!(
+        ledger
+            .quarantined_checkpoints_for_instance(&node.instance)
+            .is_empty()
+    );
+}
+
+/// An order to set checkpoints aside names them, is attributed to an operator, is signed by the
+/// ledger before anything moves, and is refused whole, changing nothing, when it names a
+/// checkpoint the ledger will not set aside or when the ledger cannot sign.
+#[test]
+fn an_order_names_its_checkpoints_and_is_refused_whole_when_one_cannot_be_set_aside() {
+    let world = AuditTestWorld::new();
+    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut node = Node::enrol(&world, &mut ledger, "gateway-i", 6);
+    for seq in 1..=3 {
+        node.append(&mut ledger, &world, seq).unwrap();
+    }
+    let verified = node.honest_checkpoint(3, at(3));
+    assert!(matches!(
+        ledger
+            .submit_checkpoint(&verified.signed, &world.roots, &world.km, at(3))
+            .unwrap()
+            .status,
+        CheckpointStatus::Countersigned { .. }
+    ));
+    let (_, link_4) = node.truth_at(4);
+    let wrong = node.checkpoint(4, sha256(b"not the root"), link_4, at(4));
+    ledger
+        .submit_checkpoint(&wrong.signed, &world.roots, &world.km, at(4))
+        .unwrap();
+    let refused = |checkpoint_seq: u64, reason: QuarantineRefusal| {
+        Err(LedgerError::CheckpointNotQuarantinable {
+            node_id: node.id.clone(),
+            checkpoint_seq,
+            reason,
+        })
+    };
+
+    // Nothing named, a number the replica never used, a verified checkpoint beside a pending
+    // one, and an order dated before the checkpoint arrived: each is refused and moves nothing.
+    assert_eq!(
+        ledger.quarantine_checkpoints(&node.instance, &[], &operator(), &world.km, at(5)),
+        Err(LedgerError::EmptyQuarantineOrder)
+    );
+    assert_eq!(
+        ledger.quarantine_checkpoints(&node.instance, &[99], &operator(), &world.km, at(5)),
+        refused(99, QuarantineRefusal::NotStored)
+    );
+    assert_eq!(
+        ledger.quarantine_checkpoints(&node.instance, &[2, 1], &operator(), &world.km, at(5)),
+        refused(1, QuarantineRefusal::Verified)
+    );
+    assert_eq!(
+        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(3)),
+        refused(2, QuarantineRefusal::PrecedesReceipt)
+    );
+    // An order the ledger cannot sign does not happen.
+    world.km.set_unavailable(true);
+    assert_eq!(
+        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(5)),
+        Err(LedgerError::KeyManager(KeyManagerError::Unavailable))
+    );
+    world.km.set_unavailable(false);
+    assert_eq!(ledger.checkpoints_for_instance(&node.instance).len(), 2);
+    assert!(
+        ledger
+            .quarantined_checkpoints_for_instance(&node.instance)
+            .is_empty()
+    );
+    assert_eq!(
+        node.append(&mut ledger, &world, 4),
+        Err(LedgerError::CheckpointRootMismatch {
+            node_id: node.id.clone(),
+            tree_size: 4,
+        })
+    );
+
+    // The order that names only the pending checkpoint is signed and taken.
+    let set_aside = ledger
+        .quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(5))
+        .unwrap();
+    assert_eq!(set_aside.len(), 1);
+    assert_eq!(set_aside[0].checkpoint.payload.checkpoint_seq, 2);
+    assert_eq!(set_aside[0].operator, operator());
+    set_aside[0].verify_statement(&world.roots).unwrap();
+    assert_eq!(ledger.checkpoints_for_instance(&node.instance).len(), 1);
+    node.append(&mut ledger, &world, 4).unwrap();
+
+    // The signed statement binds the record: a holder cannot move it to another operator,
+    // another instant or another chain length.
+    let mut forged = set_aside[0].clone();
+    forged.operator = spiffe("someone-else");
+    assert!(matches!(
+        forged.verify_statement(&world.roots),
+        Err(LedgerError::InvalidQuarantineStatement(_))
+    ));
+    let mut forged = set_aside[0].clone();
+    forged.quarantined_at = at(9);
+    assert!(matches!(
+        forged.verify_statement(&world.roots),
+        Err(LedgerError::InvalidQuarantineStatement(_))
+    ));
+    let mut forged = set_aside[0].clone();
+    forged.chain_len_at_quarantine = 0;
+    assert!(matches!(
+        forged.verify_statement(&world.roots),
+        Err(LedgerError::InvalidQuarantineStatement(_))
+    ));
+    let mut forged = set_aside[0].clone();
+    forged.checkpoint.received_at = at(2);
+    assert!(matches!(
+        forged.verify_statement(&world.roots),
+        Err(LedgerError::InvalidQuarantineStatement(_))
     ));
 }
 
