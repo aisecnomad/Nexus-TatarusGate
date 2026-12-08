@@ -167,6 +167,60 @@ pub enum StreamAction {
     BufferLimitExceeded,
 }
 
+/// Tracks quote-aware HTML open-tag parser state across chunk/buffer boundaries (`CC-SWARM-008`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HtmlTagState {
+    in_tag: bool,
+    quote: Option<u8>,
+    expecting_attr_value: bool,
+}
+
+impl HtmlTagState {
+    fn step(&mut self, byte: u8, next_byte: Option<u8>) {
+        if !self.in_tag {
+            if byte == b'<' && next_byte.is_some_and(|b| b.is_ascii_alphabetic()) {
+                self.in_tag = true;
+                self.quote = None;
+                self.expecting_attr_value = false;
+            }
+            return;
+        }
+        if let Some(q) = self.quote {
+            if byte == q {
+                self.quote = None;
+                self.expecting_attr_value = false;
+            }
+            return;
+        }
+        match byte {
+            b'>' => {
+                self.in_tag = false;
+                self.expecting_attr_value = false;
+            }
+            b'=' => {
+                self.expecting_attr_value = true;
+            }
+            b'"' | b'\'' if self.expecting_attr_value => {
+                self.quote = Some(byte);
+                self.expecting_attr_value = false;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => {}
+            _ => {
+                self.expecting_attr_value = false;
+            }
+        }
+    }
+}
+
+fn advance_html_state(mut state: HtmlTagState, text: &str, next_after: Option<u8>) -> HtmlTagState {
+    let bytes = text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        let next = bytes.get(idx.saturating_add(1)).copied().or(next_after);
+        state.step(byte, next);
+    }
+    state
+}
+
 /// Stateful filter for streamed model prose (`INS-237..248`).
 ///
 /// No byte leaves the filter before it has been scanned together with the
@@ -193,6 +247,8 @@ pub struct StreamFilter {
     scan_credit: usize,
     /// Detector work the stream has spent so far, for telemetry and tests.
     scan_work_bytes: u64,
+    link_tail_base_html_state: HtmlTagState,
+    pending_base_html_state: HtmlTagState,
     terminated: Option<StreamFindingKind>,
 }
 
@@ -211,6 +267,8 @@ impl StreamFilter {
             hold_back_at_scan,
             scan_credit: STREAM_SCAN_CREDIT_INITIAL_BYTES,
             scan_work_bytes: 0,
+            link_tail_base_html_state: HtmlTagState::default(),
+            pending_base_html_state: HtmlTagState::default(),
             terminated: None,
         }
     }
@@ -278,6 +336,11 @@ impl StreamFilter {
         }
         let remainder = self.pending.split_off(split_at);
         let emitted = std::mem::replace(&mut self.pending, remainder);
+        self.pending_base_html_state = advance_html_state(
+            self.pending_base_html_state,
+            &emitted,
+            self.pending.as_bytes().first().copied(),
+        );
         self.scanned_up_to = self.scanned_up_to.saturating_sub(split_at);
         self.link_scanned_up_to = self.link_scanned_up_to.saturating_sub(split_at);
         self.emitted_tail.push_str(&emitted);
@@ -296,6 +359,7 @@ impl StreamFilter {
                 let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
                 if let Some(finding) = check_link_chunk(
                     &mut self.link_tail,
+                    &mut self.link_tail_base_html_state,
                     link_slice,
                     &self.config.allowed_link_hosts,
                 ) {
@@ -305,9 +369,12 @@ impl StreamFilter {
                 }
                 self.link_scanned_up_to = self.pending.len();
             }
-            if let Some(finding) =
-                link_finding(&self.link_tail, &self.config.allowed_link_hosts, true)
-            {
+            if let Some(finding) = link_finding(
+                &self.link_tail,
+                self.link_tail_base_html_state,
+                &self.config.allowed_link_hosts,
+                true,
+            ) {
                 self.pending.clear();
                 self.terminated = Some(finding.clone());
                 return self.terminal_action(finding);
@@ -321,6 +388,7 @@ impl StreamFilter {
         let final_bytes = std::mem::take(&mut self.pending);
         self.scanned_up_to = 0;
         self.link_scanned_up_to = 0;
+        self.pending_base_html_state = HtmlTagState::default();
         StreamAction::Emit(final_bytes)
     }
 
@@ -343,6 +411,7 @@ impl StreamFilter {
             let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
             if let Some(finding) = check_link_chunk(
                 &mut self.link_tail,
+                &mut self.link_tail_base_html_state,
                 link_slice,
                 &self.config.allowed_link_hosts,
             ) {
@@ -410,7 +479,8 @@ impl StreamFilter {
             hold = hold.max(needed.min(MAX_DYNAMIC_SECRET_HOLDBACK_BYTES));
         }
         if self.config.link_tracking
-            && let Some(link_start) = unclosed_link_prefix_offset(&self.pending)
+            && let Some(link_start) =
+                unclosed_link_prefix_offset(&self.pending, self.pending_base_html_state)
         {
             let needed = self.pending.len().saturating_sub(link_start);
             hold = hold.max(needed.min(LINK_TAIL_MAX_BYTES));
@@ -529,13 +599,23 @@ fn unclosed_secret_prefix_offset(pending: &str) -> Option<usize> {
 /// Returns the earliest byte offset inside the last `LINK_TAIL_MAX_BYTES` of
 /// `pending` where an unclosed link/URI opener or an unclosed destination whose
 /// scheme/authority is not yet finalized begins (`NTG-SWARM-013`).
-fn unclosed_link_prefix_offset(pending: &str) -> Option<usize> {
+fn unclosed_link_prefix_offset(
+    pending: &str,
+    pending_base_html_state: HtmlTagState,
+) -> Option<usize> {
     let tail_start =
         floor_char_boundary_index(pending, pending.len().saturating_sub(LINK_TAIL_MAX_BYTES));
+    let prefix = pending.get(..tail_start).unwrap_or("");
     let tail = pending.get(tail_start..).unwrap_or("");
+    let tail_base_state = advance_html_state(
+        pending_base_html_state,
+        prefix,
+        tail.as_bytes().first().copied(),
+    );
+    let html_index = index_html_tags(tail, tail_base_state);
     let mut earliest: Option<usize> = None;
 
-    for candidate in link_candidates(tail) {
+    for candidate in link_candidates(tail, tail_base_state) {
         if candidate.complete {
             continue;
         }
@@ -549,18 +629,11 @@ fn unclosed_link_prefix_offset(pending: &str) -> Option<usize> {
         }
     }
 
-    // Unclosed HTML open tag `<tag ...` or `<autolink...` at the end of `tail`.
-    if let Some(last_lt) = tail.rfind('<') {
-        let tag_tail = tail.get(last_lt..).unwrap_or("");
-        let is_tag_or_autolink = tag_tail.len() == 1
-            || tag_tail
-                .as_bytes()
-                .get(1)
-                .is_some_and(u8::is_ascii_alphabetic);
-        if is_tag_or_autolink && !tag_tail.contains('>') {
-            let abs = tail_start.saturating_add(last_lt);
-            earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
-        }
+    // Unclosed HTML open tag `<tag ...` (preserving quotes across `alt=">"`)
+    // or trailing `<` / `<autolink...` at the end of `tail`.
+    if let Some(rel) = html_index.trailing_unclosed_tag_start {
+        let abs = tail_start.saturating_add(rel);
+        earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
     }
 
     // Trailing `]` that may become `](` or `]:` on the next chunk.
@@ -597,7 +670,9 @@ pub fn scan_whole_tool_result(
     }
     let hosts = allowed_link_hosts?;
     let mut tail = String::new();
-    check_link_chunk(&mut tail, content, hosts).or_else(|| link_finding(&tail, hosts, true))
+    let mut html_state = HtmlTagState::default();
+    check_link_chunk(&mut tail, &mut html_state, content, hosts)
+        .or_else(|| link_finding(&tail, html_state, hosts, true))
 }
 
 fn scan_prose_for_findings(text: &str) -> Option<StreamFindingKind> {
@@ -645,18 +720,110 @@ fn markdown_destination(text: &str) -> (&str, bool) {
     }
 }
 
-fn enclosing_html_open_tag(text: &str, pos: usize) -> Option<usize> {
-    let prefix = text.get(..pos).unwrap_or("");
-    let last_lt = prefix.rfind('<')?;
-    let tag_body = prefix.get(last_lt..).unwrap_or("");
-    if tag_body.contains('>') {
-        return None;
+struct HtmlTagIndex {
+    open_tag_spans: Vec<(usize, usize, usize)>,
+    attr_name_spans: Vec<(usize, usize, usize)>,
+    trailing_unclosed_tag_start: Option<usize>,
+}
+
+impl HtmlTagIndex {
+    fn enclosing_open_tag(&self, pos: usize) -> Option<usize> {
+        find_span(&self.open_tag_spans, pos)
     }
-    tag_body
-        .as_bytes()
-        .get(1)
-        .is_some_and(u8::is_ascii_alphabetic)
-        .then_some(last_lt)
+
+    fn enclosing_attr_tag(&self, pos: usize) -> Option<usize> {
+        find_span(&self.attr_name_spans, pos)
+    }
+}
+
+fn find_span(spans: &[(usize, usize, usize)], pos: usize) -> Option<usize> {
+    let idx = spans.partition_point(|&(start, _, _)| start <= pos);
+    let &(start, end, tag_start) = idx.checked_sub(1).and_then(|i| spans.get(i))?;
+    (pos >= start && pos < end).then_some(tag_start)
+}
+
+fn index_html_tags(text: &str, initial_state: HtmlTagState) -> HtmlTagIndex {
+    let bytes = text.as_bytes();
+    let mut state = initial_state;
+    let mut open_tag_spans = Vec::new();
+    let mut attr_name_spans = Vec::new();
+
+    let mut active_tag_start: Option<usize> = state.in_tag.then_some(0);
+    let mut open_start: Option<usize> = state.in_tag.then_some(0);
+    let mut attr_start: Option<usize> = (state.in_tag && state.quote.is_none()).then_some(0);
+
+    for (idx, &byte) in bytes.iter().enumerate() {
+        let prev_in_tag = state.in_tag;
+        let prev_unquoted = state.in_tag && state.quote.is_none();
+        let next_byte = bytes.get(idx.saturating_add(1)).copied();
+        state.step(byte, next_byte);
+        let now_in_tag = state.in_tag;
+        let now_unquoted = state.in_tag && state.quote.is_none();
+
+        if !prev_in_tag && now_in_tag {
+            active_tag_start = Some(idx);
+            open_start = Some(idx);
+            attr_start = now_unquoted.then_some(idx);
+        } else if prev_in_tag && !now_in_tag {
+            if let Some(tag_start) = active_tag_start.take() {
+                if let Some(s) = open_start.take()
+                    && s < idx
+                {
+                    open_tag_spans.push((s, idx, tag_start));
+                }
+                if let Some(s) = attr_start.take()
+                    && s < idx
+                {
+                    attr_name_spans.push((s, idx, tag_start));
+                }
+            } else {
+                open_start = None;
+                attr_start = None;
+            }
+        } else if prev_in_tag
+            && now_in_tag
+            && prev_unquoted != now_unquoted
+            && let Some(tag_start) = active_tag_start
+        {
+            if prev_unquoted && !now_unquoted {
+                if let Some(s) = attr_start.take()
+                    && s < idx
+                {
+                    attr_name_spans.push((s, idx, tag_start));
+                }
+            } else if !prev_unquoted && now_unquoted {
+                attr_start = Some(idx.saturating_add(1));
+            }
+        }
+    }
+
+    let len = bytes.len();
+    if let Some(tag_start) = active_tag_start {
+        if let Some(s) = open_start
+            && s < len
+        {
+            open_tag_spans.push((s, len, tag_start));
+        }
+        if let Some(s) = attr_start
+            && s < len
+        {
+            attr_name_spans.push((s, len, tag_start));
+        }
+    }
+
+    let trailing_unclosed_tag_start = if state.in_tag {
+        active_tag_start
+    } else if bytes.last().copied() == Some(b'<') {
+        Some(len.saturating_sub(1))
+    } else {
+        None
+    };
+
+    HtmlTagIndex {
+        open_tag_spans,
+        attr_name_spans,
+        trailing_unclosed_tag_start,
+    }
 }
 
 fn push_srcset_candidates<'a>(
@@ -712,7 +879,7 @@ fn push_srcset_candidates<'a>(
     }
 }
 
-fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
+fn link_candidates(text: &str, base_html_state: HtmlTagState) -> Vec<LinkCandidate<'_>> {
     const HTML_URL_ATTRIBUTES: &[&str] = &[
         "xlink:href",
         "formaction",
@@ -728,6 +895,7 @@ fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
         "ping",
     ];
 
+    let html_index = index_html_tags(text, base_html_state);
     let mut candidates = Vec::new();
     for marker in ["](", "]:"] {
         for (start, _) in text.match_indices(marker) {
@@ -769,7 +937,7 @@ fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
     let lower = text.to_ascii_lowercase();
     for &attribute in HTML_URL_ATTRIBUTES {
         for (start, _) in lower.match_indices(attribute) {
-            let Some(tag_lt) = enclosing_html_open_tag(text, start) else {
+            let Some(tag_lt) = html_index.enclosing_attr_tag(start) else {
                 continue;
             };
             if text
@@ -891,7 +1059,7 @@ fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
             }
             _ => (inner, find_unquoted_css_url_end(inner)),
         };
-        let hold_start = enclosing_html_open_tag(text, start).unwrap_or(start);
+        let hold_start = html_index.enclosing_open_tag(start).unwrap_or(start);
         candidates.push(LinkCandidate {
             start,
             hold_start,
@@ -1185,11 +1353,12 @@ fn partial_ready_for_check(url: &str) -> bool {
 
 fn link_finding(
     text: &str,
+    base_html_state: HtmlTagState,
     allowed_hosts: &BTreeSet<String>,
     is_eof: bool,
 ) -> Option<StreamFindingKind> {
     let drop_before = text.len().saturating_sub(LINK_TAIL_MAX_BYTES);
-    for candidate in link_candidates(text) {
+    for candidate in link_candidates(text, base_html_state) {
         let value = if candidate.complete || is_eof {
             candidate.value
         } else {
@@ -1245,6 +1414,7 @@ fn classify_disallowed_url(url: &str, allowed_hosts: &BTreeSet<String>) -> Optio
 // The bound applies even when a caller delivers an entire response in one chunk.
 fn check_link_chunk(
     tail: &mut String,
+    tail_base_html_state: &mut HtmlTagState,
     mut chunk: &str,
     hosts: &BTreeSet<String>,
 ) -> Option<StreamFindingKind> {
@@ -1252,10 +1422,10 @@ fn check_link_chunk(
         let count = floor_char_boundary_index(chunk, chunk.len().min(LINK_TAIL_MAX_BYTES));
         let (part, rest) = chunk.split_at(count);
         tail.push_str(part);
-        if let Some(finding) = link_finding(tail, hosts, false) {
+        if let Some(finding) = link_finding(tail, *tail_base_html_state, hosts, false) {
             return Some(finding);
         }
-        trim_front_to_max(tail, LINK_TAIL_MAX_BYTES);
+        trim_front_to_max_with_html_state(tail, tail_base_html_state, LINK_TAIL_MAX_BYTES);
         chunk = rest;
     }
     None
@@ -1269,6 +1439,27 @@ fn trim_front_to_max(buf: &mut String, max_bytes: usize) {
     while drop_prefix < buf.len() && !buf.is_char_boundary(drop_prefix) {
         drop_prefix = drop_prefix.saturating_add(1);
     }
+    let kept = buf.split_off(drop_prefix);
+    *buf = kept;
+}
+
+fn trim_front_to_max_with_html_state(
+    buf: &mut String,
+    base_state: &mut HtmlTagState,
+    max_bytes: usize,
+) {
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let mut drop_prefix = buf.len().saturating_sub(max_bytes);
+    while drop_prefix < buf.len() && !buf.is_char_boundary(drop_prefix) {
+        drop_prefix = drop_prefix.saturating_add(1);
+    }
+    *base_state = advance_html_state(
+        *base_state,
+        buf.get(..drop_prefix).unwrap_or(""),
+        buf.as_bytes().get(drop_prefix).copied(),
+    );
     let kept = buf.split_off(drop_prefix);
     *buf = kept;
 }
