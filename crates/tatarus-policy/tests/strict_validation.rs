@@ -28,6 +28,21 @@ fn refused_as_fail_open(policies: &str) -> bool {
     }
 }
 
+/// Whether the team bundle loads.
+fn loads(policies: &str) -> bool {
+    let schema = schema();
+    TeamPolicy::load(namespace("finance"), &source(&schema, policies, 2)).is_ok()
+}
+
+/// A forbid with this `when` condition.
+fn forbid_when(condition: &str) -> String {
+    format!(
+        r#"@id("x")
+           forbid (principal, action == Tatarus::Action::"tools/call", resource)
+           when {{ {condition} }};"#
+    )
+}
+
 /// A refund call with the given arguments, in the given mode.
 fn call(arguments: serde_json::Value, mode: EnforcementMode) -> DecisionInput {
     let mut call = input();
@@ -267,4 +282,23 @@ fn the_message_names_the_path_and_what_to_check() {
         FindingKind::UndeclaredAttribute("context.input.amout_usd".to_owned()).to_string();
     assert!(message.contains("context.input.amout_usd"), "{message}");
     assert!(message.contains("does not declare"), "{message}");
+}
+
+#[test]
+fn a_negation_loads_over_the_guard_that_stops_a_missing_argument_and_not_over_the_one_that_lets_it_pass()
+ {
+    // The guide says which uses of `!` the loader accepts. `!` over a guard
+    // whose `else` is `true` is false for a call that leaves the argument out,
+    // so the rule does not stop it. `!` over a guard whose `else` is `false`
+    // is true for that call. A `!` in a condition that is joined to the guard
+    // does not change what the guard does.
+    let over = r#"context.input.amount_usd.greaterThan(decimal("500.0000"))"#;
+    let guard =
+        |otherwise: &str| format!("if context.input has amount_usd then {over} else {otherwise}");
+    let negated_open = forbid_when(&format!("!({})", guard("true")));
+    assert!(refused_as_fail_open(&negated_open));
+    let negated_closed = forbid_when(&format!("!({})", guard("false")));
+    assert!(loads(&negated_closed));
+    let joined = forbid_when(&format!("({}) && !context.boundary", guard("true")));
+    assert!(loads(&joined));
 }
