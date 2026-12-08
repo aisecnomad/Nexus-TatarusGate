@@ -25,6 +25,7 @@ use tatarus_net::{
 };
 use tatarus_trust::NodeChain;
 use tatarus_wal::server::MAX_STATEMENT_SKEW;
+use tatarus_wal::statement::Resolution;
 use tatarus_wal::store::default_log_options;
 use tatarus_wal::wire::{AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH};
 use tatarus_wal::{
@@ -39,7 +40,7 @@ use tokio::time::Instant;
 
 use crate::common::{
     HOUR, NOW, Node, PATIENCE, Pki, clock, engine, high_impact_intent, intent, mint, outcome, pod,
-    spiffe, token_service, trust_domain,
+    resolution, resolver, spiffe, token_service, trust_domain,
 };
 
 /// A deadline long enough for a first handshake on a busy machine. The tests
@@ -427,17 +428,17 @@ async fn a_write_is_durable_on_a_quorum_and_reaches_every_replica() {
 
     let durable = writer.append(&record).await.unwrap();
 
-    assert_eq!(durable.digest, record.digest());
-    assert_eq!(durable.mode.to_string(), "quorum 2 of 3");
-    assert!(durable.acks.len() >= 2);
-    let answered: BTreeSet<SpiffeId> = durable.acks.iter().map(|a| a.replica.clone()).collect();
+    assert_eq!(durable.digest(), record.digest());
+    assert_eq!(durable.mode().to_string(), "quorum 2 of 3");
+    assert!(durable.acks().len() >= 2);
+    let answered: BTreeSet<SpiffeId> = durable.acks().iter().map(|a| a.replica.clone()).collect();
     assert_eq!(
         answered.len(),
-        durable.acks.len(),
+        durable.acks().len(),
         "one acknowledgement per replica"
     );
     assert!(answered.is_subset(&cluster.identities()));
-    assert!(durable.acks.iter().all(|a| a.digest == record.digest()));
+    assert!(durable.acks().iter().all(|a| a.digest == record.digest()));
 
     cluster.wait_until_all_hold(&record).await;
     for n in 0..3 {
@@ -458,7 +459,7 @@ async fn a_single_replica_is_a_mode_that_must_be_chosen() {
     let durable = writer.append(&record).await.unwrap();
 
     assert_eq!(writer.mode().to_string(), "single");
-    assert_eq!(durable.acks.len(), 1);
+    assert_eq!(durable.acks().len(), 1);
     assert_eq!(cluster.held(0).await, vec![record.digest()]);
 }
 
@@ -497,8 +498,8 @@ async fn a_write_still_succeeds_with_one_replica_stopped() {
 
     let durable = writer.append(&record).await.unwrap();
 
-    assert_eq!(durable.acks.len(), 2);
-    assert!(durable.acks.iter().all(|a| a.replica != stopped));
+    assert_eq!(durable.acks().len(), 2);
+    assert!(durable.acks().iter().all(|a| a.replica != stopped));
     cluster.wait_until_all_hold(&record).await;
     assert_eq!(cluster.held(0).await, vec![record.digest()]);
     assert_eq!(cluster.held(1).await, vec![record.digest()]);
@@ -577,7 +578,7 @@ async fn a_retry_after_a_failed_write_stores_the_record_once() {
     cluster.replicas[1].restart().await;
     let durable = writer.append(&record).await.unwrap();
 
-    assert_eq!(durable.digest, record.digest());
+    assert_eq!(durable.digest(), record.digest());
     cluster.wait_until_all_hold(&record).await;
     assert_eq!(cluster.held(0).await, vec![record.digest()], "held once");
     assert_eq!(cluster.held(1).await, vec![record.digest()]);
@@ -605,8 +606,8 @@ async fn a_replica_that_restarts_keeps_what_it_acknowledged() {
     assert_eq!(health.dropped_bytes_at_open, 0);
     // A retry is acknowledged at the position it already holds.
     let again = writer.append(&record).await.unwrap();
-    assert_eq!(again.digest, first.digest);
-    for ack in &again.acks {
+    assert_eq!(again.digest(), first.digest());
+    for ack in again.acks() {
         assert_eq!(ack.position, 1);
     }
     assert_eq!(cluster.held(0).await, vec![record.digest()]);
@@ -774,6 +775,140 @@ async fn a_key_certified_for_a_pod_is_accepted_only_over_that_pods_connection() 
 }
 
 #[tokio::test]
+async fn a_replica_refuses_the_outcome_of_an_operation_from_another_pod_of_the_deployment() {
+    let cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    let sign_as = |n: u8, statement: Statement| {
+        let node = cluster
+            .pki
+            .node_with(&engine(), Some(pod(n)), NOW.minus(HOUR), NOW.plus(HOUR));
+        NodeSigner::new(node.key.clone(), node.chain, &cluster.pki.roots, NOW)
+            .unwrap()
+            .sign(&statement, &*clock())
+            .unwrap()
+    };
+    let pod_a = cluster.transport(&engine(), Some(&pod(1)));
+    let pod_b = cluster.transport(&engine(), Some(&pod(2)));
+
+    let intent = sign_as(1, Statement::Intent(intent(&engine(), 1, NOW)));
+    pod_a.append(&spec, &intent, soon()).await.unwrap();
+
+    // Pod B is a writer of outcomes, proves its own identity and signs with
+    // its own certified key. Every check on the record alone passes.
+    let stolen = sign_as(
+        2,
+        Statement::Outcome(outcome(&engine(), 1, NOW, tatarus_core::Outcome::NotSent)),
+    );
+    assert_eq!(
+        refused(pod_b.append(&spec, &stolen, soon()).await),
+        Reason::PolicyDenied
+    );
+
+    // The outcome is still pod A's to record.
+    let committed = sign_as(
+        1,
+        Statement::Outcome(outcome(&engine(), 1, NOW, tatarus_core::Outcome::Committed)),
+    );
+    let ack = pod_a.append(&spec, &committed, soon()).await.unwrap();
+    assert_eq!(ack.digest, committed.digest());
+    assert_eq!(
+        cluster.held(0).await,
+        vec![intent.digest(), committed.digest()]
+    );
+    let reader = cluster.transport(&auditor(), None);
+    let health = reader.health(&spec, soon()).await.unwrap();
+    assert_eq!(health.conflicts_refused, 1);
+}
+
+#[tokio::test]
+async fn a_replica_takes_a_persons_decision_from_a_resolver_and_from_nobody_else() {
+    let cluster = Cluster::with(
+        3,
+        Pki::new(KeyCustody::Hardware),
+        default_access().allow_resolver(resolver()),
+    )
+    .await;
+    let spec = cluster.replicas[0].spec();
+    let sign = |node: &Node, statement: Statement| {
+        NodeSigner::new(
+            node.key.clone(),
+            node.chain.clone(),
+            &cluster.pki.roots,
+            NOW,
+        )
+        .unwrap()
+        .sign(&statement, &*clock())
+        .unwrap()
+    };
+    let decision = |node: &SpiffeId, result| {
+        Statement::Outcome(resolution(node, 1, NOW, result, Resolution::Person))
+    };
+    let engine_transport = cluster.transport(&engine(), None);
+    let console_transport = cluster.transport(&resolver(), None);
+    let console = cluster.pki.node(&resolver());
+
+    let written = sign(
+        &cluster.engine,
+        Statement::Intent(intent(&engine(), 1, NOW)),
+    );
+    engine_transport
+        .append(&spec, &written, soon())
+        .await
+        .unwrap();
+
+    // The Engine is a writer of outcomes, proves its own identity and signs
+    // with its own certified key. It may not say that a person decided, for
+    // its own operation or any other.
+    let forged = sign(
+        &cluster.engine,
+        decision(&engine(), tatarus_core::Outcome::NotSent),
+    );
+    assert_eq!(
+        refused(engine_transport.append(&spec, &forged, soon()).await),
+        Reason::RouteForbidden
+    );
+
+    // The resolver records the decision, and nothing else: not how a
+    // dispatch ended, and not an intent.
+    let decided = sign(
+        &console,
+        decision(&resolver(), tatarus_core::Outcome::Committed),
+    );
+    let ack = console_transport
+        .append(&spec, &decided, soon())
+        .await
+        .unwrap();
+    assert_eq!(ack.digest, decided.digest());
+    for statement in [
+        Statement::Outcome(outcome(
+            &resolver(),
+            2,
+            NOW,
+            tatarus_core::Outcome::Committed,
+        )),
+        Statement::Outcome(resolution(
+            &resolver(),
+            2,
+            NOW,
+            tatarus_core::Outcome::Committed,
+            Resolution::Resend,
+        )),
+        Statement::Intent(intent(&resolver(), 2, NOW)),
+    ] {
+        let record = sign(&console, statement);
+        assert_eq!(
+            refused(console_transport.append(&spec, &record, soon()).await),
+            Reason::RouteForbidden
+        );
+    }
+
+    assert_eq!(
+        cluster.held(0).await,
+        vec![written.digest(), decided.digest()]
+    );
+}
+
+#[tokio::test]
 async fn a_statement_of_an_unknown_payload_type_is_refused() {
     let cluster = Cluster::new(3).await;
     let signer: &dyn Signer = &*cluster.engine.key;
@@ -903,12 +1038,12 @@ async fn an_acknowledgement_that_names_another_replica_is_not_counted() {
     let durable = writer.append(&record).await.unwrap();
     assert!(
         durable
-            .acks
+            .acks()
             .iter()
             .all(|ack| ack.replica != cluster.replicas[0].id),
         "the replica that answered for another was counted"
     );
-    assert_eq!(durable.acks.len(), 2);
+    assert_eq!(durable.acks().len(), 2);
 }
 
 // ---- Custody, time and contradiction ---------------------------------------------------------
@@ -1026,7 +1161,7 @@ async fn a_statement_that_contradicts_a_stored_one_is_refused_and_a_repeat_is_no
 
     // The first statement, sent again, is acknowledged where it was stored.
     let again = writer.append(&first).await.unwrap();
-    assert_eq!(again.digest, stored.digest);
+    assert_eq!(again.digest(), stored.digest());
     for n in 0..3 {
         assert_eq!(cluster.held(n).await, vec![first.digest()], "replica {n}");
     }
