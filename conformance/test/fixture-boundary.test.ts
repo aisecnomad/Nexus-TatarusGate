@@ -11,17 +11,52 @@ function callWithRule(rule: unknown) {
   return { ...input, rules: [rule] };
 }
 
-test("policy condition fixtures refuse reserved object keys", () => {
+// Where the decoder must say it found the reserved key, by the vector's id
+// prefix: on the rule itself, directly under `when`, or inside one clause.
+const REJECTION_SITES: Readonly<Record<string, string>> = {
+  rule: "rules[0]",
+  condition: "rules[0].when",
+  clause: "rules[0].when.amount",
+};
+const RESERVED_KEYS: Readonly<Record<string, string>> = {
+  "prototype-setter": "__proto__",
+  constructor: "constructor",
+  prototype: "prototype",
+};
+
+test("policy rule fixtures refuse reserved object keys at every level of a rule", () => {
   const vectors: { id: string; rule: unknown }[] = JSON.parse(readFileSync(
     new URL("../vectors/policy-rule-rejections.json", import.meta.url), "utf8",
   ));
-  assert.ok(vectors.length > 0);
+  const seen = new Set<string>();
   for (const { id, rule } of vectors) {
+    const match = /^(rule|condition|clause)-rejects-(prototype-setter|constructor|prototype)$/.exec(id);
+    assert.ok(match, `unexpected vector id ${id}`);
+    assert.ok(!seen.has(id), `repeated vector id ${id}`);
+    seen.add(id);
+    const [, site, key] = match;
     assert.throws(() => decodeCall(callWithRule(rule)), {
       name: FixtureError.name,
-      message: /^rules\[0\]\.when contains /,
+      message: `${REJECTION_SITES[site!]} contains ${RESERVED_KEYS[key!]}`,
     }, id);
   }
+  // Three reserved keys at each of three places: a vector that goes missing
+  // must not leave the loop passing on what is left.
+  assert.equal(seen.size, Object.keys(REJECTION_SITES).length * Object.keys(RESERVED_KEYS).length);
+});
+
+test("a reserved key in a rule is an own property of the parsed vector, not a prototype", () => {
+  // JSON.parse makes `__proto__` an own key. If a later change built these
+  // vectors from object literals, `__proto__` would set the prototype and the
+  // decoder would be handed a rule with no such key: the vectors would pass
+  // without testing anything.
+  const vectors: { id: string; rule: Record<string, unknown> }[] = JSON.parse(readFileSync(
+    new URL("../vectors/policy-rule-rejections.json", import.meta.url), "utf8",
+  ));
+  const rule = vectors.find(({ id }) => id === "rule-rejects-prototype-setter")?.rule;
+  assert.ok(rule);
+  assert.ok(Object.hasOwn(rule, "__proto__"));
+  assert.equal(Object.getPrototypeOf(rule), Object.prototype);
 });
 
 test("the fixture decoder preserves a validated condition in a null-prototype map", () => {

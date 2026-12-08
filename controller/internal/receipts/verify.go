@@ -38,6 +38,13 @@ var (
 
 // Result describes an entire authenticated chain, including the odd-leaf
 // promotion used by the upstream RFC 6962 Merkle root.
+//
+// The input of a leaf is not the 32 raw bytes of a receipt's digest. It is
+// the receipt_hash string as the record carries it: the 71 ASCII bytes
+// "sha256:" followed by 64 lower-case hex digits. A leaf is therefore
+// SHA-256(0x00 || those 71 bytes), as Nexus-Symbiote computes it, and an
+// interior node is SHA-256(0x01 || left || right) over raw 32-byte hashes.
+// A verifier that hashes the raw digest gets a different root.
 type Result struct {
 	Count      int
 	LastHash   string

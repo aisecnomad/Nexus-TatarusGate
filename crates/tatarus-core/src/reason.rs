@@ -485,6 +485,76 @@ mod tests {
 
     use super::*;
 
+    /// Builds, from one list of names, a `match` over [`Reason`] with no
+    /// wildcard arm and the same names as a slice. A reason added to the enum
+    /// does not compile here until it is named in the list, and the test below
+    /// then requires the list to equal [`Reason::ALL`].
+    macro_rules! every_reason {
+        ($($variant:ident),+ $(,)?) => {
+            const fn is_named(reason: Reason) -> bool {
+                match reason {
+                    $(Reason::$variant)|+ => true,
+                }
+            }
+            const NAMED: &[Reason] = &[$(Reason::$variant),+];
+        };
+    }
+
+    every_reason! {
+        Unauthenticated,
+        InvalidToken,
+        Revoked,
+        ProofRequired,
+        TreeExpired,
+        RateLimited,
+        CallBudgetExhausted,
+        BudgetExhausted,
+        Overloaded,
+        RouteForbidden,
+        MalformedRequest,
+        HeaderBodyMismatch,
+        TooLarge,
+        InvalidArguments,
+        ToolUnavailable,
+        UnsupportedOperation,
+        PolicyDenied,
+        PolicyError,
+        InsufficientScope,
+        InvalidTarget,
+        HopBudgetExhausted,
+        TreeSuspended,
+        EvaluationKeyCustody,
+        InspectionBlocked,
+        ApprovalRequired,
+        ApprovalPendingGroup,
+        ApprovalDenied,
+        ApprovalExpired,
+        ApprovalVoid,
+        ApproverUnavailable,
+        ApprovalLimit,
+        ApprovalCapacity,
+        DependencyUnavailable,
+        RecordUnavailable,
+        StaleFreshness,
+        StaleBundle,
+        BackendUnavailable,
+        OutcomeUnknown,
+        ResponseWithheld,
+    }
+
+    #[test]
+    fn all_names_every_reason_once_in_declaration_order() {
+        // `ALL` is written by hand and every other test walks it, so a reason
+        // left out of it would be checked by none of them.
+        assert_eq!(Reason::ALL, NAMED);
+        for (index, reason) in Reason::ALL.iter().enumerate() {
+            assert!(is_named(*reason));
+            // A fieldless enum numbers its variants from zero in the order
+            // they are declared, so this also rules out a repeat.
+            assert_eq!(*reason as usize, index, "{reason} is out of order");
+        }
+    }
+
     #[test]
     fn a_refusal_is_never_reported_as_an_outage() {
         for reason in Reason::ALL {

@@ -39,9 +39,17 @@ jobs:
           cache: false
       - name: Download the pinned release
         run: |
-          curl --fail --silent --show-error --location --proto '=https' --max-time 120 \
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
             --output "$RUNNER_TEMP/envoy-linux-amd64" \
             https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+          # Checked here, as soon as the file is on disk, against the one
+          # digest the harness pins (main.go in this step's working directory,
+          # examples/envoy-baseline). The harness checks the bytes again as it
+          # copies them, before it runs anything.
+          envoy_digest=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' main.go)
+          [[ "$envoy_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "main.go pins no Envoy digest" >&2; exit 1; }
+          printf '%s  %s\n' "$envoy_digest" "$RUNNER_TEMP/envoy-linux-amd64" | sha256sum --check --strict
       - name: Verify dependencies and exercise the stock filters
         run: |
           test -z "$(gofmt -l .)"
