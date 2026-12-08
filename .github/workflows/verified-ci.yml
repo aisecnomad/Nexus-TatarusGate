@@ -332,9 +332,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p tatarus-exchange-proof --test exchange -- --exact --ignored postgres::durable_nonce_consumption \
+          cargo test --locked -p tatarus-exchange-proof --test exchange -- --exact --ignored \
+            postgres::durable_nonce_consumption \
+            postgres::caller_expiry_cannot_steer_the_collection_cutoff \
+            postgres::collector_clock_cannot_move_the_watermark_past_the_database_clock \
+            postgres::a_collected_nonce_cannot_be_replayed \
+            postgres::the_documented_repair_lowers_a_raised_watermark \
             | tee "$RUNNER_TEMP/exchange-proof-postgres.log"
           grep -Fx 'test postgres::durable_nonce_consumption ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
+          grep -Fx 'test postgres::caller_expiry_cannot_steer_the_collection_cutoff ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
+          grep -Fx 'test postgres::collector_clock_cannot_move_the_watermark_past_the_database_clock ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
+          grep -Fx 'test postgres::a_collected_nonce_cannot_be_replayed ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
+          grep -Fx 'test postgres::the_documented_repair_lowers_a_raised_watermark ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
       - name: Authenticate the native replay client and wait for PostgreSQL replication
         shell: bash
         run: |
