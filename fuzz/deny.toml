@@ -29,10 +29,10 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-    { crate = "ring", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
-    { crate = "openssl", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
-    { crate = "openssl-sys", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
-    { crate = "native-tls", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "ring", reason = "one cryptography provider: aws-lc-rs (ADR 0004)" },
+    { crate = "openssl", reason = "one cryptography provider: aws-lc-rs (ADR 0004)" },
+    { crate = "openssl-sys", reason = "one cryptography provider: aws-lc-rs (ADR 0004)" },
+    { crate = "native-tls", reason = "one cryptography provider: aws-lc-rs (ADR 0004)" },
     { crate = "rustls-native-certs", reason = "ambient trust: the trust bundle is the only root" },
     { crate = "webpki-roots", reason = "ambient trust: the trust bundle is the only root" },
     { crate = "reqwest", reason = "brings its own TLS, proxy and redirect behaviour" },

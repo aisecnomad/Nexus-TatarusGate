@@ -269,9 +269,6 @@ jobs:
         run: |
           fixture_dir="$GITHUB_WORKSPACE/tests/fixtures/contracts/symbiote-tool-pins"
           checker=tests/verify_pin_contract.py
-          if [ ! -e "$fixture_dir" ] && [ ! -e "$checker" ]; then
-            exit 0
-          fi
           for required in "$fixture_dir/vectors.json" "$fixture_dir/SHA256SUMS" "$checker"; do
             test -f "$required" || { echo "Missing pin contract file: $required" >&2; exit 1; }
           done
