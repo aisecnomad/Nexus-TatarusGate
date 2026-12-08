@@ -8,6 +8,8 @@
     dead_code
 )]
 
+pub(crate) mod wal;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
