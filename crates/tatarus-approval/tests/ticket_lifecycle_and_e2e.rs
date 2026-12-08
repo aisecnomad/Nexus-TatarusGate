@@ -422,7 +422,9 @@ fn challenge_single_use_and_five_minute_boundary_are_enforced() {
     );
     assert!(t2.fast_decision_flagged());
 
-    // Attempting to reuse `ch_once` for rule `r2` fails closed (`ChallengeInvalid`).
+    // Reusing `ch_once` for rule `r2` fails closed (`ChallengeInvalid`) twice over: it is
+    // spent, and it was issued for `r1`. `adversarial_properties.rs` isolates the
+    // single-use property on one rule.
     let va_r2_reused = verify_with_challenge(
         &world,
         "person:requester",
@@ -497,6 +499,7 @@ fn separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding() 
             std::slice::from_ref(&hold_one),
             &late_subject,
             &ExclusionContext::default(),
+            true,
             late_time,
         ),
         Err(ApprovalError::ApproverUnavailable)

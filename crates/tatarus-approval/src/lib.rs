@@ -28,8 +28,9 @@
 //!   separation-of-duties and transitive linked-tree eligibility, rota on-duty
 //!   checks, challenges bound server-side to the holding rule they were issued
 //!   for, distinct people across a ticket's group rules (unless the ticket opts
-//!   out with `distinct_person_across_rules`), re-checking at mint that the
-//!   signing credential still binds to the same person and key, mid-flight user
+//!   out with `distinct_person_across_rules`), re-checking at mint and on Engine
+//!   retry that the signing credential still binds to the same person and key,
+//!   mid-flight user
 //!   deactivation, Engine `VerifiedApprovals` emission,
 //!   and Token Service single-use mint redemption emitting
 //!   [`tatarus_wal::statement::ApprovalUse`], plus protocol pause signals.

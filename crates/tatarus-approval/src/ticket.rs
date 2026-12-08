@@ -35,9 +35,9 @@ pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Default wrong entry-code attempts before a ticket is permanently voided (`APR-Q3`).
 pub const MAX_WRONG_CODE_ATTEMPTS: u8 = 3;
 
-/// Recommended value of [`TicketSpec::distinct_person_across_rules`] (`TicketSpec` has no
-/// `Default`; callers set the field): one person may satisfy at
-/// most one holding rule of a ticket (`ADR 0012`, "two approvers are two distinct people").
+/// The value callers should give [`TicketSpec::distinct_person_across_rules`]: one person
+/// may satisfy at most one holding rule of a ticket (`ADR 0012`, "two approvers are two
+/// distinct people"). `TicketSpec` has no `Default`, so every caller sets the field.
 pub const DEFAULT_DISTINCT_PERSON_ACROSS_RULES: bool = true;
 
 /// Default minimum human reading duration below which a decision is flagged (`3 seconds`, `APR-118`).
@@ -218,6 +218,11 @@ impl ExclusionContext {
 /// owner in the chain or a linked tree, or a revoked/non-member person) does
 /// **not** count as on duty for the call.
 ///
+/// With `distinct_person_across_rules` (see [`TicketSpec::distinct_person_across_rules`])
+/// the people on duty must also be enough to give every approval of every group rule to
+/// a different person: two one-approver rules over a rota with one eligible person on duty
+/// are refused here, at registration, rather than left to fail at the second signature.
+///
 /// # Errors
 /// Returns [`ApprovalError::UnknownActorInChain`] if an actor is unregistered,
 /// [`ApprovalError::WorkloadCannotSelfApprove`] if `SelfUser` is used with a
@@ -228,9 +233,12 @@ pub fn check_on_duty_availability(
     holds: &[HoldingRule],
     subject: &ApprovalSubject,
     exclusions: &ExclusionContext,
+    distinct_person_across_rules: bool,
     now: UnixMillis,
 ) -> Result<(), ApprovalError> {
     let chain_owners = exclusions.chain_owners(subject, registry)?;
+    // One seat per approval a group hold needs, each with the people who could fill it.
+    let mut seats: Vec<Vec<&PersonId>> = Vec::new();
     for hold in holds {
         match &hold.approvers {
             Approvers::SelfUser => {
@@ -239,7 +247,7 @@ pub fn check_on_duty_availability(
                 }
             }
             Approvers::Group { rota, .. } => {
-                let eligible_on_duty = registry
+                let eligible_on_duty: Vec<&PersonId> = registry
                     .on_duty(rota, now)
                     .into_iter()
                     .filter(|person| {
@@ -253,14 +261,61 @@ pub fn check_on_duty_availability(
                             )
                             .is_ok()
                     })
-                    .count();
-                if eligible_on_duty < usize::from(hold.approver_count.get()) {
+                    .collect();
+                let needed = usize::from(hold.approver_count.get());
+                if eligible_on_duty.len() < needed {
                     return Err(ApprovalError::ApproverUnavailable);
+                }
+                if distinct_person_across_rules {
+                    seats.extend(std::iter::repeat_n(eligible_on_duty, needed));
                 }
             }
         }
     }
+    if !every_seat_gets_a_different_person(&seats) {
+        return Err(ApprovalError::ApproverUnavailable);
+    }
     Ok(())
+}
+
+/// Whether each seat can be given to a different person among those it lists: a maximum
+/// bipartite matching by augmenting paths. Counting the people across all seats is not
+/// enough: two seats that only one person can fill stay unfillable however many others
+/// are on duty for a third.
+fn every_seat_gets_a_different_person(seats: &[Vec<&PersonId>]) -> bool {
+    let mut holder: BTreeMap<&PersonId, usize> = BTreeMap::new();
+    (0..seats.len()).all(|seat| {
+        let mut tried = BTreeSet::new();
+        seat_by_augmenting_path(seat, seats, &mut holder, &mut tried)
+    })
+}
+
+/// Seats `seat`, moving an earlier holder to another of its seat's people when that frees
+/// someone. The recursion visits each person at most once per seat placed, so it is at
+/// most as deep as the number of seats.
+fn seat_by_augmenting_path<'a>(
+    seat: usize,
+    seats: &[Vec<&'a PersonId>],
+    holder: &mut BTreeMap<&'a PersonId, usize>,
+    tried: &mut BTreeSet<&'a PersonId>,
+) -> bool {
+    let Some(people) = seats.get(seat) else {
+        return false;
+    };
+    for &person in people {
+        if !tried.insert(person) {
+            continue;
+        }
+        let free = match holder.get(person).copied() {
+            None => true,
+            Some(other) => seat_by_augmenting_path(other, seats, holder, tried),
+        };
+        if free {
+            holder.insert(person, seat);
+            return true;
+        }
+    }
+    false
 }
 
 /// Why a ticket became permanently void (`ADR 0012`).
@@ -358,9 +413,11 @@ pub struct TicketSpec {
     pub max_wrong_code_attempts: u8,
     /// Minimum reading duration before flagging a rubber-stamp decision (`APR-118`).
     pub min_read_duration: Duration,
-    /// Whether one person may satisfy at most one holding rule of this ticket
-    /// (callers set it; the recommended value is [`DEFAULT_DISTINCT_PERSON_ACROSS_RULES`], `true`). When `true`, a person
-    /// who already approved one group rule is refused with
+    /// Whether one person may satisfy at most one holding rule of this ticket (callers set
+    /// it; use [`DEFAULT_DISTINCT_PERSON_ACROSS_RULES`], `true`, unless policy says
+    /// otherwise). When `true`, registration needs enough eligible people on duty to give
+    /// every approval of every group rule to a different person, and a person who already
+    /// approved one group rule is refused with
     /// [`ApprovalError::DuplicateApproverAcrossRules`] on any other group rule, so a ticket
     /// with several group rules needs several distinct humans. `SelfUser` rules are not
     /// affected: their only eligible approver is the user in `sub`. Set `false` only when
@@ -501,6 +558,7 @@ impl Ticket {
             &spec.holds,
             &spec.subject,
             exclusions,
+            spec.distinct_person_across_rules,
             spec.created_at,
         )?;
 
@@ -754,9 +812,14 @@ impl Ticket {
         // Refused before the challenge is consumed, like the same-rule duplicate above.
         // Only group holds compete: the sole person eligible for a `SelfUser` hold is the
         // user in `sub`, whom every group hold excludes, so one user satisfying several
-        // self-approval rules is one consent to one `H`, not a shortage of people.
+        // self-approval rules is one consent to one `H`, not a shortage of people. The
+        // match is exhaustive so that a new kind of approver must be placed on one side.
+        let competes_across_rules = match hold.approvers {
+            Approvers::Group { .. } => true,
+            Approvers::SelfUser => false,
+        };
         if self.distinct_person_across_rules
-            && matches!(hold.approvers, Approvers::Group { .. })
+            && competes_across_rules
             && self
                 .approvals_by_rule
                 .values()
@@ -919,8 +982,9 @@ impl Ticket {
     /// Independently recomputes `H` from `recomputed_subject`, checks preview
     /// equality, re-verifies every approver's live revocation and group-membership
     /// standing and that the Registry still binds the signing credential to the same
-    /// person and key (a withdrawn approval reverts the ticket to `Pending`), transitions the ticket irreversibly to `TicketState::Redeemed`,
-    /// and emits [`Redemption`] containing the [`ApprovalUse`] WAL statement.
+    /// person and key (a withdrawn approval reverts the ticket to `Pending`), transitions
+    /// the ticket irreversibly to `TicketState::Redeemed`, and emits [`Redemption`]
+    /// containing the [`ApprovalUse`] WAL statement.
     ///
     /// # Errors
     /// Returns [`ApprovalError`] if already redeemed, expired, void, unapproved,
@@ -1054,7 +1118,9 @@ impl Ticket {
 /// Whether `registry` still binds the credential that signed `rec` to the same
 /// unrevoked person and the same signing key (`APR-094`, CCA-032). A credential
 /// that was removed, re-enrolled under another person, or re-keyed no longer
-/// vouches for the approval it signed.
+/// vouches for the approval it signed. `!approver.revoked` repeats the caller's
+/// `is_person_revoked` test on purpose: this function must not vouch for a revoked
+/// approver whatever its caller checked first.
 fn credential_still_binds(registry: &Registry, rec: &RecordedApproval) -> bool {
     registry
         .approver_by_credential_id(&rec.credential_id)

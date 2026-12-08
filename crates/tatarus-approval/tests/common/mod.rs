@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use tatarus_approval::{
-    ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode, HoldingRule, PreviewBinding,
-    RelyingParty, SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
+    ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode,
+    DEFAULT_DISTINCT_PERSON_ACROSS_RULES, HoldingRule, PreviewBinding, RelyingParty,
+    SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
 };
 use tatarus_canon::{Limits, Object, Value, canonical_bytes_of, parse};
 use tatarus_core::{
@@ -439,7 +440,7 @@ impl TestWorld {
             async_ttl: None,
             max_wrong_code_attempts: 3,
             min_read_duration: Duration::from_secs(3),
-            distinct_person_across_rules: true,
+            distinct_person_across_rules: DEFAULT_DISTINCT_PERSON_ACROSS_RULES,
         }
     }
 }

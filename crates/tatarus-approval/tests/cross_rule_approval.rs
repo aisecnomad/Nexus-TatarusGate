@@ -428,3 +428,81 @@ fn one_user_may_still_satisfy_several_self_approval_rules() {
     }
     assert_eq!(ticket.state(), &TicketState::Approved);
 }
+
+const RULE_C: &str = "finance::grp-c";
+
+fn register_with(
+    holds: Vec<tatarus_approval::HoldingRule>,
+    distinct: bool,
+) -> Result<Ticket, ApprovalError> {
+    let world = TestWorld::new();
+    let mut spec = world.default_spec(holds);
+    spec.distinct_person_across_rules = distinct;
+    Ticket::register(spec, &world.registry, &ExclusionContext::default())
+}
+
+#[test]
+fn registration_refuses_rules_that_need_more_distinct_people_than_are_on_duty() {
+    // Only `person:carol` is on duty in `audit-oncall`. Each rule alone is satisfiable,
+    // but two one-approver rules over that rota need two people when people are distinct
+    // across rules, so the ticket is refused when it is registered, where the operator can
+    // act, rather than after Carol signs the first rule.
+    let holds = || {
+        vec![
+            group_hold(RULE_A, "audit-leads", "audit-oncall", ApproverCount::One),
+            group_hold(RULE_B, "audit-leads", "audit-oncall", ApproverCount::One),
+        ]
+    };
+    assert_eq!(
+        register_with(holds(), true).unwrap_err(),
+        ApprovalError::ApproverUnavailable
+    );
+    // A ticket that lets one person cover both rules is still satisfiable by Carol alone.
+    assert!(register_with(holds(), false).is_ok());
+}
+
+#[test]
+fn registration_matches_people_to_rules_rather_than_counting_them() {
+    // Three seats and many people on duty, but two of the seats can only be Carol's: a
+    // count of the people across all rules would accept this ticket and leave it
+    // unsatisfiable.
+    let refused = register_with(
+        vec![
+            group_hold(RULE_A, "audit-leads", "audit-oncall", ApproverCount::One),
+            group_hold(RULE_B, "audit-leads", "audit-oncall", ApproverCount::One),
+            group_hold(
+                RULE_C,
+                "finance-approvers",
+                "finance-oncall",
+                ApproverCount::One,
+            ),
+        ],
+        true,
+    );
+    assert_eq!(refused.unwrap_err(), ApprovalError::ApproverUnavailable);
+
+    // Carol for the audit rule and two finance people for the two-approver rule: three
+    // distinct people exist, whatever order the rules are listed in.
+    for holds in [
+        vec![
+            group_hold(RULE_A, "audit-leads", "audit-oncall", ApproverCount::One),
+            group_hold(
+                RULE_B,
+                "finance-approvers",
+                "finance-oncall",
+                ApproverCount::Two,
+            ),
+        ],
+        vec![
+            group_hold(
+                RULE_B,
+                "finance-approvers",
+                "finance-oncall",
+                ApproverCount::Two,
+            ),
+            group_hold(RULE_A, "audit-leads", "audit-oncall", ApproverCount::One),
+        ],
+    ] {
+        assert!(register_with(holds, true).is_ok());
+    }
+}

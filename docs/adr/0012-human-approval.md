@@ -41,8 +41,11 @@ and a short code that defeats a signing page that lies.
   tree. Two approvers are two distinct people, and that holds across the
   group rules of one ticket: a person who approved one group rule cannot
   approve another, unless the ticket is registered with
-  `distinct_person_across_rules` set to false. A user approving several
-  self-approval rules is one consent and is not affected. At redemption the
+  `distinct_person_across_rules` set to false. A ticket is registered only
+  if the people on duty are enough to give every approval of every group
+  rule to a different person, so a shortage is refused at registration and
+  not at the second signature. A user approving several self-approval rules
+  is one consent and is not affected. At redemption the
   Registry must still bind the credential that signed to the same unrevoked
   person and key. An approval whose credential was removed, re-enrolled to
   someone else or re-keyed is withdrawn and the ticket returns to Pending.
