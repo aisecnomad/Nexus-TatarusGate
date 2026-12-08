@@ -234,7 +234,7 @@ pub enum VaultDenyReason {
     /// Route declared `requires_brokered_credential` without naming a `VaultSecretRef`.
     MissingSecretRef,
     /// Presented proof is structurally invalid, e.g. a call-handle or
-    /// delegation-token identifier that is empty or longer than [`MAX_REF_LEN`]
+    /// delegation-token identifier that is empty or longer than [`crate::MAX_REF_LEN`]
     /// (`CCA-015`).
     MalformedProof,
     /// Approval-bound delegation token was already redeemed (`CCA-005`).
