@@ -211,9 +211,10 @@ pub struct Minted {
 /// again, as rule 1 says of every exchange, so `act` records each exchange
 /// that happened. Such a lineage stays bounded: by [`MAX_ACTOR_DEPTH`], by
 /// the hop budget when the workload is an agent, and by the call budget,
-/// since every mint is charged. Rule 5's renewal, a fresh token for a
-/// workload that proves its identity again without a parent token, is the
-/// path for work that outlives its tokens; it is not built yet.
+/// since every mint is charged. Work that outlives its tokens is renewed
+/// (rule 5), and renewal is not an exchange: the Token Service renews a
+/// token that is still live, inside the tree's renewal window. A fresh
+/// token for a workload that holds no live parent token is not built.
 ///
 /// [`MAX_ACTOR_DEPTH`]: crate::MAX_ACTOR_DEPTH
 ///

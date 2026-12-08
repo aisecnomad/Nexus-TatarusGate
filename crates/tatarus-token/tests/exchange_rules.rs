@@ -928,6 +928,48 @@ fn a_parent_with_less_than_a_second_left_is_not_exchanged() {
     }
 }
 
+#[test]
+fn the_parents_expiry_is_asked_before_the_trees_end() {
+    // The parent's expiry needs nothing the Token Service stores, so it is
+    // asked first, before the tree is read. Which refusal a caller sees at
+    // the end of a tree follows from that order.
+    let ms = Duration::from_millis;
+    let coordinator = World::new().caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(RECONCILER, "agent:invoke");
+
+    // A parent that expires with its tree, which is the common case since
+    // every token is capped at the tree's end. In their last second, and
+    // after it, the answer is the parent's: the same before and after the
+    // tree ends.
+    let mut world = World::new();
+    let end = UnixMillis::from_secs(world.root().exp);
+    world.tree.end_session(end);
+    assert_eq!(world.tree.ends_at(), end);
+    for now in [end.minus(ms(999)), end.minus(ms(1)), end, end.plus(secs(1))] {
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &request, now)),
+            ExchangeError::ParentExpired
+        );
+    }
+    // A second before that, the child is minted and expires with both.
+    let minted = world
+        .run(&coordinator, &world.root(), &request, end.minus(secs(1)))
+        .unwrap();
+    assert_eq!(minted.claims.exp, world.root().exp);
+
+    // A tree cut short while the parent is still good, as a logout does:
+    // the parent is not what stops the exchange, and the answer says so.
+    let mut world = World::new();
+    world.tree.end_session(NOW.plus(secs(10)));
+    assert!(world.root().exp > NOW.as_secs() + 10);
+    for now in [NOW.plus(ms(9_001)), NOW.plus(secs(10)), NOW.plus(secs(11))] {
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &request, now)),
+            ExchangeError::TreeEnded
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rule 3: a single target.
 

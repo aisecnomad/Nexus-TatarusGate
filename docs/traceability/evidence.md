@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 493 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 495 named tests.
 
 ## By section
 
@@ -1645,7 +1645,7 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** No ceiling of 120 seconds exists, and the tree's lifetime is set by its record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds. A child's `exp` is the earliest of the lifetime asked for, 60 seconds, the tree's end and its parent's `exp`: a parent with 5 seconds left yields a child with 5. A parent in its last second is refused (`ParentExpired`) and the tree is not charged, since the child would live less than a second.
+**Shows.** No ceiling of 120 seconds exists, and the tree's lifetime is set by its record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds. A child's `exp` is the earliest of the lifetime asked for, 60 seconds, the tree's end and its parent's `exp`: a parent with 5 seconds left yields a child with 5. A parent in its last second is refused (`ParentExpired`), since the child would live less than a second, and the mint reads no record, draws no `jti` and commits nothing for it, so the tree is not charged. The parent's expiry is asked before the tree is read: a parent that expires with its tree is refused as `ParentExpired` in its last second and after it, and a tree cut short while the parent is still good is refused as `TreeEnded`.
 
 **Does not show.** That a child may outlive its parent, which is how this requirement's statement reads. The code caps a child at its parent's `exp`, as INV-02 vector 2.1 asks (ledger TG-AUD-011), and work that outlives one token is renewed. The specification's rejected alternative and INV-02 are not yet reconciled in the text (ledger CCA-025); that is a maintainer decision. Not shown either: the five-minute workflow with a model call that the verification names.
 
@@ -1653,6 +1653,8 @@ Tests:
 - `tatarus-token::exchange_rules::a_child_expires_no_later_than_its_parent`
 - `tatarus-token::exchange_rules::a_parent_with_less_than_a_second_left_is_not_exchanged`
 - `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
+- `tatarus-token::exchange_rules::the_parents_expiry_is_asked_before_the_trees_end`
+- `tatarus-token::mint_transaction::a_caller_that_may_not_exchange_the_parent_causes_no_read`
 
 ### DEL-075: Hop spending follows what the callee is, never how it is reached
 

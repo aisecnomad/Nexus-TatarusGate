@@ -556,6 +556,19 @@ fn a_caller_that_may_not_exchange_the_parent_causes_no_read() {
         (unregistered, NOW, ExchangeError::CallerNotRegistered),
         (world.caller(RECONCILER), NOW, ExchangeError::NotAudience),
         (world.caller(COORDINATOR), exp, ExchangeError::ParentExpired),
+        // A parent in its last second is refused as an expired one is: a
+        // child expires no later than its parent, so nothing useful could be
+        // minted, and the tree is not read, let alone charged.
+        (
+            world.caller(COORDINATOR),
+            exp.minus(Duration::from_millis(1)),
+            ExchangeError::ParentExpired,
+        ),
+        (
+            world.caller(COORDINATOR),
+            exp.minus(Duration::from_millis(999)),
+            ExchangeError::ParentExpired,
+        ),
     ];
     for (caller, now, expected) in cases {
         // The store's health changes nothing: the answer is the decision.
