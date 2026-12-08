@@ -1,6 +1,7 @@
 //! `tatarusctl policy` subcommands: `rollback` (`POL-139`, `MODE-158`, `MODE-170`) and `verify`.
 
 use std::io::Read as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
@@ -10,8 +11,9 @@ use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_crypto::Signer;
 use tatarus_crypto::dsse::Envelope;
+use tatarus_pap::bundle::{engine_floor_record_path, sign_rollback_platform_bundle};
 use tatarus_pap::{
-    EngineBundleLoader, PolicyBundleKind, rollback_platform_bundle, verify_policy_bundle_envelope,
+    EngineBundleLoader, PolicyBundleKind, TeamInventory, verify_policy_bundle_envelope,
 };
 use tatarus_policy::BundleVersion;
 use tatarus_revocation_state::local_file;
@@ -36,9 +38,17 @@ pub(crate) enum PolicyCommand {
         /// Path to the verified last-good DSSE platform policy bundle JSON.
         #[arg(long)]
         last_good: PathBuf,
-        /// Optional path to the currently active (bad) DSSE platform policy bundle JSON whose version must be exceeded.
+        /// Path to the currently active (bad) DSSE platform policy bundle JSON. Required unless `--no-current`.
+        /// Its version must be exceeded, and every floor rule of it that the last-good content removes or
+        /// weakens is listed in the rollback's two-signer `floor_exceptions`. Without those, an Engine
+        /// running this bundle refuses the rollback (`FloorMonotonicity`) and keeps the bad bundle.
         #[arg(long)]
         current: Option<PathBuf>,
+        /// Sign without `--current`, accepting that the rollback carries no `floor_exceptions`: an Engine
+        /// whose active floor is stricter than the last-good floor refuses it. The summary then reports
+        /// `"exceptions_computed": false`. Exactly one of `--current` and `--no-current` is required.
+        #[arg(long, default_value_t = false)]
+        no_current: bool,
         /// Optional explicit target version (must exceed both `--last-good` and `--current`; defaults to `highest + 1`).
         #[arg(long)]
         version: Option<u64>,
@@ -69,7 +79,8 @@ pub(crate) enum PolicyCommand {
         /// Optional `VersionGuard` state file path to check (and by default advance) monotonic bundle state (`POL-140`).
         #[arg(long)]
         version_state: Option<PathBuf>,
-        /// Check `--version-state` against a temporary copy without mutating the durable state file (`AG-AUD-029`).
+        /// Check `--version-state` against a temporary copy, in a private directory outside the
+        /// state directory, without changing anything there (`AG-AUD-029`). The state file must exist.
         #[arg(long, default_value_t = false)]
         read_only_version_state: bool,
         /// Optional explicit verification timestamp in Unix milliseconds.
@@ -85,6 +96,9 @@ struct PolicySummary {
     is_rollback: bool,
     bundle_kind: &'static str,
     signers: Vec<String>,
+    /// `rollback` only: whether `floor_exceptions` were computed against `--current` (`CCA-040`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exceptions_computed: Option<bool>,
 }
 
 pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
@@ -94,12 +108,21 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             trust_roots_digest,
             last_good,
             current,
+            no_current,
             version,
             signer_key,
             cosigner_key,
             as_of_ms,
             output,
         } => {
+            // CCA-040: without `--current` the rollback carries no floor exceptions, and an
+            // Engine on a stricter floor refuses it. Signing that needs an explicit choice.
+            ensure!(
+                current.is_some() != no_current,
+                "policy rollback needs exactly one of --current <active bundle> or --no-current: \
+                 without --current the rollback carries no floor_exceptions, and an Engine whose \
+                 active floor is stricter than --last-good refuses it"
+            );
             ensure!(
                 !output.exists(),
                 "output path already exists; refusing to overwrite"
@@ -117,29 +140,46 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             let signers: [&dyn Signer; 2] = [&key_a, &key_b];
             let as_of = resolve_time(as_of_ms)?;
 
-            let (envelope, doc, verified_signers) = rollback_platform_bundle(
+            let signed = sign_rollback_platform_bundle(
                 &last_good_env,
                 current_env.as_ref(),
                 version.map(BundleVersion),
+                &TeamInventory::default(),
                 &roots,
                 &signers,
                 as_of,
             )
             .context("rollback platform policy bundle")?;
 
-            let out_bytes = canonical_bytes_of(&envelope).context("encode DSSE envelope")?;
+            let out_bytes = canonical_bytes_of(&signed.envelope).context("encode DSSE envelope")?;
             write_new(&output, &out_bytes).context("write rollback policy bundle")?;
 
+            let doc = signed.document;
             let summary = PolicySummary {
                 trust_domain: doc.trust_domain.as_str().to_owned(),
                 version: doc.version,
                 is_rollback: doc.is_rollback,
                 bundle_kind: "platform",
-                signers: verified_signers
+                signers: signed
+                    .signers
                     .into_iter()
                     .map(|s| s.subject.as_str().to_owned())
                     .collect(),
+                exceptions_computed: Some(signed.floor_exceptions_computed),
             };
+            if !signed.floor_exceptions_computed {
+                #[expect(
+                    clippy::print_stderr,
+                    reason = "operator warning next to the structured JSON summary on stdout"
+                )]
+                {
+                    eprintln!(
+                        "warning: floor_exceptions were not computed against an active platform \
+                         floor; an Engine whose active floor is stricter than --last-good will \
+                         refuse this rollback"
+                    );
+                }
+            }
             #[expect(
                 clippy::print_stdout,
                 reason = "CLI subcommand writes structured JSON output on stdout"
@@ -227,36 +267,9 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
 
             if let Some(state_path) = version_state {
                 if read_only_version_state {
-                    if state_path.exists() {
-                        let file = local_file::open_trusted_read(&state_path)
-                            .context("open existing VersionGuard state")?;
-                        let mut state_bytes = Vec::new();
-                        file.take(MAX_ROOTS_BYTES.saturating_add(1))
-                            .read_to_end(&mut state_bytes)?;
-                        let nonce = u64::from_be_bytes(
-                            tatarus_crypto::random::random_array::<8>()
-                                .context("generate temporary read-only state nonce")?,
-                        );
-                        let temp_state = state_path.with_extension(format!(
-                            "verify-ro-{}-{nonce:016x}.tmp",
-                            std::process::id()
-                        ));
-                        write_new(&temp_state, &state_bytes)
-                            .context("create temporary read-only VersionGuard copy")?;
-                        let check_res = (|| -> Result<()> {
-                            let guard = VersionGuard::open(&temp_state)
-                                .context("open read-only VersionGuard copy")?;
-                            check_bundle_against_guard(&doc, &verified, &roots, &env, guard, as_of)
-                        })();
-                        let cleanup_res = std::fs::remove_file(&temp_state)
-                            .context("remove temporary read-only VersionGuard copy");
-                        check_res?;
-                        cleanup_res?;
-                    }
+                    check_read_only_copy(&state_path, &doc, &verified, &roots, &env, as_of)?;
                 } else {
-                    let guard =
-                        VersionGuard::open(&state_path).context("open VersionGuard state")?;
-                    check_bundle_against_guard(&doc, &verified, &roots, &env, guard, as_of)?;
+                    check_bundle_against_guard(&doc, &verified, &roots, &env, &state_path, as_of)?;
                 }
             }
 
@@ -274,6 +287,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                     .iter()
                     .map(|s| s.subject.as_str().to_owned())
                     .collect(),
+                exceptions_computed: None,
             };
             #[expect(
                 clippy::print_stdout,
@@ -287,23 +301,140 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
     }
 }
 
+/// Copies the `VersionGuard` state file at `state_path`, and the Engine floor record beside
+/// it when there is one, into a private directory outside the state directory, checks the
+/// bundle against the copy, and removes the directory with everything the check created
+/// in it (`AG-AUD-029`, `CCA-041`). A state file that is not there is an error: the
+/// version guard would not be checked.
+///
+/// The private directory is made under the temporary directory (`TMPDIR`), which must be
+/// one no other account can rename entries in: owned by this account and closed to group
+/// and other writes, or sticky like `/tmp`. Otherwise another account could swap the copy
+/// for state of its own choosing and decide the check's answer. A process killed during
+/// the check leaves its directory, named `tatarusctl-verify-ro-<pid>-<nonce>`, behind; no
+/// later run reads it, and it holds only the copied state, which is not secret.
+fn check_read_only_copy(
+    state_path: &Path,
+    doc: &tatarus_pap::PolicyBundleDocument,
+    verified: &tatarus_trust::VerifiedStatement,
+    roots: &TrustRoots,
+    env: &Envelope,
+    as_of: UnixMillis,
+) -> Result<()> {
+    let state_bytes = read_private_copy_source(state_path).with_context(|| {
+        format!(
+            "--read-only-version-state needs an existing --version-state file; the version \
+             guard was not checked ({})",
+            state_path.display()
+        )
+    })?;
+    let floor_path =
+        engine_floor_record_path(state_path).context("--version-state has no file name")?;
+    let floor_bytes = match std::fs::symlink_metadata(&floor_path) {
+        Ok(_) => Some(read_private_copy_source(&floor_path).context("read Engine floor record")?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("inspect Engine floor record"),
+    };
+    let state_name = state_path
+        .file_name()
+        .context("--version-state has no file name")?;
+    let floor_name = floor_path
+        .file_name()
+        .context("--version-state has no file name")?;
+
+    let nonce = u64::from_be_bytes(
+        tatarus_crypto::random::random_array::<8>()
+            .context("generate temporary read-only state nonce")?,
+    );
+    let temporary = std::env::temp_dir();
+    let copy_dir = temporary.join(format!(
+        "tatarusctl-verify-ro-{}-{nonce:016x}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&copy_dir)
+        .context("create private directory for the read-only VersionGuard copy")?;
+    if let Err(error) = require_private_copy_dir(&temporary, &copy_dir) {
+        // Removing it is best effort: the directory may not be the one made above.
+        let _ignored = std::fs::remove_dir(&copy_dir);
+        return Err(error);
+    }
+    let check_res = (|| -> Result<()> {
+        let copy_state = copy_dir.join(state_name);
+        write_new(&copy_state, &state_bytes)
+            .context("create temporary read-only VersionGuard copy")?;
+        if let Some(bytes) = &floor_bytes {
+            write_new(&copy_dir.join(floor_name), bytes)
+                .context("create temporary read-only Engine floor record copy")?;
+        }
+        check_bundle_against_guard(doc, verified, roots, env, &copy_state, as_of)
+    })();
+    let cleanup_res = std::fs::remove_dir_all(&copy_dir)
+        .context("remove private directory of the read-only VersionGuard copy");
+    check_res?;
+    cleanup_res
+}
+
+/// Checks that no other account can replace `copy_dir`, a directory just made in
+/// `temporary`, before anything is copied into it.
+fn require_private_copy_dir(temporary: &Path, copy_dir: &Path) -> Result<()> {
+    const STICKY: u32 = 0o1000;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    let euid = rustix::process::geteuid().as_raw();
+    let parent = std::fs::metadata(temporary)
+        .context("inspect the temporary directory for the read-only VersionGuard copy")?;
+    ensure!(
+        parent.is_dir()
+            && (parent.mode() & STICKY != 0
+                || (parent.uid() == euid && parent.mode() & GROUP_OR_OTHER_WRITE == 0)),
+        "the temporary directory {} lets other accounts rename entries in it; set TMPDIR to a \
+         directory owned by this account, or a sticky one like /tmp, for the read-only \
+         VersionGuard copy",
+        temporary.display()
+    );
+    let made = std::fs::symlink_metadata(copy_dir)
+        .context("inspect private directory for the read-only VersionGuard copy")?;
+    ensure!(
+        made.is_dir() && made.uid() == euid && made.mode() & 0o077 == 0,
+        "the private directory for the read-only VersionGuard copy is not private to this \
+         account ({})",
+        copy_dir.display()
+    );
+    Ok(())
+}
+
+fn read_private_copy_source(path: &Path) -> Result<Vec<u8>> {
+    let limit = u64::try_from(MAX_STATEMENT_BYTES).unwrap_or(u64::MAX);
+    let file = local_file::open_trusted_read(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= limit,
+        "file exceeds {MAX_STATEMENT_BYTES} bytes"
+    );
+    Ok(bytes)
+}
+
 fn check_bundle_against_guard(
     doc: &tatarus_pap::PolicyBundleDocument,
     verified: &tatarus_trust::VerifiedStatement,
     roots: &TrustRoots,
     env: &Envelope,
-    guard: VersionGuard,
+    state_path: &Path,
     as_of: UnixMillis,
 ) -> Result<()> {
     match &doc.kind {
         PolicyBundleKind::Platform { .. } => {
             let mut loader =
-                EngineBundleLoader::new(roots.trust_domain().clone(), roots.clone(), guard);
+                EngineBundleLoader::open(roots.trust_domain().clone(), roots.clone(), state_path)
+                    .context("open VersionGuard state and Engine floor record")?;
             let _loaded_ver = loader
                 .apply_envelope(env, as_of)
                 .context("load bundle into EngineBundleLoader")?;
         }
         PolicyBundleKind::Team { namespace, .. } => {
+            let guard = VersionGuard::open(state_path).context("open VersionGuard state")?;
             let scope = tatarus_pap::bundle::team_version_scope(namespace);
             let digest = verified.payload_digest();
             let _accepted = guard

@@ -21,7 +21,7 @@ use tatarus_pap::{
     shadow_evaluate, sign_platform_bundle, verify_policy_bundle_envelope,
 };
 use tatarus_policy::{BundleVersion, Decision, evaluate};
-use tatarus_trust::{VersionGuard, payload_type, sign_statement};
+use tatarus_trust::{payload_type, sign_statement};
 
 #[test]
 fn platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults() {
@@ -142,9 +142,12 @@ fn platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_ac
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("version-state.json");
     {
-        let guard = VersionGuard::open(&state_path).unwrap();
-        let mut loader =
-            EngineBundleLoader::new(keyring.trust_domain.clone(), keyring.roots.clone(), guard);
+        let mut loader = EngineBundleLoader::open(
+            keyring.trust_domain.clone(),
+            keyring.roots.clone(),
+            &state_path,
+        )
+        .unwrap();
 
         assert_eq!(
             loader.apply_envelope(&env_v4, as_of).unwrap(),
@@ -230,12 +233,8 @@ fn platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_ac
 
     // Reopen `VersionGuard` after restart: v4 is STILL rejected (`MODE-154`), and `rollback_platform_bundle`
     // re-signs v4's exact content under v6, which loads cleanly (`POL-139`, `MODE-158`)!
-    let guard_after_restart = VersionGuard::open(&state_path).unwrap();
-    let mut restarted = EngineBundleLoader::new(
-        keyring.trust_domain,
-        keyring.roots.clone(),
-        guard_after_restart,
-    );
+    let mut restarted =
+        EngineBundleLoader::open(keyring.trust_domain, keyring.roots.clone(), &state_path).unwrap();
     assert!(matches!(
         restarted.apply_envelope(&env_v4, as_of),
         Err(BundleLoadError::Rollback(_))
@@ -355,10 +354,35 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
     ));
 
     // 2. Staged rollout order & canary failure auto-rollback (`POL-134`, `POL-135`, `POL-141`, `MODE-168`).
+    // Candidates enter only as signed bundles (`CCA-038`).
     let t0 = UnixMillis(NOW_MS);
+    let two_signers: [&dyn Signer; 2] = [&keyring.alice, &keyring.bob];
+    let sign_candidate = |version: u64| {
+        sign_platform_bundle(SignPlatformRequest {
+            trust_domain: keyring.trust_domain.clone(),
+            version: BundleVersion(version),
+            schema: &schema,
+            floor_cedar: floor_cand.to_owned(),
+            teams: vec![TeamBundleEntry {
+                namespace: Namespace::parse("finance").unwrap(),
+                cedar: team_cedar.to_owned(),
+            }],
+            previous_floor: Some(("", &schema)),
+            floor_exceptions: Vec::new(),
+            inventory: &inventory,
+            recorded_corpus: &[],
+            roots: &keyring.roots,
+            signers: &two_signers,
+            as_of: t0,
+        })
+        .unwrap()
+        .0
+    };
+    let env_v2 = sign_candidate(2);
+    let env_v3 = sign_candidate(3);
     let mut pipeline = RolloutPipeline::new(BundleVersion(1), t0);
     pipeline
-        .stage_candidate(BundleVersion(2), 1, false)
+        .stage_verified_bundle(&env_v2, &keyring.roots, t0)
         .unwrap();
 
     // Skipping straight to `publish` or `start_canary` is refused!
@@ -410,7 +434,7 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
 
     // 3. Passing canary + fleet `annotationSemantics` gate (`MODE-169`) + publication (`POL-141`).
     pipeline
-        .stage_candidate(BundleVersion(3), 1, false)
+        .stage_verified_bundle(&env_v3, &keyring.roots, t0)
         .unwrap();
     pipeline.record_lint_passed().unwrap();
     pipeline.record_proofs_passed().unwrap();
@@ -493,8 +517,22 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
         ]
     );
 
-    // 4. Immediate rollback publication skips canary (`MODE-170`).
-    pipeline.stage_candidate(BundleVersion(4), 1, true).unwrap();
+    // 4. Immediate rollback publication skips canary (`MODE-170`): v3's published content,
+    // re-signed as v4, publishes once lint and proofs are recorded (`CCA-038`).
+    let (rb_v4, _, _) = rollback_platform_bundle(
+        &env_v3,
+        None,
+        Some(BundleVersion(4)),
+        &keyring.roots,
+        &two_signers,
+        t0,
+    )
+    .unwrap();
+    pipeline
+        .stage_verified_bundle(&rb_v4, &keyring.roots, t0)
+        .unwrap();
+    pipeline.record_lint_passed().unwrap();
+    pipeline.record_proofs_passed().unwrap();
     let rb_pub = pipeline
         .publish(&fleet_ready, UnixMillis(NOW_MS.saturating_add(6_000)))
         .unwrap();
@@ -658,11 +696,12 @@ fn engine_hot_reload_enforces_floor_monotonicity_rollback_computes_weakened_exce
     .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    let mut loader = EngineBundleLoader::new(
+    let mut loader = EngineBundleLoader::open(
         keyring.trust_domain.clone(),
         keyring.roots.clone(),
-        VersionGuard::open(&dir.path().join("vg.json")).unwrap(),
-    );
+        &dir.path().join("vg.json"),
+    )
+    .unwrap();
     assert_eq!(
         loader.apply_envelope(&env_v1, as_of).unwrap(),
         BundleVersion(1)
@@ -704,17 +743,47 @@ fn engine_hot_reload_enforces_floor_monotonicity_rollback_computes_weakened_exce
 
     // 3. `RolloutPipeline`: `stage_verified_bundle` stages DSSE-verified bundles (`F105-4`, `AG-AUD-006`),
     // single-sample canary denial does NOT trigger false auto-rollback (`NTG-SWARM-026`),
-    // and `publish(&[], ...)` rejects an empty fleet (`NTG-SWARM-026`).
-    let mut pipeline = RolloutPipeline::new(BundleVersion(1), as_of);
+    // and `publish(&[], ...)` rejects an empty fleet (`NTG-SWARM-026`). The rollback names
+    // v1's content, so the pipeline publishes v1 first (`CCA-038`).
+    let store_ref = loader.active().unwrap().store();
+    let one_engine = [EngineNodeStatus {
+        node_id: "engine-a".to_owned(),
+        running_version: BundleVersion(1),
+        supported_annotation_semantics: 1,
+    }];
+    let mut pipeline = RolloutPipeline::new(BundleVersion(0), as_of);
+    pipeline
+        .stage_verified_bundle(&env_v1, &keyring.roots, as_of)
+        .unwrap();
+    pipeline.record_lint_passed().unwrap();
+    pipeline.record_proofs_passed().unwrap();
+    pipeline.record_scenarios_passed().unwrap();
+    pipeline
+        .run_shadow_stage(store_ref, store_ref, &[])
+        .unwrap();
+    pipeline.start_canary().unwrap();
+    let healthy = TrafficWindow {
+        total_requests: 100,
+        denials: 0,
+        policy_errors: 0,
+    };
+    assert_eq!(
+        pipeline
+            .evaluate_canary(healthy, healthy, CanaryThresholds::default())
+            .unwrap(),
+        CanaryOutcome::Passed
+    );
+    pipeline.publish(&one_engine, as_of).unwrap();
     pipeline
         .stage_verified_bundle(&rb_env, &keyring.roots, as_of)
         .unwrap();
+    pipeline.record_lint_passed().unwrap();
+    pipeline.record_proofs_passed().unwrap();
     assert_eq!(
         pipeline.publish(&[], as_of).unwrap_err(),
         RolloutError::EmptyFleet
     );
 
-    let store_ref = loader.active().unwrap().store();
     let mut normal_pipe = RolloutPipeline::new(BundleVersion(1), as_of);
     normal_pipe
         .stage_verified_bundle(&env_v2, &keyring.roots, as_of)
