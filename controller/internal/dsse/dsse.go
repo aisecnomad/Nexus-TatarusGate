@@ -15,7 +15,7 @@ const (
 	// MaxSignatures bounds the work a single envelope can demand.
 	MaxSignatures = 16
 	// MaxEncodedPayloadBytes bounds the base64 payload accepted for decoding.
-	MaxEncodedPayloadBytes = 8 << 20
+	MaxEncodedPayloadBytes = 1 << 20
 )
 
 // ErrInvalid is returned for every verification failure. Callers must treat it
@@ -127,6 +127,9 @@ func Verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners 
 			fingerprint := [ed25519.PublicKeySize]byte(pub)
 			if current, exists := signers[fingerprint]; !exists || s.KeyID < current {
 				signers[fingerprint] = s.KeyID
+			}
+			if len(signers) >= minSigners {
+				break
 			}
 		}
 	}
