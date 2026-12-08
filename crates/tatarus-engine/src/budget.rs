@@ -396,15 +396,42 @@ impl BudgetLedger {
         self.default_policy
     }
 
+    /// Ledgers of `(tenant_id, subject)` across the identity and all of its pod replicas,
+    /// found by range over the `(tenant_id, subject, pod)` key order instead of a scan of
+    /// every identity.
+    fn identity_entries<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        subject: &'a Subject,
+    ) -> impl Iterator<Item = &'a IdentityLedger> {
+        let start = BudgetKey {
+            tenant_id: tenant_id.to_owned(),
+            subject: subject.clone(),
+            pod: None,
+        };
+        self.identities
+            .range(start..)
+            .take_while(move |(k, _)| k.tenant_id == tenant_id && &k.subject == subject)
+            .map(|(_, ledger)| ledger)
+    }
+
     fn aggregate_identity_used(&self, tenant_id: &str, subject: &Subject) -> Option<u64> {
         let mut sum: u64 = 0;
-        for (k, ledger) in &self.identities {
-            if k.tenant_id == tenant_id && &k.subject == subject {
-                let entry_used = ledger.settled_units.checked_add(ledger.reserved_units)?;
-                sum = sum.checked_add(entry_used)?;
-            }
+        for ledger in self.identity_entries(tenant_id, subject) {
+            let entry_used = ledger.settled_units.checked_add(ledger.reserved_units)?;
+            sum = sum.checked_add(entry_used)?;
         }
         Some(sum)
+    }
+
+    /// Drops the ledger of `key` once it holds nothing: no settled or reserved units and
+    /// no applied reset whose watermark must keep rejecting stale events.
+    fn prune_if_idle(&mut self, key: &BudgetKey) {
+        if self.identities.get(key).is_some_and(|l| {
+            l.settled_units == 0 && l.reserved_units == 0 && l.last_reset_at.is_none()
+        }) {
+            self.identities.remove(key);
+        }
     }
 
     /// Total settled + currently reserved units for `key`.
@@ -421,6 +448,14 @@ impl BudgetLedger {
                 .get(key)
                 .map_or(0, |l| l.settled_units.saturating_add(l.reserved_units))
         }
+    }
+
+    /// Units still held by a live `reservation`, or `None` once it was settled or released.
+    #[must_use]
+    pub fn reserved_units(&self, reservation: Reservation) -> Option<u64> {
+        self.reservations
+            .get(&reservation.0)
+            .map(|active| active.reserved_units)
     }
 
     /// Calls counted so far for `(tenant_id, txn)`.
@@ -462,20 +497,15 @@ impl BudgetLedger {
 
         let agg_before = self.aggregate_identity_used(&key.tenant_id, &key.subject);
 
-        let ledger = self
-            .identities
-            .entry(key.clone())
-            .or_insert(IdentityLedger {
-                settled_units: 0,
-                reserved_units: 0,
-                window_start: now,
-                last_reset_at: None,
+        // A refused reservation must not leave an identity entry behind, so the ledger is
+        // only inserted once every check has passed.
+        let (settled_units, reserved_units, window_start) =
+            self.identities.get(key).map_or((0, 0, now), |l| {
+                (l.settled_units, l.reserved_units, l.window_start)
             });
 
         // Compute remaining seconds in the current window for Retry-After.
-        let window_end = ledger
-            .window_start
-            .plus(Duration::from_secs(u64::from(policy.window_secs)));
+        let window_end = window_start.plus(Duration::from_secs(u64::from(policy.window_secs)));
         let retry_after = if window_end.0 > now.0 {
             let rem_secs = window_end.since(now).as_secs();
             u32::try_from(rem_secs.clamp(1, u64::from(u32::MAX))).unwrap_or(1)
@@ -483,9 +513,8 @@ impl BudgetLedger {
             policy.window_secs.max(1)
         };
 
-        let Some(projected) = ledger
-            .settled_units
-            .checked_add(ledger.reserved_units)
+        let Some(projected) = settled_units
+            .checked_add(reserved_units)
             .and_then(|sum| sum.checked_add(estimated_units))
         else {
             return Err(BudgetDenyReason::IdentityBudgetExhausted {
@@ -504,6 +533,15 @@ impl BudgetLedger {
             });
         }
 
+        let ledger = self
+            .identities
+            .entry(key.clone())
+            .or_insert(IdentityLedger {
+                settled_units: 0,
+                reserved_units: 0,
+                window_start: now,
+                last_reset_at: None,
+            });
         ledger.reserved_units = ledger.reserved_units.saturating_add(estimated_units);
         self.txn_calls
             .insert(txn_key.clone(), current_calls.saturating_add(1));
@@ -530,6 +568,7 @@ impl BudgetLedger {
         if let Some(ledger) = self.identities.get_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
         }
+        self.prune_if_idle(&active.key);
         let remove_txn = if let Some(calls) = self.txn_calls.get_mut(&active.txn_key) {
             *calls = calls.saturating_sub(1);
             *calls == 0
@@ -574,6 +613,7 @@ impl BudgetLedger {
         let within_identity_cap = self
             .aggregate_identity_used(&active.key.tenant_id, &active.key.subject)
             .is_some_and(|agg| agg <= identity_policy.unit_cap);
+        self.prune_if_idle(&active.key);
         within_key_cap && within_identity_cap
     }
 
@@ -792,5 +832,105 @@ impl BudgetLedger {
         ledger.window_start = event.new_window_start;
         ledger.last_reset_at = Some(event.new_window_start);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use tatarus_core::PodUid;
+
+    const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+    fn key(tenant: &str, subject: &str, pod: Option<&str>) -> BudgetKey {
+        BudgetKey {
+            tenant_id: tenant.to_owned(),
+            subject: Subject::parse(subject).unwrap(),
+            pod: pod.map(|p| PodUid::parse(p).unwrap()),
+        }
+    }
+
+    fn txn() -> Txn {
+        Txn::parse("del-00000000-0000-4000-8000-000000000401").unwrap()
+    }
+
+    fn small_ledger() -> BudgetLedger {
+        BudgetLedger::new(BudgetPolicy {
+            unit_cap: 100,
+            txn_call_cap: 10,
+            window_secs: 60,
+        })
+    }
+
+    #[test]
+    fn refused_reserve_leaves_no_identity_entry() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        assert!(
+            ledger
+                .reserve(&k, &txn(), 101, OutageShare::CONNECTED, T0)
+                .is_err()
+        );
+        assert!(ledger.identities.is_empty());
+    }
+
+    #[test]
+    fn idle_identity_entries_are_pruned_on_release_and_settle_but_resets_are_kept() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let r = ledger
+            .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert_eq!(ledger.identities.len(), 1);
+        assert!(ledger.release(r));
+        assert!(ledger.identities.is_empty());
+
+        // Settled spend is real usage and stays.
+        let r = ledger
+            .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 10));
+        assert_eq!(ledger.identities.len(), 1);
+
+        // An entry carrying a reset watermark is never pruned.
+        let mut ledger = small_ledger();
+        ledger.identities.insert(
+            k.clone(),
+            IdentityLedger {
+                settled_units: 0,
+                reserved_units: 0,
+                window_start: T0,
+                last_reset_at: Some(T0),
+            },
+        );
+        let r = ledger
+            .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.release(r));
+        assert_eq!(ledger.identities.len(), 1);
+    }
+
+    #[test]
+    fn identity_aggregate_spans_pod_replicas_of_that_identity_only() {
+        let mut ledger = small_ledger();
+        let ident = key("tenant-a", "usr_0000000000000001", None);
+        let pod_a = key("tenant-a", "usr_0000000000000001", Some("pod-a"));
+        let pod_b = key("tenant-a", "usr_0000000000000001", Some("pod-b"));
+        let other_subject = key("tenant-a", "usr_0000000000000002", Some("pod-a"));
+        let other_tenant = key("tenant-b", "usr_0000000000000001", None);
+        for (k, units) in [
+            (&pod_a, 10),
+            (&pod_b, 20),
+            (&other_subject, 30),
+            (&other_tenant, 40),
+        ] {
+            ledger
+                .reserve(k, &txn(), units, OutageShare::CONNECTED, T0)
+                .unwrap();
+        }
+        assert_eq!(ledger.total_used(&ident), 30);
+        assert_eq!(ledger.total_used(&pod_a), 10);
+        assert_eq!(ledger.total_used(&other_tenant), 40);
     }
 }

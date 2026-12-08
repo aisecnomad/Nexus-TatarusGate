@@ -598,6 +598,27 @@ impl DecisionEngine {
         };
         let input_digest = permit.input_digest();
 
+        // An `OperationId` names one live reservation: reusing it would overwrite the open
+        // operation's mapping and orphan its reservation in the ledger (`CCA-044`).
+        if self.open_operations.contains_key(&req.operation_id) {
+            let refusal =
+                Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(req.trace_id.clone());
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: Some(input_digest),
+                    policy_eval_micros,
+                },
+            };
+        }
+
         // 4. Gate 5c: Identity-keyed multi-tenant budget & tree call cap (`RMP-053`, `LIFE-199`, `DEP-246`).
         let bkey = BudgetKey {
             tenant_id: req.tenant_id.to_owned(),
@@ -680,9 +701,7 @@ impl DecisionEngine {
     /// Gate 8 settlement of exact call usage (`MED-167`).
     pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
         let ok = self.budgets.settle(reservation, actual_units);
-        if ok {
-            self.open_operations.retain(|_, &mut r| r != reservation);
-        }
+        self.forget_dead_operations(reservation);
         ok
     }
 
@@ -692,11 +711,23 @@ impl DecisionEngine {
         self.budgets.release(reservation)
     }
 
+    /// Drops the operation mapping of `reservation` once the ledger no longer holds it,
+    /// whether it settled within the cap, settled over it, or was released. A refused
+    /// settlement leaves the reservation live, so its mapping stays.
+    fn forget_dead_operations(&mut self, reservation: Reservation) {
+        if self.budgets.reserved_units(reservation).is_none() {
+            self.open_operations.retain(|_, &mut r| r != reservation);
+        }
+    }
+
     /// Closes an allowed operation by [`OperationId`] and PEP [`Outcome`] (`AG-AUD-013`).
     ///
     /// Releases the Engine's internal budget reservation on [`Outcome::NotSent`] (e.g.,
     /// Gate 7 revocation or token-exchange failure after an Engine `Allow`) without
-    /// requiring the adapter to stash side-channel reservation handles.
+    /// requiring the adapter to stash side-channel reservation handles. A committed or
+    /// unknown outcome without usage settles the reserved estimate (fail closed). When
+    /// the ledger refuses the settlement (zero units on a non-zero reservation) the
+    /// reservation is still live, so the operation stays open and can be closed again.
     pub fn close_operation(
         &mut self,
         operation: &OperationId,
@@ -706,16 +737,20 @@ impl DecisionEngine {
         if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
             return self.open_operations.contains_key(operation);
         }
-        let Some(reservation) = self.open_operations.remove(operation) else {
+        let Some(reservation) = self.open_operations.get(operation).copied() else {
             return false;
         };
-        match outcome {
+        let ok = match outcome {
             Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
-            Outcome::Committed | Outcome::Unknown => match actual_units {
-                Some(units) => self.budgets.settle(reservation, units),
-                None => true,
-            },
-        }
+            Outcome::Committed | Outcome::Unknown => {
+                let units = actual_units
+                    .or_else(|| self.budgets.reserved_units(reservation))
+                    .unwrap_or(0);
+                self.budgets.settle(reservation, units)
+            }
+        };
+        self.forget_dead_operations(reservation);
+        ok
     }
 
     /// Checks a streaming response's cumulative usage against remaining budget (`MED-166`).
