@@ -57,6 +57,9 @@ BLOCK_USES_RE = re.compile(
 BARE_OR_MULTILINE_USES_RE = re.compile(
     r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*(?P<scalar>[|>][+-0-9]*)?\s*$"""
 )
+USES_ANY_RE = re.compile(
+    r"""^\s*(?:-\s+)?(?:![^\s]+\s+)?["']?uses["']?\s*:"""
+)
 STEP_START_RE = re.compile(r"^(\s*)-\s")
 SEQ_PREFIX_RE = re.compile(r"^(\s*-\s+)")
 JOBS_KEY_RE = re.compile(r"""^["']?jobs["']?\s*:\s*(?P<rest>.*)$""")
@@ -75,6 +78,13 @@ FORBIDDEN_TRIGGER_RE = re.compile(
     r"""["']?\b(?P<trig>pull_request_target|workflow_run)\b["']?"""
 )
 ANCHOR_OR_ALIAS_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>[&*][A-Za-z0-9_-]+)""")
+YAML_TAG_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>!(?:![A-Za-z0-9_/-]+|<[^>]+>))""")
+EXPLICIT_KEY_RE = re.compile(r"""^\s*(?:-\s+)?\?(?:\s|$)""")
+WITH_KEY_RE = re.compile(r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?with["']?\s*:\s*(?P<rest>.*)$""")
+PERSIST_CRED_FALSE_RE = re.compile(
+    r"""^\s*["']?persist-credentials["']?\s*:\s*["']?false["']?\s*$""",
+    re.IGNORECASE,
+)
 BLOCK_SCALAR_START_RE = re.compile(r":\s*[|>][+-0-9]*\s*$")
 
 # Explicit least-privilege allowlist for job-level write scopes.
@@ -700,6 +710,44 @@ def _step_has_persist_credentials_false(entries: list[tuple[str, Any, int]]) -> 
     return False
 
 
+def _block_step_has_persist_credentials_false(step_lines: list[str]) -> bool:
+    """Return True only when `persist-credentials: false` is set under a step's `with:` mapping."""
+    i = 0
+    total = len(step_lines)
+    while i < total:
+        line = step_lines[i]
+        wm = WITH_KEY_RE.match(line)
+        if not wm:
+            i += 1
+            continue
+        with_indent = len(wm.group("indent")) + (len(wm.group("dash")) if wm.group("dash") else 0)
+        rest = wm.group("rest").strip()
+        if rest.startswith("{"):
+            try:
+                chars = [(ch, 1) for ch in rest]
+                parsed, _ = FlowParser(chars).parse()
+            except FlowParseError:
+                parsed = None
+            if isinstance(parsed, tuple) and parsed[0] == "map":
+                for wk, wv, _ in parsed[1]:
+                    if wk == "persist-credentials" and isinstance(wv, str) and wv.lower() == "false":
+                        return True
+        j = i + 1
+        while j < total:
+            sub = step_lines[j]
+            if not sub.strip():
+                j += 1
+                continue
+            sub_indent = len(sub) - len(sub.lstrip(" "))
+            if sub_indent <= with_indent:
+                break
+            if PERSIST_CRED_FALSE_RE.match(sub):
+                return True
+            j += 1
+        i = j
+    return False
+
+
 def validate_flow_triggers(
     path: Path, node: Any, fallback_line: int, errors: list[str]
 ) -> None:
@@ -1009,8 +1057,8 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
 
     check_permissions(path, lines, decoded_lines, is_yaml, errors)
 
-    # Reject YAML anchors/aliases across every non-`run:` YAML line BEFORE the flow-skipping
-    # loop so multiline flow collections (`env: {\n A: &a ...\n}`) cannot skip anchor checks.
+    # Reject YAML anchors/aliases, explicit tags (`!!str`, `!<...>`), and explicit `?`
+    # complex mapping keys across every non-`run:` YAML line BEFORE the flow-skipping loop.
     for scan_idx, scan_code in enumerate(decoded_lines):
         if not is_yaml[scan_idx] or not scan_code.strip():
             continue
@@ -1020,6 +1068,14 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
         for am in ANCHOR_OR_ALIAS_RE.finditer(masked_scan):
             errors.append(
                 f"{path}:{scan_idx + 1}: YAML anchor or alias `{am.group('tok')}` is forbidden"
+            )
+        for tm in YAML_TAG_RE.finditer(masked_scan):
+            errors.append(
+                f"{path}:{scan_idx + 1}: YAML tag `{tm.group('tok')}` is forbidden"
+            )
+        if EXPLICIT_KEY_RE.match(masked_scan):
+            errors.append(
+                f"{path}:{scan_idx + 1}: explicit YAML complex mapping key `?` is forbidden"
             )
 
     in_on = False
@@ -1163,13 +1219,14 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                                 preceding.append(prev_code)
                             break
                         preceding.append(prev_code)
-                if not any(
-                    re.search(r"""["']?persist-credentials["']?\s*:\s*false\b""", l)
-                    for l in block + preceding
-                ):
+                if not _block_step_has_persist_credentials_false(list(reversed(preceding)) + block):
                     errors.append(
                         f"{path}:{number}: actions/checkout without `persist-credentials: false`"
                     )
+        elif not is_run_line and USES_ANY_RE.match(code):
+            errors.append(
+                f"{path}:{number}: malformed or tagged `uses:` entry `{code.strip()}` is forbidden"
+            )
         idx += 1
 
     return errors, warnings

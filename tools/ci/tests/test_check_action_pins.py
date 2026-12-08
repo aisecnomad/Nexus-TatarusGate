@@ -365,6 +365,43 @@ class CheckActionPins(unittest.TestCase):
         self.assertTrue(any("anchor or alias `&a`" in e for e in errors), errors)
         self.assertTrue(any("anchor or alias `*a`" in e for e in errors), errors)
 
+    def test_tagged_or_trailing_token_uses_entries_fail_closed(self):
+        for body in (
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: !!str actions/checkout@main\n",
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@main extra\n",
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - !!str uses: actions/checkout@main\n",
+        ):
+            with self.subTest(body=body):
+                errors, _ = self.check(body)
+                self.assertTrue(
+                    any("malformed or tagged `uses:`" in e for e in errors),
+                    errors,
+                )
+
+    def test_explicit_complex_mapping_key_is_rejected(self):
+        body = (
+            "? on\n"
+            ": pull_request_target\n"
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("complex mapping key `?`" in e for e in errors), errors)
+
+    def test_step_name_containing_persist_credentials_false_does_not_satisfy_checkout(self):
+        body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps:\n"
+            '      - name: "persist-credentials: false"\n'
+            f"        uses: actions/checkout@{SHA} # v7.0.1\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
