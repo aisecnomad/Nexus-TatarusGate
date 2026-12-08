@@ -212,7 +212,66 @@ class CheckActionPins(unittest.TestCase):
             errors, _ = self.check(body)
             self.assertTrue(any("multiline or empty `uses:` is forbidden" in e for e in errors), errors)
 
+    def test_flow_mapped_job_permissions_unpinned_uses_and_checkout_are_caught(self):
+        body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  evil: {runs-on: ubuntu-latest, permissions: {contents: write, id-token: write}, "
+            "steps: [{uses: actions/checkout@main}]}\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("unallowlisted write permission `contents: write` in job `evil`" in e for e in errors), errors)
+        self.assertTrue(any("unallowlisted write permission `id-token: write` in job `evil`" in e for e in errors), errors)
+        self.assertTrue(any("not a 40-hex commit SHA" in e for e in errors), errors)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_flow_mapped_step_sibling_cannot_satisfy_checkout_persist_credentials(self):
+        body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: [\n"
+            f"      {{ uses: actions/setup-go@{SHA}, with: {{ persist-credentials: false }} }},\n"
+            f"      {{ uses: actions/checkout@{SHA} }}\n"
+            "    ]\n"
+        )
+        errors, _ = self.check(body)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("actions/checkout without `persist-credentials: false`", errors[0])
+
+    def test_escaped_double_quoted_keys_and_scalars_are_rejected(self):
+        body = (
+            "permissions: {}\n"
+            '"on":\n'
+            '  "pull_request_\\x74arget": {}\n'
+            "jobs:\n"
+            "  a:\n"
+            "    steps:\n"
+            '      - "\\x75ses": actions/checkout@main\n'
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("escaped double-quoted YAML mapping key" in e and "\\x74arget" in e for e in errors), errors)
+        self.assertTrue(any("escaped double-quoted YAML mapping key" in e and "\\x75ses" in e for e in errors), errors)
+        self.assertTrue(any("pull_request_target" in e for e in errors), errors)
+        self.assertTrue(any("not a 40-hex commit SHA" in e for e in errors), errors)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_yaml_anchors_and_aliases_are_rejected(self):
+        body = (
+            "permissions: {}\n"
+            "env:\n"
+            "  T: &t pull_request_target\n"
+            "on: *t\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("anchor or alias `&t`" in e for e in errors), errors)
+        self.assertTrue(any("anchor or alias `*t`" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
