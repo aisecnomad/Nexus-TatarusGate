@@ -43,6 +43,11 @@ use tatarus_trust::{
 };
 use tempfile::TempDir;
 
+/// The Receipt WAL's side of a test: the fixture the other test binaries reach through
+/// `support`.
+#[path = "support/wal.rs"]
+mod wal;
+
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const DOMAIN: &str = "prod.tatarus.internal";
 /// The end of the edge session every root in this file is minted under: later than any `now` used.
@@ -246,6 +251,7 @@ impl Phase1World {
             image_digest: sha256(b"specialist-image-v1"),
             state_isolation: Some(StateIsolation::SingleUser),
             max_hops: Some(2),
+            supported_scopes: BTreeSet::from([delegate_scope.clone()]),
             allowed_targets: BTreeMap::from([
                 (
                     BackendName::parse("payments-mcp").unwrap(),
@@ -266,6 +272,7 @@ impl Phase1World {
             image_digest: sha256(b"sub-specialist-image-v1"),
             state_isolation: Some(StateIsolation::PerTxnPod),
             max_hops: Some(2),
+            supported_scopes: BTreeSet::from([delegate_scope.clone()]),
             allowed_targets: BTreeMap::from([(
                 BackendName::parse("ledger-mcp").unwrap(),
                 BTreeSet::from([ledger_read.clone()]),
@@ -280,6 +287,8 @@ impl Phase1World {
             image_digest: sha256(b"planner-image-v1"),
             state_isolation: Some(StateIsolation::PerTxnPod),
             max_hops: Some(2),
+            // Nothing in the file calls the planner.
+            supported_scopes: BTreeSet::new(),
             allowed_targets: BTreeMap::from([
                 (
                     BackendName::parse("specialist-agent").unwrap(),
@@ -559,6 +568,7 @@ fn registration_spoofing() {
         image_digest: sha256(b"evil-image"),
         state_isolation: Some(StateIsolation::PerRequest),
         max_hops: Some(1),
+        supported_scopes: BTreeSet::new(),
         allowed_targets: BTreeMap::new(),
     };
     assert_eq!(
@@ -761,6 +771,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         image_digest: sha256(b"support-agent-v1"),
         state_isolation: Some(StateIsolation::PerRequest),
         max_hops: Some(2),
+        supported_scopes: BTreeSet::new(),
         allowed_targets: BTreeMap::from([
             (
                 BackendName::parse("support-mcp").unwrap(),
@@ -2356,6 +2367,27 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
     ));
 }
 
+/// Gives `svc` the dispatch intent whose compared fields are `intent`'s, the only way the
+/// service takes one: written at [`T0`], signed by the engine's node audit key, and kept by
+/// a Receipt WAL reader (`CC-SWARM-036`).
+fn register_attested(world: &Phase1World, svc: &mut TokenService, intent: &tatarus_token::Intent) {
+    let statement = tatarus_wal::statement::DispatchIntent {
+        operation_id: intent.operation.clone(),
+        txn: intent.txn.clone(),
+        sub: intent.sub.clone(),
+        actor: intent.actor.clone(),
+        target: intent.target.clone(),
+        request_digest: intent.request,
+        high_impact: intent.high_impact,
+        call_deadline: intent.call_deadline,
+        ..wal::intent(&wal::engine(), 0, T0)
+    };
+    assert_eq!(
+        svc.register_durable_intent(&wal::attested_intent(world, statement), T0),
+        Ok(tatarus_token_service::IntentRegistration::Stored)
+    );
+}
+
 // ============================================================================
 // F118-1: an operation-bound exchange binds the durable dispatch intent.
 // Without a registered intent the exchange is refused; a mismatched intent
@@ -2410,7 +2442,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                     &spec_pod,
                 )),
                 target_backend: BackendName::parse("payments-mcp").unwrap(),
-                target_tool: None,
+                target_tool: Some(ToolName::parse("refund.create").unwrap()),
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: Some((op.clone(), digest)),
             },
@@ -2427,17 +2459,28 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
     ));
 
     // 2. A matching durable intent lets the exchange mint.
-    svc.register_durable_intent(Intent {
-        operation: op.clone(),
-        txn: root.claims.txn.clone(),
-        sub: root.claims.sub.clone(),
-        actor: spiffe("finance", "specialist-agent"),
-        target: target_uri.clone(),
-        request: digest,
-        high_impact: true,
-        call_deadline: T0.plus(Duration::from_secs(3_600)),
-    });
-    assert!(exchange(&world, &mut svc, &root.compact_jws).is_ok());
+    register_attested(
+        &world,
+        &mut svc,
+        &Intent {
+            operation: op.clone(),
+            txn: root.claims.txn.clone(),
+            sub: root.claims.sub.clone(),
+            actor: spiffe("finance", "specialist-agent"),
+            target: target_uri.clone(),
+            request: digest,
+            high_impact: true,
+            call_deadline: T0.plus(Duration::from_secs(3_600)),
+        },
+    );
+    let minted = exchange(&world, &mut svc, &root.compact_jws).unwrap();
+    assert_eq!(minted.mint_record.operation_id, Some(op.clone()));
+    assert_eq!(minted.mint_record.request_digest, Some(digest));
+    // The intent is for one call: the operation has its token, and gets no second one.
+    assert_eq!(
+        exchange(&world, &mut svc, &root.compact_jws).err(),
+        Some(MintError::OperationAlreadyMinted(op.clone()))
+    );
 
     // 3. An intent bound to a different request digest is refused.
     let world2 = Phase1World::new();
@@ -2467,16 +2510,20 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             T0,
         )
         .unwrap();
-    svc2.register_durable_intent(Intent {
-        operation: op.clone(),
-        txn: root2.claims.txn.clone(),
-        sub: root2.claims.sub.clone(),
-        actor: spiffe("finance", "specialist-agent"),
-        target: target_uri,
-        request: sha256(b"a different request"),
-        high_impact: true,
-        call_deadline: T0.plus(Duration::from_secs(3_600)),
-    });
+    register_attested(
+        &world2,
+        &mut svc2,
+        &Intent {
+            operation: op.clone(),
+            txn: root2.claims.txn.clone(),
+            sub: root2.claims.sub.clone(),
+            actor: spiffe("finance", "specialist-agent"),
+            target: target_uri,
+            request: sha256(b"a different request"),
+            high_impact: true,
+            call_deadline: T0.plus(Duration::from_secs(3_600)),
+        },
+    );
     assert!(matches!(
         exchange(&world2, &mut svc2, &root2.compact_jws),
         Err(MintError::CoreMint(CoreMintError::IntentMismatch(
@@ -2604,7 +2651,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             call_deadline: T0.plus(Duration::from_secs(3_600)),
         };
         mutate(&mut intent);
-        svc.register_durable_intent(intent);
+        register_attested(&world, &mut svc, &intent);
 
         let err = svc
             .exchange(
@@ -2616,7 +2663,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                         &spec_pod,
                     )),
                     target_backend: BackendName::parse("payments-mcp").unwrap(),
-                    target_tool: None,
+                    target_tool: Some(ToolName::parse("refund.create").unwrap()),
                     requested_scopes: BTreeSet::from(
                         [ScopeName::parse("payments:refund").unwrap()],
                     ),
