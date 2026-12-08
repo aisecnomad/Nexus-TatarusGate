@@ -104,7 +104,7 @@ async fn high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_
 
     let recorded = rig.recorder.dispatch(fwd, facts()).await.unwrap();
     let (payload, open) = recorded.into_parts();
-    let intent_digest = open.intent().expect("intent durable").digest;
+    let intent_digest = open.intent().expect("intent durable").digest();
     assert_eq!(open.operation(), &operation());
 
     // Simulate transmitting the payload to the backend only after Recorded is obtained.
@@ -186,7 +186,7 @@ async fn high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_
     let mut records = rig.replicas.verified(&rig.pki.roots);
     records.push(mint_for_high_impact(&rig));
     records.push(approval_for_high_impact(&rig));
-    let all = tatarus_wal::reconcile::VerifiedRecords::from_verified(records);
+    let all = common::sort(records);
     let receipts = ReceiptSummary::new([operation()]);
     let later = NOW.plus(HOUR);
     let findings = reconcile(
@@ -279,7 +279,7 @@ async fn wal_quorum_shortfall_refuses_dispatch_and_close_record_clears_minority_
     // Once WAL quorum recovers, retrying the close record closes the minority intent cleanly.
     rig.replicas.set_all(Mode::Ack);
     let durable = rig.recorder.retry(&close).await.expect("close succeeds");
-    assert!(durable.acks.len() >= 2);
+    assert!(durable.acks().len() >= 2);
 
     let sorted_after = rig.replicas.sorted(&rig.pki.roots);
     let findings = reconcile(
@@ -523,7 +523,7 @@ async fn outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_
     // Before retry: reconciliation flags IntentWithoutOutcome after call_deadline + 5 min.
     let mut records = rig.replicas.verified(&rig.pki.roots);
     records.push(mint_for_high_impact(&rig));
-    let before = tatarus_wal::reconcile::VerifiedRecords::from_verified(records);
+    let before = common::sort(records);
     let findings_before = reconcile(
         &before.intents,
         &before.outcomes,
@@ -558,14 +558,14 @@ async fn outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_
     rig.replicas.set_all(Mode::Ack);
     let d1 = rig.recorder.retry(&pending).await.unwrap();
     let d2 = rig.recorder.retry(&pending).await.unwrap();
-    assert_eq!(d1.digest, d2.digest);
-    assert_eq!(rig.replicas.holders(&d1.digest), 3);
+    assert_eq!(d1.digest(), d2.digest());
+    assert_eq!(rig.replicas.holders(&d1.digest()), 3);
 
     // Reconciliation now reports zero findings.
     let mut records_after = rig.replicas.verified(&rig.pki.roots);
     records_after.push(mint_for_high_impact(&rig));
     records_after.push(approval_for_high_impact(&rig));
-    let after = tatarus_wal::reconcile::VerifiedRecords::from_verified(records_after);
+    let after = common::sort(records_after);
     let findings_after = reconcile(
         &after.intents,
         &after.outcomes,

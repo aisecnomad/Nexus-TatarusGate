@@ -39,8 +39,8 @@ use tatarus_wal::client::{BoxFuture, ReplicaSpec};
 use tatarus_wal::reconcile::VerifiedRecords;
 use tatarus_wal::statement::BundleVersions;
 use tatarus_wal::{
-    NodeSigner, ReplicaAck, Replication, Transport, TransportError, VerifiedRecord, WalClient,
-    WalRecord,
+    NodeSigner, ReplicaAck, Replication, StatementKind, Transport, TransportError, VerifiedRecord,
+    WalAccess, WalClient, WalRecord,
 };
 use tempfile::TempDir;
 use tokio::time::Instant;
@@ -64,6 +64,31 @@ pub fn engine() -> SpiffeId {
 
 pub fn token_service() -> SpiffeId {
     spiffe("tatarus-system", "token-service")
+}
+
+/// Which workload may write which kind of statement: what the replicas are
+/// configured with, and what a reader holds each record's signer to.
+pub fn writers() -> WalAccess {
+    WalAccess::new()
+        .allow_writer(
+            engine(),
+            [
+                StatementKind::DispatchIntent,
+                StatementKind::DispatchOutcome,
+            ],
+        )
+        .allow_writer(
+            token_service(),
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        )
+}
+
+/// Sorts verified records as a reader does. Every record in these tests is
+/// one its writer may write.
+pub fn sort(records: impl IntoIterator<Item = VerifiedRecord>) -> VerifiedRecords {
+    let (sorted, refused) = VerifiedRecords::from_verified(records, &writers());
+    assert!(refused.is_empty(), "a writer has no grant: {refused:?}");
+    sorted
 }
 
 // ---- The authority ------------------------------------------------------------
@@ -301,7 +326,7 @@ impl Replicas {
     }
 
     pub fn sorted(&self, roots: &TrustRoots) -> VerifiedRecords {
-        VerifiedRecords::from_verified(self.verified(roots))
+        sort(self.verified(roots))
     }
 
     pub fn client(self: &Arc<Self>, quorum: usize, deadline: Duration) -> WalClient {

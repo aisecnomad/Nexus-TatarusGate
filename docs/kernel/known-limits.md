@@ -61,7 +61,6 @@ development CA signs any pod UID, so the cap is not a security control there.
 
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |
-| W1 | Low | `reconcile` reports nothing for contradictory outcomes, and accepts a "resolution" outcome when nothing was unknown. | None. | Add the two findings. |
 | W2 | Low | `call_deadline` on an intent is unbounded. `NodeSigner::sign` does not apply the 60 s skew check that the replica applies, and a writer whose clock is more than 60 s off is refused with the same reason as a malformed request. | Keep node clocks synchronised. | Bound the deadline; add a distinct reason. |
 | W3 | Low | Whether a Mint is high-impact depends on the `approval_h` field the writer sets. | The Token Service must set it. | Derive it from the token. |
 | W4 | Low | There is no revocation lookup for a node chain on the write path. | None. | Check the revocation set in `verify_with_chain`. |
