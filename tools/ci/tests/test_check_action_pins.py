@@ -28,8 +28,8 @@ class CheckActionPins(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def check(self, body: str):
-        path = write_workflow(self.root, body)
+    def check(self, body: str, name: str = "ci.yml"):
+        path = write_workflow(self.root, body, name=name)
         return cap.check_file(path)
 
     def test_clean_workflow_passes(self):
@@ -269,6 +269,101 @@ class CheckActionPins(unittest.TestCase):
         errors, _ = self.check(body)
         self.assertTrue(any("anchor or alias `&t`" in e for e in errors), errors)
         self.assertTrue(any("anchor or alias `*t`" in e for e in errors), errors)
+
+    def test_multiline_flow_job_and_top_level_permissions_are_enforced(self):
+        unallowlisted_job = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  evil:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions: {\n"
+            "      contents: write,\n"
+            "      id-token: write\n"
+            "    }\n"
+            "    steps: []\n"
+        )
+        errors, _ = self.check(unallowlisted_job)
+        self.assertTrue(
+            any("unallowlisted write permission `contents: write` in job `evil`" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("unallowlisted write permission `id-token: write` in job `evil`" in e for e in errors),
+            errors,
+        )
+
+        # Allowlisted job in slsa-provenance.yml using multiline flow permissions passes.
+        allowlisted_job = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  provenance:\n"
+            "    permissions: {\n"
+            "      contents: write,\n"
+            "      id-token: write\n"
+            "    }\n"
+            "    steps: []\n"
+        )
+        errors_allowed, _ = self.check(allowlisted_job, name="slsa-provenance.yml")
+        self.assertEqual(errors_allowed, [])
+
+        # Top-level multiline flow write permission is still refused.
+        top_level = (
+            "permissions: {\n"
+            "  contents: write\n"
+            "}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors_top, _ = self.check(top_level)
+        self.assertTrue(
+            any("unallowlisted write permission `contents: write` in top-level" in e for e in errors_top),
+            errors_top,
+        )
+
+    def test_duplicate_permission_keys_cannot_mask_write_scope(self):
+        flow_dup = (
+            "permissions: { contents: write, contents: read }\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors_flow, _ = self.check(flow_dup)
+        self.assertTrue(
+            any("unallowlisted write permission `contents: write` in top-level" in e for e in errors_flow),
+            errors_flow,
+        )
+        self.assertTrue(any("duplicate permission scope `contents`" in e for e in errors_flow), errors_flow)
+
+        block_dup = (
+            "permissions:\n"
+            "  contents: write\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors_block, _ = self.check(block_dup)
+        self.assertTrue(
+            any("unallowlisted write permission `contents: write` in top-level" in e for e in errors_block),
+            errors_block,
+        )
+        self.assertTrue(any("duplicate permission scope `contents`" in e for e in errors_block), errors_block)
+
+    def test_anchors_and_aliases_inside_multiline_flow_collections_are_rejected(self):
+        body = (
+            "permissions: {}\n"
+            "env: {\n"
+            "  A: &a pull_request_target,\n"
+            "  B: *a\n"
+            "}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("anchor or alias `&a`" in e for e in errors), errors)
+        self.assertTrue(any("anchor or alias `*a`" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

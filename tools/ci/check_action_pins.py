@@ -76,7 +76,6 @@ FORBIDDEN_TRIGGER_RE = re.compile(
 )
 ANCHOR_OR_ALIAS_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>[&*][A-Za-z0-9_-]+)""")
 BLOCK_SCALAR_START_RE = re.compile(r":\s*[|>][+-0-9]*\s*$")
-ESCAPED_DQ_KEY_RE = re.compile(r"""^(?:[^"'\\]|\\.)*$""")
 
 # Explicit least-privilege allowlist for job-level write scopes.
 # Top-level permissions may never contain write scopes.
@@ -648,7 +647,6 @@ def validate_flow_permissions(
     current_job: str | None,
     errors: list[str],
 ) -> None:
-    scopes: dict[str, str] = {}
     if isinstance(perm_val, str):
         stripped = perm_val.strip("\"'")
         if stripped == "write-all":
@@ -665,27 +663,31 @@ def validate_flow_permissions(
             f"{path}:{line_no}: unrecognized `permissions:` specification `{perm_val}`"
         )
         return
-    for scope, level_val, entry_line in perm_val[1]:
-        if not isinstance(level_val, str):
-            errors.append(
-                f"{path}:{entry_line}: invalid permission level `{scope}: {level_val}`"
-            )
-            continue
-        scopes[scope] = level_val
     allowed_writes = (
         set()
         if is_top
         else ALLOWED_WRITE_SCOPES.get((path.name, current_job or ""), set())
     )
-    for scope, level in scopes.items():
-        if level not in {"read", "write", "none"}:
+    seen_scopes: set[str] = set()
+    for scope, level_val, entry_line in perm_val[1]:
+        if scope in seen_scopes:
             errors.append(
-                f"{path}:{line_no}: invalid permission level `{scope}: {level}`"
+                f"{path}:{entry_line}: duplicate permission scope `{scope}` is forbidden"
             )
-        elif level == "write" and scope not in allowed_writes:
+        seen_scopes.add(scope)
+        if not isinstance(level_val, str):
+            errors.append(
+                f"{path}:{entry_line}: invalid permission level `{scope}: {level_val}`"
+            )
+            continue
+        if level_val not in {"read", "write", "none"}:
+            errors.append(
+                f"{path}:{entry_line}: invalid permission level `{scope}: {level_val}`"
+            )
+        elif level_val == "write" and scope not in allowed_writes:
             where_scope = "top-level" if is_top else f"job `{current_job}`"
             errors.append(
-                f"{path}:{line_no}: unallowlisted write permission `{scope}: write` in {where_scope}"
+                f"{path}:{entry_line}: unallowlisted write permission `{scope}: write` in {where_scope}"
             )
 
 
@@ -886,10 +888,12 @@ def check_permissions(
 
             val = pm_key.group("val").strip()
             perm_indent = line_indent
-            scopes: dict[str, str] = {}
+            entries: list[tuple[str, str, int]] = []
             if val:
-                if val.startswith("{") and not val.endswith("}"):
-                    # Multiline flow permissions block is validated cleanly by the flow pass.
+                if val.startswith("{"):
+                    # Both single-line and multiline flow permissions mappings are validated
+                    # by FlowParser + validate_flow_permissions in check_file (preserving
+                    # duplicate-key detection and quoted-key handling without duplicate errors).
                     idx += 1
                     continue
                 parsed = parse_inline_permissions(val)
@@ -898,7 +902,8 @@ def check_permissions(
                         f"{path}:{line_no}: permissive `permissions: write-all` is forbidden"
                     )
                 elif isinstance(parsed, dict):
-                    scopes = parsed
+                    for scope, level in parsed.items():
+                        entries.append((scope, level, line_no))
                 elif parsed is None:
                     errors.append(
                         f"{path}:{line_no}: unrecognized `permissions:` specification `{val}`"
@@ -919,7 +924,7 @@ def check_permissions(
                         break
                     pm = PERM_ENTRY_RE.match(sub_code)
                     if pm:
-                        scopes[pm.group("scope")] = pm.group("level")
+                        entries.append((pm.group("scope"), pm.group("level"), j + 1))
                     else:
                         errors.append(
                             f"{path}:{j + 1}: unrecognized permission entry `{sub_code.strip()}`"
@@ -932,15 +937,21 @@ def check_permissions(
                 if is_top
                 else ALLOWED_WRITE_SCOPES.get((path.name, current_job or ""), set())
             )
-            for scope, level in scopes.items():
+            seen_scopes: set[str] = set()
+            for scope, level, entry_line in entries:
+                if scope in seen_scopes:
+                    errors.append(
+                        f"{path}:{entry_line}: duplicate permission scope `{scope}` is forbidden"
+                    )
+                seen_scopes.add(scope)
                 if level not in {"read", "write", "none"}:
                     errors.append(
-                        f"{path}:{line_no}: invalid permission level `{scope}: {level}`"
+                        f"{path}:{entry_line}: invalid permission level `{scope}: {level}`"
                     )
                 elif level == "write" and scope not in allowed_writes:
                     where_scope = "top-level" if is_top else f"job `{current_job}`"
                     errors.append(
-                        f"{path}:{line_no}: unallowlisted write permission `{scope}: write` in {where_scope}"
+                        f"{path}:{entry_line}: unallowlisted write permission `{scope}: write` in {where_scope}"
                     )
         idx += 1
 
@@ -998,6 +1009,19 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
 
     check_permissions(path, lines, decoded_lines, is_yaml, errors)
 
+    # Reject YAML anchors/aliases across every non-`run:` YAML line BEFORE the flow-skipping
+    # loop so multiline flow collections (`env: {\n A: &a ...\n}`) cannot skip anchor checks.
+    for scan_idx, scan_code in enumerate(decoded_lines):
+        if not is_yaml[scan_idx] or not scan_code.strip():
+            continue
+        if RUN_KEY_RE.match(scan_code) is not None:
+            continue
+        masked_scan = mask_quoted_and_expressions(scan_code)
+        for am in ANCHOR_OR_ALIAS_RE.finditer(masked_scan):
+            errors.append(
+                f"{path}:{scan_idx + 1}: YAML anchor or alias `{am.group('tok')}` is forbidden"
+            )
+
     in_on = False
     in_jobs = False
     job_indent: int | None = None
@@ -1019,14 +1043,6 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
 
         line_indent = len(line) - len(line.lstrip(" "))
         is_run_line = RUN_KEY_RE.match(code) is not None
-
-        if not is_run_line:
-            masked = mask_quoted_and_expressions(code)
-            am = ANCHOR_OR_ALIAS_RE.search(masked)
-            if am:
-                errors.append(
-                    f"{path}:{number}: YAML anchor or alias `{am.group('tok')}` is forbidden"
-                )
 
         if line_indent == 0 and JOBS_KEY_RE.match(code):
             in_jobs = True
@@ -1075,6 +1091,7 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                         parsed_flow, start_line = FlowParser(flow_chars).parse()
                         flow_ctx = "other"
                         flow_job = current_job
+                        flow_is_top = False
                         if is_on_header or in_on:
                             flow_ctx = "on"
                         elif line_indent == 0 and JOBS_KEY_RE.match(code):
@@ -1082,13 +1099,16 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                         elif in_jobs and job_indent == line_indent and MAPPING_KEY_RE.match(code):
                             flow_ctx = "job"
                             flow_job = current_job
-                        elif line_indent == 0 and PERM_KEY_RE.match(code):
+                        elif PERM_KEY_RE.match(code):
                             flow_ctx = "permissions"
+                            flow_is_top = not in_jobs and line_indent == 0
+                            if flow_is_top:
+                                flow_job = None
                         elif isinstance(parsed_flow, tuple) and parsed_flow[0] == "map":
                             flow_ctx = "step"
                         if flow_ctx == "permissions":
                             validate_flow_permissions(
-                                path, start_line, parsed_flow, True, None, errors
+                                path, start_line, parsed_flow, flow_is_top, flow_job, errors
                             )
                         else:
                             validate_flow_ast(
