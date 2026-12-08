@@ -130,12 +130,27 @@
 //! A declared name is one that `properties` or `required` gives. The key is as
 //! coarse as Go's folding, which a test checks against every simple-fold
 //! orbit that Go knows, and coarser where other readers fold (`ß`, the
-//! ligatures, `ı`), so a refusal can be a false alarm and never a miss.
+//! ligatures, `ı`, and `İ`, which Java's `equalsIgnoreCase` takes for `i`), so
+//! a refusal can be a false alarm and never a miss.
+//!
+//! The refusal does not wait for the verdict of the subschema that declares
+//! the name. It is recorded under `not`, `anyOf` and `oneOf`, in a branch that
+//! is not taken, and before `type`, `enum`, `const` and the bounds on the
+//! members can end the evaluation of that subschema. A verdict would not do:
+//! under `not`, a subschema that fails makes the instance pass, and
+//! `{"not": {"required": ["force"]}}` fails for `{"Force": true}` because
+//! `Force` is not `force`, so the instance would be accepted while a reader
+//! that ignores case binds the member as `force`, which the schema forbids.
+//! The cost is that a variant is refused where the branch that declares the
+//! name is not taken, and once for each subschema that declares it, up to the
+//! error limit.
 //!
 //! Not covered: a member that no `properties` or `required` entry names, which
-//! policy cannot read either way, and a reader that equates names by something
+//! policy cannot read either way, a name inside a `const` or `enum` value,
+//! which is compared exactly (`{"not": {"const": {"force": true}}}` lets
+//! `{"Force": true}` through), and a reader that equates names by something
 //! other than case (Unicode normalisation, or ignoring `_` and `-`). The
-//! structural answer to both is a closed object (`additionalProperties:
+//! structural answer to all three is a closed object (`additionalProperties:
 //! false`) wherever policy reads properties. ADR 0014 and `known-limits.md`
 //! (S7) record the choice, which is the Registry's.
 //!

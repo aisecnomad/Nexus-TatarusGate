@@ -26,7 +26,21 @@
 //! an attribute has when it is present are not known either, so
 //! `(has a && a > 5) || context.boundary` is not guaranteed inert: it matches
 //! when `boundary` is true, although a request without `a` and without
-//! `boundary` is not stopped by it.
+//! `boundary` is not stopped by it. That rule is the business of the second
+//! analysis below, and it is refused there.
+//!
+//! The second analysis asks another question: can a restricting rule match
+//! less when an attribute is left out than when it is there? Whoever composes a
+//! call chooses which optional arguments it carries, so a rule that can is a
+//! way past itself. This one is structural and needs neither the combinations
+//! nor a solver. It reads a condition from the bottom and keeps three facts
+//! about it: whether it holds a `has` test at all, whether a true condition
+//! stays true when an attribute is left out, and whether a false one stays
+//! false. It accepts the forms it can show by cases, which are listed at
+//! [`shape`], and treats every other form that holds a `has` test as one it
+//! cannot show. The cost is that some rules that are correct are refused, such
+//! as `(has a && c) || !(has a)`: they are written as
+//! `if has a then c else true`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -269,7 +283,7 @@ impl<'a> Conditions<'a> {
     /// The paths that a `has` test names anywhere in the conditions. An
     /// extended test `x has a.b.c` names `x.a`, `x.a.b` and `x.a.b.c`,
     /// because it is false when any of them is missing.
-    fn tested_paths(&self) -> Result<BTreeSet<Path>, Fault> {
+    pub(crate) fn tested_paths(&self) -> Result<BTreeSet<Path>, Fault> {
         let mut paths = BTreeSet::new();
         // The stack is explicit so that nesting depth costs heap and not call
         // stack. It visits every JSON value, so an operator this code has
@@ -348,6 +362,47 @@ impl<'a> Conditions<'a> {
         // does then is not a question about missing values.
         let nothing_missing = Mask::of(|combination| combination == 0);
         Ok(!inert.without(&nothing_missing).is_empty())
+    }
+
+    /// Whether the rule can fail to match a request that leaves out an
+    /// attribute it tests with `has`, although the same request with the
+    /// attribute would match.
+    ///
+    /// This looks at the shape of the rule and not at what it means. A `when`
+    /// body passes if leaving an attribute out can never turn it from true to
+    /// false, and an `unless` body if leaving one out can never turn it from
+    /// false to true. [`shape`] lists the forms that give that guarantee: a
+    /// `has` test counts only as the condition of an `if` whose `else` is the
+    /// literal `true` (`false` in an `unless` body), and everything else a
+    /// body is made of is a condition with no `has` test in it, or `&&`, `||`
+    /// or `!` over such parts. That holds whatever the other facts of the
+    /// request are, which the check of
+    /// [`inert_when_tested_attributes_are_missing`](Self::inert_when_tested_attributes_are_missing)
+    /// cannot say: it refuses only a rule that is certainly inert, and
+    /// `(has a && a > 5) || context.boundary` is not.
+    ///
+    /// The cost is that a correct rule outside those forms is refused too,
+    /// for example `(has a && a > 5) || !(has a)`. Telling that it is correct
+    /// takes a solver, and the one form the specification prescribes passes.
+    pub(crate) fn can_match_less_when_an_attribute_is_missing(&self) -> Result<bool, Fault> {
+        // Every body is read, so that a body the analysis cannot finish is a
+        // fault whatever the bodies before it were.
+        let mut closed = true;
+        for body in &self.when {
+            closed &= shape(body, 0)?.stays_true;
+        }
+        for body in &self.unless {
+            closed &= shape(body, 0)?.stays_false;
+        }
+        Ok(!closed)
+    }
+
+    /// Whether a request can slip past the rule by leaving an attribute out:
+    /// the rule is certainly inert for some set of missing attributes, or it
+    /// is not written in a form that rules the possibility out.
+    pub(crate) fn fails_open_on_a_missing_value(&self) -> Result<bool, Fault> {
+        Ok(self.inert_when_tested_attributes_are_missing()?
+            || self.can_match_less_when_an_attribute_is_missing()?)
     }
 
     /// Whether the conditions hold for every request, as far as constant
@@ -1045,6 +1100,179 @@ fn entity_uid_literal(value: &Value) -> Option<(&str, &str)> {
     Some((ty, id))
 }
 
+/// What leaving an attribute out of a request can do to a condition.
+///
+/// The request without the attribute is the same request in every other
+/// respect. A condition that raises an error there makes the engine deny, which
+/// is the rule applying, so an error counts on the side of the rule applying
+/// and is not a case of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    /// The condition holds no `has` test.
+    free: bool,
+    /// A condition that is true is still true when an attribute is left out.
+    stays_true: bool,
+    /// A condition that is false is still false when an attribute is left out.
+    stays_false: bool,
+}
+
+impl Shape {
+    /// A condition with no `has` test does not depend on which attributes are
+    /// there. A read of an optional attribute inside it is behind a `has`
+    /// test further out, which is judged where it stands. A read with no such
+    /// test is a validation error, and raises an error where it is not
+    /// refused, which counts for the rule applying.
+    const FREE: Self = Self {
+        free: true,
+        stays_true: true,
+        stays_false: true,
+    };
+    /// A condition in a form this analysis has no rule for.
+    const OPEN: Self = Self {
+        free: false,
+        stays_true: false,
+        stays_false: false,
+    };
+    /// A `has` test is false once its attribute is left out, and was true only
+    /// if the attribute was there: it can lose its truth and never gain it.
+    const HAS: Self = Self {
+        free: false,
+        stays_true: false,
+        stays_false: true,
+    };
+
+    /// `a && b` and `a || b`: each part has to behave, because either may be
+    /// the one that decides.
+    const fn both(self, other: Self) -> Self {
+        Self {
+            free: self.free && other.free,
+            stays_true: self.stays_true && other.stays_true,
+            stays_false: self.stays_false && other.stays_false,
+        }
+    }
+
+    /// `!a` stays true where `a` stays false, and the other way round.
+    const fn negated(self) -> Self {
+        Self {
+            free: self.free,
+            stays_true: self.stays_false,
+            stays_false: self.stays_true,
+        }
+    }
+}
+
+/// Whether an expression is the boolean literal `wanted`.
+fn is_literal(expression: Option<&Value>, wanted: bool) -> bool {
+    expression
+        .and_then(Value::as_object)
+        .is_some_and(|node| node.len() == 1 && node.get("Value") == Some(&Value::Bool(wanted)))
+}
+
+/// Whether a `has` test appears anywhere in the value.
+fn mentions_has(value: &Value) -> bool {
+    // An explicit stack, so that nesting costs heap and not call stack.
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(members) => {
+                if members
+                    .get("has")
+                    .and_then(Value::as_object)
+                    .is_some_and(|node| node.contains_key("left") && node.contains_key("attr"))
+                {
+                    return true;
+                }
+                pending.extend(members.values());
+            }
+            Value::Array(items) => pending.extend(items.iter()),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    false
+}
+
+/// What an expression does when an attribute is left out of the request.
+///
+/// A `has` test is the only thing that reads whether an attribute is there,
+/// so the forms below are all there is to know. Every proof is by cases on
+/// the request with the attribute and the same request without it:
+///
+/// - `x has a` is true only if the attribute is there: it can lose its truth.
+/// - `!a` swaps the two ways. `a && b` and `a || b` keep what both parts keep.
+/// - `if c then t else e` where `c` holds no `has` test is `t` or `e` as `c`
+///   decides, and leaving an attribute out does not change `c`, so it keeps
+///   what both branches keep.
+/// - `if c then t else true` where `c` can only lose its truth: if `c` stays
+///   true, `t` decides, and it must keep its truth. If `c` is lost, the result
+///   is `true`, which is as true as it can be. And a false `c` stays false, so
+///   an `if` that was `true` by its `else` still is. The `else` has to be the
+///   literal: a condition there is true or false as other facts decide, and
+///   the rule can then match with the attribute and not without it.
+/// - `if c then t else false` is the mirror image, for a condition that stays
+///   false.
+///
+/// Anything else that holds a `has` test is [`Shape::OPEN`]: it may be correct,
+/// and this analysis does not show it.
+fn shape(expression: &Value, depth: usize) -> Result<Shape, Fault> {
+    if depth > MAX_EXPRESSION_DEPTH {
+        return Err(Fault::TooDeep);
+    }
+    let Some(node) = expression.as_object() else {
+        return Ok(Shape::FREE);
+    };
+    let (Some((operator, body)), 1) = (node.iter().next(), node.len()) else {
+        return Ok(if mentions_has(expression) {
+            Shape::OPEN
+        } else {
+            Shape::FREE
+        });
+    };
+    let below = depth.saturating_add(1);
+    let operand = |name: &str| -> Result<Shape, Fault> {
+        match body.get(name) {
+            Some(inner) => shape(inner, below),
+            None => Ok(Shape::OPEN),
+        }
+    };
+    Ok(match operator.as_str() {
+        "&&" | "||" => operand("left")?.both(operand("right")?),
+        "!" => operand("arg")?.negated(),
+        "has" => match body.get("left").map(path_of) {
+            Some(Some(_)) => match body.get("attr") {
+                Some(Value::String(_) | Value::Array(_)) => Shape::HAS,
+                Some(_) | None => return Err(Fault::Shape),
+            },
+            Some(None) => return Err(Fault::UntrackedHas),
+            None => return Err(Fault::Shape),
+        },
+        "if-then-else" => {
+            let (condition, then) = (operand("if")?, operand("then")?);
+            let otherwise = operand("else")?;
+            if condition.free {
+                Shape {
+                    free: then.free && otherwise.free,
+                    stays_true: then.stays_true && otherwise.stays_true,
+                    stays_false: then.stays_false && otherwise.stays_false,
+                }
+            } else {
+                let guard = condition.stays_false;
+                Shape {
+                    free: false,
+                    stays_true: guard && then.stays_true && is_literal(body.get("else"), true),
+                    stays_false: guard && then.stays_false && is_literal(body.get("else"), false),
+                }
+            }
+        }
+        _ => {
+            if mentions_has(expression) {
+                Shape::OPEN
+            } else {
+                Shape::FREE
+            }
+        }
+    })
+}
+
 /// The value of a literal expression that is a boolean, a number or a string.
 fn scalar(expression: Option<&Value>) -> Option<&Value> {
     let node = expression?.as_object()?;
@@ -1190,6 +1418,328 @@ mod tests {
                 .inert_when_tested_attributes_are_missing(),
             Err(Fault::UntrackedHas)
         );
+    }
+
+    fn can_match_less(condition: &str) -> bool {
+        let json = conditions_of(&format!(
+            "forbid (principal, action, resource) {condition};"
+        ));
+        Conditions::of(&json)
+            .unwrap()
+            .can_match_less_when_an_attribute_is_missing()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_rule_in_the_closed_forms_cannot_match_less_when_an_attribute_is_left_out() {
+        for condition in [
+            "",
+            "when { true }",
+            "when { context.boundary }",
+            // The form the specification prescribes, and its nestings.
+            "when { if context.input has a then context.input.a == 1 else true }",
+            "when { if context.input has a then (if context.input has b then context.input.b == 1 else true) else true }",
+            "when { (if context.input has a then context.input.a == 1 else true) && (if context.input has b then context.input.b == 1 else true) }",
+            "when { if context.input has a then context.input.a == 1 else true } when { if context.input has b then context.input.b == 1 else true }",
+            // Joined to other conditions, which may be anything that holds no
+            // `has` test.
+            "when { (if context.input has a then context.input.a == 1 else true) && context.boundary }",
+            "when { (if context.input has a then context.input.a == 1 else true) || context.boundary }",
+            "when { !(context.input has a) || !(context.input has b) }",
+            // The read on the right is unguarded, and the validator refuses
+            // it. This check judges the `has` tests only, and the rule is
+            // true whenever `a` is left out.
+            "when { !(context.input has a) || context.input.a == 1 }",
+            // The condition of the `if` may be several tests, joined so that
+            // it can only lose its truth.
+            "when { if context.input has a && context.input has b then context.input.a == context.input.b else true }",
+            "when { if context.input has a || context.input has b then context.boundary else true }",
+            // An `if` on a fact with no `has` test: each branch is judged.
+            "when { if context.boundary then (if context.input has a then context.input.a == 1 else true) else true }",
+            "when { if context.boundary then (if context.input has a then context.input.a == 1 else true) else (if context.input has b then context.input.b == 1 else true) }",
+            // `unless` is the mirror image: the clause has to stay false.
+            "unless { context.input has a && context.input.a == 1 }",
+            "unless { context.input has a } unless { context.input has b }",
+            "unless { if context.input has a then context.input.a == 1 else false }",
+            "unless { (if context.input has a then context.input.a == 1 else false) || context.boundary }",
+            "unless { !(if context.input has a then context.input.a == 1 else true) }",
+        ] {
+            assert!(!can_match_less(condition), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_rule_outside_the_closed_forms_can_match_less_when_an_attribute_is_left_out() {
+        for condition in [
+            // The two shapes of the post-merge review of PR 59.
+            "when { (context.input has a && context.input.a == 1) || context.boundary }",
+            "when { if context.input has a then context.input.a == 1 else context.boundary }",
+            // A guard that is not the condition of an `if`.
+            "when { context.input has a && context.input.a == 1 }",
+            "when { context.input has a }",
+            "when { [context.input has a].contains(true) }",
+            // An `else` that is not the literal `true`.
+            "when { if context.input has a then context.input.a == 1 else false }",
+            "when { if context.input has a then context.input.a == 1 else (if context.input has b then context.input.b == 1 else true) }",
+            // A `then` that can lose its truth.
+            "when { if context.input has a then (context.input has b && context.input.b == 1) else true }",
+            // An `if` whose condition can gain its truth when `a` is left out.
+            "when { if !(context.input has a) then context.input.b == 1 else true }",
+            "when { if context.boundary then context.input has a else true }",
+            // A negation that turns a form that keeps its truth into one that
+            // does not.
+            "when { !(if context.input has a then context.input.a == 1 else true) }",
+            // `unless`.
+            "unless { if context.input has a then context.input.a == 1 else true }",
+            "unless { if context.input has a then context.input.a == 1 else context.boundary }",
+            "unless { !(context.input has a) }",
+            "unless { !(context.input has a) && context.boundary }",
+            "unless { (context.input has a && context.input.a == 1) || !(context.input has b) }",
+            // One clause in a form that is not closed is enough.
+            "when { if context.input has a then context.input.a == 1 else true } when { context.input has b && context.input.b == 1 }",
+            "when { true } unless { !(context.input has b) }",
+        ] {
+            assert!(can_match_less(condition), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_has_test_that_holds_no_attribute_path_is_a_fault_for_the_shape_check_too() {
+        let json = conditions_of(
+            "forbid (principal, action, resource) when { (if context.hops_left == 0 then context.input else context.input) has a };",
+        );
+        assert_eq!(
+            Conditions::of(&json)
+                .unwrap()
+                .can_match_less_when_an_attribute_is_missing(),
+            Err(Fault::UntrackedHas)
+        );
+    }
+
+    #[test]
+    fn a_condition_nested_beyond_the_limit_is_a_fault_for_the_shape_check_too() {
+        let nested = |depth: usize| {
+            let mut expression = serde_json::json!({ "Value": true });
+            for _ in 0..depth {
+                expression = serde_json::json!({ "!": { "arg": expression } });
+            }
+            expression
+        };
+        // The limit itself is still read.
+        assert!(shape(&nested(MAX_EXPRESSION_DEPTH), 0).is_ok());
+        assert_eq!(
+            shape(&nested(MAX_EXPRESSION_DEPTH + 1), 0),
+            Err(Fault::TooDeep)
+        );
+    }
+
+    #[test]
+    fn a_has_test_of_a_shape_cedar_does_not_produce_is_a_fault_and_not_an_answer() {
+        for malformed in [
+            serde_json::json!({ "has": { "left": { "Var": "context" }, "attr": 5 } }),
+            serde_json::json!({ "has": { "left": { "Var": "context" } } }),
+            serde_json::json!({ "has": { "attr": "a" } }),
+        ] {
+            assert_eq!(shape(&malformed, 0), Err(Fault::Shape), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn a_node_the_shape_check_cannot_read_is_open_when_it_holds_a_has_test_and_free_when_not() {
+        let has = serde_json::json!({ "has": { "left": { "Var": "context" }, "attr": "a" } });
+        let truth = serde_json::json!({ "Value": true });
+        // An operator with an operand left out. Cedar writes every operand, so
+        // this is not a form it produces. What cannot be read is never counted
+        // as keeping its value.
+        for incomplete in [
+            serde_json::json!({ "&&": { "left": has } }),
+            serde_json::json!({ "||": { "right": has } }),
+            serde_json::json!({ "!": {} }),
+            serde_json::json!({ "if-then-else": { "if": has, "else": truth } }),
+        ] {
+            assert_eq!(shape(&incomplete, 0), Ok(Shape::OPEN), "{incomplete}");
+        }
+        // A node with two members has no operator to read. It is open when it
+        // holds a `has` test, and it is free when it holds none.
+        let two_members = serde_json::json!({ "has": has["has"], "Value": true });
+        assert_eq!(shape(&two_members, 0), Ok(Shape::OPEN));
+        assert_eq!(
+            shape(&serde_json::json!({ "Value": true, "x": 1 }), 0),
+            Ok(Shape::FREE)
+        );
+    }
+
+    /// A small model of the conditions that the shape check reasons about.
+    /// It exists to test the check against the meaning of what it accepts.
+    #[derive(Clone, Debug)]
+    enum Model {
+        Literal(bool),
+        /// A condition that holds no `has` test. The request decides it.
+        Fact(usize),
+        /// `context has p<i>`.
+        Has(usize),
+        Not(Box<Model>),
+        And(Box<Model>, Box<Model>),
+        Or(Box<Model>, Box<Model>),
+        If(Box<Model>, Box<Model>, Box<Model>),
+    }
+
+    const ATTRIBUTES: usize = 3;
+    const FACTS: usize = 2;
+
+    impl Model {
+        fn json(&self) -> Value {
+            match self {
+                Self::Literal(value) => serde_json::json!({ "Value": value }),
+                Self::Fact(i) => serde_json::json!({
+                    ".": { "left": { "Var": "context" }, "attr": format!("fact{i}") }
+                }),
+                Self::Has(i) => serde_json::json!({
+                    "has": { "left": { "Var": "context" }, "attr": format!("p{i}") }
+                }),
+                Self::Not(a) => serde_json::json!({ "!": { "arg": a.json() } }),
+                Self::And(a, b) => {
+                    serde_json::json!({ "&&": { "left": a.json(), "right": b.json() } })
+                }
+                Self::Or(a, b) => {
+                    serde_json::json!({ "||": { "left": a.json(), "right": b.json() } })
+                }
+                Self::If(c, t, e) => serde_json::json!({
+                    "if-then-else": { "if": c.json(), "then": t.json(), "else": e.json() }
+                }),
+            }
+        }
+
+        fn eval(&self, present: &[bool; ATTRIBUTES], facts: &[bool; FACTS]) -> bool {
+            match self {
+                Self::Literal(value) => *value,
+                Self::Fact(i) => facts.get(*i).copied().unwrap_or(false),
+                Self::Has(i) => present.get(*i).copied().unwrap_or(false),
+                Self::Not(a) => !a.eval(present, facts),
+                Self::And(a, b) => a.eval(present, facts) && b.eval(present, facts),
+                Self::Or(a, b) => a.eval(present, facts) || b.eval(present, facts),
+                Self::If(c, t, e) => {
+                    if c.eval(present, facts) {
+                        t.eval(present, facts)
+                    } else {
+                        e.eval(present, facts)
+                    }
+                }
+            }
+        }
+
+        fn tests_attributes(&self) -> bool {
+            match self {
+                Self::Literal(_) | Self::Fact(_) => false,
+                Self::Has(_) => true,
+                Self::Not(a) => a.tests_attributes(),
+                Self::And(a, b) | Self::Or(a, b) => a.tests_attributes() || b.tests_attributes(),
+                Self::If(c, t, e) => {
+                    c.tests_attributes() || t.tests_attributes() || e.tests_attributes()
+                }
+            }
+        }
+    }
+
+    /// SplitMix64, so that the test reads the same models on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            let bound = u64::try_from(bound).unwrap();
+            usize::try_from(self.next().checked_rem(bound).unwrap()).unwrap()
+        }
+    }
+
+    fn random_model(rng: &mut Rng, depth: usize) -> Model {
+        let pick = if depth == 0 {
+            rng.below(4)
+        } else {
+            rng.below(10)
+        };
+        let below = depth.saturating_sub(1);
+        match pick {
+            0 => Model::Literal(rng.below(2) == 0),
+            1 => Model::Fact(rng.below(FACTS)),
+            2 | 3 => Model::Has(rng.below(ATTRIBUTES)),
+            4 => Model::Not(Box::new(random_model(rng, below))),
+            5 => Model::And(
+                Box::new(random_model(rng, below)),
+                Box::new(random_model(rng, below)),
+            ),
+            6 => Model::Or(
+                Box::new(random_model(rng, below)),
+                Box::new(random_model(rng, below)),
+            ),
+            _ => {
+                // The `else` is a literal in about two of three cases, so
+                // that the closed forms come up as often as the others.
+                let otherwise = if rng.below(3) < 2 {
+                    Model::Literal(rng.below(2) == 0)
+                } else {
+                    random_model(rng, below)
+                };
+                Model::If(
+                    Box::new(random_model(rng, below)),
+                    Box::new(random_model(rng, below)),
+                    Box::new(otherwise),
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn the_shape_check_accepts_only_forms_that_keep_their_value_when_an_attribute_is_left_out() {
+        // For every model the check calls closed, a request that carries an
+        // attribute and one that leaves it out, with every other fact the
+        // same, must agree in the direction the check claims. The models are
+        // not the policies of any rule: they are every form the check has a
+        // rule for, in random combinations.
+        let mut rng = Rng(0x7A7A_2026);
+        let (mut stays_true, mut stays_false, mut tested_and_closed) = (0_usize, 0_usize, 0_usize);
+        for _ in 0..20_000 {
+            let model = random_model(&mut rng, 4);
+            let verdict = shape(&model.json(), 0).unwrap();
+            assert_eq!(verdict.free, !model.tests_attributes(), "{model:?}");
+            for attributes in 0..(1_u32 << ATTRIBUTES) {
+                for facts in 0..(1_u32 << FACTS) {
+                    let present: [bool; ATTRIBUTES] =
+                        std::array::from_fn(|i| attributes >> i & 1 == 1);
+                    let facts: [bool; FACTS] = std::array::from_fn(|i| facts >> i & 1 == 1);
+                    let before = model.eval(&present, &facts);
+                    for left_out in 0..ATTRIBUTES {
+                        let mut without = present;
+                        if let Some(slot) = without.get_mut(left_out) {
+                            *slot = false;
+                        }
+                        let after = model.eval(&without, &facts);
+                        if verdict.stays_true {
+                            assert!(!before || after, "{model:?} {present:?} {facts:?}");
+                        }
+                        if verdict.stays_false {
+                            assert!(before || !after, "{model:?} {present:?} {facts:?}");
+                        }
+                    }
+                }
+            }
+            stays_true += usize::from(verdict.stays_true);
+            stays_false += usize::from(verdict.stays_false);
+            tested_and_closed += usize::from(
+                model.tests_attributes() && (verdict.stays_true || verdict.stays_false),
+            );
+        }
+        // Not vacuous: the generator reaches closed forms that test attributes.
+        assert!(stays_true > 2_000, "{stays_true}");
+        assert!(stays_false > 2_000, "{stays_false}");
+        assert!(tested_and_closed > 1_000, "{tested_and_closed}");
     }
 
     #[test]

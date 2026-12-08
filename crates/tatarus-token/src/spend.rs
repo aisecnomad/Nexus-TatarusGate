@@ -124,27 +124,46 @@ impl ToolLimit<'_> {
         if to_canonical_bytes(&request) != canonical {
             return Err(SpendError::NotCanonical);
         }
-        let params = request.get("params");
-        let named = params.and_then(|params| params.get("name"));
-        if request.get("method").and_then(Value::as_str) != Some(TOOLS_CALL)
-            || named.and_then(Value::as_str) != Some(self.tool.as_str())
+        let Some(req_obj) = request.as_object() else {
+            return Err(SpendError::NotThisTool);
+        };
+        if has_folded_collision(req_obj, "method") {
+            return Err(SpendError::Ambiguous);
+        }
+        if req_obj.get("method").and_then(Value::as_str) != Some(TOOLS_CALL) {
+            return Err(SpendError::NotThisTool);
+        }
+        if has_folded_collision(req_obj, "params") {
+            return Err(SpendError::Ambiguous);
+        }
+        let params_obj = req_obj.get("params").and_then(Value::as_object);
+        if let Some(params) = params_obj
+            && has_folded_collision(params, "name")
+        {
+            return Err(SpendError::Ambiguous);
+        }
+        if params_obj
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+            != Some(self.tool.as_str())
         {
             return Err(SpendError::NotThisTool);
         }
-        let arguments = params.and_then(|params| params.get("arguments"));
+        if let Some(params) = params_obj
+            && has_folded_collision(params, "arguments")
+        {
+            return Err(SpendError::Ambiguous);
+        }
+        let arguments = params_obj.and_then(|params| params.get("arguments"));
         // A backend that matches member names ignoring case, as Go's
         // `encoding/json` does, takes the last of `amountMinor` and
         // `amountminor` for one field, which need not be the one read here.
         // The pinned schema refuses such a member at gate 4; the Token
         // Service does not rely on that for the amount it reserves.
-        if let Some(members) = arguments.and_then(Value::as_object) {
-            let key = fold_key(self.argument);
-            if members
-                .iter()
-                .any(|(name, _)| name != self.argument && fold_key(name) == key)
-            {
-                return Err(SpendError::Ambiguous);
-            }
+        if let Some(members) = arguments.and_then(Value::as_object)
+            && has_folded_collision(members, self.argument)
+        {
+            return Err(SpendError::Ambiguous);
         }
         match arguments.and_then(|arguments| arguments.get(self.argument)) {
             None => Err(SpendError::NoAmount),
@@ -155,6 +174,13 @@ impl ToolLimit<'_> {
             Some(_) => Err(SpendError::NotAnAmount),
         }
     }
+}
+
+fn has_folded_collision(members: &tatarus_canon::Object, canonical_name: &str) -> bool {
+    let key = fold_key(canonical_name);
+    members
+        .iter()
+        .any(|(name, _)| name != canonical_name && fold_key(name) == key)
 }
 
 /// Why the amount of a call under a tool's limit could not be read. The call

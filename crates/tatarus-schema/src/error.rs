@@ -235,7 +235,10 @@ pub enum Keyword {
     /// would take for a declared name. Go's `encoding/json` is one such reader.
     /// Policy reads a declared argument by its exact name, so the member would
     /// reach the tool server and never policy. `additionalProperties` does not
-    /// matter: the member is refused whether the schema is open or closed.
+    /// matter: the member is refused whether the schema is open or closed. Nor
+    /// does the branch: the member is refused wherever a subschema that
+    /// declares the name is evaluated, inside `not`, `anyOf` and `oneOf` and in
+    /// a branch that is not taken.
     AliasedName,
     /// Not a JSON Schema keyword: the instance is nested deeper than this
     /// crate evaluates, which only a value built by hand can be.
