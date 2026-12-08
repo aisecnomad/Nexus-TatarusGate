@@ -339,6 +339,10 @@ fn require_pinned_header<'a>(
     }
 }
 
+/// JWS headers carry a handful of members; this cap refuses adversarial
+/// headers that pack thousands of unique keys to burn memory and CPU.
+const MAX_HEADER_PARAMS: usize = 32;
+
 /// What this module reads from a header: the `alg`, whether `crit` is present,
 /// and whether RFC 7797 `b64: false` (unencoded payload) is requested. Any
 /// repeated member name (including JSON-escaped aliases, because keys are
@@ -372,6 +376,9 @@ impl<'de> Deserialize<'de> for HeaderFacts {
                 while let Some(key) = map.next_key::<String>()? {
                     if !seen.insert(key.clone()) {
                         return Err(A::Error::custom("duplicate header parameter"));
+                    }
+                    if seen.len() > MAX_HEADER_PARAMS {
+                        return Err(A::Error::custom("too many header parameters"));
                     }
                     let val: Value = map.next_value()?;
                     match key.as_str() {
@@ -637,6 +644,21 @@ mod tests {
                 &key
             )
             .unwrap_err(),
+            JwsError::Header
+        );
+    }
+
+    #[test]
+    fn a_header_with_too_many_parameters_is_refused() {
+        let key = es256();
+        let mut params: Vec<String> = Vec::new();
+        params.push(r#""alg":"ES256""#.to_string());
+        for i in 0..MAX_HEADER_PARAMS {
+            params.push(format!(r#""x{i}":"v""#));
+        }
+        let header = format!("{{{}}}", params.join(","));
+        assert_eq!(
+            pinned(&signed_with_header(&key, header.as_bytes()), &key).unwrap_err(),
             JwsError::Header
         );
     }
