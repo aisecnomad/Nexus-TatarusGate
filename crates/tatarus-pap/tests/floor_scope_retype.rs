@@ -72,6 +72,20 @@ fn high_impact_call_with_an_evaluation_key() -> DecisionInput {
 /// Runs the platform proofs for `candidate` against `OLD_FLOOR`, with two
 /// signers and no exceptions.
 fn prove(candidate: &str) -> Result<PolicyStore, ProofError> {
+    prove_against(OLD_FLOOR, candidate)
+}
+
+/// A rule that the validator warns can never apply: no principal is a
+/// `Tatarus::Tool`. It loads, with a warning.
+const DEAD_RULE: &str = r#"
+@id("dead-rule")
+forbid (principal is Tatarus::Tool, action, resource)
+when { resource.high_impact };
+"#;
+
+/// Runs the platform proofs for `candidate` against `previous`, with two
+/// signers and no exceptions.
+fn prove_against(previous: &str, candidate: &str) -> Result<PolicyStore, ProofError> {
     let trust_domain = TrustDomain::parse("prod.example").unwrap();
     let schema = base_schema().unwrap();
     let teams = vec![(Namespace::parse("finance").unwrap(), TEAM.to_owned())];
@@ -82,7 +96,7 @@ fn prove(candidate: &str) -> Result<PolicyStore, ProofError> {
         schema: &schema,
         floor_cedar: candidate,
         teams: &teams,
-        previous_floor: Some((OLD_FLOOR, &schema)),
+        previous_floor: Some((previous, &schema)),
         floor_exceptions: &[],
         distinct_signer_count: 2,
         inventory: &inventory,
@@ -162,4 +176,73 @@ fn a_scope_of_the_type_every_request_carries_still_covers() {
         evaluate(&store, &high_impact_call_with_an_evaluation_key()),
         Decision::Deny(_)
     ));
+}
+
+/// The name of the rule a refused proof says was weakened.
+fn weakened_rule(result: Result<PolicyStore, ProofError>) -> String {
+    match result {
+        Err(ProofError::FloorMonotonicityViolation(counterexample)) => {
+            counterexample.weakened_rule.as_str().to_owned()
+        }
+        Err(other) => panic!("refused for another reason: {other}"),
+        Ok(_) => panic!("accepted"),
+    }
+}
+
+#[test]
+fn a_floor_that_already_holds_a_rule_that_never_applies_can_be_published_again() {
+    // A candidate rule with a validator warning covers no other rule. It must
+    // still stand for itself, or a floor that holds one could never be
+    // published again without an exception for a rule nobody touched.
+    let floor = format!("{OLD_FLOOR}{DEAD_RULE}");
+    let store = prove_against(&floor, &floor).unwrap();
+    assert!(matches!(
+        evaluate(&store, &high_impact_call_with_an_evaluation_key()),
+        Decision::Deny(_)
+    ));
+
+    // The same when a rule is added in front of it or behind it: where the
+    // rule sits in the text does not change what it is.
+    let added = r#"
+@id("no-agentic-high-impact")
+forbid (principal, action, resource)
+when { resource.high_impact && resource.agentic };
+"#;
+    prove_against(&floor, &format!("{added}{floor}")).unwrap();
+    prove_against(&floor, &format!("{floor}{added}")).unwrap();
+}
+
+#[test]
+fn a_rule_that_never_applies_stands_for_itself_only() {
+    let floor = format!("{OLD_FLOOR}{DEAD_RULE}");
+
+    // Dropped: still a removal that needs an exception, as before.
+    assert_eq!(
+        weakened_rule(prove_against(&floor, OLD_FLOOR)),
+        "platform::dead-rule"
+    );
+
+    // Kept under its id with another condition: not the rule it was.
+    let changed = floor.replace(
+        "when { resource.high_impact };",
+        "when { resource.high_impact && resource.agentic };",
+    );
+    assert_ne!(changed, floor);
+    assert_eq!(
+        weakened_rule(prove_against(&floor, &changed)),
+        "platform::dead-rule"
+    );
+
+    // The live rule retyped to the dead rule's scope, next to the untouched
+    // dead rule: the dead rule covers itself and nothing else, so the live
+    // rule is still reported as weakened.
+    let retyped = floor.replace(
+        "forbid (principal, action, resource)",
+        "forbid (principal is Tatarus::Tool, action, resource)",
+    );
+    assert_ne!(retyped, floor);
+    assert_eq!(
+        weakened_rule(prove_against(&floor, &retyped)),
+        "platform::no-high-impact-on-evaluation-keys"
+    );
 }
