@@ -16,7 +16,7 @@ use tatarus_wal::statement::{
     DispatchOutcome, MintRecord, Resolution, RevocationAccepted, Statement,
 };
 use tatarus_wal::store::{MAX_PAGE_RECORDS, StoreOpenReport, default_log_options};
-use tatarus_wal::{StoreError, VerifiedRecord, WalRecord, WalStore};
+use tatarus_wal::{StatementKind, StoreError, VerifiedRecord, WalRecord, WalStore};
 use tempfile::TempDir;
 
 use crate::common::{
@@ -485,7 +485,7 @@ async fn a_conflict_is_refused_after_a_restart_too() {
 }
 
 #[tokio::test]
-async fn two_outcomes_conflict_but_a_resolution_is_a_second_statement() {
+async fn two_outcomes_conflict_but_each_way_of_resolving_is_a_statement_of_its_own() {
     let w = world();
     let dir = TempDir::new().unwrap();
     let (store, _) = open(&dir.path().join("wal"));
@@ -507,11 +507,12 @@ async fn two_outcomes_conflict_but_a_resolution_is_a_second_statement() {
         }),
     );
     assert!(!store.append(&resolution).await.unwrap().duplicate);
-    // A second, different resolution of the same operation is a conflict.
+    // A second, different answer from the same way of resolving is a
+    // conflict.
     let other = w.pki.verified(
         &w.engine,
         &Statement::Outcome(DispatchOutcome {
-            resolved_by: Some(Resolution::Person),
+            resolved_by: Some(Resolution::StatusLookup),
             ..outcome(&engine(), 1, NOW, Outcome::Rejected)
         }),
     );
@@ -519,6 +520,16 @@ async fn two_outcomes_conflict_but_a_resolution_is_a_second_statement() {
         store.append(&other).await.unwrap_err(),
         StoreError::Conflict { .. }
     ));
+    // Another way is another statement: the ways are tried in order, and
+    // the one before may have found nothing.
+    let resent = w.pki.verified(
+        &w.engine,
+        &Statement::Outcome(DispatchOutcome {
+            resolved_by: Some(Resolution::Resend),
+            ..outcome(&engine(), 1, NOW, Outcome::Unknown)
+        }),
+    );
+    assert!(!store.append(&resent).await.unwrap().duplicate);
 }
 
 #[tokio::test]
@@ -632,6 +643,17 @@ fn every_store_error_maps_to_a_reason() {
         StoreError::Damaged { position: 1 }.reason(),
         Reason::RecordUnavailable
     );
+    // A statement the log's rules forbid: the answer is final, not a retry.
+    for kind in [
+        StatementKind::DispatchIntent,
+        StatementKind::DispatchOutcome,
+    ] {
+        assert_eq!(StoreError::Conflict { kind }.reason(), Reason::PolicyDenied);
+        assert_eq!(
+            StoreError::OtherWriter { kind }.reason(),
+            Reason::PolicyDenied
+        );
+    }
 }
 
 // ---- File modes -----------------------------------------------------------
@@ -665,7 +687,7 @@ async fn a_store_directory_that_others_can_read_is_refused() {
 }
 
 #[tokio::test]
-async fn a_non_resolution_outcome_from_another_node_than_the_intent_is_refused() {
+async fn an_outcome_from_another_node_than_the_intent_is_refused_and_a_persons_decision_is_not() {
     let w = world();
     let other_id = crate::common::spiffe("gateway", "other-engine");
     let other_node = w.pki.node(&other_id);
@@ -679,10 +701,13 @@ async fn a_non_resolution_outcome_from_another_node_than_the_intent_is_refused()
     );
     assert!(matches!(
         store.append(&foreign_outcome).await.unwrap_err(),
-        StoreError::Conflict { .. }
+        StoreError::OtherWriter {
+            kind: StatementKind::DispatchOutcome
+        }
     ));
 
-    // Explicit resolution outcome written under Resolution authority is still accepted.
+    // A person's decision is not the dispatching instance's to write: the
+    // replica holds its writer to the resolver's grant before it gets here.
     let resolution = w.pki.verified(
         &other_node,
         &Statement::Outcome(DispatchOutcome {
