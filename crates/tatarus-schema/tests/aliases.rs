@@ -482,6 +482,93 @@ fn a_twin_is_refused_below_a_not_and_through_a_reference() {
 }
 
 #[test]
+fn a_twin_is_refused_across_short_circuited_applicators_and_sibling_branches() {
+    // 1. `anyOf` where branch 0 matches immediately and hits `break;` before branch 1 runs.
+    let reversed_any_of = compiled(json!({
+        "anyOf": [
+            {"type": "object"},
+            {"type": "object", "properties": {"mode": {"const": "read"}}, "required": ["mode"]}
+        ]
+    }));
+    assert!(accepts(&reversed_any_of, json!({"other": 1})));
+    assert!(accepts(&reversed_any_of, json!({"mode": "read"})));
+    assert_eq!(
+        violations(&reversed_any_of, json!({"other": 1, "Mode": "delete"})),
+        aliased("/Mode")
+    );
+    assert_eq!(
+        violations(&reversed_any_of, json!({"mode": "read", "Mode": "delete"})),
+        aliased("/Mode")
+    );
+
+    // 2. Muted `not` node that fails `required` on the parent node before `applicators()`
+    //    follows `$ref` or `allOf`.
+    let muted_parent_halt = compiled(json!({
+        "type": "object",
+        "not": {
+            "required": ["x"],
+            "$ref": "#/$defs/forbid_admin"
+        },
+        "$defs": {
+            "forbid_admin": {"required": ["admin"]}
+        }
+    }));
+    assert!(accepts(&muted_parent_halt, json!({"other": 1})));
+    assert_eq!(
+        violations(&muted_parent_halt, json!({"Admin": true})),
+        aliased("/Admin")
+    );
+
+    // 3. Muted `not` + `allOf` / `oneOf` where earlier branches short-circuit before the
+    //    declaring branch is reached.
+    let muted_all_of_halt = compiled(json!({
+        "type": "object",
+        "not": {
+            "allOf": [
+                {"required": ["x"]},
+                {"required": ["admin"]}
+            ]
+        }
+    }));
+    assert_eq!(
+        violations(&muted_all_of_halt, json!({"Admin": true})),
+        aliased("/Admin")
+    );
+
+    let muted_one_of_halt = compiled(json!({
+        "type": "object",
+        "not": {
+            "oneOf": [
+                {"type": "object"},
+                {"minProperties": 1},
+                {"required": ["admin"]}
+            ]
+        }
+    }));
+    assert_eq!(
+        violations(&muted_one_of_halt, json!({"Admin": true})),
+        aliased("/Admin")
+    );
+
+    // 4. Conflicting case-twin declarations across sibling `anyOf` branches fail closed
+    //    for both spellings.
+    let sibling_conflict = compiled(json!({
+        "anyOf": [
+            {"type": "object", "properties": {"admin": {}}},
+            {"type": "object", "properties": {"Admin": {}}}
+        ]
+    }));
+    assert_eq!(
+        violations(&sibling_conflict, json!({"admin": 1})),
+        aliased("/admin")
+    );
+    assert_eq!(
+        violations(&sibling_conflict, json!({"Admin": 1})),
+        aliased("/Admin")
+    );
+}
+
+#[test]
 fn the_report_of_twins_stops_at_the_error_limit() {
     fn limited(schema: Json, max_errors: usize) -> tatarus_schema::CompiledSchema {
         compile(

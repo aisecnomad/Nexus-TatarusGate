@@ -117,6 +117,7 @@ fn run_with(
         mute: 0,
         stopped: false,
         memo: HashMap::new(),
+        aliases_checked: HashMap::new(),
         folded_keys: HashMap::new(),
         steps: 0,
         // The bound of the documentation of `validate`, capped at
@@ -208,6 +209,9 @@ struct Run<'s, 'i> {
     /// The verdicts for (target of a `$ref`, value), keyed by the address of
     /// the value, which lives as long as the run.
     memo: HashMap<(NodeId, usize), bool>,
+    /// Tracks whether `refuse_aliases` has already scanned `(node, object)` and
+    /// whether `node` itself declared a twin (`CC-SWARM-001`).
+    aliases_checked: HashMap<(NodeId, usize), bool>,
     /// Cached `fold_key(name)` outputs keyed by `(name.as_ptr().addr(), name.len())`
     /// so repeated `allOf`/`anyOf`/`$ref` branches do not re-fold object keys.
     folded_keys: HashMap<(usize, usize), String>,
@@ -281,7 +285,7 @@ impl<'s, 'i> Run<'s, 'i> {
         let schema: &'s CompiledSchema = self.schema;
         match schema.node(id) {
             Some(Node::True) => true,
-            Some(Node::Schema(rules)) => self.rules(rules, value),
+            Some(Node::Schema(rules)) => self.rules(id, rules, value),
             Some(Node::False) | None => {
                 self.fail(Keyword::FalseSchema);
                 false
@@ -289,13 +293,61 @@ impl<'s, 'i> Run<'s, 'i> {
         }
     }
 
+    /// Walks the finite `same_value_edges()` DAG (`allOf`, `anyOf`, `oneOf`,
+    /// `not`, `$ref`) reachable from `root` for `object` without short-circuiting,
+    /// ensuring no sibling branch order or muted early return can hide a case
+    /// twin (`CC-SWARM-001`).
+    fn refuse_aliases_dag(&mut self, root: NodeId, object: &'i Object) -> bool {
+        let obj_addr = std::ptr::from_ref(object).addr();
+        if let Some(&twins) = self.aliases_checked.get(&(root, obj_addr)) {
+            return twins;
+        }
+        let schema: &'s CompiledSchema = self.schema;
+        let mut stack = vec![root];
+        while let Some(node_id) = stack.pop() {
+            if self.stopped {
+                break;
+            }
+            if self.aliases_checked.contains_key(&(node_id, obj_addr)) {
+                continue;
+            }
+            if self.aliases_checked.len() >= MEMO_CAPACITY {
+                self.give_up();
+                break;
+            }
+            let Some(Node::Schema(node_rules)) = schema.node(node_id) else {
+                self.aliases_checked.insert((node_id, obj_addr), false);
+                continue;
+            };
+            let found = self.refuse_aliases(node_rules, object);
+            self.aliases_checked.insert((node_id, obj_addr), found);
+            if self.stopped {
+                break;
+            }
+            let edges: Vec<NodeId> = node_rules
+                .same_value_edges()
+                .map(|(child, _)| child)
+                .collect();
+            for child in edges.into_iter().rev() {
+                if !self.aliases_checked.contains_key(&(child, obj_addr)) {
+                    stack.push(child);
+                }
+            }
+        }
+        self.aliases_checked
+            .get(&(root, obj_addr))
+            .copied()
+            .unwrap_or(false)
+    }
+
     #[inline(always)]
-    fn rules(&mut self, rules: &'s Rules, value: &'i Value) -> bool {
-        // Before anything that can end the evaluation of this subschema, and
-        // whatever `mute` says: see `refuse_aliases`.
+    fn rules(&mut self, id: NodeId, rules: &'s Rules, value: &'i Value) -> bool {
+        // Before anything that can end the evaluation of this subschema or any
+        // same-value applicator reachable from it, and whatever `mute` says:
+        // see `refuse_aliases` and `refuse_aliases_dag`.
         let twins = match value {
             Value::Object(object) => {
-                let twins = self.refuse_aliases(rules, object);
+                let twins = self.refuse_aliases_dag(id, object);
                 if self.stopped {
                     return false;
                 }
