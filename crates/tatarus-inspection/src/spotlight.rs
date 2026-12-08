@@ -823,9 +823,7 @@ mod tests {
         // Zero-width joiners between interleaved cross-type markers must
         // still be caught within the (now tighter) stealth gap of 32.
         let zwj = '\u{200D}'; // zero-width joiner
-        let stealth_cross = format!(
-            "safe «TG:{zwj}{zwj}<<TG:{zwj}inner{zwj}>>{zwj}outer» end"
-        );
+        let stealth_cross = format!("safe «TG:{zwj}{zwj}<<TG:{zwj}inner{zwj}>>{zwj}outer» end");
         let (clean, count) = strip_marker_shapes(&stealth_cross);
         assert!(!clean.contains("TG:"), "residual TG: in: {clean}");
         assert!(count >= 2, "expected at least 2 strips, got {count}");
