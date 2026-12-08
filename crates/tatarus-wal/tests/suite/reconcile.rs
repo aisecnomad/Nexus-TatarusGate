@@ -7,7 +7,7 @@ use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
 use tatarus_core::{KeyCustody, OperationId, Outcome, Sha256Digest, UnixMillis};
 use tatarus_crypto::{Signer, dsse};
 use tatarus_wal::reconcile::RECEIPT_GRACE;
-use tatarus_wal::statement::{DispatchIntent, payload_type};
+use tatarus_wal::statement::{DispatchIntent, MintKind, payload_type};
 use tatarus_wal::{
     Finding, FindingKind, ReceiptSummary, Statement, UnverifiedRecord, VerifiedRecord, WalRecord,
     reconcile,
@@ -15,7 +15,7 @@ use tatarus_wal::{
 
 use crate::common::{
     NOW, Node, Pki, approval_use, approved_mint, engine, high_impact_intent, intent, key_id, mint,
-    op, outcome, revocation, sorted, token_service,
+    op, outcome, revocation, revocation_service, sorted, sorted_and_refused, token_service,
 };
 
 /// Every call in these tests is written at [`NOW`] and must end a minute
@@ -29,16 +29,19 @@ struct World {
     pki: Pki,
     engine: Node,
     tokens: Node,
+    revocations: Node,
 }
 
 fn world() -> World {
     let pki = Pki::new(KeyCustody::Hardware);
     let engine = pki.node(&engine());
     let tokens = pki.node(&token_service());
+    let revocations = pki.node(&revocation_service());
     World {
         pki,
         engine,
         tokens,
+        revocations,
     }
 }
 
@@ -90,14 +93,17 @@ fn run(
     unverified: &[UnverifiedRecord],
     now: UnixMillis,
 ) -> Vec<Finding> {
-    let records = sorted(records);
+    // As a reader does it: what a writer had no grant for is reported with
+    // what did not verify, and is not joined.
+    let (records, refused) = sorted_and_refused(records);
+    let unverified: Vec<UnverifiedRecord> = unverified.iter().cloned().chain(refused).collect();
     reconcile(
         &records.intents,
         &records.outcomes,
         &records.mints,
         &records.approval_uses,
         receipts,
-        unverified,
+        &unverified,
         now,
     )
 }
@@ -142,8 +148,10 @@ fn records_that_agree_with_each_other_give_no_findings() {
         // A token that is not for a dispatch.
         w.mint(9, None),
         // A kill. It joins to nothing.
-        w.pki
-            .verified(&w.tokens, &Statement::RevocationAccepted(revocation(NOW))),
+        w.pki.verified(
+            &w.revocations,
+            &Statement::RevocationAccepted(revocation(NOW)),
+        ),
     ];
     assert_eq!(
         run(records, &receipts(&[1]), &[], late),
@@ -522,12 +530,107 @@ fn a_mint_for_another_request_is_not_the_intents_call() {
 }
 
 #[test]
-fn a_mint_that_omits_the_request_digest_does_not_disagree() {
+fn a_mint_that_omits_the_request_digest_has_not_said_what_its_token_was_for() {
     let w = world();
-    let mut minted = crate::common::mint(&token_service(), 1, Some(7), NOW);
-    minted.request_digest = None;
-    let minted = w.pki.verified(&w.tokens, &Statement::Mint(minted));
-    assert!(run(vec![w.intent(7), minted], &no_receipts(), &[], NOW).is_empty());
+    let intent = w.intent(7);
+    for kind in [
+        MintKind::Exchange,
+        MintKind::Renewal,
+        MintKind::CallHandle,
+        MintKind::Resend,
+    ] {
+        let mut minted = crate::common::mint(&token_service(), 1, Some(7), NOW);
+        minted.kind = kind;
+        minted.request_digest = None;
+        let minted = w.pki.verified(&w.tokens, &Statement::Mint(minted));
+        let findings = run(
+            vec![intent.clone(), minted.clone()],
+            &no_receipts(),
+            &[],
+            NOW,
+        );
+        assert_eq!(
+            findings,
+            vec![Finding {
+                kind: FindingKind::RequestDigestDisagreement,
+                operation_id: Some(op(7)),
+                records: digests(&[&intent, &minted]),
+            }],
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mint_for_a_status_call_is_for_another_request_and_carries_no_approval() {
+    let w = world();
+    // The token is for the status tool alone: it is not for the operation's
+    // request, whatever digest it carries, and the approval is not its to
+    // carry.
+    for request_digest in [None, Some(crate::common::digest(99))] {
+        let mut asked = crate::common::mint(&token_service(), 2, Some(7), NOW);
+        asked.kind = MintKind::StatusLookup;
+        asked.request_digest = request_digest;
+        let asked = w.pki.verified(&w.tokens, &Statement::Mint(asked));
+        let plain = run(vec![w.intent(7), asked.clone()], &no_receipts(), &[], NOW);
+        assert!(plain.is_empty(), "{plain:?}");
+
+        let approved = vec![
+            w.pki.verified(
+                &w.engine,
+                &Statement::Intent(high_impact_intent(&engine(), 7, NOW)),
+            ),
+            w.pki.verified(
+                &w.tokens,
+                &Statement::Mint(approved_mint(&token_service(), 1, 7, NOW)),
+            ),
+            w.pki.verified(
+                &w.tokens,
+                &Statement::ApprovalUse(approval_use(7, NOW, key_id())),
+            ),
+            asked,
+        ];
+        let approved = run(approved, &no_receipts(), &[], NOW);
+        assert!(approved.is_empty(), "{approved:?}");
+    }
+}
+
+#[test]
+fn a_mint_for_a_status_call_is_not_the_mint_of_the_operation() {
+    let w = world();
+    let mut asked = mint(&token_service(), 2, Some(7), NOW);
+    asked.kind = MintKind::StatusLookup;
+    asked.request_digest = None;
+    let asked = w.pki.verified(&w.tokens, &Statement::Mint(asked));
+    let receipts = ReceiptSummary::new([op(7)]);
+
+    // A high-impact call was approved, the approval was used and the call
+    // committed. The only token on record is the one that asked the backend
+    // what became of it: the token the call itself was made with is missing.
+    let intent = w.high_impact_intent(7);
+    let committed = w.outcome(7, Outcome::Committed, NOW);
+    let records = vec![
+        intent.clone(),
+        w.approval(7, NOW),
+        committed.clone(),
+        asked.clone(),
+    ];
+    assert_eq!(
+        run(records, &receipts, &[], NOW),
+        vec![Finding {
+            kind: FindingKind::HighImpactWithoutMint,
+            operation_id: Some(op(7)),
+            records: digests(&[&intent, &committed]),
+        }]
+    );
+
+    // Nor does such a token show that an approved call was minted for: an
+    // approved call that never left the node, and for which somebody asked
+    // the backend, used no approval.
+    let not_sent = w.outcome(7, Outcome::NotSent, NOW);
+    let records = vec![w.high_impact_intent(7), not_sent, asked];
+    let report = run(records, &receipts, &[], NOW);
+    assert!(report.is_empty(), "{report:?}");
 }
 
 #[test]
@@ -659,13 +762,20 @@ fn a_committed_outcome_with_a_receipt_is_not_reported() {
 #[test]
 fn only_a_committed_outcome_needs_a_receipt() {
     let w = world();
-    for result in [Outcome::Rejected, Outcome::NotSent, Outcome::Unknown] {
+    for result in [Outcome::Rejected, Outcome::NotSent] {
         let records = vec![w.intent(7), w.outcome(7, result, NOW)];
         assert!(
             run(records, &no_receipts(), &[], overdue()).is_empty(),
             "{result:?}"
         );
     }
+    // An unknown outcome needs no receipt either. What it needs is a
+    // resolution, and that is its own finding.
+    let records = vec![w.intent(7), w.outcome(7, Outcome::Unknown, NOW)];
+    assert_eq!(
+        kinds(&run(records, &no_receipts(), &[], overdue())),
+        vec![FindingKind::UnresolvedOutcome]
+    );
 }
 
 #[test]
@@ -791,8 +901,10 @@ fn no_finding_says_that_an_action_failed() {
 fn a_revocation_record_takes_no_part_in_the_join() {
     let w = world();
     let records = sorted(vec![
-        w.pki
-            .verified(&w.tokens, &Statement::RevocationAccepted(revocation(NOW))),
+        w.pki.verified(
+            &w.revocations,
+            &Statement::RevocationAccepted(revocation(NOW)),
+        ),
         w.intent(1),
     ]);
     assert_eq!(records.revocations.len(), 1);
@@ -852,19 +964,36 @@ fn subject_and_outcome_node_disagreements_are_reported() {
     bad_mint.sub = tatarus_core::Subject::parse("usr_ffffffffffffffff").unwrap();
     let bad_mint_rec = w.pki.verified(&w.tokens, &Statement::Mint(bad_mint));
 
-    let other_id = crate::common::spiffe("gateway", "other-engine");
-    let other_node = w.pki.node(&other_id);
+    // Another instance of the Engine: the same workload under another key.
+    let other_node = w.pki.node(&engine());
     let foreign_outcome = w.pki.verified(
         &other_node,
-        &Statement::Outcome(outcome(&other_id, 11, NOW, Outcome::Committed)),
+        &Statement::Outcome(outcome(&engine(), 11, NOW, Outcome::Committed)),
     );
 
     let findings = run(
-        vec![intent, bad_mint_rec, foreign_outcome],
+        vec![intent.clone(), bad_mint_rec.clone(), foreign_outcome],
         &receipts(&[11]),
         &[],
         NOW,
     );
     assert!(kinds(&findings).contains(&FindingKind::SubjectDisagreement));
     assert!(kinds(&findings).contains(&FindingKind::OutcomeNodeDisagreement));
+
+    // An outcome from a workload that may write none is not joined at all:
+    // it is reported as a record that was not used.
+    let stranger_id = crate::common::spiffe("gateway", "other-engine");
+    let stranger = w.pki.node(&stranger_id);
+    let ungranted = w.pki.verified(
+        &stranger,
+        &Statement::Outcome(outcome(&stranger_id, 11, NOW, Outcome::Committed)),
+    );
+    let findings = run(
+        vec![intent, bad_mint_rec, ungranted],
+        &receipts(&[11]),
+        &[],
+        NOW,
+    );
+    assert!(kinds(&findings).contains(&FindingKind::UnverifiedRecord));
+    assert!(!kinds(&findings).contains(&FindingKind::OutcomeNodeDisagreement));
 }

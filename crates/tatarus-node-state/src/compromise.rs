@@ -7,19 +7,28 @@ use tatarus_core::{KeyId, Sha256Digest, SpiffeId, Subject, Txn, UnixMillis};
 use tatarus_trust::TrustRoots;
 
 use crate::state::{
-    MAX_NODE_STATE_TTL, NodeKeyRevocationList, NodeStateError, NodeStateSigner, SignedNodeState,
-    TreeSecurityState, verify_node_state,
+    MAX_KEY_EPOCH, MAX_NODE_STATE_TTL, NodeKeyRevocationList, NodeStateError, NodeStateSigner,
+    SignedNodeState, TreeSecurityState, verify_node_state,
 };
 
 /// Authoritative delegation-tree record read from the uncompromised Token Service
 /// / Receipt WAL state store when rebuilding node state after a node-key
-/// compromise (`TG-AUD-003`, `RMP-046`).
+/// compromise (`TG-AUD-003`, `CCA-055`, `RMP-046`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthoritativeTreeRecord {
     /// Delegation tree identifier.
     pub txn: Txn,
     /// Authoritative originating principal from the Token Service database.
     pub sub: Subject,
+    /// Authoritative pre-compromise node/tree key epoch (`< MAX_KEY_EPOCH`);
+    /// replacement state derives `authoritative_key_epoch + 1` rather than
+    /// inheriting an attacker-controlled `key_epoch` (`CCA-055`).
+    pub authoritative_key_epoch: u64,
+    /// Independent Audit-Ledger / Receipt-WAL observation timestamp for this tree
+    /// (`CCA-055`). Required whenever `suspected_compromise_since` is supplied so
+    /// an attacker holding the compromised key cannot bypass the window check by
+    /// backdating `signed_at`.
+    pub ledger_observed_at: Option<UnixMillis>,
     /// Minimum revocation journal sequence number enforced across the cluster.
     pub min_revocation_seq: u64,
     /// Authoritative tree expiry ceiling from the Token Service database.
@@ -53,19 +62,21 @@ pub struct ResignDrillReport {
 }
 
 /// Executes the Phase 1 exit compromise drill (`RMP-046`), forcing `tainted = true`
-/// on every re-signed tree and clamping `expires_at` to [`MAX_NODE_STATE_TTL`] so
-/// an attacker holding the compromised key cannot launder untainted standing or
-/// mint multi-year lifetimes (`TG-AUD-003`).
+/// on every re-signed tree, bounding `key_epoch < MAX_KEY_EPOCH` (`CCA-055`), and
+/// clamping `expires_at` to [`MAX_NODE_STATE_TTL`] so an attacker holding the
+/// compromised key cannot launder untainted standing, inflate `key_epoch` to
+/// `u64::MAX`, or mint multi-year lifetimes (`TG-AUD-003`).
 ///
 /// For production recovery backed by the Token Service / Receipt WAL state store,
 /// use [`execute_compromise_resign_from_authority`], which rebuilds every field
-/// exclusively from [`AuthoritativeTreeRecord`]s and rejects states signed inside
-/// the suspected compromise window.
+/// exclusively from [`AuthoritativeTreeRecord`]s and evaluates the compromise
+/// window against ledger-observed timestamps.
 ///
 /// # Errors
 /// Fails closed if `compromised_states` is empty, contains duplicate `Txn`s,
-/// states come from multiple keys, `replacement_signer` reuses the compromised
-/// key or belongs to a different node, or any verification/re-signing step fails.
+/// carries `key_epoch >= MAX_KEY_EPOCH`, states come from multiple keys,
+/// `replacement_signer` reuses the compromised key or belongs to a different
+/// node, or any verification/re-signing step fails.
 pub fn execute_compromise_resign_drill(
     compromised_states: &[SignedNodeState],
     replacement_signer: &NodeStateSigner,
@@ -85,17 +96,22 @@ pub fn execute_compromise_resign_drill(
 }
 
 /// Rebuilds and re-signs active trees after a node-key compromise exclusively from
-/// uncompromised [`AuthoritativeTreeRecord`]s (`TG-AUD-003`, `RMP-046`).
+/// uncompromised [`AuthoritativeTreeRecord`]s (`TG-AUD-003`, `CCA-055`, `RMP-046`).
 ///
-/// - Refuses any state whose `signed_at >= suspected_compromise_since` (`CompromiseWindow`).
-/// - Refuses any `Txn` absent from `authoritative_trees` or duplicated in `compromised_states`.
-/// - Derives `sub`, `revocation_seq`, `expires_at` (`<= min(authoritative.max_expires_at, now + MAX_NODE_STATE_TTL)`),
+/// - Refuses any state whose ledger-observed timestamp (`ledger_observed_at`, required
+///   when `suspected_compromise_since` is `Some`) or `signed_at` is `>= suspected_compromise_since`
+///   (`CompromiseWindow`), defeating backdated `signed_at` forgery (`CCA-055`).
+/// - Refuses any `Txn` absent from `authoritative_trees`, duplicated in `compromised_states`,
+///   or carrying `authoritative_key_epoch >= MAX_KEY_EPOCH`.
+/// - Derives `sub`, `key_epoch` (`authoritative_key_epoch + 1`), `revocation_seq`,
+///   `expires_at` (`<= min(authoritative.max_expires_at, now + MAX_NODE_STATE_TTL)`),
 ///   and `state_digest` strictly from `authoritative_trees`, never from compromised-key claims,
 ///   and forces `tainted = true` on every re-signed tree.
 ///
 /// # Errors
 /// Fails closed if any compromised state falls inside `suspected_compromise_since`,
-/// references an unknown/unauthoritative `Txn`, or violates drill preconditions.
+/// lacks `ledger_observed_at` when a compromise window is specified, references an
+/// unknown/unauthoritative `Txn`, or violates drill preconditions.
 pub fn execute_compromise_resign_from_authority(
     compromised_states: &[SignedNodeState],
     authoritative_trees: &BTreeMap<Txn, AuthoritativeTreeRecord>,
@@ -135,7 +151,8 @@ fn resign_compromised_internal(
     let started = Instant::now();
 
     // 1. Verify pre-compromise envelopes share one compromised node key, have unique Txns,
-    //    do not fall inside `suspected_compromise_since`, and exist in `authoritative_trees`.
+    //    do not fall inside `suspected_compromise_since` (judged against ledger_observed_at
+    //    as well as signed_at; CCA-055), and exist in `authoritative_trees`.
     let mut verified_before = Vec::with_capacity(compromised_states.len());
     let mut seen_txns = BTreeSet::new();
     let mut target_key_id: Option<KeyId> = None;
@@ -143,22 +160,44 @@ fn resign_compromised_internal(
     let mut target_node: Option<SpiffeId> = None;
     for signed in compromised_states {
         let verified = verify_node_state(signed, None, roots, revocations, now)?;
-        if let Some(window_start) = suspected_compromise_since
-            && verified.state.signed_at >= window_start
-        {
-            return Err(NodeStateError::CompromiseWindow);
-        }
         if !seen_txns.insert(verified.state.txn.clone()) {
             return Err(NodeStateError::DrillPrecondition(
                 "duplicate delegation tree in compromised states",
             ));
         }
-        if let Some(auth_map) = authoritative_trees
-            && !auth_map.contains_key(&verified.state.txn)
-        {
-            return Err(NodeStateError::DrillPrecondition(
-                "compromised state references unauthoritative delegation tree",
-            ));
+        let auth_record = if let Some(auth_map) = authoritative_trees {
+            let rec =
+                auth_map
+                    .get(&verified.state.txn)
+                    .ok_or(NodeStateError::DrillPrecondition(
+                        "compromised state references unauthoritative delegation tree",
+                    ))?;
+            if rec.authoritative_key_epoch >= MAX_KEY_EPOCH {
+                return Err(NodeStateError::DrillPrecondition(
+                    "authoritative key_epoch exceeds MAX_KEY_EPOCH",
+                ));
+            }
+            Some(rec)
+        } else {
+            if verified.state.key_epoch >= MAX_KEY_EPOCH {
+                return Err(NodeStateError::DrillPrecondition(
+                    "compromised state key_epoch exceeds MAX_KEY_EPOCH",
+                ));
+            }
+            None
+        };
+        if let Some(window_start) = suspected_compromise_since {
+            if verified.state.signed_at >= window_start {
+                return Err(NodeStateError::CompromiseWindow);
+            }
+            if let Some(auth) = auth_record {
+                let observed = auth
+                    .ledger_observed_at
+                    .ok_or(NodeStateError::CompromiseWindow)?;
+                if observed >= window_start {
+                    return Err(NodeStateError::CompromiseWindow);
+                }
+            }
         }
         if let Some(prev_key) = &target_key_id {
             if *prev_key != verified.key_id {
@@ -241,7 +280,9 @@ fn resign_compromised_internal(
                 sub: auth.sub.clone(),
                 node_id: replacement_signer.subject().clone(),
                 pod_uid: replacement_signer.pod_uid().cloned(),
-                key_epoch: prior.state.key_epoch.saturating_add(1),
+                // CCA-055: derive replacement epoch strictly from authoritative record,
+                // never inheriting an inflated epoch from compromised-key input.
+                key_epoch: auth.authoritative_key_epoch.saturating_add(1),
                 revocation_seq: auth.min_revocation_seq,
                 signed_at: now,
                 expires_at,
@@ -280,7 +321,7 @@ fn resign_compromised_internal(
     }
 
     // 2. Revoke the compromised node key only after all preconditions and authoritative rebuilds pass.
-    revocations.revoke(revoked_key_id.clone(), revoked_serial);
+    revocations.revoke(revoked_key_id.clone(), revoked_serial)?;
 
     // 3. Prove every pre-revocation state is immediately rejected after revocation.
     let mut verified_old_rejected: usize = 0;
