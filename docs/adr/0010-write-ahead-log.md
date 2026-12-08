@@ -27,6 +27,20 @@ number.
   acknowledged without a second write, so a retry is harmless. Two different
   statements of the same kind for one operation are a conflict, which the
   replica refuses and reports.
+- Which workload may write which kind of statement is one grant, applied
+  twice. A replica refuses a caller that has no grant for the kind. A reader
+  keeps a verified statement only if the workload its signing key is
+  certified for has that grant, and reports the rest without joining them.
+  A good signature under an enrolled node's key is therefore not enough to
+  speak for another service: an enforcement point cannot supply the mint
+  record or the approval use of its own call, through any replica.
+- An operation's intent and the outcome its writer records come from one
+  instance of the workload: the pod the signing key is certified for, or the
+  key itself where the certificate names no pod. A replica that holds one of
+  the two refuses the other from another instance, in either order, and
+  reconciliation reports a pair whose writers differ. An outcome that
+  resolves an earlier `unknown` is a separate statement and may be written
+  elsewhere.
 - The client writes to all replicas in parallel and proceeds when a quorum
   (two of three by default) has acknowledged within the deadline. If it has
   not, the call is refused before dispatch with a retryable reason. A
@@ -35,7 +49,9 @@ number.
 - Reconciliation is a pure function over the statements of an operation:
   an intent with no outcome is `unknown` and holds further mints for that
   operation until an operator or the backend's idempotency answer resolves
-  it.
+  it. An outcome of `unknown` that nothing has resolved is reported five
+  minutes after it was written (proposed, like the interval for an intent
+  with no outcome), and stays reported until it is resolved.
 
 ## Consequences
 

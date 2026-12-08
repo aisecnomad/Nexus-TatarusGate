@@ -15,7 +15,7 @@ use tatarus_wal::{
 
 use crate::common::{
     NOW, Node, Pki, approval_use, approved_mint, engine, high_impact_intent, intent, key_id, mint,
-    op, outcome, revocation, sorted, token_service,
+    op, outcome, revocation, revocation_service, sorted, sorted_and_refused, token_service,
 };
 
 /// Every call in these tests is written at [`NOW`] and must end a minute
@@ -29,16 +29,19 @@ struct World {
     pki: Pki,
     engine: Node,
     tokens: Node,
+    revocations: Node,
 }
 
 fn world() -> World {
     let pki = Pki::new(KeyCustody::Hardware);
     let engine = pki.node(&engine());
     let tokens = pki.node(&token_service());
+    let revocations = pki.node(&revocation_service());
     World {
         pki,
         engine,
         tokens,
+        revocations,
     }
 }
 
@@ -90,14 +93,17 @@ fn run(
     unverified: &[UnverifiedRecord],
     now: UnixMillis,
 ) -> Vec<Finding> {
-    let records = sorted(records);
+    // As a reader does it: what a writer had no grant for is reported with
+    // what did not verify, and is not joined.
+    let (records, refused) = sorted_and_refused(records);
+    let unverified: Vec<UnverifiedRecord> = unverified.iter().cloned().chain(refused).collect();
     reconcile(
         &records.intents,
         &records.outcomes,
         &records.mints,
         &records.approval_uses,
         receipts,
-        unverified,
+        &unverified,
         now,
     )
 }
@@ -142,8 +148,10 @@ fn records_that_agree_with_each_other_give_no_findings() {
         // A token that is not for a dispatch.
         w.mint(9, None),
         // A kill. It joins to nothing.
-        w.pki
-            .verified(&w.tokens, &Statement::RevocationAccepted(revocation(NOW))),
+        w.pki.verified(
+            &w.revocations,
+            &Statement::RevocationAccepted(revocation(NOW)),
+        ),
     ];
     assert_eq!(
         run(records, &receipts(&[1]), &[], late),
@@ -659,13 +667,20 @@ fn a_committed_outcome_with_a_receipt_is_not_reported() {
 #[test]
 fn only_a_committed_outcome_needs_a_receipt() {
     let w = world();
-    for result in [Outcome::Rejected, Outcome::NotSent, Outcome::Unknown] {
+    for result in [Outcome::Rejected, Outcome::NotSent] {
         let records = vec![w.intent(7), w.outcome(7, result, NOW)];
         assert!(
             run(records, &no_receipts(), &[], overdue()).is_empty(),
             "{result:?}"
         );
     }
+    // An unknown outcome needs no receipt either. What it needs is a
+    // resolution, and that is its own finding.
+    let records = vec![w.intent(7), w.outcome(7, Outcome::Unknown, NOW)];
+    assert_eq!(
+        kinds(&run(records, &no_receipts(), &[], overdue())),
+        vec![FindingKind::UnresolvedOutcome]
+    );
 }
 
 #[test]
@@ -791,8 +806,10 @@ fn no_finding_says_that_an_action_failed() {
 fn a_revocation_record_takes_no_part_in_the_join() {
     let w = world();
     let records = sorted(vec![
-        w.pki
-            .verified(&w.tokens, &Statement::RevocationAccepted(revocation(NOW))),
+        w.pki.verified(
+            &w.revocations,
+            &Statement::RevocationAccepted(revocation(NOW)),
+        ),
         w.intent(1),
     ]);
     assert_eq!(records.revocations.len(), 1);
@@ -852,19 +869,36 @@ fn subject_and_outcome_node_disagreements_are_reported() {
     bad_mint.sub = tatarus_core::Subject::parse("usr_ffffffffffffffff").unwrap();
     let bad_mint_rec = w.pki.verified(&w.tokens, &Statement::Mint(bad_mint));
 
-    let other_id = crate::common::spiffe("gateway", "other-engine");
-    let other_node = w.pki.node(&other_id);
+    // Another instance of the Engine: the same workload under another key.
+    let other_node = w.pki.node(&engine());
     let foreign_outcome = w.pki.verified(
         &other_node,
-        &Statement::Outcome(outcome(&other_id, 11, NOW, Outcome::Committed)),
+        &Statement::Outcome(outcome(&engine(), 11, NOW, Outcome::Committed)),
     );
 
     let findings = run(
-        vec![intent, bad_mint_rec, foreign_outcome],
+        vec![intent.clone(), bad_mint_rec.clone(), foreign_outcome],
         &receipts(&[11]),
         &[],
         NOW,
     );
     assert!(kinds(&findings).contains(&FindingKind::SubjectDisagreement));
     assert!(kinds(&findings).contains(&FindingKind::OutcomeNodeDisagreement));
+
+    // An outcome from a workload that may write none is not joined at all:
+    // it is reported as a record that was not used.
+    let stranger_id = crate::common::spiffe("gateway", "other-engine");
+    let stranger = w.pki.node(&stranger_id);
+    let ungranted = w.pki.verified(
+        &stranger,
+        &Statement::Outcome(outcome(&stranger_id, 11, NOW, Outcome::Committed)),
+    );
+    let findings = run(
+        vec![intent, bad_mint_rec, ungranted],
+        &receipts(&[11]),
+        &[],
+        NOW,
+    );
+    assert!(kinds(&findings).contains(&FindingKind::UnverifiedRecord));
+    assert!(!kinds(&findings).contains(&FindingKind::OutcomeNodeDisagreement));
 }

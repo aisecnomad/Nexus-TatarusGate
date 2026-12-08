@@ -31,11 +31,13 @@
 //!    caller as its writer where it names one, and a high-impact statement
 //!    is not signed under evaluation custody;
 //! 5. the statement's time is within a minute of the replica's clock;
-//! 6. the replica holds no contradicting statement (record 0010).
+//! 6. the replica holds no contradicting statement (record 0010), and where
+//!    the statement is an intent or the outcome its writer records, the
+//!    replica does not hold the other of the two from another instance of
+//!    the workload.
 //!
 //! The answer is sent after the record is on disk.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,8 +56,8 @@ use tatarus_trust::{TrustRoots, verify_node_chain};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 
+pub use crate::access::WalAccess;
 use crate::record::{RecordError, WalRecord};
-use crate::statement::StatementKind;
 use crate::store::{MAX_PAGE_RECORDS, StoreError, StoreOpenReport, WalStore};
 use crate::wire::{
     AppendAck, AppendRequest, HEALTH_PATH, HealthReport, MAX_REQUEST_BYTES, RECORDS_PATH,
@@ -70,75 +72,6 @@ pub const MAX_STATEMENT_SKEW: Duration = Duration::from_secs(60);
 
 /// How many records a read returns when it does not say.
 const DEFAULT_READ_LIMIT: usize = 100;
-
-/// Who may use a replica, and for what. Deny by default.
-///
-/// A writer is granted the kinds of statement it may write: the Engine's
-/// node writes intents and outcomes, the Token Service's writes mint records
-/// and approval uses, and the Revocation service's writes its acceptances. A
-/// node whose key is stolen then cannot forge the records of another
-/// service.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WalAccess {
-    writers: BTreeMap<SpiffeId, BTreeSet<StatementKind>>,
-    readers: BTreeSet<SpiffeId>,
-}
-
-impl WalAccess {
-    /// Nobody may do anything.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Lets `workload` write statements of `kinds`. Calling it again for
-    /// the same workload adds kinds.
-    #[must_use]
-    pub fn allow_writer(
-        mut self,
-        workload: SpiffeId,
-        kinds: impl IntoIterator<Item = StatementKind>,
-    ) -> Self {
-        self.writers.entry(workload).or_default().extend(kinds);
-        self
-    }
-
-    /// Lets `workload` read records.
-    #[must_use]
-    pub fn allow_reader(mut self, workload: SpiffeId) -> Self {
-        self.readers.insert(workload);
-        self
-    }
-
-    /// Whether `workload` may write a statement of `kind`.
-    #[must_use]
-    pub fn may_write(&self, workload: &SpiffeId, kind: StatementKind) -> bool {
-        self.writers
-            .get(workload)
-            .is_some_and(|kinds| kinds.contains(&kind))
-    }
-
-    /// Whether `workload` may read records.
-    #[must_use]
-    pub fn may_read(&self, workload: &SpiffeId) -> bool {
-        self.readers.contains(workload)
-    }
-
-    /// Whether `workload` may write at least one kind of statement.
-    #[must_use]
-    pub fn is_writer(&self, workload: &SpiffeId) -> bool {
-        self.writers
-            .get(workload)
-            .is_some_and(|kinds| !kinds.is_empty())
-    }
-
-    /// Whether `workload` may ask for the health report: any workload that
-    /// may write or read.
-    #[must_use]
-    pub fn may_see_health(&self, workload: &SpiffeId) -> bool {
-        self.may_read(workload) || self.is_writer(workload)
-    }
-}
 
 /// Everything a replica needs besides its store and its TLS configuration.
 #[derive(Debug, Clone)]
@@ -333,6 +266,7 @@ async fn append(
                 | RecordError::BadSignature
                 | RecordError::NodeMismatch
                 | RecordError::OutsideKeyWindow => Stage::Authenticate,
+                RecordError::WriterNotGranted => Stage::Admit,
             };
             return refuse(error.reason(), stage);
         }
@@ -355,6 +289,9 @@ async fn append(
                     // The digest is a hash and safe to log; it lets an
                     // operator find both statements.
                     tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement that contradicts one already stored");
+                }
+                StoreError::OtherWriter { kind } => {
+                    tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement for an operation whose other half another instance wrote");
                 }
                 StoreError::Log(_)
                 | StoreError::NoChain

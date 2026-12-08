@@ -10,10 +10,19 @@
 //! # What goes in
 //!
 //! The statements are [`Attested`], which can be made only from a
-//! [`VerifiedRecord`]: nothing that has not been verified takes part in the
-//! join. Records that did not verify are passed in separately as
+//! [`VerifiedRecord`] whose signer is granted that kind of statement
+//! ([`VerifiedRecords::from_verified`]): nothing that has not been verified
+//! takes part in the join, and neither does a mint record or an approval use
+//! that some other enrolled node signed. Records that did not verify, or
+//! whose writer has no grant for their kind, are passed in separately as
 //! [`UnverifiedRecord`] and are reported, never joined. A forged intent
-//! therefore cannot hide a missing one.
+//! therefore cannot hide a missing one, and a forged approval use cannot
+//! make an unapproved call look approved.
+//!
+//! The grant is checked here as well as at the replica because the reader
+//! does not take a replica's word for it. Reconciliation is what finds a
+//! component that misbehaved, and a replica that stored what it should have
+//! refused is one.
 //!
 //! The input is the union of what the replicas hold. A record that two
 //! replicas hold appears twice; it is counted once, by its digest.
@@ -29,9 +38,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
-use tatarus_core::{OperationId, Outcome, Sha256Digest, SpiffeId, UnixMillis};
+use tatarus_core::{OperationId, Outcome, Sha256Digest, UnixMillis};
 
-use crate::record::{RecordError, VerifiedRecord, WalRecord};
+use crate::access::WalAccess;
+use crate::record::{RecordError, VerifiedRecord, WalRecord, Writer};
 use crate::statement::{
     ApprovalUse, DispatchIntent, DispatchOutcome, MintRecord, RevocationAccepted, Statement,
     StatementKind,
@@ -44,12 +54,14 @@ use crate::statement::{
 pub const RECEIPT_GRACE: Duration = Duration::from_secs(30);
 
 /// A statement whose record has been verified: the type that says a
-/// signature and an attribution were checked.
+/// signature and an attribution were checked, and that the workload that
+/// signed is one that may write this kind of statement.
 ///
 /// There is no public constructor. Use [`VerifiedRecords::from_verified`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attested<T> {
     digest: Sha256Digest,
+    writer: Writer,
     statement: T,
 }
 
@@ -64,6 +76,12 @@ impl<T> Attested<T> {
     #[must_use]
     pub fn statement(&self) -> &T {
         &self.statement
+    }
+
+    /// The instance of the workload that signed the record.
+    #[must_use]
+    pub fn writer(&self) -> &Writer {
+        &self.writer
     }
 }
 
@@ -84,31 +102,71 @@ pub struct VerifiedRecords {
 }
 
 impl VerifiedRecords {
-    /// Sorts verified records by the kind of statement they hold.
+    /// Sorts verified records by the kind of statement they hold, keeping
+    /// those whose signer `writers` grants that kind.
+    ///
+    /// A good signature under a certified node audit key says which workload
+    /// signed, and not that the workload may say what the statement says.
+    /// Every enrolled node has such a key, and an approval use and an
+    /// accepted revocation name no writer at all. So a record is kept only
+    /// if the workload its key is certified for is granted the record's kind
+    /// in `writers`: the same grants the replicas are configured with.
+    ///
+    /// The second value holds the records that were not kept, each as an
+    /// [`UnverifiedRecord`] with [`RecordError::WriterNotGranted`]. Pass
+    /// them to [`reconcile`] together with the records that did not verify,
+    /// so that each is reported.
     #[must_use]
-    pub fn from_verified(records: impl IntoIterator<Item = VerifiedRecord>) -> Self {
+    pub fn from_verified(
+        records: impl IntoIterator<Item = VerifiedRecord>,
+        writers: &WalAccess,
+    ) -> (Self, Vec<UnverifiedRecord>) {
         let mut sorted = Self::default();
+        let mut refused = Vec::new();
         for record in records {
+            if !writers.may_write(record.subject(), record.statement().kind()) {
+                refused.push(UnverifiedRecord::new(
+                    record.record(),
+                    RecordError::WriterNotGranted,
+                ));
+                continue;
+            }
             let digest = record.digest();
+            let writer = record.writer().clone();
             match record.into_statement() {
-                Statement::Intent(statement) => sorted.intents.push(Attested { digest, statement }),
-                Statement::Outcome(statement) => {
-                    sorted.outcomes.push(Attested { digest, statement });
-                }
-                Statement::Mint(statement) => sorted.mints.push(Attested { digest, statement }),
-                Statement::ApprovalUse(statement) => {
-                    sorted.approval_uses.push(Attested { digest, statement });
-                }
-                Statement::RevocationAccepted(statement) => {
-                    sorted.revocations.push(Attested { digest, statement });
-                }
+                Statement::Intent(statement) => sorted.intents.push(Attested {
+                    digest,
+                    writer,
+                    statement,
+                }),
+                Statement::Outcome(statement) => sorted.outcomes.push(Attested {
+                    digest,
+                    writer,
+                    statement,
+                }),
+                Statement::Mint(statement) => sorted.mints.push(Attested {
+                    digest,
+                    writer,
+                    statement,
+                }),
+                Statement::ApprovalUse(statement) => sorted.approval_uses.push(Attested {
+                    digest,
+                    writer,
+                    statement,
+                }),
+                Statement::RevocationAccepted(statement) => sorted.revocations.push(Attested {
+                    digest,
+                    writer,
+                    statement,
+                }),
             }
         }
-        sorted
+        (sorted, refused)
     }
 }
 
-/// A record that was read and did not verify.
+/// A record that was read and did not verify, or that verified under the key
+/// of a workload with no grant to write its kind.
 ///
 /// Its contents are not trusted, so it is not joined to anything. What it
 /// claims to be about is kept only to tell an operator where to look.
@@ -225,7 +283,8 @@ pub enum FindingKind {
     /// The intent and a mint for one operation name different subjects.
     SubjectDisagreement,
     /// A non-resolution outcome was written by another node than the
-    /// operation's intent.
+    /// operation's intent: another workload, or another instance of the
+    /// same workload (see [`Writer`]).
     OutcomeNodeDisagreement,
     /// One approval ticket appears in more than one record. A ticket is
     /// single-use; a second record is a second use, including on another
@@ -233,13 +292,17 @@ pub enum FindingKind {
     ApprovalTicketReused,
     /// An outcome of `committed` has no receipt, after the grace period.
     CommittedWithoutReceipt,
-    /// A record did not verify.
+    /// An outcome of `unknown` was recorded more than
+    /// [`INTENT_WITHOUT_OUTCOME_AFTER`] ago, and no later statement says
+    /// what became of the call.
+    UnresolvedOutcome,
+    /// A record did not verify, or its signer may not write its kind.
     UnverifiedRecord,
 }
 
 impl FindingKind {
     /// Every kind.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::IntentWithoutOutcome,
         Self::OutcomeWithoutIntent,
         Self::MintWithoutIntent,
@@ -254,6 +317,7 @@ impl FindingKind {
         Self::OutcomeNodeDisagreement,
         Self::ApprovalTicketReused,
         Self::CommittedWithoutReceipt,
+        Self::UnresolvedOutcome,
         Self::UnverifiedRecord,
     ];
 
@@ -291,6 +355,9 @@ impl FindingKind {
             Self::OutcomeNodeDisagreement => {
                 "A non-resolution outcome was written by a node different from the intent writer."
             }
+            Self::UnresolvedOutcome => {
+                "An outcome of unknown has not been resolved; what the call did is not known."
+            }
             Self::ApprovalTicketReused => "One approval ticket was used in more than one record.",
             Self::CommittedWithoutReceipt => {
                 "The action committed and the ledger holds no receipt for it yet."
@@ -317,6 +384,8 @@ impl FindingKind {
             | Self::OutcomeNodeDisagreement
             | Self::ApprovalTicketReused
             | Self::CommittedWithoutReceipt
+            // The operation is already recorded as unknown.
+            | Self::UnresolvedOutcome
             | Self::UnverifiedRecord => None,
         }
     }
@@ -411,21 +480,66 @@ fn subjects_disagree(
     subjects.len() > 1
 }
 
-/// Non-resolution outcomes written by a node different from the operation's intent.
+/// Who signed each intent and outcome, by the digest of its record.
+fn writers_of<'a>(
+    intents: &'a [Attested<DispatchIntent>],
+    outcomes: &'a [Attested<DispatchOutcome>],
+) -> BTreeMap<Sha256Digest, &'a Writer> {
+    let intents = intents.iter().map(|record| (record.digest, &record.writer));
+    let outcomes = outcomes
+        .iter()
+        .map(|record| (record.digest, &record.writer));
+    intents.chain(outcomes).collect()
+}
+
+/// Whether a non-resolution outcome was signed by another instance than the
+/// ones that signed the operation's intents.
+///
+/// The comparison is of who signed and not of the `node` the statements
+/// name: every pod of one deployment names the same workload, and only the
+/// certificate of the signing key tells them apart.
 fn outcome_nodes_disagree(
     intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
     outcomes: Option<&BTreeMap<Sha256Digest, &DispatchOutcome>>,
+    writers: &BTreeMap<Sha256Digest, &Writer>,
 ) -> bool {
     let Some(outcomes) = outcomes else {
         return false;
     };
-    let intent_nodes: BTreeSet<&SpiffeId> = intents.values().map(|intent| &intent.node).collect();
-    if intent_nodes.is_empty() {
+    let intent_writers: BTreeSet<&Writer> = intents
+        .keys()
+        .filter_map(|digest| writers.get(digest).copied())
+        .collect();
+    if intent_writers.is_empty() {
         return false;
     }
-    outcomes
+    outcomes.iter().any(|(digest, outcome)| {
+        outcome.resolved_by.is_none()
+            && writers
+                .get(digest)
+                .is_none_or(|writer| !intent_writers.contains(writer))
+    })
+}
+
+/// The records of an operation whose outcome is still unknown, and when it
+/// first became so: the outcomes of `unknown`, where no outcome that
+/// resolves one says anything else.
+fn unresolved_unknown(
+    outcomes: &BTreeMap<Sha256Digest, &DispatchOutcome>,
+) -> Option<(UnixMillis, Vec<Sha256Digest>)> {
+    let resolved = outcomes
         .values()
-        .any(|outcome| outcome.resolved_by.is_none() && !intent_nodes.contains(&outcome.node))
+        .any(|outcome| outcome.resolved_by.is_some() && outcome.outcome != Outcome::Unknown);
+    if resolved {
+        return None;
+    }
+    let unknown = || {
+        outcomes
+            .iter()
+            .filter(|(_, outcome)| outcome.outcome == Outcome::Unknown)
+    };
+    let since = unknown().map(|(_, outcome)| outcome.time).min()?;
+    Some((since, unknown().map(|(digest, _)| *digest).collect()))
 }
 
 /// Approval digests on the intent, a mint, and an approval use.
@@ -531,11 +645,17 @@ fn approved_without_approval_use(
 /// - **Subject disagreement**: an intent and a mint for one operation name
 ///   different originating subjects.
 /// - **Outcome node disagreement**: a non-resolution outcome was signed by a
-///   different node than the operation's intent.
+///   different node than the operation's intent. Two pods of one deployment
+///   are different nodes: the comparison is of the pod, or failing that the
+///   key, that each record's signing key is certified for.
 /// - **Approval ticket reused**: more than one record uses one ticket. The
 ///   same record read twice is one use.
 /// - **Committed without receipt**: an outcome of `committed` that is at
 ///   least [`RECEIPT_GRACE`] old, for an operation `receipts` does not list.
+/// - **Unresolved outcome**: an operation with an outcome of `unknown` and
+///   no outcome that resolves it to anything else, once `now` is at or after
+///   the time of its first `unknown` plus [`INTENT_WITHOUT_OUTCOME_AFTER`].
+///   A resolution that itself says `unknown` resolves nothing.
 /// - **Unverified record**: every record in `unverified`.
 #[must_use]
 pub fn reconcile(
@@ -547,6 +667,7 @@ pub fn reconcile(
     unverified: &[UnverifiedRecord],
     now: UnixMillis,
 ) -> Vec<Finding> {
+    let writers = writers_of(intents, outcomes);
     let intents = by_operation(intents, |s| Some(&s.operation_id));
     let outcomes = by_operation(outcomes, |s| Some(&s.operation_id));
     let mints = by_operation(mints, |s| s.operation_id.as_ref());
@@ -601,7 +722,7 @@ pub fn reconcile(
                     .collect(),
             );
         }
-        if outcome_nodes_disagree(operation_intents, operation_outcomes) {
+        if outcome_nodes_disagree(operation_intents, operation_outcomes, &writers) {
             push(
                 FindingKind::OutcomeNodeDisagreement,
                 Some(operation_id),
@@ -670,6 +791,11 @@ pub fn reconcile(
                 Some(operation_id),
                 digests(operation_outcomes).collect(),
             );
+        }
+        if let Some((since, records)) = unresolved_unknown(operation_outcomes)
+            && now >= since.plus(INTENT_WITHOUT_OUTCOME_AFTER)
+        {
+            push(FindingKind::UnresolvedOutcome, Some(operation_id), records);
         }
         if !receipts.contains(operation_id) {
             for (digest, outcome) in operation_outcomes {

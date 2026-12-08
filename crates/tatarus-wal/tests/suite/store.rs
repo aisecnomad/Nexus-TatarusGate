@@ -16,7 +16,7 @@ use tatarus_wal::statement::{
     DispatchOutcome, MintRecord, Resolution, RevocationAccepted, Statement,
 };
 use tatarus_wal::store::{MAX_PAGE_RECORDS, StoreOpenReport, default_log_options};
-use tatarus_wal::{StoreError, VerifiedRecord, WalRecord, WalStore};
+use tatarus_wal::{StatementKind, StoreError, VerifiedRecord, WalRecord, WalStore};
 use tempfile::TempDir;
 
 use crate::common::{
@@ -632,6 +632,17 @@ fn every_store_error_maps_to_a_reason() {
         StoreError::Damaged { position: 1 }.reason(),
         Reason::RecordUnavailable
     );
+    // A statement the log's rules forbid: the answer is final, not a retry.
+    for kind in [
+        StatementKind::DispatchIntent,
+        StatementKind::DispatchOutcome,
+    ] {
+        assert_eq!(StoreError::Conflict { kind }.reason(), Reason::PolicyDenied);
+        assert_eq!(
+            StoreError::OtherWriter { kind }.reason(),
+            Reason::PolicyDenied
+        );
+    }
 }
 
 // ---- File modes -----------------------------------------------------------
@@ -679,7 +690,9 @@ async fn a_non_resolution_outcome_from_another_node_than_the_intent_is_refused()
     );
     assert!(matches!(
         store.append(&foreign_outcome).await.unwrap_err(),
-        StoreError::Conflict { .. }
+        StoreError::OtherWriter {
+            kind: StatementKind::DispatchOutcome
+        }
     ));
 
     // Explicit resolution outcome written under Resolution authority is still accepted.

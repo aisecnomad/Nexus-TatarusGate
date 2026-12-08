@@ -25,7 +25,9 @@ use tatarus_wal::statement::{
     ApprovalUse, Approver, Approvers, BackendReference, BundleVersions, DispatchIntent,
     DispatchOutcome, MintKind, MintRecord, RevocationAccepted, RevocationTarget, Scopes,
 };
-use tatarus_wal::{NodeSigner, Statement, VerifiedRecord, WalRecord};
+use tatarus_wal::{
+    NodeSigner, Statement, StatementKind, UnverifiedRecord, VerifiedRecord, WalAccess, WalRecord,
+};
 use tempfile::TempDir;
 
 /// The time every test starts at, as milliseconds since the epoch.
@@ -51,6 +53,29 @@ pub(crate) fn engine() -> SpiffeId {
 /// The workload of the Token Service.
 pub(crate) fn token_service() -> SpiffeId {
     spiffe("tatarus-system", "token-service")
+}
+
+/// The workload of the Revocation service.
+pub(crate) fn revocation_service() -> SpiffeId {
+    spiffe("tatarus-system", "revocation")
+}
+
+/// Which workload may write which kind of statement: the grants the replicas
+/// and the readers of these tests are configured with.
+pub(crate) fn writers() -> WalAccess {
+    WalAccess::new()
+        .allow_writer(
+            engine(),
+            [
+                StatementKind::DispatchIntent,
+                StatementKind::DispatchOutcome,
+            ],
+        )
+        .allow_writer(
+            token_service(),
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        )
+        .allow_writer(revocation_service(), [StatementKind::RevocationAccepted])
 }
 
 pub(crate) fn pod(n: u8) -> PodUid {
@@ -268,9 +293,19 @@ impl Pki {
 
 pub(crate) const HOUR: Duration = Duration::from_secs(60 * 60);
 
-/// Sorts verified records for the reconciliation tests.
+/// Sorts verified records as a reader does, under [`writers`]: the records
+/// kept, and those whose signer may not write their kind.
+pub(crate) fn sorted_and_refused(
+    records: impl IntoIterator<Item = VerifiedRecord>,
+) -> (VerifiedRecords, Vec<UnverifiedRecord>) {
+    VerifiedRecords::from_verified(records, &writers())
+}
+
+/// Sorts verified records that their writers were all entitled to write.
 pub(crate) fn sorted(records: impl IntoIterator<Item = VerifiedRecord>) -> VerifiedRecords {
-    VerifiedRecords::from_verified(records)
+    let (sorted, refused) = sorted_and_refused(records);
+    assert!(refused.is_empty(), "a writer has no grant: {refused:?}");
+    sorted
 }
 
 // ---- Statements -----------------------------------------------------------

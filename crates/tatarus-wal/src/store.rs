@@ -34,7 +34,7 @@ use tatarus_trust::NodeChain;
 use tokio::sync::OnceCell;
 
 use crate::framed::{FramedLog, FramedLogOptions, LogError, OpenReport};
-use crate::record::{VerifiedRecord, WalRecord};
+use crate::record::{VerifiedRecord, WalRecord, Writer};
 use crate::statement::{Statement, StatementKey, StatementKind};
 
 /// The largest entry the store writes, in bytes: an envelope of at most
@@ -79,6 +79,16 @@ pub enum StoreError {
         /// The kind of statement that was refused.
         kind: StatementKind,
     },
+    /// The store holds the other half of the operation, an intent or the
+    /// outcome its writer recorded, and another instance wrote it. Only the
+    /// instance that wrote an operation's intent says what became of the
+    /// call; an outcome that resolves an earlier `unknown` is a separate
+    /// statement and is not held to this.
+    #[error("the operation's intent and its {kind} have different writers")]
+    OtherWriter {
+        /// The kind of statement that was refused.
+        kind: StatementKind,
+    },
     /// An entry on the log cannot be read as a record. It passed its
     /// checksum, so this is not a torn write.
     #[error("the entry at position {position} cannot be read as a record")]
@@ -102,7 +112,7 @@ impl StoreError {
             Self::NoChain => Reason::MalformedRequest,
             // The list of reasons has none for a contradiction. A rule of the
             // log forbids the statement, which is what `PolicyDenied` says.
-            Self::Conflict { .. } => Reason::PolicyDenied,
+            Self::Conflict { .. } | Self::OtherWriter { .. } => Reason::PolicyDenied,
             Self::Log(_) | Self::Encode | Self::Damaged { .. } => Reason::RecordUnavailable,
         }
     }
@@ -133,8 +143,9 @@ pub struct StoreOpenReport {
     /// else wrote to.
     pub repeated_entries: u64,
     /// How many entries contradicted an earlier entry: a different statement
-    /// for the same subject. A store never writes one. Both are kept and
-    /// both are indexed, so that reconciliation reports the contradiction.
+    /// for the same subject, or the other half of an operation written by
+    /// another instance. A store never writes one. Both are kept and both
+    /// are indexed, so that reconciliation reports the contradiction.
     pub conflicting_entries: u64,
 }
 
@@ -168,22 +179,53 @@ impl Page {
     }
 }
 
+/// The first statement the store took for a subject, and who signed it.
+struct Claim {
+    digest: Sha256Digest,
+    writer: Writer,
+}
+
 #[derive(Default)]
 struct Index {
     slots: HashMap<Sha256Digest, Arc<OnceCell<u64>>>,
-    claims: HashMap<StatementKey, Sha256Digest>,
-    intent_nodes: HashMap<OperationId, tatarus_core::SpiffeId>,
+    claims: HashMap<StatementKey, Claim>,
     by_operation: HashMap<OperationId, Vec<u64>>,
     by_jti: HashMap<Jti, Vec<u64>>,
 }
 
-impl Index {
-    fn note(&mut self, position: u64, statement: &Statement) {
-        if let Statement::Intent(intent) = statement {
-            self.intent_nodes
-                .entry(intent.operation_id.clone())
-                .or_insert_with(|| intent.node.clone());
+/// The key of the other half of an operation: an intent's is the outcome its
+/// writer records, and that outcome's is the intent. Statements that are not
+/// one of the two have none, and neither has an outcome that resolves an
+/// earlier `unknown`, which a person or another service may write.
+fn counterpart(key: &StatementKey) -> Option<StatementKey> {
+    match key {
+        StatementKey::Intent(operation_id) => Some(StatementKey::Outcome {
+            operation_id: operation_id.clone(),
+            resolution: false,
+        }),
+        StatementKey::Outcome {
+            operation_id,
+            resolution: false,
+        } => Some(StatementKey::Intent(operation_id.clone())),
+        StatementKey::Outcome {
+            resolution: true, ..
         }
+        | StatementKey::Mint(_)
+        | StatementKey::ApprovalUse(_)
+        | StatementKey::Revocation { .. } => None,
+    }
+}
+
+impl Index {
+    /// Whether the store holds the other half of the operation `key` belongs
+    /// to, written by another instance than `writer`.
+    fn other_writer_holds_counterpart(&self, key: &StatementKey, writer: &Writer) -> bool {
+        counterpart(key)
+            .and_then(|other| self.claims.get(&other))
+            .is_some_and(|held| held.writer != *writer)
+    }
+
+    fn note(&mut self, position: u64, statement: &Statement) {
         if let Some(operation_id) = statement.operation_id() {
             self.by_operation
                 .entry(operation_id.clone())
@@ -282,16 +324,34 @@ impl WalStore {
             if failure.is_some() {
                 return;
             }
-            match decode_entry(position, bytes) {
-                Ok((record, statement)) => {
+            let entry = decode_entry(position, bytes).and_then(|(record, statement)| {
+                // The entry was verified before it was written, so its
+                // certificate is read back and not judged again. One that
+                // cannot be read is damage, like a statement that cannot.
+                let writer = record
+                    .stored_writer()
+                    .ok_or(StoreError::Damaged { position })?;
+                Ok((record, statement, writer))
+            });
+            match entry {
+                Ok((record, statement, writer)) => {
                     let digest = record.digest();
                     let cell = index.slots.entry(digest).or_default().clone();
                     if cell.set(position).is_ok() {
                         index.note(position, &statement);
-                        let first = *index.claims.entry(statement.key()).or_insert(digest);
-                        if first != digest {
+                        let key = statement.key();
+                        // A store never writes either of these. A log that
+                        // something else wrote to may hold them, and both
+                        // statements are kept for reconciliation to report.
+                        let contradicts = index
+                            .claims
+                            .get(&key)
+                            .is_some_and(|held| held.digest != digest)
+                            || index.other_writer_holds_counterpart(&key, &writer);
+                        if contradicts {
                             conflicting = conflicting.saturating_add(1);
                         }
+                        index.claims.entry(key).or_insert(Claim { digest, writer });
                     } else {
                         repeated = repeated.saturating_add(1);
                     }
@@ -352,7 +412,7 @@ impl WalStore {
             // statements for one subject cannot both be in flight. It is
             // released below if the write fails.
             match index.claims.get(&key) {
-                Some(held) if *held != digest => {
+                Some(held) if held.digest != digest => {
                     self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
                     return Err(StoreError::Conflict {
                         kind: record.statement().kind(),
@@ -360,17 +420,23 @@ impl WalStore {
                 }
                 Some(_) => {}
                 None => {
-                    if let Statement::Outcome(outcome) = record.statement()
-                        && outcome.resolved_by.is_none()
-                        && let Some(intent_node) = index.intent_nodes.get(&outcome.operation_id)
-                        && intent_node != &outcome.node
-                    {
+                    // The claim carries its writer, so the check holds
+                    // against a statement that is still being written, and
+                    // in either order: an outcome held first refuses the
+                    // intent of another instance.
+                    if index.other_writer_holds_counterpart(&key, record.writer()) {
                         self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
-                        return Err(StoreError::Conflict {
-                            kind: StatementKind::DispatchOutcome,
+                        return Err(StoreError::OtherWriter {
+                            kind: record.statement().kind(),
                         });
                     }
-                    index.claims.insert(key.clone(), digest);
+                    index.claims.insert(
+                        key.clone(),
+                        Claim {
+                            digest,
+                            writer: record.writer().clone(),
+                        },
+                    );
                 }
             }
             index.slots.entry(digest).or_default().clone()
@@ -398,7 +464,11 @@ impl WalStore {
                 // one reference.
                 if Arc::strong_count(&cell) == 2 && !cell.initialized() {
                     index.slots.remove(&digest);
-                    if index.claims.get(&key) == Some(&digest) {
+                    if index
+                        .claims
+                        .get(&key)
+                        .is_some_and(|held| held.digest == digest)
+                    {
                         index.claims.remove(&key);
                     }
                 }
@@ -407,8 +477,9 @@ impl WalStore {
         }
     }
 
-    /// How many statements this store has refused as conflicting since it
-    /// was opened.
+    /// How many statements this store has refused since it was opened
+    /// because they contradicted one it holds: a different statement for the
+    /// same subject, or the other half of an operation from another writer.
     #[must_use]
     pub fn conflicts_refused(&self) -> u64 {
         self.conflicts_refused.load(Ordering::SeqCst)

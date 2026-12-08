@@ -398,7 +398,7 @@ impl fmt::Debug for OpenIntent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenIntent")
             .field("operation", &self.operation)
-            .field("intent", &self.written.as_ref().map(|w| w.durable.digest))
+            .field("intent", &self.written.as_ref().map(|w| w.durable.digest()))
             .field("node", self.recorder.node())
             .finish()
     }
@@ -516,7 +516,7 @@ impl fmt::Debug for AnsweredIntent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AnsweredIntent")
             .field("operation", &self.operation)
-            .field("intent", &self.written.as_ref().map(|w| w.durable.digest))
+            .field("intent", &self.written.as_ref().map(|w| w.durable.digest()))
             .finish_non_exhaustive()
     }
 }

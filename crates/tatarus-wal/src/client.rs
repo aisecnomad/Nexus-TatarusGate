@@ -239,6 +239,12 @@ impl fmt::Display for ReplicationMode {
 // ---- Transport -----------------------------------------------------------
 
 /// An acknowledgement from one replica, as the transport vouches for it.
+///
+/// This is what a [`Transport`] says a replica answered, and a transport
+/// builds one. It proves nothing by itself: the client counts one only if it
+/// names the replica that was asked and the digest that was sent, and what
+/// says a record is durable is a [`Durable`], which only
+/// [`WalClient::append`] makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaAck {
     /// The replica that answered, by the identity the transport proved.
@@ -415,15 +421,48 @@ impl QuorumTally {
 // ---- The client ----------------------------------------------------------
 
 /// A record that is durable on a quorum.
+///
+/// The fields are private and there is no constructor: a value of this type
+/// exists only because [`WalClient::append`] counted a quorum of
+/// acknowledgements for the record inside the deadline. Code that asks for a
+/// `Durable` before it acts cannot be handed one that was written by hand:
+///
+/// ```compile_fail
+/// use tatarus_core::Sha256Digest;
+/// use tatarus_wal::{Durable, ReplicationMode};
+///
+/// let forged = Durable {
+///     digest: Sha256Digest::from_bytes([0; 32]),
+///     mode: ReplicationMode::Single,
+///     acks: Vec::new(),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Durable {
+    digest: Sha256Digest,
+    mode: ReplicationMode,
+    acks: Vec<ReplicaAck>,
+}
+
+impl Durable {
     /// The digest of the record.
-    pub digest: Sha256Digest,
+    #[must_use]
+    pub fn digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
     /// The replication the record was written under.
-    pub mode: ReplicationMode,
+    #[must_use]
+    pub fn mode(&self) -> ReplicationMode {
+        self.mode
+    }
+
     /// The acknowledgements that were counted: one per replica, each for
-    /// `digest`.
-    pub acks: Vec<ReplicaAck>,
+    /// [`digest`](Self::digest).
+    #[must_use]
+    pub fn acks(&self) -> &[ReplicaAck] {
+        &self.acks
+    }
 }
 
 /// Why the writer cannot say a record is durable.
