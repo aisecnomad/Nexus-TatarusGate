@@ -333,20 +333,21 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                     step_indent = len(bm.group("indent")) - 2
                 block = step_block(lines, is_yaml, number - 1, step_indent)
                 preceding: list[str] = []
-                for prev_idx in range(number - 2, -1, -1):
-                    if not is_yaml[prev_idx]:
-                        continue
-                    prev_raw = lines[prev_idx]
-                    prev_code = strip_yaml_comment(prev_raw)
-                    if not prev_code.strip():
-                        continue
-                    if STEP_START_RE.match(prev_raw) and (
-                        len(prev_raw) - len(prev_raw.lstrip(" "))
-                    ) <= step_indent:
-                        if prev_raw.strip().startswith("-"):
-                            preceding.append(prev_code)
-                        break
-                    preceding.append(prev_code)
+                if not bm.group("dash"):
+                    for prev_idx in range(number - 2, -1, -1):
+                        if not is_yaml[prev_idx]:
+                            continue
+                        prev_raw = lines[prev_idx]
+                        prev_code = strip_yaml_comment(prev_raw)
+                        if not prev_code.strip():
+                            continue
+                        if STEP_START_RE.match(prev_raw) and (
+                            len(prev_raw) - len(prev_raw.lstrip(" "))
+                        ) <= step_indent:
+                            if prev_raw.strip().startswith("-"):
+                                preceding.append(prev_code)
+                            break
+                        preceding.append(prev_code)
                 if not any(
                     re.search(r"\bpersist-credentials:\s*false\b", l)
                     for l in block + preceding

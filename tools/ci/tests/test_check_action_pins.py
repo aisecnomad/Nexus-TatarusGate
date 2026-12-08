@@ -166,6 +166,15 @@ class CheckActionPins(unittest.TestCase):
         )
         self.assertTrue(any("persist-credentials" in e for e in errors), errors)
 
+    def test_preceding_checkout_persist_false_does_not_satisfy_next_checkout_step(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n          persist-credentials: false\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n          path: .ci/peer\n"
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(":8: actions/checkout without `persist-credentials: false`", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()

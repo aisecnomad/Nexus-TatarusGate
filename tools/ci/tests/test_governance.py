@@ -520,6 +520,239 @@ CONTRACTS_GATES = [
     ],
 ]
 
+WORKFLOWS = (
+    [
+        "    name: Workflow hygiene (pins, permissions, zizmor)",
+        "    runs-on: ubuntu-24.04",
+        "    timeout-minutes: 10",
+    ],
+    [
+        CHECKOUT,
+        [
+            "      - name: Every action pinned by SHA, read-only token, no persisted credentials",
+            "        run: python3 tools/ci/check_action_pins.py",
+        ],
+        [
+            "      - name: The checker's own tests",
+            "        run: python3 -m unittest discover -s tools/ci/tests",
+        ],
+        SETUP_PYTHON,
+        [
+            "      - name: Install audit tools from hash-locked requirements",
+            "        run: |",
+            "          python -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements.txt",
+        ],
+        [
+            "      - name: Static audit of every workflow",
+            "        run: zizmor --offline --no-progress --strict-collection --persona regular --min-severity low --min-confidence medium --format plain .github/workflows",
+        ],
+    ],
+)
+
+SECRETS = (
+    [
+        "    name: Secret scan (full history)",
+        "    runs-on: ubuntu-24.04",
+        "    timeout-minutes: 10",
+    ],
+    [
+        [
+            "      - uses: actions/checkout@<pinned>",
+            "        with:",
+            "          persist-credentials: false",
+            "          fetch-depth: 0",
+        ],
+        [
+            "      - name: Fetch the pinned gitleaks release and verify its checksum",
+            '        run: bash tools/ci/fetch_gitleaks.sh "$RUNNER_TEMP/gitleaks"',
+        ],
+        [
+            "      - name: Scan every commit reachable from this ref",
+            "        run: |",
+            '          "$RUNNER_TEMP/gitleaks/gitleaks" git --redact --no-banner --exit-code 1 --log-opts=HEAD .',
+        ],
+    ],
+)
+
+CONFORMANCE = (
+    [
+        "    name: Conformance vectors (TypeScript)",
+        "    needs: inventory",
+        "    if: needs.inventory.outputs.has_conformance == 'true'",
+        "    runs-on: ubuntu-24.04",
+        "    timeout-minutes: 15",
+        "    defaults:",
+        "      run:",
+        "        shell: bash",
+        "        working-directory: conformance",
+    ],
+    [
+        CHECKOUT,
+        [
+            "      - uses: actions/setup-node@<pinned>",
+            "        with:",
+            '          node-version: "24"',
+            "          package-manager-cache: false",
+        ],
+        [
+            "      - name: Install from the lockfile when there is one",
+            "        run: |",
+            """          if [ -f package-lock.json ]; then npm ci --ignore-scripts; else python3 -c 'import json,sys; d=json.load(open("package.json", encoding="utf-8")); bad=[k for k in ("dependencies","devDependencies","optionalDependencies","peerDependencies","bundleDependencies","bundledDependencies") if d.get(k)]; sys.exit(1 if bad else 0)'; fi""",
+        ],
+        ["      - run: npm test --ignore-scripts"],
+    ],
+)
+
+REFERENCE = (
+    [
+        "    name: Reference gateway (Python oracle)",
+        "    needs: inventory",
+        "    if: needs.inventory.outputs.has_reference == 'true'",
+        "    runs-on: ubuntu-24.04",
+        "    timeout-minutes: 10",
+        "    defaults:",
+        "      run:",
+        "        shell: bash",
+        "        working-directory: reference",
+    ],
+    [
+        CHECKOUT,
+        SETUP_PYTHON,
+        [
+            "      - run: |",
+            "          python -m pip install --only-binary=:all: --require-hashes -r requirements.txt",
+        ],
+        ["      - run: python -m unittest discover -s tests -v"],
+        [
+            "      - name: OAuth discovery on the pinned agentgateway release",
+            "        run: |",
+            '          bash "$GITHUB_WORKSPACE/tools/ci/fetch_agentgateway.sh" "$RUNNER_TEMP/agentgateway"',
+            '          python -m tests.verify_agentgateway_discovery "$RUNNER_TEMP/agentgateway"',
+        ],
+        [
+            "      - name: Run both identity flows on the pinned Keycloak release",
+            "        run: |",
+            '          archive="$RUNNER_TEMP/keycloak-26.8.2.tar.gz"',
+            "          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \\",
+            "            --max-time 150 --max-filesize 173550645 --retry 2 \\",
+            '            --output "$archive" https://github.com/keycloak/keycloak/releases/download/26.8.2/keycloak-26.8.2.tar.gz',
+            '          JAVA_HOME="$JAVA_HOME_21_X64" python -m tests.keycloak_flows "$archive"',
+        ],
+        [
+            "      - name: Local drill, exporting a receipt chain",
+            '        run: python tests/drill.py "$RUNNER_TEMP/tatarus-reference"',
+        ],
+        [
+            "      - name: Qualify healthy and denied signed MCP policies",
+            "        run: |",
+            '          python -m tests.policy_rollout "$RUNNER_TEMP/tatarus-policy-rollout"',
+            """          python -c 'from tatarusgate.policy import TEAM; print(TEAM)' > "$RUNNER_TEMP/catalog-team.cedar\"""",
+            '          python -m tests.policy_rollout --team-policy "$RUNNER_TEMP/catalog-team.cedar" "$RUNNER_TEMP/tatarus-policy-healthy"',
+        ],
+        [
+            "      - name: Check out the independent receipt verifier",
+            "        uses: actions/checkout@<pinned>",
+            "        with:",
+            "          repository: aisecnomad/Nexus-Symbiote",
+            "          ref: 76c28bebd417f8ea55000740bf7dd1e762b40a1a",
+            "          path: .ci/symbiote",
+            "          persist-credentials: false",
+        ],
+        [
+            "      - name: Authenticate the exported receipts with the pinned verifier",
+            "        run: |",
+            '          verifier="$RUNNER_TEMP/symbiote-venv"',
+            '          source_tree="$GITHUB_WORKSPACE/.ci/symbiote"',
+            '          rig="$RUNNER_TEMP/tatarus-reference"',
+            '          python -I -m venv "$verifier"',
+            '          "$verifier/bin/python" -I -m pip install --isolated --only-binary=:all: --require-hashes -r "$source_tree/requirements-action.lock"',
+            '          "$verifier/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
+            '          "$verifier/bin/python" -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"',
+            '          rollout="$RUNNER_TEMP/tatarus-policy-rollout"',
+            '          "$verifier/bin/python" -I tests/verify_symbiote.py "$rollout/receipts.jsonl" "$rollout/audit.pub" --expected-count 10',
+            '          "$verifier/bin/python" -I tests/verify_symbiote.py "$rollout/canary/receipts.jsonl" "$rollout/canary/audit.pub" --expected-count 15',
+            '          healthy="$RUNNER_TEMP/tatarus-policy-healthy"',
+            '          "$verifier/bin/python" -I tests/verify_symbiote.py "$healthy/receipts.jsonl" "$healthy/audit.pub" --expected-count 10',
+            '          "$verifier/bin/python" -I tests/verify_symbiote.py "$healthy/canary/receipts.jsonl" "$healthy/canary/audit.pub" --expected-count 13',
+        ],
+        [
+            "      - name: Replay the shared tool-pin contract with the pinned verifier",
+            "        run: |",
+            '          fixture_dir="$GITHUB_WORKSPACE/tests/fixtures/contracts/symbiote-tool-pins"',
+            "          checker=tests/verify_pin_contract.py",
+            '          for required in "$fixture_dir/vectors.json" "$fixture_dir/SHA256SUMS" "$checker"; do',
+            '            test -f "$required" || { echo "Missing pin contract file: $required" >&2; exit 1; }',
+            "          done",
+            '          (cd "$fixture_dir" && sha256sum vectors.json | cmp - SHA256SUMS)',
+            '          revision=$(git -C "$GITHUB_WORKSPACE/.ci/symbiote" rev-parse HEAD)',
+            '          "$RUNNER_TEMP/symbiote-venv/bin/python" -I "$checker" "$fixture_dir/vectors.json" --source-commit "$revision"',
+        ],
+    ],
+)
+
+CONTROLLER = (
+    [
+        "    name: Go differential verifiers (vet, race tests, package boundary)",
+        "    needs: inventory",
+        "    if: needs.inventory.outputs.has_controller == 'true'",
+        "    runs-on: ubuntu-24.04",
+        "    timeout-minutes: 15",
+        "    defaults:",
+        "      run:",
+        "        shell: bash",
+        "        working-directory: controller",
+    ],
+    [
+        CHECKOUT,
+        [
+            "      - uses: actions/setup-go@<pinned>",
+            "        with:",
+            "          go-version-file: controller/go.mod",
+            "          cache: false",
+        ],
+        [
+            "      - name: No external dependencies",
+            "        run: |",
+            '          test "$(go list -m all | wc -l)" -eq 1',
+            "          test ! -e go.sum",
+        ],
+        [
+            "      - name: Verify the differential module contains no command packages",
+            "        run: |",
+            """          commands="$(go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./...)\"""",
+            '          if [ -n "$commands" ]; then',
+            """            printf 'Unexpected command packages in the Go verifier module:\\n%s\\n' "$commands\"""",
+            "            exit 1",
+            "          fi",
+        ],
+        [
+            "      - name: gofmt",
+            "        run: |",
+            '          unformatted="$(gofmt -l .)"',
+            '          if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi',
+        ],
+        ["      - run: go vet ./..."],
+        ["      - run: go test -race -count=1 ./..."],
+        [
+            "      - name: Fuzz canonical JSON",
+            "        run: go test -run '^$' -fuzz '^FuzzCanonicalizeIsStableAndNeverPanics$' -fuzztime 20s ./internal/jcs",
+        ],
+        [
+            "      - name: Install the Go version used by the Envoy fixture",
+            "        uses: actions/setup-go@<pinned>",
+            "        with:",
+            "          go-version: '1.26.11'",
+            "          cache: false",
+        ],
+        [
+            "      - name: Verify that shipped Go binaries do not import differential packages",
+            "        env:",
+            "          GOTOOLCHAIN: local",
+            "        run: python3 ../tools/ci/check_go_differential.py",
+        ],
+    ],
+)
+
 # The lane each job runs for. The aggregate accepts a skipped job, so a lane job runs exactly
 # when inventory reports its lane, and the three repository-wide jobs always run.
 LANE_OF_JOB = {
@@ -639,6 +872,19 @@ class TheGatesRunWhole(unittest.TestCase):
         header, steps = job_parts(self.code, "contracts")
         self.assertEqual(header, CONTRACTS_HEADER)
         self.assertEqual(steps, CONTRACTS_GATES)
+
+    def test_the_workflows_secrets_conformance_controller_and_reference_jobs_run_whole(self):
+        self.assertEqual(job_parts(self.code, "workflows"), WORKFLOWS)
+        self.assertEqual(job_parts(self.code, "secrets"), SECRETS)
+        self.assertEqual(job_parts(self.code, "conformance"), CONFORMANCE)
+        self.assertEqual(job_parts(self.code, "controller"), CONTROLLER)
+        self.assertEqual(job_parts(self.code, "reference"), REFERENCE)
+        pin_step = next(
+            s
+            for s in job_parts(self.code, "reference")[1]
+            if s[0].strip() == "- name: Replay the shared tool-pin contract with the pinned verifier"
+        )
+        self.assertFalse(any("exit 0" in line for line in pin_step), pin_step)
 
     def test_no_cargo_configuration_changes_how_the_gates_build_or_run(self):
         # A tracked .cargo/config.toml could set `[target.<triple>] runner = "true"`, and `cargo
