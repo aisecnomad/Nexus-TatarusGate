@@ -258,6 +258,12 @@ pub enum RolloutError {
         /// Fleet Engine node IDs that do not yet implement `required`.
         lagging_nodes: Vec<String>,
     },
+    /// `MODE-169` / `NTG-SWARM-026`: Cannot qualify `annotationSemantics` against an empty fleet list.
+    #[error("cannot publish bundle against an empty engine fleet inventory")]
+    EmptyFleet,
+    /// `F105-4` / `AG-AUD-006`: DSSE policy bundle verification failed when staging a signed bundle.
+    #[error("signed bundle verification failed: {0}")]
+    BundleVerification(String),
 }
 
 /// Staged policy rollout state machine (`POL-134..135`, `POL-141`, `MODE-168..170`, `MODE-181`).
@@ -326,7 +332,33 @@ impl RolloutPipeline {
         }
     }
 
+    /// Cryptographically verifies a signed DSSE policy bundle against `roots` and stages it,
+    /// deriving `version`, `annotation_semantics`, and `is_rollback` directly from the
+    /// two-signer-verified [`crate::bundle::PolicyBundleDocument`] (`F105-4`, `AG-AUD-006`).
+    ///
+    /// # Errors
+    /// Returns [`RolloutError::BundleVerification`] on DSSE/signer/schema failure or
+    /// [`RolloutError::CandidateVersionNotHigher`] if `doc.version <= last_published.version`.
+    pub fn stage_verified_bundle(
+        &mut self,
+        envelope: &tatarus_crypto::dsse::Envelope,
+        roots: &tatarus_trust::TrustRoots,
+        as_of: UnixMillis,
+    ) -> Result<crate::bundle::PolicyBundleDocument, RolloutError> {
+        let (doc, _) = crate::bundle::verify_policy_bundle_envelope(envelope, roots, as_of)
+            .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
+        self.stage_candidate(
+            BundleVersion(doc.version),
+            doc.annotation_semantics,
+            doc.is_rollback,
+        )?;
+        Ok(doc)
+    }
+
     /// Registers a new candidate bundle version for staged rollout (`POL-134`).
+    ///
+    /// Prefer [`Self::stage_verified_bundle`] whenever a DSSE envelope is available so
+    /// `is_rollback` is derived directly from the signed document (`MODE-170`).
     ///
     /// # Errors
     /// Returns [`RolloutError::CandidateVersionNotHigher`] if `version <= last_published.version`.
@@ -422,8 +454,10 @@ impl RolloutPipeline {
 
     /// Evaluates canary traffic against baseline (`POL-135`, `POL-141`).
     ///
-    /// Automatically rolls back to `last_published` if denials or `policy_error`s jump
-    /// even before `min_canary_requests` is reached!
+    /// - `policy_error` jumps trigger immediate automatic rollback (`total_requests >= 1`).
+    /// - Denial-rate jumps trigger early automatic rollback once a minimum statistical
+    ///   floor (`min(min_canary_requests, 10).max(1)`) has been observed so a single
+    ///   legitimate denial on request #1 (`1/1 = 10_000 bps`) cannot DoS rollouts (`NTG-SWARM-026`).
     ///
     /// # Errors
     /// Returns [`RolloutError::StageOrderViolation`] unless [`RolloutStage::CanaryRunning`].
@@ -455,23 +489,26 @@ impl RolloutPipeline {
                 return Ok(CanaryOutcome::AutoRolledBack { reverted_to, cause });
             }
 
-            let max_denial = baseline
-                .denial_bps()
-                .saturating_add(thresholds.max_denial_jump_bps);
-            if canary.denial_bps() > max_denial {
-                let cause = format!(
-                    "canary denial rate {} bps exceeded baseline {} bps + {} bps",
-                    canary.denial_bps(),
-                    baseline.denial_bps(),
-                    thresholds.max_denial_jump_bps
-                );
-                let reverted_to = self.last_published.version;
-                self.stage = Some(RolloutStage::RolledBack {
-                    reverted_to,
-                    cause: cause.clone(),
-                });
-                self.stage_log.push("auto_rollback");
-                return Ok(CanaryOutcome::AutoRolledBack { reverted_to, cause });
+            let min_denial_samples = thresholds.min_canary_requests.clamp(1, 10);
+            if canary.total_requests >= min_denial_samples {
+                let max_denial = baseline
+                    .denial_bps()
+                    .saturating_add(thresholds.max_denial_jump_bps);
+                if canary.denial_bps() > max_denial {
+                    let cause = format!(
+                        "canary denial rate {} bps exceeded baseline {} bps + {} bps",
+                        canary.denial_bps(),
+                        baseline.denial_bps(),
+                        thresholds.max_denial_jump_bps
+                    );
+                    let reverted_to = self.last_published.version;
+                    self.stage = Some(RolloutStage::RolledBack {
+                        reverted_to,
+                        cause: cause.clone(),
+                    });
+                    self.stage_log.push("auto_rollback");
+                    return Ok(CanaryOutcome::AutoRolledBack { reverted_to, cause });
+                }
             }
         }
 
@@ -500,11 +537,12 @@ impl RolloutPipeline {
     /// - For normal bundles (`is_rollback == false`), refuses unless [`RolloutStage::CanaryPassed`].
     /// - For signed rollback bundles (`is_rollback == true`), publishes immediately from
     ///   [`RolloutStage::Staged`] (or [`RolloutStage::Proved`]) without waiting for a canary (`MODE-170`).
-    /// - Always verifies that EVERY fleet Engine in `fleet` supports `candidate_semantics` (`MODE-169`).
+    /// - Always verifies `fleet` is non-empty and that EVERY fleet Engine supports
+    ///   `candidate_semantics` (`MODE-169`, `NTG-SWARM-026`).
     ///
     /// # Errors
-    /// Returns [`RolloutError`] if canary has not passed (on non-rollback), or if any
-    /// fleet Engine lacks support for `candidate_semantics`.
+    /// Returns [`RolloutError`] if canary has not passed (on non-rollback), if `fleet` is
+    /// empty, or if any fleet Engine lacks support for `candidate_semantics`.
     pub fn publish(
         &mut self,
         fleet: &[EngineNodeStatus],
@@ -529,6 +567,10 @@ impl RolloutPipeline {
             }
         } else {
             self.expect_stage(&RolloutStage::CanaryPassed, "publish")?;
+        }
+
+        if fleet.is_empty() {
+            return Err(RolloutError::EmptyFleet);
         }
 
         let mut lagging: Vec<String> = fleet

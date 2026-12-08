@@ -64,6 +64,9 @@ pub enum PartnerSignatureError {
     /// Bounded replay cache is full of live unexpired entries (fail closed).
     #[error("partner replay cache saturated")]
     ReplayCacheFull,
+    /// Single partner exceeded its per-partner share of the replay cache (`F104-6`).
+    #[error("partner exceeded per-partner replay cache quota")]
+    PartnerReplayQuotaExceeded,
 }
 
 /// Wire-level cryptographic signature envelope attached to partner-route messages.
@@ -321,14 +324,16 @@ pub fn sign_partner_message(
 }
 
 /// Verifier for inbound partner-route messages with explicit clock checks and
-/// bounded replay protection (`RMP-055`).
+/// bounded per-partner + global replay protection (`RMP-055`, `F104-6`).
 #[derive(Debug, Clone)]
 pub struct PartnerMessageVerifier {
     max_ttl: Duration,
     max_clock_skew: Duration,
     replay_capacity: usize,
+    max_per_partner: usize,
     replay_expiry: BTreeSet<(UnixMillis, Sha256Digest)>,
-    replay_seen: BTreeMap<Sha256Digest, UnixMillis>,
+    replay_seen: BTreeMap<Sha256Digest, (UnixMillis, String)>,
+    partner_counts: BTreeMap<String, usize>,
 }
 
 impl Default for PartnerMessageVerifier {
@@ -343,14 +348,43 @@ impl Default for PartnerMessageVerifier {
 
 impl PartnerMessageVerifier {
     /// Creates a verifier with explicit TTL, clock-skew and replay-cache limits.
+    ///
+    /// By default, when `replay_capacity >= 4`, any single partner is capped at
+    /// `replay_capacity / 2` live replay entries so no single partner can
+    /// saturate the shared cache and starve other partners (`F104-6`). Call
+    /// [`Self::with_max_entries_per_partner`] to configure a tighter quota.
     #[must_use]
     pub fn new(max_ttl: Duration, max_clock_skew: Duration, replay_capacity: usize) -> Self {
+        let cap = replay_capacity.max(1);
+        let default_per_partner = if cap >= 4 { cap / 2 } else { cap };
         Self {
             max_ttl: max_ttl.min(DEFAULT_MAX_SIGNATURE_TTL),
             max_clock_skew,
-            replay_capacity: replay_capacity.max(1),
+            replay_capacity: cap,
+            max_per_partner: default_per_partner,
             replay_expiry: BTreeSet::new(),
             replay_seen: BTreeMap::new(),
+            partner_counts: BTreeMap::new(),
+        }
+    }
+
+    /// Sets an explicit maximum number of live replay-cache entries any single
+    /// `partner_id` may hold concurrently (`F104-6`), clamped to
+    /// `1..=self.replay_capacity`.
+    #[must_use]
+    pub fn with_max_entries_per_partner(mut self, max_per_partner: usize) -> Self {
+        self.max_per_partner = max_per_partner.max(1).min(self.replay_capacity);
+        self
+    }
+
+    fn decrement_partner_count(&mut self, partner_id: &str) {
+        let mut remove = false;
+        if let Some(count) = self.partner_counts.get_mut(partner_id) {
+            *count = count.saturating_sub(1);
+            remove = *count == 0;
+        }
+        if remove {
+            self.partner_counts.remove(partner_id);
         }
     }
 
@@ -359,8 +393,14 @@ impl PartnerMessageVerifier {
         while let Some(&(exp, digest)) = self.replay_expiry.first() {
             if exp.0 <= now.0 {
                 let _ = self.replay_expiry.remove(&(exp, digest));
-                if self.replay_seen.get(&digest).copied() == Some(exp) {
+                let matched_partner = self
+                    .replay_seen
+                    .get(&digest)
+                    .filter(|(seen_exp, _)| *seen_exp == exp)
+                    .map(|(_, partner)| partner.clone());
+                if let Some(partner) = matched_partner {
                     let _ = self.replay_seen.remove(&digest);
+                    self.decrement_partner_count(&partner);
                 }
             } else {
                 break;
@@ -371,7 +411,8 @@ impl PartnerMessageVerifier {
     /// Verifies an inbound partner message (`RMP-055`).
     ///
     /// Refuses missing signatures, unknown/revoked keys, body tampering,
-    /// expired or skewed timestamps, cryptographic failures, and replays.
+    /// expired or skewed timestamps, cryptographic failures, per-partner quota
+    /// saturation, and replays.
     ///
     /// # Errors
     /// Returns [`PartnerSignatureError`] on any validation or verification failure.
@@ -427,17 +468,34 @@ impl PartnerMessageVerifier {
         // 5. Anti-replay keyed on SHA-256 of transcript (never malleable signature bytes).
         let transcript_digest = sha256(transcript.as_bytes());
         self.evict_expired(now);
-        if let Some(prev_exp) = self.replay_seen.get(&transcript_digest)
+        if let Some((prev_exp, _)) = self.replay_seen.get(&transcript_digest)
             && prev_exp.0 > now.0
         {
             return Err(PartnerSignatureError::ReplayDetected);
         }
+        let current_for_partner = self
+            .partner_counts
+            .get(&sig.partner_id)
+            .copied()
+            .unwrap_or(0);
+        if current_for_partner >= self.max_per_partner {
+            return Err(PartnerSignatureError::PartnerReplayQuotaExceeded);
+        }
         if self.replay_seen.len() >= self.replay_capacity {
             return Err(PartnerSignatureError::ReplayCacheFull);
         }
-        if let Some(old_exp) = self.replay_seen.insert(transcript_digest, sig.expires_at) {
+        if let Some((old_exp, old_partner)) = self
+            .replay_seen
+            .insert(transcript_digest, (sig.expires_at, sig.partner_id.clone()))
+        {
             let _ = self.replay_expiry.remove(&(old_exp, transcript_digest));
+            self.decrement_partner_count(&old_partner);
         }
+        let count = self
+            .partner_counts
+            .entry(sig.partner_id.clone())
+            .or_insert(0);
+        *count = count.saturating_add(1);
         self.replay_expiry
             .insert((sig.expires_at, transcript_digest));
 

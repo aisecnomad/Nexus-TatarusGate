@@ -62,6 +62,8 @@ pub(crate) struct Index {
     pub(crate) remote_tools: Vec<BTreeMap<ToolName, usize>>,
     /// For each backend, in the file's order: the positions of the tools of each scope.
     pub(crate) scopes: Vec<BTreeMap<ScopeName, Vec<usize>>>,
+    /// For each `remote_saas_mcp` entry, in the file's order: the positions of the tools of each scope.
+    pub(crate) remote_scopes: Vec<BTreeMap<ScopeName, Vec<usize>>>,
     pub(crate) routes: BTreeMap<RouteId, usize>,
     pub(crate) approvers_by_person: BTreeMap<PersonId, usize>,
     /// The position of the approver and of the credential within the approver.
@@ -81,6 +83,27 @@ pub fn validate(file: &RegistryFile) -> Result<(), ValidationError> {
     build(file).map(|_| ())
 }
 
+fn review_window_rules(
+    kind: EntryKind,
+    name: &str,
+    review: Option<&crate::review::ReviewPolicy>,
+    generated_at: tatarus_core::UnixMillis,
+) -> Result<(), ValidationError> {
+    if let Some(policy) = review {
+        let max_due = generated_at.plus(std::time::Duration::from_secs(
+            crate::review::MAX_REVIEW_WINDOW_DAYS.saturating_mul(crate::review::SECS_PER_DAY),
+        ));
+        if policy.review_due_at > max_due {
+            return Err(ValidationError::ReviewWindowTooLong {
+                kind,
+                name: name.to_owned(),
+                max_days: crate::review::MAX_REVIEW_WINDOW_DAYS,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Checks a file and indexes it.
 pub(crate) fn build(file: &RegistryFile) -> Result<Index, ValidationError> {
     if file.schema != SCHEMA {
@@ -90,10 +113,30 @@ pub(crate) fn build(file: &RegistryFile) -> Result<Index, ValidationError> {
     names(file, &mut index)?;
     identities(file, &mut index)?;
     for backend in &file.backends {
+        review_window_rules(
+            EntryKind::Backend,
+            backend.name.as_str(),
+            backend.review.as_ref(),
+            file.generated_at,
+        )?;
         backend_rules(backend, &mut index)?;
     }
     for remote in &file.remote_saas_mcp {
+        review_window_rules(
+            EntryKind::RemoteSaasMcp,
+            remote.name.as_str(),
+            remote.review.as_ref(),
+            file.generated_at,
+        )?;
         remote_saas_mcp_rules(remote, &mut index)?;
+    }
+    for agent in &file.agents {
+        review_window_rules(
+            EntryKind::Agent,
+            agent.name.as_str(),
+            agent.review.as_ref(),
+            file.generated_at,
+        )?;
     }
     agents(file, &index)?;
     edges(file, &index)?;
@@ -449,8 +492,28 @@ fn backend_rules(backend: &BackendEntry, index: &mut Index) -> Result<(), Valida
     Ok(())
 }
 
+/// Whether `host` is a multi-label public DNS name that does not target single-label
+/// names (`localhost`, `kubernetes`) or internal/mDNS suffixes (`.local`, `.internal`,
+/// `.localhost`, `.home.arpa`) (`TG-AUD-100`).
+fn is_public_dns_name(host: &str) -> bool {
+    if !is_dns_name(host) || !host.contains('.') {
+        return false;
+    }
+    ![".local", ".internal", ".localhost", ".home.arpa"]
+        .iter()
+        .any(|reserved| host.ends_with(reserved))
+}
+
+fn is_public_address(authority: &str) -> bool {
+    let Some((host, _port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    is_address(authority) && is_public_dns_name(host)
+}
+
 /// Whether `text` is a pinned HTTPS origin `https://<dns-name>[:<port>]` with no path,
-/// query, fragment, userinfo, or IP literal (`SUP-046`).
+/// query, fragment, userinfo, IP literal, or internal/single-label DNS name
+/// (`SUP-046`, `TG-AUD-100`).
 fn is_https_origin(text: &str) -> bool {
     let Some(authority) = text.strip_prefix("https://") else {
         return false;
@@ -464,14 +527,15 @@ fn is_https_origin(text: &str) -> bool {
         return false;
     }
     if authority.contains(':') {
-        is_address(authority)
+        is_public_address(authority)
     } else {
-        is_dns_name(authority)
+        is_public_dns_name(authority)
     }
 }
 
-/// Whether `url` is an HTTPS URL whose authority is a valid DNS name (or `dns:port`) with
-/// no userinfo, query, or fragment (`SUP-046` pinned OAuth issuer).
+/// Whether `url` is an HTTPS URL whose authority is a valid public DNS name (or `dns:port`)
+/// with no userinfo, query, fragment, IP literal, or internal/single-label DNS name
+/// (`SUP-046` pinned OAuth issuer, `TG-AUD-100`, `NTG-SWARM-041`).
 fn is_https_issuer(url: &str) -> bool {
     if !acceptable_text(url, MAX_ISSUER_BYTES) {
         return false;
@@ -490,10 +554,13 @@ fn is_https_issuer(url: &str) -> bool {
         return false;
     }
     let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
     if authority.contains(':') {
-        is_address(authority)
+        is_public_address(authority)
     } else {
-        is_dns_name(authority)
+        is_public_dns_name(authority)
     }
 }
 
@@ -600,6 +667,7 @@ fn remote_saas_mcp_rules(
     }
 
     index.remote_tools.push(by_name);
+    index.remote_scopes.push(by_scope);
     Ok(())
 }
 
@@ -746,7 +814,13 @@ fn agents(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
             let scopes = index
                 .backends_by_name
                 .get(&grant.backend)
-                .and_then(|position| index.scopes.get(*position));
+                .and_then(|position| index.scopes.get(*position))
+                .or_else(|| {
+                    index
+                        .remote_by_name
+                        .get(&grant.backend)
+                        .and_then(|position| index.remote_scopes.get(*position))
+                });
             let Some(scopes) = scopes else {
                 return Err(ValidationError::GrantUnknownBackend {
                     agent: name.to_owned(),
@@ -779,8 +853,7 @@ fn agents(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
 fn edges(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
     for edge in &file.edges {
         let name = edge.name.as_str();
-        if !edge.issuer.starts_with("https://") || !acceptable_text(&edge.issuer, MAX_ISSUER_BYTES)
-        {
+        if !is_https_issuer(&edge.issuer) {
             return Err(invalid_text(TextField::Issuer, name));
         }
         if edge
@@ -802,7 +875,7 @@ fn edges(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Routes reach an existing backend of their own namespace.
+/// Routes reach an existing backend or `remote_saas_mcp` server of their own namespace.
 fn routes(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
     for route in &file.routes {
         let name = route.id.as_str();
@@ -812,11 +885,19 @@ fn routes(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
                 name: name.to_owned(),
             });
         }
-        let backend = index
+        let target_namespace = index
             .backends_by_name
             .get(&route.backend)
-            .and_then(|position| file.backends.get(*position));
-        let Some(backend) = backend else {
+            .and_then(|position| file.backends.get(*position))
+            .map(|backend| &backend.namespace)
+            .or_else(|| {
+                index
+                    .remote_by_name
+                    .get(&route.backend)
+                    .and_then(|position| file.remote_saas_mcp.get(*position))
+                    .map(|remote| &remote.namespace)
+            });
+        let Some(target_namespace) = target_namespace else {
             return Err(ValidationError::RouteBackendMissing {
                 route: name.to_owned(),
                 backend: route.backend.as_str().to_owned(),
@@ -824,7 +905,7 @@ fn routes(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
         };
         // The tenant of a call is the namespace of the route it arrived on. A route that
         // reaches another tenant's backend would carry one tenant's calls into another.
-        if backend.namespace != route.namespace {
+        if target_namespace != &route.namespace {
             return Err(ValidationError::RouteNamespaceMismatch {
                 route: name.to_owned(),
                 backend: route.backend.as_str().to_owned(),

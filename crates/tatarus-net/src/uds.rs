@@ -127,7 +127,7 @@ pub struct UdsPeer {
 }
 
 impl UdsPeer {
-    fn of(stream: &UnixStream) -> io::Result<Self> {
+    pub(crate) fn of(stream: &UnixStream) -> io::Result<Self> {
         let credentials = stream.peer_cred()?;
         Ok(Self {
             uid: credentials.uid(),

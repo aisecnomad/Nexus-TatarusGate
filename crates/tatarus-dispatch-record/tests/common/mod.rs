@@ -179,6 +179,15 @@ impl Pki {
     }
 
     pub fn node(&self, subject: &SpiffeId) -> Node {
+        self.node_with_window(subject, NOW.minus(HOUR), NOW.plus(HOUR.saturating_mul(9)))
+    }
+
+    pub fn node_with_window(
+        &self,
+        subject: &SpiffeId,
+        not_before: UnixMillis,
+        not_after: UnixMillis,
+    ) -> Node {
         let key = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
         let chain = issue_node_certificate(
             &self.enrolment_key,
@@ -187,9 +196,9 @@ impl Pki {
                 key: key.public_key(),
                 subject: subject.clone(),
                 pod_uid: None,
-                issued_at: NOW.minus(HOUR),
-                not_before: NOW.minus(HOUR),
-                not_after: NOW.plus(HOUR.saturating_mul(9)),
+                issued_at: not_before,
+                not_before,
+                not_after,
             },
         )
         .unwrap();
@@ -199,6 +208,11 @@ impl Pki {
     pub fn signer(&self, node: &Node) -> NodeSigner {
         let key: Arc<dyn Signer> = node.key.clone();
         NodeSigner::new(key, node.chain.clone(), &self.roots, NOW).unwrap()
+    }
+
+    pub fn signer_at(&self, node: &Node, at: UnixMillis) -> NodeSigner {
+        let key: Arc<dyn Signer> = node.key.clone();
+        NodeSigner::new(key, node.chain.clone(), &self.roots, at).unwrap()
     }
 }
 

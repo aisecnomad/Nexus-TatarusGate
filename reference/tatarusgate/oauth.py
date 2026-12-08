@@ -15,7 +15,8 @@ class ProtectedResourceHandler(BaseHTTPRequestHandler):
     @property
     def metadata_uri(self):
         resource = urlsplit(self.resource)
-        return resource._replace(path="/.well-known/oauth-protected-resource" + resource.path)
+        suffix = "" if resource.path in ("", "/") else resource.path
+        return resource._replace(path="/.well-known/oauth-protected-resource" + suffix)
 
     def send_bearer_challenge(self, status, reason):
         if status == 401:

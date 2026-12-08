@@ -163,14 +163,14 @@ Every dependency is a supply-chain decision. TatarusGate enforces this in CI:
 | Control | Enforcement |
 |---------|-------------|
 | **Exact version pins** | Every third-party dependency in `Cargo.toml` uses `=` prefix — no semver ranges; toolchain pinned via `rust-toolchain.toml` (`1.100.0`) |
-| **`forbid(unsafe_code)`** | Workspace-wide, no exceptions |
+| **`forbid(unsafe_code)`** | Enforced across all 38 workspace crates under `crates/` (standalone `libFuzzer` harness `fuzz/` excluded) |
 | **Crypto provider** | Single provider (`aws-lc-rs`); `ring`, `openssl`, `native-tls` banned |
 | **Network** | `reqwest` and ambient trust banned; all HTTP goes through `tatarus-net` |
 | **`deny.toml`** | Advisory audits, license allowlist, source restrictions (enforced in `Verified CI`) |
 | **SLSA provenance** | Source attestations verified in CI |
 | **Dependency review** | New dependencies reviewed on every pull request |
 | **OpenSSF Scorecard** | Automated security health checks |
-| **SBOM** | Software bill of materials generated per build |
+| **SBOM** | CycloneDX software bill of materials generated per build for the Python reference gateway (`reference/`) |
 
 ## Quick Start
 
@@ -236,7 +236,9 @@ Target Core vs. Enterprise packaging across the roadmap (see [Current Implementa
 | [ADRs](docs/adr/README.md) · [Kernel Status & Known Limits](docs/kernel/status.md) | Architecture decision records, workspace status, measurements, and open limits |
 | [Compliance](docs/compliance.md) | Framework mappings, evidence, shared responsibility |
 
-<img src="docs/images/hero-dashboard.jpg" alt="TatarusGate Dashboard — CLI, Monitoring, and Threat Detection" width="100%"/>
+<img src="docs/images/hero-dashboard.jpg" alt="TatarusGate Dashboard — Conceptual Target Architecture Illustration" width="100%"/>
+
+*Conceptual target illustration — the Phase 5 admin console and live monitoring dashboard are not built yet; `tatarusctl` is the shipped local CLI today.*
 
 ## Companion Projects
 
