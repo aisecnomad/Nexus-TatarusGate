@@ -408,7 +408,7 @@ async fn a_spiffe_id_outside_the_allowed_trust_domains_is_refused() {
 }
 
 #[tokio::test]
-async fn a_listener_may_allow_several_trust_domains() {
+async fn an_unpartitioned_bundle_vouches_for_the_own_trust_domain_only() {
     let pki = Pki::new();
     let issued = with_localhost(&pki, template("server"));
     let source = pki.source(&issued);
@@ -424,14 +424,38 @@ async fn a_listener_may_allow_several_trust_domains() {
         },
     )
     .unwrap();
+    // The policy allows `other.example`, but the listener's bundle is the
+    // own domain's: its anchors carry no SPIFFE URI name, so they cannot be
+    // partitioned by domain, and they vouch for `dev.example` alone. A leaf
+    // the own authority signs with a SPIFFE ID in the other domain is
+    // refused as from an unknown issuer, as the SPIFFE X.509-SVID profile
+    // requires: an authority is scoped to its trust domain (`TG-AUD-007`).
+    // Serving `other.example` needs that domain's anchors, given by domain
+    // (see `federated_trust_bundles_block_cross_domain_ca_impersonation`).
     let mut leaf = template("agent");
     leaf.uri_names = vec!["spiffe://other.example/ns/test/sa/agent".to_owned()];
     let issued = pki.ca.issue_unchecked(&leaf).unwrap();
     let result =
         handshake_rogue_client(rogue_client(pki.ca.bundle_pem(), Some(&issued)), &server).await;
+    assert!(
+        matches!(
+            result.server,
+            Err(HandshakeError::Certificate(
+                rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+            ))
+        ),
+        "{:?}",
+        result.server
+    );
+    assert!(!result.established);
+
+    // The same listener still serves its own domain.
+    let own = pki.issue(&spiffe("agent"), None);
+    let result =
+        handshake_rogue_client(rogue_client(pki.ca.bundle_pem(), Some(&own)), &server).await;
     assert_eq!(
         result.server.unwrap().spiffe_id().trust_domain(),
-        "other.example"
+        "dev.example"
     );
     assert!(result.established);
 }
