@@ -457,7 +457,12 @@ fn wysiwys_argument_padding_is_rejected_and_metadata_truncation_is_surfaced() {
     let (page, _notice) = render_views(&ticket, &display_in, Some(&entry_key)).unwrap();
     assert_eq!(page.total_truncated_fields, 2);
     assert!(page.arguments[0].canonical_value.truncated());
-    assert!(page.arguments[0].canonical_value.as_str().ends_with('\u{2026}'));
+    assert!(
+        page.arguments[0]
+            .canonical_value
+            .as_str()
+            .ends_with('\u{2026}')
+    );
     match &page.preview {
         PreviewBanner::EnforcedAtCommit { summary, .. } => {
             assert!(summary.truncated());

@@ -887,8 +887,7 @@ impl ThroughputGovernor {
             .pending
             .iter()
             .filter_map(|(id, e)| {
-                let ttl_elapsed =
-                    now >= e.created_at && now.since(e.created_at) >= TREE_STATE_TTL;
+                let ttl_elapsed = now >= e.created_at && now.since(e.created_at) >= TREE_STATE_TTL;
                 (now >= e.expires_at || ttl_elapsed).then_some(id.clone())
             })
             .collect();
