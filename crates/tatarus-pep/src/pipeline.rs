@@ -6,7 +6,8 @@
 //! unexpected answer through.
 //!
 //! **Known gap:** the reservation the limiter creates is not tracked until
-//! [`Verified::admit`] receives it. See its `Safety` section.
+//! [`Verified::admit`] receives it. Its documentation says what the adapter
+//! must do about that.
 
 use std::fmt;
 
@@ -191,27 +192,18 @@ impl<'c> Verified<'c> {
     /// as it is when the caller hangs up, the answer is lost with the wait,
     /// no sink is told and [`abandoned`](crate::abandoned) does not move.
     /// A caller could tie up its tree's budget that way until the
-    /// reservations expire. So the wait on the limiter must not be one
-    /// that a caller can cancel. Either run the request to the limiter
-    /// detached from the caller's connection, and release a reservation
-    /// that arrives after the caller has gone, or use a limiter that ties
-    /// the reservation to the request and releases it when the request is
-    /// cancelled. From the returned [`Reserved`] on, this crate tracks the
-    /// reservation.
+    /// reservations expire. From the returned [`Reserved`] on, this crate
+    /// tracks the reservation.
     ///
-    /// # Safety
+    /// # What the adapter must do
     ///
-    /// **Budget-reservation leak window.** The limiter allocates a
-    /// reservation before this method sees it. If the future that carries
-    /// the limiter's answer is cancelled between the allocation and this
-    /// call, the reservation leaks: no [`OrphanSink`] is told and
-    /// [`abandoned`](crate::abandoned) does not move. Adapters **must**
-    /// either:
+    /// Make the wait on the limiter one that a caller cannot cancel. Either:
     ///
-    /// 1. Run the limiter request detached from the caller's cancellation
-    ///    token, or
-    /// 2. Use a limiter whose reservation is tied to the request and
-    ///    released on cancellation.
+    /// 1. run the request to the limiter detached from the caller's
+    ///    connection, and release a reservation that arrives after the
+    ///    caller has gone; or
+    /// 2. use a limiter that ties the reservation to the request and
+    ///    releases it when the request is cancelled.
     ///
     /// # Errors
     /// Returns the limit that was hit. Admission that is down, late or

@@ -81,8 +81,8 @@
 //!    [`abandoned`]. A value passed to [`std::mem::forget`] escapes both,
 //!    and so does a debt the adapter took and then lost. **Note:** the
 //!    reservation the limiter creates is not tracked until
-//!    [`Verified::admit`] receives it; see its `Safety` section for the
-//!    two required mitigations.
+//!    [`Verified::admit`] receives it; its documentation says what the
+//!    adapter must do about that.
 //!
 //! # Freshness policy for model routes
 //!

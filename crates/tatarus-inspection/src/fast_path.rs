@@ -695,10 +695,11 @@ pub fn screen_fast_path(
     }
 
     // Cross-window boundary defence (`TG-AUD-076`, `AG-AUD-011`, `TG-AUD-B8-022`):
-    // The 256-byte overlap (DEFAULT_OVERLAP_BYTES) exceeds the longest detectable
-    // pattern (19-digit card number with separators ≈ 23 bytes), so per-window
-    // PII/secret detection is not boundary-limited. The whole-message passes below
-    // catch anything the per-window scan misses.
+    // Adjacent windows share 256 bytes (`DEFAULT_OVERLAP_BYTES`), so a short pattern
+    // is whole in at least one window: a 19-digit card number with separators is about
+    // 23 bytes. The overlap does not cover a pattern that can be longer than it (a
+    // compact JWT, a PEM block) or one that padding can stretch (an injection phrase).
+    // Those can straddle a seam, and the two whole-message passes below find them.
     //
     // 1. `normalized.text` collapses arbitrary whitespace/stealth runs across the
     //    whole message, catching padded prompt-injection phrases (`> 256` spaces)

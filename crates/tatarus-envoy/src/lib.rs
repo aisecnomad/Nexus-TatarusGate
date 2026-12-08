@@ -47,25 +47,28 @@
 //!
 //! # Concurrency model and mid-flight revocation (`TG-AUD-091`)
 //!
-//! Envoy routes each HTTP request through `ext_authz` (gates 1–3) *before*
-//! `ext_proc` (gates 4–8) on the same stream.  Between the two filter calls
-//! the revocation list may update: a token revoked after `ext_authz` admitted
-//! the call could still be live when `ext_proc` runs.  This is a known TOCTOU
-//! window inherent to Envoy's two-filter architecture.
+//! Envoy runs `ext_authz` (gates 1 to 3) and then `ext_proc` (gates 4 to 8)
+//! for one request, as two calls. The revocation list can change between
+//! them: a token that `ext_authz` admitted may be revoked by the time
+//! `ext_proc` runs.
 //!
-//! **Mitigation:** `ext_proc` calls [`Cleared::revocation`](tatarus_pep::Cleared)
-//! with a *fresh* revocation view, not the one `ext_authz` saw.  A revocation
-//! that lands between the two filter calls is therefore caught before any
-//! credential is exchanged or any `Forward` is produced.  For the narrower
-//! window inside `ext_proc` itself (revocation between `Cleared::revocation`
-//! and the response mutation), the token exchange deadline (see
-//! [`TOKEN_EXCHANGE_DEADLINE`]) bounds the exposure, and the upstream PEP's
-//! [`OrphanSink`](tatarus_pep::OrphanSink) releases the reservation on
-//! cancellation.
+//! **What is caught.** `ext_proc` does not reuse what `ext_authz` saw. After
+//! the Engine's reply it asks [`tatarus_pep::Ports::revocation_at_dispatch`]
+//! for the list as it is then and gives the answer to `Cleared::revocation`.
+//! A revocation that lands between the two filters is refused there, before
+//! the dispatch intent is written and before a credential is exchanged.
 //!
-//! Transport adapters that drive these state machines must ensure that the
-//! revocation view passed to `ext_proc` is obtained *after* `ext_authz`
-//! returns, not cached from the authorization phase.
+//! **What the adapter must do.** Read that view when the port is called. A
+//! view cached from the `ext_authz` call says nothing that gate 2 has not
+//! already judged.
+//!
+//! **What is left.** This crate does not look again after
+//! `Cleared::revocation`. A revocation that lands while the intent is written
+//! and the credential exchanged does not stop this call. What limits the call
+//! is the credential it is sent with: the adapter gives the exchange at most
+//! [`TOKEN_EXCHANGE_DEADLINE`], the Token Service mints a short-lived
+//! credential, and `ext_proc` injects it only if it is bound to this call's
+//! audience, tree and sender key ([`ExchangedCredential`]).
 //!
 //! # What this crate does not do
 //!
