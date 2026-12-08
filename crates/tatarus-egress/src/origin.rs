@@ -32,7 +32,14 @@ pub enum OriginError {
 /// Rejects userinfo, paths, queries, fragments, control characters, trailing
 /// dots, literal IP addresses and non-HTTPS schemes at construction time so
 /// pinned-origin equality (`SUP-056`, `OPS-030`) is exact and unambiguous.
+///
+/// [`parse`](Self::parse) is the only constructor. Serialisation goes through
+/// the canonical string in both directions, so a deserialised origin has
+/// passed the same checks as one parsed at runtime: a configuration file or
+/// route store cannot smuggle `localhost`, `169.254.169.254`, a trailing dot or
+/// port `0` into a pinned origin by spelling out the fields (`CC-SWARM-023`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PinnedOrigin {
     host: String,
     port: u16,
@@ -112,6 +119,32 @@ impl PinnedOrigin {
 impl fmt::Display for PinnedOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "https://{}:{}", self.host, self.port)
+    }
+}
+
+impl TryFrom<String> for PinnedOrigin {
+    type Error = OriginError;
+
+    /// Parses through [`PinnedOrigin::parse`], so every deserialised origin is
+    /// canonical and SSRF-checked.
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl TryFrom<&str> for PinnedOrigin {
+    type Error = OriginError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl From<PinnedOrigin> for String {
+    /// The canonical `https://<host>:<port>` spelling; the form
+    /// [`PinnedOrigin::parse`] accepts back unchanged.
+    fn from(origin: PinnedOrigin) -> Self {
+        origin.canonical_string()
     }
 }
 
@@ -292,6 +325,71 @@ mod tests {
         assert!(PinnedOrigin::parse("https://api.partner.example/path").is_err());
         assert!(PinnedOrigin::parse("https://api.partner.example.").is_err());
         assert!(PinnedOrigin::parse("https://api.partner.example:0").is_err());
+    }
+
+    /// `CC-SWARM-023`: deserialisation must run the same checks as `parse`.
+    /// A struct-shaped document naming the private fields is not an origin at
+    /// all, and a string that `parse` refuses is refused here too.
+    #[test]
+    fn deserialization_goes_through_parse_and_refuses_ssrf_origins() {
+        use serde::Deserialize as _;
+        use serde::de::IntoDeserializer as _;
+        use serde::de::value::{Error as DeError, MapDeserializer, StringDeserializer};
+
+        fn from_string(raw: &str) -> Result<PinnedOrigin, DeError> {
+            PinnedOrigin::deserialize(StringDeserializer::<DeError>::new(raw.to_owned()))
+        }
+
+        let accepted = from_string("HTTPS://API.Partner.Example").unwrap();
+        assert_eq!(
+            accepted,
+            PinnedOrigin::parse("https://api.partner.example").unwrap()
+        );
+        assert_eq!(
+            accepted.canonical_string(),
+            "https://api.partner.example:443"
+        );
+
+        for refused in [
+            "https://localhost",
+            "https://169.254.169.254",
+            "https://metadata.google.internal",
+            "https://[fd00:ec2::254]",
+            "https://api.partner.example.",
+            "https://api.partner.example:0",
+            "http://api.partner.example",
+            "https://allowed.example@evil.example",
+            "",
+        ] {
+            assert!(
+                from_string(refused).is_err(),
+                "deserialising {refused:?} must fail like parse does"
+            );
+        }
+
+        // The field-by-field encoding the derive used to accept is no longer an
+        // origin: a map is not a string, and the hostname inside it would have
+        // failed `parse` anyway.
+        let smuggled = MapDeserializer::<_, DeError>::new(
+            [
+                ("host", "localhost".into_deserializer()),
+                ("port", "443".into_deserializer()),
+            ]
+            .into_iter(),
+        );
+        assert!(PinnedOrigin::deserialize(smuggled).is_err());
+    }
+
+    #[test]
+    fn serialization_round_trips_through_the_canonical_string() {
+        let origin = PinnedOrigin::parse("https://API.partner.example:8443").unwrap();
+        let text = String::from(origin.clone());
+        assert_eq!(text, "https://api.partner.example:8443");
+        assert_eq!(PinnedOrigin::try_from(text).unwrap(), origin);
+        assert_eq!(
+            PinnedOrigin::try_from(origin.to_string().as_str()).unwrap(),
+            origin
+        );
     }
 
     #[test]
