@@ -177,7 +177,7 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
         )
         .expect("remote tool indexed");
     assert_eq!(remote.effective_output_zone(tool), DataZone::Zone3);
-    // AG-AUD-008: generic Registry::tool / tools_in_scope / scope_of / check_tools_list resolve remote_saas_mcp too.
+    // AG-AUD-008: generic Registry::tool / tools_in_scope / scope_of / check_tools_list_at resolve remote_saas_mcp too.
     assert!(
         registry
             .tool(
@@ -233,7 +233,7 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
     );
     assert_eq!(
         quarantined_verdict.verdict(0),
-        Some(ToolVerdict::HiddenUnregistered),
+        Some(ToolVerdict::HiddenQuarantined),
         "quarantined remote_saas_mcp must hide all served tools"
     );
 
