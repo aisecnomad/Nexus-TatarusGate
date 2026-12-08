@@ -859,3 +859,50 @@ async fn stalled_handshakes_are_bounded_below_max_connections_and_do_not_starve_
     drop((active_h2, established, stalled, fresh));
     bench.server.stop().await;
 }
+
+#[tokio::test]
+async fn one_remote_address_cannot_fill_the_pre_handshake_budget_and_starve_new_peers() {
+    // The defaults a production listener runs with: a budget of 256
+    // pre-handshake sockets, and a five second handshake timeout.
+    let limits = ServerLimits::default();
+    assert_eq!(limits.handshake_budget(), 256);
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+
+    // One host opens as many silent TCP connections as the whole budget and
+    // sends nothing.
+    let mut silent = Vec::new();
+    for _ in 0..limits.handshake_budget() {
+        silent.push(TcpStream::connect(addr).await.unwrap());
+    }
+    // Let the accept loop take them all.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // A legitimate peer on another address still completes its handshake and
+    // is served, although the silent sockets are still open.
+    let other = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(other).unwrap();
+    let tcp = socket.connect(addr).await.unwrap();
+    let tls = bench.client("watcher");
+    let mut config = (*tls.rustls_config()).clone();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET /new-peer HTTP/1.1\r\nHost: b\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0_u8; 12];
+    tokio::time::timeout(PATIENCE, stream.read_exact(&mut head))
+        .await
+        .expect("a new peer was starved by another address's silent sockets")
+        .unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200");
+    assert_eq!(bench.server.calls(), 1);
+    drop((silent, stream));
+    bench.server.stop().await;
+}
