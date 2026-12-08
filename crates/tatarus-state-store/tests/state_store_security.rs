@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use tatarus_core::{PersonId, Sha256Digest, Subject, TaintFlags, TicketId, Txn, UnixMillis};
+use tatarus_core::{
+    PersonId, Sha256Digest, SpiffeId, Subject, TaintFlags, TicketId, Txn, UnixMillis,
+};
 use tatarus_state_store::{
     ErasableSubjectDirectory, FencedTokenDatabase, MintTransaction, PRIMARY_LOSS_TREE_SURVIVAL,
     ReplayCacheError, StateStoreError, StoreDeploymentConfig, StoreEncryptionConfig, TopologyError,
@@ -18,6 +20,10 @@ use tatarus_state_store::{
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+fn replay_actor() -> SpiffeId {
+    SpiffeId::parse("spiffe://corp.example/ns/agents/sa/exchanger").unwrap()
+}
 
 fn valid_deployment() -> StoreDeploymentConfig {
     StoreDeploymentConfig {
@@ -140,7 +146,7 @@ fn concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limi
             if db1
                 .lock()
                 .unwrap()
-                .commit_mint_tx(&lease_a, &tx, Duration::from_millis(8))
+                .commit_mint_tx(&lease_a, &tx, Duration::from_millis(8), T0)
                 .is_ok()
             {
                 accepted = accepted.saturating_add(100);
@@ -165,7 +171,7 @@ fn concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limi
             if db2
                 .lock()
                 .unwrap()
-                .commit_mint_tx(&lease_b, &tx, Duration::from_millis(8))
+                .commit_mint_tx(&lease_b, &tx, Duration::from_millis(8), T0)
                 .is_ok()
             {
                 accepted = accepted.saturating_add(100);
@@ -228,6 +234,7 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
                 },
             },
             Duration::from_millis(12),
+            T0,
         )
         .unwrap();
     assert_eq!(receipt.new_running_total, 400);
@@ -248,6 +255,7 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(10),
+            T0,
         )
         .unwrap_err(),
         StateStoreError::ApprovalAlreadyConsumed
@@ -267,6 +275,7 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(55),
+            T0,
         )
         .unwrap_err(),
         StateStoreError::DeadlineExceeded
@@ -294,6 +303,7 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(5),
+            T0,
         )
         .unwrap_err(),
         StateStoreError::FailoverWait
@@ -317,6 +327,7 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(5),
+            T0,
         ),
         Err(StateStoreError::FencedStalePrimary { .. })
     ));
@@ -339,6 +350,7 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(10),
+            T0,
         )
         .unwrap();
     assert_eq!(r2.new_running_total, 650);
@@ -369,6 +381,7 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(5),
+            T0,
         )
         .unwrap_err(),
         StateStoreError::PrimaryLostStopped
@@ -385,6 +398,7 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
     // Normal proof accepted once, replay rejected.
     cache
         .check_and_record(
+            &replay_actor(),
             d1,
             T0.plus(Duration::from_secs(1)),
             T0.plus(Duration::from_secs(60)),
@@ -394,6 +408,7 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
         .unwrap();
     assert_eq!(
         cache.check_and_record(
+            &replay_actor(),
             d1,
             T0.plus(Duration::from_secs(1)),
             T0.plus(Duration::from_secs(60)),
@@ -406,6 +421,7 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
     // > 10 ms deadline -> HTTP 503 (`DEP-153`, `DEP-092`).
     let late = cache
         .check_and_record(
+            &replay_actor(),
             d2,
             T0.plus(Duration::from_secs(5)),
             T0.plus(Duration::from_secs(60)),
@@ -419,6 +435,7 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
     cache.set_reachable(false);
     assert_eq!(
         cache.check_and_record(
+            &replay_actor(),
             d2,
             T0.plus(Duration::from_secs(5)),
             T0.plus(Duration::from_secs(60)),
@@ -433,6 +450,7 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
     cache.rebuild_after_failover(rebuild_ts);
     assert_eq!(
         cache.check_and_record(
+            &replay_actor(),
             d1,
             T0.plus(Duration::from_secs(9)),
             T0.plus(Duration::from_secs(60)),
@@ -444,6 +462,7 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
     // Fresh proof created at or after rebuild succeeds.
     cache
         .check_and_record(
+            &replay_actor(),
             d2,
             rebuild_ts,
             T0.plus(Duration::from_secs(60)),
@@ -500,6 +519,7 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(5),
+            T0,
         ),
         Err(StateStoreError::TenantMismatch)
     );
@@ -521,6 +541,7 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(5),
+            T0,
         ),
         Err(StateStoreError::FencedStalePrimary { .. })
     ));
@@ -540,6 +561,7 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(5),
+            T0,
         ),
         Err(StateStoreError::FencedStalePrimary { .. })
     ));
@@ -560,6 +582,7 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
             raise_taint: TaintFlags::CLEAN,
         },
         Duration::from_millis(5),
+        T0,
     )
     .unwrap();
 
@@ -607,6 +630,7 @@ fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_c
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(5),
+            T0,
         )
         .unwrap();
     }
@@ -623,6 +647,7 @@ fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_c
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(5),
+            T0,
         )
         .unwrap_err();
     assert_eq!(exhausted, StateStoreError::CallBudgetExhausted);
@@ -658,6 +683,7 @@ fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_c
     assert_eq!(
         cache
             .check_and_record(
+                &replay_actor(),
                 Sha256Digest::from_bytes([1; 32]),
                 T0.plus(Duration::from_secs(10)),
                 T0.plus(Duration::from_secs(5)),
@@ -670,6 +696,7 @@ fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_c
     assert_eq!(
         cache
             .check_and_record(
+                &replay_actor(),
                 Sha256Digest::from_bytes([2; 32]),
                 T0.plus(MAX_REPLAY_CLOCK_SKEW + Duration::from_secs(1)),
                 T0.plus(MAX_REPLAY_CLOCK_SKEW + Duration::from_secs(60)),
@@ -682,6 +709,7 @@ fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_c
     assert_eq!(
         cache
             .check_and_record(
+                &replay_actor(),
                 Sha256Digest::from_bytes([3; 32]),
                 T0,
                 T0.plus(MAX_REPLAY_PROOF_TTL + Duration::from_secs(1)),
@@ -758,6 +786,7 @@ fn authoritative_bucket_limit_refuses_caller_inflation_and_measures_monotonic_de
             consume_approval: None,
             raise_taint: TaintFlags::CLEAN,
         },
+        T0,
         || Ok(()),
     )
     .unwrap();
@@ -776,6 +805,7 @@ fn authoritative_bucket_limit_refuses_caller_inflation_and_measures_monotonic_de
                 raise_taint: TaintFlags::CLEAN,
             },
             Duration::from_millis(3),
+            T0,
         ),
         Err(StateStoreError::HardLimitTampered {
             configured: 1_000,
@@ -797,6 +827,7 @@ fn authoritative_bucket_limit_refuses_caller_inflation_and_measures_monotonic_de
                 consume_approval: None,
                 raise_taint: TaintFlags::CLEAN,
             },
+            T0,
             || {
                 std::thread::sleep(Duration::from_millis(55));
                 Ok(())
