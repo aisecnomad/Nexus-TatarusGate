@@ -859,3 +859,69 @@ async fn stalled_handshakes_are_bounded_below_max_connections_and_do_not_starve_
     drop((active_h2, established, stalled, fresh));
     bench.server.stop().await;
 }
+
+#[tokio::test]
+async fn per_ip_handshake_budget_isolates_peers_and_client_hello_timeout_recovers_fast() {
+    let limits = ServerLimits::default();
+    assert_eq!(limits.handshake_budget(), 256);
+    assert_eq!(limits.per_ip_handshake_budget(), 32);
+    assert_eq!(limits.client_hello_timeout(), Duration::from_secs(1));
+
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+
+    // 1. Open 256 silent TCP sockets from 127.0.0.1 (sending zero TLS bytes).
+    //    Per-IP budget caps 127.0.0.1 at 32 slots; the global 256 budget stays mostly free!
+    let mut flood = Vec::with_capacity(256);
+    for _ in 0..256 {
+        if let Ok(tcp) = TcpStream::connect(addr).await {
+            flood.push(tcp);
+        }
+    }
+
+    // 2. A legitimate mTLS peer connecting from a distinct source IP (127.0.0.2)
+    //    MUST complete its full handshake and receive HTTP 200 immediately despite the flood!
+    let other_agent = bench.client("other-agent");
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0))
+        .unwrap();
+    let tcp_other = tokio::time::timeout(Duration::from_millis(500), sock.connect(addr))
+        .await
+        .expect("connect from 127.0.0.2 timed out during 127.0.0.1 flood")
+        .unwrap();
+    let mut cfg = (*other_agent.rustls_config()).clone();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let mut tls_other = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp_other),
+    )
+    .await
+    .expect("mTLS handshake from 127.0.0.2 was starved by 127.0.0.1 flood")
+    .unwrap();
+    tls_other
+        .write_all(b"GET /from-other-ip HTTP/1.1\r\nHost: b\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0_u8; 12];
+    tokio::time::timeout(PATIENCE, tls_other.read_exact(&mut head))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200");
+    assert_eq!(bench.server.calls(), 1);
+
+    // 3. The 1s ClientHello timeout evicts 127.0.0.1's silent sockets well before the
+    //    5s tls_handshake_timeout, allowing 127.0.0.1 to complete a clean mTLS request.
+    tokio::time::sleep(Duration::from_millis(1_250)).await;
+    let recovered = tokio::time::timeout(
+        Duration::from_millis(500),
+        held_http1(addr, &bench.client("agent")),
+    )
+    .await
+    .expect("127.0.0.1 failed to recover after 1s ClientHello timeout");
+    assert_eq!(bench.server.calls(), 2);
+
+    drop((flood, tls_other, recovered));
+    bench.server.stop().await;
+}

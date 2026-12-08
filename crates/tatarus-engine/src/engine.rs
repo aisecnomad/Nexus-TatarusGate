@@ -9,21 +9,78 @@ use std::time::Instant;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use tatarus_core::{
-    ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, OperationId, Outcome, Reason,
-    Refusal, RuleId, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
-    UnixMillis,
+    ActionClass, ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, OperationId,
+    Outcome, Reason, Refusal, RuleId, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId,
+    TraceId, Txn, UnixMillis,
 };
 use tatarus_crypto::HmacKey;
 use tatarus_inspection::{ArgZoneIndex, ValueKind};
-use tatarus_pep::{Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target};
+use tatarus_pep::{
+    Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target, TargetKind,
+};
 use tatarus_policy::{
-    Approvers, CallContext, Decision, DecisionInput, Denial, Holds, Permit, PolicyAction,
-    PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
+    ApproverCount, Approvers, CallContext, Decision, DecisionInput, Denial, Holds, Permit,
+    PolicyAction, PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
 };
 use tatarus_schema::{CompiledSchema, project};
 
 use crate::advisor::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
+
+const fn target_kind_rank(kind: TargetKind) -> u8 {
+    match kind {
+        TargetKind::Model => 0,
+        TargetKind::Tool => 1,
+        TargetKind::Agent => 2,
+    }
+}
+
+/// Derives the authoritative PEP [`Target`] from a Registry-verified [`Tool`] (`CC-SWARM-006`).
+#[must_use]
+pub fn target_for_tool(tool: &Tool) -> Target {
+    Target {
+        kind: if tool.agentic {
+            TargetKind::Agent
+        } else {
+            TargetKind::Tool
+        },
+        classes: tool.classes.clone(),
+        effect: tool.effect,
+    }
+}
+
+/// Verifies that the adapter-supplied `declared` target never under-classifies
+/// the Registry-authoritative `tool` on any axis (`kind`, `classes`, `effect`),
+/// and returns the conservative monotonic union (`CC-SWARM-006`).
+fn validate_and_derive_target(tool: &Tool, declared: &Target) -> Result<Target, ()> {
+    let derived = target_for_tool(tool);
+    if target_kind_rank(declared.kind) < target_kind_rank(derived.kind) {
+        return Err(());
+    }
+    if declared.effect < derived.effect {
+        return Err(());
+    }
+    for class in derived.classes.iter() {
+        if !declared.classes.contains(class) {
+            return Err(());
+        }
+    }
+    let merged_kind = if target_kind_rank(declared.kind) >= target_kind_rank(derived.kind) {
+        declared.kind
+    } else {
+        derived.kind
+    };
+    let merged_effect = declared.effect.max(derived.effect);
+    let mut merged_classes: BTreeSet<ActionClass> = derived.classes.iter().collect();
+    merged_classes.extend(declared.classes.iter());
+    let merged_vec: Vec<ActionClass> = merged_classes.into_iter().collect();
+    let classes = ActionClasses::from_recorded(Some(&merged_vec));
+    Ok(Target {
+        kind: merged_kind,
+        classes,
+        effect: merged_effect,
+    })
+}
 
 /// Derives a validated Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from
 /// canonical JSON tool arguments and a [`tatarus_inspection::ArgZoneIndex`] (`NTG-SWARM-033`, `L-151-2`).
@@ -134,12 +191,17 @@ fn effective_tree_taint(tree_taint: TaintView, arg_zones: &JsonValue) -> TaintVi
     }
 }
 
-fn hold_refusal_reason(cedar_holds: Option<&Holds>) -> Reason {
-    if cedar_holds.is_some_and(|holds| {
+fn hold_refusal_reason(
+    cedar_holds: Option<&Holds>,
+    advisor_approvers: Option<&Approvers>,
+) -> Reason {
+    let cedar_is_group = cedar_holds.is_some_and(|holds| {
         holds
             .iter()
             .any(|h| matches!(h.approvers(), Approvers::Group { .. }))
-    }) {
+    });
+    let advisor_is_group = matches!(advisor_approvers, Some(Approvers::Group { .. }));
+    if cedar_is_group || advisor_is_group {
         Reason::ApprovalPendingGroup
     } else {
         Reason::ApprovalRequired
@@ -194,7 +256,7 @@ pub struct EngineCallRequest<'a> {
     pub consult_advisor: bool,
     /// Operation identifier for allowed dispatch.
     pub operation_id: OperationId,
-    /// Resolved PEP dispatch target.
+    /// Adapter-supplied PEP dispatch target assertion (verified monotonically against `tool`, `CC-SWARM-006`).
     pub target: Target,
     /// Optional approval ticket ID to attach when held.
     pub hold_ticket_id: Option<TicketId>,
@@ -246,7 +308,7 @@ pub struct EngineAllowed {
     pub reservation: Reservation,
     /// Operation ID for the allowed call.
     pub operation: OperationId,
-    /// Resolved PEP target.
+    /// Registry-authoritative verified PEP target (`CC-SWARM-006`).
     pub target: Target,
 }
 
@@ -266,9 +328,13 @@ pub enum EngineDecision {
         /// Canonical refusal (`ApprovalRequired` or `ApprovalPendingGroup`).
         refusal: Refusal,
         /// Cedar holds (if held by Cedar).
-        cedar_holds: Option<Holds>,
+        cedar_holds: Option<Box<Holds>>,
         /// Advisor hold rule ID when narrowed by the external advisor.
         advisor_rule: Option<RuleId>,
+        /// Advisor approver policy when narrowed by the external advisor (`CCA-043`).
+        advisor_approvers: Option<Approvers>,
+        /// Advisor approver count when narrowed by the external advisor (`CCA-043`).
+        advisor_approver_count: Option<ApproverCount>,
         /// Optional ticket ID for PEP `Pending` replies.
         ticket: Option<TicketId>,
     },
@@ -457,7 +523,7 @@ impl DecisionEngine {
         let action_classes = req.tool.classes.clone();
         let effect = req.tool.effect;
 
-        // 0. Reject duplicate in-flight `operation_id` before touching budget (`M-60-1`).
+        // 0. Reject duplicate in-flight `operation_id` before touching budget (`M-60-1`, `CCA-044`).
         if self.open_operations.contains_key(&req.operation_id) {
             let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
                 .with_trace(req.trace_id.clone());
@@ -476,6 +542,28 @@ impl DecisionEngine {
                 },
             };
         }
+
+        // 0b. Verify that `req.target` does not under-classify Registry-authoritative `req.tool`
+        //     on any axis (`kind`, `classes`, `effect`) and derive the authoritative PEP `Target`
+        //     (`CC-SWARM-006`).
+        let Ok(verified_target) = validate_and_derive_target(&req.tool, &req.target) else {
+            let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
+                .with_trace(req.trace_id.clone());
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: None,
+                    policy_eval_micros: 0,
+                },
+            };
+        };
 
         // 1. Gate 4: Strict canonical JSON parsing + schema validation + typed Cedar projection (`RMP-048`).
         let canonical =
@@ -593,11 +681,13 @@ impl DecisionEngine {
 
         let opt_input_digest = cedar_permit.as_ref().map(Permit::input_digest);
 
-        // 3. Gate 5b: Restrict-only external policy advisor (`RMP-048`, `POL-043`, `NTG-SWARM-004`).
+        // 3. Gate 5b: Restrict-only external policy advisor (`RMP-048`, `POL-043`, `NTG-SWARM-004`, `CCA-043`).
         // Runs on BOTH Cedar `Allow` and Cedar `RequireApproval` so the advisor can escalate a
         // Cedar hold to `RestrictDeny` or union an additional advisor hold, while NEVER lifting
         // a Cedar hold.
         let mut advisor_rule: Option<RuleId> = None;
+        let mut advisor_approvers: Option<Approvers> = None;
+        let mut advisor_approver_count: Option<ApproverCount> = None;
         if self.mandatory_advisor || req.consult_advisor {
             match advisor.consult(&decision_input) {
                 Ok(AdvisorVerdict::NoObjection) => {}
@@ -619,8 +709,19 @@ impl DecisionEngine {
                         },
                     };
                 }
-                Ok(AdvisorVerdict::RestrictHold { rule_id }) => {
-                    advisor_rule = Some(rule_id);
+                Ok(AdvisorVerdict::RestrictHold {
+                    rule_id,
+                    approvers,
+                    approver_count,
+                }) => {
+                    // CCA-043: Skip an advisor hold whose rule is already verified in
+                    // `req.approved_rules`; otherwise preserve its exact approver policy
+                    // so Group holds map to `Reason::ApprovalPendingGroup`.
+                    if !req.approved_rules.contains(&rule_id) {
+                        advisor_rule = Some(rule_id);
+                        advisor_approvers = Some(approvers);
+                        advisor_approver_count = Some(approver_count);
+                    }
                 }
                 Err(AdvisorFailure::Malformed) => {
                     // `POL-035` / `PRIN-085`: an unusable/malformed advisor reply is a deny
@@ -662,15 +763,17 @@ impl DecisionEngine {
         }
 
         if cedar_holds.is_some() || advisor_rule.is_some() {
-            // `Grok-3` / `NTG-SWARM-012`: Map group-approval holds to `Reason::ApprovalPendingGroup`
-            // so `tatarus-mcp` / downstream surfaces emit `Pause::ByGroup` instead of self-approval.
-            let reason = hold_refusal_reason(cedar_holds.as_ref());
+            // `Grok-3` / `NTG-SWARM-012` / `CCA-043`: Map group-approval holds from EITHER
+            // Cedar OR the external advisor to `Reason::ApprovalPendingGroup`.
+            let reason = hold_refusal_reason(cedar_holds.as_ref(), advisor_approvers.as_ref());
             let refusal = Refusal::new(reason, Stage::Authorize).with_trace(req.trace_id.clone());
             return EvaluationOutput {
                 decision: EngineDecision::Hold {
                     refusal,
-                    cedar_holds,
+                    cedar_holds: cedar_holds.map(Box::new),
                     advisor_rule,
+                    advisor_approvers,
+                    advisor_approver_count,
                     ticket: req.hold_ticket_id.clone(),
                 },
                 record: EngineDecisionRecord {
@@ -773,7 +876,7 @@ impl DecisionEngine {
                 decision_input,
                 reservation,
                 operation: req.operation_id.clone(),
-                target: req.target.clone(),
+                target: verified_target,
             })),
             record: EngineDecisionRecord {
                 tenant_id: req.tenant_id.to_owned(),
@@ -820,11 +923,13 @@ impl DecisionEngine {
         }
     }
 
-    /// Closes an allowed operation by [`OperationId`] and PEP [`Outcome`] (`AG-AUD-013`).
+    /// Closes an allowed operation by [`OperationId`] and PEP [`Outcome`] (`AG-AUD-013`, `CCA-044`).
     ///
-    /// Releases the Engine's internal budget reservation on [`Outcome::NotSent`] (e.g.,
-    /// Gate 7 revocation or token-exchange failure after an Engine `Allow`) without
-    /// requiring the adapter to stash side-channel reservation handles.
+    /// Releases the Engine's internal budget reservation on [`Outcome::NotSent`] / [`Outcome::Rejected`],
+    /// settles exact units on `Some(units)`, and settles the reserved estimate on
+    /// `(Outcome::Committed, None)` so reservations never leak. If `settle` refuses an invalid
+    /// settlement (such as `actual_units == 0` on a non-zero reservation), keeps the `open_operations`
+    /// entry intact so the caller can retry with exact units or release cleanly.
     pub fn close_operation(
         &mut self,
         operation: &OperationId,
@@ -834,17 +939,25 @@ impl DecisionEngine {
         if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
             return self.open_operations.contains_key(operation);
         }
-        let Some(reservation) = self.open_operations.remove(operation) else {
+        let Some(&reservation) = self.open_operations.get(operation) else {
             return false;
         };
-        self.open_call_tags.retain(|_, op| op != operation);
-        match outcome {
+        let ok = match outcome {
             Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
-            Outcome::Committed | Outcome::Unknown => match actual_units {
+            Outcome::Committed => match actual_units {
+                Some(units) => self.budgets.settle(reservation, units),
+                None => self.budgets.settle_reserved(reservation),
+            },
+            Outcome::Unknown => match actual_units {
                 Some(units) => self.budgets.settle(reservation, units),
                 None => true,
             },
+        };
+        if !self.budgets.is_active_reservation(reservation) {
+            self.open_operations.remove(operation);
+            self.open_call_tags.retain(|_, op| op != operation);
         }
+        ok
     }
 
     /// Closes an operation previously registered via [`Self::evaluate_call_for_tag`]
@@ -856,10 +969,14 @@ impl DecisionEngine {
         outcome: Outcome,
         actual_units: Option<u64>,
     ) -> bool {
-        let Some(operation) = self.open_call_tags.remove(&call_tag) else {
+        let Some(operation) = self.open_call_tags.get(&call_tag).cloned() else {
             return false;
         };
-        self.close_operation(&operation, outcome, actual_units)
+        let ok = self.close_operation(&operation, outcome, actual_units);
+        if !self.open_operations.contains_key(&operation) {
+            self.open_call_tags.remove(&call_tag);
+        }
+        ok
     }
 
     /// Checks a streaming response's cumulative usage against remaining budget (`MED-166`).

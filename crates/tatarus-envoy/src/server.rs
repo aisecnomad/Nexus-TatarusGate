@@ -17,7 +17,7 @@ use tatarus_pep::{
 };
 
 use crate::config::{ConfigViolation, StreamSettings, audit_stream_settings};
-use crate::headers::{ExchangedCredential, HeaderMutation};
+use crate::headers::{BodyMutation, ExchangedCredential, HeaderMutation};
 
 /// Immediate HTTP refusal response returned by `ext_authz` or `ext_proc` to
 /// Envoy (`MODE-075`, `MODE-076`, `MODE-080`).
@@ -60,9 +60,12 @@ impl EnvoyImmediateResponse {
 }
 
 /// Cryptographic RFC 8693 binding parameters required for Gate 7 token exchange
-/// on unmodified Envoy (`MODE-086`).
+/// on unmodified Envoy (`MODE-086`, `CCA-011`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangeBinding {
+    /// Engine/Registry-verified target that this binding authorizes (`CCA-011`).
+    /// Must match the Engine's `forward.target()` before calling WAL or Token Service.
+    pub expected_target: Target,
     /// Target backend canonical audience URI (`aud`).
     pub audience: ResourceUri,
     /// Sender-constrained key thumbprint (`cnf.x5t#S256` / `jkt`) of the
@@ -101,8 +104,8 @@ pub struct TokenExchangeRequest<'a> {
 /// (`MODE-086`).
 ///
 /// Envoy itself has no RFC 8693 token-exchange client, so `ext_proc` invokes
-/// this port only after `Cleared::revocation` succeeds and stream settings
-/// pass [`audit_stream_settings`].
+/// this port only after `Cleared::revocation` succeeds, stream settings pass
+/// [`audit_stream_settings`], and durable dispatch intent is written (`INV-03`).
 pub trait TokenExchangePort {
     /// Exchanges for a short-lived backend credential bound to `request`.
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential>;
@@ -139,7 +142,10 @@ struct UnwiredIntentPort;
 
 impl DispatchIntentPort for UnwiredIntentPort {
     fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
-        Ok(())
+        // CCA-047: INV-03 intent-before-exchange is mandatory; callers omitting
+        // a DispatchIntentPort fail closed with RecordUnavailable (503) before
+        // any Token Service mint or upstream dispatch occurs.
+        Err(PortFailure::Unavailable)
     }
 }
 
@@ -205,18 +211,23 @@ pub enum ExtAuthzOutcome<'c> {
     },
 }
 
-/// Runs Envoy `ext_authz` (Gates 1–3) directly over [`tatarus_pep`]
-/// (`MODE-075`).
-pub fn check_ext_authz<'c, P, D>(call: &'c Call<'c>, ports: &mut D) -> ExtAuthzOutcome<'c>
+/// Runs Envoy `ext_authz` (Gates 1–3) directly over [`tatarus_pep`] while
+/// dynamically stripping untrusted inbound prefixes and underscore-smuggled
+/// headers (`MODE-075`, `TG-AUD-002`, `NTG-SWARM-006`, `CCA-054`).
+pub fn check_ext_authz<'c, P, D, S>(
+    call: &'c Call<'c>,
+    inbound_header_names: &[S],
+    ports: &mut D,
+) -> ExtAuthzOutcome<'c>
 where
     D: Ports<P>,
+    S: AsRef<str>,
 {
-    check_ext_authz_with_headers::<P, D, &str>(call, &[], ports)
+    check_ext_authz_with_headers(call, inbound_header_names, ports)
 }
 
-/// Runs Envoy `ext_authz` (Gates 1–3) while dynamically stripping untrusted
-/// inbound prefixes and underscore-smuggled headers (`TG-AUD-002`,
-/// `NTG-SWARM-006`).
+/// Alias for [`check_ext_authz`] retained for explicitness (`TG-AUD-002`,
+/// `NTG-SWARM-006`, `CCA-054`).
 pub fn check_ext_authz_with_headers<'c, P, D, S>(
     call: &'c Call<'c>,
     inbound_header_names: &[S],
@@ -290,13 +301,62 @@ where
 
 /// Cleared Envoy upstream dispatch carrying both the [`Forward`] proof token
 /// from `tatarus-pep` and the Gate 7 [`HeaderMutation`] containing the
-/// exchanged credential (`MODE-086`, `MODE-088`).
+/// exchanged credential (`MODE-086`, `MODE-088`, `CC-SWARM-020`).
+///
+/// The inner `Forward<P>` is sealed so Envoy adapters MUST call
+/// [`Self::into_ext_proc_mutations`] or [`Self::into_dispatch_mutations`] to
+/// obtain `(BodyMutation, HeaderMutation, Dispatched)`, guaranteeing that
+/// Envoy forwards the exact Engine-canonicalized body bytes via
+/// `CONTINUE_AND_REPLACE` with an updated `content-length` header (`CC-SWARM-020`).
 pub struct EnvoyForward<P> {
-    /// `tatarus-pep` forward handle (unforgeable outside `tatarus-pep`).
-    pub forward: Forward<P>,
-    /// Header mutations setting the Gate 7 exchanged `Authorization` header
-    /// and stripping untrusted headers.
-    pub header_mutation: HeaderMutation,
+    forward: Forward<P>,
+    header_mutation: HeaderMutation,
+}
+
+impl<P> EnvoyForward<P> {
+    /// Engine operation ID opened for this call.
+    #[must_use]
+    pub fn operation(&self) -> &OperationId {
+        self.forward.operation()
+    }
+
+    /// Engine-resolved target classification for this call.
+    #[must_use]
+    pub fn target(&self) -> &Target {
+        self.forward.target()
+    }
+
+    /// Read-only view of the prepared [`HeaderMutation`] prior to body-length
+    /// finalization.
+    #[must_use]
+    pub const fn header_mutation(&self) -> &HeaderMutation {
+        &self.header_mutation
+    }
+
+    /// Consumes this cleared dispatch, encodes the Engine-authorized payload
+    /// into a `CONTINUE_AND_REPLACE` [`BodyMutation`], updates `content-length`
+    /// (and strips `transfer-encoding`) in [`HeaderMutation`], and transitions
+    /// to [`Dispatched`] (`CC-SWARM-020`).
+    pub fn into_dispatch_mutations(
+        mut self,
+        encode: impl FnOnce(P) -> Vec<u8>,
+    ) -> (BodyMutation, HeaderMutation, Dispatched) {
+        let (payload, dispatched) = self.forward.dispatch();
+        let body_mutation = BodyMutation::replace(encode(payload));
+        self.header_mutation
+            .set_content_length(body_mutation.content_length());
+        (body_mutation, self.header_mutation, dispatched)
+    }
+}
+
+impl EnvoyForward<Vec<u8>> {
+    /// Consumes this cleared dispatch, returning the ready-to-send canonical
+    /// [`BodyMutation`] (`CONTINUE_AND_REPLACE`), the [`HeaderMutation`] with
+    /// updated `content-length` and Gate 7 `Authorization`, and the
+    /// [`Dispatched`] handle for Gate 8 (`CC-SWARM-020`).
+    pub fn into_ext_proc_mutations(self) -> (BodyMutation, HeaderMutation, Dispatched) {
+        self.into_dispatch_mutations(|bytes| bytes)
+    }
 }
 
 impl<P> fmt::Debug for EnvoyForward<P> {
@@ -312,8 +372,10 @@ impl<P> fmt::Debug for EnvoyForward<P> {
 /// `MODE-084`, `MODE-086..088`).
 #[derive(Debug)]
 pub enum ExtProcRequestOutcome<P> {
-    /// Every gate and stream check passed; forward `forward` with
-    /// `header_mutation` applied.
+    /// Every gate and stream check passed; call
+    /// [`EnvoyForward::into_ext_proc_mutations`] (or
+    /// [`EnvoyForward::into_dispatch_mutations`]) to emit BOTH the canonical
+    /// `BodyMutation` (`CONTINUE_AND_REPLACE`) and `HeaderMutation` to Envoy.
     Forward(EnvoyForward<P>),
     /// Held for human approval (`Paused` carries the ticket and debt).
     Pause {
@@ -330,9 +392,10 @@ pub enum ExtProcRequestOutcome<P> {
         /// Underlying `tatarus-pep` refusal holding reservation/operation debt.
         refused: Refused,
     },
-    /// Refused at Gate 7 token exchange (Token Service outage, timeout,
-    /// malformed reply, or mismatched `(aud, txn, cnf)` binding): `response`
-    /// and `exchange_refusal.refusal()` carry the exact same refusal reason,
+    /// Refused at Gate 7 token exchange (WAL outage, Token Service outage,
+    /// timeout, malformed reply, hop budget exhaustion, or mismatched
+    /// `(target, aud, txn, cnf)` binding): `response` and
+    /// `exchange_refusal.refusal()` carry the exact same refusal reason,
     /// ZERO credentials are injected, and the operation is closed `NotSent`.
     TokenExchangeFailed {
         /// Immediate HTTP response to Envoy (`503` or `403`).
@@ -376,16 +439,15 @@ fn close_exchange_failure<P>(
     }
 }
 
-/// Runs Envoy `ext_proc` request processing (per-stream self-audit + Gates
-/// 4–7 + Gate 7 token exchange) (`MODE-076`, `MODE-084`, `MODE-086..088`).
-///
-/// For production high-impact / state-changing routes requiring durable
-/// Receipt WAL intent commitment prior to Gate 7 token exchange (`INV-03`,
-/// `TG-AUD-070`), prefer [`process_ext_proc_request_with_intent`] or
-/// [`process_ext_proc_request_with_headers`].
-pub fn process_ext_proc_request<P, D, T>(
+/// Fail-closed wrapper invoked when no [`DispatchIntentPort`] is wired
+/// (`CCA-047`, `INV-03`): always refuses with `503 RecordUnavailable` before
+/// calling `TokenExchangePort`. Use [`process_ext_proc_request_with_intent`]
+/// or [`process_ext_proc_request_with_headers`] with a durable Receipt WAL port.
+#[allow(clippy::too_many_arguments)]
+pub fn process_ext_proc_request<P, D, T, S>(
     call: &Call<'_>,
     admitted: Admitted<'_>,
+    inbound_header_names: &[S],
     stream_settings: &StreamSettings,
     binding: &ExchangeBinding,
     ports: &mut D,
@@ -394,11 +456,13 @@ pub fn process_ext_proc_request<P, D, T>(
 where
     D: Ports<P>,
     T: TokenExchangePort,
+    S: AsRef<str>,
 {
     let mut unwired = UnwiredIntentPort;
-    process_ext_proc_request_with_intent(
+    process_ext_proc_request_with_headers(
         call,
         admitted,
+        inbound_header_names,
         stream_settings,
         binding,
         ports,
@@ -407,11 +471,14 @@ where
     )
 }
 
-/// Runs Envoy `ext_proc` request processing with durable Receipt WAL intent
-/// persistence strictly BEFORE Gate 7 token exchange (`INV-03`, `TG-AUD-070`).
-pub fn process_ext_proc_request_with_intent<P, D, I, T>(
+/// Runs Envoy `ext_proc` request processing with mandatory inbound header
+/// stripping and durable Receipt WAL intent persistence strictly BEFORE Gate 7
+/// token exchange (`INV-03`, `TG-AUD-070`, `CCA-054`).
+#[allow(clippy::too_many_arguments)]
+pub fn process_ext_proc_request_with_intent<P, D, I, T, S>(
     call: &Call<'_>,
     admitted: Admitted<'_>,
+    inbound_header_names: &[S],
     stream_settings: &StreamSettings,
     binding: &ExchangeBinding,
     ports: &mut D,
@@ -422,11 +489,12 @@ where
     D: Ports<P>,
     I: DispatchIntentPort,
     T: TokenExchangePort,
+    S: AsRef<str>,
 {
-    process_ext_proc_request_with_headers::<P, D, I, T, &str>(
+    process_ext_proc_request_with_headers(
         call,
         admitted,
-        &[],
+        inbound_header_names,
         stream_settings,
         binding,
         ports,
@@ -438,14 +506,17 @@ where
 /// Runs Envoy `ext_proc` request processing with inbound untrusted prefix /
 /// underscore header stripping AND durable Receipt WAL intent persistence
 /// strictly BEFORE Gate 7 token exchange (`TG-AUD-002`, `NTG-SWARM-006`,
-/// `INV-03`, `TG-AUD-070`).
+/// `INV-03`, `TG-AUD-070`, `CCA-011`, `CCA-054`).
 ///
 /// * If [`audit_stream_settings`] finds ANY violation, returns
 ///   [`ExtProcRequestOutcome::MisconfiguredStream`] immediately: neither the
 ///   Engine, the Receipt WAL, nor the Token Service is invoked, ZERO
 ///   credentials are injected, and the Gate 3 reservation is released cleanly.
 /// * Otherwise drives `Admitted::engine` -> `Cleared::revocation` ->
-///   `DispatchIntentPort::record_intent` -> `TokenExchangePort::exchange`.
+///   `(expected_target, hops_left)` cross-check -> `DispatchIntentPort::record_intent`
+///   -> `TokenExchangePort::exchange`.
+/// * If `binding.expected_target != forward.target()` or hop limits are
+///   violated, neither WAL nor Token Service is called (`CCA-011`).
 /// * If WAL intent persistence fails, `TokenExchangePort::exchange` is NEVER
 ///   called, ZERO credentials are injected, and `Forward` is closed `NotSent`
 ///   with `Reason::RecordUnavailable` (`503`) or `Reason::PolicyError` (`403`).
@@ -513,6 +584,18 @@ where
             };
         }
     };
+
+    // CCA-011: cross-check the adapter-supplied ExchangeBinding target and
+    // hop budget against the Engine/Registry-verified `forward.target()`
+    // strictly BEFORE calling WAL or the Token Service.
+    if &binding.expected_target != forward.target()
+        || binding.hops_left > tatarus_core::limits::delegation::HOPS_CEILING
+    {
+        return close_exchange_failure(forward, Reason::PolicyError, call.trace_id.clone());
+    }
+    if forward.target().is_new_delegation() && binding.hops_left == 0 {
+        return close_exchange_failure(forward, Reason::HopBudgetExhausted, call.trace_id.clone());
+    }
 
     // INV-03 & TG-AUD-070: commit durable dispatch intent to the Receipt WAL
     // strictly BEFORE calling the Token Service to mint an operation-bound
@@ -609,11 +692,13 @@ pub fn process_ext_proc_response<R>(
     }
 }
 
-/// Full synchronous Envoy request-path runner (`ext_authz` + `ext_proc`, Gates
-/// 1–7) for cross-data-plane differential conformance replay (`MODE-093`,
-/// `MODE-097`).
-pub fn run_envoy_request_path<P, D, T>(
+/// Fail-closed wrapper invoked when no [`DispatchIntentPort`] is wired
+/// (`CCA-047`, `INV-03`): always refuses with `503 RecordUnavailable` before
+/// calling `TokenExchangePort`. Use [`run_envoy_request_path_with_intent`] or
+/// [`run_envoy_request_path_with_headers`] with a durable Receipt WAL port.
+pub fn run_envoy_request_path<P, D, T, S>(
     call: &Call<'_>,
+    inbound_header_names: &[S],
     stream_settings: &StreamSettings,
     binding: &ExchangeBinding,
     ports: &mut D,
@@ -622,10 +707,12 @@ pub fn run_envoy_request_path<P, D, T>(
 where
     D: Ports<P>,
     T: TokenExchangePort,
+    S: AsRef<str>,
 {
     let mut unwired = UnwiredIntentPort;
-    run_envoy_request_path_with_intent(
+    run_envoy_request_path_with_headers(
         call,
+        inbound_header_names,
         stream_settings,
         binding,
         ports,
@@ -635,10 +722,12 @@ where
 }
 
 /// Full synchronous Envoy request-path runner (`ext_authz` + `ext_proc`, Gates
-/// 1–7) enforcing durable Receipt WAL intent persistence prior to Gate 7 token
-/// exchange (`INV-03`, `TG-AUD-070`).
-pub fn run_envoy_request_path_with_intent<P, D, I, T>(
+/// 1–7) enforcing dynamic untrusted header/prefix stripping AND durable Receipt
+/// WAL intent persistence strictly BEFORE Gate 7 token exchange (`INV-03`,
+/// `TG-AUD-070`, `CCA-054`).
+pub fn run_envoy_request_path_with_intent<P, D, I, T, S>(
     call: &Call<'_>,
+    inbound_header_names: &[S],
     stream_settings: &StreamSettings,
     binding: &ExchangeBinding,
     ports: &mut D,
@@ -649,10 +738,11 @@ where
     D: Ports<P>,
     I: DispatchIntentPort,
     T: TokenExchangePort,
+    S: AsRef<str>,
 {
-    run_envoy_request_path_with_headers::<P, D, I, T, &str>(
+    run_envoy_request_path_with_headers(
         call,
-        &[],
+        inbound_header_names,
         stream_settings,
         binding,
         ports,
@@ -664,7 +754,7 @@ where
 /// Full synchronous Envoy request-path runner (`ext_authz` + `ext_proc`, Gates
 /// 1–7) enforcing dynamic untrusted header/prefix stripping across both filters
 /// and durable Receipt WAL intent persistence prior to Gate 7 token exchange
-/// (`TG-AUD-002`, `NTG-SWARM-006`, `INV-03`, `TG-AUD-070`).
+/// (`TG-AUD-002`, `NTG-SWARM-006`, `INV-03`, `TG-AUD-070`, `CCA-054`).
 pub fn run_envoy_request_path_with_headers<P, D, I, T, S>(
     call: &Call<'_>,
     inbound_header_names: &[S],

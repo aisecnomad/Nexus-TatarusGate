@@ -320,12 +320,64 @@ pub fn sign_window_reset_event(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+const MAX_SETTLED_BUCKETS_PER_LEDGER: usize = 4_096;
+
+#[derive(Debug, Clone)]
 struct IdentityLedger {
     settled_units: u64,
     reserved_units: u64,
     window_start: UnixMillis,
     last_reset_at: Option<UnixMillis>,
+    last_activity: UnixMillis,
+    /// Per-timestamp settled consumption buckets (`CCA-045`) so delayed signed window
+    /// resets clear ONLY consumption at or before `new_window_start`, preserving any
+    /// consumption strictly newer than `new_window_start`.
+    settled_by_time: BTreeMap<UnixMillis, u64>,
+}
+
+impl IdentityLedger {
+    fn new(now: UnixMillis) -> Self {
+        Self {
+            settled_units: 0,
+            reserved_units: 0,
+            window_start: now,
+            last_reset_at: None,
+            last_activity: now,
+            settled_by_time: BTreeMap::new(),
+        }
+    }
+
+    fn record_settled(&mut self, ts: UnixMillis, units: u64) {
+        self.last_activity = UnixMillis(self.last_activity.0.max(ts.0));
+        if units == 0 {
+            return;
+        }
+        self.settled_units = self.settled_units.saturating_add(units);
+        let entry = self.settled_by_time.entry(ts).or_insert(0);
+        *entry = entry.saturating_add(units);
+        // Bound per-ledger timestamp map memory by coalescing the oldest two buckets
+        // under the newer timestamp (conservative: never drops spend earlier than due).
+        while self.settled_by_time.len() > MAX_SETTLED_BUCKETS_PER_LEDGER {
+            if let Some((_, oldest_units)) = self.settled_by_time.pop_first()
+                && let Some((_, next_units)) = self.settled_by_time.iter_mut().next()
+            {
+                *next_units = next_units.saturating_add(oldest_units);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Clears settled consumption with `ts <= cutoff` while preserving any
+    /// consumption strictly newer than `cutoff` (`CCA-045`).
+    fn clear_settled_up_to(&mut self, cutoff: UnixMillis) {
+        self.settled_by_time.retain(|ts, _| ts.0 > cutoff.0);
+        self.settled_units = self
+            .settled_by_time
+            .values()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -369,7 +421,8 @@ fn generate_handle_key() -> HmacKey {
 pub struct BudgetLedger {
     default_policy: BudgetPolicy,
     overrides: BTreeMap<BudgetKey, BudgetPolicy>,
-    identities: BTreeMap<BudgetKey, IdentityLedger>,
+    /// Indexed by `(tenant_id, subject)` -> `pod` for O(pods) aggregation (`CCA-044`).
+    identities: BTreeMap<(String, Subject), BTreeMap<Option<PodUid>, IdentityLedger>>,
     txn_calls: BTreeMap<(String, String), TxnCallEntry>,
     reservations: BTreeMap<u64, ActiveReservation>,
     next_reservation_seq: u64,
@@ -403,6 +456,26 @@ impl BudgetLedger {
             revoked_nodes: BTreeSet::new(),
             node_consume_windows: BTreeMap::new(),
         }
+    }
+
+    fn get_identity(&self, key: &BudgetKey) -> Option<&IdentityLedger> {
+        self.identities
+            .get(&(key.tenant_id.clone(), key.subject.clone()))
+            .and_then(|pods| pods.get(&key.pod))
+    }
+
+    fn get_identity_mut(&mut self, key: &BudgetKey) -> Option<&mut IdentityLedger> {
+        self.identities
+            .get_mut(&(key.tenant_id.clone(), key.subject.clone()))
+            .and_then(|pods| pods.get_mut(&key.pod))
+    }
+
+    fn entry_identity(&mut self, key: &BudgetKey, init_time: UnixMillis) -> &mut IdentityLedger {
+        self.identities
+            .entry((key.tenant_id.clone(), key.subject.clone()))
+            .or_default()
+            .entry(key.pod.clone())
+            .or_insert_with(|| IdentityLedger::new(init_time))
     }
 
     fn mint_reservation_id(&mut self, key: &BudgetKey, txn_key: &(String, String)) -> u64 {
@@ -464,12 +537,16 @@ impl BudgetLedger {
     }
 
     fn aggregate_identity_used(&self, tenant_id: &str, subject: &Subject) -> Option<u64> {
+        let Some(pods) = self
+            .identities
+            .get(&(tenant_id.to_owned(), subject.clone()))
+        else {
+            return Some(0);
+        };
         let mut sum: u64 = 0;
-        for (k, ledger) in &self.identities {
-            if k.tenant_id == tenant_id && &k.subject == subject {
-                let entry_used = ledger.settled_units.checked_add(ledger.reserved_units)?;
-                sum = sum.checked_add(entry_used)?;
-            }
+        for ledger in pods.values() {
+            let entry_used = ledger.settled_units.checked_add(ledger.reserved_units)?;
+            sum = sum.checked_add(entry_used)?;
         }
         Some(sum)
     }
@@ -489,22 +566,54 @@ impl BudgetLedger {
         if window_ms <= 0 {
             return;
         }
-        for (k, ledger) in &mut self.identities {
-            if k.tenant_id == key.tenant_id && k.subject == key.subject {
+        if let Some(pods) = self
+            .identities
+            .get_mut(&(key.tenant_id.clone(), key.subject.clone()))
+        {
+            for ledger in pods.values_mut() {
                 let elapsed = now.0.saturating_sub(ledger.window_start.0);
                 if elapsed >= window_ms {
                     let windows = elapsed.checked_div(window_ms).unwrap_or(1);
-                    ledger.window_start = UnixMillis(
+                    let new_start = UnixMillis(
                         ledger
                             .window_start
                             .0
                             .saturating_add(windows.saturating_mul(window_ms)),
                     );
-                    // Active reservations stay intact; only settled usage clears on window roll.
-                    ledger.settled_units = 0;
+                    ledger.window_start = new_start;
+                    // Active reservations stay intact; clear settled usage predating the new window.
+                    ledger.clear_settled_up_to(UnixMillis(new_start.0.saturating_sub(1)));
                 }
             }
         }
+    }
+
+    /// Prunes idle identity ledger entries with zero active reservations and zero
+    /// settled usage whose last activity (and last reset watermark) exceeds `max_idle` (`CCA-044`).
+    pub fn prune_idle_identities(&mut self, now: UnixMillis, max_idle: Duration) -> usize {
+        let mut pruned = 0_usize;
+        self.identities.retain(|_, pods| {
+            let before = pods.len();
+            pods.retain(|_, ledger| {
+                let reset_recent = ledger
+                    .last_reset_at
+                    .is_some_and(|reset_at| now.0 < reset_at.0 || now.since(reset_at) < max_idle);
+                ledger.reserved_units > 0
+                    || ledger.settled_units > 0
+                    || reset_recent
+                    || now.0 < ledger.last_activity.0
+                    || now.since(ledger.last_activity) < max_idle
+            });
+            pruned = pruned.saturating_add(before.saturating_sub(pods.len()));
+            !pods.is_empty()
+        });
+        pruned
+    }
+
+    /// Number of tracked per-pod / per-identity ledger buckets currently held in memory (`CCA-044`).
+    #[must_use]
+    pub fn tracked_identity_count(&self) -> usize {
+        self.identities.values().map(BTreeMap::len).sum()
     }
 
     /// Prunes settled, inactive `txn_calls` entries older than [`TXN_IDLE_TTL`] (`AG-AUD-070`).
@@ -532,9 +641,10 @@ impl BudgetLedger {
         let mut reaped = 0_usize;
         for id in expired_ids {
             if let Some(active) = self.reservations.remove(&id) {
-                if let Some(ledger) = self.identities.get_mut(&active.key) {
+                if let Some(ledger) = self.get_identity_mut(&active.key) {
                     ledger.reserved_units =
                         ledger.reserved_units.saturating_sub(active.reserved_units);
+                    ledger.last_activity = UnixMillis(ledger.last_activity.0.max(now.0));
                 }
                 if let Some(entry) = self.txn_calls.get_mut(&active.txn_key) {
                     entry.active_reservations = entry.active_reservations.saturating_sub(1);
@@ -568,8 +678,7 @@ impl BudgetLedger {
             self.aggregate_identity_used(&key.tenant_id, &key.subject)
                 .unwrap_or(u64::MAX)
         } else {
-            self.identities
-                .get(key)
+            self.get_identity(key)
                 .map_or(0, |l| l.settled_units.saturating_add(l.reserved_units))
         }
     }
@@ -633,16 +742,9 @@ impl BudgetLedger {
         // Roll expired local windows before computing aggregate usage (`TG-AUD-060`).
         self.roll_local_window_if_expired(key, policy, now);
         let agg_before = self.aggregate_identity_used(&key.tenant_id, &key.subject);
+        let has_authority = self.authority_key.is_some();
 
-        let ledger = self
-            .identities
-            .entry(key.clone())
-            .or_insert(IdentityLedger {
-                settled_units: 0,
-                reserved_units: 0,
-                window_start: now,
-                last_reset_at: None,
-            });
+        let ledger = self.entry_identity(key, now);
 
         // Compute remaining seconds in the current window for Retry-After with
         // ceiling rounding so sub-second remainders never truncate prematurely (`TG-AUD-060`).
@@ -653,7 +755,7 @@ impl BudgetLedger {
             let rem_ms = window_end.0.saturating_sub(now.0);
             let rem_secs = rem_ms.saturating_add(999).checked_div(1000).unwrap_or(1);
             u32::try_from(rem_secs.clamp(1, i64::from(u32::MAX))).unwrap_or(1)
-        } else if self.authority_key.is_some() {
+        } else if has_authority {
             // Window end elapsed while awaiting signed Token Service reset (`KEY-102`).
             1
         } else {
@@ -682,6 +784,7 @@ impl BudgetLedger {
         }
 
         ledger.reserved_units = ledger.reserved_units.saturating_add(estimated_units);
+        ledger.last_activity = UnixMillis(ledger.last_activity.0.max(now.0));
         let txn_entry = self
             .txn_calls
             .entry(txn_key.clone())
@@ -731,7 +834,7 @@ impl BudgetLedger {
     }
 
     fn apply_release(&mut self, active: ActiveReservation) {
-        if let Some(ledger) = self.identities.get_mut(&active.key) {
+        if let Some(ledger) = self.get_identity_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
         }
         let remove_txn = if let Some(entry) = self.txn_calls.get_mut(&active.txn_key) {
@@ -743,6 +846,23 @@ impl BudgetLedger {
         };
         if remove_txn {
             self.txn_calls.remove(&active.txn_key);
+        }
+    }
+
+    /// Settles an active reservation using its own `reserved_units` estimate (or
+    /// releases it cleanly if `reserved_units == 0`) (`CCA-044`).
+    pub fn settle_reserved(&mut self, reservation: Reservation) -> bool {
+        let Some(reserved_units) = self
+            .reservations
+            .get(&reservation.0)
+            .map(|r| r.reserved_units)
+        else {
+            return false;
+        };
+        if reserved_units == 0 {
+            self.release(reservation)
+        } else {
+            self.settle(reservation, reserved_units)
         }
     }
 
@@ -769,14 +889,14 @@ impl BudgetLedger {
         let policy = self.policy_for(&active.key);
         let identity_policy = self.policy_for(&active.key.identity_scope());
         let mut within_key_cap = true;
-        if let Some(ledger) = self.identities.get_mut(&active.key) {
+        if let Some(ledger) = self.get_identity_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
             within_key_cap = ledger
                 .settled_units
                 .checked_add(actual_units)
                 .and_then(|s| s.checked_add(ledger.reserved_units))
                 .is_some_and(|total| total <= policy.unit_cap);
-            ledger.settled_units = ledger.settled_units.saturating_add(actual_units);
+            ledger.record_settled(active.reserved_at, actual_units);
         }
         let within_identity_cap = self
             .aggregate_identity_used(&active.key.tenant_id, &active.key.subject)
@@ -890,7 +1010,7 @@ impl BudgetLedger {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
 
-        if let Some(existing) = self.identities.get(&event.key)
+        if let Some(existing) = self.get_identity(&event.key)
             && existing
                 .last_reset_at
                 .is_some_and(|reset_at| event.recorded_at < reset_at)
@@ -898,7 +1018,7 @@ impl BudgetLedger {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
         if event.key.pod.is_some()
-            && let Some(identity_existing) = self.identities.get(&event.key.identity_scope())
+            && let Some(identity_existing) = self.get_identity(&event.key.identity_scope())
             && identity_existing
                 .last_reset_at
                 .is_some_and(|reset_at| event.recorded_at < reset_at)
@@ -941,24 +1061,18 @@ impl BudgetLedger {
         }
         window.seen.insert(replay_key);
 
-        let ledger = self
-            .identities
-            .entry(event.key.clone())
-            .or_insert(IdentityLedger {
-                settled_units: 0,
-                reserved_units: 0,
-                window_start: event.recorded_at,
-                last_reset_at: None,
-            });
-        ledger.settled_units = ledger.settled_units.saturating_add(event.delta_units);
+        let ledger = self.entry_identity(&event.key, event.recorded_at);
+        ledger.record_settled(event.recorded_at, event.delta_units);
         Ok(())
     }
 
-    /// Applies a signed permissive budget window reset (`KEY-102`, `KEY-106`, `THR-176`).
+    /// Applies a signed permissive budget window reset (`KEY-102`, `KEY-106`, `THR-176`, `CCA-045`).
     ///
     /// ONLY accepted when signed by the Token Service authority key, and strictly
     /// monotonic against any previously applied reset timestamp for `event.key`.
-    /// An enrolled node key is ALWAYS rejected even if its signature is cryptographically valid!
+    /// Clears ONLY settled consumption at or before `event.new_window_start`, preserving
+    /// any consumption recorded strictly after `event.new_window_start` under out-of-order
+    /// event delivery (`CCA-045`).
     ///
     /// # Errors
     /// Returns [`BudgetStateError`] if the authority key is unset, the signer is
@@ -979,7 +1093,7 @@ impl BudgetLedger {
             .verify(&transcript, &event.signature)
             .map_err(|_| BudgetStateError::InvalidSignature)?;
 
-        if let Some(existing) = self.identities.get(&event.key)
+        if let Some(existing) = self.get_identity(&event.key)
             && existing
                 .last_reset_at
                 .is_some_and(|prev| event.new_window_start.0 <= prev.0)
@@ -987,32 +1101,26 @@ impl BudgetLedger {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
 
-        if event.key.pod.is_none() {
-            for (k, pod_ledger) in &mut self.identities {
-                if k.tenant_id == event.key.tenant_id
-                    && k.subject == event.key.subject
-                    && k.pod.is_some()
+        if event.key.pod.is_none()
+            && let Some(pods) = self
+                .identities
+                .get_mut(&(event.key.tenant_id.clone(), event.key.subject.clone()))
+        {
+            for (pod, pod_ledger) in pods.iter_mut() {
+                if pod.is_some()
                     && pod_ledger
                         .last_reset_at
                         .is_none_or(|prev| prev.0 < event.new_window_start.0)
                 {
-                    pod_ledger.settled_units = 0;
+                    pod_ledger.clear_settled_up_to(event.new_window_start);
                     pod_ledger.window_start = event.new_window_start;
                     pod_ledger.last_reset_at = Some(event.new_window_start);
                 }
             }
         }
 
-        let ledger = self
-            .identities
-            .entry(event.key.clone())
-            .or_insert(IdentityLedger {
-                settled_units: 0,
-                reserved_units: 0,
-                window_start: event.new_window_start,
-                last_reset_at: None,
-            });
-        ledger.settled_units = 0;
+        let ledger = self.entry_identity(&event.key, event.new_window_start);
+        ledger.clear_settled_up_to(event.new_window_start);
         ledger.window_start = event.new_window_start;
         ledger.last_reset_at = Some(event.new_window_start);
         Ok(())

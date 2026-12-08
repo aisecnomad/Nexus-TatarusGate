@@ -58,13 +58,14 @@ pub mod server;
 
 pub use config::{
     ConfigViolation, ENGINE_DEADLINE, ENVOY_DEFAULT_MESSAGE_TIMEOUT, EnvoyRuntimeConfig,
-    EnvoyVersion, ExtAuthzConfig, ExtProcBodyMode, ExtProcConfig, FAST_PATH_DEADLINE,
-    HOLD_DEADLINE, INLINE_DEEP_PATH_DEADLINE, MIN_ENVOY_MAJOR, MIN_ENVOY_MINOR, StreamSettings,
-    TOKEN_EXCHANGE_DEADLINE, VerifiedEnvoyConfig, audit_envoy_config, audit_stream_settings,
-    required_inspection_deadline, required_route_deadline,
+    EnvoyVersion, ExtAuthzConfig, ExtProcBodyMode, ExtProcConfig, ExtProcHeaderMode,
+    ExtProcTrailerMode, FAST_PATH_DEADLINE, HOLD_DEADLINE, INLINE_DEEP_PATH_DEADLINE,
+    MIN_ENVOY_MAJOR, MIN_ENVOY_MINOR, StreamSettings, TOKEN_EXCHANGE_DEADLINE, VerifiedEnvoyConfig,
+    audit_envoy_config, audit_stream_settings, required_inspection_deadline,
+    required_route_deadline,
 };
 pub use headers::{
-    CredentialError, ExchangedCredential, HeaderMutation, STRIPPED_UNTRUSTED_HEADERS,
+    BodyMutation, CredentialError, ExchangedCredential, HeaderMutation, STRIPPED_UNTRUSTED_HEADERS,
     STRIPPED_UNTRUSTED_PREFIXES,
 };
 pub use server::{

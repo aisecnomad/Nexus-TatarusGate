@@ -14,6 +14,7 @@ use zeroize::Zeroize;
 
 use crate::auth::{
     CallerRole, ReleaseProof, VaultSecretRef, VerifiedReleaseProof, compute_call_approval_digest,
+    is_valid_proof_id,
 };
 use crate::credential::{
     CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,
@@ -67,6 +68,9 @@ pub struct CredentialReleaseRequest<'a> {
     /// When the route requires human approval, the expected verified approval
     /// digest `H` that the delegation token or call handle must carry.
     pub required_approval_digest: Option<Sha256Digest>,
+    /// Canonical SHA-256 digest of the outbound action/request payload so the
+    /// broker can independently recompute per-call approval digest `H` (`CCA-005`).
+    pub action_digest: Option<Sha256Digest>,
 }
 
 /// Cryptographically sealed release request accepting ONLY a [`VerifiedReleaseProof`]
@@ -88,6 +92,9 @@ pub struct VerifiedCredentialReleaseRequest<'a> {
     /// When the route requires human approval, the expected verified approval
     /// digest `H` that the delegation token or call handle must carry.
     pub required_approval_digest: Option<Sha256Digest>,
+    /// Canonical SHA-256 digest of the outbound action/request payload so the
+    /// broker can independently recompute per-call approval digest `H` (`CCA-005`).
+    pub action_digest: Option<Sha256Digest>,
 }
 
 /// Raw credential response returned by an [`ExternalVaultPort`] adapter before
@@ -170,12 +177,16 @@ pub enum VaultDenyReason {
     DirectAgentReadForbidden,
     /// No delegation token or call handle was presented (`ARCH-176`).
     MissingProof,
+    /// Proof identifier (`handle_id` or `token_id`) is empty, oversize, or contains invalid characters (`CCA-015`).
+    InvalidProofId,
     /// Presented delegation token or call handle is expired (`ARCH-176`).
     ExpiredProof,
     /// Presented delegation token or call handle is revoked (`ARCH-176`).
     RevokedProof,
     /// Single-use call handle was already redeemed (`ARCH-176`).
     ConsumedCallHandle,
+    /// Single-use / approved delegation token `jti` was already redeemed (`CCA-005`).
+    ConsumedDelegationToken,
     /// Proof's target backend/audience does not match the outbound call (`ARCH-176`).
     AudienceMismatch,
     /// Proof's tenant does not match the requested secret's tenant.
@@ -186,6 +197,137 @@ pub enum VaultDenyReason {
     MissingOrMismatchedApprovalDigest,
     /// Route declared `requires_brokered_credential` without naming a `VaultSecretRef`.
     MissingSecretRef,
+}
+
+/// Kind of single-use proof identifier tracked in [`ProofReplayStore`] (`CCA-005`, `CCA-015`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProofReplayKind {
+    /// Single-use sandbox call handle (`CallHandleProof::handle_id`).
+    CallHandle,
+    /// Single-use or approval-bound delegation token (`DelegationTokenProof::token_id`).
+    DelegationToken,
+}
+
+/// Outcome of checking whether a single-use proof identifier can be redeemed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayCheck {
+    /// Proof identifier has not been redeemed and capacity exists to record it.
+    Fresh,
+    /// Proof identifier was already redeemed and has not yet expired.
+    AlreadyConsumed,
+    /// Replay store is at capacity with live entries or unreachable; caller must fail closed (503).
+    Unavailable,
+}
+
+/// Pluggable replay-tracking store for single-use call handles and approved
+/// delegation tokens (`ARCH-176`, `CCA-005`, `CCA-015`).
+///
+/// Production multi-replica deployments supply a durable or shared store
+/// (backed by WAL or the Token Service) via [`VaultBroker::with_replay_store`]
+/// so consumption survives process restarts and replica failover.
+pub trait ProofReplayStore {
+    /// Checks whether `(kind, tenant_id, proof_id)` is fresh at `now` and can be
+    /// recorded without evicting unexpired replay entries.
+    fn check_fresh(
+        &mut self,
+        kind: ProofReplayKind,
+        tenant_id: &str,
+        proof_id: &str,
+        now: UnixMillis,
+    ) -> ReplayCheck;
+
+    /// Durably records `(kind, tenant_id, proof_id)` as consumed until `expires_at`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::ReplayCacheFull`] or [`VaultError::Unavailable`] if
+    /// consumption cannot be recorded without evicting live unexpired entries.
+    fn record_consumed(
+        &mut self,
+        kind: ProofReplayKind,
+        tenant_id: &str,
+        proof_id: &str,
+        expires_at: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), VaultError>;
+}
+
+/// Bounded in-memory [`ProofReplayStore`] that evicts ONLY expired entries and
+/// fails closed with [`VaultError::ReplayCacheFull`] rather than evicting live
+/// replay protection (`NTG-SWARM-002`, `CCA-015`).
+#[derive(Debug, Clone)]
+pub struct InMemoryProofReplayStore {
+    capacity: usize,
+    entries: BTreeMap<(ProofReplayKind, String, String), UnixMillis>,
+}
+
+impl Default for InMemoryProofReplayStore {
+    fn default() -> Self {
+        Self::new(MAX_TRACKED_CALL_HANDLES)
+    }
+}
+
+impl InMemoryProofReplayStore {
+    /// Creates an in-memory replay store bounded to `capacity` live entries.
+    #[must_use]
+    pub const fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Number of currently tracked live entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no entries are currently tracked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn evict_expired(&mut self, now: UnixMillis) {
+        self.entries.retain(|_, exp| exp.0 > now.0);
+    }
+}
+
+impl ProofReplayStore for InMemoryProofReplayStore {
+    fn check_fresh(
+        &mut self,
+        kind: ProofReplayKind,
+        tenant_id: &str,
+        proof_id: &str,
+        now: UnixMillis,
+    ) -> ReplayCheck {
+        self.evict_expired(now);
+        let key = (kind, tenant_id.to_owned(), proof_id.to_owned());
+        if self.entries.get(&key).is_some_and(|exp| exp.0 > now.0) {
+            return ReplayCheck::AlreadyConsumed;
+        }
+        if self.entries.len() >= self.capacity {
+            return ReplayCheck::Unavailable;
+        }
+        ReplayCheck::Fresh
+    }
+
+    fn record_consumed(
+        &mut self,
+        kind: ProofReplayKind,
+        tenant_id: &str,
+        proof_id: &str,
+        expires_at: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), VaultError> {
+        self.evict_expired(now);
+        let key = (kind, tenant_id.to_owned(), proof_id.to_owned());
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
+            return Err(VaultError::ReplayCacheFull);
+        }
+        self.entries.insert(key, expires_at);
+        Ok(())
+    }
 }
 
 /// Structured HTTP 503 outage returned when the vault is down/late and no
@@ -263,7 +405,10 @@ pub struct VaultBroker {
     strict_backend_binding: bool,
     approval_required_routes: BTreeSet<(BackendName, SecretBindingKey)>,
     route_approval_digests: BTreeMap<(BackendName, SecretBindingKey), Sha256Digest>,
-    consumed_call_handles: BTreeMap<(String, String), UnixMillis>,
+    route_approval_actions: BTreeMap<(BackendName, SecretBindingKey), Sha256Digest>,
+    approval_hasher: Option<fn(&[u8]) -> Sha256Digest>,
+    single_use_delegation_tokens: bool,
+    replay_store: Box<dyn ProofReplayStore>,
 }
 
 impl Default for VaultBroker {
@@ -284,8 +429,37 @@ impl VaultBroker {
             strict_backend_binding: false,
             approval_required_routes: BTreeSet::new(),
             route_approval_digests: BTreeMap::new(),
-            consumed_call_handles: BTreeMap::new(),
+            route_approval_actions: BTreeMap::new(),
+            approval_hasher: None,
+            single_use_delegation_tokens: false,
+            replay_store: Box::new(InMemoryProofReplayStore::default()),
         }
+    }
+
+    /// Installs a custom (durable or shared across replicas) [`ProofReplayStore`]
+    /// for single-use call handles and approved delegation tokens (`CCA-015`).
+    #[must_use]
+    pub fn with_replay_store(mut self, store: Box<dyn ProofReplayStore>) -> Self {
+        self.replay_store = store;
+        self
+    }
+
+    /// Configures the vetted SHA-256 digest function used by the broker to
+    /// independently recompute per-call approval digest `H` from
+    /// `request.action_digest` (`CCA-005`).
+    #[must_use]
+    pub fn with_approval_hasher(mut self, sha256_fn: fn(&[u8]) -> Sha256Digest) -> Self {
+        self.approval_hasher = Some(sha256_fn);
+        self
+    }
+
+    /// Enforces single-use `jti` tracking for ALL [`crate::DelegationTokenProof`]
+    /// releases (approved delegation tokens are ALWAYS single-use regardless of
+    /// this setting — `CCA-005`).
+    #[must_use]
+    pub const fn with_single_use_delegation_tokens(mut self, enabled: bool) -> Self {
+        self.single_use_delegation_tokens = enabled;
+        self
     }
 
     /// Requires every released [`VaultSecretRef`] to have an explicit backend
@@ -310,8 +484,11 @@ impl VaultBroker {
     }
 
     /// Marks `(backend, secret_ref)` as requiring a verified human-approval
-    /// digest `H` on every release (`NTG-SWARM-002`), preventing a confused or
-    /// compromised caller from omitting `required_approval_digest`.
+    /// digest `H` on every release (`NTG-SWARM-002`, `CCA-005`).
+    ///
+    /// In require-only mode (without a pinned digest or server-side
+    /// [`Self::with_approval_hasher`] recomputation from `action_digest`),
+    /// releases fail closed rather than echoing a caller-supplied digest.
     pub fn require_approval_for_route(
         &mut self,
         backend: BackendName,
@@ -339,7 +516,7 @@ impl VaultBroker {
     /// Derives and pins the server-side expected approval digest `H` for
     /// `(backend, secret_ref)` from `action_digest` via
     /// [`compute_call_approval_digest`] and the caller's vetted SHA-256 function
-    /// (`NTG-SWARM-002`).
+    /// (`NTG-SWARM-002`, `CCA-005`).
     pub fn bind_route_approval_action_with<F>(
         &mut self,
         backend: BackendName,
@@ -357,6 +534,9 @@ impl VaultBroker {
             action_digest,
             sha256_fn,
         );
+        let key = SecretBindingKey::of(secret_ref);
+        self.route_approval_actions
+            .insert((backend.clone(), key), *action_digest);
         self.bind_route_approval_digest(backend, secret_ref, expected);
         expected
     }
@@ -369,6 +549,7 @@ impl VaultBroker {
 
     /// Evaluates authorization proofs and releases a short-lived third-party
     /// credential strictly for egress injection at explicit timestamp `now`.
+    #[allow(clippy::too_many_lines)]
     pub fn release_for_egress(
         &mut self,
         request: &CredentialReleaseRequest<'_>,
@@ -397,7 +578,7 @@ impl VaultBroker {
             };
         };
 
-        // 3. Validate delegation token or call handle (`ARCH-176`).
+        // 3. Validate delegation token or call handle (`ARCH-176`, `CCA-015`).
         let Some(proof) = request.proof else {
             return ReleaseOutcome::Denied {
                 http_status: 401,
@@ -405,6 +586,17 @@ impl VaultBroker {
                 detail: VaultDenyReason::MissingProof,
             };
         };
+        let proof_id = match proof {
+            ReleaseProof::CallHandle(h) => h.handle_id.as_str(),
+            ReleaseProof::DelegationToken(t) => t.token_id.as_str(),
+        };
+        if !is_valid_proof_id(proof_id) {
+            return ReleaseOutcome::Denied {
+                http_status: 401,
+                reason: Reason::InvalidToken,
+                detail: VaultDenyReason::InvalidProofId,
+            };
+        }
         if proof.is_revoked() {
             return ReleaseOutcome::Denied {
                 http_status: 401,
@@ -419,32 +611,36 @@ impl VaultBroker {
                 detail: VaultDenyReason::ExpiredProof,
             };
         }
-        self.evict_expired_call_handles(now);
         if let ReleaseProof::CallHandle(handle) = proof {
-            let key = (handle.tenant_id.clone(), handle.handle_id.clone());
-            if handle.already_consumed
-                || self
-                    .consumed_call_handles
-                    .get(&key)
-                    .is_some_and(|exp| exp.0 > now.0)
-            {
+            if handle.already_consumed {
                 return ReleaseOutcome::Denied {
                     http_status: 401,
                     reason: Reason::InvalidToken,
                     detail: VaultDenyReason::ConsumedCallHandle,
                 };
             }
-            // Fail closed (503) rather than evicting an unexpired consumed handle and
-            // reopening single-use replay protection (`NTG-SWARM-002`).
-            if self.consumed_call_handles.len() >= MAX_TRACKED_CALL_HANDLES
-                && !self.consumed_call_handles.contains_key(&key)
-            {
-                return ReleaseOutcome::Outage(VaultOutage {
-                    http_status: 503,
-                    retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
-                    reason: Reason::DependencyUnavailable,
-                    detail: VaultError::ReplayCacheFull,
-                });
+            match self.replay_store.check_fresh(
+                ProofReplayKind::CallHandle,
+                &handle.tenant_id,
+                &handle.handle_id,
+                now,
+            ) {
+                ReplayCheck::Fresh => {}
+                ReplayCheck::AlreadyConsumed => {
+                    return ReleaseOutcome::Denied {
+                        http_status: 401,
+                        reason: Reason::InvalidToken,
+                        detail: VaultDenyReason::ConsumedCallHandle,
+                    };
+                }
+                ReplayCheck::Unavailable => {
+                    return ReleaseOutcome::Outage(VaultOutage {
+                        http_status: 503,
+                        retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
+                        reason: Reason::DependencyUnavailable,
+                        detail: VaultError::ReplayCacheFull,
+                    });
+                }
             }
         }
         if proof.target_backend() != request.target_backend {
@@ -495,32 +691,70 @@ impl VaultBroker {
             };
         }
 
-        // 3c. Enforce server-side approval policy + CallHandle/DelegationToken parity (`NTG-SWARM-002`).
+        // 3c. Enforce per-call server-derived approval digest `H` and fail-closed
+        //     require-only approval routes (`NTG-SWARM-002`, `CCA-005`).
         let route_key = (request.target_backend.clone(), binding_key);
-        let effective_expected_digest =
-            if let Some(&pinned_digest) = self.route_approval_digests.get(&route_key) {
-                if let Some(caller_digest) = request.required_approval_digest
-                    && caller_digest != pinned_digest
-                {
-                    return ReleaseOutcome::Denied {
-                        http_status: 403,
-                        reason: Reason::PolicyDenied,
-                        detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-                    };
-                }
-                Some(pinned_digest)
-            } else if self.approval_required_routes.contains(&route_key) {
-                let Some(caller_digest) = request.required_approval_digest else {
-                    return ReleaseOutcome::Denied {
-                        http_status: 403,
-                        reason: Reason::PolicyDenied,
-                        detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-                    };
-                };
-                Some(caller_digest)
-            } else {
-                request.required_approval_digest
+        let pinned_digest = self.route_approval_digests.get(&route_key).copied();
+        let pinned_action = self.route_approval_actions.get(&route_key).copied();
+
+        // If the route was bound to a specific action digest and the call carries
+        // a different action digest, refuse immediately (`CCA-005`).
+        if let (Some(expected_action), Some(req_action)) = (pinned_action, request.action_digest)
+            && req_action != expected_action
+        {
+            return ReleaseOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
             };
+        }
+
+        let recomputed_digest = match (request.action_digest, self.approval_hasher) {
+            (Some(action_digest), Some(hasher)) => Some(compute_call_approval_digest(
+                secret_ref.tenant_id(),
+                request.target_backend,
+                secret_ref,
+                &action_digest,
+                hasher,
+            )),
+            _ => None,
+        };
+
+        // If both a route pin and a per-call recomputation exist, they MUST agree.
+        if let (Some(pinned), Some(recomputed)) = (pinned_digest, recomputed_digest)
+            && pinned != recomputed
+        {
+            return ReleaseOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            };
+        }
+
+        let server_derived_digest = recomputed_digest.or(pinned_digest);
+        let effective_expected_digest = if let Some(server_digest) = server_derived_digest {
+            if let Some(caller_digest) = request.required_approval_digest
+                && caller_digest != server_digest
+            {
+                return ReleaseOutcome::Denied {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+                };
+            }
+            Some(server_digest)
+        } else if self.approval_required_routes.contains(&route_key) {
+            // Require-only route with neither a pinned digest nor server-side
+            // per-call recomputation MUST fail closed rather than echoing a
+            // caller-supplied `required_approval_digest` (`CCA-005`).
+            return ReleaseOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            };
+        } else {
+            request.required_approval_digest
+        };
 
         if let Some(expected_digest) = effective_expected_digest
             && proof.approval_digest() != Some(expected_digest)
@@ -530,6 +764,43 @@ impl VaultBroker {
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
             };
+        }
+
+        // 3d. Track single-use consumption of approved delegation tokens (and all
+        //     delegation tokens when `single_use_delegation_tokens` is enabled)
+        //     before contacting the external vault (`CCA-005`).
+        let consume_delegation_token = match proof {
+            ReleaseProof::DelegationToken(tok) => {
+                tok.approval_digest.is_some()
+                    || effective_expected_digest.is_some()
+                    || self.single_use_delegation_tokens
+            }
+            ReleaseProof::CallHandle(_) => false,
+        };
+        if consume_delegation_token && let ReleaseProof::DelegationToken(tok) = proof {
+            match self.replay_store.check_fresh(
+                ProofReplayKind::DelegationToken,
+                &tok.tenant_id,
+                &tok.token_id,
+                now,
+            ) {
+                ReplayCheck::Fresh => {}
+                ReplayCheck::AlreadyConsumed => {
+                    return ReleaseOutcome::Denied {
+                        http_status: 401,
+                        reason: Reason::InvalidToken,
+                        detail: VaultDenyReason::ConsumedDelegationToken,
+                    };
+                }
+                ReplayCheck::Unavailable => {
+                    return ReleaseOutcome::Outage(VaultOutage {
+                        http_status: 503,
+                        retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
+                        reason: Reason::DependencyUnavailable,
+                        detail: VaultError::ReplayCacheFull,
+                    });
+                }
+            }
         }
 
         // 4. Call external vault with strict 250 ms monotonic deadline (`DEP-120`, `TG-AUD-057`).
@@ -559,8 +830,13 @@ impl VaultBroker {
 
         match live_res {
             Ok(cred) => {
-                if let ReleaseProof::CallHandle(handle) = proof {
-                    self.record_consumed_call_handle(handle, now);
+                if let Err(err) = self.record_proof_consumed(proof, consume_delegation_token, now) {
+                    return ReleaseOutcome::Outage(VaultOutage {
+                        http_status: 503,
+                        retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
+                        reason: Reason::DependencyUnavailable,
+                        detail: err,
+                    });
                 }
                 // Only model routes record a single 60-second outage lease (`DEP-122`).
                 if request.route_kind == RouteKind::ModelProvider {
@@ -610,8 +886,15 @@ impl VaultBroker {
                         }
                     });
                     if let Some(cred) = lease_hit {
-                        if let ReleaseProof::CallHandle(handle) = proof {
-                            self.record_consumed_call_handle(handle, now);
+                        if let Err(record_err) =
+                            self.record_proof_consumed(proof, consume_delegation_token, now)
+                        {
+                            return ReleaseOutcome::Outage(VaultOutage {
+                                http_status: 503,
+                                retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
+                                reason: Reason::DependencyUnavailable,
+                                detail: record_err,
+                            });
                         }
                         return ReleaseOutcome::Released {
                             credential: cred,
@@ -648,24 +931,36 @@ impl VaultBroker {
             secret_ref: request.secret_ref,
             proof: request.proof.map(VerifiedReleaseProof::as_proof),
             required_approval_digest: request.required_approval_digest,
+            action_digest: request.action_digest,
         };
         self.release_for_egress(&raw_req, vault, now)
     }
 
-    fn evict_expired_call_handles(&mut self, now: UnixMillis) {
-        self.consumed_call_handles.retain(|_, exp| exp.0 > now.0);
-    }
-
-    fn record_consumed_call_handle(
+    fn record_proof_consumed(
         &mut self,
-        handle: &crate::auth::CallHandleProof,
+        proof: &ReleaseProof,
+        consume_delegation_token: bool,
         now: UnixMillis,
-    ) {
-        self.evict_expired_call_handles(now);
-        let key = (handle.tenant_id.clone(), handle.handle_id.clone());
-        // Capacity was already enforced fail-closed before contacting the vault;
-        // never evict an unexpired consumed handle.
-        self.consumed_call_handles.insert(key, handle.expires_at);
+    ) -> Result<(), VaultError> {
+        match proof {
+            ReleaseProof::CallHandle(handle) => self.replay_store.record_consumed(
+                ProofReplayKind::CallHandle,
+                &handle.tenant_id,
+                &handle.handle_id,
+                handle.expires_at,
+                now,
+            ),
+            ReleaseProof::DelegationToken(tok) if consume_delegation_token => {
+                self.replay_store.record_consumed(
+                    ProofReplayKind::DelegationToken,
+                    &tok.tenant_id,
+                    &tok.token_id,
+                    tok.expires_at,
+                    now,
+                )
+            }
+            ReleaseProof::DelegationToken(_) => Ok(()),
+        }
     }
 
     fn store_model_lease(&mut self, key: VaultSecretRef, entry: ModelLeaseEntry) {

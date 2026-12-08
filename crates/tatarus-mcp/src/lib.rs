@@ -141,7 +141,8 @@ pub use reply::{
 };
 pub use request::{
     CancelledNotification, Classified, Continuation, DiscoverRequest, InitializeRequest, Request,
-    ToolsCall, ToolsListRequest, VerifiedToolsCall, classify,
+    ToolsCall, ToolsListRequest, VerifiedToolsCall, check_origin, classify,
+    classify_with_allowed_origins,
 };
 pub use response::{
     DroppedMessages, JsonRpcResponse, ParsedResponse, ResponseError, ResponseLimits, RpcError,

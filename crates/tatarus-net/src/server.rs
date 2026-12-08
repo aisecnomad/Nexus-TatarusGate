@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -152,6 +152,28 @@ impl ServerLimits {
         } else {
             (self.max_connections / 4).clamp(2, MAX_CONCURRENT_HANDSHAKES)
         }
+    }
+
+    /// Maximum concurrent pre-authentication TLS handshakes permitted from any
+    /// single remote IP address (`CCA-004`). Ensures one host flooding silent
+    /// TCP connections cannot exhaust the global [`Self::handshake_budget`] and
+    /// starve other mTLS peers.
+    #[must_use]
+    pub fn per_ip_handshake_budget(&self) -> usize {
+        let global = self.handshake_budget();
+        if global <= 4 {
+            global
+        } else {
+            (global / 8).clamp(4, 32)
+        }
+    }
+
+    /// Deadline for a newly accepted TCP socket to send the first byte of its
+    /// TLS ClientHello (`CCA-004`): capped at 1 second (or `tls_handshake_timeout`
+    /// when shorter) so silent sockets cannot pin handshake slots for 5 seconds.
+    #[must_use]
+    pub fn client_hello_timeout(&self) -> Duration {
+        self.tls_handshake_timeout.min(Duration::from_secs(1))
     }
 }
 
@@ -412,12 +434,80 @@ impl Drop for PeerSlot {
     }
 }
 
+// ---- The per-IP pre-handshake cap (`CCA-004`) ----------------------------
+
+/// How many concurrent unauthenticated TLS handshakes each remote IP holds.
+///
+/// Prevents a single host opening 256 silent sockets from exhausting the global
+/// pre-handshake semaphore and starving other mTLS peers.
+pub(crate) struct IpHandshakeLimiter {
+    max: usize,
+    held: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// One in-flight handshake's share of its remote IP's allowance.
+pub(crate) struct IpHandshakeSlot {
+    limiter: Arc<IpHandshakeLimiter>,
+    ip: IpAddr,
+}
+
+impl IpHandshakeLimiter {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpHandshakeSlot> {
+        let mut held = self.held();
+        if let Some(count) = held.get_mut(&ip) {
+            if *count >= self.max {
+                return None;
+            }
+            *count = count.saturating_add(1);
+        } else {
+            if self.max == 0 {
+                return None;
+            }
+            held.insert(ip, 1);
+        }
+        Some(IpHandshakeSlot {
+            limiter: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for IpHandshakeSlot {
+    fn drop(&mut self) {
+        let mut held = self.limiter.held();
+        if let Some(count) = held.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Combined global + per-IP pre-authentication TLS handshake permit (`TG-AUD-006`, `CCA-004`).
+pub(crate) struct HandshakePermit {
+    _global: OwnedSemaphorePermit,
+    _per_ip: IpHandshakeSlot,
+}
+
 // ---- The set of connections ----------------------------------------------
 
 /// The set of connections a listener is serving.
 pub(crate) struct Connections {
     permits: Arc<Semaphore>,
     handshake_permits: Arc<Semaphore>,
+    ip_handshakes: Arc<IpHandshakeLimiter>,
     peers: Arc<PeerLimiter>,
     refusals: Arc<Refusals>,
     shutdown: watch::Sender<()>,
@@ -445,6 +535,7 @@ impl Connections {
             handshake_permits: Arc::new(Semaphore::new(
                 limits.handshake_budget().min(Semaphore::MAX_PERMITS),
             )),
+            ip_handshakes: IpHandshakeLimiter::new(limits.per_ip_handshake_budget()),
             peers: PeerLimiter::new(limits.max_connections_per_peer),
             refusals: Arc::new(Refusals::new()),
             shutdown: watch::channel(()).0,
@@ -468,18 +559,28 @@ impl Connections {
         })
     }
 
-    /// Acquires both a bounded pre-authentication TLS handshake permit and a
-    /// global connection slot (`TG-AUD-006`). If in-flight handshakes have
-    /// saturated [`ServerLimits::handshake_budget`], turns the unauthenticated
-    /// connection away immediately while preserving remaining `max_connections`
-    /// slots for established mTLS sessions.
-    pub(crate) fn admit_tls(&self) -> Option<(Admission, OwnedSemaphorePermit)> {
-        let Ok(handshake_permit) = self.handshake_permits.clone().try_acquire_owned() else {
+    /// Acquires a per-remote-IP handshake slot, a global pre-authentication TLS
+    /// handshake permit, and a global connection slot (`TG-AUD-006`, `CCA-004`).
+    /// If either the per-IP or global handshake budget is saturated, turns the
+    /// unauthenticated connection away immediately before spawning a task or
+    /// touching `max_connections`.
+    pub(crate) fn admit_tls(&self, remote_ip: IpAddr) -> Option<(Admission, HandshakePermit)> {
+        let Some(per_ip) = self.ip_handshakes.acquire(remote_ip) else {
+            self.refusals.note(Refusal::HandshakeLimit);
+            return None;
+        };
+        let Ok(global) = self.handshake_permits.clone().try_acquire_owned() else {
             self.refusals.note(Refusal::HandshakeLimit);
             return None;
         };
         let admission = self.admit()?;
-        Some((admission, handshake_permit))
+        Some((
+            admission,
+            HandshakePermit {
+                _global: global,
+                _per_ip: per_ip,
+            },
+        ))
     }
 
     /// Counts a connection the caller turned away before it asked for a slot.
@@ -510,6 +611,7 @@ impl Connections {
         let Self {
             permits: _,
             handshake_permits: _,
+            ip_handshakes: _,
             peers: _,
             refusals,
             shutdown,
@@ -1040,7 +1142,7 @@ where
                 Ok((tcp, remote)) => {
                     // A refusal is counted inside `admit_tls` and the connection
                     // is dropped here: nothing is read, written or logged.
-                    let Some((admission, handshake_permit)) = connections.admit_tls() else {
+                    let Some((admission, handshake_permit)) = connections.admit_tls(remote.ip()) else {
                         continue;
                     };
                     connections.spawn(connection(
@@ -1101,7 +1203,7 @@ async fn connection<H, Fut, B>(
     limits: ServerLimits,
     handler: H,
     admission: Admission,
-    handshake_permit: OwnedSemaphorePermit,
+    handshake_permit: HandshakePermit,
 ) where
     H: Fn(Request<Incoming>, Arc<PeerIdentity>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
@@ -1120,11 +1222,40 @@ async fn connection<H, Fut, B>(
         tracing::debug!(%error, "could not disable Nagle's algorithm");
     }
 
+    // CCA-004: Bound silent sockets that never send a TLS ClientHello to <= 1 s
+    // so they release their per-IP and global handshake slots promptly.
+    let handshake_started = Instant::now();
+    let mut first_byte = [0_u8; 1];
+    match tokio::time::timeout(limits.client_hello_timeout(), tcp.peek(&mut first_byte)).await {
+        Ok(Ok(0)) => {
+            drop(handshake_permit);
+            refusals.note(Refusal::Handshake);
+            tracing::debug!(%remote, "peer closed before TLS ClientHello");
+            return;
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            drop(handshake_permit);
+            refusals.note(Refusal::Handshake);
+            tracing::debug!(%remote, %error, "failed waiting for TLS ClientHello");
+            return;
+        }
+        Err(_elapsed) => {
+            drop(handshake_permit);
+            refusals.note(Refusal::HandshakeTimeout);
+            tracing::debug!(%remote, "TLS ClientHello timed out");
+            return;
+        }
+    }
+    let remaining_handshake = limits
+        .tls_handshake_timeout
+        .saturating_sub(handshake_started.elapsed());
+
     // The bundle in force before the handshake: see `Vouching`.
     let trust = tls.trust_bundle_digest();
-    let handshake = tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(tcp)).await;
+    let handshake = tokio::time::timeout(remaining_handshake, tls.accept(tcp)).await;
     // Release the pre-authentication handshake slot immediately so authenticated
-    // sessions never consume handshake capacity (`TG-AUD-006`).
+    // sessions never consume handshake capacity (`TG-AUD-006`, `CCA-004`).
     drop(handshake_permit);
     let (stream, peer) = match handshake {
         Ok(Ok(accepted)) => accepted,

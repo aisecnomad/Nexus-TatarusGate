@@ -201,6 +201,13 @@ where
     sha256_fn(&transcript)
 }
 
+/// Validates a `CallHandleProof::handle_id` or `DelegationTokenProof::token_id`
+/// against length (`1..=MAX_REF_LEN`) and visible ASCII characters (`CCA-015`).
+#[must_use]
+pub fn is_valid_proof_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_REF_LEN && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// Who is requesting the credential release (`PRIN-133`, `ARCH-072`, `ARCH-178`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallerRole {

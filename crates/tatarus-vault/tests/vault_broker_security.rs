@@ -86,6 +86,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
             secret_ref: Some(&sref),
             proof: Some(&tok),
             required_approval_digest: None,
+            action_digest: None,
         },
         &mut vault,
         T0,
@@ -120,6 +121,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&handle),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -140,6 +142,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: None,
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -163,6 +166,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&expired_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -195,6 +199,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&revoked_handle),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -218,6 +223,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&cross_tenant),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -241,6 +247,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&wrong_aud),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -264,6 +271,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&tok),
                 required_approval_digest: Some(req_digest),
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -318,6 +326,7 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
                 secret_ref: Some(&sref),
                 proof: Some(&tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -341,6 +350,7 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
             secret_ref: Some(&sref),
             proof: Some(&tok),
             required_approval_digest: None,
+            action_digest: None,
         },
         &mut vault,
         T0,
@@ -414,6 +424,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
                 secret_ref: Some(&sref_refresh),
                 proof: Some(&tok),
                 required_approval_digest: None,
+            action_digest: None,
             },
             &mut vault,
             T0,
@@ -437,6 +448,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
                 secret_ref: Some(&sref_long),
                 proof: Some(&tok),
                 required_approval_digest: None,
+            action_digest: None,
             },
             &mut vault,
             T0,
@@ -498,6 +510,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: None,
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -518,6 +531,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&tool_ref),
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -537,6 +551,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&model_ref),
                 proof: Some(&model_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -559,6 +574,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&tool_ref),
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
+            action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_secs(1)),
@@ -581,6 +597,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&tool_ref),
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
+            action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_secs(2)),
@@ -602,6 +619,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&model_ref),
                 proof: Some(&model_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(MODEL_ROUTE_OUTAGE_LEASE),
@@ -623,6 +641,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&model_ref),
                 proof: Some(&model_tok),
                 required_approval_digest: None,
+            action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_millis(60_001)),
@@ -716,6 +735,7 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
         secret_ref: Some(&sref),
         proof: Some(&proof),
         required_approval_digest: None,
+        action_digest: None,
     };
     let expires_at = T0.plus(Duration::from_secs(10));
     let mut vault = InMemoryExternalVault::new();
@@ -803,6 +823,7 @@ fn raw_vault_reply_and_stored_secret_redact_debug_and_zeroize_headers() {
             secret_ref: Some(&sref),
             proof: Some(&tok),
             required_approval_digest: None,
+            action_digest: None,
         },
         &mut vault,
         T0,
@@ -900,6 +921,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&weather_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -921,6 +943,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&unbound_ref),
                 proof: Some(&weather_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -985,6 +1008,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&unapproved_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -1018,6 +1042,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             secret_ref: Some(&stripe_ref),
             proof: Some(&approved_handle),
             required_approval_digest: None,
+            action_digest: None,
         },
         &mut vault,
         T0,
@@ -1039,6 +1064,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&approved_handle),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_secs(1)),
@@ -1075,6 +1101,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&pre_consumed_handle),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -1120,6 +1147,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&tok),
                 required_approval_digest: None,
+            action_digest: None,
             },
             &mut slow_vault,
             T0,
@@ -1224,9 +1252,337 @@ fn sealed_verified_release_proof_min_secret_len_and_encoded_echo_scrubbing_hold(
             secret_ref: Some(&secret_ref),
             proof: Some(&verified),
             required_approval_digest: None,
+            action_digest: None,
         },
         &mut vault,
         T0,
     );
     assert!(matches!(out, ReleaseOutcome::Released { .. }));
+}
+
+#[test]
+fn enforces_per_call_approval_digest_require_only_fail_closed_single_use_tokens_and_replay_capacity()
+ {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use tatarus_vault::{
+        InMemoryProofReplayStore, MAX_REF_LEN, ProofReplayKind, ProofReplayStore, ReplayCheck,
+        compute_call_approval_digest,
+    };
+
+    fn test_hash(transcript: &[u8]) -> Sha256Digest {
+        let mut acc = [0xA5_u8; 32];
+        for (i, &b) in transcript.iter().enumerate() {
+            acc[i % 32] = acc[i % 32].wrapping_mul(33).wrapping_add(b);
+        }
+        Sha256Digest::from_bytes(acc)
+    }
+
+    let stripe_ref = secret_ref(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "prod/stripe/payout",
+    );
+    let stripe_backend = backend("stripe-api");
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        stripe_ref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "stripe_ephemeral_token_01".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(300)),
+        },
+    );
+
+    // 1. CCA-005: Require-only mode without a pinned digest or broker-side
+    //    `approval_hasher` MUST fail closed and never echo caller-supplied
+    //    `required_approval_digest`.
+    let mut require_only_broker = VaultBroker::default();
+    require_only_broker.require_approval_for_route(stripe_backend.clone(), &stripe_ref);
+    let caller_echo_digest = Sha256Digest::from_bytes([0xCC; 32]);
+    let echoed_tok = ReleaseProof::DelegationToken(DelegationTokenProof {
+        token_id: "jti_echo_01".to_owned(),
+        subject: subject(),
+        tenant_id: "tenant-a".to_owned(),
+        audience: stripe_backend.clone(),
+        expires_at: T0.plus(Duration::from_secs(60)),
+        revoked: false,
+        approval_digest: Some(caller_echo_digest),
+    });
+    assert!(matches!(
+        require_only_broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&echoed_tok),
+                required_approval_digest: Some(caller_echo_digest),
+                action_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            ..
+        }
+    ));
+    assert_eq!(vault.fetch_count, 0);
+
+    // 2. CCA-005: Per-call recomputation of `H` over `action_digest`.
+    //    Pin/approve action A; a proof for action A MUST NOT release for a
+    //    request describing action B, and a second release with the same
+    //    approved DelegationToken MUST be denied (`ConsumedDelegationToken`).
+    let action_a = Sha256Digest::from_bytes([0x11; 32]);
+    let action_b = Sha256Digest::from_bytes([0x22; 32]);
+    let digest_a = compute_call_approval_digest(
+        "tenant-a",
+        &stripe_backend,
+        &stripe_ref,
+        &action_a,
+        test_hash,
+    );
+    let mut broker = VaultBroker::default().with_approval_hasher(test_hash);
+    broker.require_approval_for_route(stripe_backend.clone(), &stripe_ref);
+
+    let approved_tok_a = ReleaseProof::DelegationToken(DelegationTokenProof {
+        token_id: "jti_approved_a".to_owned(),
+        subject: subject(),
+        tenant_id: "tenant-a".to_owned(),
+        audience: stripe_backend.clone(),
+        expires_at: T0.plus(Duration::from_secs(60)),
+        revoked: false,
+        approval_digest: Some(digest_a),
+    });
+
+    // Presenting proof for action A with action B fails closed!
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&approved_tok_a),
+                required_approval_digest: None,
+                action_digest: Some(action_b),
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            ..
+        }
+    ));
+    assert_eq!(vault.fetch_count, 0);
+
+    // Presenting proof for action A with action A succeeds ONCE...
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&approved_tok_a),
+                required_approval_digest: None,
+                action_digest: Some(action_a),
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Released { .. }
+    ));
+    let fetches_after_first = vault.fetch_count;
+
+    // ...and replaying the same approved DelegationToken is refused with ZERO vault calls!
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&approved_tok_a),
+                required_approval_digest: None,
+                action_digest: Some(action_a),
+            },
+            &mut vault,
+            T0.plus(Duration::from_secs(1)),
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 401,
+            detail: VaultDenyReason::ConsumedDelegationToken,
+            ..
+        }
+    ));
+    assert_eq!(vault.fetch_count, fetches_after_first);
+
+    // 3. CCA-015: Oversize / empty / control-char proof IDs are refused before replay store.
+    let bad_ids = [
+        String::new(),
+        "a".repeat(MAX_REF_LEN + 1),
+        "bad id with space".to_owned(),
+        "bad\nid".to_owned(),
+    ];
+    for bad_id in bad_ids {
+        let bad_handle = ReleaseProof::CallHandle(CallHandleProof {
+            handle_id: bad_id,
+            subject: subject(),
+            tenant_id: "tenant-a".to_owned(),
+            target_backend: stripe_backend.clone(),
+            expires_at: T0.plus(Duration::from_secs(60)),
+            revoked: false,
+            already_consumed: false,
+            approval_digest: None,
+        });
+        assert!(matches!(
+            broker.release_for_egress(
+                &CredentialReleaseRequest {
+                    caller_role: CallerRole::EgressGateway,
+                    route_kind: RouteKind::ToolBackend,
+                    target_backend: &stripe_backend,
+                    requires_brokered_credential: true,
+                    secret_ref: Some(&stripe_ref),
+                    proof: Some(&bad_handle),
+                    required_approval_digest: None,
+                    action_digest: None,
+                },
+                &mut vault,
+                T0,
+            ),
+            ReleaseOutcome::Denied {
+                http_status: 401,
+                detail: VaultDenyReason::InvalidProofId,
+                ..
+            }
+        ));
+    }
+
+    // 4. CCA-015: Replay store NEVER evicts unexpired entries at capacity, and
+    //    a shared ProofReplayStore blocks cross-replica replay!
+    struct SharedReplayStore(Rc<RefCell<InMemoryProofReplayStore>>);
+    impl ProofReplayStore for SharedReplayStore {
+        fn check_fresh(
+            &mut self,
+            kind: ProofReplayKind,
+            tenant_id: &str,
+            proof_id: &str,
+            now: UnixMillis,
+        ) -> ReplayCheck {
+            self.0
+                .borrow_mut()
+                .check_fresh(kind, tenant_id, proof_id, now)
+        }
+
+        fn record_consumed(
+            &mut self,
+            kind: ProofReplayKind,
+            tenant_id: &str,
+            proof_id: &str,
+            expires_at: UnixMillis,
+            now: UnixMillis,
+        ) -> Result<(), VaultError> {
+            self.0
+                .borrow_mut()
+                .record_consumed(kind, tenant_id, proof_id, expires_at, now)
+        }
+    }
+
+    let shared = Rc::new(RefCell::new(InMemoryProofReplayStore::new(3)));
+    let mut replica_a =
+        VaultBroker::default().with_replay_store(Box::new(SharedReplayStore(Rc::clone(&shared))));
+    let mut replica_b =
+        VaultBroker::default().with_replay_store(Box::new(SharedReplayStore(Rc::clone(&shared))));
+
+    let mk_handle = |id: &str| {
+        ReleaseProof::CallHandle(CallHandleProof {
+            handle_id: id.to_owned(),
+            subject: subject(),
+            tenant_id: "tenant-a".to_owned(),
+            target_backend: stripe_backend.clone(),
+            expires_at: T0.plus(Duration::from_secs(60)),
+            revoked: false,
+            already_consumed: false,
+            approval_digest: None,
+        })
+    };
+
+    let h1 = mk_handle("ch_cap_1");
+    let h2 = mk_handle("ch_cap_2");
+    let h3 = mk_handle("ch_cap_3");
+    let h4 = mk_handle("ch_cap_4");
+
+    for h in [&h1, &h2, &h3] {
+        assert!(matches!(
+            replica_a.release_for_egress(
+                &CredentialReleaseRequest {
+                    caller_role: CallerRole::EgressGateway,
+                    route_kind: RouteKind::ToolBackend,
+                    target_backend: &stripe_backend,
+                    requires_brokered_credential: true,
+                    secret_ref: Some(&stripe_ref),
+                    proof: Some(h),
+                    required_approval_digest: None,
+                    action_digest: None,
+                },
+                &mut vault,
+                T0,
+            ),
+            ReleaseOutcome::Released { .. }
+        ));
+    }
+
+    // Store is now full with 3 unexpired entries: a 4th handle fails closed 503
+    // instead of evicting h1...
+    assert!(matches!(
+        replica_a.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&h4),
+                required_approval_digest: None,
+                action_digest: None,
+            },
+            &mut vault,
+            T0.plus(Duration::from_secs(1)),
+        ),
+        ReleaseOutcome::Outage(ref o) if o.http_status == 503 && o.detail == VaultError::ReplayCacheFull
+    ));
+
+    // ...and re-presenting h1 on replica B is STILL refused as ConsumedCallHandle!
+    assert!(matches!(
+        replica_b.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&h1),
+                required_approval_digest: None,
+                action_digest: None,
+            },
+            &mut vault,
+            T0.plus(Duration::from_secs(2)),
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 401,
+            detail: VaultDenyReason::ConsumedCallHandle,
+            ..
+        }
+    ));
 }

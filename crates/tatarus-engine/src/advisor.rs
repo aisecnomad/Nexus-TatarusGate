@@ -6,8 +6,8 @@
 //! `Permit`), [`AdvisorVerdict::RestrictDeny`], or
 //! [`AdvisorVerdict::RestrictHold`].
 
-use tatarus_core::RuleId;
-use tatarus_policy::DecisionInput;
+use tatarus_core::{GroupName, RuleId};
+use tatarus_policy::{ApproverCount, Approvers, DecisionInput};
 
 /// Restrict-only verdict from an external OPA / Rego advisor (`RMP-048`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,11 +19,42 @@ pub enum AdvisorVerdict {
         /// Rule identifier explaining the restriction.
         rule_id: RuleId,
     },
-    /// Advisor restricts an otherwise-permitted call to `RequireApproval`.
+    /// Advisor restricts an otherwise-permitted call to `RequireApproval` (`CCA-043`).
     RestrictHold {
         /// Rule identifier requiring human approval.
         rule_id: RuleId,
+        /// Who must approve the held call (`SelfUser` or `Group { group, rota }`).
+        approvers: Approvers,
+        /// Number of distinct human approvers required (`One` or `Two`).
+        approver_count: ApproverCount,
     },
+}
+
+impl AdvisorVerdict {
+    /// Convenience constructor for a self-approval advisor hold.
+    #[must_use]
+    pub const fn restrict_hold_self(rule_id: RuleId) -> Self {
+        Self::RestrictHold {
+            rule_id,
+            approvers: Approvers::SelfUser,
+            approver_count: ApproverCount::One,
+        }
+    }
+
+    /// Convenience constructor for a group-approval advisor hold (`CCA-043`).
+    #[must_use]
+    pub const fn restrict_hold_group(
+        rule_id: RuleId,
+        group: GroupName,
+        rota: GroupName,
+        approver_count: ApproverCount,
+    ) -> Self {
+        Self::RestrictHold {
+            rule_id,
+            approvers: Approvers::Group { group, rota },
+            approver_count,
+        }
+    }
 }
 
 /// Failure modes of an external policy advisor call (fail closed to `503`).

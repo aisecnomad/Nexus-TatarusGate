@@ -1135,3 +1135,217 @@ fn engine_and_budget_harden_capability_handles_window_roll_pruning_call_tags_and
     assert!(engine2.close_call_tag(0xDEAD_BEEF, tatarus_core::Outcome::NotSent, None));
     assert_eq!(engine2.budgets().total_used(&key_a), 0);
 }
+
+#[test]
+fn target_underclassification_group_advisor_hold_reservation_recovery_and_reordered_reset_are_hardened()
+ {
+    use std::time::Duration;
+    use tatarus_core::GroupName;
+    use tatarus_engine::target_for_tool;
+    use tatarus_policy::{ApproverCount, Approvers};
+
+    let schema = refund_schema();
+    let store = build_policy_store(&schema);
+    let mut engine = DecisionEngine::new(store, BudgetLedger::default());
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000555").unwrap();
+    let key = BudgetKey {
+        tenant_id: "tenant-hardened".to_owned(),
+        subject: Subject::parse("usr_00000000000000a5").unwrap(),
+        pod: None,
+    };
+    let mut noop = NoOpAdvisor;
+
+    // 1. CC-SWARM-006: Under-classifying `req.target` relative to Registry `req.tool`
+    //    MUST fail closed at `Stage::Validate` with zero budget reserved.
+    let mut req_under_class = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_00000000000000a5",
+        "tenant-hardened",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_under_class.target = Target {
+        kind: TargetKind::Tool,
+        classes: single_class(ActionClass::InternalRecord),
+        effect: Effect::ReadOnly,
+    };
+    let out_under = engine.evaluate_call(&req_under_class, &mut noop, T0);
+    assert!(matches!(
+        out_under.decision,
+        EngineDecision::Deny { refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Authorize
+    ));
+    assert_eq!(engine.budgets().total_used(&key), 0);
+
+    // Agentic tool with TargetKind::Tool (under-classified kind) MUST also fail closed.
+    let mut req_agentic_downgrade = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_00000000000000a5",
+        "tenant-hardened",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_agentic_downgrade.tool.agentic = true;
+    req_agentic_downgrade.target.kind = TargetKind::Tool;
+    let out_agentic = engine.evaluate_call(&req_agentic_downgrade, &mut noop, T0);
+    assert!(matches!(
+        out_agentic.decision,
+        EngineDecision::Deny { refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Authorize
+    ));
+    assert_eq!(
+        target_for_tool(&req_agentic_downgrade.tool).kind,
+        TargetKind::Agent
+    );
+
+    // 2. CCA-043: Advisor group-approval RestrictHold surfaces `ApprovalPendingGroup`
+    //    and approver spec, and succeeds once that rule is present in `approved_rules`.
+    let group_rule = RuleId::parse("opa::secops-dual-control").unwrap();
+    let group_name = GroupName::parse("secops-leads").unwrap();
+    let rota_name = GroupName::parse("secops-oncall").unwrap();
+    let mut group_adv = ScriptedAdvisor {
+        next: Ok(AdvisorVerdict::restrict_hold_group(
+            group_rule.clone(),
+            group_name.clone(),
+            rota_name.clone(),
+            ApproverCount::Two,
+        )),
+    };
+    let mut req_adv_hold = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_00000000000000a5",
+        "tenant-hardened",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        true,
+    );
+    let out_adv_hold = engine.evaluate_call(&req_adv_hold, &mut group_adv, T0);
+    match out_adv_hold.decision {
+        EngineDecision::Hold {
+            refusal,
+            advisor_rule,
+            advisor_approvers,
+            advisor_approver_count,
+            ..
+        } => {
+            assert_eq!(refusal.reason, Reason::ApprovalPendingGroup);
+            assert_eq!(advisor_rule, Some(group_rule.clone()));
+            assert_eq!(
+                advisor_approvers,
+                Some(Approvers::Group {
+                    group: group_name.clone(),
+                    rota: rota_name.clone(),
+                })
+            );
+            assert_eq!(advisor_approver_count, Some(ApproverCount::Two));
+        }
+        EngineDecision::Allow(_)
+        | EngineDecision::Deny { .. }
+        | EngineDecision::BudgetDenied { .. }
+        | EngineDecision::Outage { .. } => {
+            panic!("expected Hold with ApprovalPendingGroup")
+        }
+    }
+
+    // Once approved, the same advisor hold passes through to Allow.
+    req_adv_hold.approved_rules = VerifiedApprovals::from_verified_assertions([group_rule.clone()]);
+    let mut group_adv_again = ScriptedAdvisor {
+        next: Ok(AdvisorVerdict::restrict_hold_group(
+            group_rule,
+            group_name,
+            rota_name,
+            ApproverCount::Two,
+        )),
+    };
+    let out_adv_approved = engine.evaluate_call(&req_adv_hold, &mut group_adv_again, T0);
+    assert!(matches!(
+        out_adv_approved.decision,
+        EngineDecision::Allow(_)
+    ));
+    let op_id = req_adv_hold.operation_id.clone();
+
+    // 3. CCA-044: Failing settle (actual_units=0 on non-zero reservation) MUST NOT
+    //    drop `open_operations`, so the reservation can still be cleanly settled or released.
+    assert!(!engine.close_operation(&op_id, tatarus_core::Outcome::Committed, Some(0)));
+    assert_eq!(engine.budgets().total_used(&key), 100);
+    assert!(engine.close_operation(&op_id, tatarus_core::Outcome::Committed, Some(40)));
+    assert_eq!(engine.budgets().total_used(&key), 40);
+
+    // `(Outcome::Committed, None)` settles the reserved units instead of leaking them!
+    let mut req_commit_none = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_00000000000000a5",
+        "tenant-hardened",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_commit_none.operation_id = OperationId::from_random([0x77; 16]);
+    req_commit_none.estimated_budget_units = 60;
+    assert!(matches!(
+        engine
+            .evaluate_call(&req_commit_none, &mut noop, T0)
+            .decision,
+        EngineDecision::Allow(_)
+    ));
+    assert!(engine.close_operation(
+        &req_commit_none.operation_id,
+        tatarus_core::Outcome::Committed,
+        None,
+    ));
+    assert_eq!(engine.budgets().total_used(&key), 100);
+
+    // 4. CCA-045: Reordered signed window reset at `T0` MUST NOT erase a consume
+    //    recorded after `T0` (at `T0 + 10s`), and idle identities prune cleanly.
+    let mut ledger = BudgetLedger::default();
+    let node_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let auth_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    ledger.enroll_node(node_key.public_key().clone());
+    ledger.set_authority_key(auth_key.public_key().clone());
+
+    let consume_old = sign_consume_event(&node_key, key.clone(), 200, T0).unwrap();
+    let consume_after = sign_consume_event(
+        &node_key,
+        key.clone(),
+        350,
+        T0.plus(Duration::from_secs(10)),
+    )
+    .unwrap();
+    ledger.apply_signed_consume(&consume_old).unwrap();
+    ledger.apply_signed_consume(&consume_after).unwrap();
+    assert_eq!(ledger.total_used(&key), 550);
+
+    let reordered_reset = sign_window_reset_event(&auth_key, key.clone(), T0).unwrap();
+    ledger.apply_signed_window_reset(&reordered_reset).unwrap();
+    assert_eq!(
+        ledger.total_used(&key),
+        350,
+        "window reset at T0 must preserve consume recorded at T0+10s"
+    );
+
+    // A later reset at T0+20s clears all settled buckets and allows idle pruning.
+    let full_reset =
+        sign_window_reset_event(&auth_key, key.clone(), T0.plus(Duration::from_secs(20))).unwrap();
+    ledger.apply_signed_window_reset(&full_reset).unwrap();
+    assert_eq!(ledger.total_used(&key), 0);
+    assert_eq!(
+        ledger.prune_idle_identities(T0.plus(Duration::from_secs(25)), Duration::from_secs(1),),
+        1
+    );
+    assert_eq!(ledger.tracked_identity_count(), 0);
+}

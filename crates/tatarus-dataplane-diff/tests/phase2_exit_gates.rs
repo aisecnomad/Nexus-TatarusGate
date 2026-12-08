@@ -544,6 +544,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
         &clean_served_list,
         None,
         Era::Modern,
+        T0,
     )
     .unwrap();
     assert!(clean_mediated.findings.is_empty());
@@ -557,6 +558,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
             &refund_tool,
             &[approved_refund_def, approved_lookup_def.clone()],
             &trace_id,
+            T0,
         )
         .is_ok()
     );
@@ -599,6 +601,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
         &drifted_served_list,
         None,
         Era::Modern,
+        T0,
     )
     .unwrap();
     assert_eq!(drifted_mediated.filtered.kept(), 1);
@@ -628,6 +631,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
         &refund_tool,
         &[drifted_refund_def, approved_lookup_def.clone()],
         &trace_id,
+        T0,
     )
     .unwrap_err();
     match call_err {
@@ -647,6 +651,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
             &lookup_tool,
             &[approved_lookup_def],
             &trace_id,
+            T0,
         )
         .is_ok()
     );
@@ -707,9 +712,37 @@ fn envoy_requires_buffered_timeout_headroom_for_each_selected_inspection_path() 
         assert!(settings.is_compliant());
     }
 
+    // Both request & response full-duplex held modes exempt message_timeout, while
+    // buffered response direction still enforces timeout headroom (`CC-SWARM-004`).
     settings.body_mode = EnvoyBodyMode::FullDuplexHeldUntilChecked;
     settings.message_timeout_ms = 0;
+    assert!(
+        !settings.is_compliant(),
+        "buffered response direction still requires message_timeout > floor"
+    );
+    settings.response_body_mode = EnvoyBodyMode::FullDuplexHeldUntilChecked;
     assert!(settings.is_compliant());
     settings.body_mode = EnvoyBodyMode::ForbiddenUnheldStream;
     assert!(!settings.is_compliant());
+
+    // Response-side bypasses, mode overrides, and per-route bypasses all fail closed (`CC-SWARM-004`).
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.response_body_mode = EnvoyBodyMode::ForbiddenUnheldStream;
+    assert!(!bad.is_compliant());
+
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.response_headers_sent = false;
+    assert!(!bad.is_compliant());
+
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.request_headers_sent = false;
+    assert!(!bad.is_compliant());
+
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.allow_mode_override = true;
+    assert!(!bad.is_compliant());
+
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.route_bypass_detected = true;
+    assert!(!bad.is_compliant());
 }

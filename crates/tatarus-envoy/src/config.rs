@@ -42,6 +42,7 @@ pub const ENVOY_DEFAULT_MESSAGE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Unmodified Envoy version (`major.minor.patch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvoyVersion {
     /// Major version number.
     pub major: u16,
@@ -94,8 +95,7 @@ impl ExtProcBodyMode {
         )
     }
 
-    /// Whether this body mode is exempt from per-message timeout checks
-    /// (`MODE-079`: full-duplex streamed mode has no message timeout).
+    /// Whether this body mode uses held full-duplex streaming (`MODE-079`).
     #[must_use]
     pub const fn uses_full_duplex_stream(self) -> bool {
         matches!(
@@ -107,8 +107,29 @@ impl ExtProcBodyMode {
     }
 }
 
+/// Header-processing mode configured on Envoy's `ext_proc` filter (`MODE-081`, `CC-SWARM-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtProcHeaderMode {
+    /// Headers are sent to `ext_proc` (required for both request and response directions).
+    Send,
+    /// Headers are skipped (forbidden on governed routes; bypasses header mutation or Gate 8).
+    Skip,
+}
+
+/// Trailer-processing mode configured on Envoy's `ext_proc` filter (`MODE-081`, `CC-SWARM-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtProcTrailerMode {
+    /// Trailers are sent to `ext_proc` (required in full-duplex streamed response mode).
+    Send,
+    /// Trailers are skipped.
+    Skip,
+}
+
 /// Configuration of Envoy's `ext_authz` HTTP filter on a governed route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtAuthzConfig {
     /// Must be `false` so unreachable/slow/erroring `ext_authz` fails closed
     /// (`MODE-080`).
@@ -120,12 +141,21 @@ pub struct ExtAuthzConfig {
 
 /// Configuration of Envoy's `ext_proc` HTTP filter on a governed route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtProcConfig {
     /// Must be `false` so unreachable/slow/erroring `ext_proc` fails closed
     /// (`MODE-080`).
     pub failure_mode_allow: bool,
-    /// Body-processing mode (`MODE-081`, `MODE-082`).
+    /// Request header processing mode (must be [`ExtProcHeaderMode::Send`] — `CC-SWARM-004`).
+    pub request_header_mode: ExtProcHeaderMode,
+    /// Request body processing mode (`MODE-081`, `MODE-082`).
     pub body_mode: ExtProcBodyMode,
+    /// Response header processing mode (must be [`ExtProcHeaderMode::Send`] so Gate 8 runs — `CC-SWARM-004`).
+    pub response_header_mode: ExtProcHeaderMode,
+    /// Response body processing mode (must be permitted so Gate 8 mediates tool/model outputs — `CC-SWARM-004`).
+    pub response_body_mode: ExtProcBodyMode,
+    /// Response trailer processing mode (must be [`ExtProcTrailerMode::Send`] in full-duplex mode — `CC-SWARM-004`).
+    pub response_trailer_mode: ExtProcTrailerMode,
     /// Must be `false`: observability mode never enforces (`MODE-082`).
     pub observability_mode: bool,
     /// Must be `false`: `ext_proc` processing mode must not be dynamically
@@ -147,11 +177,15 @@ pub struct ExtProcConfig {
     /// Any route or virtual-host names carrying a per-route override that
     /// disables `ext_proc` (must be empty per `MODE-083`).
     pub disabled_route_overrides: Vec<String>,
+    /// Any route or virtual-host names carrying an `ExtProcPerRoute.overrides.processing_mode`
+    /// override (must be empty per `MODE-083`, `CC-SWARM-004`).
+    pub processing_mode_override_routes: Vec<String>,
 }
 
 /// Snapshot of an unmodified Envoy instance's running configuration for
 /// conformance verification (`MODE-085`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvoyRuntimeConfig {
     /// Running Envoy version (`MODE-074`).
     pub version: EnvoyVersion,
@@ -162,11 +196,20 @@ pub struct EnvoyRuntimeConfig {
 }
 
 /// Per-stream settings observed by the `ext_proc` server when a stream opens
-/// (`MODE-084`).
+/// (`MODE-084`, `CC-SWARM-004`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StreamSettings {
-    /// Effective body mode on this stream.
+    /// Effective request header mode on this stream (must be `Send`).
+    pub request_header_mode: ExtProcHeaderMode,
+    /// Effective request body mode on this stream.
     pub body_mode: ExtProcBodyMode,
+    /// Effective response header mode on this stream (must be `Send`).
+    pub response_header_mode: ExtProcHeaderMode,
+    /// Effective response body mode on this stream (must be permitted).
+    pub response_body_mode: ExtProcBodyMode,
+    /// Effective response trailer mode on this stream (must be `Send` in full-duplex mode).
+    pub response_trailer_mode: ExtProcTrailerMode,
     /// Whether Envoy opened the stream in observability mode.
     pub observability_mode: bool,
     /// Whether `allow_mode_override` is enabled on this stream (must be `false`).
@@ -185,6 +228,12 @@ pub struct StreamSettings {
     /// Whether a per-route bypass override was detected on this route
     /// (`MODE-083`).
     pub route_bypass_detected: bool,
+    /// Whether a per-route `ExtProcPerRoute.overrides.processing_mode` override
+    /// was detected on this route (`CC-SWARM-004`).
+    pub processing_mode_override_detected: bool,
+    /// Whether these stream modes were extracted from Envoy's authenticated
+    /// `ProcessingRequest.protocol_config` rather than unverified defaults (`CC-SWARM-004`).
+    pub protocol_config_verified: bool,
 }
 
 /// A concrete conformance violation found in Envoy's runtime configuration or
@@ -207,9 +256,21 @@ pub enum ConfigViolation {
     /// `ext_proc` is configured to fail open (`MODE-080`).
     #[error("ext_proc has failure_mode_allow=true; governed routes must fail closed")]
     ExtProcFailsOpen,
-    /// `ext_proc` uses a forbidden body mode (`MODE-081`, `MODE-082`).
-    #[error("ext_proc body mode {0:?} is forbidden on governed routes")]
+    /// `ext_proc` uses a forbidden request body mode (`MODE-081`, `MODE-082`).
+    #[error("ext_proc request body mode {0:?} is forbidden on governed routes")]
     ForbiddenBodyMode(ExtProcBodyMode),
+    /// `ext_proc` uses a forbidden response body mode, bypassing Gate 8 (`MODE-081`, `CC-SWARM-004`).
+    #[error("ext_proc response body mode {0:?} is forbidden on governed routes")]
+    ForbiddenResponseBodyMode(ExtProcBodyMode),
+    /// `ext_proc` skips request headers (`CC-SWARM-004`).
+    #[error("ext_proc request header mode {0:?} is forbidden; governed routes require Send")]
+    ForbiddenRequestHeaderMode(ExtProcHeaderMode),
+    /// `ext_proc` skips response headers, bypassing Gate 8 (`CC-SWARM-004`).
+    #[error("ext_proc response header mode {0:?} is forbidden; governed routes require Send")]
+    ForbiddenResponseHeaderMode(ExtProcHeaderMode),
+    /// `ext_proc` skips response trailers under full-duplex response streaming (`CC-SWARM-004`).
+    #[error("ext_proc response trailer mode {0:?} is forbidden in full-duplex mode; require Send")]
+    ForbiddenResponseTrailerMode(ExtProcTrailerMode),
     /// `ext_proc` is in observability mode (`MODE-082`).
     #[error("ext_proc observability_mode=true is forbidden on governed routes")]
     ObservabilityModeEnabled,
@@ -242,6 +303,15 @@ pub enum ConfigViolation {
         /// Route or virtual-host identifier.
         route: String,
     },
+    /// A route or virtual host overrides `ext_proc` `processing_mode` (`CC-SWARM-004`).
+    #[error("route override alters ext_proc processing_mode on `{route}`")]
+    ExtProcProcessingModeOverriddenOnRoute {
+        /// Route or virtual-host identifier.
+        route: String,
+    },
+    /// Envoy did not supply `ProcessingRequest.protocol_config` on the stream (`CC-SWARM-004`).
+    #[error("ext_proc stream is missing Envoy-supplied protocol_config verification")]
+    MissingEnvoyProtocolConfig,
     /// Envoy itself does not strip the caller's inbound `Authorization` header
     /// (`MODE-087`, `MODE-088`).
     #[error(
@@ -301,7 +371,7 @@ pub const fn required_route_deadline(
 }
 
 /// Audits a running Envoy configuration snapshot against `MODE-074` and
-/// `MODE-077..088` (`MODE-085`).
+/// `MODE-077..088` (`MODE-085`, `CC-SWARM-004`).
 ///
 /// # Errors
 /// Returns every [`ConfigViolation`] discovered; fails closed on any single
@@ -331,9 +401,31 @@ pub fn audit_envoy_config(
     if config.ext_proc.failure_mode_allow {
         violations.push(ConfigViolation::ExtProcFailsOpen);
     }
+    if config.ext_proc.request_header_mode != ExtProcHeaderMode::Send {
+        violations.push(ConfigViolation::ForbiddenRequestHeaderMode(
+            config.ext_proc.request_header_mode,
+        ));
+    }
     if !config.ext_proc.body_mode.is_permitted() {
         violations.push(ConfigViolation::ForbiddenBodyMode(
             config.ext_proc.body_mode,
+        ));
+    }
+    if config.ext_proc.response_header_mode != ExtProcHeaderMode::Send {
+        violations.push(ConfigViolation::ForbiddenResponseHeaderMode(
+            config.ext_proc.response_header_mode,
+        ));
+    }
+    if !config.ext_proc.response_body_mode.is_permitted() {
+        violations.push(ConfigViolation::ForbiddenResponseBodyMode(
+            config.ext_proc.response_body_mode,
+        ));
+    }
+    if config.ext_proc.response_body_mode.uses_full_duplex_stream()
+        && config.ext_proc.response_trailer_mode != ExtProcTrailerMode::Send
+    {
+        violations.push(ConfigViolation::ForbiddenResponseTrailerMode(
+            config.ext_proc.response_trailer_mode,
         ));
     }
     if config.ext_proc.observability_mode {
@@ -347,6 +439,11 @@ pub fn audit_envoy_config(
             route: route.clone(),
         });
     }
+    for route in &config.ext_proc.processing_mode_override_routes {
+        violations.push(ConfigViolation::ExtProcProcessingModeOverriddenOnRoute {
+            route: route.clone(),
+        });
+    }
     if !config.ext_proc.envoy_strips_inbound_authorization {
         violations.push(ConfigViolation::InboundAuthorizationNotStripped);
     }
@@ -357,6 +454,7 @@ pub fn audit_envoy_config(
     );
     check_timeout(
         config.ext_proc.body_mode,
+        config.ext_proc.response_body_mode,
         config.ext_proc.message_timeout,
         required_floor,
         &mut violations,
@@ -373,18 +471,43 @@ pub fn audit_envoy_config(
 }
 
 /// Audits the per-stream settings presented to the `ext_proc` server before
-/// allowing Gate 7 credential injection (`MODE-084`).
+/// allowing Gate 7 credential injection (`MODE-084`, `CC-SWARM-004`).
 ///
 /// # Errors
 /// Returns every [`ConfigViolation`] found on the stream.
 pub fn audit_stream_settings(settings: &StreamSettings) -> Result<(), Vec<ConfigViolation>> {
     let mut violations = Vec::new();
 
+    if !settings.protocol_config_verified {
+        violations.push(ConfigViolation::MissingEnvoyProtocolConfig);
+    }
     if settings.failure_mode_allow {
         violations.push(ConfigViolation::ExtProcFailsOpen);
     }
+    if settings.request_header_mode != ExtProcHeaderMode::Send {
+        violations.push(ConfigViolation::ForbiddenRequestHeaderMode(
+            settings.request_header_mode,
+        ));
+    }
     if !settings.body_mode.is_permitted() {
         violations.push(ConfigViolation::ForbiddenBodyMode(settings.body_mode));
+    }
+    if settings.response_header_mode != ExtProcHeaderMode::Send {
+        violations.push(ConfigViolation::ForbiddenResponseHeaderMode(
+            settings.response_header_mode,
+        ));
+    }
+    if !settings.response_body_mode.is_permitted() {
+        violations.push(ConfigViolation::ForbiddenResponseBodyMode(
+            settings.response_body_mode,
+        ));
+    }
+    if settings.response_body_mode.uses_full_duplex_stream()
+        && settings.response_trailer_mode != ExtProcTrailerMode::Send
+    {
+        violations.push(ConfigViolation::ForbiddenResponseTrailerMode(
+            settings.response_trailer_mode,
+        ));
     }
     if settings.observability_mode {
         violations.push(ConfigViolation::ObservabilityModeEnabled);
@@ -394,6 +517,11 @@ pub fn audit_stream_settings(settings: &StreamSettings) -> Result<(), Vec<Config
     }
     if settings.route_bypass_detected {
         violations.push(ConfigViolation::ExtProcBypassedOnRoute {
+            route: "<active-stream>".to_owned(),
+        });
+    }
+    if settings.processing_mode_override_detected {
+        violations.push(ConfigViolation::ExtProcProcessingModeOverriddenOnRoute {
             route: "<active-stream>".to_owned(),
         });
     }
@@ -407,6 +535,7 @@ pub fn audit_stream_settings(settings: &StreamSettings) -> Result<(), Vec<Config
     );
     check_timeout(
         settings.body_mode,
+        settings.response_body_mode,
         settings.message_timeout,
         required_floor,
         &mut violations,
@@ -420,13 +549,14 @@ pub fn audit_stream_settings(settings: &StreamSettings) -> Result<(), Vec<Config
 }
 
 fn check_timeout(
-    body_mode: ExtProcBodyMode,
+    request_body_mode: ExtProcBodyMode,
+    response_body_mode: ExtProcBodyMode,
     message_timeout: Option<Duration>,
     required_floor: Duration,
     violations: &mut Vec<ConfigViolation>,
 ) {
-    if body_mode.uses_full_duplex_stream() {
-        // MODE-079: full-duplex streamed mode has no per-message timeout.
+    if request_body_mode.uses_full_duplex_stream() && response_body_mode.uses_full_duplex_stream() {
+        // MODE-079: full-duplex streamed mode in both directions has no per-message timeout.
         return;
     }
     match message_timeout {
@@ -458,7 +588,11 @@ mod tests {
             },
             ext_proc: ExtProcConfig {
                 failure_mode_allow: false,
+                request_header_mode: ExtProcHeaderMode::Send,
                 body_mode: ExtProcBodyMode::Buffered,
+                response_header_mode: ExtProcHeaderMode::Send,
+                response_body_mode: ExtProcBodyMode::Buffered,
+                response_trailer_mode: ExtProcTrailerMode::Skip,
                 observability_mode: false,
                 allow_mode_override: false,
                 message_timeout: Some(Duration::from_millis(1_600)),
@@ -466,6 +600,7 @@ mod tests {
                 route_uses_hold_mode: false,
                 envoy_strips_inbound_authorization: true,
                 disabled_route_overrides: Vec::new(),
+                processing_mode_override_routes: Vec::new(),
             },
         }
     }
@@ -489,7 +624,10 @@ mod tests {
             .disabled_route_overrides
             .push("health-bypass".to_owned());
         cfg.ext_proc.failure_mode_allow = true;
+        cfg.ext_proc.request_header_mode = ExtProcHeaderMode::Skip;
         cfg.ext_proc.body_mode = ExtProcBodyMode::BufferedPartial;
+        cfg.ext_proc.response_header_mode = ExtProcHeaderMode::Skip;
+        cfg.ext_proc.response_body_mode = ExtProcBodyMode::None;
         cfg.ext_proc.observability_mode = true;
         cfg.ext_proc.allow_mode_override = true;
         cfg.ext_proc.message_timeout = None;
@@ -497,6 +635,9 @@ mod tests {
         cfg.ext_proc
             .disabled_route_overrides
             .push("admin".to_owned());
+        cfg.ext_proc
+            .processing_mode_override_routes
+            .push("mcp-bypass".to_owned());
 
         let errs = audit_envoy_config(&cfg).unwrap_err();
         assert!(
@@ -505,8 +646,17 @@ mod tests {
         );
         assert!(errs.contains(&ConfigViolation::ExtAuthzFailsOpen));
         assert!(errs.contains(&ConfigViolation::ExtProcFailsOpen));
+        assert!(errs.contains(&ConfigViolation::ForbiddenRequestHeaderMode(
+            ExtProcHeaderMode::Skip
+        )));
         assert!(errs.contains(&ConfigViolation::ForbiddenBodyMode(
             ExtProcBodyMode::BufferedPartial
+        )));
+        assert!(errs.contains(&ConfigViolation::ForbiddenResponseHeaderMode(
+            ExtProcHeaderMode::Skip
+        )));
+        assert!(errs.contains(&ConfigViolation::ForbiddenResponseBodyMode(
+            ExtProcBodyMode::None
         )));
         assert!(errs.contains(&ConfigViolation::ObservabilityModeEnabled));
         assert!(errs.contains(&ConfigViolation::ModeOverrideAllowed));
@@ -520,6 +670,10 @@ mod tests {
             errs.iter()
                 .any(|e| matches!(e, ConfigViolation::ExtProcBypassedOnRoute { .. }))
         );
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            ConfigViolation::ExtProcProcessingModeOverriddenOnRoute { .. }
+        )));
     }
 
     #[test]
@@ -544,14 +698,30 @@ mod tests {
     }
 
     #[test]
-    fn full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout() {
+    fn full_duplex_streamed_requires_server_hold_back_response_trailers_and_exempts_message_timeout()
+     {
         let mut cfg = valid_config();
         cfg.ext_proc.body_mode = ExtProcBodyMode::FullDuplexStreamed {
             server_holds_body_until_checked: true,
         };
+        cfg.ext_proc.response_body_mode = ExtProcBodyMode::FullDuplexStreamed {
+            server_holds_body_until_checked: true,
+        };
+        cfg.ext_proc.response_trailer_mode = ExtProcTrailerMode::Send;
         cfg.ext_proc.message_timeout = None;
         assert!(audit_envoy_config(&cfg).is_ok());
 
+        // Missing response trailer mode in full-duplex streamed response fails closed (`CC-SWARM-004`).
+        cfg.ext_proc.response_trailer_mode = ExtProcTrailerMode::Skip;
+        let errs = audit_envoy_config(&cfg).unwrap_err();
+        assert!(
+            errs.contains(&ConfigViolation::ForbiddenResponseTrailerMode(
+                ExtProcTrailerMode::Skip
+            ))
+        );
+
+        // Unheld full-duplex streaming fails closed.
+        cfg.ext_proc.response_trailer_mode = ExtProcTrailerMode::Send;
         cfg.ext_proc.body_mode = ExtProcBodyMode::FullDuplexStreamed {
             server_holds_body_until_checked: false,
         };

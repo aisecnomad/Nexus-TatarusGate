@@ -154,6 +154,10 @@ pub enum RequestError {
     /// can be registered.
     #[error("the tool name is not a valid tool name")]
     BadToolName,
+    /// The request carries an `Origin` header that is malformed, duplicated,
+    /// or absent from the route's configured allowlist (`MED-057`).
+    #[error("the request origin is not permitted")]
+    DisallowedOrigin,
     /// A mirrored header is missing, malformed or disagrees with the body.
     #[error("the header {} {}", .header.label(), .fault.label())]
     Header {
@@ -191,6 +195,7 @@ impl RequestError {
                 Reason::UnsupportedOperation
             }
             Self::BadToolName => Reason::ToolUnavailable,
+            Self::DisallowedOrigin => Reason::PolicyDenied,
             Self::Header { fault, .. } => match fault {
                 HeaderFault::TooLong => Reason::TooLarge,
                 HeaderFault::Missing

@@ -27,5 +27,5 @@ pub use budget::{
 };
 pub use engine::{
     DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,
-    EvaluationOutput, RecordedOutcome, derive_arg_zones,
+    EvaluationOutput, RecordedOutcome, derive_arg_zones, target_for_tool,
 };

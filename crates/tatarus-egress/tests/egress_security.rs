@@ -44,8 +44,10 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     gw.register_route(EgressRoutePolicy {
         origin: partner_origin.clone(),
         class: DestinationClass::ExternalPartner,
+        traffic_kind: EgressTrafficKind::AgentRoute,
         partner_id: Some("partner-acme".to_owned()),
-    });
+    })
+    .unwrap();
 
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/billing-agent");
     gw.set_agentic_caller(workload.clone(), true);
@@ -252,13 +254,17 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
     gw.register_route(EgressRoutePolicy {
         origin: saas_a.clone(),
         class: DestinationClass::ExternalRemoteSaas,
+        traffic_kind: EgressTrafficKind::ToolCall,
         partner_id: None,
-    });
+    })
+    .unwrap();
     gw.register_route(EgressRoutePolicy {
         origin: saas_b.clone(),
         class: DestinationClass::ExternalRemoteSaas,
+        traffic_kind: EgressTrafficKind::ToolCall,
         partner_id: None,
-    });
+    })
+    .unwrap();
 
     let cred_for_a = PinnedEgressCredential::new(
         saas_a.clone(),
@@ -397,13 +403,17 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
     gw.register_route(EgressRoutePolicy {
         origin: saas.clone(),
         class: DestinationClass::ExternalRemoteSaas,
+        traffic_kind: EgressTrafficKind::ToolCall,
         partner_id: None,
-    });
+    })
+    .unwrap();
     gw.register_route(EgressRoutePolicy {
         origin: internal.clone(),
         class: DestinationClass::InternalBackend,
+        traffic_kind: EgressTrafficKind::ToolCall,
         partner_id: None,
-    });
+    })
+    .unwrap();
 
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/researcher");
     let tree = txn("del-00000000-0000-4000-8000-000000000003");
@@ -694,8 +704,10 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
     gw.register_route(EgressRoutePolicy {
         origin: partner_origin.clone(),
         class: DestinationClass::ExternalPartner,
+        traffic_kind: EgressTrafficKind::AgentRoute,
         partner_id: Some("partner-acme".to_owned()),
-    });
+    })
+    .unwrap();
 
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/hdr-agent");
     gw.set_agentic_caller(workload.clone(), true);
@@ -782,8 +794,10 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
     gw.register_route(EgressRoutePolicy {
         origin: origin.clone(),
         class: DestinationClass::ExternalRemoteSaas,
+        traffic_kind: EgressTrafficKind::ToolCall,
         partner_id: None,
-    });
+    })
+    .unwrap();
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/uncred-caller");
     let tree = txn("del-00000000-0000-4000-8000-000000000099");
     let ips = public_ip();
@@ -887,6 +901,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
         gw.try_register_route(EgressRoutePolicy {
             origin: partner_origin.clone(),
             class: DestinationClass::ExternalPartner,
+            traffic_kind: EgressTrafficKind::ToolCall,
             partner_id: None,
         }),
         Err(RouteRegistrationError::MissingPartnerId)
@@ -895,6 +910,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
         gw.try_register_route(EgressRoutePolicy {
             origin: partner_origin.clone(),
             class: DestinationClass::ExternalPartner,
+            traffic_kind: EgressTrafficKind::ToolCall,
             partner_id: Some("partner-acme".to_owned()),
         }),
         Ok(())
@@ -903,6 +919,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
         gw.try_register_route(EgressRoutePolicy {
             origin: partner_origin.clone(),
             class: DestinationClass::ExternalRemoteSaas,
+            traffic_kind: EgressTrafficKind::ToolCall,
             partner_id: None,
         }),
         Err(RouteRegistrationError::SecurityClassDowngrade {
@@ -917,8 +934,10 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
     gw.register_route(EgressRoutePolicy {
         origin: saas_origin.clone(),
         class: DestinationClass::ExternalRemoteSaas,
+        traffic_kind: EgressTrafficKind::ToolCall,
         partner_id: None,
-    });
+    })
+    .unwrap();
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/egress-ring");
     let ips = public_ip();
     let cred = PinnedEgressCredential::new(
@@ -1108,13 +1127,17 @@ fn egress_hardens_default_port_tracestate_internal_headers_and_encoded_scrubbing
     gw.register_route(EgressRoutePolicy {
         origin: port443.clone(),
         class: DestinationClass::ExternalRemoteSaas,
+        traffic_kind: EgressTrafficKind::ToolCall,
         partner_id: None,
-    });
+    })
+    .unwrap();
     gw.register_route(EgressRoutePolicy {
         origin: internal.clone(),
         class: DestinationClass::InternalBackend,
+        traffic_kind: EgressTrafficKind::ToolCall,
         partner_id: None,
-    });
+    })
+    .unwrap();
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/caller");
     let tree = txn("del-00000000-0000-4000-8000-000000000099");
     let inbound = vec![
@@ -1203,4 +1226,186 @@ fn egress_hardens_default_port_tracestate_internal_headers_and_encoded_scrubbing
             .iter()
             .any(|(k, v)| k == "host" && v == "ledger.corp.example:8443")
     );
+}
+
+#[test]
+fn hex_ipv4_origins_vetted_ips_route_kind_pool_binding_and_fallible_register_route() {
+    // 1. CCA-010: Reject hex, octal, and numeric IPv4 spellings in PinnedOrigin::parse.
+    for obfuscated in [
+        "https://0x7f.0x1",
+        "https://127.0.0.0x1",
+        "https://0x7f.0x0.0x0.0x1",
+        "https://0177.0.0.01",
+        "https://0xa9.0xfe.0xa9.0xfe",
+        "https://127.1",
+    ] {
+        assert!(
+            PinnedOrigin::parse(obfuscated).is_err(),
+            "expected PinnedOrigin::parse to reject {obfuscated}"
+        );
+    }
+
+    // 2. CC-SWARM-024 & CCA-016: Gateway pool is fixed on the EgressGateway, route traffic_kind
+    //    is authoritative for DEL-080, and register_route surfaces errors instead of dropping them.
+    let model_origin = PinnedOrigin::parse("https://api.llm-provider.example").unwrap();
+    let internal_origin = PinnedOrigin::parse("https://internal-db.corp.example").unwrap();
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/non-agentic-svc");
+    let tree = txn("del-00000000-0000-4000-8000-000000000042");
+    let ips = public_ip();
+
+    let mut untrusted_gw = EgressGateway::for_pool(EgressPool::UntrustedTier);
+    untrusted_gw
+        .register_route(EgressRoutePolicy {
+            origin: model_origin.clone(),
+            class: DestinationClass::ExternalRemoteSaas,
+            traffic_kind: EgressTrafficKind::ModelRoute,
+            partner_id: None,
+        })
+        .unwrap();
+    untrusted_gw
+        .register_route(EgressRoutePolicy {
+            origin: internal_origin.clone(),
+            class: DestinationClass::InternalBackend,
+            traffic_kind: EgressTrafficKind::ToolCall,
+            partner_id: None,
+        })
+        .unwrap();
+
+    // CCA-016: Reclassifying an existing origin via `register_route` returns an explicit Error.
+    assert!(matches!(
+        untrusted_gw.register_route(EgressRoutePolicy {
+            origin: model_origin.clone(),
+            class: DestinationClass::InternalBackend,
+            traffic_kind: EgressTrafficKind::ModelRoute,
+            partner_id: None,
+        }),
+        Err(tatarus_egress::RouteRegistrationError::SecurityClassDowngrade { .. })
+    ));
+    assert!(matches!(
+        untrusted_gw.register_route(EgressRoutePolicy {
+            origin: model_origin.clone(),
+            class: DestinationClass::ExternalRemoteSaas,
+            traffic_kind: EgressTrafficKind::ToolCall,
+            partner_id: None,
+        }),
+        Err(tatarus_egress::RouteRegistrationError::TrafficKindChange { .. })
+    ));
+
+    // CC-SWARM-024 (part A): Request claiming `pool: Trusted` CANNOT bypass UntrustedTier gateway!
+    assert!(matches!(
+        untrusted_gw.prepare_outbound(
+            &EgressRequest {
+                tenant_id: "tenant-a",
+                workload: &workload,
+                txn: &tree,
+                pool: EgressPool::Trusted,
+                traffic_kind: EgressTrafficKind::ToolCall,
+                method: "GET",
+                destination: &internal_origin,
+                path_and_query: "/v1/rows",
+                resolved_ips: &ips,
+                inbound_headers: &[],
+                body: b"",
+                credential: None,
+                partner_nonce: None,
+                break_glass_bypass: false,
+            },
+            None,
+            T0,
+        ),
+        EgressOutcome::Deny {
+            detail: EgressDenyReason::UntrustedPoolInternalBackendForbidden,
+            ..
+        }
+    ));
+
+    // CC-SWARM-024 (part B): Non-agentic caller declaring `traffic_kind: ToolCall` CANNOT bypass
+    // DEL-080 on a registered `ModelRoute`!
+    assert!(matches!(
+        untrusted_gw.prepare_outbound(
+            &EgressRequest {
+                tenant_id: "tenant-a",
+                workload: &workload,
+                txn: &tree,
+                pool: EgressPool::Trusted,
+                traffic_kind: EgressTrafficKind::ToolCall,
+                method: "POST",
+                destination: &model_origin,
+                path_and_query: "/v1/messages",
+                resolved_ips: &ips,
+                inbound_headers: &[],
+                body: b"{}",
+                credential: None,
+                partner_nonce: None,
+                break_glass_bypass: false,
+            },
+            None,
+            T0,
+        ),
+        EgressOutcome::Deny {
+            detail: EgressDenyReason::ServerNotRegisteredAsAgentic,
+            ..
+        }
+    ));
+
+    // Even when registered as agentic, declaring `ToolCall` on a `ModelRoute` fails closed!
+    untrusted_gw.set_agentic_caller(workload.clone(), true);
+    assert!(matches!(
+        untrusted_gw.prepare_outbound(
+            &EgressRequest {
+                tenant_id: "tenant-a",
+                workload: &workload,
+                txn: &tree,
+                pool: EgressPool::Trusted,
+                traffic_kind: EgressTrafficKind::ToolCall,
+                method: "POST",
+                destination: &model_origin,
+                path_and_query: "/v1/messages",
+                resolved_ips: &ips,
+                inbound_headers: &[],
+                body: b"{}",
+                credential: None,
+                partner_nonce: None,
+                break_glass_bypass: false,
+            },
+            None,
+            T0,
+        ),
+        EgressOutcome::Deny {
+            detail: EgressDenyReason::TrafficKindMismatch,
+            ..
+        }
+    ));
+
+    // 3. CCA-002: Allowed request carries exact `vetted_ips()` and rejects mismatching dial IPs.
+    let EgressOutcome::Allow(approved) = untrusted_gw.prepare_outbound(
+        &EgressRequest {
+            tenant_id: "tenant-a",
+            workload: &workload,
+            txn: &tree,
+            pool: EgressPool::Trusted,
+            traffic_kind: EgressTrafficKind::ModelRoute,
+            method: "POST",
+            destination: &model_origin,
+            path_and_query: "/v1/messages",
+            resolved_ips: &ips,
+            inbound_headers: &[],
+            body: b"{}",
+            credential: None,
+            partner_nonce: None,
+            break_glass_bypass: false,
+        },
+        None,
+        T0,
+    ) else {
+        panic!("expected Allow for registered agentic caller on ModelRoute");
+    };
+    assert_eq!(approved.vetted_ips(), ips.as_slice());
+    assert!(approved.permits_dial_addr(ips[0]));
+    assert!(!approved.permits_dial_addr("169.254.169.254".parse().unwrap()));
+
+    let pinned_redirect_ips = untrusted_gw
+        .validate_redirect_target_pinned(&model_origin, &model_origin.to_string(), &ips, false)
+        .unwrap();
+    assert_eq!(pinned_redirect_ips, ips);
 }

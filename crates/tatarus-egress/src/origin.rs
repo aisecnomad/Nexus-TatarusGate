@@ -202,9 +202,10 @@ fn is_valid_external_hostname(host: &str) -> bool {
             return false;
         }
     }
-    // Reject all-numeric final label (catches decimal/octal IPv4 obfuscation).
+    // Reject numeric/hex/octal IPv4 spellings (`0x7f.0x1`, `127.0.0.0x1`, `0177.0.0.01`, `127.1`)
+    // matching `tatarus-core` / RFC 3696: every valid public DNS TLD begins with an ASCII letter.
     if let Some(tld) = labels.last()
-        && tld.bytes().all(|b| b.is_ascii_digit())
+        && !tld.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
     {
         return false;
     }

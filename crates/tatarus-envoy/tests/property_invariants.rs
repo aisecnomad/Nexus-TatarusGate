@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use tatarus_core::{ResourceUri, Sha256Digest};
 use tatarus_envoy::{
     EnvoyRuntimeConfig, EnvoyVersion, ExchangedCredential, ExtAuthzConfig, ExtProcBodyMode,
-    ExtProcConfig, HeaderMutation, StreamSettings, audit_envoy_config, audit_stream_settings,
-    required_route_deadline,
+    ExtProcConfig, ExtProcHeaderMode, ExtProcTrailerMode, HeaderMutation, StreamSettings,
+    audit_envoy_config, audit_stream_settings, required_route_deadline,
 };
 
 fn valid_config(
@@ -27,7 +27,11 @@ fn valid_config(
         },
         ext_proc: ExtProcConfig {
             failure_mode_allow: false,
+            request_header_mode: ExtProcHeaderMode::Send,
             body_mode: ExtProcBodyMode::Buffered,
+            response_header_mode: ExtProcHeaderMode::Send,
+            response_body_mode: ExtProcBodyMode::Buffered,
+            response_trailer_mode: ExtProcTrailerMode::Skip,
             observability_mode: false,
             allow_mode_override,
             message_timeout: Some(Duration::from_millis(timeout_ms)),
@@ -35,6 +39,7 @@ fn valid_config(
             route_uses_hold_mode: hold_mode,
             envoy_strips_inbound_authorization: true,
             disabled_route_overrides: Vec::new(),
+            processing_mode_override_routes: Vec::new(),
         },
     }
 }
@@ -105,6 +110,7 @@ proptest! {
     #[test]
     fn stream_audit_fails_closed_on_any_misconfiguration(
         body_mode_idx in 0u8..6,
+        resp_body_mode_idx in 0u8..6,
         observability_mode in any::<bool>(),
         allow_mode_override in any::<bool>(),
         failure_mode_allow in any::<bool>(),
@@ -113,8 +119,10 @@ proptest! {
         hold_mode in any::<bool>(),
         inbound_authorization_stripped in any::<bool>(),
         route_bypass_detected in any::<bool>(),
+        processing_mode_override_detected in any::<bool>(),
+        protocol_config_verified in any::<bool>(),
     ) {
-        let body_mode = match body_mode_idx {
+        let map_mode = |idx: u8| match idx {
             0 => ExtProcBodyMode::Buffered,
             1 => ExtProcBodyMode::FullDuplexStreamed {
                 server_holds_body_until_checked: true,
@@ -126,8 +134,14 @@ proptest! {
             4 => ExtProcBodyMode::BufferedPartial,
             _ => ExtProcBodyMode::None,
         };
+        let body_mode = map_mode(body_mode_idx);
+        let response_body_mode = map_mode(resp_body_mode_idx);
         let settings = StreamSettings {
+            request_header_mode: ExtProcHeaderMode::Send,
             body_mode,
+            response_header_mode: ExtProcHeaderMode::Send,
+            response_body_mode,
+            response_trailer_mode: ExtProcTrailerMode::Send,
             observability_mode,
             allow_mode_override,
             failure_mode_allow,
@@ -136,19 +150,25 @@ proptest! {
             route_uses_hold_mode: hold_mode,
             inbound_authorization_stripped,
             route_bypass_detected,
+            processing_mode_override_detected,
+            protocol_config_verified,
         };
 
-        let timeout_ok = body_mode.uses_full_duplex_stream()
+        let timeout_ok = (body_mode.uses_full_duplex_stream()
+            && response_body_mode.uses_full_duplex_stream())
             || timeout_ms.is_some_and(|ms| {
                 Duration::from_millis(ms) > required_route_deadline(inline_deep_path, hold_mode)
             });
         let expected_ok = body_mode.is_permitted()
+            && response_body_mode.is_permitted()
             && !observability_mode
             && !allow_mode_override
             && !failure_mode_allow
             && timeout_ok
             && inbound_authorization_stripped
-            && !route_bypass_detected;
+            && !route_bypass_detected
+            && !processing_mode_override_detected
+            && protocol_config_verified;
 
         prop_assert_eq!(audit_stream_settings(&settings).is_ok(), expected_ok);
     }

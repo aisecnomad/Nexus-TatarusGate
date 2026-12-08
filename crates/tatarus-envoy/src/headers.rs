@@ -10,6 +10,7 @@ use std::fmt;
 
 use tatarus_core::{ResourceUri, Sha256Digest, Txn};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Client-supplied headers that are always stripped at the Envoy edge so a
 /// caller cannot spoof identity, forwarding, client-certificate metadata,
@@ -103,11 +104,12 @@ pub enum CredentialError {
 /// Short-lived backend credential returned by the Token Service at Gate 7
 /// (`MODE-086`), cryptographically bound to `(audience, txn, cnf_thumbprint)`.
 ///
-/// Redacted in `Debug`, has no `Display` and no `Serialize`, so a credential
-/// cannot reach a log line by accident.
-#[derive(Clone, PartialEq, Eq)]
+/// Redacted in `Debug`, zeroized on drop (`CCA-011`), non-`Clone`, has no
+/// `Display` and no `Serialize`, so a credential cannot linger in memory or
+/// reach a log line by accident.
+#[derive(PartialEq, Eq)]
 pub struct ExchangedCredential {
-    header_value: String,
+    header_value: Zeroizing<String>,
     bound_audience: ResourceUri,
     bound_txn: Option<Txn>,
     bound_cnf_thumbprint: Sha256Digest,
@@ -137,7 +139,7 @@ impl ExchangedCredential {
             return Err(CredentialError::InvalidCredentialValue);
         }
         Ok(Self {
-            header_value: format!("Bearer {token}"),
+            header_value: Zeroizing::new(format!("Bearer {token}")),
             bound_audience,
             bound_txn,
             bound_cnf_thumbprint,
@@ -168,20 +170,55 @@ impl ExchangedCredential {
     /// upstream Envoy `HeaderMutation`.
     #[must_use]
     pub fn expose_header_value(&self) -> &str {
-        &self.header_value
+        self.header_value.as_str()
+    }
+}
+
+/// Canonical request-body replacement mutation (`CONTINUE_AND_REPLACE`) returned
+/// by `ext_proc` so Envoy forwards the exact Engine-canonicalized payload bytes
+/// rather than raw client input (`MODE-093`, `CC-SWARM-020`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyMutation {
+    body: Vec<u8>,
+}
+
+impl BodyMutation {
+    /// Creates a `CONTINUE_AND_REPLACE` body mutation over `body`.
+    #[must_use]
+    pub const fn replace(body: Vec<u8>) -> Self {
+        Self { body }
+    }
+
+    /// Canonical bytes to place in Envoy's `BodyMutation.body`.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Exact byte length of the replacement body for `content-length`.
+    #[must_use]
+    pub fn content_length(&self) -> usize {
+        self.body.len()
+    }
+
+    /// Consumes the mutation and yields the owned canonical payload bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.body
     }
 }
 
 /// Header mutations returned by `ext_proc` to Envoy before forwarding upstream
 /// (`MODE-086..088`).
 ///
-/// Redacts any `authorization` header value in `Debug` output.
+/// Redacts any `authorization` header value in `Debug` output and zeroizes
+/// secret header values on drop.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct HeaderMutation {
     /// Lowercase header names to remove from the upstream request.
     pub remove_headers: Vec<String>,
     /// `(lowercase_name, value)` pairs to set on the upstream request.
-    set_headers: Vec<(String, String)>,
+    set_headers: Vec<(String, Zeroizing<String>)>,
 }
 
 impl fmt::Debug for HeaderMutation {
@@ -246,8 +283,19 @@ impl HeaderMutation {
             .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
         self.set_headers.push((
             "authorization".to_owned(),
-            credential.expose_header_value().to_owned(),
+            Zeroizing::new(credential.expose_header_value().to_owned()),
         ));
+    }
+
+    /// Updates `content-length` to match a replaced canonical [`BodyMutation`]
+    /// and removes `transfer-encoding` so upstream framing matches the exact
+    /// replacement byte length (`CC-SWARM-020`).
+    pub fn set_content_length(&mut self, len: usize) {
+        if !self.remove_headers.iter().any(|h| h == "transfer-encoding") {
+            self.remove_headers.push("transfer-encoding".to_owned());
+        }
+        let len_str = len.to_string();
+        let _ = self.set_header("content-length", &len_str);
     }
 
     /// Sets a non-secret metadata header (such as `x-tatarus-operation-id`).
@@ -265,7 +313,8 @@ impl HeaderMutation {
         }
         self.remove_headers.retain(|h| h != &lower);
         self.set_headers.retain(|(k, _)| k != &lower);
-        self.set_headers.push((lower, value.to_owned()));
+        self.set_headers
+            .push((lower, Zeroizing::new(value.to_owned())));
         true
     }
 
@@ -278,10 +327,22 @@ impl HeaderMutation {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Returns the `content-length` header value to set, if present.
+    #[must_use]
+    pub fn content_length(&self) -> Option<&str> {
+        self.set_headers
+            .iter()
+            .find(|(k, _)| k == "content-length")
+            .map(|(_, v)| v.as_str())
+    }
+
     /// Returns all `(name, value)` pairs to set.
     #[must_use]
-    pub fn set_headers(&self) -> &[(String, String)] {
-        &self.set_headers
+    pub fn set_headers(&self) -> Vec<(&str, &str)> {
+        self.set_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
     }
 }
 
