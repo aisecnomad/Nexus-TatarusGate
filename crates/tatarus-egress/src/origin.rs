@@ -149,7 +149,8 @@ impl From<PinnedOrigin> for String {
 }
 
 /// Validates a lowercase DNS hostname and rejects literal IPs, trailing dots,
-/// single-label internal names (like `localhost` or `metadata`), and invalid labels.
+/// single-label internal names (like `localhost` or `metadata`), numeric-led final
+/// labels (hex, octal and decimal IPv4 spellings), and invalid labels.
 fn is_valid_external_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || host.ends_with('.') || host.starts_with('.') {
         return false;
@@ -182,9 +183,11 @@ fn is_valid_external_hostname(host: &str) -> bool {
             return false;
         }
     }
-    // Reject all-numeric final label (catches decimal/octal IPv4 obfuscation).
+    // Require an alphabetic-led final label. Every IANA TLD starts with a
+    // letter, while `inet_aton`-style resolvers read a numeric final label in
+    // decimal, octal or hex (`127.1`, `0177.0.0.01`, `0x7f.0x1`) as an IPv4 address.
     if let Some(tld) = labels.last()
-        && tld.bytes().all(|b| b.is_ascii_digit())
+        && !tld.starts_with(|c: char| c.is_ascii_lowercase())
     {
         return false;
     }
@@ -325,6 +328,31 @@ mod tests {
         assert!(PinnedOrigin::parse("https://api.partner.example/path").is_err());
         assert!(PinnedOrigin::parse("https://api.partner.example.").is_err());
         assert!(PinnedOrigin::parse("https://api.partner.example:0").is_err());
+    }
+
+    /// `CCA-010`: resolvers using `inet_aton` rules read hex, octal and
+    /// short-decimal spellings as IPv4 addresses, so a final label that is not
+    /// alphabetic-led must never pass as a DNS name.
+    #[test]
+    fn rejects_numeric_ipv4_spellings_but_keeps_real_hostnames() {
+        for host in [
+            "0x7f.0x1",
+            "127.0.0.0x1",
+            "0x7f.0.0.0x1",
+            "0xa9.0xfe.0xa9.0xfe",
+            "0177.0.0.01",
+            "127.1",
+            "2130706433.0",
+            "0x7f000001.0",
+        ] {
+            assert!(
+                PinnedOrigin::parse(&format!("https://{host}")).is_err(),
+                "{host} must be refused"
+            );
+        }
+        assert!(PinnedOrigin::parse("https://api.partner.example").is_ok());
+        assert!(PinnedOrigin::parse("https://api.partner.xn--p1ai").is_ok());
+        assert!(PinnedOrigin::parse("https://1password.example").is_ok());
     }
 
     /// `CC-SWARM-023`: deserialisation must run the same checks as `parse`.
