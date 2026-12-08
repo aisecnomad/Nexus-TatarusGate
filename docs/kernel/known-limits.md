@@ -127,6 +127,19 @@ Gates 1 and 2 for a user's token at the edge (ADR 0025).
 | E6 | Low | A key rotation at an identity provider needs a configuration change first; until it is made, tokens under the new `kid` are refused with `401`. | Pin the next key before the provider switches to it. | Signed key updates through the trust bundle, as for other pinned keys. |
 | E7 | Info | The gate returns the verified subject, client, session and expiry; while `tatarus-token-service` and `tatarus-pep` are merged on `main` as libraries, wiring `Gate::admit` into the networked edge proxy ahead of the Token Service exchange remains deployment integration. | None. | Wire `Gate::admit` into the deployed enforcement point's request path ahead of the exchange. |
 
+## tatarus-federation
+
+Adapters that turn a credential from Entra, Okta, Keycloak, AWS or Google Cloud
+into a `FederatedIdentity` and an `ExchangeBootstrap` (RMP-032, RMP-034). All
+three entries are inferred from the code and the dependency graph; no test pins
+them.
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| FED1 | Medium | Nothing calls the crate (M-146-1). No crate in the workspace depends on it (`cargo tree --workspace -i tatarus-federation` lists no dependant), and `FederationRouter::bootstrap_exchange` and `ExchangeBootstrap` have no consumer. The Token Service's exchange takes no `ExchangeBootstrap`, so no federated credential reaches it through this code. | Do not count the Entra and Okta flows of RMP-032, or RMP-034, as controls that are enforced. A Keycloak user's token is checked at the edge by `tatarus-edge-auth`, which does not use this crate. | Have the Token Service's exchange take an `ExchangeBootstrap`, with end-to-end tests that refuse a provider that is not configured and a bootstrap for another tenant. |
+| FED2 | Low | The AWS adapter does not verify anything AWS signed (L-146-2). AWS STS answers `GetCallerIdentity` to a signed request; it does not issue a signed token. `AwsStsAdapter::verify` therefore checks a JWS made by a bridge, under that bridge's pinned keys (`AwsStsConfig::keys`). Whether the caller holds the AWS role is decided by the bridge, which is not in this repository. The adapter is as strong as the bridge and its signing key, and no stronger. The crate's own documentation calls every credential "cryptographically verified" without saying this. | Treat the bridge as a component of the trust boundary and review it as one. It must send the caller's signed `GetCallerIdentity` request to AWS STS itself, over TLS to a pinned regional endpoint; require a signed header that names this audience, so that a request made for another service cannot be replayed to it; take `account` and `arn` from the answer of STS, never from the caller; sign a short `exp`; and keep its signing key in an HSM or a KMS. Pin the keys of that bridge only. | A bridge in this repository with those checks under test, or a token that AWS signs itself, verified under keys pinned for the account's issuer. |
+| FED3 | Info | A credential whose `aud` is an array is refused as malformed by all five adapters (L-146-1): each reads `aud` as one string. This fails closed. Keycloak issues an array when a token has more than one audience. | Configure the provider to issue one audience for this resource. | Accept an array of exactly one member, and keep refusing more than one. |
+
 ## controller/pkg/rollout (dormant)
 
 | # | Severity | Limit | Do now | Structural fix |
