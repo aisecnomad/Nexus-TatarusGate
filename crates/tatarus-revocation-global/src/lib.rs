@@ -23,6 +23,6 @@ pub use tier::{
     AuthoritativeRead, ClusterAdmission, ClusterCall, ClusterRevocationNode,
     GLOBAL_REVOCATION_DOMAIN, GlobalRevocationTier, GlobalRevocationView, GlobalTierError,
     KillDispatchReceipt, KillPropagationStatus, MAX_GLOBAL_KILL_PROPAGATION, MAX_PENDING_OUTBOX,
-    MAX_REGION_NAME_LEN, MIN_GLOBAL_REGIONS, RegionHealth, RevocationTarget,
+    MAX_REGION_NAME_LEN, MIN_GLOBAL_REGIONS, MonotonicClock, RegionHealth, RevocationTarget,
     SignedGlobalRevocation, TreeFacts, normalize_region_name,
 };

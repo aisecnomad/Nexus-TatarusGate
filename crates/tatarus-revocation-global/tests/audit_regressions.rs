@@ -6,17 +6,19 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use tatarus_core::{PersonId, Sha256Digest, Subject, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_revocation_global::{
     ClusterRevocationNode, CrossClusterKillDrill, DRILL_STALENESS_LIMIT, Freshness,
     GlobalRevocationTier, GlobalTierError, KillDrillError, KillDrillSample, KillPropagationStatus,
-    MAX_DRILL_SAMPLES, MAX_PENDING_OUTBOX, MAX_REGION_NAME_LEN, NOT_APPLIED_LATENCY_MS,
-    PartitionDeclaration, PartitionModeController, PartitionModeError, PartitionReviewSignature,
-    PartitionSignature, ReviewRole, RevocationTarget, normalize_region_name,
-    sign_partition_declaration, sign_post_use_review,
+    MAX_DRILL_SAMPLES, MAX_PENDING_OUTBOX, MAX_REGION_NAME_LEN, MonotonicClock,
+    NOT_APPLIED_LATENCY_MS, PartitionDeclaration, PartitionModeController, PartitionModeError,
+    PartitionReviewSignature, PartitionSignature, ReviewRole, RevocationTarget,
+    normalize_region_name, sign_partition_declaration, sign_post_use_review,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -1334,4 +1336,92 @@ fn a_read_is_complete_only_with_every_sequence_up_to_the_head() {
     let empty = five_regions(&signer).authoritative_read().unwrap();
     assert_eq!(empty.head_sequence, 0);
     assert!(empty.is_complete());
+}
+
+// ---------------------------------------------------------------- sync age
+
+/// A monotonic clock the test moves by hand.
+#[derive(Clone)]
+struct ManualClock {
+    base: Instant,
+    elapsed_ms: Arc<AtomicU64>,
+}
+
+impl ManualClock {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            elapsed_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn advance(&self, seconds: u64) {
+        self.elapsed_ms
+            .fetch_add(seconds.checked_mul(1_000).unwrap(), Ordering::SeqCst);
+    }
+
+    fn clock(&self) -> MonotonicClock {
+        let this = self.clone();
+        MonotonicClock::from_fn(move || {
+            this.base
+                .checked_add(Duration::from_millis(
+                    this.elapsed_ms.load(Ordering::SeqCst),
+                ))
+                .unwrap()
+        })
+    }
+}
+
+/// The review's case: the host clock ran 600 s ahead at a full sync and was
+/// then corrected. The cluster fails closed until real time passes the
+/// skewed reading, and then reads its true age, not the 4 s the wall clock
+/// alone would give.
+#[test]
+fn a_sync_on_a_clock_that_ran_ahead_does_not_make_the_cluster_read_younger() {
+    let signer = key();
+    let tier = five_regions(&signer);
+    let monotonic = ManualClock::new();
+    let mut node = ClusterRevocationNode::new("cluster-eu").with_monotonic_clock(monotonic.clock());
+    node.sync_from_global(&tier, at(600)).unwrap();
+
+    monotonic.advance(10);
+    assert_eq!(node.global_freshness(at(10)), Freshness::Unverified);
+    monotonic.advance(594);
+    assert_eq!(
+        node.global_freshness(at(604)),
+        Freshness::SustainedPartition,
+        "604 s after the sync, the cluster read as {:?}",
+        node.global_freshness(at(604))
+    );
+    monotonic.advance(300);
+    assert_eq!(node.global_freshness(at(904)), Freshness::Contained);
+}
+
+/// A wall clock held still does not keep a cut-off cluster fresh, and a new
+/// full sync, live contact with the tier, restarts the age.
+#[test]
+fn a_wall_clock_held_still_does_not_keep_the_cluster_fresh() {
+    let signer = key();
+    let tier = five_regions(&signer);
+    let monotonic = ManualClock::new();
+    let mut node = ClusterRevocationNode::new("cluster-eu").with_monotonic_clock(monotonic.clock());
+    node.sync_from_global(&tier, T0).unwrap();
+    let held = at(1);
+    for (elapsed, expected) in [
+        (1, Freshness::Fresh),
+        (2, Freshness::Warning),
+        (3, Freshness::Restricted),
+        (25, Freshness::SustainedPartition),
+        (15 * 60, Freshness::Contained),
+    ] {
+        monotonic.advance(elapsed);
+        assert_eq!(
+            node.global_freshness(held),
+            expected,
+            "the wall clock held at +1 s, monotonic time moved on by {elapsed} s"
+        );
+    }
+
+    node.sync_from_global(&tier, held).unwrap();
+    assert_eq!(node.global_freshness(held), Freshness::Fresh);
 }

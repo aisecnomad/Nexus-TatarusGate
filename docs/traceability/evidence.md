@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 521 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 523 named tests.
 
 ## By section
 
@@ -4286,7 +4286,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode. A cluster cut off from the global tier follows the degradation ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores work only for trees that start in the cluster, until a full sync completes after the mode was activated. A sync is full only if a read quorum of regions served it and it holds every sequence up to the global head; a partial read still applies its kills but leaves the cluster's freshness as it was.
+**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode. A cluster cut off from the global tier follows the degradation ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores work only for trees that start in the cluster, until a full sync completes after the mode was activated. A sync is full only if a read quorum of regions served it and it holds every sequence up to the global head; a partial read still applies its kills but leaves the cluster's freshness as it was. The age of the last full sync is the longer of the wall-clock age and the node's own monotonic time since that sync: a wall clock held still does not keep a cut-off cluster fresh, and a sync recorded on a clock that ran 600 s ahead leaves the cluster unverified until real time passes that reading, and then shows its true age, not the 4 s the wall clock alone gives.
 
 **Does not show.** Live multi-cluster Enterprise deployment and network transport.
 
@@ -4300,6 +4300,8 @@ Tests:
 - `tatarus-revocation-global::partition_freshness::a_sync_at_the_instant_of_activation_counts_as_contact`
 - `tatarus-revocation-global::audit_regressions::a_read_below_the_read_quorum_applies_its_kills_but_is_not_contact`
 - `tatarus-revocation-global::audit_regressions::a_read_is_complete_only_with_every_sequence_up_to_the_head`
+- `tatarus-revocation-global::audit_regressions::a_sync_on_a_clock_that_ran_ahead_does_not_make_the_cluster_read_younger`
+- `tatarus-revocation-global::audit_regressions::a_wall_clock_held_still_does_not_keep_the_cluster_fresh`
 
 ### RMP-062: Phase 2 exit: policy evaluation takes under 100 µs
 

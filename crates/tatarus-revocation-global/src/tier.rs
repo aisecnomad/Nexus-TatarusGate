@@ -3,7 +3,9 @@
 //! `DEP-268`, `OPS-026`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Duration;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{KeyId, SpiffeId, Subject, Txn, UnixMillis};
@@ -488,6 +490,11 @@ pub enum ClusterAdmission {
 /// last full sync with the global tier, so a cluster that is cut off follows the
 /// degradation ladder and one that has never synced refuses everything
 /// (`CC-SWARM-014`).
+///
+/// That age is the longer of the caller's wall-clock age and the time the
+/// node's own [`MonotonicClock`] has run since the last full sync, so a wall
+/// clock that ran ahead at a sync, or is held still, cannot make the cluster
+/// read younger than it is (`CCA-022` review).
 #[derive(Debug)]
 pub struct ClusterRevocationNode {
     cluster_id: String,
@@ -500,7 +507,48 @@ pub struct ClusterRevocationNode {
     /// operators, so this grows only with the kill rate while cut off.
     overflow: BTreeMap<RevocationTarget, UnixMillis>,
     last_global_sync: Option<UnixMillis>,
+    /// The node's monotonic reading at its last full sync.
+    last_global_sync_monotonic: Option<Instant>,
+    monotonic: MonotonicClock,
     global_head: u64,
+}
+
+/// A monotonic clock a [`ClusterRevocationNode`] reads at each full sync and
+/// whenever it grades a call.
+///
+/// The default is [`Instant::now`]; tests replace it with
+/// [`MonotonicClock::from_fn`].
+#[derive(Clone)]
+pub struct MonotonicClock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl MonotonicClock {
+    /// The process's monotonic clock, [`Instant::now`].
+    #[must_use]
+    pub fn system() -> Self {
+        Self(Arc::new(Instant::now))
+    }
+
+    /// A clock that reads `read`. It must never go backwards.
+    #[must_use]
+    pub fn from_fn(read: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for MonotonicClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MonotonicClock")
+    }
+}
+
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::system()
+    }
 }
 
 impl ClusterRevocationNode {
@@ -519,8 +567,17 @@ impl ClusterRevocationNode {
             pending_outbox: VecDeque::new(),
             overflow: BTreeMap::new(),
             last_global_sync: None,
+            last_global_sync_monotonic: None,
+            monotonic: MonotonicClock::system(),
             global_head: 0,
         }
+    }
+
+    /// Replaces the monotonic clock the node ages its last full sync by.
+    #[must_use]
+    pub fn with_monotonic_clock(mut self, clock: MonotonicClock) -> Self {
+        self.monotonic = clock;
+        self
     }
 
     /// Cluster identifier.
@@ -695,13 +752,13 @@ impl ClusterRevocationNode {
     ///
     /// The time of the last full sync only moves forward: a full sync whose
     /// `now` is earlier than it leaves it where it is, so a replayed old
-    /// reading cannot make the cluster look current. This relies on the
-    /// node's trusted time source. A single `now` that runs ahead is kept as
-    /// the last sync: once the clock is corrected, the cluster is
-    /// [`Freshness::Unverified`] and fails closed until real time passes that
-    /// reading. After that its age is measured from that reading, so a cluster
-    /// cut off in the meantime reads younger than it is, by up to the size of
-    /// the skew.
+    /// reading cannot make the cluster look current. A single `now` that runs
+    /// ahead is kept as the last sync: once the clock is corrected, the
+    /// cluster is [`Freshness::Unverified`] and fails closed until real time
+    /// passes that reading. Every full sync also records the node's own
+    /// [`MonotonicClock`], and the age is never less than the monotonic time
+    /// since then, so the skew cannot make a cluster cut off in the meantime
+    /// read younger than it is.
     ///
     /// # Errors
     /// Returns [`GlobalTierError::QuorumUnavailable`] if this cluster is partitioned
@@ -737,6 +794,8 @@ impl ClusterRevocationNode {
                 self.last_global_sync
                     .map_or(now, |prev| UnixMillis(prev.0.max(now.0))),
             );
+            // The read was live contact with the tier, whatever `now` says.
+            self.last_global_sync_monotonic = Some(self.monotonic.now());
         }
         Ok(newly_applied)
     }
@@ -759,15 +818,21 @@ impl ClusterRevocationNode {
     ///
     /// A cluster that has never synced, or whose clock reads earlier than its
     /// last sync, cannot know its age and is [`Freshness::Unverified`].
+    /// Otherwise the age is the longer of `now` less the last sync and the
+    /// node's monotonic time since that sync.
     #[must_use]
     pub fn global_freshness(&self, now: UnixMillis) -> Freshness {
         Freshness::at_gateway(self.sync_age(now))
     }
 
     fn sync_age(&self, now: UnixMillis) -> Option<Duration> {
-        self.last_global_sync
-            .filter(|synced| now.0 >= synced.0)
-            .map(|synced| now.since(synced))
+        let synced = self.last_global_sync.filter(|synced| now.0 >= synced.0)?;
+        let monotonic = self
+            .last_global_sync_monotonic
+            .map_or(Duration::ZERO, |at| {
+                self.monotonic.now().saturating_duration_since(at)
+            });
+        Some(now.since(synced).max(monotonic))
     }
 
     /// Timestamp when `sequence` was applied on this cluster, if applied.
