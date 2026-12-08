@@ -19,7 +19,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use tatarus_core::limits::delegation::HOPS_CEILING;
 use tatarus_core::{
-    OperationId, Outcome, Reason, Refusal, ResourceUri, Sha256Digest, Stage, TraceId,
+    OperationId, Outcome, Reason, Refusal, ResourceUri, RouteId, Sha256Digest, Stage, TraceId,
 };
 use tatarus_pep::{
     Admitted, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan, OrphanSink, Paused,
@@ -73,16 +73,22 @@ impl EnvoyImmediateResponse {
 /// on unmodified Envoy (`MODE-086`).
 ///
 /// The exchanged credential is checked against these values, so they must
-/// come from configuration the adapter trusts, never from the request. In
-/// particular, the audience must come from the Registry entry for the backend
-/// of the route the call arrived on, never from `:authority`, `Host` or a path
-/// segment. This crate cannot check the audience against the Engine's
-/// decision: the target the Engine resolves (`tatarus_pep::Target`) names a
-/// kind, classes and an effect, but no audience (`CCA-011`).
+/// come from configuration the adapter trusts, never from the request.
+///
+/// The audience must be the one the Registry binds the backend of the call's
+/// route to, never one read from `:authority`, `Host` or a path segment.
+/// [`process_ext_proc_request`] asks the [`RouteAudiencePort`] for the
+/// audience of [`Call::route`] and refuses a binding that names any other
+/// audience, or a route with none, before the dispatch intent is recorded or
+/// the Token Service is asked (`CCA-011`). The route is the only link this
+/// crate has between the call and a backend: the target the Engine resolves
+/// (`tatarus_pep::Target`) names a kind, classes and an effect but no
+/// audience, so the binding is not compared with the Engine's decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangeBinding {
     /// Target backend canonical audience URI (`aud`), from the Registry
-    /// entry for the route's backend.
+    /// entry for the route's backend. It must equal
+    /// [`RouteAudiencePort::route_audience`] for the call's route.
     pub audience: ResourceUri,
     /// Sender-constrained key thumbprint (`cnf.x5t#S256` / `jkt`) of the
     /// forwarding Envoy egress identity.
@@ -91,6 +97,16 @@ pub struct ExchangeBinding {
     /// the Engine resolves to an agent spends a hop, so it is refused at
     /// zero. A value above the platform ceiling ([`HOPS_CEILING`]) is refused
     /// for every call (`CCA-011`).
+    ///
+    /// This value is the adapter's and is not compared with the token: the
+    /// verified facts this crate receives ([`TokenFacts`]) hold the tree
+    /// (`txn`), the subject and the session start, but no hop claim. The
+    /// check here therefore bounds only what the adapter says. The
+    /// platform's token exchange (`tatarus_token::exchange`) does not take
+    /// the budget from this field: it spends the hop from the verified parent
+    /// token's own `hops_left` and refuses an agent target when that is zero.
+    /// An overstated value here therefore cannot raise the budget of the
+    /// minted credential, and an understated one is refused here.
     pub hops_left: u8,
 }
 
@@ -128,6 +144,21 @@ pub struct TokenExchangeRequest<'a> {
 pub trait TokenExchangePort {
     /// Exchanges for a short-lived backend credential bound to `request`.
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential>;
+}
+
+/// The Registry's audience for the backend of each route (`CCA-011`).
+///
+/// The `Ports` object an `ext_proc` entry point is given must also answer
+/// this, so the audience in the [`ExchangeBinding`] is checked against the
+/// route the call arrived on ([`Call::route`]) before the dispatch intent is
+/// recorded or a credential is minted. Answer from the same Registry entry
+/// the route's backend is served from, never from the request.
+pub trait RouteAudiencePort {
+    /// The canonical audience URI (`aud`) of the backend the Registry binds
+    /// `route` to, or `None` if the route has no registered backend or the
+    /// Registry copy cannot be read. `None` refuses the call with
+    /// `Reason::PolicyError`.
+    fn route_audience(&mut self, route: &RouteId) -> Option<ResourceUri>;
 }
 
 /// Durable dispatch-intent parameters committed to the Receipt WAL after Gate 6
@@ -460,8 +491,9 @@ pub enum ExtProcRequestOutcome<P> {
         /// Underlying `tatarus-pep` refusal holding reservation/operation debt.
         refused: Refused,
     },
-    /// Refused at Gate 7 token exchange (a hop budget the call cannot spend,
-    /// a dispatch intent that could not be recorded, Token Service outage,
+    /// Refused at Gate 7 token exchange (a binding audience the Registry does
+    /// not give the call's route, a hop budget the call cannot spend, a
+    /// dispatch intent that could not be recorded, Token Service outage,
     /// timeout, malformed reply, or mismatched `(aud, txn, cnf)` binding): `response`
     /// and `exchange_refusal.refusal()` carry the exact same refusal reason,
     /// ZERO credentials are injected, and the operation is closed `NotSent`.
@@ -507,6 +539,16 @@ fn close_exchange_failure<P>(
     }
 }
 
+/// The refusal for a binding whose audience is not the one the Registry gives
+/// the call's route, or for a route with no registered audience (`CCA-011`).
+fn audience_refusal(registered: Option<&ResourceUri>, bound: &ResourceUri) -> Option<Reason> {
+    if registered == Some(bound) {
+        None
+    } else {
+        Some(Reason::PolicyError)
+    }
+}
+
 /// The refusal for a hop budget the Engine-resolved `target` cannot spend
 /// (`CCA-011`): a delegation to an agent with no hop left, or a budget above
 /// the platform ceiling.
@@ -535,6 +577,9 @@ fn hop_budget_refusal(target: &Target, hops_left: u8) -> Option<Reason> {
 ///   credentials are injected, and the Gate 3 reservation is released cleanly.
 /// * Otherwise drives `Admitted::engine` -> `Cleared::revocation` ->
 ///   `DispatchIntentPort::record_intent` -> `TokenExchangePort::exchange`.
+/// * Before the intent is recorded, refuses with `Reason::PolicyError` a
+///   `binding.audience` that is not [`RouteAudiencePort::route_audience`]
+///   for `call.route`, or a route with no registered audience (`CCA-011`).
 /// * Before the intent is recorded, refuses a call the Engine resolved to an
 ///   agent when `binding.hops_left` is zero (`Reason::HopBudgetExhausted`),
 ///   and any call whose `binding.hops_left` is above the platform ceiling
@@ -558,7 +603,7 @@ pub fn process_ext_proc_request<P, D, I, T>(
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
 where
-    D: Ports<P>,
+    D: Ports<P> + RouteAudiencePort,
     I: DispatchIntentPort,
     T: TokenExchangePort,
 {
@@ -606,6 +651,14 @@ where
             };
         }
     };
+
+    // CCA-011: the credential is minted only for the audience the Registry
+    // gives the route the call arrived on, never for one the adapter alone
+    // vouches for.
+    let registered = ports.route_audience(&call.route);
+    if let Some(reason) = audience_refusal(registered.as_ref(), &binding.audience) {
+        return close_exchange_failure(forward, reason, call.trace_id.clone());
+    }
 
     // CCA-011: the hop budget is spent by what the Engine resolved the target
     // to be, never by what the request said it was.
@@ -715,7 +768,8 @@ pub fn process_ext_proc_response<R>(
 /// (`TG-AUD-002`, `NTG-SWARM-006`, `INV-03`, `TG-AUD-070`).
 ///
 /// This is the only full request-path entry point. It takes the dispatch
-/// intent port and the inbound header names (`CCA-047`, `CCA-054`).
+/// intent port and the inbound header names (`CCA-047`, `CCA-054`), and
+/// `ports` must answer the route's audience (`CCA-011`).
 pub fn run_envoy_request_path<P, D, I, T>(
     call: &Call<'_>,
     inbound_header_names: &InboundHeaderNames,
@@ -726,7 +780,7 @@ pub fn run_envoy_request_path<P, D, I, T>(
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
 where
-    D: Ports<P>,
+    D: Ports<P> + RouteAudiencePort,
     I: DispatchIntentPort,
     T: TokenExchangePort,
 {

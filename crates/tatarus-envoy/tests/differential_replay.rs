@@ -16,9 +16,9 @@ use tatarus_envoy::{
     ConfigViolation, DispatchIntentPort, DispatchIntentRequest, EnvoyRuntimeConfig, EnvoyVersion,
     ExchangeBinding, ExchangedCredential, ExtAuthzConfig, ExtAuthzOutcome, ExtProcBodyMode,
     ExtProcConfig, ExtProcRequestOutcome, ExtProcResponseOutcome, InboundHeaderNames,
-    MissingInboundHeaders, StreamSettings, TokenExchangePort, TokenExchangeRequest,
-    audit_envoy_config, check_ext_authz, process_ext_proc_request, process_ext_proc_response,
-    run_envoy_request_path,
+    MissingInboundHeaders, RouteAudiencePort, StreamSettings, TokenExchangePort,
+    TokenExchangeRequest, audit_envoy_config, check_ext_authz, process_ext_proc_request,
+    process_ext_proc_response, run_envoy_request_path,
 };
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Allowed, Budget, Call, Caller, EchoedTag, EngineAnswer, EngineReply,
@@ -35,6 +35,8 @@ struct ScriptedPorts {
     route_rules: Port<RouteRules>,
     engine: Port<EngineOutcome>,
     rev_dispatch: Port<RevocationView>,
+    /// The Registry's audience for each route's backend (`CCA-011`).
+    route_audiences: Vec<(RouteId, ResourceUri)>,
 }
 
 #[derive(Clone)]
@@ -110,9 +112,23 @@ impl Ports<Vec<u8>> for ScriptedPorts {
     }
 }
 
+impl RouteAudiencePort for ScriptedPorts {
+    fn route_audience(&mut self, route: &RouteId) -> Option<ResourceUri> {
+        self.route_audiences
+            .iter()
+            .find(|(registered, _)| registered == route)
+            .map(|(_, audience)| audience.clone())
+    }
+}
+
+/// The audience the Registry binds the sample route's backend to.
+fn payments_audience() -> ResourceUri {
+    ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap()
+}
+
 fn sample_binding() -> ExchangeBinding {
     ExchangeBinding {
-        audience: ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap(),
+        audience: payments_audience(),
         sender_cnf_thumbprint: Sha256Digest::from_bytes([0xEE; 32]),
         hops_left: 2,
     }
@@ -303,6 +319,7 @@ fn base_ports(high_impact: bool) -> ScriptedPorts {
             freshness: Freshness::Fresh,
             tree_predates_heartbeat: true,
         }),
+        route_audiences: vec![(RouteId::parse("payments-v1").unwrap(), payments_audience())],
     }
 }
 
@@ -1441,6 +1458,109 @@ fn a_hop_budget_the_engine_target_cannot_spend_is_refused_before_the_intent() {
                 assert!(closed.take_debt().is_some(), "{case}");
             }
             (other, expected) => panic!("{case}: expected {expected:?}, got {other:?}"),
+        }
+    }
+}
+
+/// `CCA-011`: the audience the credential is minted for is the one the
+/// Registry binds the call's route to, not whatever the adapter put in the
+/// binding. A binding for backend B on a call the Engine allowed to backend A,
+/// or a route with no registered audience, is refused before the dispatch
+/// intent is recorded or the Token Service is asked, through both entry
+/// points that run `ext_proc`.
+#[test]
+fn a_binding_for_another_backend_is_refused_before_the_intent_and_the_exchange() {
+    let operation = OperationId::from_random([0x33; 16]);
+    let ledger = ResourceUri::parse("https://ledger.tools.corp.example/mcp").unwrap();
+    let evil = ResourceUri::parse("https://evil.example/mcp").unwrap();
+    let cases = [
+        // (Registry audience of the call's route, binding audience, refused)
+        (Some(payments_audience()), ledger.clone(), true),
+        (Some(payments_audience()), evil, true),
+        (Some(ledger), payments_audience(), true),
+        (None, payments_audience(), true),
+        (Some(payments_audience()), payments_audience(), false),
+    ];
+    for (registered, audience, refused) in cases {
+        for split_filters in [false, true] {
+            let case = format!(
+                "route audience {registered:?}, binding audience {audience:?}, \
+                 split filters {split_filters}"
+            );
+            let call = sample_call(Some("tok"), true, true);
+            let mut ports = base_ports(true);
+            ports.route_audiences = registered
+                .clone()
+                .map(|aud| (call.route.clone(), aud))
+                .into_iter()
+                .collect();
+            let binding = ExchangeBinding {
+                audience: audience.clone(),
+                ..sample_binding()
+            };
+            let mut intent = CountingIntent::answering(Ok(()));
+            let mut exchange = CountingExchange::ok("audience-jwt");
+            let outcome = if split_filters {
+                let ExtAuthzOutcome::Allow { admitted, .. } =
+                    check_ext_authz::<Vec<u8>, _>(&call, &inbound_headers(), &mut ports)
+                else {
+                    panic!("{case}: expected ext_authz to allow the call");
+                };
+                process_ext_proc_request(
+                    &call,
+                    admitted,
+                    &inbound_headers(),
+                    &valid_stream_settings(),
+                    &binding,
+                    &mut ports,
+                    &mut intent,
+                    &mut exchange,
+                )
+            } else {
+                run_envoy_request_path(
+                    &call,
+                    &inbound_headers(),
+                    &valid_stream_settings(),
+                    &binding,
+                    &mut ports,
+                    &mut intent,
+                    &mut exchange,
+                )
+            };
+            match (outcome, refused) {
+                (
+                    ExtProcRequestOutcome::TokenExchangeFailed {
+                        response,
+                        mut exchange_refusal,
+                    },
+                    true,
+                ) => {
+                    assert_eq!((intent.calls, exchange.calls), (0, 0), "{case}");
+                    assert_eq!(response.refusal.reason, Reason::PolicyError, "{case}");
+                    assert_eq!(response.refusal.stage, Stage::Dispatch, "{case}");
+                    assert_eq!(response.http_status, 403, "{case}");
+                    assert_eq!(response.retry_after_secs, None, "{case}");
+                    assert_eq!(exchange_refusal.refusal(), &response.refusal, "{case}");
+                    assert_eq!(exchange_refusal.operation(), &operation, "{case}");
+                    assert_eq!(exchange_refusal.outcome(), Outcome::NotSent, "{case}");
+                    assert!(exchange_refusal.take_debt().is_some(), "{case}");
+                }
+                (ExtProcRequestOutcome::Forward(fwd), false) => {
+                    assert_eq!((intent.calls, exchange.calls), (1, 1), "{case}");
+                    assert_eq!(
+                        fwd.header_mutation.authorization(),
+                        Some("Bearer audience-jwt"),
+                        "{case}"
+                    );
+                    let (_reply, dispatched) = fwd.dispatch();
+                    let mut closed = dispatched.not_sent();
+                    assert!(closed.take_debt().is_some(), "{case}");
+                }
+                (other, refused) => panic!(
+                    "{case}: expected refused={refused}, got {other:?} after {} intent(s) and {} exchange(s)",
+                    intent.calls, exchange.calls
+                ),
+            }
         }
     }
 }

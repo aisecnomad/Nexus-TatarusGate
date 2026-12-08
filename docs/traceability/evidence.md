@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 503 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 504 named tests.
 
 ## By section
 
@@ -355,9 +355,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** After `Cleared::revocation` succeeds, `process_ext_proc_request` calls `TokenExchangePort` for the target backend audience and returns a `HeaderMutation` stripping inbound `authorization` and setting the short-lived exchanged `Bearer` credential (rejecting CRLF/control characters and redacting tokens in `Debug`). On Token Service failure it closes the operation as `NotSent` and returns `503 DependencyUnavailable` with `Retry-After`. Every request-path entry point takes a `DispatchIntentPort`, and the dispatch intent is recorded before every exchange (the replay harness counts one intent per exchange); a Receipt WAL that cannot record it means the Token Service is never asked (`503 RecordUnavailable`, or `403 PolicyError` on a malformed reply). A call the Engine resolved to an agent with `hops_left` zero is refused `403 HopBudgetExhausted`, and any `hops_left` above the platform ceiling `403 PolicyError`, before the intent or the exchange, by the Engine's target and not the adapter's. `ExchangedCredential` is not `Clone` (a `compile_fail` doctest) and has no equality.
+**Shows.** After `Cleared::revocation` succeeds, `process_ext_proc_request` calls `TokenExchangePort` for the target backend audience and returns a `HeaderMutation` stripping inbound `authorization` and setting the short-lived exchanged `Bearer` credential (rejecting CRLF/control characters and redacting tokens in `Debug`). On Token Service failure it closes the operation as `NotSent` and returns `503 DependencyUnavailable` with `Retry-After`. Every request-path entry point takes a `DispatchIntentPort`, and the dispatch intent is recorded before every exchange (the replay harness counts one intent per exchange); a Receipt WAL that cannot record it means the Token Service is never asked (`503 RecordUnavailable`, or `403 PolicyError` on a malformed reply). The `Ports` of every `ext_proc` entry point must also answer the Registry audience of the call's route (`RouteAudiencePort`): an `ExchangeBinding` whose audience is not that one (a binding for backend B on a call the Engine allowed to backend A), or a route with none, is refused `403 PolicyError` with zero intents and zero exchanges, through both `run_envoy_request_path` and `process_ext_proc_request`. A call the Engine resolved to an agent with `hops_left` zero is refused `403 HopBudgetExhausted`, and any `hops_left` above the platform ceiling `403 PolicyError`, before the intent or the exchange, by the Engine's target and not the adapter's. `ExchangedCredential` is not `Clone` (a `compile_fail` doctest) and has no equality.
 
-**Does not show.** Calling the production Token Service over mTLS and forwarding the mutated request through a live Envoy proxy to a backend fixture. The credential's audience is compared only with the adapter's `ExchangeBinding`, not with the Engine's decision, because `tatarus_pep::Target` carries no audience; and `hops_left` is the adapter's, because `TokenFacts` carries none (the Token Service spends the hop from the parent token itself). That the credential and the header values are wiped on drop is a property of their types (`Zeroizing`, a `Drop` that zeroizes) and is not observed by a test; copies the adapter makes for the gRPC reply are outside this crate.
+**Does not show.** Calling the production Token Service over mTLS and forwarding the mutated request through a live Envoy proxy to a backend fixture. The binding's audience is compared with the Registry audience the adapter's `RouteAudiencePort` gives the call's route, not with the Engine's decision, because `tatarus_pep::Target` carries no audience; a lookup that itself answers the wrong audience is not caught. `hops_left` is the adapter's and is not compared with the token, because `TokenFacts` carries no hop claim (the token exchange spends the hop from the verified parent token itself). That the credential and the header values are wiped on drop is a property of their types (`Zeroizing`, a `Drop` that zeroizes) and is not observed by a test; copies the adapter makes for the gRPC reply are outside this crate.
 
 Tests:
 - `tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios`
@@ -365,6 +365,7 @@ Tests:
 - `tatarus-envoy::differential_replay::gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failure`
 - `tatarus-envoy::differential_replay::each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent`
 - `tatarus-envoy::differential_replay::a_hop_budget_the_engine_target_cannot_spend_is_refused_before_the_intent`
+- `tatarus-envoy::differential_replay::a_binding_for_another_backend_is_refused_before_the_intent_and_the_exchange`
 - `tatarus-envoy::lib::headers::tests::credential_rejects_crlf_and_redacts_in_debug`
 - `tatarus-envoy::property_invariants::credential_rejects_control_or_whitespace_and_never_leaks_in_debug`
 

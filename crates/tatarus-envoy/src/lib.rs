@@ -37,8 +37,10 @@
 //!    `CCA-011`).** Every request-path entry point takes the
 //!    [`DispatchIntentPort`] and the [`InboundHeaderNames`], so the Receipt
 //!    WAL intent is always recorded before the token exchange (`INV-03`) and
-//!    the inbound prefixes and underscore spellings are always stripped. A
-//!    hop budget the Engine-resolved target cannot spend is refused before
+//!    the inbound prefixes and underscore spellings are always stripped. The
+//!    `Ports` object must also be a [`RouteAudiencePort`], and a binding
+//!    whose audience is not the Registry's for the call's route, or a hop
+//!    budget the Engine-resolved target cannot spend, is refused before
 //!    either. The exchanged credential is not `Clone` and is wiped from
 //!    memory when dropped.
 //!
@@ -78,6 +80,6 @@ pub use headers::{
 pub use server::{
     DispatchIntentPort, DispatchIntentRequest, EnvoyForward, EnvoyImmediateResponse,
     ExchangeBinding, ExtAuthzOutcome, ExtProcRequestOutcome, ExtProcResponseOutcome,
-    TokenExchangePort, TokenExchangeRefusal, TokenExchangeRequest, check_ext_authz,
-    process_ext_proc_request, process_ext_proc_response, run_envoy_request_path,
+    RouteAudiencePort, TokenExchangePort, TokenExchangeRefusal, TokenExchangeRequest,
+    check_ext_authz, process_ext_proc_request, process_ext_proc_response, run_envoy_request_path,
 };
