@@ -11,9 +11,9 @@ use std::time::Duration;
 use tatarus_core::{BackendName, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_vault::{
     CallHandleProof, CallerRole, CredentialKind, CredentialReleaseRequest, DelegationTokenProof,
-    ExternalVaultKind, InMemoryExternalVault, MAX_REF_LEN, MAX_TRACKED_CALL_HANDLES,
-    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason,
-    VaultError, VaultSecretRef, compute_call_approval_digest,
+    ExternalVaultKind, InMemoryExternalVault, MAX_REF_LEN, MAX_TRACKED_PER_TENANT, ReleaseOutcome,
+    ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason, VaultError,
+    VaultSecretRef, compute_call_approval_digest,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -311,7 +311,7 @@ fn malformed_token_identifiers_are_denied_before_the_vault_is_contacted() {
 }
 
 #[test]
-fn a_full_tracker_fails_closed_for_tokens_and_never_evicts_a_consumed_token() {
+fn a_full_tenant_share_fails_closed_for_tokens_and_never_evicts_a_consumed_token() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
     let mut broker = VaultBroker::default();
@@ -321,7 +321,7 @@ fn a_full_tracker_fails_closed_for_tokens_and_never_evicts_a_consumed_token() {
     let t1 = token("t1", expires_at, Some(h));
     let out = release(&mut broker, &mut vault, &sref, &t1, Some(h), None);
     assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
-    for i in 1..MAX_TRACKED_CALL_HANDLES {
+    for i in 1..MAX_TRACKED_PER_TENANT {
         let filler = token(&format!("filler-{i}"), expires_at, Some(h));
         let out = release(&mut broker, &mut vault, &sref, &filler, Some(h), None);
         assert!(matches!(out, ReleaseOutcome::Released { .. }), "filler {i}");
@@ -331,10 +331,10 @@ fn a_full_tracker_fails_closed_for_tokens_and_never_evicts_a_consumed_token() {
     let fresh = token("fresh", expires_at, Some(h));
     let out = release(&mut broker, &mut vault, &sref, &fresh, Some(h), None);
     let ReleaseOutcome::Outage(o) = out else {
-        panic!("expected fail-closed 503 for a full tracker, got {out:?}");
+        panic!("expected fail-closed 503 for a full tenant share, got {out:?}");
     };
     assert_eq!(o.http_status, 503);
-    assert_eq!(o.detail, VaultError::CallHandleTrackerFull);
+    assert_eq!(o.detail, VaultError::TenantTrackerShareFull);
     assert_eq!(vault.fetch_count, fetches);
 
     let out = release(&mut broker, &mut vault, &sref, &t1, Some(h), None);
@@ -348,4 +348,105 @@ fn a_full_tracker_fails_closed_for_tokens_and_never_evicts_a_consumed_token() {
         ),
         "{out:?}"
     );
+}
+
+#[test]
+fn a_pin_refuses_another_action_even_when_the_proof_was_approved_for_it() {
+    // The proof's digest equals the H recomputed for action B, so only the pin
+    // (derived from action A) can refuse it.
+    let sref = secret_ref();
+    let (a, b) = (action(0xA1), action(0xB2));
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = VaultBroker::default().with_approval_hasher(deterministic_digest);
+    broker.bind_route_approval_action_with(backend(), &sref, &a, deterministic_digest);
+    let proof = token(
+        "jti_b",
+        T0.plus(Duration::from_secs(60)),
+        Some(approval_for(&sref, &b)),
+    );
+    assert_digest_denied(&release(
+        &mut broker,
+        &mut vault,
+        &sref,
+        &proof,
+        None,
+        Some(b),
+    ));
+    assert_eq!(vault.fetch_count, 0);
+}
+
+#[test]
+fn a_caller_echo_can_only_tighten_the_recomputed_digest() {
+    // The proof was approved for action B and the call is action B, but the
+    // caller's echo names action A's digest: the release is refused.
+    let sref = secret_ref();
+    let (a, b) = (action(0xA1), action(0xB2));
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = require_only_broker(&sref);
+    let proof = token(
+        "jti_b",
+        T0.plus(Duration::from_secs(60)),
+        Some(approval_for(&sref, &b)),
+    );
+    let echo = Some(approval_for(&sref, &a));
+    assert_digest_denied(&release(
+        &mut broker,
+        &mut vault,
+        &sref,
+        &proof,
+        echo,
+        Some(b),
+    ));
+    assert_eq!(vault.fetch_count, 0);
+    // Without the conflicting echo the same proof releases for action B.
+    let out = release(&mut broker, &mut vault, &sref, &proof, None, Some(b));
+    assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
+}
+
+#[test]
+fn an_approval_bound_token_is_single_use_even_on_a_route_without_approval() {
+    // A token that carries H stands for one approved action wherever it is
+    // presented, so a route that ignores the digest still spends it.
+    let sref = secret_ref();
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = VaultBroker::default();
+    let h = approval_for(&sref, &action(1));
+    let proof = token("jti_bound", T0.plus(Duration::from_secs(60)), Some(h));
+    let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
+    assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
+    let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
+    assert!(
+        matches!(
+            out,
+            ReleaseOutcome::Denied {
+                http_status: 401,
+                detail: VaultDenyReason::ConsumedDelegationToken,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_reusable_token_with_a_malformed_identifier_is_refused() {
+    let sref = secret_ref();
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = VaultBroker::default();
+    for id in [String::new(), "x".repeat(MAX_REF_LEN + 1)] {
+        let proof = token(&id, T0.plus(Duration::from_secs(60)), None);
+        let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
+        assert!(
+            matches!(
+                out,
+                ReleaseOutcome::Denied {
+                    http_status: 403,
+                    detail: VaultDenyReason::MalformedProof,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    }
+    assert_eq!(vault.fetch_count, 0);
 }

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use tatarus_core::limits::{delegation::TOKEN_MAX_TTL, freshness::MAX_CLOCK_SKEW};
 use tatarus_core::{BackendName, Reason, Sha256Digest, UnixMillis};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -43,6 +44,19 @@ pub const MAX_MODEL_LEASES: usize = 4_096;
 /// `503` until an entry expires (`CCA-005`, `CCA-015`). The tracker is
 /// per-process; persistence across restarts and replicas is a `TG-AUD-019` limit.
 pub const MAX_TRACKED_CALL_HANDLES: usize = 16_384;
+
+/// Maximum number of tracked single-use proofs that belong to one tenant: half
+/// of [`MAX_TRACKED_CALL_HANDLES`], so that one tenant's redemptions cannot fill
+/// the tracker every tenant's redemptions share. A tenant at its share gets the
+/// same retryable `503` as a full tracker (`CCA-015`).
+pub const MAX_TRACKED_PER_TENANT: usize = MAX_TRACKED_CALL_HANDLES / 2;
+
+/// Longest remaining life a single-use proof may claim when it is redeemed: the
+/// mint bound of every token the Token Service issues ([`TOKEN_MAX_TTL`], 60 s)
+/// plus the cluster's clock-skew allowance. The tracker holds a redeemed proof
+/// until it expires, so a proof claiming a longer life would hold a tracker
+/// entry that long; it is refused instead (`CCA-015`).
+pub const MAX_SINGLE_USE_PROOF_LIFETIME: Duration = TOKEN_MAX_TTL.saturating_add(MAX_CLOCK_SKEW);
 
 /// Whether the governed egress route targets a tool backend or an LLM provider
 /// (`DEP-121`, `DEP-122`).
@@ -150,6 +164,11 @@ pub enum VaultError {
     /// `TG-AUD-019`). Fails closed; retry after an entry expires.
     #[error("consumed single-use proof tracker is full")]
     CallHandleTrackerFull,
+    /// The proof's tenant already holds [`MAX_TRACKED_PER_TENANT`] live entries in
+    /// the single-use proof tracker. Fails closed; retry after an entry expires
+    /// (`CCA-015`).
+    #[error("tenant's share of the consumed single-use proof tracker is full")]
+    TenantTrackerShareFull,
 }
 
 /// Pluggable port for external vault adapters (HashiCorp Vault, AWS Secrets
@@ -197,6 +216,10 @@ pub enum VaultDenyReason {
     MalformedProof,
     /// Approval-bound delegation token was already redeemed (`CCA-005`).
     ConsumedDelegationToken,
+    /// A single-use proof claims a remaining life longer than
+    /// [`MAX_SINGLE_USE_PROOF_LIFETIME`], which no proof the Token Service mints
+    /// has (`CCA-015`).
+    ProofOutlivesMintBound,
 }
 
 /// Structured HTTP 503 outage returned when the vault is down/late and no
@@ -277,6 +300,17 @@ fn single_use_entry(proof: &ReleaseProof) -> Option<(SingleUseKey, UnixMillis)> 
     }
 }
 
+/// Gives one tracker entry back to `tenant`'s share, forgetting a tenant that
+/// holds none.
+fn release_tenant_entry(per_tenant: &mut BTreeMap<String, usize>, tenant: &str) {
+    if let Some(held) = per_tenant.get_mut(tenant) {
+        *held = held.saturating_sub(1);
+        if *held == 0 {
+            per_tenant.remove(tenant);
+        }
+    }
+}
+
 struct ModelLeaseEntry {
     issued_at: UnixMillis,
     credential: EgressCredential,
@@ -310,6 +344,12 @@ pub struct VaultBroker {
     approval_required_routes: BTreeSet<(BackendName, SecretBindingKey)>,
     route_approval_digests: BTreeMap<(BackendName, SecretBindingKey), Sha256Digest>,
     consumed_single_use: BTreeMap<SingleUseKey, UnixMillis>,
+    tracked_per_tenant: BTreeMap<String, usize>,
+    /// The latest `now` of any release that reached the single-use tracker. The
+    /// tracker reads time through it, so a caller whose clock reads earlier than
+    /// a previous call's cannot bring back an evicted proof, and an entry is
+    /// evicted only once this clock has passed its expiry (`CCA-015`).
+    tracker_clock: UnixMillis,
     approval_hasher: Option<ApprovalHasher>,
 }
 
@@ -332,6 +372,8 @@ impl VaultBroker {
             approval_required_routes: BTreeSet::new(),
             route_approval_digests: BTreeMap::new(),
             consumed_single_use: BTreeMap::new(),
+            tracked_per_tenant: BTreeMap::new(),
+            tracker_clock: UnixMillis::EPOCH,
             approval_hasher: None,
         }
     }
@@ -479,17 +521,39 @@ impl VaultBroker {
                 detail: VaultDenyReason::ExpiredProof,
             };
         }
-        let single_use = single_use_entry(proof);
-        if let Some(((_, _, id), _)) = &single_use
-            && (id.is_empty() || id.len() > MAX_REF_LEN)
-        {
+        let proof_id = match proof {
+            ReleaseProof::CallHandle(handle) => handle.handle_id.as_str(),
+            ReleaseProof::DelegationToken(token) => token.token_id.as_str(),
+        };
+        if proof_id.is_empty() || proof_id.len() > MAX_REF_LEN {
             return ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyError,
                 detail: VaultDenyReason::MalformedProof,
             };
         }
-        self.evict_expired_single_use(now);
+        let single_use = single_use_entry(proof);
+        // The tracker's time never runs backwards: an entry evicted at a later
+        // `now` must not be redeemable again at an earlier one (`CCA-015`).
+        self.tracker_clock = UnixMillis(self.tracker_clock.0.max(now.0));
+        let tracker_now = self.tracker_clock;
+        if let Some((_, expires_at)) = &single_use {
+            if tracker_now.0 >= expires_at.0 {
+                return ReleaseOutcome::Denied {
+                    http_status: 401,
+                    reason: Reason::InvalidToken,
+                    detail: VaultDenyReason::ExpiredProof,
+                };
+            }
+            if expires_at.0 > tracker_now.plus(MAX_SINGLE_USE_PROOF_LIFETIME).0 {
+                return ReleaseOutcome::Denied {
+                    http_status: 401,
+                    reason: Reason::InvalidToken,
+                    detail: VaultDenyReason::ProofOutlivesMintBound,
+                };
+            }
+        }
+        self.evict_expired_single_use(tracker_now);
         if let Some((key, _)) = &single_use {
             let handle_flagged = matches!(
                 proof,
@@ -499,7 +563,7 @@ impl VaultBroker {
                 || self
                     .consumed_single_use
                     .get(key)
-                    .is_some_and(|exp| exp.0 > now.0)
+                    .is_some_and(|exp| exp.0 > tracker_now.0)
             {
                 return ReleaseOutcome::Denied {
                     http_status: 401,
@@ -610,16 +674,17 @@ impl VaultBroker {
             };
         }
 
-        // 3d. A new single-use proof cannot be tracked once the tracker is full of
-        //     live entries: fail closed rather than forget a redeemed proof (`CCA-015`).
+        // 3d. A new single-use proof cannot be tracked once the tracker, or its
+        //     tenant's share of it, is full of live entries: fail closed rather
+        //     than forget a redeemed proof (`CCA-015`).
         if let Some((key, _)) = &single_use
-            && self.single_use_tracker_is_full_for(key)
+            && let Some(full) = self.single_use_tracker_refusal_for(key)
         {
             return ReleaseOutcome::Outage(VaultOutage {
                 http_status: 503,
                 retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
                 reason: Reason::DependencyUnavailable,
-                detail: VaultError::CallHandleTrackerFull,
+                detail: full,
             });
         }
 
@@ -650,7 +715,7 @@ impl VaultBroker {
 
         match live_res {
             Ok(cred) => {
-                self.record_consumed_proof(single_use, now);
+                self.record_consumed_proof(single_use, tracker_now);
                 // Only model routes record a single 60-second outage lease (`DEP-122`).
                 if request.route_kind == RouteKind::ModelProvider {
                     let max_lease_end = now.plus(MODEL_ROUTE_OUTAGE_LEASE);
@@ -699,7 +764,7 @@ impl VaultBroker {
                         }
                     });
                     if let Some(cred) = lease_hit {
-                        self.record_consumed_proof(single_use, now);
+                        self.record_consumed_proof(single_use, tracker_now);
                         return ReleaseOutcome::Released {
                             credential: cred,
                             served_from_model_lease: true,
@@ -719,19 +784,39 @@ impl VaultBroker {
         }
     }
 
+    /// Drops the entries that expired by `now`, the tracker's own clock, and
+    /// gives each one back to its tenant's share.
     fn evict_expired_single_use(&mut self, now: UnixMillis) {
-        self.consumed_single_use.retain(|_, exp| exp.0 > now.0);
+        let per_tenant = &mut self.tracked_per_tenant;
+        self.consumed_single_use.retain(|(_, tenant, _), exp| {
+            let live = exp.0 > now.0;
+            if !live {
+                release_tenant_entry(per_tenant, tenant);
+            }
+            live
+        });
     }
 
-    /// Whether recording `key` would exceed [`MAX_TRACKED_CALL_HANDLES`].
-    /// Callers must have run [`Self::evict_expired_single_use`] first.
-    fn single_use_tracker_is_full_for(&self, key: &SingleUseKey) -> bool {
-        self.consumed_single_use.len() >= MAX_TRACKED_CALL_HANDLES
-            && !self.consumed_single_use.contains_key(key)
+    /// Why recording `key` would be refused: the tracker holds
+    /// [`MAX_TRACKED_CALL_HANDLES`] entries, or the key's tenant holds
+    /// [`MAX_TRACKED_PER_TENANT`]. Callers must have run
+    /// [`Self::evict_expired_single_use`] first.
+    fn single_use_tracker_refusal_for(&self, key: &SingleUseKey) -> Option<VaultError> {
+        if self.consumed_single_use.contains_key(key) {
+            return None;
+        }
+        if self.consumed_single_use.len() >= MAX_TRACKED_CALL_HANDLES {
+            return Some(VaultError::CallHandleTrackerFull);
+        }
+        let (_, tenant, _) = key;
+        if self.tracked_per_tenant.get(tenant).copied().unwrap_or(0) >= MAX_TRACKED_PER_TENANT {
+            return Some(VaultError::TenantTrackerShareFull);
+        }
+        None
     }
 
     /// Records a redeemed single-use proof. Never evicts a live entry: capacity
-    /// is guaranteed by [`Self::single_use_tracker_is_full_for`], checked before
+    /// is guaranteed by [`Self::single_use_tracker_refusal_for`], checked before
     /// the credential was released (`CCA-005`, `CCA-015`).
     fn record_consumed_proof(
         &mut self,
@@ -740,7 +825,11 @@ impl VaultBroker {
     ) {
         if let Some((key, expires_at)) = single_use {
             self.evict_expired_single_use(now);
-            self.consumed_single_use.insert(key, expires_at);
+            let tenant = key.1.clone();
+            if self.consumed_single_use.insert(key, expires_at).is_none() {
+                let held = self.tracked_per_tenant.entry(tenant).or_insert(0);
+                *held = held.saturating_add(1);
+            }
         }
     }
 
