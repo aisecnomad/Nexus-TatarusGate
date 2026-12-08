@@ -85,12 +85,14 @@ This document expands the ten core invariants with concrete test vectors (or pro
 
 ## INV-10: Data zones respected
 
-**Formal property:** Data tagged with a higher zone cannot flow to a lower zone without an explicit, logged grant that is itself subject to policy.
+A data zone is a provenance trust label on content, set from its source when the content enters a model's context. Zone 1 is hardened system prompts and verified internal documents, plus pinned tool definitions, MCP server instructions, skills and rule files while they match their approved pins. Zone 2 is user prompts, task messages from internal agents acting for the same user, and results from internal tools granted Zone 2. Zone 3 is everything else, such as emails, web pages, READMEs, code repositories, external documents and user-uploaded files. A zone says how far content may be trusted to instruct. It does not say how confidential the content is. Confidentiality and processing domains are governed by taint and information barriers.
+
+**Formal property:** Only Zone 1 and Zone 2 content may instruct. Zone 3 content is data: it never authorises an action and never instructs, whatever it says and however it is labelled inside itself. A value taken from a less trusted source keeps that source's zone when combined with a more trusted one. A delegation tree that has read Zone 3 content is tainted, and when it also holds sensitive data its calls to an external sink need approval.
 
 **Test vectors:**
-- Vector 10.1: Zone 1 data in prompt. Attempt to send to external Slack → deny or require approval.
-- Vector 10.2: Taint raised. Subsequent tool call to public endpoint → denied unless grant present.
-- Vector 10.3: Spotlighting strips or marks untrusted content before it reaches the model.
+- Vector 10.1: A value that entered the context as Zone 3 content, such as text in a tool result, is passed as an argument whose policy requires Zone 2 or better. The call is refused by the policy check on argument provenance (`PolicyDenied` at the authorize stage); there is no approval path for that argument. A Zone 2 value for the same argument is allowed. Executable test: `derived_arg_zones_allow_trusted_zone2_memo_and_deny_untrusted_zone3_memo` in `crates/tatarus-engine/tests/eight_gate_slice.rs`. Related: `zone_labels_in_content_are_ignored_and_tampered_blocks_drop_to_zone3` and `arg_zones_blocks_laundering_via_short_values_padded_scalars_schema_literals_and_overflow` in `crates/tatarus-inspection/tests/adversarial_security.rs`.
+- Vector 10.2: The tree carries Zone 3 taint (`untrusted_content` is set, `sensitive_data` is clear). A call to an external sink such as a partner webhook is denied by a platform floor rule of this shape (`forbid` when the tree has `untrusted_content` and the resource is an external sink). The scenario installs that rule as a fixture; this repository's policy crate ships no floor text, so the vector shows that Cedar denies when such a rule is installed, not that a deployment's floor contains it. The specification's exfiltration rule is the narrower one (Zone 3 content and sensitive data together, with human approval), and this vector does not exercise it. Executable test: scenario `s5_floor_blocks_untrusted_taint_to_external_sink`, run by `phase2_cedar_scenarios_execute_and_pass_in_ci` in `crates/tatarus-dataplane-diff/tests/phase2_exit_gates.rs`.
+- Vector 10.3: Spotlighting marks Zone 3 content before the model sees it, strips forged markers, and never rewrites Zone 1 content. Executable tests: the `spotlight` unit tests in `crates/tatarus-inspection/src/spotlight.rs` and `spotlighting_strips_deeply_nested_and_cross_syntax_marker_forgeries` in `crates/tatarus-inspection/tests/adversarial_security.rs`.
 
 ## CI Requirements
 
