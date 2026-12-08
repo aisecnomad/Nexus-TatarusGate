@@ -20,6 +20,14 @@ pub enum AdvisorVerdict {
         rule_id: RuleId,
     },
     /// Advisor restricts an otherwise-permitted call to `RequireApproval`.
+    ///
+    /// A verified approval for `rule_id` satisfies this hold on re-evaluation (`POL-049`):
+    /// the Engine matches approvals by rule id alone and does not compare `approvers` or
+    /// `approver_count` with what the approval was verified against. So an advisor must
+    /// return the same approver requirement for a given `rule_id` every time. An advisor
+    /// that tightens its answer for the same rule id (for example `self` at hold time and
+    /// a group of two on re-evaluation) is satisfied by the weaker approval; it must use
+    /// a new rule id for the stricter requirement instead.
     RestrictHold {
         /// Rule identifier requiring human approval.
         rule_id: RuleId,

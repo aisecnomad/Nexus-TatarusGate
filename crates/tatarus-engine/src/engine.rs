@@ -483,6 +483,30 @@ impl DecisionEngine {
             };
         };
 
+        // An `OperationId` names one live reservation: reusing it would overwrite the open
+        // operation's mapping and orphan its reservation in the ledger (`CCA-044`). The
+        // request is refused here, as input validation and before Cedar or the advisor is
+        // asked, because no policy answer could make it admissible: a hold would come back
+        // to this same check once approved.
+        if self.open_operations.contains_key(&req.operation_id) {
+            let refusal =
+                Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(req.trace_id.clone());
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: None,
+                    policy_eval_micros: 0,
+                },
+            };
+        }
+
         let decision_input = DecisionInput {
             principal: req.principal.clone(),
             action: req.action,
@@ -655,27 +679,6 @@ impl DecisionEngine {
         };
         let input_digest = permit.input_digest();
 
-        // An `OperationId` names one live reservation: reusing it would overwrite the open
-        // operation's mapping and orphan its reservation in the ledger (`CCA-044`).
-        if self.open_operations.contains_key(&req.operation_id) {
-            let refusal =
-                Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(req.trace_id.clone());
-            return EvaluationOutput {
-                decision: EngineDecision::Deny {
-                    refusal,
-                    policy_denial: None,
-                },
-                record: EngineDecisionRecord {
-                    tenant_id: req.tenant_id.to_owned(),
-                    action_classes,
-                    effect,
-                    outcome: RecordedOutcome::Deny,
-                    input_digest: Some(input_digest),
-                    policy_eval_micros,
-                },
-            };
-        }
-
         // 4. Gate 5c: Identity-keyed multi-tenant budget & tree call cap (`RMP-053`, `LIFE-199`, `DEP-246`).
         let bkey = BudgetKey {
             tenant_id: req.tenant_id.to_owned(),
@@ -779,12 +782,23 @@ impl DecisionEngine {
 
     /// Closes an allowed operation by [`OperationId`] and PEP [`Outcome`] (`AG-AUD-013`).
     ///
-    /// Releases the Engine's internal budget reservation on [`Outcome::NotSent`] (e.g.,
-    /// Gate 7 revocation or token-exchange failure after an Engine `Allow`) without
-    /// requiring the adapter to stash side-channel reservation handles. A committed or
-    /// unknown outcome without usage settles the reserved estimate (fail closed). When
-    /// the ledger refuses the settlement (zero units on a non-zero reservation) the
+    /// What each outcome does to the Engine's budget reservation, without the adapter
+    /// keeping side-channel reservation handles:
+    ///
+    /// - [`Outcome::NotSent`] (for example Gate 7 revocation or a failed token exchange
+    ///   after an Engine `Allow`) and [`Outcome::Rejected`] release it.
+    /// - [`Outcome::Committed`] settles it at `actual_units`, or at the reserved estimate
+    ///   when no usage is known (fail closed: the call happened, so it is charged).
+    /// - [`Outcome::Unknown`] with `actual_units` settles it at those units.
+    /// - [`Outcome::Unknown`] without usage changes nothing. The request was sent and no
+    ///   answer came, so the reservation stays live and keeps holding its units against
+    ///   the budget (the ledger never expires a reservation) until the adapter closes the
+    ///   operation again with the outcome it learns. The return value then says whether
+    ///   the operation is still open.
+    ///
+    /// When the ledger refuses a settlement (zero units on a non-zero reservation) the
     /// reservation is still live, so the operation stays open and can be closed again.
+    /// Returns `false` for an operation that is not open.
     pub fn close_operation(
         &mut self,
         operation: &OperationId,
@@ -806,7 +820,11 @@ impl DecisionEngine {
                 self.budgets.settle(reservation, units)
             }
         };
-        self.forget_dead_operations(reservation);
+        // The key is known here, so the mapping goes by key once the ledger no longer
+        // holds the reservation; a refused settlement leaves both in place.
+        if self.budgets.reserved_units(reservation).is_none() {
+            self.open_operations.remove(operation);
+        }
         ok
     }
 
