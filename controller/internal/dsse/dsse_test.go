@@ -8,6 +8,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/ed25519util"
 )
 
 // sign is test-only: production Go code never signs.
@@ -136,7 +138,7 @@ func TestVerifyRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
 	forgedSig[0] = 0x01
 	encodedSig := base64.StdEncoding.EncodeToString(forgedSig[:])
 
-	for i, base := range smallOrderEd25519 {
+	for i, base := range ed25519util.SmallOrderPoints() {
 		for _, signBit := range []byte{0x00, 0x80} {
 			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
 			copy(pub, base[:])
@@ -169,7 +171,8 @@ func TestVerifyRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
 	for _, low := range offsets {
 		for _, signBit := range []byte{0x00, 0x80} {
 			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
-			copy(pub, ed25519FieldPrime[:])
+			fp := ed25519util.FieldPrime()
+			copy(pub, fp[:])
 			pub[0] = low
 			pub[31] |= signBit
 
@@ -191,10 +194,11 @@ func TestVerifyRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
 
 	// Verify p - 2 is canonical when not small-order.
 	var below [ed25519.PublicKeySize]byte
-	copy(below[:], ed25519FieldPrime[:])
+	fp2 := ed25519util.FieldPrime()
+	copy(below[:], fp2[:])
 	below[0] = 0xeb
-	if !isCanonicalEd25519(below) {
-		t.Fatal("p - 2 should satisfy isCanonicalEd25519")
+	if !ed25519util.IsCanonical(below) {
+		t.Fatal("p - 2 should satisfy IsCanonical")
 	}
 
 	// Ensure a valid canonical key works across Verify and VerifyWithPayloadType.
