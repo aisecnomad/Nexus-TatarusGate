@@ -12,7 +12,9 @@ use tatarus_core::{BackendName, Reason, Sha256Digest, UnixMillis};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-use crate::auth::{CallerRole, ReleaseProof, VaultSecretRef, compute_call_approval_digest};
+use crate::auth::{
+    CallerRole, MAX_REF_LEN, ReleaseProof, VaultSecretRef, compute_call_approval_digest,
+};
 use crate::credential::{
     CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,
     MAX_SHORT_LIVED_CREDENTIAL_TTL,
@@ -34,6 +36,10 @@ pub const DEFAULT_VAULT_RETRY_AFTER_SECS: u32 = 5;
 pub const MAX_MODEL_LEASES: usize = 4_096;
 
 /// Maximum number of redeemed single-use call handles tracked in memory (`NTG-SWARM-002`).
+///
+/// A live entry is never evicted to make room: once this many unexpired
+/// handles are tracked, redemptions of new handles fail closed with a retryable
+/// `503` until an entry expires (`CCA-015`).
 pub const MAX_TRACKED_CALL_HANDLES: usize = 16_384;
 
 /// Whether the governed egress route targets a tool backend or an LLM provider
@@ -118,6 +124,12 @@ pub enum VaultError {
     /// External vault returned a forbidden, malformed, expired or over-long credential (`ARCH-177`).
     #[error("external vault returned non-compliant credential: {0}")]
     NonCompliantCredential(#[from] CredentialError),
+    /// The single-use call-handle tracker holds its maximum number of live
+    /// entries, so a new handle cannot be redeemed without forgetting one that
+    /// is still valid (`NTG-SWARM-002`, `TG-AUD-019`). Fails closed; retry after
+    /// an entry expires.
+    #[error("consumed call-handle tracker is full")]
+    CallHandleTrackerFull,
 }
 
 /// Pluggable port for external vault adapters (HashiCorp Vault, AWS Secrets
@@ -159,6 +171,9 @@ pub enum VaultDenyReason {
     MissingOrMismatchedApprovalDigest,
     /// Route declared `requires_brokered_credential` without naming a `VaultSecretRef`.
     MissingSecretRef,
+    /// Presented proof is structurally invalid, e.g. a call-handle identifier
+    /// that is empty or longer than [`MAX_REF_LEN`] (`CCA-015`).
+    MalformedProof,
 }
 
 /// Structured HTTP 503 outage returned when the vault is down/late and no
@@ -392,6 +407,15 @@ impl VaultBroker {
                 detail: VaultDenyReason::ExpiredProof,
             };
         }
+        if let ReleaseProof::CallHandle(handle) = proof
+            && (handle.handle_id.is_empty() || handle.handle_id.len() > MAX_REF_LEN)
+        {
+            return ReleaseOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyError,
+                detail: VaultDenyReason::MalformedProof,
+            };
+        }
         self.evict_expired_call_handles(now);
         if let ReleaseProof::CallHandle(handle) = proof
             && (handle.already_consumed
@@ -489,6 +513,19 @@ impl VaultBroker {
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
             };
+        }
+
+        // 3d. A new call handle cannot be tracked once the tracker is full of live
+        //     entries: fail closed rather than forget a redeemed handle (`CCA-015`).
+        if let ReleaseProof::CallHandle(handle) = proof
+            && self.call_handle_tracker_is_full_for(handle)
+        {
+            return ReleaseOutcome::Outage(VaultOutage {
+                http_status: 503,
+                retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
+                reason: Reason::DependencyUnavailable,
+                detail: VaultError::CallHandleTrackerFull,
+            });
         }
 
         // 4. Call external vault with strict 250 ms monotonic deadline (`DEP-120`, `TG-AUD-057`).
@@ -595,24 +632,28 @@ impl VaultBroker {
         self.consumed_call_handles.retain(|_, exp| exp.0 > now.0);
     }
 
+    /// Whether recording `handle` would exceed [`MAX_TRACKED_CALL_HANDLES`].
+    /// Callers must have run [`Self::evict_expired_call_handles`] first.
+    fn call_handle_tracker_is_full_for(&self, handle: &crate::auth::CallHandleProof) -> bool {
+        self.consumed_call_handles.len() >= MAX_TRACKED_CALL_HANDLES
+            && !self
+                .consumed_call_handles
+                .contains_key(&(handle.tenant_id.clone(), handle.handle_id.clone()))
+    }
+
+    /// Records a redeemed handle. Never evicts a live entry: capacity is
+    /// guaranteed by [`Self::call_handle_tracker_is_full_for`], checked before
+    /// the credential was released (`CCA-015`).
     fn record_consumed_call_handle(
         &mut self,
         handle: &crate::auth::CallHandleProof,
         now: UnixMillis,
     ) {
         self.evict_expired_call_handles(now);
-        let key = (handle.tenant_id.clone(), handle.handle_id.clone());
-        if self.consumed_call_handles.len() >= MAX_TRACKED_CALL_HANDLES
-            && !self.consumed_call_handles.contains_key(&key)
-            && let Some(oldest) = self
-                .consumed_call_handles
-                .iter()
-                .min_by_key(|(_, exp)| **exp)
-                .map(|(k, _)| k.clone())
-        {
-            self.consumed_call_handles.remove(&oldest);
-        }
-        self.consumed_call_handles.insert(key, handle.expires_at);
+        self.consumed_call_handles.insert(
+            (handle.tenant_id.clone(), handle.handle_id.clone()),
+            handle.expires_at,
+        );
     }
 
     fn store_model_lease(&mut self, key: VaultSecretRef, entry: ModelLeaseEntry) {
