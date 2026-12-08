@@ -43,6 +43,8 @@ pub use crate::b64::{
 use crate::rsa::RsaPublicKey;
 use crate::sig::{PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer};
 
+const MAX_HEADER_PARAMS: usize = 32;
+
 /// Why a compact JWS could not be made, was malformed or did not verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum JwsError {
@@ -338,10 +340,6 @@ fn require_pinned_header<'a>(
         _ => Err(JwsError::AlgMismatch),
     }
 }
-
-/// JWS headers carry a handful of members; this cap refuses adversarial
-/// headers that pack thousands of unique keys to burn memory and CPU.
-const MAX_HEADER_PARAMS: usize = 32;
 
 /// What this module reads from a header: the `alg`, whether `crit` is present,
 /// and whether RFC 7797 `b64: false` (unencoded payload) is requested. Any
@@ -648,6 +646,8 @@ mod tests {
         );
     }
 
+    /// `B8-001`: headers carry a handful of members; the cap of `MAX_HEADER_PARAMS`
+    /// refuses one that packs unique keys to burn memory and CPU before any is read.
     #[test]
     fn a_header_with_too_many_parameters_is_refused() {
         let key = es256();
