@@ -262,21 +262,40 @@ fn durable_nonce_consumption() {
         lab.check(&proof, &lab.request(), &db),
         Err(ProofError::Replay(ReplayError::AlreadyUsed))
     );
+    // A collector 60 s fast collects up to the database clock only: the proof is still live,
+    // so its row stays and the replay stays refused as a duplicate.
     let expiry = now.plus(Duration::from_secs(60)).as_millis();
     assert_eq!(
         db.must_sql(&format!(
             "SET ROLE proof_collector; SELECT tatarus_proof.collect({expiry});"
         )),
-        "1"
+        "0"
     );
-    // During a clock rollback the removed proof still cannot be consumed.
     assert_eq!(
         lab.check(&proof, &lab.request(), &db),
-        Err(ProofError::Replay(ReplayError::Unavailable))
+        Err(ProofError::Replay(ReplayError::AlreadyUsed))
     );
     assert_eq!(
         db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;"),
-        "0"
+        "1"
+    );
+    // Once a nonce has expired on the database clock, collection removes it and a clock
+    // rollback cannot make its proof usable again.
+    let short = "'33333333-3333-4333-8333-333333333333'::uuid";
+    let short_expiry = db.must_sql(&format!("SELECT {DB_NOW_MS} + 1500;"));
+    assert_eq!(stdout(&consume_as_writer(&db, short, &short_expiry)), "t");
+    db.must_sql("SELECT pg_sleep(2);");
+    assert_eq!(stdout(&collect_as_collector(&db, DB_NOW_MS)), "1");
+    let rolled_back = consume_as_writer(&db, short, &short_expiry);
+    assert!(!rolled_back.status.success());
+    assert!(
+        stderr(&rolled_back).contains("proof precedes the collection watermark"),
+        "{}",
+        stderr(&rolled_back)
+    );
+    assert_eq!(
+        db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;"),
+        "1"
     );
     let fresh = now.plus(Duration::from_secs(1));
     lab.clock.set(fresh);
@@ -368,4 +387,221 @@ fn caller_expiry_cannot_steer_the_collection_cutoff() {
         String::from_utf8_lossy(&admitted.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&admitted.stdout).trim(), "t");
+}
+
+/// The database clock in Unix milliseconds, as an SQL expression.
+const DB_NOW_MS: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+
+fn consume_as_writer(db: &Database, nonce: &str, expiry: &str) -> Output {
+    db.sql(
+        &format!(
+            "SET ROLE proof_writer;
+            SELECT tatarus_proof.consume('issuer', {nonce}, {expiry});"
+        ),
+        &[],
+    )
+}
+
+fn collect_as_collector(db: &Database, cutoff: &str) -> Output {
+    db.sql(
+        &format!("SET ROLE proof_collector; SELECT tatarus_proof.collect({cutoff});"),
+        &[],
+    )
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).trim().to_owned()
+}
+
+fn watermark_is_at_most(db: &Database, bound: &str) -> bool {
+    db.must_sql(&format!(
+        "SELECT through_ms <= {bound} FROM tatarus_proof.collection;"
+    )) == "t"
+}
+
+#[test]
+fn consume_expiry_bound_is_the_token_lifetime_plus_the_clock_skew() {
+    // `consume` refuses an expiry past the database clock plus this bound. A proof lives at
+    // most `TOKEN_MAX_TTL`, and the extra 60 s absorbs clock disagreement between the Token
+    // Service and the database. A lifetime above the bound would be refused on arrival.
+    const LEAD: &str = "(extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint + ";
+    let consume = SCHEMA
+        .split("FUNCTION tatarus_proof.consume(")
+        .nth(1)
+        .and_then(|rest| rest.split("FUNCTION tatarus_proof.").next())
+        .expect("replay.sql defines consume");
+    let bound = consume
+        .lines()
+        .find(|line| line.trim_start().starts_with("IF expiry > "))
+        .and_then(|line| line.split_once(LEAD))
+        .map(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        })
+        .expect("consume bounds the expiry on the database clock");
+    let skew = Duration::from_secs(60);
+    assert_eq!(
+        u128::from(bound),
+        (tatarus_core::limits::delegation::TOKEN_MAX_TTL + skew).as_millis(),
+        "replay.sql bounds the expiry at {bound} ms"
+    );
+}
+
+#[test]
+#[ignore = "starts a digest-pinned PostgreSQL container; required in Verified CI"]
+fn collector_clock_cannot_move_the_watermark_past_the_database_clock() {
+    let db = Database::start();
+    install(&db);
+    let rows = || db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;");
+
+    // A live nonce, and the expiry of a proof issued 2 s ago (it lives 58 s more).
+    let live = "'11111111-1111-4111-8111-111111111111'::uuid";
+    let admitted = consume_as_writer(&db, live, &format!("{DB_NOW_MS} + 30000"));
+    assert_eq!(stdout(&admitted), "t", "{}", stderr(&admitted));
+
+    // A collector up to the permitted 60 s fast neither moves the watermark past the present
+    // nor deletes a nonce that is still live.
+    let collected = collect_as_collector(&db, &format!("{DB_NOW_MS} + 59000"));
+    assert!(collected.status.success(), "{}", stderr(&collected));
+    assert_eq!(stdout(&collected), "0");
+    assert!(
+        watermark_is_at_most(&db, DB_NOW_MS),
+        "the watermark ran ahead of the database clock"
+    );
+    assert_eq!(rows(), "1");
+    let replay = consume_as_writer(&db, live, &format!("{DB_NOW_MS} + 30000"));
+    assert_eq!(stdout(&replay), "f", "{}", stderr(&replay));
+
+    // So every in-flight proof is still admitted.
+    let in_flight = consume_as_writer(&db, "gen_random_uuid()", &format!("{DB_NOW_MS} + 58000"));
+    assert_eq!(stdout(&in_flight), "t", "{}", stderr(&in_flight));
+    let fresh = consume_as_writer(&db, "gen_random_uuid()", &format!("{DB_NOW_MS} + 60000"));
+    assert_eq!(stdout(&fresh), "t", "{}", stderr(&fresh));
+    // The watermark still refuses an expiry at or below it.
+    let mark = db.must_sql("SELECT through_ms FROM tatarus_proof.collection;");
+    let at_mark = consume_as_writer(&db, "gen_random_uuid()", &mark);
+    assert!(!at_mark.status.success());
+    assert!(
+        stderr(&at_mark).contains("proof precedes the collection watermark"),
+        "{}",
+        stderr(&at_mark)
+    );
+
+    // An absurd collector clock still fails loudly, and the cap is exactly one minute.
+    let before = db.must_sql("SELECT through_ms FROM tatarus_proof.collection;");
+    for cutoff in [
+        format!("{DB_NOW_MS} + 61000"),
+        format!("{DB_NOW_MS} + 120000"),
+        "3000000000000000000".to_owned(),
+        "9223372036854775807".to_owned(),
+        "-1".to_owned(),
+    ] {
+        let refused = collect_as_collector(&db, &cutoff);
+        assert!(!refused.status.success(), "accepted cutoff {cutoff}");
+        assert!(
+            stderr(&refused).contains("invalid replay collection time"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    assert_eq!(
+        db.must_sql("SELECT through_ms FROM tatarus_proof.collection;"),
+        before
+    );
+    assert_eq!(rows(), "3");
+}
+
+#[test]
+#[ignore = "starts a digest-pinned PostgreSQL container; required in Verified CI"]
+fn a_collected_nonce_cannot_be_replayed() {
+    let db = Database::start();
+    install(&db);
+    let nonce = "'22222222-2222-4222-8222-222222222222'::uuid";
+    // Lives 1.5 s, then expires on the database clock.
+    let expiry = db.must_sql(&format!("SELECT {DB_NOW_MS} + 1500;"));
+    let first = consume_as_writer(&db, nonce, &expiry);
+    assert_eq!(stdout(&first), "t", "{}", stderr(&first));
+    let duplicate = consume_as_writer(&db, nonce, &expiry);
+    assert_eq!(stdout(&duplicate), "f", "{}", stderr(&duplicate));
+    db.must_sql("SELECT pg_sleep(2);");
+
+    // A collector 59 s fast collects the expired nonce, and only up to the present.
+    let collected = collect_as_collector(&db, &format!("{DB_NOW_MS} + 59000"));
+    assert_eq!(stdout(&collected), "1", "{}", stderr(&collected));
+    assert_eq!(
+        db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;"),
+        "0"
+    );
+    assert!(watermark_is_at_most(&db, DB_NOW_MS));
+
+    // The replay is refused by the watermark although the row is gone.
+    let replay = consume_as_writer(&db, nonce, &expiry);
+    assert!(!replay.status.success(), "a collected nonce was replayed");
+    assert!(
+        stderr(&replay).contains("proof precedes the collection watermark"),
+        "{}",
+        stderr(&replay)
+    );
+    assert_eq!(
+        db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;"),
+        "0"
+    );
+}
+
+/// The statement the migration header gives the owner of an installation whose watermark
+/// an earlier collection raised.
+fn documented_watermark_repair() -> String {
+    const START: &str = "--   UPDATE tatarus_proof.collection";
+    let mut statement = String::new();
+    for line in SCHEMA.lines().skip_while(|l| !l.starts_with(START)) {
+        statement.push_str(line.trim_start_matches('-').trim());
+        statement.push(' ');
+        if line.trim_end().ends_with(';') {
+            return statement;
+        }
+    }
+    panic!("the migration header documents no watermark repair");
+}
+
+#[test]
+#[ignore = "starts a digest-pinned PostgreSQL container; required in Verified CI"]
+fn the_documented_repair_lowers_a_raised_watermark() {
+    let db = Database::start();
+    install(&db);
+    // An installation that already hit the defect.
+    db.must_sql("UPDATE tatarus_proof.collection SET through_ms = 3000000000000000000;");
+    let stuck = consume_as_writer(&db, "gen_random_uuid()", &format!("{DB_NOW_MS} + 60000"));
+    assert!(!stuck.status.success());
+    assert!(
+        stderr(&stuck).contains("proof precedes the collection watermark"),
+        "{}",
+        stderr(&stuck)
+    );
+
+    let repair = documented_watermark_repair();
+    db.must_sql(&format!("BEGIN; {repair} COMMIT;"));
+    // Lowered to the largest expiry `consume` admits, and no lower.
+    assert!(watermark_is_at_most(&db, &format!("{DB_NOW_MS} + 120000")));
+    assert!(!watermark_is_at_most(&db, &format!("{DB_NOW_MS} + 100000")));
+    // A proof inside the lowered mark is refused, which fails closed; the first admissible
+    // expiry is the one past it.
+    let inside = consume_as_writer(&db, "gen_random_uuid()", &format!("{DB_NOW_MS} + 60000"));
+    assert!(!inside.status.success());
+    let past = consume_as_writer(&db, "gen_random_uuid()", &format!("{DB_NOW_MS} + 120000"));
+    assert_eq!(stdout(&past), "t", "{}", stderr(&past));
+
+    // The repair never raises a watermark that is already lower.
+    db.must_sql("UPDATE tatarus_proof.collection SET through_ms = 5;");
+    db.must_sql(&format!("BEGIN; {repair} COMMIT;"));
+    assert_eq!(
+        db.must_sql("SELECT through_ms FROM tatarus_proof.collection;"),
+        "5"
+    );
 }
