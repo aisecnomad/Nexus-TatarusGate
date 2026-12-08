@@ -18,10 +18,10 @@
 //! "A replica never stores a statement it cannot attribute." A record is
 //! stored only if all of these hold, checked in this order, cheapest first:
 //!
-//! 1. the caller is an authorised writer, and may write some statement of
+//! 1. the envelope has exactly one signature, a payload type that names a
+//!    kind of statement, and a payload of a size a statement can have;
+//! 2. the caller is an authorised writer, and may write some statement of
 //!    this kind, judged from the payload type before any payload is read;
-//! 2. the envelope has exactly one signature and a payload of a size a
-//!    statement can have;
 //! 3. the node certificate chain verifies against the pinned trust roots at
 //!    the replica's own clock, and certifies a node audit key for the
 //!    caller's own SPIFFE ID (and pod instance, if the certificate names
@@ -306,6 +306,7 @@ async fn append(
                 }
                 StoreError::Log(_)
                 | StoreError::NoChain
+                | StoreError::ChainOfAnotherWriter
                 | StoreError::TooLarge
                 | StoreError::Encode
                 | StoreError::Damaged { .. } => {

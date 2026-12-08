@@ -58,6 +58,14 @@ pub const RECEIPT_GRACE: Duration = Duration::from_secs(30);
 /// signed is one that may write this kind of statement.
 ///
 /// There is no public constructor. Use [`VerifiedRecords::from_verified`].
+///
+/// What the value proves is what its caller's configuration proved: the
+/// signature was checked against the trust roots the caller pinned, at the
+/// time the caller chose, and the grant against the [`WalAccess`] the
+/// caller passed. The type stops code from using a statement nobody
+/// checked. It does not stop a caller that builds roots or grants of its
+/// own, so build both once, from the deployment's configuration, and pass
+/// the same grants the replicas hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attested<T> {
     digest: Sha256Digest,
@@ -134,9 +142,8 @@ impl VerifiedRecords {
                 ));
                 continue;
             }
-            let digest = record.digest();
-            let writer = record.writer().clone();
-            match record.into_statement() {
+            let (digest, writer, statement) = record.into_attested();
+            match statement {
                 Statement::Intent(statement) => sorted.intents.push(Attested {
                     digest,
                     writer,
@@ -382,7 +389,9 @@ impl FindingKind {
             Self::CommittedWithoutReceipt => {
                 "The action committed and the ledger holds no receipt for it yet."
             }
-            Self::UnverifiedRecord => "A record did not verify and was not used.",
+            Self::UnverifiedRecord => {
+                "A record did not verify, or its signer may not write its kind, and it was not used."
+            }
         }
     }
 
