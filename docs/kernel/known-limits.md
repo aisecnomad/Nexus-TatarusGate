@@ -19,6 +19,7 @@ unless the entry says "inferred".
 | P4 | Low | Integers beyond 2^53-1 in `input` or `arg_zones` are denied as `NotCanonical`, including one written as plain digits at 2^53 or more, which `tatarus-canon` also refuses under V9 (`Range`) when it is below 10^21. 64-bit identifiers are the likely casualty. | Tool owners pass such identifiers as strings. | Decide per tool in the schema. |
 | P5 | Info | The loader's guard analysis allows 10 optional-attribute paths per rule and checks all combinations. | None. | None. |
 | P6 | Info | The conversion of a `DecisionInput` to the wire form must be injective (`100` and `100.00` both become the decimal `100.0000`), and duplicate JSON keys are the parser's job. | Strict parser upstream of policy (`tatarus-canon`). | None. |
+| P7 | Info | A rule that can never match loads with a warning, in the platform floor as in a team bundle: the specification says lint "reports" it (line 752). A floor forbid with a condition that is always false, or one that names an action it cannot apply to, therefore does nothing, the bundle loads, and nobody is stopped. Pinned for the floor by `a_floor_rule_that_can_never_match_is_only_a_warning_too`. | Treat every warning that `lint` reports for the floor as a blocker in the step that builds and signs the floor, and review the floor's rule list against the rules it is meant to hold. | Make a rule that can never match an error when it is in the floor. It changes what the specification says lint does, so it needs a decision. |
 
 ## tatarus-net
 

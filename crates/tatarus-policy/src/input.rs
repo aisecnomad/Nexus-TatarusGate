@@ -724,6 +724,13 @@ mod tests {
         let mut not_an_object = decision_input();
         not_an_object.context.arg_zones = json!([]);
         assert_eq!(not_an_object.digest(), Err(NotCanonical));
+        // The zones are part of what the digest commits to, so a zone that is
+        // written as a float has no digest either, as an input that does is.
+        for bad in [json!({ "n": 3.0 }), json!({ "n": 2.5 })] {
+            let mut input = decision_input();
+            input.context.arg_zones = bad.clone();
+            assert_eq!(input.digest(), Err(NotCanonical), "arg_zones {bad}");
+        }
     }
 
     #[test]

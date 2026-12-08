@@ -2401,6 +2401,20 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_rule_that_can_never_match_is_only_a_warning_too() {
+        // Known limit P7. The specification says lint "reports" such a rule,
+        // and the floor is held to the same rule as a team's: a forbid that
+        // does nothing, through a misspelt condition, loads and stops no call.
+        let text = r#"@id("never") forbid (principal, action, resource) when { false };"#;
+        let kinds = lint_floor(text);
+        assert!(
+            matches!(kinds.as_slice(), [FindingKind::ValidationWarning(message)] if message.contains("impossible")),
+            "{kinds:?}"
+        );
+        assert!(errors(&kinds).is_empty());
+    }
+
+    #[test]
     fn templates_are_refused() {
         let text = r#"@id("t") permit (principal == ?principal, action, resource);"#;
         let kinds = lint_team(text);
