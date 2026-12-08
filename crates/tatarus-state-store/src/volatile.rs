@@ -175,6 +175,10 @@ impl VolatileReplayCache {
     /// Simulates a failover or rebuild of the volatile replay cache (`DEP-093`):
     /// clears prior volatile entries and monotonically advances `rebuilt_at`
     /// so clock rollback cannot reopen pre-rebuild proofs.
+    ///
+    /// A rebuild says nothing about whether the cache can be reached (`F111-6`). One
+    /// that was unreachable stays so, and keeps refusing every proof with `503`, until
+    /// [`Self::set_reachable`] is called after a health check has passed.
     pub fn rebuild_after_failover(&mut self, now: UnixMillis) {
         self.seen.clear();
         self.by_expiry.clear();
@@ -182,7 +186,6 @@ impl VolatileReplayCache {
         if now.0 > self.rebuilt_at.0 {
             self.rebuilt_at = now;
         }
-        self.reachable = true;
     }
 
     /// Timestamp of the last rebuild/failover cutoff (`DEP-093`).

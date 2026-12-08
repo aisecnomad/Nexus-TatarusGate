@@ -20,9 +20,10 @@ use std::time::Duration;
 use tatarus_core::{Sha256Digest, SpiffeId, TaintFlags, Txn, UnixMillis};
 use tatarus_state_store::{
     ClusterDbState, FencedTokenDatabase, MAX_REPLAY_CACHE_ENTRIES, MAX_REPLAY_ENTRIES_PER_WORKLOAD,
-    MAX_ZONE_NAME_LEN, MintTransaction, PRIMARY_LOSS_TREE_SURVIVAL, REPLAY_FAIR_SHARE_ENTRIES,
-    REPLAY_RESERVED_ENTRIES, ReplayCacheError, StateStoreError, StoreDeploymentConfig,
-    StoreEncryptionConfig, TopologyError, TxnRecord, VolatileReplayCache, normalize_zone_name,
+    MAX_ZONE_NAME_LEN, MintTransaction, PRIMARY_LOSS_TREE_SURVIVAL, PrimaryLease,
+    REPLAY_FAIR_SHARE_ENTRIES, REPLAY_RESERVED_ENTRIES, ReplayCacheError, StateStoreError,
+    StoreDeploymentConfig, StoreEncryptionConfig, TopologyError, TxnRecord, VolatileReplayCache,
+    normalize_zone_name,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -56,6 +57,22 @@ fn mint(txn: &Txn) -> MintTransaction {
         consume_approval: None,
         raise_taint: TaintFlags::CLEAN,
     }
+}
+
+/// A three-zone database in which the bucket [`mint`] spends from has its limit. A mint
+/// into a bucket with no stored limit is refused (`F111-1`).
+fn database() -> (FencedTokenDatabase, PrimaryLease) {
+    let (mut db, lease) =
+        FencedTokenDatabase::new(zones(&["az-1", "az-2", "az-3"]), "pg-primary-az1").unwrap();
+    db.configure_bucket_limit(
+        &lease,
+        "tenant-a",
+        "refunds",
+        1_000,
+        Duration::from_millis(3),
+    )
+    .unwrap();
+    (db, lease)
 }
 
 fn workload(name: &str) -> SpiffeId {
@@ -99,8 +116,7 @@ fn deployment(postgres_zones: &[&str]) -> StoreDeploymentConfig {
 
 #[test]
 fn a_tree_ended_by_primary_loss_stays_ended_after_a_failover_restores_the_primary() {
-    let (mut db, lease) =
-        FencedTokenDatabase::new(zones(&["az-1", "az-2", "az-3"]), "pg-primary-az1").unwrap();
+    let (mut db, lease) = database();
     let old_tree = Txn::parse("del-00000000-0000-4000-8000-000000000019").unwrap();
     db.open_txn(&lease, record(&old_tree, T0), Duration::from_millis(3))
         .unwrap();
@@ -148,7 +164,7 @@ fn a_tree_ended_by_primary_loss_stays_ended_after_a_failover_restores_the_primar
     // tree is still ended, for reads and for mints, under the new lease too.
     let new_lease = db.complete_failover("pg-primary-az2", "az-2").unwrap();
     assert_eq!(db.db_state(), ClusterDbState::Healthy);
-    assert!(new_lease.epoch > lease.epoch);
+    assert!(new_lease.epoch() > lease.epoch());
     assert_eq!(db.tree_ended_at(&old_tree), Some(lost_at));
     assert_eq!(
         db.read_live_txn(&old_tree, an_hour_later),
@@ -189,7 +205,7 @@ fn a_tree_ended_by_primary_loss_stays_ended_after_a_failover_restores_the_primar
             an_hour_later.plus(secs(5)),
         )
         .unwrap();
-    assert_eq!(receipt.epoch, new_lease.epoch);
+    assert_eq!(receipt.epoch, new_lease.epoch());
 
     // A second loss ends the new tree from its own instant; the old tree keeps
     // the instant of the loss that caught it first.
@@ -227,8 +243,7 @@ fn a_tree_whose_record_claims_a_later_creation_is_still_ended_by_the_loss() {
     // The node that opened the tree ran ahead of the node that reported the
     // loss, or the loss was reported with an estimated earlier instant. The
     // tree was in the replicas when the primary went, so the loss caught it.
-    let (mut db, lease) =
-        FencedTokenDatabase::new(zones(&["az-1", "az-2", "az-3"]), "pg-primary-az1").unwrap();
+    let (mut db, lease) = database();
     let lost_at = T0.plus(secs(100));
     let skewed = Txn::parse("del-00000000-0000-4000-8000-000000000031").unwrap();
     db.open_txn(
@@ -260,8 +275,7 @@ fn a_tree_whose_record_claims_a_later_creation_is_still_ended_by_the_loss() {
 
 #[test]
 fn a_loss_reported_again_moves_lost_at_earlier_never_later_and_adds_no_record() {
-    let (mut db, lease) =
-        FencedTokenDatabase::new(zones(&["az-1", "az-2", "az-3"]), "pg-primary-az1").unwrap();
+    let (mut db, lease) = database();
     let tree = Txn::parse("del-00000000-0000-4000-8000-000000000032").unwrap();
     db.open_txn(&lease, record(&tree, T0), Duration::from_millis(3))
         .unwrap();
@@ -302,8 +316,7 @@ fn a_loss_reported_again_moves_lost_at_earlier_never_later_and_adds_no_record() 
 
 #[test]
 fn a_replayed_early_clock_cannot_reopen_a_survival_window_the_database_saw_close() {
-    let (mut db, lease) =
-        FencedTokenDatabase::new(zones(&["az-1", "az-2", "az-3"]), "pg-primary-az1").unwrap();
+    let (mut db, lease) = database();
     let old_tree = Txn::parse("del-00000000-0000-4000-8000-000000000034").unwrap();
     db.open_txn(&lease, record(&old_tree, T0), Duration::from_millis(3))
         .unwrap();
@@ -342,8 +355,7 @@ fn a_replayed_early_clock_cannot_reopen_a_survival_window_the_database_saw_close
 
 #[test]
 fn a_restored_primary_within_the_survival_window_still_ends_the_old_trees_on_time() {
-    let (mut db, lease) =
-        FencedTokenDatabase::new(zones(&["az-1", "az-2", "az-3"]), "pg-primary-az1").unwrap();
+    let (mut db, lease) = database();
     let tree = Txn::parse("del-00000000-0000-4000-8000-000000000021").unwrap();
     db.open_txn(&lease, record(&tree, T0), Duration::from_millis(3))
         .unwrap();
@@ -432,13 +444,13 @@ fn zone_names_are_counted_by_one_spelling_at_every_layer() {
     // the same spelling, so an operator's `AZ-1` is the stored `az-1`.
     let (mut db, lease) =
         FencedTokenDatabase::new(zones(&["AZ-1", "Az-2", "az-3 "]), "pg-primary").unwrap();
-    assert_eq!(lease.zone, "az-1");
+    assert_eq!(lease.zone(), "az-1");
     assert_eq!(db.online_zone_count(), 3);
     db.simulate_zone_loss("AZ-1").unwrap();
     assert_eq!(db.online_zone_count(), 2);
     assert_eq!(db.db_state(), ClusterDbState::FailoverInProgress);
     let new_lease = db.complete_failover("pg-primary-2", " AZ-2").unwrap();
-    assert_eq!(new_lease.zone, "az-2");
+    assert_eq!(new_lease.zone(), "az-2");
     db.recover_zone("az-1").unwrap();
     assert_eq!(db.online_zone_count(), 3);
     assert_eq!(
