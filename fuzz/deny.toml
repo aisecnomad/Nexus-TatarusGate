@@ -1,0 +1,44 @@
+# cargo-deny policy for the standalone unshipped fuzz/ workspace.
+# Mirrors root deny.toml with one narrowly scoped addition: NCSA is allowed
+# solely for libfuzzer-sys (`(MIT OR Apache-2.0) AND NCSA`), which is never
+# compiled into or shipped with any production binary.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "ring", reason = "one cryptography provider: aws-lc-rs (ADR 0004)" },
+    { crate = "openssl", reason = "one cryptography provider: aws-lc-rs (ADR 0004)" },
+    { crate = "openssl-sys", reason = "one cryptography provider: aws-lc-rs (ADR 0004)" },
+    { crate = "native-tls", reason = "one cryptography provider: aws-lc-rs (ADR 0004)" },
+    { crate = "rustls-native-certs", reason = "ambient trust: the trust bundle is the only root" },
+    { crate = "webpki-roots", reason = "ambient trust: the trust bundle is the only root" },
+    { crate = "reqwest", reason = "brings its own TLS, proxy and redirect behaviour" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
