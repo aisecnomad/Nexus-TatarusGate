@@ -237,21 +237,21 @@ pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str)
     }
 
     let raw_candidates = [
-        secret.to_owned(),
-        json_escape_inner(secret),
-        percent_encode_non_unreserved(secret, true),
-        percent_encode_non_unreserved(secret, false),
-        percent_encode_all(secret, true),
-        percent_encode_all(secret, false),
-        html_escape(secret),
-        base64_encode(secret.as_bytes(), false, true),
-        base64_encode(secret.as_bytes(), false, false),
-        base64_encode(secret.as_bytes(), true, true),
-        base64_encode(secret.as_bytes(), true, false),
+        Zeroizing::new(secret.to_owned()),
+        Zeroizing::new(json_escape_inner(secret)),
+        Zeroizing::new(percent_encode_non_unreserved(secret, true)),
+        Zeroizing::new(percent_encode_non_unreserved(secret, false)),
+        Zeroizing::new(percent_encode_all(secret, true)),
+        Zeroizing::new(percent_encode_all(secret, false)),
+        Zeroizing::new(html_escape(secret)),
+        Zeroizing::new(base64_encode(secret.as_bytes(), false, true)),
+        Zeroizing::new(base64_encode(secret.as_bytes(), false, false)),
+        Zeroizing::new(base64_encode(secret.as_bytes(), true, true)),
+        Zeroizing::new(base64_encode(secret.as_bytes(), true, false)),
     ];
-    let mut candidates: Vec<String> = Vec::with_capacity(raw_candidates.len());
+    let mut candidates: Vec<Zeroizing<String>> = Vec::with_capacity(raw_candidates.len());
     for candidate in raw_candidates {
-        if !candidate.is_empty() && !candidates.contains(&candidate) {
+        if !candidate.is_empty() && !candidates.iter().any(|c| c.as_str() == candidate.as_str()) {
             candidates.push(candidate);
         }
     }
@@ -270,10 +270,10 @@ pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str)
     // against the original `text` with exact source byte spans so encoded occurrences
     // are redacted in place without re-scanning any inserted placeholder.
     let (decoded, spans) = decode_common_escapes_with_spans(text);
-    if decoded.contains(secret) {
+    if decoded.as_str().contains(secret) {
         let mut found_decoded_span = false;
         let mut cursor = 0_usize;
-        while let Some(rel) = decoded.get(cursor..).and_then(|s| s.find(secret)) {
+        while let Some(rel) = decoded.as_str().get(cursor..).and_then(|s| s.find(secret)) {
             let m_start = cursor.saturating_add(rel);
             let m_end = m_start.saturating_add(secret.len());
             if let (Some(&(src_start, _)), Some(&(_, src_end))) =
@@ -294,8 +294,8 @@ pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str)
 
     if ranges.is_empty() {
         // Also fail closed on double-encoded escapes in the untouched text.
-        let (decoded_twice, _) = decode_common_escapes_with_spans(&decoded);
-        if decoded_twice.contains(secret) {
+        let (decoded_twice, _) = decode_common_escapes_with_spans(decoded.as_str());
+        if decoded_twice.as_str().contains(secret) {
             return replacement.to_owned();
         }
         return text.to_owned();
@@ -345,15 +345,15 @@ fn untouched_slice_reveals_secret(slice: &str, secret: &str) -> bool {
         return true;
     }
     let (once, _) = decode_common_escapes_with_spans(slice);
-    if once.contains(secret) {
+    if once.as_str().contains(secret) {
         return true;
     }
-    let (twice, _) = decode_common_escapes_with_spans(&once);
-    twice.contains(secret)
+    let (twice, _) = decode_common_escapes_with_spans(once.as_str());
+    twice.as_str().contains(secret)
 }
 
 fn json_escape_inner(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().saturating_mul(2));
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -366,7 +366,7 @@ fn json_escape_inner(s: &str) -> String {
 }
 
 fn percent_encode_non_unreserved(s: &str, upper: bool) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().saturating_mul(3));
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
@@ -401,7 +401,7 @@ fn push_pct(out: &mut String, b: u8, upper: bool) {
 }
 
 fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().saturating_mul(6));
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -463,7 +463,7 @@ fn base64_encode(input: &[u8], url_safe: bool, pad: bool) -> String {
     out
 }
 
-fn decode_common_escapes_with_spans(text: &str) -> (String, Vec<(usize, usize)>) {
+fn decode_common_escapes_with_spans(text: &str) -> (Zeroizing<String>, Vec<(usize, usize)>) {
     const HTML_ENTITIES: [(&[u8], char); 7] = [
         (b"&amp;", '&'),
         (b"&lt;", '<'),
@@ -474,7 +474,7 @@ fn decode_common_escapes_with_spans(text: &str) -> (String, Vec<(usize, usize)>)
         (b"&#X27;", '\''),
     ];
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len()));
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(bytes.len());
     let mut i = 0_usize;
     while i < bytes.len() {

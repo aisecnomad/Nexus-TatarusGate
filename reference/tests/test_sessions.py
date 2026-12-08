@@ -164,15 +164,21 @@ class SessionChecks(unittest.TestCase):
         self.assertEqual(self.registry.mint(self.grant, self.txn, lambda *_: "ok-a"), "ok-a")
         self.assertEqual(self.registry.mint(client_b, txn_b, lambda *_: "ok-b"), "ok-b")
 
-    def test_non_ascii_token_raises_value_error_and_unexpected_error_returns_unavailable(self):
-        """L-128-1 & L-128-2: Non-ASCII tokens raise ValueError; unexpected client exceptions do not kill polling."""
+    def test_non_ascii_token_raises_value_error_and_transport_errors_return_unavailable(self):
+        """L-128-1 & L-128-2: Non-ASCII tokens raise ValueError; transport errors degrade cleanly while bugs propagate."""
         with self.assertRaises(ValueError):
             EdgeGrant.verify("bad-\u00e9-token", lambda _: self.claims)
 
-        def explode(_):
-            raise RuntimeError("unexpected HTTP client crash")
+        def timed_out(_):
+            raise TimeoutError("introspection endpoint timed out")
 
-        self.assertEqual(self.registry.poll(self.grant, explode), "unavailable")
+        self.assertEqual(self.registry.poll(self.grant, timed_out), "unavailable")
+
+        def programming_bug(_):
+            raise RuntimeError("unexpected programming bug")
+
+        with self.assertRaises(RuntimeError):
+            self.registry.poll(self.grant, programming_bug)
 
     def test_http_exception_same_second_sibling_revoked_attach_and_iat_correlation(self):
         import http.client

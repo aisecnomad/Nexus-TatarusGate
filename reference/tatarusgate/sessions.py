@@ -123,10 +123,10 @@ class SessionTrees:
                 return "idle"
         try:
             answer = introspect(grant.token)
-        except Exception:
-            # L-128-2: Treat any unexpected introspection client failure (incl.
-            # http.client.HTTPException, OSError, ValueError) as transient
-            # unavailability rather than killing the polling loop.
+        except (OSError, ValueError, http.client.HTTPException):
+            # L-128-2: Treat expected introspection transport/parse failures
+            # (http.client.HTTPException, OSError/URLError, ValueError) as transient
+            # unavailability without silently swallowing programming errors.
             return "unavailable"
         if not isinstance(answer, dict) or type(answer.get("active")) is not bool:
             return "unavailable"

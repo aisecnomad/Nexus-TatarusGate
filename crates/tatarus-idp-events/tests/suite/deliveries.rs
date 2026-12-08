@@ -601,3 +601,53 @@ fn tg_aud_034_scim_not_enrolled_is_terminal_without_budget_refund_while_outage_r
     accepted(receiver.receive(enrolled.as_bytes(), UnixMillis::from_secs(NOW_SECS + 60)));
     assert_eq!(sink.writes().len(), 1);
 }
+
+#[test]
+fn out_of_scope_scim_mismatch_consumes_write_budget_without_refund() {
+    use tatarus_idp_events::{
+        DeferReason, Deferral, Dependency, MemoryReplayStore, Receiver, ReceiverConfig,
+    };
+
+    let mut okta = okta_spec();
+    okta.writes_per_minute = Some(1);
+    let cfg = ReceiverConfig::new(AUDIENCE, vec![okta]).unwrap();
+    let resolver = Resolver::default();
+    let sink = Sink::default();
+    let receiver = Receiver::new(cfg, &resolver, &sink, MemoryReplayStore::default());
+
+    let misconfigured = sign(
+        &keys().okta_current,
+        &header(&keys().okta_current),
+        &claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim","uri":"/Users/misconfigured"}),
+            "scim-cross-issuer-1",
+        ),
+    );
+    let misconfigured_2 = sign(
+        &keys().okta_current,
+        &header(&keys().okta_current),
+        &claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim","uri":"/Users/misconfigured"}),
+            "scim-cross-issuer-2",
+        ),
+    );
+
+    // First delivery returns retryable 503 (`CCA-027`) without refunding write budget.
+    assert_eq!(
+        receiver.receive(misconfigured.as_bytes(), now()),
+        Delivery::Unavailable(Dependency::SubjectResolver)
+    );
+    // Immediate flood from the same transmitter is throttled by WriteBudget.
+    assert!(matches!(
+        receiver.receive(misconfigured_2.as_bytes(), now()),
+        Delivery::Deferred(Deferral {
+            reason: DeferReason::WriteBudget,
+            ..
+        })
+    ));
+    assert!(sink.writes().is_empty());
+}

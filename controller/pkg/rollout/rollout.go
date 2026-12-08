@@ -2,9 +2,10 @@
 // tunable controls (RMP-002) and the non-bypassable exclusion of Phase 0
 // foundations from audit or off modes (RMP-003).
 //
-// Wired into controller/pkg/reconcile (ControlPlaneReconciler); the Go
-// controller does not yet ship a standalone cmd/ server binary. See
-// docs/kernel/known-limits.md.
+// DORMANT (2026-12-07, M-140-1): this package has no production caller on
+// main — no Go file outside rollout_test.go imports controller/pkg/rollout.
+// RMP-002 is scaffolding, not a live control. Do not rely on it until it is
+// wired into an enforcement path. See docs/kernel/known-limits.md.
 //
 // Per ADR-0001 and ADR-M001, this Go package lives strictly in the off-path
 // control plane with zero third-party dependencies and holds no signing keys.
