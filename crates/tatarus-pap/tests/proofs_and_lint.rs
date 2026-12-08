@@ -1099,3 +1099,116 @@ fn pol070_an_amount_read_through_a_computed_record_is_uninspectable() {
         "record literal: expected UninspectablePolicy, got {err:?}"
     );
 }
+
+#[test]
+fn pol070_forbid_fail_closed_does_not_apply_under_negative_polarity() {
+    // Under `unless` or `when { !(...) }`, `else true` is fail-open (it skips the
+    // `forbid` when `currency` is omitted) and must NOT satisfy POL-070.
+    let forbid_unless = r#"
+        @id("bypass_forbid_unless")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance"
+        }
+        unless {
+            if (if context.input has currency then context.input.currency == "USD" else true)
+            then (context.input has amount && context.input.amount.lessThan(decimal("100.0000")))
+            else false
+        };
+    "#;
+    let err = prove_finance_rule(NESTED_FEE_PROPERTIES, true, forbid_unless).unwrap_err();
+    assert!(
+        matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+        "forbid unless if-then-else must be refused, got {err:?}"
+    );
+
+    let forbid_when_not = r#"
+        @id("bypass_forbid_when_not")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            !(if (if context.input has currency then context.input.currency == "USD" else true)
+              then (context.input has amount && context.input.amount.lessThan(decimal("100.0000")))
+              else false)
+        };
+    "#;
+    let err = prove_finance_rule(NESTED_FEE_PROPERTIES, true, forbid_when_not).unwrap_err();
+    assert!(
+        matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+        "forbid when !if-then-else must be refused, got {err:?}"
+    );
+}
+
+#[test]
+fn pol070_and_pol123_refuse_whole_record_equality_on_context_input() {
+    let no_curr_props = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" }
+    }"#;
+    let rec_eq_top = finance_permit(
+        "bypass_rec_top",
+        r#"context.input == { invoice_id: "x", amount: decimal("100.0000") }"#,
+    );
+    for with_velocity in [true, false] {
+        let err = prove_finance_rule_requiring(
+            no_curr_props,
+            r#"["invoice_id", "amount"]"#,
+            with_velocity,
+            &rec_eq_top,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProofError::UninspectablePolicy(_)),
+            "top-level record equality (with_velocity={with_velocity}) must fail closed, got {err:?}"
+        );
+    }
+
+    let req_props = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" }
+    }"#;
+    let rec_eq_bad_curr = finance_permit(
+        "bypass_rec_bad_curr",
+        r#"context.input == { invoice_id: "x", amount: decimal("100.0000"), currency: "FAKE_NOT_ISO" }"#,
+    );
+    let err = prove_finance_rule_requiring(
+        req_props,
+        r#"["invoice_id", "amount", "currency"]"#,
+        true,
+        &rec_eq_bad_curr,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProofError::UninspectablePolicy(_)),
+        "record equality with non-ISO currency must fail closed, got {err:?}"
+    );
+
+    let nested_req_props = r#"{
+        "invoice_id": { "type": "string" },
+        "fee": {
+            "type": "object",
+            "properties": {
+                "amount": { "type": "number" }
+            },
+            "required": ["amount"]
+        }
+    }"#;
+    let rec_eq_nested = finance_permit(
+        "bypass_rec_nested",
+        r#"context.input has fee && context.input.fee == { amount: decimal("100.0000") }"#,
+    );
+    let err = prove_finance_rule_requiring(
+        nested_req_props,
+        r#"["invoice_id", "fee"]"#,
+        false,
+        &rec_eq_nested,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProofError::UninspectablePolicy(_)),
+        "nested record equality must fail closed, got {err:?}"
+    );
+}

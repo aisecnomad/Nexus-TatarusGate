@@ -658,12 +658,13 @@ fn prove_non_skippable_and_value_rules(
             collect_all_compared_input_attrs(body, &mut compared_attrs, 0)?;
             match cond.get("kind").and_then(Value::as_str) {
                 Some("when") => {
-                    rule_guarantees_currency = rule_guarantees_currency
-                        .union(&currency_guarantees(body, policy.effect(), 0)?.0);
+                    rule_guarantees_currency = rule_guarantees_currency.union(
+                        &currency_guarantees(body, policy.effect() == CedarEffect::Forbid, 0)?.0,
+                    );
                 }
                 Some("unless") => {
-                    rule_guarantees_currency = rule_guarantees_currency
-                        .union(&currency_guarantees(body, policy.effect(), 0)?.1);
+                    rule_guarantees_currency =
+                        rule_guarantees_currency.union(&currency_guarantees(body, false, 0)?.1);
                 }
                 _ => {}
             }
@@ -991,9 +992,12 @@ impl CurrencyScope {
 
 /// Returns `(pinned_when_true, pinned_when_false)`: the `context.input` records whose ISO-4217
 /// currency equality is guaranteed whenever `expr` evaluates to `true` or `false`.
+///
+/// `allow_forbid_fail_closed` is `true` only when `expr == true` directly triggers a `forbid`
+/// rule (positive polarity in `forbid`), never under `unless` or `!`.
 fn currency_guarantees(
     expr: &Value,
-    effect: CedarEffect,
+    allow_forbid_fail_closed: bool,
     depth: usize,
 ) -> Result<(CurrencyScope, CurrencyScope), ProofError> {
     if depth > MAX_AST_DEPTH {
@@ -1019,23 +1023,24 @@ fn currency_guarantees(
             let Some(arg) = body.get("arg") else {
                 return Ok(nothing());
             };
-            let (t, f) = currency_guarantees(arg, effect, next)?;
+            // Negation flips polarity, so `else true` inside `arg` is not fail-closed.
+            let (t, f) = currency_guarantees(arg, false, next)?;
             Ok((f, t))
         }
         "&&" => {
             let (Some(l), Some(r)) = (body.get("left"), body.get("right")) else {
                 return Ok(nothing());
             };
-            let (lt, lf) = currency_guarantees(l, effect, next)?;
-            let (rt, rf) = currency_guarantees(r, effect, next)?;
+            let (lt, lf) = currency_guarantees(l, allow_forbid_fail_closed, next)?;
+            let (rt, rf) = currency_guarantees(r, allow_forbid_fail_closed, next)?;
             Ok((lt.union(&rt), lf.intersect(&rf)))
         }
         "||" => {
             let (Some(l), Some(r)) = (body.get("left"), body.get("right")) else {
                 return Ok(nothing());
             };
-            let (lt, lf) = currency_guarantees(l, effect, next)?;
-            let (rt, rf) = currency_guarantees(r, effect, next)?;
+            let (lt, lf) = currency_guarantees(l, allow_forbid_fail_closed, next)?;
+            let (rt, rf) = currency_guarantees(r, allow_forbid_fail_closed, next)?;
             Ok((lt.intersect(&rt), lf.union(&rf)))
         }
         "if-then-else" => {
@@ -1044,15 +1049,16 @@ fn currency_guarantees(
             else {
                 return Ok(nothing());
             };
-            let (ct, cf) = currency_guarantees(c, effect, next)?;
-            let (th_t, th_f) = currency_guarantees(th, effect, next)?;
-            let (el_t, el_f) = currency_guarantees(el, effect, next)?;
-            // In a POL-063 non-skippable `forbid`, `if context.input has currency then
+            let (ct, cf) = currency_guarantees(c, false, next)?;
+            let (th_t, th_f) = currency_guarantees(th, allow_forbid_fail_closed, next)?;
+            let (el_t, el_f) = currency_guarantees(el, allow_forbid_fail_closed, next)?;
+            // In a positive-polarity POL-063 `forbid`, `if context.input has currency then
             // context.input.currency == "EUR" else true` fails closed (`true`) when
-            // `currency` is omitted, whereas in a `permit` `else true` would bypass currency!
+            // `currency` is omitted, whereas in a `permit` or negative-polarity `forbid`
+            // (`unless` / `when { !(...) }`) `else true` would bypass currency!
             // The `has` test must be on the record whose currency the `then` arm pins.
             let forbid_fail_closed = match currency_has_test_parent(c) {
-                Some(parent) if effect == CedarEffect::Forbid && is_constant_true(el) => {
+                Some(parent) if allow_forbid_fail_closed && is_constant_true(el) => {
                     th_t.intersect(&CurrencyScope::of(parent))
                 }
                 _ => CurrencyScope::none(),
@@ -1197,8 +1203,9 @@ fn verify_amount_comparisons_guarded(
             "&&" => {
                 if let (Some(l), Some(r)) = (body.get("left"), body.get("right")) {
                     if polarity {
-                        let lg = currency_guarantees(l, effect, next)?.0;
-                        let rg = currency_guarantees(r, effect, next)?.0;
+                        let allow_forbid_fc = effect == CedarEffect::Forbid;
+                        let lg = currency_guarantees(l, allow_forbid_fc, next)?.0;
+                        let rg = currency_guarantees(r, allow_forbid_fc, next)?.0;
                         verify_amount_comparisons_guarded(
                             l,
                             effect,
@@ -1259,8 +1266,8 @@ fn verify_amount_comparisons_guarded(
                         )?;
                     } else {
                         // De Morgan: `!(A || B)` is `(!A) && (!B)` — both must be false!
-                        let lg_false = currency_guarantees(l, effect, next)?.1;
-                        let rg_false = currency_guarantees(r, effect, next)?.1;
+                        let lg_false = currency_guarantees(l, false, next)?.1;
+                        let rg_false = currency_guarantees(r, false, next)?.1;
                         verify_amount_comparisons_guarded(
                             l,
                             effect,
@@ -1285,7 +1292,8 @@ fn verify_amount_comparisons_guarded(
                 if let (Some(c), Some(th), Some(el)) =
                     (body.get("if"), body.get("then"), body.get("else"))
                 {
-                    let (ct, cf) = currency_guarantees(c, effect, next)?;
+                    let (ct, cf) =
+                        currency_guarantees(c, effect == CedarEffect::Forbid && polarity, next)?;
                     verify_amount_comparisons_guarded(
                         c,
                         effect,
@@ -1426,30 +1434,37 @@ fn is_comparison_op(op: &str) -> bool {
 /// operands of the comparison whose JSON body is `body`, however deeply the operand wraps it
 /// in arithmetic, negation, if-then-else or method calls.
 ///
-/// An attribute read through a computed record (`(if c then context.input else x).amount`)
-/// names no path, so no currency attribute can be shown to be its sibling and no velocity
-/// pairing can be tied to it: it fails closed with [`ProofError::UninspectablePolicy`].
+/// An attribute read through a computed record (`(if c then context.input else x).amount`),
+/// or a whole-record comparison involving `context.input` or a record literal, names no
+/// inspectable scalar path, so no currency attribute can be shown to be its sibling and no
+/// velocity pairing can be tied to it: it fails closed with [`ProofError::UninspectablePolicy`].
 fn collect_operand_paths(body: &Value) -> Result<BTreeSet<Vec<String>>, ProofError> {
     let mut out = BTreeSet::new();
+    let mut saw_record_literal = false;
     match body {
         Value::Array(args) => {
             for arg in args {
-                collect_input_paths(arg, &mut out, 0)?;
+                collect_input_paths(arg, &mut out, &mut saw_record_literal, 0)?;
             }
         }
         Value::Object(map) => {
             for key in ["left", "right"] {
                 if let Some(operand) = map.get(key) {
-                    collect_input_paths(operand, &mut out, 0)?;
+                    collect_input_paths(operand, &mut out, &mut saw_record_literal, 0)?;
                 }
             }
             if let Some(Value::Array(args)) = map.get("args") {
                 for arg in args {
-                    collect_input_paths(arg, &mut out, 0)?;
+                    collect_input_paths(arg, &mut out, &mut saw_record_literal, 0)?;
                 }
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+    if saw_record_literal && !out.is_empty() {
+        return Err(ProofError::UninspectablePolicy(
+            "comparison inspects a `context.input` record against a record literal; its currency and velocity pairing cannot be proven".to_owned(),
+        ));
     }
     Ok(out)
 }
@@ -1457,6 +1472,7 @@ fn collect_operand_paths(body: &Value) -> Result<BTreeSet<Vec<String>>, ProofErr
 fn collect_input_paths(
     expr: &Value,
     out: &mut BTreeSet<Vec<String>>,
+    saw_record_literal: &mut bool,
     depth: usize,
 ) -> Result<(), ProofError> {
     if depth > MAX_AST_DEPTH {
@@ -1466,14 +1482,38 @@ fn collect_input_paths(
     }
     if let Some(path) = attr_path(expr) {
         // A plain `Var` / `.` chain: it has no sub-expressions to walk.
-        if path.len() >= 3
-            && path.first().map(String::as_str) == Some("context")
-            && path.get(1).map(String::as_str) == Some("input")
-            && let Some(subpath) = path.get(2..)
-        {
-            out.insert(subpath.to_vec());
+        if path.first().map(String::as_str) == Some("context") {
+            if path.len() == 1
+                || (path.len() == 2 && path.get(1).map(String::as_str) == Some("input"))
+            {
+                return Err(ProofError::UninspectablePolicy(
+                    "comparison inspects `context` or `context.input` as a whole record; its currency and velocity pairing cannot be proven".to_owned(),
+                ));
+            }
+            if path.len() >= 3
+                && path.get(1).map(String::as_str) == Some("input")
+                && let Some(subpath) = path.get(2..)
+            {
+                out.insert(subpath.to_vec());
+            }
         }
         return Ok(());
+    }
+    if let Some(has_body) = expr
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("has"))
+        .and_then(Value::as_object)
+        && has_body.get("left").and_then(attr_path).is_some()
+    {
+        return Ok(());
+    }
+    if expr
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .is_some_and(|o| o.contains_key("Record"))
+    {
+        *saw_record_literal = true;
     }
     if let Some(dot) = expr
         .as_object()
@@ -1492,12 +1532,12 @@ fn collect_input_paths(
     match expr {
         Value::Object(map) => {
             for val in map.values() {
-                collect_input_paths(val, out, next)?;
+                collect_input_paths(val, out, saw_record_literal, next)?;
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_input_paths(item, out, next)?;
+                collect_input_paths(item, out, saw_record_literal, next)?;
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
