@@ -62,8 +62,8 @@ impl Watch {
             (&self.pull, &self.push)
         };
         let selectors = std::slice::from_ref(&self.selector);
-        let result = latest.check(selectors, Operation::HighImpact, true, now);
-        let alternative = other.check(selectors, Operation::HighImpact, true, now);
+        let result = latest.check(selectors, Operation::HighImpact, now);
+        let alternative = other.check(selectors, Operation::HighImpact, now);
         // A fresh proof from a behind or forked feed cannot clear the newest head.
         let result = if matches!(result, Err(Block::Revoked))
             || matches!(alternative, Err(Block::Revoked))
@@ -366,12 +366,12 @@ mod tests {
         let warning = now + Duration::from_millis(4999);
         assert_eq!(replica.freshness(warning), Freshness::Warning);
         assert_eq!(
-            replica.check(&target, Operation::HighImpact, true, warning),
+            replica.check(&target, Operation::HighImpact, warning),
             Ok(())
         );
         let restricted = now + Duration::from_secs(5);
         assert_eq!(
-            replica.check(&target, Operation::HighImpact, true, restricted),
+            replica.check(&target, Operation::HighImpact, restricted),
             Err(Block::Unavailable)
         );
         let contained = now + Duration::from_secs(900);
@@ -383,7 +383,7 @@ mod tests {
                 .permits(Operation::ReadOnly, view.tree_predates_heartbeat)
         );
         assert_eq!(
-            replica.check(&killed, Operation::ReadOnly, true, contained),
+            replica.check(&killed, Operation::ReadOnly, contained),
             Err(Block::Revoked)
         );
 
@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(view.freshness, Freshness::Unverified);
         assert!(!view.tree_predates_heartbeat);
         assert_eq!(
-            replica.check(&killed, Operation::ReadOnly, true, contained),
+            replica.check(&killed, Operation::ReadOnly, contained),
             Err(Block::Revoked)
         );
         Ok(())
