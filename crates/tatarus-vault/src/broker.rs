@@ -80,6 +80,11 @@ pub struct CredentialReleaseRequest<'a> {
     /// release serves. On a route that requires approval the broker recomputes
     /// `H` per call from this value with [`compute_call_approval_digest`] and
     /// refuses the release when it is absent (`CCA-005`, `NTG-SWARM-002`).
+    ///
+    /// The egress gateway must compute this digest from the outbound request
+    /// it is about to forward and never copy it from caller or agent input:
+    /// the broker can recompute `H` from the value it is given but cannot
+    /// check that the value describes the request actually sent.
     pub action_digest: Option<Sha256Digest>,
 }
 
