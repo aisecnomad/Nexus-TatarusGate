@@ -1186,8 +1186,10 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
         inner: &world.km,
         tripped: std::sync::atomic::AtomicBool::new(false),
     };
+    // The ledger countersigns at its own current time, which is never earlier than an arrival it
+    // attests (node A's checkpoint arrived at `T0 + 25 s`), so the retry runs at `T0 + 30 s`.
     let cs_res =
-        ledger.countersign_pending_checkpoints(&fail_first_km, T0.plus(Duration::from_secs(5)));
+        ledger.countersign_pending_checkpoints(&fail_first_km, T0.plus(Duration::from_secs(30)));
     assert!(matches!(
         cs_res,
         Err(LedgerError::KeyManager(KeyManagerError::AccessDenied))
