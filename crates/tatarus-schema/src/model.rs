@@ -10,17 +10,18 @@ use tatarus_canon::{Number, Value};
 use crate::policy::{OpaqueProperty, PolicyType};
 
 /// Hashes a canonical [`Value`] iteratively without allocating intermediate
-/// strings, returning `(hash, visited_nodes)`.
+/// strings, returning `(hash, work_units)` where `work_units` charges both
+/// visited JSON nodes and string/key byte volume (`AG-AUD-009`).
 ///
 /// Equal `tatarus_canon::Value`s always produce the same hash: `Number`
 /// canonicalizes every safe integer (`1`, `1.0`, `-0.0`) via `as_i64()`, and
 /// `Object` iterates keys in canonical sorted order.
 pub(crate) fn hash_value_counted(state_builder: &RandomState, root: &Value) -> (u64, usize) {
     let mut hasher = state_builder.build_hasher();
-    let mut visited: usize = 0;
+    let mut work: usize = 0;
     let mut stack: Vec<&Value> = vec![root];
     while let Some(value) = stack.pop() {
-        visited = visited.saturating_add(1);
+        work = work.saturating_add(1);
         match value {
             Value::Null => 0_u8.hash(&mut hasher),
             Value::Bool(b) => {
@@ -38,6 +39,7 @@ pub(crate) fn hash_value_counted(state_builder: &RandomState, root: &Value) -> (
                 }
             }
             Value::String(s) => {
+                work = work.saturating_add(s.len() / 32);
                 3_u8.hash(&mut hasher);
                 s.hash(&mut hasher);
             }
@@ -54,27 +56,34 @@ pub(crate) fn hash_value_counted(state_builder: &RandomState, root: &Value) -> (
                 // `Object::iter()` yields keys in canonical order, so equal
                 // objects hash keys and push values in identical order.
                 for (key, val) in obj.iter() {
+                    work = work.saturating_add(key.len() / 32);
                     key.hash(&mut hasher);
                     stack.push(val);
                 }
             }
         }
     }
-    (hasher.finish(), visited)
+    (hasher.finish(), work)
 }
 
 /// DoS-resistant hash index over a compiled `enum` list, avoiding O(|enum|)
 /// linear scans per instance value.
 #[derive(Debug)]
 pub(crate) struct EnumIndex {
+    item_count: usize,
     hasher: RandomState,
     buckets: HashMap<u64, Vec<usize>>,
 }
 
 impl PartialEq for EnumIndex {
-    fn eq(&self, _other: &Self) -> bool {
-        // Semantic equality of `Rules` is carried by `Rules::enumeration`.
-        true
+    fn eq(&self, other: &Self) -> bool {
+        // Each `EnumIndex` owns a per-instance randomized `RandomState`, so
+        // bucket keys differ across instances; semantic member equality is
+        // checked on `Rules::enumeration` while structural index integrity is
+        // verified by matching indexed item counts (`L-145-1`).
+        self.item_count == other.item_count
+            && self.buckets.values().map(Vec::len).sum::<usize>() == self.item_count
+            && other.buckets.values().map(Vec::len).sum::<usize>() == other.item_count
     }
 }
 
@@ -86,7 +95,11 @@ impl EnumIndex {
             let (h, _) = hash_value_counted(&hasher, item);
             buckets.entry(h).or_default().push(idx);
         }
-        Self { hasher, buckets }
+        Self {
+            item_count: items.len(),
+            hasher,
+            buckets,
+        }
     }
 
     pub(crate) fn hasher(&self) -> &RandomState {

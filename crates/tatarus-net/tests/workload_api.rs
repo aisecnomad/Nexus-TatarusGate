@@ -13,12 +13,12 @@ use http_body_util::Empty;
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tatarus_core::{Clock, SpiffeId, SystemClock, TrustDomain};
-use tatarus_net::workload::WorkloadApiError;
+use tatarus_net::workload::{WorkloadApi, WorkloadApiError};
 use tatarus_net::{
-    ClientTls, ExpectedServer, HandshakeError, IdentitySource, PeerIdentity, ServerLimits,
-    ServerTlsPolicy, client_config, empty_response, serve, server_config,
+    ClientTls, ExpectedServer, HandshakeError, IdentitySource, PeerCredPolicy, PeerIdentity,
+    ServerLimits, ServerTlsPolicy, client_config, empty_response, serve, server_config,
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::oneshot;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -267,4 +267,47 @@ async fn live_spire_outage_stops_serving_at_expiry_and_recovers_after_renewal() 
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn workload_api_peer_policy_refuses_unexpected_socket_owner_before_handshake() {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(dir.path()).unwrap().uid();
+    let sock_path = dir.path().join("spire-agent.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let (tx_bytes, rx_bytes) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = conn.read(&mut buf).await.unwrap_or(0);
+        tx_bytes.send(n).unwrap();
+    });
+
+    let err = match WorkloadApi::connect_with_peer_policy(
+        &sock_path,
+        Some(PeerCredPolicy {
+            uid: uid.wrapping_add(1),
+            gid: None,
+        }),
+    )
+    .await
+    {
+        Ok(_) => panic!("expected PeerCredentials rejection"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, WorkloadApiError::PeerCredentials));
+
+    let received = tokio::time::timeout(PROBE_TIMEOUT, rx_bytes)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        received, 0,
+        "client must not send an HTTP/2 preface after PeerCredPolicy rejection"
+    );
+    server.await.unwrap();
 }

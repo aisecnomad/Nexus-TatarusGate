@@ -30,7 +30,8 @@ const (
 	maxLargeSpelling  = 64
 	maxNumberSpelling = 4096
 	maxDepth          = 64
-	maxInputBytes     = 1_000_000
+	maxInputBytes     = 1_048_576
+	maxNodes          = 200_000
 )
 
 // Error is a refusal. The input is not accepted.
@@ -60,9 +61,10 @@ func Canonicalize(raw []byte) ([]byte, error) {
 	if err := rejectLoneSurrogates(raw); err != nil {
 		return nil, err
 	}
+	nodes := 0
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	value, err := parseValue(dec, 0)
+	value, err := parseValue(dec, 0, &nodes)
 	if err != nil {
 		return nil, err
 	}
@@ -76,18 +78,29 @@ func Canonicalize(raw []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func parseValue(dec *json.Decoder, depth int) (any, error) {
+func chargeNode(nodes *int) error {
+	*nodes++
+	if *nodes > maxNodes {
+		return refuse("JSON value count exceeds the node limit")
+	}
+	return nil
+}
+
+func parseValue(dec *json.Decoder, depth int, nodes *int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, refuse("invalid JSON")
+	}
+	if err := chargeNode(nodes); err != nil {
+		return nil, err
 	}
 	switch t := tok.(type) {
 	case json.Delim:
 		switch t {
 		case '{':
-			return parseObject(dec, depth)
+			return parseObject(dec, depth, nodes)
 		case '[':
-			return parseArray(dec, depth)
+			return parseArray(dec, depth, nodes)
 		default:
 			return nil, refuse("unexpected delimiter")
 		}
@@ -111,7 +124,7 @@ func parseValue(dec *json.Decoder, depth int) (any, error) {
 	}
 }
 
-func parseObject(dec *json.Decoder, depth int) ([]pair, error) {
+func parseObject(dec *json.Decoder, depth int, nodes *int) ([]pair, error) {
 	if depth >= maxDepth {
 		return nil, refuse("JSON nesting exceeds the depth limit")
 	}
@@ -130,7 +143,10 @@ func parseObject(dec *json.Decoder, depth int) ([]pair, error) {
 			return nil, refuse("duplicate object key")
 		}
 		seen[key] = struct{}{}
-		value, err := parseValue(dec, depth+1)
+		if err := chargeNode(nodes); err != nil {
+			return nil, err
+		}
+		value, err := parseValue(dec, depth+1, nodes)
 		if err != nil {
 			return nil, err
 		}
@@ -146,13 +162,13 @@ func parseObject(dec *json.Decoder, depth int) ([]pair, error) {
 	return pairs, nil
 }
 
-func parseArray(dec *json.Decoder, depth int) ([]any, error) {
+func parseArray(dec *json.Decoder, depth int, nodes *int) ([]any, error) {
 	if depth >= maxDepth {
 		return nil, refuse("JSON nesting exceeds the depth limit")
 	}
 	items := []any{}
 	for dec.More() {
-		item, err := parseValue(dec, depth+1)
+		item, err := parseValue(dec, depth+1, nodes)
 		if err != nil {
 			return nil, err
 		}

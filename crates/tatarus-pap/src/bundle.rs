@@ -323,6 +323,39 @@ pub fn rollback_platform_bundle(
     signers: &[&dyn Signer],
     as_of: UnixMillis,
 ) -> Result<(Envelope, PolicyBundleDocument, Vec<StatementSigner>), BundleSignError> {
+    rollback_platform_bundle_with_inventory(
+        last_good_envelope,
+        current_envelope,
+        new_version,
+        &TeamInventory::default(),
+        roots,
+        signers,
+        as_of,
+    )
+}
+
+/// Re-signs a verified `last_good` platform bundle's exact policy content under a strictly
+/// higher version with an explicit Registry [`TeamInventory`] (`POL-139`, `MODE-158`,
+/// `MODE-170`, `Grok-4`, `TG-AUD-016`, `F105-1,6`, `NTG-SWARM-018`).
+///
+/// - When `current_envelope` parses cleanly as a platform floor, computes the complete
+///   co-signed `rollback_exceptions` covering BOTH removed and weakened floor rules and
+///   proves `last_good` against `current_envelope`'s floor (`POL-062`).
+/// - When `current_envelope` has a corrupt/unloadable schema or floor (`NTG-SWARM-018`),
+///   still verifies `current_envelope`'s DSSE signatures, trust domain, and version so
+///   emergency rollback is never trapped by a broken active bundle!
+///
+/// # Errors
+/// Returns [`BundleSignError`] on signature, trust-domain, version, or proof failure.
+pub fn rollback_platform_bundle_with_inventory(
+    last_good_envelope: &Envelope,
+    current_envelope: Option<&Envelope>,
+    new_version: Option<BundleVersion>,
+    inventory: &TeamInventory,
+    roots: &TrustRoots,
+    signers: &[&dyn Signer],
+    as_of: UnixMillis,
+) -> Result<(Envelope, PolicyBundleDocument, Vec<StatementSigner>), BundleSignError> {
     let (good_doc, _) = verify_policy_bundle_envelope(last_good_envelope, roots, as_of)?;
     let PolicyBundleKind::Platform {
         floor_cedar,
@@ -335,8 +368,10 @@ pub fn rollback_platform_bundle(
         ));
     };
 
+    let good_schema = PolicySchema::parse(&good_doc.policy_schema)?;
     let mut highest = good_doc.version;
     let mut rollback_exceptions = Vec::new();
+    let mut parsed_current_floor: Option<(String, PolicySchema)> = None;
 
     if let Some(cur_env) = current_envelope {
         let (cur_doc, _) = verify_policy_bundle_envelope(cur_env, roots, as_of)?;
@@ -351,40 +386,28 @@ pub fn rollback_platform_bundle(
             ..
         } = &cur_doc.kind
         {
-            let cur_schema = PolicySchema::parse(&cur_doc.policy_schema)?;
-            let cur_floor = PlatformFloor::load(&BundleSource {
-                annotation_semantics: cur_doc.annotation_semantics,
-                version: BundleVersion(cur_doc.version),
-                schema: &cur_schema,
-                policies: cur_floor_cedar,
-            })
-            .map_err(|error| {
-                BundleSignError::Proof(ProofError::EngineLoad {
-                    owner: RuleId::PLATFORM.to_owned(),
-                    error,
+            // NTG-SWARM-018 + Grok-4 / TG-AUD-016: If the bad current bundle's schema and
+            // floor still load cleanly, compute exceptions for BOTH removed AND weakened
+            // floor rules and run full floor monotonicity proof. If the current bundle is
+            // corrupt/unloadable, fall back cleanly to standalone proof of `last_good`.
+            if let Ok(cur_schema) = PolicySchema::parse(&cur_doc.policy_schema)
+                && PlatformFloor::load(&BundleSource {
+                    annotation_semantics: cur_doc.annotation_semantics,
+                    version: BundleVersion(cur_doc.version),
+                    schema: &cur_schema,
+                    policies: cur_floor_cedar,
                 })
-            })?;
-            let good_schema = PolicySchema::parse(&good_doc.policy_schema)?;
-            let good_floor = PlatformFloor::load(&BundleSource {
-                annotation_semantics: good_doc.annotation_semantics,
-                version: BundleVersion(good_doc.version),
-                schema: &good_schema,
-                policies: &floor_cedar,
-            })
-            .map_err(|error| {
-                BundleSignError::Proof(ProofError::EngineLoad {
-                    owner: RuleId::PLATFORM.to_owned(),
-                    error,
-                })
-            })?;
-            let good_ids: BTreeSet<RuleId> = good_floor.rule_ids().cloned().collect();
-            let mut removed: Vec<RuleId> = cur_floor
-                .rule_ids()
-                .filter(|id| !good_ids.contains(id))
-                .cloned()
-                .collect();
-            removed.sort();
-            rollback_exceptions = removed;
+                .is_ok()
+                && let Ok(exceptions) = crate::proofs::compute_weakened_or_removed_floor_rules(
+                    cur_floor_cedar,
+                    &cur_schema,
+                    &floor_cedar,
+                    &good_schema,
+                )
+            {
+                rollback_exceptions = exceptions;
+                parsed_current_floor = Some((cur_floor_cedar.clone(), cur_schema));
+            }
         }
     }
 
@@ -404,7 +427,6 @@ pub fn rollback_platform_bundle(
     };
     validate_version(target_version)?;
 
-    let schema = PolicySchema::parse(&good_doc.policy_schema)?;
     let team_pairs: Vec<(Namespace, String)> = teams
         .iter()
         .map(|t| (t.namespace.clone(), t.cedar.clone()))
@@ -419,17 +441,27 @@ pub fn rollback_platform_bundle(
         ));
     }
 
-    // Re-verify confinement and non-skippable forbid proofs on the restored content.
+    let prev_floor_ref = parsed_current_floor
+        .as_ref()
+        .map(|(cedar, cur_schema)| (cedar.as_str(), cur_schema));
+    let effective_exceptions: &[RuleId] = if prev_floor_ref.is_some() {
+        &rollback_exceptions
+    } else {
+        &[]
+    };
+
+    // Re-verify confinement, floor monotonicity (against valid `current_envelope` with
+    // two-signer co-signed rollback exceptions), and non-skippable forbid proofs.
     prove_platform_bundle(&PlatformProofInput {
         trust_domain: &good_doc.trust_domain,
         version: BundleVersion(target_version),
-        schema: &schema,
+        schema: &good_schema,
         floor_cedar: &floor_cedar,
         teams: &team_pairs,
-        previous_floor: None,
-        floor_exceptions: &[],
+        previous_floor: prev_floor_ref,
+        floor_exceptions: effective_exceptions,
         distinct_signer_count: distinct_people,
-        inventory: &TeamInventory::default(),
+        inventory,
         recorded_corpus: &[],
     })?;
 
@@ -513,6 +545,7 @@ impl From<BundleLoadError> for BundleSignError {
             BundleLoadError::Statement(s) => Self::Statement(s),
             BundleLoadError::Schema(s) => Self::Schema(s),
             BundleLoadError::InvalidVersion(v) => Self::InvalidVersion(v),
+            BundleLoadError::FloorMonotonicity(p) => Self::Proof(p),
             other @ (BundleLoadError::EnvelopeJson(_)
             | BundleLoadError::UnknownBundleSchema(_)
             | BundleLoadError::CanonicalRoundTrip(_)
@@ -577,6 +610,10 @@ pub enum BundleLoadError {
     /// Assembling [`PolicyStore`] failed.
     #[error("policy store assembly failed: {0}")]
     Store(#[from] StoreError),
+    /// `POL-062` / `TG-AUD-054`: Candidate bundle silently weakened the active platform floor
+    /// without listing the loosened rule in two-signer `floor_exceptions`.
+    #[error("floor monotonicity check failed: {0}")]
+    FloorMonotonicity(#[from] ProofError),
     /// `POL-140` / `MODE-154`: [`VersionGuard`] rejected a rollback or conflicting digest.
     #[error("anti-rollback check failed: {0}")]
     Rollback(#[from] RollbackError),
@@ -586,6 +623,8 @@ pub enum BundleLoadError {
 #[derive(Debug)]
 pub struct ActiveBundle {
     store: PolicyStore,
+    floor_cedar: String,
+    policy_schema: PolicySchema,
     version: BundleVersion,
     payload_digest: Sha256Digest,
     annotation_semantics: u32,
@@ -753,7 +792,7 @@ impl EngineBundleLoader {
         let PolicyBundleKind::Platform {
             floor_cedar,
             teams,
-            floor_exceptions: _,
+            floor_exceptions,
         } = doc.kind
         else {
             return Err(BundleLoadError::ExpectedPlatformBundle);
@@ -771,6 +810,25 @@ impl EngineBundleLoader {
             owner: RuleId::PLATFORM.to_owned(),
             error,
         })?;
+
+        // TG-AUD-054: Verify floor monotonicity on Engine hot-reload transitions whenever
+        // transitioning to a new platform bundle (`version != active.version`), ensuring no
+        // higher-version bundle can silently drop or weaken an active floor rule without an
+        // explicit two-signer `floor_exceptions` declaration!
+        if let Some(active) = &self.active
+            && version > active.version
+        {
+            crate::proofs::prove_floor_monotonicity(
+                &self.trust_domain,
+                &active.floor_cedar,
+                &active.policy_schema,
+                &floor_cedar,
+                &schema,
+                &floor_exceptions,
+                verified.signers().len(),
+                &[],
+            )?;
+        }
 
         let mut loaded_teams = Vec::with_capacity(teams.len());
         for team_entry in teams {
@@ -804,6 +862,8 @@ impl EngineBundleLoader {
 
         Ok(ActiveBundle {
             store,
+            floor_cedar,
+            policy_schema: schema,
             version,
             payload_digest: digest,
             annotation_semantics: doc.annotation_semantics,
