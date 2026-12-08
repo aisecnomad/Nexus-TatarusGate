@@ -372,6 +372,13 @@ impl FencedTokenDatabase {
         self.zones.values().filter(|z| z.online).count()
     }
 
+    /// Whether strictly more than half of the configured availability zones are
+    /// online (`online > total / 2`, equivalent to `online * 2 > total` without
+    /// overflow) so disjoint partitions cannot both form a quorum.
+    fn has_zone_quorum(&self) -> bool {
+        self.online_zone_count() > self.zones.len() / 2
+    }
+
     /// Simulates losing one availability zone (`RMP-041`, `DEP-077`, `DEP-087`).
     /// If the primary resided in the lost zone, caller must invoke [`Self::complete_failover`].
     ///
@@ -455,16 +462,18 @@ impl FencedTokenDatabase {
     /// read only inside their 60 s window (`DEP-171`, `CCA-019`); only trees
     /// opened on the new primary are unaffected.
     ///
-    /// A primary is promoted only where a majority of the three zones is
-    /// online to elect it (`AG-AUD-035`). On one zone alone no write could
-    /// commit, so a failover there would advance the epoch, fence the former
-    /// primary and report [`ClusterDbState::Healthy`] for a region that cannot
-    /// take a write. It is refused, and the epoch, the lease and the state stay
-    /// as they were.
+    /// A primary is promoted only where a strict majority of the configured zones
+    /// is online to elect it (`AG-AUD-035`). Without a strict majority no write
+    /// could commit (and in an even-sized cluster two disjoint halves could
+    /// otherwise both elect a primary), so a failover there would advance the
+    /// epoch, fence the former primary and report [`ClusterDbState::Healthy`]
+    /// for a region that cannot take a write. It is refused, and the epoch, the
+    /// lease and the state stay as they were.
     ///
     /// # Errors
     /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online,
-    /// and [`StateStoreError::QuorumUnavailable`] if fewer than two zones are.
+    /// and [`StateStoreError::QuorumUnavailable`] if a strict majority of zones
+    /// is not online.
     pub fn complete_failover(
         &mut self,
         new_primary_id: impl Into<String>,
@@ -475,7 +484,7 @@ impl FencedTokenDatabase {
         if !is_online {
             return Err(StateStoreError::ZoneUnavailable);
         }
-        if self.online_zone_count() < 2 {
+        if !self.has_zone_quorum() {
             return Err(StateStoreError::QuorumUnavailable);
         }
         let next_epoch = FencingEpoch(self.active_lease.epoch.0.saturating_add(1));
@@ -537,8 +546,7 @@ impl FencedTokenDatabase {
                 current_epoch: self.active_lease.epoch.0,
             });
         }
-        let online_zones = self.zones.values().filter(|r| r.online).count();
-        if online_zones < 2 {
+        if !self.has_zone_quorum() {
             return Err(StateStoreError::QuorumUnavailable);
         }
         Ok(())
@@ -890,5 +898,54 @@ mod tests {
         let (_, other) = database();
         assert_ne!(one.issuer, other.issuer);
         assert_ne!(one, other);
+    }
+
+    #[test]
+    fn four_zone_cluster_requires_strict_majority_for_writes_and_failover() {
+        let (mut db, lease) = FencedTokenDatabase::new(
+            [
+                "az-1".to_owned(),
+                "az-2".to_owned(),
+                "az-3".to_owned(),
+                "az-4".to_owned(),
+            ],
+            "pg-primary-az1",
+        )
+        .unwrap();
+        let latency = Duration::from_millis(1);
+
+        // 3 of 4 online: strict majority holds.
+        db.simulate_zone_loss("az-4").unwrap();
+        assert_eq!(db.verify_write_lease(&lease, latency), Ok(()));
+
+        // 2 of 4 online: NOT a strict majority — writes and failover must both fail closed.
+        db.simulate_zone_loss("az-3").unwrap();
+        assert_eq!(
+            db.verify_write_lease(&lease, latency),
+            Err(StateStoreError::QuorumUnavailable)
+        );
+        assert_eq!(
+            db.complete_failover("pg-primary-az2", "az-2"),
+            Err(StateStoreError::QuorumUnavailable)
+        );
+        assert_eq!(db.active_lease, lease);
+
+        // Partition losing primary az-1 and az-2 (leaving az-3, az-4 = 2 of 4 online):
+        // failover must still fail closed with QuorumUnavailable.
+        db.recover_zone("az-3").unwrap();
+        db.recover_zone("az-4").unwrap();
+        db.simulate_zone_loss("az-1").unwrap();
+        db.simulate_zone_loss("az-2").unwrap();
+        assert_eq!(
+            db.complete_failover("pg-primary-az3", "az-3"),
+            Err(StateStoreError::QuorumUnavailable)
+        );
+        assert_eq!(db.db_state(), ClusterDbState::FailoverInProgress);
+
+        // Recovering a third zone restores strict majority (3 of 4) and permits failover.
+        db.recover_zone("az-2").unwrap();
+        let promoted = db.complete_failover("pg-primary-az3", "az-3").unwrap();
+        assert_eq!(promoted.epoch(), FencingEpoch(2));
+        assert_eq!(db.verify_write_lease(&promoted, latency), Ok(()));
     }
 }
