@@ -52,7 +52,16 @@ func Verify(data []byte, trusted map[string]ed25519.PublicKey) (Result, error) {
 	if len(trusted) == 0 {
 		return Result{}, errors.New("no trusted public keys")
 	}
+	seenKeys := make(map[[ed25519.PublicKeySize]byte]struct{}, len(trusted))
 	for id, key := range trusted {
+		canonicalKey, ok := canonicalEd25519Key(key)
+		if !ok {
+			return Result{}, errors.New("invalid or non-canonical Ed25519 public key")
+		}
+		if _, dup := seenKeys[canonicalKey]; dup {
+			return Result{}, errors.New("duplicate canonical Ed25519 public key in trust ring")
+		}
+		seenKeys[canonicalKey] = struct{}{}
 		actual, err := signingKeyID(key)
 		if err != nil || actual != id {
 			return Result{}, errors.New("public key does not match trusted key ID")
@@ -83,13 +92,26 @@ func Verify(data []byte, trusted map[string]ed25519.PublicKey) (Result, error) {
 	return Result{Count: head.Count, LastHash: head.Hash, MerkleRoot: "sha256:" + hex.EncodeToString(level[0][:])}, nil
 }
 
+// VerifyExpected verifies a receipt log against trusted and additionally checks
+// an optional expected Result to detect suffix truncation in key-ring mode.
+func VerifyExpected(data []byte, trusted map[string]ed25519.PublicKey, expected *Result) (Result, error) {
+	res, err := Verify(data, trusted)
+	if err != nil {
+		return Result{}, err
+	}
+	if expected != nil && res != *expected {
+		return Result{}, errors.New("receipt chain differs from the expected result")
+	}
+	return res, nil
+}
+
 // Head records the authenticated chain length and final receipt hash.
 type Head struct {
 	Count int
 	Hash  string
 }
 
-// VerifyChain authenticates a bounded JSONL stream against a pinned key.
+// VerifyChain authenticates a JSONL stream against a pinned key.
 // A trusted expected head also detects removal of a valid suffix.
 func VerifyChain(input io.Reader, key ed25519.PublicKey, expected *Head) (Head, error) {
 	signer, err := signingKeyID(key)
@@ -104,6 +126,12 @@ func VerifyChain(input io.Reader, key ed25519.PublicKey, expected *Head) (Head, 
 		return Head{}, errors.New("receipt chain differs from the expected head")
 	}
 	return head, nil
+}
+
+// ed25519FieldPrime is 2^255 - 19 in little-endian RFC 8032 encoding.
+var ed25519FieldPrime = [ed25519.PublicKeySize]byte{
+	0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
 }
 
 var smallOrderEd25519 = [7][ed25519.PublicKeySize]byte{
@@ -137,6 +165,19 @@ var smallOrderEd25519 = [7][ed25519.PublicKeySize]byte{
 	},
 }
 
+func isCanonicalEd25519(key [ed25519.PublicKeySize]byte) bool {
+	key[ed25519.PublicKeySize-1] &= 0x7f
+	for i := ed25519.PublicKeySize - 1; i >= 0; i-- {
+		if key[i] < ed25519FieldPrime[i] {
+			return true
+		}
+		if key[i] > ed25519FieldPrime[i] {
+			return false
+		}
+	}
+	return false
+}
+
 func isSmallOrderEd25519(pub ed25519.PublicKey) bool {
 	if len(pub) != ed25519.PublicKeySize {
 		return false
@@ -152,14 +193,30 @@ func isSmallOrderEd25519(pub ed25519.PublicKey) bool {
 	return false
 }
 
+func canonicalEd25519Key(pub ed25519.PublicKey) ([ed25519.PublicKeySize]byte, bool) {
+	var canonical [ed25519.PublicKeySize]byte
+	if len(pub) != ed25519.PublicKeySize {
+		return canonical, false
+	}
+	copy(canonical[:], pub)
+	if !isCanonicalEd25519(canonical) || isSmallOrderEd25519(pub) {
+		return canonical, false
+	}
+	return canonical, true
+}
+
 func signingKeyID(key ed25519.PublicKey) (string, error) {
 	if len(key) != ed25519.PublicKeySize {
 		return "", errors.New("invalid Ed25519 public key size")
 	}
-	if isSmallOrderEd25519(key) {
-		return "", errors.New("small-order Ed25519 public key rejected")
+	canonical, ok := canonicalEd25519Key(key)
+	if !ok {
+		if isSmallOrderEd25519(key) {
+			return "", errors.New("small-order Ed25519 public key rejected")
+		}
+		return "", errors.New("non-canonical Ed25519 public key rejected")
 	}
-	der, err := x509.MarshalPKIXPublicKey(key)
+	der, err := x509.MarshalPKIXPublicKey(ed25519.PublicKey(canonical[:]))
 	if err != nil {
 		return "", err
 	}
@@ -193,8 +250,8 @@ func verifyStream(input io.Reader, trusted map[string]ed25519.PublicKey, onVerif
 		if total > maxFile {
 			return Head{}, errors.New("receipt log exceeds the size limit")
 		}
-		if len(bytes.Trim(line, " \t\r\n\v\f")) == 0 {
-			continue
+		if bytes.ContainsAny(line, "\v\f") {
+			return Head{}, fmt.Errorf("receipt %d: non-JSON whitespace rejected", head.Count)
 		}
 		if head.Count == maxRecords {
 			return Head{}, errors.New("receipt count exceeds limit")
