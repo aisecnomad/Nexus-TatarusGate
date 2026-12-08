@@ -10,6 +10,7 @@ use std::fmt;
 
 use tatarus_core::{ResourceUri, Sha256Digest, Txn};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Client-supplied headers that are always stripped at the Envoy edge so a
 /// caller cannot spoof identity, forwarding, client-certificate metadata,
@@ -84,6 +85,54 @@ fn is_untrusted_inbound_header(lower: &str) -> bool {
             .any(|prefix| folded.starts_with(prefix))
 }
 
+/// The names of every header Envoy received on the inbound request, as the
+/// `ext_authz` check request or the `ext_proc` request-headers message lists
+/// them (`TG-AUD-002`, `NTG-SWARM-006`, `CCA-054`).
+///
+/// Every request-path entry point in [`crate::server`] takes this, so the
+/// spellings that only a list of the request's own header names can catch
+/// (the [`STRIPPED_UNTRUSTED_PREFIXES`] and underscore-folded names such as
+/// `X_Tatarus_Subject`) are always stripped. It is never empty. Envoy's
+/// request header map always holds the `:method` and `:path`
+/// pseudo-headers, so an empty list can only mean the adapter did not pass
+/// the names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundHeaderNames(Vec<String>);
+
+impl InboundHeaderNames {
+    /// Takes the inbound request's header names, trimmed and lowercased.
+    ///
+    /// # Errors
+    /// Returns [`MissingInboundHeaders`] if no name is left once blank names
+    /// are dropped.
+    pub fn new<I, S>(names: I) -> Result<Self, MissingInboundHeaders>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|name| name.as_ref().trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if names.is_empty() {
+            return Err(MissingInboundHeaders);
+        }
+        Ok(Self(names))
+    }
+
+    /// The names, trimmed and lowercased, in the order given.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// Error returned when [`InboundHeaderNames::new`] is given no header name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("the inbound request's header names were not supplied")]
+pub struct MissingInboundHeaders;
+
 /// Error returned when constructing an [`ExchangedCredential`] from an invalid
 /// header value.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -98,10 +147,18 @@ pub enum CredentialError {
 /// (`MODE-086`), cryptographically bound to `(audience, txn, cnf_thumbprint)`.
 ///
 /// Redacted in `Debug`, has no `Display` and no `Serialize`, so a credential
-/// cannot reach a log line by accident.
-#[derive(Clone, PartialEq, Eq)]
+/// cannot reach a log line by accident. It is not `Clone` and has no
+/// equality, and its value is wiped from memory when it is dropped (`CCA-011`):
+/// the only copy that leaves it is the one [`HeaderMutation::set_authorization`]
+/// takes, which is wiped in turn when that mutation is dropped.
+///
+/// ```compile_fail
+/// fn copy(credential: &tatarus_envoy::ExchangedCredential) -> tatarus_envoy::ExchangedCredential {
+///     credential.clone()
+/// }
+/// ```
 pub struct ExchangedCredential {
-    header_value: String,
+    header_value: Zeroizing<String>,
     bound_audience: ResourceUri,
     bound_txn: Option<Txn>,
     bound_cnf_thumbprint: Sha256Digest,
@@ -131,7 +188,7 @@ impl ExchangedCredential {
             return Err(CredentialError::InvalidCredentialValue);
         }
         Ok(Self {
-            header_value: format!("Bearer {token}"),
+            header_value: Zeroizing::new(format!("Bearer {token}")),
             bound_audience,
             bound_txn,
             bound_cnf_thumbprint,
@@ -162,14 +219,16 @@ impl ExchangedCredential {
     /// upstream Envoy `HeaderMutation`.
     #[must_use]
     pub fn expose_header_value(&self) -> &str {
-        &self.header_value
+        self.header_value.as_str()
     }
 }
 
 /// Header mutations returned by `ext_proc` to Envoy before forwarding upstream
 /// (`MODE-086..088`).
 ///
-/// Redacts any `authorization` header value in `Debug` output.
+/// Redacts any `authorization` header value in `Debug` output, and wipes
+/// every value it sets from memory when it is dropped, the injected
+/// credential included (`CCA-011`).
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct HeaderMutation {
     /// Lowercase header names to remove from the upstream request.
@@ -195,6 +254,14 @@ impl fmt::Debug for HeaderMutation {
             .field("remove_headers", &self.remove_headers)
             .field("set_headers", &safe_headers)
             .finish()
+    }
+}
+
+impl Drop for HeaderMutation {
+    fn drop(&mut self) {
+        for (_, value) in &mut self.set_headers {
+            value.zeroize();
+        }
     }
 }
 
@@ -236,8 +303,13 @@ impl HeaderMutation {
     pub fn set_authorization(&mut self, credential: &ExchangedCredential) {
         self.remove_headers
             .retain(|h| !h.eq_ignore_ascii_case("authorization"));
-        self.set_headers
-            .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        self.set_headers.retain_mut(|(k, v)| {
+            let keep = !k.eq_ignore_ascii_case("authorization");
+            if !keep {
+                v.zeroize();
+            }
+            keep
+        });
         self.set_headers.push((
             "authorization".to_owned(),
             credential.expose_header_value().to_owned(),

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 498 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 503 named tests.
 
 ## By section
 
@@ -355,13 +355,16 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** After `Cleared::revocation` succeeds, `process_ext_proc_request` calls `TokenExchangePort` for the target backend audience and returns a `HeaderMutation` stripping inbound `authorization` and setting the short-lived exchanged `Bearer` credential (rejecting CRLF/control characters and redacting tokens in `Debug`). On Token Service failure it closes the operation as `NotSent` and returns `503 DependencyUnavailable` with `Retry-After`.
+**Shows.** After `Cleared::revocation` succeeds, `process_ext_proc_request` calls `TokenExchangePort` for the target backend audience and returns a `HeaderMutation` stripping inbound `authorization` and setting the short-lived exchanged `Bearer` credential (rejecting CRLF/control characters and redacting tokens in `Debug`). On Token Service failure it closes the operation as `NotSent` and returns `503 DependencyUnavailable` with `Retry-After`. Every request-path entry point takes a `DispatchIntentPort`, and the dispatch intent is recorded before every exchange (the replay harness counts one intent per exchange); a Receipt WAL that cannot record it means the Token Service is never asked (`503 RecordUnavailable`, or `403 PolicyError` on a malformed reply). A call the Engine resolved to an agent with `hops_left` zero is refused `403 HopBudgetExhausted`, and any `hops_left` above the platform ceiling `403 PolicyError`, before the intent or the exchange, by the Engine's target and not the adapter's. `ExchangedCredential` is not `Clone` (a `compile_fail` doctest) and has no equality.
 
-**Does not show.** Calling the production Token Service over mTLS and forwarding the mutated request through a live Envoy proxy to a backend fixture.
+**Does not show.** Calling the production Token Service over mTLS and forwarding the mutated request through a live Envoy proxy to a backend fixture. The credential's audience is compared only with the adapter's `ExchangeBinding`, not with the Engine's decision, because `tatarus_pep::Target` carries no audience; and `hops_left` is the adapter's, because `TokenFacts` carries none (the Token Service spends the hop from the parent token itself). That the credential and the header values are wiped on drop is a property of their types (`Zeroizing`, a `Drop` that zeroizes) and is not observed by a test; copies the adapter makes for the gRPC reply are outside this crate.
 
 Tests:
 - `tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios`
 - `tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent`
+- `tatarus-envoy::differential_replay::gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failure`
+- `tatarus-envoy::differential_replay::each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent`
+- `tatarus-envoy::differential_replay::a_hop_budget_the_engine_target_cannot_spend_is_refused_before_the_intent`
 - `tatarus-envoy::lib::headers::tests::credential_rejects_crlf_and_redacts_in_debug`
 - `tatarus-envoy::property_invariants::credential_rejects_control_or_whitespace_and_never_leaks_in_debug`
 
@@ -381,13 +384,16 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** No caller token is ever forwarded: `HeaderMutation::strip_untrusted()` strips inbound `authorization` and identity headers, `ExchangedCredential` is injected only after Gate 7 exchange succeeds, and misconfigured or failed-exchange streams return zero credentials.
+**Shows.** No caller token is ever forwarded: `HeaderMutation::strip_untrusted()` strips inbound `authorization` and identity headers, `ExchangedCredential` is injected only after Gate 7 exchange succeeds, and misconfigured or failed-exchange streams return zero credentials. Every request-path entry point (`check_ext_authz`, `process_ext_proc_request`, `run_envoy_request_path`) takes the request's `InboundHeaderNames`, which cannot be empty, so each filter also strips the untrusted prefixes and underscore-folded spellings such as `X_Tatarus_Subject` and `Authoriza_tion`.
 
-**Does not show.** Live Envoy route bypass tests confirming the backend fixture receives no `Authorization` header when `ext_proc` is turned off in Envoy's config.
+**Does not show.** Live Envoy route bypass tests confirming the backend fixture receives no `Authorization` header when `ext_proc` is turned off in Envoy's config. Whether the adapter passes every header name Envoy sent: the crate can refuse only an empty list.
 
 Tests:
 - `tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service`
 - `tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent`
+- `tatarus-envoy::differential_replay::envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end`
+- `tatarus-envoy::differential_replay::each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent`
+- `tatarus-envoy::differential_replay::inbound_header_names_are_never_empty`
 
 ### MODE-097: Recorded requests are replayed through every data plane; any difference fails the row
 
