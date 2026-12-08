@@ -2388,7 +2388,13 @@ evidence:
     on two real synchronous standbys, and refuses a blocked write, loss of quorum, and reuse after a primary
     restart.
   not_shown: The named tests use an in-process store. The three-zone production Token Service and its
-    fenced database failover still require a deployed run.
+    fenced database failover still require a deployed run. The native drill does not keep both standbys
+    down long enough to show backends abandoned in a commit-time synchronous-replication wait piling up;
+    that wait is bounded by neither the client deadline nor the server's statement timeout. The cancelled synchronous-replication wait, which
+    PostgreSQL ends with a warning and a successful COMMIT, is exercised only against a scripted in-process
+    backend in the tatarus-postgres-replay unit tests, whose wire frames are hand-built. The refusal of a
+    COMMIT result that arrives after the client deadline is tested through the function that ends
+    `consume`, not through `consume` itself.
 - requirement: DEL-102
   covers: partial
   tests:
