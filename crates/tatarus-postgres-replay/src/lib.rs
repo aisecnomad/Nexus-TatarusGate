@@ -2,18 +2,22 @@
 //! primary. The caller supplies its SPIFFE identity source and the database's
 //! expected SPIFFE ID. All database traffic uses direct, authenticated TLS 1.3.
 
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use tatarus_core::limits::deadline::POSTGRES;
 use tatarus_core::{Jti, SpiffeId, UnixMillis};
 use tatarus_exchange_proof::{AsyncReplayStore, ReplayError};
 use tatarus_net::{ExpectedServer, IdentitySource, PeerIdentity, WorkloadIdentity, client_config};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_postgres::{Client, Config, NoTls, Statement, config::SslMode};
+use tokio_postgres::{AsyncMessage, Client, Config, NoTls, Statement, config::SslMode};
 
 const CONSUME: &str = "SELECT CASE WHEN current_setting('synchronous_standby_names') <> ''
     AND current_setting('synchronous_commit') = 'remote_apply'
@@ -50,6 +54,73 @@ pub struct PostgresReplay {
 struct Session {
     client: Client,
     driver: JoinHandle<()>,
+    // Set by the driver when the server sends any notice. A cancelled
+    // synchronous-replication wait is only a warning beside a successful COMMIT.
+    notice: Arc<AtomicBool>,
+}
+
+impl Session {
+    async fn open<S>(config: &Config, stream: S) -> Result<Self, ReplayError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (client, connection) = config
+            .connect_raw(stream, NoTls)
+            .await
+            .map_err(|_| ReplayError::Unavailable)?;
+        let notice = Arc::new(AtomicBool::new(false));
+        let seen = notice.clone();
+        let driver = tokio::spawn(async move {
+            let mut connection = connection;
+            // Driver errors also close the client and fail every waiter.
+            while let Some(Ok(message)) = poll_fn(|cx| connection.poll_message(cx)).await {
+                if let AsyncMessage::Notice(_) = message {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        Ok(Self {
+            client,
+            driver,
+            notice,
+        })
+    }
+
+    /// Runs one admission transaction and returns whether the nonce was new.
+    async fn admit(
+        &mut self,
+        statement: &Statement,
+        actor: &SpiffeId,
+        nonce: &Jti,
+        expires_at: UnixMillis,
+    ) -> Result<bool, ReplayError> {
+        // The session is idle, so no earlier notice can still be in flight.
+        self.notice.store(false, Ordering::SeqCst);
+        let txn = self
+            .client
+            .transaction()
+            .await
+            .map_err(|_| ReplayError::Unavailable)?;
+        let accepted: bool = txn
+            .query_one(
+                statement,
+                &[&actor.as_str(), &nonce.as_str(), &expires_at.as_millis()],
+            )
+            .await
+            .and_then(|row| row.try_get(0))
+            .map_err(|_| ReplayError::Unavailable)?;
+        // A successful SELECT may arrive before the WAL is durable. Only
+        // an acknowledged COMMIT can admit the exchange.
+        txn.commit().await.map_err(|_| ReplayError::Unavailable)?;
+        // PostgreSQL ends a sync-rep wait it cancels (statement timeout,
+        // shutdown, query cancel) with a warning and a successful COMMIT that
+        // exists only on the primary. The notice precedes that COMMIT result
+        // on the wire, so any notice means the standbys may lack the nonce.
+        if self.notice.load(Ordering::SeqCst) {
+            return Err(ReplayError::Unavailable);
+        }
+        Ok(accepted)
+    }
 }
 
 impl Drop for Session {
@@ -96,16 +167,8 @@ impl PostgresReplay {
                 .user(user)
                 .dbname(database)
                 .ssl_mode(SslMode::Disable)
-                .options("-c search_path=pg_catalog -c statement_timeout=50ms -c synchronous_commit=remote_apply");
-            let (client, connection) = config
-                .connect_raw(encrypted, NoTls)
-                .await
-                .map_err(|_| ReplayError::Unavailable)?;
-            let driver = tokio::spawn(async move {
-                // Driver errors also close the client and fail every waiter.
-                let _closed = connection.await;
-            });
-            let session = Session { client, driver };
+                .options("-c search_path=pg_catalog -c statement_timeout=500ms -c synchronous_commit=remote_apply");
+            let session = Session::open(&config, encrypted).await?;
             let allowed: bool = session
                 .client
                 .query_one(WRITER, &[])
@@ -151,6 +214,11 @@ impl PostgresReplay {
     }
 }
 
+/// True once the primary's database deadline has elapsed since `started`.
+fn past_deadline(started: Instant) -> bool {
+    started.elapsed() >= POSTGRES
+}
+
 impl AsyncReplayStore for PostgresReplay {
     async fn consume(
         &self,
@@ -158,6 +226,7 @@ impl AsyncReplayStore for PostgresReplay {
         nonce: &Jti,
         expires_at: UnixMillis,
     ) -> Result<(), ReplayError> {
+        let started = Instant::now();
         let admission = async {
             let mut slot = self.session.lock().await;
             let before = self.valid_session()?;
@@ -168,24 +237,13 @@ impl AsyncReplayStore for PostgresReplay {
             // timeout or ambiguous commit drops the driver and retires the
             // connection. A cancelled waiter has never taken the session.
             let mut session = slot.take().ok_or(ReplayError::Unavailable)?;
-            let txn = session
-                .client
-                .transaction()
-                .await
-                .map_err(|_| ReplayError::Unavailable)?;
-            let accepted: bool = txn
-                .query_one(
-                    &self.statement,
-                    &[&actor.as_str(), &nonce.as_str(), &expires_at.as_millis()],
-                )
-                .await
-                .and_then(|row| row.try_get(0))
-                .map_err(|_| ReplayError::Unavailable)?;
-            // A successful SELECT may arrive before the WAL is durable. Only
-            // an acknowledged COMMIT can admit the exchange.
-            txn.commit().await.map_err(|_| ReplayError::Unavailable)?;
+            let accepted = session
+                .admit(&self.statement, actor, nonce, expires_at)
+                .await?;
             let after = self.valid_session()?;
-            if after < before || after >= expires_at {
+            // The timeout below polls this future before its timer, so a
+            // COMMIT result that was queued while the task stalled would win.
+            if after < before || after >= expires_at || past_deadline(started) {
                 return Err(ReplayError::Unavailable);
             }
             *slot = Some(session);
@@ -198,5 +256,115 @@ impl AsyncReplayStore for PostgresReplay {
         timeout(POSTGRES, admission)
             .await
             .map_err(|_| ReplayError::Unavailable)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const CANCELLED_WAIT: &[u8] = b"SWARNING\0VWARNING\0C01000\0Mcanceling wait for synchronous replication due to user request\0\0";
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(
+            &u32::try_from(body.len().saturating_add(4))
+                .unwrap()
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A scripted PostgreSQL backend: it answers the startup, one prepare and
+    /// one BEGIN / SELECT / COMMIT transaction. With `notice` set it reports
+    /// the cancelled synchronous-replication wait warning and still returns
+    /// COMMIT success, as PostgreSQL does after a local commit.
+    async fn backend(mut sock: TcpStream, notice: bool) {
+        let mut startup =
+            vec![0; usize::try_from(sock.read_u32().await.unwrap().saturating_sub(4)).unwrap()];
+        sock.read_exact(&mut startup).await.unwrap();
+        let mut out = frame(b'R', &0_u32.to_be_bytes());
+        out.extend(frame(b'Z', b"I"));
+        sock.write_all(&out).await.unwrap();
+        let (mut executing, mut in_txn) = (false, false);
+        while let Ok(tag) = sock.read_u8().await {
+            let mut body =
+                vec![0; usize::try_from(sock.read_u32().await.unwrap().saturating_sub(4)).unwrap()];
+            sock.read_exact(&mut body).await.unwrap();
+            let mut out = Vec::new();
+            match tag {
+                b'B' => executing = true,
+                b'Q' if body.starts_with(b"BEGIN") => {
+                    in_txn = true;
+                    out.extend(frame(b'C', b"BEGIN\0"));
+                    out.extend(frame(b'Z', b"T"));
+                }
+                b'Q' => {
+                    in_txn = false;
+                    if notice {
+                        out.extend(frame(b'N', CANCELLED_WAIT));
+                    }
+                    out.extend(frame(b'C', b"COMMIT\0"));
+                    out.extend(frame(b'Z', b"I"));
+                }
+                b'S' if executing => {
+                    out.extend(frame(b'2', b""));
+                    out.extend(frame(b'D', &[0, 1, 0, 0, 0, 1, 1]));
+                    out.extend(frame(b'C', b"SELECT 1\0"));
+                    out.extend(frame(b'Z', b"T"));
+                }
+                b'S' => {
+                    out.extend(frame(b'1', b""));
+                    out.extend(frame(b't', &[0, 3, 0, 0, 0, 25, 0, 0, 0, 25, 0, 0, 0, 20]));
+                    out.extend(frame(
+                        b'T',
+                        b"\0\x01c\0\0\0\0\0\0\0\0\0\0\x10\0\x01\xff\xff\xff\xff\0\0",
+                    ));
+                    out.extend(frame(b'Z', if in_txn { b"T" } else { b"I" }));
+                }
+                b'X' => return,
+                _ => {}
+            }
+            sock.write_all(&out).await.unwrap();
+        }
+    }
+
+    async fn admit(notice: bool) -> Result<bool, ReplayError> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { backend(listener.accept().await.unwrap().0, notice).await });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut config = Config::new();
+        config
+            .user("writer")
+            .dbname("proof")
+            .ssl_mode(SslMode::Disable);
+        let mut session = Session::open(&config, stream).await.unwrap();
+        let statement = session.client.prepare(CONSUME).await.unwrap();
+        let actor = SpiffeId::parse("spiffe://replay.test/ns/finance/sa/agent").unwrap();
+        let nonce = Jti::parse("04269bf0-f985-4ee3-9c77-1c031bcde669").unwrap();
+        session
+            .admit(&statement, &actor, &nonce, UnixMillis::from_secs(60))
+            .await
+    }
+
+    #[test]
+    fn deadline_is_measured_on_a_monotonic_clock() {
+        let now = Instant::now();
+        assert!(!past_deadline(now));
+        assert!(past_deadline(now.checked_sub(POSTGRES).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn acknowledged_commit_admits() {
+        assert_eq!(admit(false).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn commit_after_cancelled_replication_wait_is_unavailable() {
+        assert_eq!(admit(true).await, Err(ReplayError::Unavailable));
     }
 }
