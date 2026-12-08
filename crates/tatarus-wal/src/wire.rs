@@ -131,9 +131,9 @@ pub struct HealthReport {
     /// The bytes of a torn tail the replica cut when it last opened its log.
     pub dropped_bytes_at_open: u64,
     /// How many contradicting statements the replica has refused since it
-    /// started: a different statement for a subject it holds one for, or the
-    /// other half of an operation from another instance than the one that
-    /// wrote the half it holds.
+    /// started: a different statement for a subject it holds one for, or an
+    /// intent or an outcome of an operation from another instance than the
+    /// one that dispatched it.
     pub conflicts_refused: u64,
 }
 

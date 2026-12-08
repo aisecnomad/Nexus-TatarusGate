@@ -43,8 +43,8 @@ use tatarus_core::{OperationId, Outcome, Sha256Digest, UnixMillis};
 use crate::access::WalAccess;
 use crate::record::{RecordError, VerifiedRecord, WalRecord, Writer};
 use crate::statement::{
-    ApprovalUse, DispatchIntent, DispatchOutcome, MintRecord, RevocationAccepted, Statement,
-    StatementKind,
+    ApprovalUse, DispatchIntent, DispatchOutcome, MintKind, MintRecord, Resolution,
+    RevocationAccepted, Statement, StatementKind,
 };
 
 /// How long a committed outcome may wait for its receipt before its absence
@@ -109,8 +109,11 @@ impl VerifiedRecords {
     /// signed, and not that the workload may say what the statement says.
     /// Every enrolled node has such a key, and an approval use and an
     /// accepted revocation name no writer at all. So a record is kept only
-    /// if the workload its key is certified for is granted the record's kind
-    /// in `writers`: the same grants the replicas are configured with.
+    /// if the workload its key is certified for is granted the statement in
+    /// `writers`: the same grants the replicas are configured with. The
+    /// grant is of the statement's kind, but for a person's decision on an
+    /// unknown outcome, which only a resolver is granted
+    /// ([`WalAccess::allow_resolver`]).
     ///
     /// The second value holds the records that were not kept, each as an
     /// [`UnverifiedRecord`] with [`RecordError::WriterNotGranted`]. Pass
@@ -124,7 +127,7 @@ impl VerifiedRecords {
         let mut sorted = Self::default();
         let mut refused = Vec::new();
         for record in records {
-            if !writers.may_write(record.subject(), record.statement().kind()) {
+            if !writers.may_write(record.subject(), record.statement()) {
                 refused.push(UnverifiedRecord::new(
                     record.record(),
                     RecordError::WriterNotGranted,
@@ -267,11 +270,16 @@ pub enum FindingKind {
     ApprovalUseWithoutOutcome,
     /// Two different intents were written for one operation ID.
     ConflictingIntents,
+    /// The outcomes of one operation contradict each other: two different
+    /// statements of how the dispatch ended, or of what one way of
+    /// resolving it found, or two resolutions that settle it differently.
+    ConflictingOutcomes,
     /// The intent, a mint, or an approval use for one operation name
     /// different delegation trees.
     TxnDisagreement,
     /// The intent and a mint for one operation name different request
-    /// digests. A mint that carries no request digest does not disagree.
+    /// digests, or the mint names none. A mint for a status call is for
+    /// another request and is not compared.
     RequestDigestDisagreement,
     /// The intent, a mint, or an approval use for one operation name
     /// different approval digests, an approval was used for an intent
@@ -282,9 +290,10 @@ pub enum FindingKind {
     ApprovedWithoutApprovalUse,
     /// The intent and a mint for one operation name different subjects.
     SubjectDisagreement,
-    /// A non-resolution outcome was written by another node than the
-    /// operation's intent: another workload, or another instance of the
-    /// same workload (see [`Writer`]).
+    /// An outcome that is not a person's decision was written by another
+    /// node than the operation's intent: another workload, or another
+    /// instance of the same workload (see [`Writer`]). It closes no intent
+    /// and resolves nothing.
     OutcomeNodeDisagreement,
     /// One approval ticket appears in more than one record. A ticket is
     /// single-use; a second record is a second use, including on another
@@ -296,19 +305,23 @@ pub enum FindingKind {
     /// [`INTENT_WITHOUT_OUTCOME_AFTER`] ago, and no later statement says
     /// what became of the call.
     UnresolvedOutcome,
+    /// An outcome says it resolves an earlier one, and the operation's
+    /// dispatch did not end `unknown`.
+    ResolutionWithoutUnknown,
     /// A record did not verify, or its signer may not write its kind.
     UnverifiedRecord,
 }
 
 impl FindingKind {
     /// Every kind.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::IntentWithoutOutcome,
         Self::OutcomeWithoutIntent,
         Self::MintWithoutIntent,
         Self::HighImpactWithoutMint,
         Self::ApprovalUseWithoutOutcome,
         Self::ConflictingIntents,
+        Self::ConflictingOutcomes,
         Self::TxnDisagreement,
         Self::RequestDigestDisagreement,
         Self::ApprovalDigestDisagreement,
@@ -318,6 +331,7 @@ impl FindingKind {
         Self::ApprovalTicketReused,
         Self::CommittedWithoutReceipt,
         Self::UnresolvedOutcome,
+        Self::ResolutionWithoutUnknown,
         Self::UnverifiedRecord,
     ];
 
@@ -341,9 +355,12 @@ impl FindingKind {
                 "An approval was used and no outcome arrived; close it as unknown."
             }
             Self::ConflictingIntents => "Two different intents were written for one operation.",
+            Self::ConflictingOutcomes => {
+                "The outcomes recorded for one operation contradict each other."
+            }
             Self::TxnDisagreement => "Records for one operation name different delegation trees.",
             Self::RequestDigestDisagreement => {
-                "Records for one operation name different request digests."
+                "Records for one operation name different request digests, or a mint names none."
             }
             Self::ApprovalDigestDisagreement => {
                 "Records for one operation name different approval digests."
@@ -353,10 +370,13 @@ impl FindingKind {
             }
             Self::SubjectDisagreement => "Records for one operation name different subjects.",
             Self::OutcomeNodeDisagreement => {
-                "A non-resolution outcome was written by a node different from the intent writer."
+                "An outcome was written by a node different from the intent writer."
             }
             Self::UnresolvedOutcome => {
                 "An outcome of unknown has not been resolved; what the call did is not known."
+            }
+            Self::ResolutionWithoutUnknown => {
+                "An outcome resolves an operation whose outcome was not unknown."
             }
             Self::ApprovalTicketReused => "One approval ticket was used in more than one record.",
             Self::CommittedWithoutReceipt => {
@@ -376,6 +396,7 @@ impl FindingKind {
             | Self::MintWithoutIntent
             | Self::HighImpactWithoutMint
             | Self::ConflictingIntents
+            | Self::ConflictingOutcomes
             | Self::TxnDisagreement
             | Self::RequestDigestDisagreement
             | Self::ApprovalDigestDisagreement
@@ -386,6 +407,7 @@ impl FindingKind {
             | Self::CommittedWithoutReceipt
             // The operation is already recorded as unknown.
             | Self::UnresolvedOutcome
+            | Self::ResolutionWithoutUnknown
             | Self::UnverifiedRecord => None,
         }
     }
@@ -404,12 +426,16 @@ pub struct Finding {
     pub records: Vec<Sha256Digest>,
 }
 
+/// Statements by operation, and for each operation by the digest of the
+/// record that holds them.
+type Grouped<'a, T> = BTreeMap<OperationId, BTreeMap<Sha256Digest, &'a T>>;
+
 /// Groups records by operation, one entry for each digest.
 fn by_operation<T>(
     records: &[Attested<T>],
     operation_of: impl Fn(&T) -> Option<&OperationId>,
-) -> BTreeMap<OperationId, BTreeMap<Sha256Digest, &T>> {
-    let mut grouped: BTreeMap<OperationId, BTreeMap<Sha256Digest, &T>> = BTreeMap::new();
+) -> Grouped<'_, T> {
+    let mut grouped: Grouped<'_, T> = BTreeMap::new();
     for record in records {
         if let Some(operation_id) = operation_of(&record.statement) {
             grouped
@@ -453,17 +479,41 @@ fn txns_disagree(
     trees.len() > 1
 }
 
-/// Request digests named by the intents and by mints that carry one.
+/// Whether a mint is for a status call: a token for the status tool alone,
+/// to ask the backend what became of the operation.
+///
+/// Such a token is not for the operation's request and does not carry its
+/// approval (Architecture specification, "Resolving an unknown outcome"),
+/// so neither digest is expected on its mint.
+fn for_status_call(mint: &MintRecord) -> bool {
+    mint.kind == MintKind::StatusLookup
+}
+
+/// Whether the intents and mints of one operation disagree about the
+/// request.
+///
+/// A mint that names an operation is for that operation's request and says
+/// which. One that carries no digest has not said what its token was for,
+/// and that is a disagreement: otherwise a token for another request could
+/// be minted against the operation and never be compared. A mint for a
+/// status call is for another request and is left out.
 fn request_digests_disagree(
     intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
     mints: Option<&BTreeMap<Sha256Digest, &MintRecord>>,
 ) -> bool {
     let mut digests = BTreeSet::new();
     digests.extend(intents.values().map(|intent| intent.request_digest));
-    if let Some(mints) = mints {
-        digests.extend(mints.values().filter_map(|mint| mint.request_digest));
+    let mut mint_omits = false;
+    let mints = mints.into_iter().flat_map(BTreeMap::values);
+    for mint in mints.filter(|mint| !for_status_call(mint)) {
+        match mint.request_digest {
+            Some(digest) => {
+                digests.insert(digest);
+            }
+            None => mint_omits = true,
+        }
     }
-    digests.len() > 1
+    digests.len() > 1 || mint_omits
 }
 
 /// Subjects named by the intents and mints of one operation.
@@ -492,33 +542,131 @@ fn writers_of<'a>(
     intents.chain(outcomes).collect()
 }
 
-/// Whether a non-resolution outcome was signed by another instance than the
-/// ones that signed the operation's intents.
+/// The instances that signed the intents of one operation.
+fn intent_writers<'a>(
+    intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
+    writers: &BTreeMap<Sha256Digest, &'a Writer>,
+) -> BTreeSet<&'a Writer> {
+    intents
+        .keys()
+        .filter_map(|digest| writers.get(digest).copied())
+        .collect()
+}
+
+/// Whether an outcome was signed by another instance than the ones that
+/// signed the operation's intents, and is not a person's decision.
+///
+/// The instance that dispatched a call says how the dispatch ended and what
+/// a re-send or a status call found. A person's decision is written by a
+/// resolver and is held to that grant instead, before it gets here
+/// ([`VerifiedRecords::from_verified`]).
 ///
 /// The comparison is of who signed and not of the `node` the statements
 /// name: every pod of one deployment names the same workload, and only the
 /// certificate of the signing key tells them apart.
-fn outcome_nodes_disagree(
-    intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
-    outcomes: Option<&BTreeMap<Sha256Digest, &DispatchOutcome>>,
+fn from_another_node(
+    intent_writers: &BTreeSet<&Writer>,
+    digest: &Sha256Digest,
+    outcome: &DispatchOutcome,
     writers: &BTreeMap<Sha256Digest, &Writer>,
 ) -> bool {
-    let Some(outcomes) = outcomes else {
-        return false;
-    };
-    let intent_writers: BTreeSet<&Writer> = intents
-        .keys()
-        .filter_map(|digest| writers.get(digest).copied())
-        .collect();
-    if intent_writers.is_empty() {
-        return false;
+    !outcome.is_persons_decision()
+        && !intent_writers.is_empty()
+        && writers
+            .get(digest)
+            .is_none_or(|writer| !intent_writers.contains(writer))
+}
+
+/// For each operation, the outcomes that say what became of it: those
+/// signed by an instance that signed one of its intents, and a person's
+/// decision.
+///
+/// An outcome from another instance is reported as an outcome node
+/// disagreement and is not among these, so it closes no intent and
+/// resolves no `unknown`: a record that should not exist does not make a
+/// finding go away. An operation with no intent has no instance to compare
+/// with. Its outcomes are all kept, and it is reported as an outcome
+/// without intent.
+fn standing_outcomes<'a>(
+    intents: &Grouped<'_, DispatchIntent>,
+    outcomes: &Grouped<'a, DispatchOutcome>,
+    writers: &BTreeMap<Sha256Digest, &Writer>,
+) -> Grouped<'a, DispatchOutcome> {
+    let mut standing = Grouped::new();
+    for (operation_id, operation_outcomes) in outcomes {
+        let dispatchers = intents
+            .get(operation_id)
+            .map(|operation_intents| intent_writers(operation_intents, writers))
+            .unwrap_or_default();
+        let kept: BTreeMap<Sha256Digest, &DispatchOutcome> = operation_outcomes
+            .iter()
+            .filter(|(digest, outcome)| !from_another_node(&dispatchers, digest, outcome, writers))
+            .map(|(digest, outcome)| (*digest, *outcome))
+            .collect();
+        if !kept.is_empty() {
+            standing.insert(operation_id.clone(), kept);
+        }
     }
-    outcomes.iter().any(|(digest, outcome)| {
-        outcome.resolved_by.is_none()
-            && writers
-                .get(digest)
-                .is_none_or(|writer| !intent_writers.contains(writer))
-    })
+    standing
+}
+
+/// Whether the outcomes of one operation contradict each other.
+///
+/// Two different statements of how the dispatch ended, or of what one way
+/// of resolving it found, are statements one replica would not hold
+/// together: the replicas disagree. Two resolutions by different ways that
+/// each settle the operation, differently, are a contradiction any replica
+/// holds.
+fn outcomes_conflict(outcomes: &BTreeMap<Sha256Digest, &DispatchOutcome>) -> bool {
+    let repeated_way = outcomes.values().enumerate().any(|(index, outcome)| {
+        outcomes
+            .values()
+            .skip(index.saturating_add(1))
+            .any(|other| other.resolved_by == outcome.resolved_by)
+    });
+    let mut settled = outcomes
+        .values()
+        .filter(|outcome| outcome.resolved_by.is_some() && outcome.outcome != Outcome::Unknown)
+        .map(|outcome| outcome.outcome);
+    let settled_differently = settled
+        .next()
+        .is_some_and(|first| settled.any(|other| other != first));
+    repeated_way || settled_differently
+}
+
+/// The resolutions among the standing outcomes of one operation that had
+/// nothing to resolve, together with the outcomes that show it.
+///
+/// A re-send or a status call answers an `unknown` that the dispatch ended
+/// with. A person's decision does too, and it may also stand alone: where
+/// the instance that dispatched the call is gone, it never recorded how the
+/// dispatch ended, and a person decides (Architecture specification,
+/// "Resolving an unknown outcome").
+fn resolutions_without_unknown(
+    outcomes: &BTreeMap<Sha256Digest, &DispatchOutcome>,
+) -> Option<Vec<Sha256Digest>> {
+    let ended = || {
+        outcomes
+            .iter()
+            .filter(|(_, outcome)| outcome.resolved_by.is_none())
+    };
+    if ended().any(|(_, outcome)| outcome.outcome == Outcome::Unknown) {
+        return None;
+    }
+    let dispatch_ended = ended().next().is_some();
+    let baseless: Vec<Sha256Digest> = outcomes
+        .iter()
+        .filter(|(_, outcome)| match outcome.resolved_by {
+            None => false,
+            Some(Resolution::Person) => dispatch_ended,
+            Some(Resolution::Resend | Resolution::StatusLookup) => true,
+        })
+        .map(|(digest, _)| *digest)
+        .collect();
+    if baseless.is_empty() {
+        return None;
+    }
+    Some(ended().map(|(digest, _)| *digest).chain(baseless).collect())
 }
 
 /// The records of an operation whose outcome is still unknown, and when it
@@ -546,7 +694,8 @@ fn unresolved_unknown(
 ///
 /// An approval use or mint must agree with every intent's approval digest.
 /// An intent that specifies an approval digest disagrees with any mint that
-/// omits `approval_h`.
+/// omits `approval_h`, but for a mint for a status call, which carries no
+/// approval.
 fn approval_digests_disagree(
     intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
     mints: Option<&BTreeMap<Sha256Digest, &MintRecord>>,
@@ -579,7 +728,7 @@ fn approval_digests_disagree(
                     digests.insert(digest);
                     bound_elsewhere = true;
                 }
-                None => mint_omits = true,
+                None => mint_omits |= !for_status_call(mint),
             }
         }
     }
@@ -615,9 +764,12 @@ fn approved_without_approval_use(
 /// Rules, with `deadline` the latest call deadline among an operation's
 /// intents:
 ///
-/// - **Intent without outcome**: no outcome of any kind for the operation,
+/// - **Intent without outcome**: no outcome that stands for the operation,
 ///   and `now` is at or after `deadline` plus
-///   [`INTENT_WITHOUT_OUTCOME_AFTER`].
+///   [`INTENT_WITHOUT_OUTCOME_AFTER`]. An outcome stands if an instance
+///   that signed one of the operation's intents signed it, or if it is a
+///   person's decision. An outcome from anyone else is reported (outcome
+///   node disagreement) and closes nothing.
 /// - **Outcome without intent**: an outcome for an operation with no intent.
 /// - **Mint without intent**: a mint record that names an operation with no
 ///   intent. A mint with no operation ID is not for a dispatch and is not
@@ -626,28 +778,37 @@ fn approved_without_approval_use(
 ///   mint record, and an outcome other than `not_sent`. An operation with no
 ///   outcome yet is not reported here.
 /// - **Approval use without outcome**: an approval use for an operation with
-///   no outcome, once `now` is at or after the operation's deadline plus
+///   no outcome that stands, once `now` is at or after the operation's
+///   deadline plus
 ///   [`INTENT_WITHOUT_OUTCOME_AFTER`], or, for an operation with no intent,
 ///   the approval's own time plus the same interval.
 /// - **Conflicting intents**: more than one intent, by digest, for one
 ///   operation.
+/// - **Conflicting outcomes**: more than one statement, by digest, of how
+///   an operation's dispatch ended or of what one way of resolving it
+///   found; or two resolutions that settle the operation and do not name
+///   the same outcome.
 /// - **Txn disagreement**: the intents, mints and approval uses of one
 ///   operation do not all name the same delegation tree.
 /// - **Request-digest disagreement**: an intent's request digest and a
-///   mint's request digest for that operation are not the same value. A
-///   mint that omits the digest is not compared.
+///   mint's request digest for that operation are not the same value, or a
+///   mint for the operation carries none. A mint for a status call
+///   ([`MintKind::StatusLookup`]) is for another request and is not
+///   compared.
 /// - **Approval-digest disagreement**: the approval digests recorded on the
 ///   intent, on a mint, and on an approval use are not one value, an
 ///   approval was used where the intent records none, or a mint omits an
-///   approval digest required by the intent.
+///   approval digest required by the intent. A mint for a status call
+///   carries no approval and may omit it.
 /// - **Approved without approval use**: an approved intent executed or
 ///   minted without any corresponding `ApprovalUse` record.
 /// - **Subject disagreement**: an intent and a mint for one operation name
 ///   different originating subjects.
-/// - **Outcome node disagreement**: a non-resolution outcome was signed by a
-///   different node than the operation's intent. Two pods of one deployment
-///   are different nodes: the comparison is of the pod, or failing that the
-///   key, that each record's signing key is certified for.
+/// - **Outcome node disagreement**: an outcome that is not a person's
+///   decision was signed by a different node than the operation's intent.
+///   Two pods of one deployment are different nodes: the comparison is of
+///   the pod, or failing that the key, that each record's signing key is
+///   certified for.
 /// - **Approval ticket reused**: more than one record uses one ticket. The
 ///   same record read twice is one use.
 /// - **Committed without receipt**: an outcome of `committed` that is at
@@ -655,7 +816,13 @@ fn approved_without_approval_use(
 /// - **Unresolved outcome**: an operation with an outcome of `unknown` and
 ///   no outcome that resolves it to anything else, once `now` is at or after
 ///   the time of its first `unknown` plus [`INTENT_WITHOUT_OUTCOME_AFTER`].
-///   A resolution that itself says `unknown` resolves nothing.
+///   A resolution that itself says `unknown` resolves nothing. Only
+///   outcomes that stand are counted, on either side.
+/// - **Resolution without unknown**: among the outcomes that stand, one
+///   that resolves an earlier outcome where the operation's dispatch did
+///   not end `unknown`. A person's decision for an operation whose dispatch
+///   has no recorded end is not reported: the instance that dispatched it
+///   is gone.
 /// - **Unverified record**: every record in `unverified`.
 #[must_use]
 pub fn reconcile(
@@ -670,6 +837,7 @@ pub fn reconcile(
     let writers = writers_of(intents, outcomes);
     let intents = by_operation(intents, |s| Some(&s.operation_id));
     let outcomes = by_operation(outcomes, |s| Some(&s.operation_id));
+    let standing = standing_outcomes(&intents, &outcomes, &writers);
     let mints = by_operation(mints, |s| s.operation_id.as_ref());
     let approvals = by_operation(approval_uses, |s| Some(&s.operation_id));
     let mut findings = Vec::new();
@@ -722,7 +890,13 @@ pub fn reconcile(
                     .collect(),
             );
         }
-        if outcome_nodes_disagree(operation_intents, operation_outcomes, &writers) {
+        let dispatchers = intent_writers(operation_intents, &writers);
+        let from_another_node = operation_outcomes.is_some_and(|operation_outcomes| {
+            operation_outcomes
+                .iter()
+                .any(|(digest, outcome)| from_another_node(&dispatchers, digest, outcome, &writers))
+        });
+        if from_another_node {
             push(
                 FindingKind::OutcomeNodeDisagreement,
                 Some(operation_id),
@@ -759,7 +933,7 @@ pub fn reconcile(
             .max()
             .map(|deadline| deadline.plus(INTENT_WITHOUT_OUTCOME_AFTER));
         let overdue = due.is_some_and(|due| now >= due);
-        if operation_outcomes.is_none() && overdue {
+        if !standing.contains_key(operation_id) && overdue {
             push(
                 FindingKind::IntentWithoutOutcome,
                 Some(operation_id),
@@ -792,10 +966,25 @@ pub fn reconcile(
                 digests(operation_outcomes).collect(),
             );
         }
-        if let Some((since, records)) = unresolved_unknown(operation_outcomes)
+        if outcomes_conflict(operation_outcomes) {
+            push(
+                FindingKind::ConflictingOutcomes,
+                Some(operation_id),
+                digests(operation_outcomes).collect(),
+            );
+        }
+        let operation_standing = standing.get(operation_id);
+        if let Some((since, records)) = operation_standing.and_then(unresolved_unknown)
             && now >= since.plus(INTENT_WITHOUT_OUTCOME_AFTER)
         {
             push(FindingKind::UnresolvedOutcome, Some(operation_id), records);
+        }
+        if let Some(records) = operation_standing.and_then(resolutions_without_unknown) {
+            push(
+                FindingKind::ResolutionWithoutUnknown,
+                Some(operation_id),
+                records,
+            );
         }
         if !receipts.contains(operation_id) {
             for (digest, outcome) in operation_outcomes {
@@ -822,7 +1011,7 @@ pub fn reconcile(
     }
 
     for (operation_id, operation_approvals) in &approvals {
-        if outcomes.contains_key(operation_id) {
+        if standing.contains_key(operation_id) {
             continue;
         }
         let reference = match intents.get(operation_id) {

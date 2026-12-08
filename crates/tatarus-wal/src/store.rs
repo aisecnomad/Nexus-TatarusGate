@@ -35,7 +35,7 @@ use tokio::sync::OnceCell;
 
 use crate::framed::{FramedLog, FramedLogOptions, LogError, OpenReport};
 use crate::record::{VerifiedRecord, WalRecord, Writer};
-use crate::statement::{Statement, StatementKey, StatementKind};
+use crate::statement::{Resolution, Statement, StatementKey, StatementKind};
 
 /// The largest entry the store writes, in bytes: an envelope of at most
 /// [`crate::record::MAX_ENVELOPE_BYTES`] and the node's chain.
@@ -79,12 +79,13 @@ pub enum StoreError {
         /// The kind of statement that was refused.
         kind: StatementKind,
     },
-    /// The store holds the other half of the operation, an intent or the
-    /// outcome its writer recorded, and another instance wrote it. Only the
-    /// instance that wrote an operation's intent says what became of the
-    /// call; an outcome that resolves an earlier `unknown` is a separate
-    /// statement and is not held to this.
-    #[error("the operation's intent and its {kind} have different writers")]
+    /// The store holds another statement of the operation that its
+    /// dispatching instance writes, and another instance wrote it. The
+    /// instance that wrote an operation's intent says how the dispatch
+    /// ended and what a re-send or a status call found, and nobody else
+    /// does. A person's decision on an `unknown` is not held to this: its
+    /// writer is held to the resolver's grant.
+    #[error("another instance wrote the operation's intent or an outcome of it than this {kind}")]
     OtherWriter {
         /// The kind of statement that was refused.
         kind: StatementKind,
@@ -143,9 +144,10 @@ pub struct StoreOpenReport {
     /// else wrote to.
     pub repeated_entries: u64,
     /// How many entries contradicted an earlier entry: a different statement
-    /// for the same subject, or the other half of an operation written by
-    /// another instance. A store never writes one. Both are kept and both
-    /// are indexed, so that reconciliation reports the contradiction.
+    /// for the same subject, or an intent or an outcome of an operation that
+    /// another instance than the one that dispatched it wrote. A store never
+    /// writes one. Both are kept and both are indexed, so that
+    /// reconciliation reports the contradiction.
     pub conflicting_entries: u64,
 }
 
@@ -193,36 +195,53 @@ struct Index {
     by_jti: HashMap<Jti, Vec<u64>>,
 }
 
-/// The key of the other half of an operation: an intent's is the outcome its
-/// writer records, and that outcome's is the intent. Statements that are not
-/// one of the two have none, and neither has an outcome that resolves an
-/// earlier `unknown`, which a person or another service may write.
-fn counterpart(key: &StatementKey) -> Option<StatementKey> {
-    match key {
-        StatementKey::Intent(operation_id) => Some(StatementKey::Outcome {
-            operation_id: operation_id.clone(),
-            resolution: false,
-        }),
-        StatementKey::Outcome {
-            operation_id,
-            resolution: false,
-        } => Some(StatementKey::Intent(operation_id.clone())),
-        StatementKey::Outcome {
-            resolution: true, ..
+/// The operation `statement` is the dispatching instance's to write, if it
+/// is one of those: an intent, and every outcome but a person's decision.
+///
+/// The instance that dispatched a call says how the dispatch ended, and it
+/// alone makes the re-send or the status call that resolves an `unknown`
+/// (Architecture specification, "Resolving an unknown outcome"). A person's
+/// decision is recorded by another workload and is held to that workload's
+/// grant instead ([`crate::WalAccess::allow_resolver`]).
+fn dispatched_operation(statement: &Statement) -> Option<&OperationId> {
+    match statement {
+        Statement::Intent(intent) => Some(&intent.operation_id),
+        Statement::Outcome(outcome) if !outcome.is_persons_decision() => {
+            Some(&outcome.operation_id)
         }
-        | StatementKey::Mint(_)
-        | StatementKey::ApprovalUse(_)
-        | StatementKey::Revocation { .. } => None,
+        Statement::Outcome(_)
+        | Statement::Mint(_)
+        | Statement::ApprovalUse(_)
+        | Statement::RevocationAccepted(_) => None,
     }
 }
 
+/// The keys of the statements the instance that dispatched `operation_id`
+/// writes.
+fn dispatch_keys(operation_id: &OperationId) -> [StatementKey; 4] {
+    let outcome = |resolved_by| StatementKey::Outcome {
+        operation_id: operation_id.clone(),
+        resolved_by,
+    };
+    [
+        StatementKey::Intent(operation_id.clone()),
+        outcome(None),
+        outcome(Some(Resolution::Resend)),
+        outcome(Some(Resolution::StatusLookup)),
+    ]
+}
+
 impl Index {
-    /// Whether the store holds the other half of the operation `key` belongs
-    /// to, written by another instance than `writer`.
-    fn other_writer_holds_counterpart(&self, key: &StatementKey, writer: &Writer) -> bool {
-        counterpart(key)
-            .and_then(|other| self.claims.get(&other))
-            .is_some_and(|held| held.writer != *writer)
+    /// Whether the store holds a statement of the operation `statement`
+    /// belongs to that its dispatching instance writes, written by another
+    /// instance than `writer`.
+    fn another_instance_dispatched(&self, statement: &Statement, writer: &Writer) -> bool {
+        dispatched_operation(statement).is_some_and(|operation_id| {
+            dispatch_keys(operation_id)
+                .iter()
+                .filter_map(|key| self.claims.get(key))
+                .any(|held| held.writer != *writer)
+        })
     }
 
     fn note(&mut self, position: u64, statement: &Statement) {
@@ -347,7 +366,7 @@ impl WalStore {
                             .claims
                             .get(&key)
                             .is_some_and(|held| held.digest != digest)
-                            || index.other_writer_holds_counterpart(&key, &writer);
+                            || index.another_instance_dispatched(&statement, &writer);
                         if contradicts {
                             conflicting = conflicting.saturating_add(1);
                         }
@@ -422,9 +441,9 @@ impl WalStore {
                 None => {
                     // The claim carries its writer, so the check holds
                     // against a statement that is still being written, and
-                    // in either order: an outcome held first refuses the
+                    // in any order: an outcome held first refuses the
                     // intent of another instance.
-                    if index.other_writer_holds_counterpart(&key, record.writer()) {
+                    if index.another_instance_dispatched(record.statement(), record.writer()) {
                         self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
                         return Err(StoreError::OtherWriter {
                             kind: record.statement().kind(),
@@ -479,7 +498,8 @@ impl WalStore {
 
     /// How many statements this store has refused since it was opened
     /// because they contradicted one it holds: a different statement for the
-    /// same subject, or the other half of an operation from another writer.
+    /// same subject, or an intent or an outcome of an operation from another
+    /// instance than the one that dispatched it.
     #[must_use]
     pub fn conflicts_refused(&self) -> u64 {
         self.conflicts_refused.load(Ordering::SeqCst)

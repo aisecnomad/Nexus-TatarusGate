@@ -25,6 +25,7 @@ use tatarus_net::{
 };
 use tatarus_trust::NodeChain;
 use tatarus_wal::server::MAX_STATEMENT_SKEW;
+use tatarus_wal::statement::Resolution;
 use tatarus_wal::store::default_log_options;
 use tatarus_wal::wire::{AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH};
 use tatarus_wal::{
@@ -39,7 +40,7 @@ use tokio::time::Instant;
 
 use crate::common::{
     HOUR, NOW, Node, PATIENCE, Pki, clock, engine, high_impact_intent, intent, mint, outcome, pod,
-    spiffe, token_service, trust_domain,
+    resolution, resolver, spiffe, token_service, trust_domain,
 };
 
 /// A deadline long enough for a first handshake on a busy machine. The tests
@@ -817,6 +818,94 @@ async fn a_replica_refuses_the_outcome_of_an_operation_from_another_pod_of_the_d
     let reader = cluster.transport(&auditor(), None);
     let health = reader.health(&spec, soon()).await.unwrap();
     assert_eq!(health.conflicts_refused, 1);
+}
+
+#[tokio::test]
+async fn a_replica_takes_a_persons_decision_from_a_resolver_and_from_nobody_else() {
+    let cluster = Cluster::with(
+        3,
+        Pki::new(KeyCustody::Hardware),
+        default_access().allow_resolver(resolver()),
+    )
+    .await;
+    let spec = cluster.replicas[0].spec();
+    let sign = |node: &Node, statement: Statement| {
+        NodeSigner::new(
+            node.key.clone(),
+            node.chain.clone(),
+            &cluster.pki.roots,
+            NOW,
+        )
+        .unwrap()
+        .sign(&statement, &*clock())
+        .unwrap()
+    };
+    let decision = |node: &SpiffeId, result| {
+        Statement::Outcome(resolution(node, 1, NOW, result, Resolution::Person))
+    };
+    let engine_transport = cluster.transport(&engine(), None);
+    let console_transport = cluster.transport(&resolver(), None);
+    let console = cluster.pki.node(&resolver());
+
+    let written = sign(
+        &cluster.engine,
+        Statement::Intent(intent(&engine(), 1, NOW)),
+    );
+    engine_transport
+        .append(&spec, &written, soon())
+        .await
+        .unwrap();
+
+    // The Engine is a writer of outcomes, proves its own identity and signs
+    // with its own certified key. It may not say that a person decided, for
+    // its own operation or any other.
+    let forged = sign(
+        &cluster.engine,
+        decision(&engine(), tatarus_core::Outcome::NotSent),
+    );
+    assert_eq!(
+        refused(engine_transport.append(&spec, &forged, soon()).await),
+        Reason::RouteForbidden
+    );
+
+    // The resolver records the decision, and nothing else: not how a
+    // dispatch ended, and not an intent.
+    let decided = sign(
+        &console,
+        decision(&resolver(), tatarus_core::Outcome::Committed),
+    );
+    let ack = console_transport
+        .append(&spec, &decided, soon())
+        .await
+        .unwrap();
+    assert_eq!(ack.digest, decided.digest());
+    for statement in [
+        Statement::Outcome(outcome(
+            &resolver(),
+            2,
+            NOW,
+            tatarus_core::Outcome::Committed,
+        )),
+        Statement::Outcome(resolution(
+            &resolver(),
+            2,
+            NOW,
+            tatarus_core::Outcome::Committed,
+            Resolution::Resend,
+        )),
+        Statement::Intent(intent(&resolver(), 2, NOW)),
+    ] {
+        let record = sign(&console, statement);
+        assert_eq!(
+            refused(console_transport.append(&spec, &record, soon()).await),
+            Reason::RouteForbidden
+        );
+    }
+
+    assert_eq!(
+        cluster.held(0).await,
+        vec![written.digest(), decided.digest()]
+    );
 }
 
 #[tokio::test]

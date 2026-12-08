@@ -18,8 +18,8 @@
 //! "A replica never stores a statement it cannot attribute." A record is
 //! stored only if all of these hold, checked in this order, cheapest first:
 //!
-//! 1. the caller is an authorised writer, and may write this kind of
-//!    statement, judged from the payload type before any payload is read;
+//! 1. the caller is an authorised writer, and may write some statement of
+//!    this kind, judged from the payload type before any payload is read;
 //! 2. the envelope has exactly one signature and a payload of a size a
 //!    statement can have;
 //! 3. the node certificate chain verifies against the pinned trust roots at
@@ -30,11 +30,14 @@
 //!    statement of the kind the payload type names, the statement names the
 //!    caller as its writer where it names one, and a high-impact statement
 //!    is not signed under evaluation custody;
-//! 5. the statement's time is within a minute of the replica's clock;
-//! 6. the replica holds no contradicting statement (record 0010), and where
-//!    the statement is an intent or the outcome its writer records, the
-//!    replica does not hold the other of the two from another instance of
-//!    the workload.
+//! 5. the caller may write this statement: a person's decision on an
+//!    unknown outcome is an outcome that only a resolver may write, and a
+//!    resolver writes nothing else ([`crate::access`]);
+//! 6. the statement's time is within a minute of the replica's clock;
+//! 7. the replica holds no contradicting statement (record 0010), and where
+//!    the statement is an intent or an outcome other than a person's
+//!    decision, the replica holds no intent and no such outcome of the
+//!    operation from another instance of the workload.
 //!
 //! The answer is sent after the record is on disk.
 
@@ -223,7 +226,7 @@ async fn append(
         Err(error) => return refuse(error.reason(), Stage::Validate),
     };
     let caller = peer.spiffe_id();
-    if !state.config.access.may_write(caller, record.kind()) {
+    if !state.config.access.may_write_kind(caller, record.kind()) {
         tracing::debug!(kind = %record.kind(), "refused a statement of a kind the caller may not write");
         return refuse(Reason::RouteForbidden, Stage::Admit);
     }
@@ -272,6 +275,14 @@ async fn append(
         }
     };
 
+    // The kind was judged before the payload was read. What the statement
+    // says is judged now that it has been: a person's decision is an outcome
+    // that only a resolver may write, and a resolver writes nothing else.
+    if !state.config.access.may_write(caller, verified.statement()) {
+        tracing::debug!(kind = %verified.statement().kind(), "refused a statement the caller may not write");
+        return refuse(Reason::RouteForbidden, Stage::Admit);
+    }
+
     if skewed(verified.statement().time(), now) {
         tracing::debug!("refused a statement whose time is far from the replica's clock");
         return refuse(Reason::MalformedRequest, Stage::Validate);
@@ -291,7 +302,7 @@ async fn append(
                     tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement that contradicts one already stored");
                 }
                 StoreError::OtherWriter { kind } => {
-                    tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement for an operation whose other half another instance wrote");
+                    tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement for an operation that another instance dispatched");
                 }
                 StoreError::Log(_)
                 | StoreError::NoChain

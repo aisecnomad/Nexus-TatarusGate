@@ -34,13 +34,24 @@ number.
   A good signature under an enrolled node's key is therefore not enough to
   speak for another service: an enforcement point cannot supply the mint
   record or the approval use of its own call, through any replica.
-- An operation's intent and the outcome its writer records come from one
-  instance of the workload: the pod the signing key is certified for, or the
-  key itself where the certificate names no pod. A replica that holds one of
-  the two refuses the other from another instance, in either order, and
-  reconciliation reports a pair whose writers differ. An outcome that
-  resolves an earlier `unknown` is a separate statement and may be written
-  elsewhere.
+- An operation's intent and its outcomes come from one instance of the
+  workload: the pod the signing key is certified for, or the key itself
+  where the certificate names no pod. That covers how the dispatch ended
+  and what a re-send or a status call found, which the specification gives
+  to the enforcement point that dispatched the call. A replica that holds
+  one of these refuses another from another instance, in any order.
+  Reconciliation reports an outcome whose writer differs from the intent's,
+  and does not count it: it closes no intent and resolves no `unknown`.
+- A person's decision on an `unknown` is the one outcome another workload
+  writes, and it takes a grant of its own: a resolver may record a person's
+  decision and nothing else, and the grant of outcomes to an enforcement
+  point does not cover one. Otherwise any enforcement point could close any
+  operation by saying that a person had decided. A deployment names the
+  workload through which a person's decision is recorded; until it does,
+  nobody may write one.
+- Each way of resolving an `unknown` is a statement of its own. The ways are
+  tried in order, so a re-send that itself ends `unknown` does not hold the
+  place of the status call or of the person's decision that follows.
 - The client writes to all replicas in parallel and proceeds when a quorum
   (two of three by default) has acknowledged within the deadline. If it has
   not, the call is refused before dispatch with a retryable reason. A
@@ -51,7 +62,12 @@ number.
   operation until an operator or the backend's idempotency answer resolves
   it. An outcome of `unknown` that nothing has resolved is reported five
   minutes after it was written (proposed, like the interval for an intent
-  with no outcome), and stays reported until it is resolved.
+  with no outcome), and stays reported until it is resolved. A resolution
+  of a dispatch that did not end `unknown` is reported, and so are outcomes
+  that contradict each other. A mint for an operation says which request
+  its token was for: one that carries no request digest is reported as a
+  disagreement with the intent, but for a mint for a status call, which is
+  for the status tool alone.
 
 ## Consequences
 

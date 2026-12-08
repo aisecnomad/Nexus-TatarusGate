@@ -1,8 +1,8 @@
 //! Who wrote a record is part of the evidence: a reader keeps a statement
-//! only from a workload that may write its kind, an operation's intent and
-//! the outcome its writer records come from one instance, an `unknown` that
+//! only from a workload that may write it, an operation's intent and the
+//! outcome its writer records come from one instance, an `unknown` that
 //! nobody resolved is reported, and a durability proof cannot be written by
-//! hand.
+//! hand. Resolutions have their own module, `resolution`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
 use tatarus_core::{KeyCustody, Outcome, Reason, UnixMillis};
 use tatarus_wal::reconcile::VerifiedRecords;
-use tatarus_wal::statement::{DispatchOutcome, Resolution};
+use tatarus_wal::statement::Resolution;
 use tatarus_wal::store::{StoreOpenReport, default_log_options};
 use tatarus_wal::{
     Finding, FindingKind, ReceiptSummary, RecordError, Statement, StatementKind, StoreError,
@@ -20,8 +20,8 @@ use tempfile::TempDir;
 
 use crate::common::{
     HOUR, NOW, Node, Pki, approval_use, approved_mint, engine, high_impact_intent, intent, key_id,
-    op, outcome, pod, revocation, revocation_service, sorted_and_refused, spiffe, token_service,
-    writers,
+    op, outcome, pod, resolution, resolver, revocation, revocation_service, sorted_and_refused,
+    spiffe, token_service, writers,
 };
 
 fn open(dir: &Path) -> (WalStore, StoreOpenReport) {
@@ -68,13 +68,18 @@ fn outcome_of(pki: &Pki, node: &Node, n: u8, result: Outcome) -> VerifiedRecord 
     )
 }
 
+/// What a status call by `node`, an Engine instance, found became of
+/// operation `n`.
 fn resolution_of(pki: &Pki, node: &Node, n: u8, result: Outcome, at: UnixMillis) -> VerifiedRecord {
     pki.verified(
         node,
-        &Statement::Outcome(DispatchOutcome {
-            resolved_by: Some(Resolution::Person),
-            ..outcome(&engine(), n, at, result)
-        }),
+        &Statement::Outcome(resolution(
+            &engine(),
+            n,
+            at,
+            result,
+            Resolution::StatusLookup,
+        )),
     )
 }
 
@@ -143,15 +148,31 @@ fn a_record_is_kept_only_from_a_workload_granted_its_kind() {
         pki.node(&engine()),
         pki.node(&token_service()),
         pki.node(&revocation_service()),
+        pki.node(&resolver()),
         // Enrolled, and granted nothing.
         pki.node(&spiffe("tatarus-system", "ledger")),
     ];
     let access = writers();
+    let mut granted = 0_usize;
     for node in &nodes {
         let subject = pki.signer(node).subject().clone();
         let statements = [
             Statement::Intent(intent(&subject, 1, NOW)),
             Statement::Outcome(outcome(&subject, 1, NOW, Outcome::Committed)),
+            Statement::Outcome(resolution(
+                &subject,
+                1,
+                NOW,
+                Outcome::Committed,
+                Resolution::Resend,
+            )),
+            Statement::Outcome(resolution(
+                &subject,
+                1,
+                NOW,
+                Outcome::Committed,
+                Resolution::Person,
+            )),
             Statement::Mint(approved_mint(&subject, 9, 1, NOW)),
             Statement::ApprovalUse(approval_use(1, NOW, key_id())),
             Statement::RevocationAccepted(revocation(NOW)),
@@ -165,7 +186,8 @@ fn a_record_is_kept_only_from_a_workload_granted_its_kind() {
                 + sorted.mints.len()
                 + sorted.approval_uses.len()
                 + sorted.revocations.len();
-            if access.may_write(&subject, kind) {
+            granted += usize::from(access.may_write(&subject, &statement));
+            if access.may_write(&subject, &statement) {
                 assert_eq!((kept, refused.len()), (1, 0), "{subject} {kind}");
             } else {
                 assert_eq!(kept, 0, "{subject} {kind}");
@@ -176,6 +198,10 @@ fn a_record_is_kept_only_from_a_workload_granted_its_kind() {
             }
         }
     }
+    // The Engine's three, the Token Service's two, the Revocation service's
+    // one and the resolver's one: seven of the thirty-five, so that a grant
+    // that widened would fail here and not pass with the loop.
+    assert_eq!(granted, 7);
 }
 
 #[test]
@@ -374,9 +400,10 @@ async fn where_no_pod_is_certified_the_key_is_the_instance() {
 }
 
 #[tokio::test]
-async fn a_resolution_may_come_from_another_instance() {
+async fn a_persons_decision_is_not_held_to_the_instance_that_dispatched() {
     let pki = Pki::new(KeyCustody::Hardware);
-    let (pod_a, pod_b) = (engine_pod(&pki, 1), engine_pod(&pki, 2));
+    let pod_a = engine_pod(&pki, 1);
+    let console = pki.node(&resolver());
     let dir = TempDir::new().unwrap();
     let (store, _) = open(&dir.path().join("wal"));
 
@@ -384,11 +411,20 @@ async fn a_resolution_may_come_from_another_instance() {
     let unknown = outcome_of(&pki, &pod_a, 1, Outcome::Unknown);
     store.append(&intent).await.unwrap();
     store.append(&unknown).await.unwrap();
-    // The pod that dispatched is gone; the outcome is resolved elsewhere.
-    let resolved = resolution_of(&pki, &pod_b, 1, Outcome::Committed, NOW);
-    assert!(!store.append(&resolved).await.unwrap().duplicate);
+    // The pod that dispatched is gone, and a person decides.
+    let decided = pki.verified(
+        &console,
+        &Statement::Outcome(resolution(
+            &resolver(),
+            1,
+            NOW,
+            Outcome::Committed,
+            Resolution::Person,
+        )),
+    );
+    assert!(!store.append(&decided).await.unwrap().duplicate);
 
-    let report = findings(vec![intent, unknown, resolved], &[1], NOW.plus(HOUR));
+    let report = findings(vec![intent, unknown, decided], &[1], NOW.plus(HOUR));
     assert!(report.is_empty(), "{report:?}");
 }
 

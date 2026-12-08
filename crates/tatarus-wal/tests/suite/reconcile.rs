@@ -7,7 +7,7 @@ use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
 use tatarus_core::{KeyCustody, OperationId, Outcome, Sha256Digest, UnixMillis};
 use tatarus_crypto::{Signer, dsse};
 use tatarus_wal::reconcile::RECEIPT_GRACE;
-use tatarus_wal::statement::{DispatchIntent, payload_type};
+use tatarus_wal::statement::{DispatchIntent, MintKind, payload_type};
 use tatarus_wal::{
     Finding, FindingKind, ReceiptSummary, Statement, UnverifiedRecord, VerifiedRecord, WalRecord,
     reconcile,
@@ -530,12 +530,69 @@ fn a_mint_for_another_request_is_not_the_intents_call() {
 }
 
 #[test]
-fn a_mint_that_omits_the_request_digest_does_not_disagree() {
+fn a_mint_that_omits_the_request_digest_has_not_said_what_its_token_was_for() {
     let w = world();
-    let mut minted = crate::common::mint(&token_service(), 1, Some(7), NOW);
-    minted.request_digest = None;
-    let minted = w.pki.verified(&w.tokens, &Statement::Mint(minted));
-    assert!(run(vec![w.intent(7), minted], &no_receipts(), &[], NOW).is_empty());
+    let intent = w.intent(7);
+    for kind in [
+        MintKind::Exchange,
+        MintKind::Renewal,
+        MintKind::CallHandle,
+        MintKind::Resend,
+    ] {
+        let mut minted = crate::common::mint(&token_service(), 1, Some(7), NOW);
+        minted.kind = kind;
+        minted.request_digest = None;
+        let minted = w.pki.verified(&w.tokens, &Statement::Mint(minted));
+        let findings = run(
+            vec![intent.clone(), minted.clone()],
+            &no_receipts(),
+            &[],
+            NOW,
+        );
+        assert_eq!(
+            findings,
+            vec![Finding {
+                kind: FindingKind::RequestDigestDisagreement,
+                operation_id: Some(op(7)),
+                records: digests(&[&intent, &minted]),
+            }],
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mint_for_a_status_call_is_for_another_request_and_carries_no_approval() {
+    let w = world();
+    // The token is for the status tool alone: it is not for the operation's
+    // request, whatever digest it carries, and the approval is not its to
+    // carry.
+    for request_digest in [None, Some(crate::common::digest(99))] {
+        let mut asked = crate::common::mint(&token_service(), 2, Some(7), NOW);
+        asked.kind = MintKind::StatusLookup;
+        asked.request_digest = request_digest;
+        let asked = w.pki.verified(&w.tokens, &Statement::Mint(asked));
+        let plain = run(vec![w.intent(7), asked.clone()], &no_receipts(), &[], NOW);
+        assert!(plain.is_empty(), "{plain:?}");
+
+        let approved = vec![
+            w.pki.verified(
+                &w.engine,
+                &Statement::Intent(high_impact_intent(&engine(), 7, NOW)),
+            ),
+            w.pki.verified(
+                &w.tokens,
+                &Statement::Mint(approved_mint(&token_service(), 1, 7, NOW)),
+            ),
+            w.pki.verified(
+                &w.tokens,
+                &Statement::ApprovalUse(approval_use(7, NOW, key_id())),
+            ),
+            asked,
+        ];
+        let approved = run(approved, &no_receipts(), &[], NOW);
+        assert!(approved.is_empty(), "{approved:?}");
+    }
 }
 
 #[test]

@@ -20,6 +20,8 @@ mod quorum;
 #[cfg(test)]
 mod reconcile;
 #[cfg(test)]
+mod resolution;
+#[cfg(test)]
 mod statements;
 #[cfg(test)]
 mod store;

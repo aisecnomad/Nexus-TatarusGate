@@ -23,7 +23,8 @@ use tatarus_trust::{
 use tatarus_wal::reconcile::VerifiedRecords;
 use tatarus_wal::statement::{
     ApprovalUse, Approver, Approvers, BackendReference, BundleVersions, DispatchIntent,
-    DispatchOutcome, MintKind, MintRecord, RevocationAccepted, RevocationTarget, Scopes,
+    DispatchOutcome, MintKind, MintRecord, Resolution, RevocationAccepted, RevocationTarget,
+    Scopes,
 };
 use tatarus_wal::{
     NodeSigner, Statement, StatementKind, UnverifiedRecord, VerifiedRecord, WalAccess, WalRecord,
@@ -60,6 +61,12 @@ pub(crate) fn revocation_service() -> SpiffeId {
     spiffe("tatarus-system", "revocation")
 }
 
+/// The workload through which a person's decision on an unknown outcome is
+/// recorded.
+pub(crate) fn resolver() -> SpiffeId {
+    spiffe("tatarus-system", "resolver")
+}
+
 /// Which workload may write which kind of statement: the grants the replicas
 /// and the readers of these tests are configured with.
 pub(crate) fn writers() -> WalAccess {
@@ -76,6 +83,7 @@ pub(crate) fn writers() -> WalAccess {
             [StatementKind::MintRecord, StatementKind::ApprovalUse],
         )
         .allow_writer(revocation_service(), [StatementKind::RevocationAccepted])
+        .allow_resolver(resolver())
 }
 
 pub(crate) fn pod(n: u8) -> PodUid {
@@ -383,6 +391,20 @@ pub(crate) fn outcome(
         backend_reference: Some(BackendReference::parse("pay_0001").unwrap()),
         response_withheld: false,
         resolved_by: None,
+    }
+}
+
+/// An outcome that resolves an earlier one of operation `n`, by `way`.
+pub(crate) fn resolution(
+    node: &SpiffeId,
+    n: u8,
+    time: UnixMillis,
+    result: Outcome,
+    way: Resolution,
+) -> DispatchOutcome {
+    DispatchOutcome {
+        resolved_by: Some(way),
+        ..outcome(node, n, time, result)
     }
 }
 
