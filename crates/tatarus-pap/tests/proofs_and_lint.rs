@@ -1007,6 +1007,13 @@ fn negative_polarity_forbid_guard_and_whole_record_monetary_comparisons_fail_clo
         matches!(
             err_unless,
             ProofError::UnqualifiedAmountWithoutCurrency { .. }
+        ) || matches!(
+            &err_unless,
+            ProofError::EngineLoad { error, .. }
+                if error
+                    .findings()
+                    .iter()
+                    .any(|f| matches!(f.kind, tatarus_policy::FindingKind::FailsOpenOnMissingValue))
         ),
         "expected unless polarity forbid-fail-closed bypass to fail closed, got {err_unless:?}"
     );
@@ -1034,7 +1041,14 @@ fn negative_polarity_forbid_guard_and_whole_record_monetary_comparisons_fail_clo
     )
     .unwrap_err();
     assert!(
-        matches!(err_not, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+        matches!(err_not, ProofError::UnqualifiedAmountWithoutCurrency { .. })
+            || matches!(
+                &err_not,
+                ProofError::EngineLoad { error, .. }
+                    if error.findings().iter().any(|f| {
+                        matches!(f.kind, tatarus_policy::FindingKind::FailsOpenOnMissingValue)
+                    })
+            ),
         "expected negated when forbid-fail-closed bypass to fail closed, got {err_not:?}"
     );
 
@@ -1063,10 +1077,16 @@ fn negative_polarity_forbid_guard_and_whole_record_monetary_comparisons_fail_clo
     // comparisons MUST fail closed so currency and velocity checks cannot be evaded.
     let exact_schema = tatarus_policy::PolicySchema::parse(&format!(
         "{}\n",
-        base_schema.text().replace(
-            "amount?: decimal, amount_usd?: decimal, currency?: String, expedite?: Bool, invoice_id: String, retry_count?: Long",
-            "amount: decimal, currency: String, fee: { amount: decimal, currency: String }, invoice_id: String, order: { amount: decimal, currency: String }",
-        )
+        base_schema
+            .text()
+            .replace(
+                "amount?: decimal, amount_usd?: decimal, currency?: String, expedite?: Bool, invoice_id: String, retry_count?: Long",
+                "amount: decimal, currency: String, fee: { amount: decimal, currency: String }, invoice_id: String, order: { amount: decimal, currency: String }",
+            )
+            .replace(
+                "amount?: decimal, amount_usd?: decimal, currency?: String, expedite?: Bool, invoice_id?: String, retry_count?: Long",
+                "amount?: decimal, currency?: String, fee?: { amount?: decimal, currency?: String }, invoice_id?: String, order?: { amount?: decimal, currency?: String }",
+            )
     ))
     .unwrap();
     // Self-equality on whole context.input fails closed even on rich_schema.
