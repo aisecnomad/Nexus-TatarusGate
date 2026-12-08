@@ -103,37 +103,64 @@ func TestTatarusCanonStrictAndNumberVectors(t *testing.T) {
 		}
 	}
 
-	numPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-canon", "number-rule-vectors.json")
-	numRaw, err := os.ReadFile(numPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var numbers vectorFile
-	if err := json.Unmarshal(numRaw, &numbers); err != nil {
-		t.Fatal(err)
-	}
-	if len(numbers.Vectors) < 40 {
-		t.Fatalf("expected number-rule vectors, got %d", len(numbers.Vectors))
-	}
-	for _, item := range numbers.Vectors {
-		got, err := Canonicalize([]byte(item.Input))
-		if item.Accepted {
-			if err != nil {
-				t.Fatalf("number %s (%s): %v", item.Input, item.Note, err)
-			}
-			if string(got) != item.Canonical {
-				t.Fatalf("number %s (%s): got %s want %s", item.Input, item.Note, got, item.Canonical)
-			}
-			again, err := Canonicalize(got)
-			if err != nil || string(again) != string(got) {
-				t.Fatalf("number not fixed point: %s (%v)", got, err)
-			}
-			continue
+	for _, numPath := range []string{
+		filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-canon", "number-rule-vectors.json"),
+		filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json"),
+	} {
+		numRaw, err := os.ReadFile(numPath)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if err == nil {
-			t.Fatalf("number %s (%s) accepted as %s", item.Input, item.Note, got)
+		var numbers vectorFile
+		if err := json.Unmarshal(numRaw, &numbers); err != nil {
+			t.Fatal(err)
+		}
+		if len(numbers.Vectors) < 40 {
+			t.Fatalf("expected number-rule vectors in %s, got %d", numPath, len(numbers.Vectors))
+		}
+		for _, item := range numbers.Vectors {
+			got, err := Canonicalize([]byte(item.Input))
+			if item.Accepted {
+				if err != nil {
+					t.Fatalf("%s number %s (%s): %v", numPath, item.Input, item.Note, err)
+				}
+				if string(got) != item.Canonical {
+					t.Fatalf("%s number %s (%s): got %s want %s", numPath, item.Input, item.Note, got, item.Canonical)
+				}
+				again, err := Canonicalize(got)
+				if err != nil || string(again) != string(got) {
+					t.Fatalf("%s number not fixed point: %s (%v)", numPath, got, err)
+				}
+				continue
+			}
+			if err == nil {
+				t.Fatalf("%s number %s (%s) accepted as %s", numPath, item.Input, item.Note, got)
+			}
 		}
 	}
+
+	// The 4,096-character ceiling counts the whole token, whatever its shape.
+	for _, shape := range numberCeilingShapes {
+		zeros := 4096 - len(shape.prefix)
+		exact := "[" + shape.prefix + strings.Repeat("0", zeros) + "]"
+		if got, err := Canonicalize([]byte(exact)); err != nil || string(got) != shape.canonical {
+			t.Fatalf("4096-char %q… literal: got %q err=%v, want %s", shape.prefix, got, err, shape.canonical)
+		}
+		over := "[" + shape.prefix + strings.Repeat("0", zeros+1) + "]"
+		if got, err := Canonicalize([]byte(over)); err == nil {
+			t.Fatalf("accepted 4097-char %q… literal as %s", shape.prefix, got)
+		}
+	}
+}
+
+// numberCeilingShapes are the spellings a number at the 4,096-character
+// ceiling can take, each with the canonical form of its 4,096-character
+// literal: the prefix, then zeros up to the ceiling.
+var numberCeilingShapes = []struct{ prefix, canonical string }{
+	{"1.", "[1]"},
+	{"-1.", "[-1]"},
+	{"-0.", "[0]"},
+	{"1e", "[1]"},
 }
 
 func TestSizeAndNodeLimitsMatchRustCanon(t *testing.T) {

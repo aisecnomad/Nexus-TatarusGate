@@ -10,7 +10,9 @@ repository.workspace = true
 [dependencies]
 bytes.workspace = true
 http.workspace = true
-http-body-util.workspace = true
+# `channel` is the body type of the streamed revocation feed (`stream.rs`).
+# Member-level by choice: see docs/how-to/add-a-dependency.md, rule 1.
+http-body-util = { workspace = true, features = ["channel"] }
 hyper.workspace = true
 serde.workspace = true
 tatarus-canon.workspace = true

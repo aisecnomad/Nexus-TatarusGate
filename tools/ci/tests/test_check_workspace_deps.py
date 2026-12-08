@@ -72,6 +72,20 @@ class CheckWorkspaceDeps(unittest.TestCase):
         errors = cwd.check_workspace(self.root)
         self.assertTrue(any("must not add `features" in e for e in errors), errors)
 
+        # Even on an allowlisted crate path, any unapproved extra feature is rejected.
+        _write(
+            self.root / "Cargo.toml",
+            '[workspace]\nmembers = ["crates/*"]\n\n[workspace.dependencies]\n'
+            'serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }\n',
+        )
+        _write(
+            self.root / "crates" / "tatarus-idp-events" / "Cargo.toml",
+            '[package]\nname = "tatarus-idp-events"\nversion = "0.1.0"\n\n[dependencies]\n'
+            'serde_json = { workspace = true, features = ["raw_value", "alloc"] }\n',
+        )
+        errors = cwd.check_workspace(self.root)
+        self.assertTrue(any("must not add `features" in e for e in errors), errors)
+
     def test_member_declaring_third_party_version_directly_fails(self):
         self._make_workspace(
             'serde = { version = "=1.0.229", default-features = false }',

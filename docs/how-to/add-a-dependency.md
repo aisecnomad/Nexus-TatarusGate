@@ -1,27 +1,35 @@
 # How to add a dependency
 
 Every dependency is a supply-chain decision. This page is the procedure the
-root `Cargo.toml` points at. The workspace enforces these rules in CI via the
-`deny` lane of `Verified CI`: `python3 tools/ci/check_workspace_deps.py`
-enforces exact `=x.y.z` pins, single workspace declaration,
-`default-features = false`, and no member-level feature overrides, while
-`cargo deny check advisories bans licenses sources` enforces advisories, bans,
-licences, and registry sources; this page explains the decision you are making
-when you add a line.
+root `Cargo.toml` points at. CI enforces advisory, ban, licence, registry-source,
+`*`-requirement, and lockfile-consistency checks (`cargo deny --locked --all-features
+check advisories bans licenses sources` in the `deny` lane and `--locked` across
+build/test lanes of `Verified CI`), while `python3 tools/ci/check_workspace_deps.py`
+enforces exact `=x.y.z` pins, `default-features = false`, crates.io-only sources,
+single `[workspace.dependencies]` declarations, and rejects any unapproved member-level
+feature overrides beyond the two reviewed exceptions in rule 1.
 
 ## The rules
 
-1. **One line, one review.** Every third-party crate is declared exactly once,
-   in the `[workspace.dependencies]` table of the root `Cargo.toml`. A member
-   crate writes `foo.workspace = true` and never adds features of its own
-   (enforced by `tools/ci/check_workspace_deps.py`).
-   A dependency change is therefore one reviewable line, and every member
-   builds each dependency with the same features.
+1. **One line, one review.** Declare each third-party crate
+   once, with its features, in the `[workspace.dependencies]` table of the root
+   `Cargo.toml`. Member crates write `foo.workspace = true`. A member-level
+   feature does not keep that feature out of the rest of the workspace: Cargo
+   unifies features across every package in one build, and CI builds with
+   `--workspace`, so there the feature is on for every member. Only a
+   per-package build (`cargo build -p <crate>`) of a crate that does not depend
+   on that member leaves it off. Two member-level features exist, each with its
+   reason on its manifest line: `serde_json/raw_value` in `tatarus-idp-events`
+   and `http-body-util/channel` in `tatarus-revocation-api`. A new one needs the
+   same written reason, explicit CI allowlisting in `tools/ci/check_workspace_deps.py`,
+   and the reviewer's agreement; otherwise name the feature on the root line.
+   Keeping declarations in one place makes a dependency change one reviewable line.
 
-2. **Exact pin, fixed features.** Declare `version = "=x.y.z"` and set
-   `default-features = false`, then name the smallest feature set that
-   compiles. No caret or tilde ranges: the lock file and the manifest agree,
-   and `--locked` fails if they do not.
+2. **Exact pin, fixed features.** Declare
+   `version = "=x.y.z"` and set `default-features = false`, then name the
+   smallest feature set that compiles (`tools/ci/check_workspace_deps.py`
+   enforces both exact `=x.y.z` pins and `default-features = false`). CI also
+   fails a `--locked` build whenever `Cargo.toml` and `Cargo.lock` disagree.
 
 3. **One registry.** crates.io only. `deny.toml` refuses git dependencies and
    every other registry (`[sources]`), so an un-vetted mirror cannot slip in.

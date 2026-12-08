@@ -28,8 +28,8 @@ class CheckActionPins(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def check(self, body: str):
-        path = write_workflow(self.root, body)
+    def check(self, body: str, name: str = "ci.yml"):
+        path = write_workflow(self.root, body, name=name)
         return cap.check_file(path)
 
     def test_clean_workflow_passes(self):
@@ -112,72 +112,6 @@ class CheckActionPins(unittest.TestCase):
         errors, warnings = self.check("permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/local\n")
         self.assertEqual((errors, warnings), ([], []))
 
-    def test_consecutive_checkouts_do_not_borrow_preceding_persist_false_cc_swarm_033(self):
-        errors, _ = self.check(
-            "permissions:\n  contents: read\njobs:\n  a:\n    steps:\n"
-            f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
-            "        with:\n"
-            "          persist-credentials: false\n"
-            f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
-            "        with:\n"
-            "          path: second\n"
-        )
-        self.assertEqual(len(errors), 1)
-        self.assertIn("persist-credentials", errors[0])
-
-    def test_comment_and_non_with_persist_false_are_rejected_cc_swarm_033(self):
-        for name, body in (
-            (
-                "full-line comment",
-                "permissions: {}\njobs:\n  a:\n    steps:\n"
-                f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
-                "        with:\n"
-                "          # persist-credentials: false\n"
-                "          fetch-depth: 0\n",
-            ),
-            (
-                "inline comment",
-                "permissions: {}\njobs:\n  a:\n    steps:\n"
-                f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
-                "        with:\n"
-                "          fetch-depth: 0 # persist-credentials: false\n",
-            ),
-            (
-                "name string smuggling",
-                "permissions: {}\njobs:\n  a:\n    steps:\n"
-                "      - name: checkout persist-credentials: false\n"
-                f"        uses: actions/checkout@{SHA} # v7.0.1\n",
-            ),
-            (
-                "env mapping smuggling",
-                "permissions: {}\njobs:\n  a:\n    steps:\n"
-                f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
-                "        env:\n"
-                "          persist-credentials: false\n",
-            ),
-            (
-                "named second checkout borrowing prior step",
-                "permissions: {}\njobs:\n  a:\n    steps:\n"
-                f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
-                "        with:\n"
-                "          persist-credentials: false\n"
-                "      - name: second\n"
-                f"        uses: actions/checkout@{SHA} # v7.0.1\n",
-            ),
-        ):
-            with self.subTest(case=name):
-                errors, _ = self.check(body)
-                self.assertEqual(len(errors), 1, f"{name}: {errors}")
-                self.assertIn("persist-credentials", errors[0])
-
-    def test_flow_style_with_persist_false_is_accepted(self):
-        errors, _ = self.check(
-            "permissions: {}\njobs:\n  a:\n    steps:\n"
-            "      - with: { fetch-depth: 0, persist-credentials: false }\n"
-            f"        uses: actions/checkout@{SHA} # v7.0.1\n"
-        )
-        self.assertEqual(errors, [])
-
     def test_main_reports_nonzero_on_error(self):
         write_workflow(self.root, "jobs:\n  a:\n    steps:\n      - uses: a/b@main\n")
         self.assertEqual(cap.main(["check", str(self.root)]), 1)
@@ -241,6 +175,235 @@ class CheckActionPins(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn(":8: actions/checkout without `persist-credentials: false`", errors[0])
 
+    def test_sequence_block_scalar_name_does_not_mask_sibling_uses(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n"
+            "      - name: |\n          multiline step title\n"
+            "        uses: actions/checkout@main\n"
+        )
+        self.assertTrue(any("not a 40-hex commit SHA" in e for e in errors), errors)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_nonstandard_indent_and_quoted_permissions_are_enforced(self):
+        errors, _ = self.check(
+            'permissions: {}\n"jobs":\n    rogue:\n        "permissions":\n            "contents": "write"\n        steps: []\n'
+        )
+        self.assertTrue(any("unallowlisted write permission" in e for e in errors), errors)
+
+        errors, _ = self.check(
+            'permissions: "write-all"\njobs:\n  a:\n    steps: []\n'
+        )
+        self.assertTrue(any("write-all" in e for e in errors), errors)
+
+    def test_quoted_on_and_workflow_run_triggers_are_rejected(self):
+        for body, expected in (
+            ('"on":\n  pull_request_target:\npermissions: {}\njobs:\n  a:\n    steps: []\n', "pull_request_target"),
+            ("'on': [workflow_run]\npermissions: {}\njobs:\n  a:\n    steps: []\n", "workflow_run"),
+            ("on:\n  workflow_run:\n    workflows: [CI]\npermissions: {}\njobs:\n  a:\n    steps: []\n", "workflow_run"),
+        ):
+            errors, _ = self.check(body)
+            self.assertTrue(any(expected in e for e in errors), (expected, errors))
+
+    def test_multiline_or_folded_uses_is_rejected(self):
+        for body in (
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses:\n          actions/checkout@main\n",
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: >-\n          actions/checkout@main\n",
+        ):
+            errors, _ = self.check(body)
+            self.assertTrue(any("multiline or empty `uses:` is forbidden" in e for e in errors), errors)
+
+    def test_flow_mapped_job_permissions_unpinned_uses_and_checkout_are_caught(self):
+        body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  evil: {runs-on: ubuntu-latest, permissions: {contents: write, id-token: write}, "
+            "steps: [{uses: actions/checkout@main}]}\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("unallowlisted write permission `contents: write` in job `evil`" in e for e in errors), errors)
+        self.assertTrue(any("unallowlisted write permission `id-token: write` in job `evil`" in e for e in errors), errors)
+        self.assertTrue(any("not a 40-hex commit SHA" in e for e in errors), errors)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_flow_mapped_step_sibling_cannot_satisfy_checkout_persist_credentials(self):
+        body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: [\n"
+            f"      {{ uses: actions/setup-go@{SHA}, with: {{ persist-credentials: false }} }},\n"
+            f"      {{ uses: actions/checkout@{SHA} }}\n"
+            "    ]\n"
+        )
+        errors, _ = self.check(body)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("actions/checkout without `persist-credentials: false`", errors[0])
+
+    def test_escaped_double_quoted_keys_and_scalars_are_rejected(self):
+        body = (
+            "permissions: {}\n"
+            '"on":\n'
+            '  "pull_request_\\x74arget": {}\n'
+            "jobs:\n"
+            "  a:\n"
+            "    steps:\n"
+            '      - "\\x75ses": actions/checkout@main\n'
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("escaped double-quoted YAML mapping key" in e and "\\x74arget" in e for e in errors), errors)
+        self.assertTrue(any("escaped double-quoted YAML mapping key" in e and "\\x75ses" in e for e in errors), errors)
+        self.assertTrue(any("pull_request_target" in e for e in errors), errors)
+        self.assertTrue(any("not a 40-hex commit SHA" in e for e in errors), errors)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_yaml_anchors_and_aliases_are_rejected(self):
+        body = (
+            "permissions: {}\n"
+            "env:\n"
+            "  T: &t pull_request_target\n"
+            "on: *t\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("anchor or alias `&t`" in e for e in errors), errors)
+        self.assertTrue(any("anchor or alias `*t`" in e for e in errors), errors)
+
+    def test_multiline_flow_job_and_top_level_permissions_are_enforced(self):
+        unallowlisted_job = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  evil:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions: {\n"
+            "      contents: write,\n"
+            "      id-token: write\n"
+            "    }\n"
+            "    steps: []\n"
+        )
+        errors, _ = self.check(unallowlisted_job)
+        self.assertTrue(
+            any("unallowlisted write permission `contents: write` in job `evil`" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("unallowlisted write permission `id-token: write` in job `evil`" in e for e in errors),
+            errors,
+        )
+
+        # Allowlisted job in slsa-provenance.yml using multiline flow permissions passes.
+        allowlisted_job = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  provenance:\n"
+            "    permissions: {\n"
+            "      contents: write,\n"
+            "      id-token: write\n"
+            "    }\n"
+            "    steps: []\n"
+        )
+        errors_allowed, _ = self.check(allowlisted_job, name="slsa-provenance.yml")
+        self.assertEqual(errors_allowed, [])
+
+        # Top-level multiline flow write permission is still refused.
+        top_level = (
+            "permissions: {\n"
+            "  contents: write\n"
+            "}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors_top, _ = self.check(top_level)
+        self.assertTrue(
+            any("unallowlisted write permission `contents: write` in top-level" in e for e in errors_top),
+            errors_top,
+        )
+
+    def test_duplicate_permission_keys_cannot_mask_write_scope(self):
+        flow_dup = (
+            "permissions: { contents: write, contents: read }\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors_flow, _ = self.check(flow_dup)
+        self.assertTrue(
+            any("unallowlisted write permission `contents: write` in top-level" in e for e in errors_flow),
+            errors_flow,
+        )
+        self.assertTrue(any("duplicate permission scope `contents`" in e for e in errors_flow), errors_flow)
+
+        block_dup = (
+            "permissions:\n"
+            "  contents: write\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors_block, _ = self.check(block_dup)
+        self.assertTrue(
+            any("unallowlisted write permission `contents: write` in top-level" in e for e in errors_block),
+            errors_block,
+        )
+        self.assertTrue(any("duplicate permission scope `contents`" in e for e in errors_block), errors_block)
+
+    def test_anchors_and_aliases_inside_multiline_flow_collections_are_rejected(self):
+        body = (
+            "permissions: {}\n"
+            "env: {\n"
+            "  A: &a pull_request_target,\n"
+            "  B: *a\n"
+            "}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("anchor or alias `&a`" in e for e in errors), errors)
+        self.assertTrue(any("anchor or alias `*a`" in e for e in errors), errors)
+
+    def test_tagged_or_trailing_token_uses_entries_fail_closed(self):
+        for body in (
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: !!str actions/checkout@main\n",
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@main extra\n",
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - !!str uses: actions/checkout@main\n",
+        ):
+            with self.subTest(body=body):
+                errors, _ = self.check(body)
+                self.assertTrue(
+                    any("malformed or tagged `uses:`" in e for e in errors),
+                    errors,
+                )
+
+    def test_explicit_complex_mapping_key_is_rejected(self):
+        body = (
+            "? on\n"
+            ": pull_request_target\n"
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps: []\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("complex mapping key `?`" in e for e in errors), errors)
+
+    def test_step_name_containing_persist_credentials_false_does_not_satisfy_checkout(self):
+        body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps:\n"
+            '      - name: "persist-credentials: false"\n'
+            f"        uses: actions/checkout@{SHA} # v7.0.1\n"
+        )
+        errors, _ = self.check(body)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

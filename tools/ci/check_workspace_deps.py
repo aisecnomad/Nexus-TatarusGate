@@ -24,6 +24,12 @@ from typing import Any
 
 EXACT_VERSION_RE = re.compile(r"^=[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
+# Two reviewed member-level feature exceptions documented in docs/how-to/add-a-dependency.md (rule 1).
+# Any other member-level `features` addition is rejected.
+ALLOWED_MEMBER_FEATURES: dict[tuple[str, str, str], list[str]] = {
+    ("crates/tatarus-idp-events/Cargo.toml", "dependencies", "serde_json"): ["raw_value"],
+    ("crates/tatarus-revocation-api/Cargo.toml", "dependencies", "http-body-util"): ["channel"],
+}
 
 
 def _member_manifests(root: Path, workspace_cfg: dict[str, Any]) -> list[Path]:
@@ -153,9 +159,11 @@ def check_workspace(root: Path) -> list[str]:
                 if "git" in spec or "registry" in spec:
                     errors.append(f"{loc}: member must not specify `git` or `registry`")
                 if "features" in spec:
-                    errors.append(
-                        f"{loc}: member must not add `features = {spec['features']!r}`; declare the single feature set in [workspace.dependencies]"
-                    )
+                    allowed = ALLOWED_MEMBER_FEATURES.get((rel.as_posix(), section, name))
+                    if allowed is None or spec["features"] != allowed:
+                        errors.append(
+                            f"{loc}: member must not add `features = {spec['features']!r}`; declare the single feature set in [workspace.dependencies]"
+                        )
                 if "default-features" in spec:
                     errors.append(
                         f"{loc}: member must not override `default-features`; declare it in [workspace.dependencies]"

@@ -37,7 +37,7 @@ tatarus-idp-events = { path = "crates/tatarus-idp-events", version = "0.1.0" }
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
 # `float_roundtrip` makes number parsing correctly rounded. Canonical JSON and
 # decimal conversion both depend on reading the exact double a number denotes.
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "float_roundtrip", "raw_value"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "float_roundtrip"] }
 # ECMAScript Number-to-string, which RFC 8785 canonical JSON requires.
 ryu-js = { version = "=1.0.4", default-features = false }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
@@ -52,7 +52,7 @@ thiserror = { version = "=2.0.21", default-features = false, features = ["std"] 
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 # No `tls12` feature: TLS 1.2 is not compiled in.
-rustls = { version = "=0.23.47", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 tokio-rustls = { version = "=0.26.6", default-features = false }
 rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
 rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }
@@ -62,7 +62,7 @@ tokio = { version = "=1.54.1", default-features = false, features = ["net", "io-
 tokio-postgres = { version = "=0.7.19", default-features = false }
 hyper = { version = "=1.13.0", default-features = false, features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "server", "server-auto", "server-graceful", "client", "client-legacy", "http1", "http2", "service"] }
-http-body-util = { version = "=0.1.5", default-features = false, features = ["channel"] }
+http-body-util = { version = "=0.1.5", default-features = false }
 http = { version = "=1.6.0", default-features = false, features = ["std"] }
 bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std", "attributes"] }
@@ -79,7 +79,7 @@ cedar-policy = { version = "=4.15.0", default-features = false, features = ["dec
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 hex = { version = "=0.4.3", default-features = false, features = ["std"] }
 tempfile = { version = "=3.27.0", default-features = false }
-rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
 x509-parser = { version = "=0.18.1", default-features = false }
 
 [workspace.lints.rust]

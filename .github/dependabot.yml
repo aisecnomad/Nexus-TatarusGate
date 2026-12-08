@@ -69,6 +69,14 @@ updates:
     open-pull-requests-limit: 5
     cooldown:
       default-days: 3
+    # The rehearsal runs on the Python that every lane of Verified CI uses. A
+    # patch release of that line is proposed; a new feature release is a
+    # decision for a person, with the lanes.
+    ignore:
+      - dependency-name: "library/python"
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
   - package-ecosystem: docker
     directory: /examples/upstream-cluster
     schedule:
