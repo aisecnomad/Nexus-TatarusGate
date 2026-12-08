@@ -892,7 +892,10 @@ fn scan_window(
     }
 }
 
-/// Linear-time high-precision secret scanner (zero regex backtracking).
+/// Linear-time high-precision secret scanner (zero regex backtracking): every
+/// prefix family measures each token-alphabet run at most once (JWT candidates
+/// read each `.` segment at most three times), so repeated-prefix input cannot
+/// force quadratic work.
 pub(crate) fn detect_secrets(text: &str) -> Vec<DetectorHit> {
     scan_detection_view(text, scan_secrets)
 }
@@ -1046,79 +1049,57 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
         }
     }
 
+    // Each prefix family measures a token-alphabet run once: candidates that start
+    // inside an already measured run share its end and are strictly shorter, so
+    // they cannot newly satisfy the minimum length and are skipped (`covered_until`).
+    // This keeps every family linear in the input for repeated-prefix inputs.
     for prefix in ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_"] {
+        let mut covered_until = 0usize;
         for (pos, _) in text.match_indices(prefix) {
-            let left_ok = pos == 0
-                || !text
-                    .as_bytes()
-                    .get(pos.saturating_sub(1))
-                    .is_some_and(u8::is_ascii_alphanumeric);
-            if !left_ok {
+            if pos < covered_until || !left_boundary_is_not_alnum(text, pos) {
                 continue;
             }
-            let tail = text.get(pos..).unwrap_or("");
-            let len = tail
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
+            let len = token_run_len(text, pos, |b| b.is_ascii_alphanumeric() || b == b'_');
+            covered_until = pos.saturating_add(len);
             if len >= 24 {
-                push_unique_span(
-                    &mut hits,
-                    "local:secret-github-token",
-                    (pos, pos.saturating_add(len)),
-                );
+                push_unique_span(&mut hits, "local:secret-github-token", (pos, covered_until));
             }
         }
     }
 
     for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
+        let mut covered_until = 0usize;
         for (pos, _) in text.match_indices(prefix) {
-            let left_ok = pos == 0
-                || !text
-                    .as_bytes()
-                    .get(pos.saturating_sub(1))
-                    .is_some_and(u8::is_ascii_alphanumeric);
-            if !left_ok {
+            if pos < covered_until || !left_boundary_is_not_alnum(text, pos) {
                 continue;
             }
-            let tail = text.get(pos..).unwrap_or("");
-            let len = tail
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
-                .count();
+            let len = token_run_len(text, pos, |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+            });
+            covered_until = pos.saturating_add(len);
             if len >= 24 {
-                push_unique_span(
-                    &mut hits,
-                    "local:secret-slack-token",
-                    (pos, pos.saturating_add(len)),
-                );
+                push_unique_span(&mut hits, "local:secret-slack-token", (pos, covered_until));
             }
         }
     }
 
+    let mut covered_until = 0usize;
     for (pos, _) in text.match_indices("sk-") {
-        let left_ok = pos == 0
-            || !text
-                .as_bytes()
-                .get(pos.saturating_sub(1))
-                .is_some_and(u8::is_ascii_alphanumeric);
-        if !left_ok {
+        if pos < covered_until || !left_boundary_is_not_alnum(text, pos) {
             continue;
         }
-        let tail = text.get(pos..).unwrap_or("");
-        let len = tail
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
-            .count();
+        let len = token_run_len(text, pos, |b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+        });
+        covered_until = pos.saturating_add(len);
         if len >= 23 {
-            push_unique_span(
-                &mut hits,
-                "local:secret-api-key",
-                (pos, pos.saturating_add(len)),
-            );
+            push_unique_span(&mut hits, "local:secret-api-key", (pos, covered_until));
         }
     }
 
+    // A nested `eyJ` after a `.` can still be a valid JWT when the outer run is
+    // not, so candidates are not skipped; instead each candidate stops reading at
+    // the third `.` segment boundary and every segment is read by at most three.
     for (pos, _) in text.match_indices("eyJ") {
         let left_ok = pos == 0
             || !text
@@ -1128,12 +1109,13 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
         if !left_ok {
             continue;
         }
-        let tail = text.get(pos..).unwrap_or("");
-        let len = tail
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
-            .count();
-        let cand = tail.get(..len).unwrap_or("").trim_end_matches('.');
+        let Some(len) = jwt_candidate_len(text.as_bytes().get(pos..).unwrap_or_default()) else {
+            continue;
+        };
+        let cand = text
+            .get(pos..pos.saturating_add(len))
+            .unwrap_or("")
+            .trim_end_matches('.');
         if is_compact_jwt(cand) {
             push_unique_span(
                 &mut hits,
@@ -1146,11 +1128,51 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
     hits
 }
 
-fn push_unique_span(hits: &mut Vec<DetectorSpan>, id: &'static str, span: (usize, usize)) {
-    if !hits
+fn left_boundary_is_not_alnum(text: &str, pos: usize) -> bool {
+    pos == 0
+        || !text
+            .as_bytes()
+            .get(pos.saturating_sub(1))
+            .is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// Length of the run of bytes at `text[pos..]` that satisfy `in_alphabet`.
+fn token_run_len(text: &str, pos: usize, in_alphabet: fn(u8) -> bool) -> usize {
+    text.as_bytes()
+        .get(pos..)
+        .unwrap_or_default()
         .iter()
-        .any(|&(existing_id, s)| existing_id == id && s == span)
-    {
+        .take_while(|b| in_alphabet(**b))
+        .count()
+}
+
+/// Length of the JWT-alphabet run at the start of `bytes`, or `None` when a
+/// non-dot byte follows a third `.` (four or more segments can never be a compact
+/// JWT, so reading further would only repeat work for nested candidates).
+fn jwt_candidate_len(bytes: &[u8]) -> Option<usize> {
+    let mut dots = 0usize;
+    let mut len = 0usize;
+    for &b in bytes {
+        if b == b'.' {
+            dots = dots.saturating_add(1);
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            if dots >= 3 {
+                return None;
+            }
+        } else {
+            break;
+        }
+        len = len.saturating_add(1);
+    }
+    Some(len)
+}
+
+/// Pushes `span` unless it repeats the most recent hit. Candidates are visited in
+/// increasing position per prefix and distinct prefixes cannot start at the same
+/// offset, so a repeat can only be the immediately preceding hit. Since the
+/// `covered_until` skip a repeat should not occur at all; this guard is defensive.
+fn push_unique_span(hits: &mut Vec<DetectorSpan>, id: &'static str, span: (usize, usize)) {
+    if hits.last() != Some(&(id, span)) {
         hits.push((id, span));
     }
 }
@@ -1224,19 +1246,34 @@ fn is_known_card_iin_and_len(digits: &[u8]) -> bool {
     false
 }
 
-/// Consumes a valid intra-card separator run (`' '`, `'\t'`, `'  '`, `' - '`,
-/// `'-'`, `'.'`, `'/'`) at `bytes[idx..]` iff immediately followed by an ASCII
-/// digit, returning `(next_digit_idx, primary_sep_byte)`.
+/// Longest intra-card separator run without a line break.
+const MAX_CARD_SEPARATOR: usize = 3;
+/// Longest intra-card separator run that contains a line break.
+const MAX_CARD_SEPARATOR_WITH_BREAK: usize = 4;
+
+/// Consumes a valid intra-card separator run (spaces, tabs, `CR`/`LF` line
+/// breaks, and at most one punctuation byte from `-`, `.`, `/`, `,`, `:`, `_`,
+/// `|`) at `bytes[idx..]` iff immediately followed by an ASCII digit, returning
+/// `(next_digit_idx, primary_sep_byte)`. The run is at most three bytes, or four
+/// when it holds a line break (so runs such as `-\r\n ` or `\r\n\t\t` still bridge). The primary byte is
+/// `b'\n'` when the run holds a line break (a weak separator whatever
+/// punctuation accompanies it), else the punctuation byte when present, else
+/// `b' '`.
 fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
     let mut k = idx;
     let mut punct: Option<u8> = None;
+    let mut line_break = false;
     let mut count = 0usize;
-    while k < bytes.len() && count < 3 {
+    while k < bytes.len() && count < MAX_CARD_SEPARATOR_WITH_BREAK {
         let b = bytes.get(k).copied().unwrap_or(0);
         if matches!(b, b' ' | b'\t') {
             k = k.saturating_add(1);
             count = count.saturating_add(1);
-        } else if matches!(b, b'-' | b'.' | b'/') && punct.is_none() {
+        } else if matches!(b, b'\r' | b'\n') {
+            line_break = true;
+            k = k.saturating_add(1);
+            count = count.saturating_add(1);
+        } else if matches!(b, b'-' | b'.' | b'/' | b',' | b':' | b'_' | b'|') && punct.is_none() {
             punct = Some(b);
             k = k.saturating_add(1);
             count = count.saturating_add(1);
@@ -1244,11 +1281,28 @@ fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
             break;
         }
     }
-    if count > 0 && bytes.get(k).is_some_and(u8::is_ascii_digit) {
-        Some((k, punct.unwrap_or(b' ')))
+    let max_len = if line_break {
+        MAX_CARD_SEPARATOR_WITH_BREAK
+    } else {
+        MAX_CARD_SEPARATOR
+    };
+    if count > 0 && count <= max_len && bytes.get(k).is_some_and(u8::is_ascii_digit) {
+        let kind = if line_break {
+            b'\n'
+        } else {
+            punct.unwrap_or(b' ')
+        };
+        Some((k, kind))
     } else {
         None
     }
+}
+
+/// Separators that commonly split unrelated numbers (line breaks, CSV/log
+/// delimiters). A number bridged by one of these is only a card when it carries
+/// a known IIN and length, so ID lists and delimited numeric fields stay clean.
+const fn is_weak_card_separator(sep_kind: u8) -> bool {
+    matches!(sep_kind, b'\n' | b',' | b':' | b'_' | b'|')
 }
 
 /// Linear-time local PII detector (Luhn payment cards, ISO 13616 MOD-97 IBANs,
@@ -1261,7 +1315,7 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
 
     // 1. Luhn-verified payment card sequences (13 to 19 digits, supporting
-    //    space/tab/hyphen/dot/slash group separators, suffixed tokens, and
+    //    space/tab/line-break/punctuation group separators, suffixed tokens, and
     //    contiguous digit runs containing an IIN-valid Luhn PAN).
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -1284,6 +1338,7 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
             let mut j = i;
             let mut last_digit_end = i;
             let mut first_sep: Option<u8> = None;
+            let mut weak_inside = false;
             let mut best_prefix_match: Option<usize> = None;
 
             while j < bytes.len() && digits.len() <= 20 {
@@ -1302,11 +1357,16 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
                     // a valid payment-card IIN+length so non-card 20-digit tracking IDs never match.
                     if (13..=19).contains(&digits.len())
                         && luhn_valid(&digits)
-                        && ((left_non_alnum && (sep_kind == b' ' || sep_switched))
+                        && ((left_non_alnum
+                            && !weak_inside
+                            && (sep_kind == b' '
+                                || sep_switched
+                                || is_weak_card_separator(sep_kind)))
                             || is_known_card_iin_and_len(&digits))
                     {
                         best_prefix_match = Some(last_digit_end);
                     }
+                    weak_inside |= is_weak_card_separator(sep_kind);
                     j = next_digit;
                 } else {
                     break;
@@ -1328,7 +1388,7 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
             if right_non_alnum
                 && (13..=19).contains(&digits.len())
                 && luhn_valid(&digits)
-                && (left_non_alnum || is_known_card_iin_and_len(&digits))
+                && ((left_non_alnum && !weak_inside) || is_known_card_iin_and_len(&digits))
             {
                 hits.push(("local:pii-payment-card-luhn", (start, last_digit_end)));
                 i = last_digit_end.max(i.saturating_add(1));
@@ -2016,5 +2076,138 @@ mod tests {
                 .iter()
                 .any(|(id, _)| *id == "local:pii-payment-card-luhn")
         );
+    }
+
+    /// Best-of-`runs` wall time of `detect_secrets` over `unit` repeated `reps` times.
+    fn scan_wall_time(unit: &str, reps: usize, runs: usize) -> std::time::Duration {
+        let input = unit.repeat(reps);
+        (0..runs)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                std::hint::black_box(detect_secrets(std::hint::black_box(&input)));
+                start.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn secret_prefix_scanners_stay_under_a_bound_on_repeated_prefix_input() {
+        // One absolute bound, not a proof of linear growth. Quadratic code takes
+        // tens of seconds at this size; linear code takes far less, so the bound
+        // catches a gross regression. A ratio of two timed runs let scheduler noise
+        // on a loaded runner fail linear code, so no ratio is asserted.
+        let bound = std::time::Duration::from_secs(2);
+        for unit in ["ghp_", "github_pat_", "xoxb-", "sk-", "eyJ.", "eyJ.a."] {
+            let large = scan_wall_time(unit, 32_000, 3);
+            assert!(
+                large < bound,
+                "{unit:?}: scanning 32000 repeats took {large:?}, over {bound:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_prefix_scanners_still_detect_tokens_after_repeated_junk_prefixes() {
+        let id_of = |text: &str| -> Vec<&'static str> {
+            detect_secrets(text).into_iter().map(|(id, _)| id).collect()
+        };
+        let token = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
+        for (prefix, expected) in [
+            ("ghp_", "local:secret-github-token"),
+            ("xoxb-", "local:secret-slack-token"),
+            ("sk-", "local:secret-api-key"),
+        ] {
+            // Short junk runs separated by non-token bytes, then a real token.
+            let text = format!("{} !{prefix}{token}", format!("{prefix} ").repeat(500));
+            assert!(
+                id_of(&text).contains(&expected),
+                "missed {expected} in {text:.40}"
+            );
+            // A token that follows `_`/`-` glued prefixes is a single hit covering the whole run.
+            let glued = format!("{}{token}", prefix.repeat(300));
+            let hits = detect_secrets(&glued);
+            assert!(
+                hits.iter()
+                    .any(|(id, span)| *id == expected && *span == Some((0, glued.len()))),
+                "missed glued {expected}"
+            );
+        }
+
+        // A failed outer `eyJ.` run must not hide a valid nested JWT after a `.`.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXNpZ25hdHVyZQ";
+        let nested = format!("{}{jwt}", "eyJ.".repeat(200));
+        assert!(
+            id_of(&nested).contains(&"local:secret-jwt"),
+            "missed nested JWT"
+        );
+        // A bare JWT and a JWT followed by trailing dots are still detected.
+        assert!(id_of(jwt).contains(&"local:secret-jwt"));
+        assert!(id_of(&format!("{jwt}...")).contains(&"local:secret-jwt"));
+        // A fourth segment makes the whole run a non-JWT, as before.
+        assert!(!id_of(&format!("{jwt}.extra")).contains(&"local:secret-jwt"));
+    }
+
+    #[test]
+    fn luhn_detector_bridges_newline_and_punctuation_separators_between_groups() {
+        for sample in [
+            "4111 1111\n1111 1111",
+            "4111 1111\r\n1111 1111",
+            "4111111\n11111111\n1",
+            "4111\n1111\n1111\n1111",
+            "4111,1111,1111,1111",
+            "4111, 1111, 1111, 1111",
+            "4111:1111:1111:1111",
+            "4111_1111_1111_1111",
+            "4111|1111|1111|1111",
+            "card\n4111111111111111",
+            "4111111111111111\n2026",
+            "1234 5678 9012 3452,2026",
+            // Known-IIN Luhn card across a newline with trailing punctuation.
+            "4111 1111-\n1111 1111",
+            "4111 1111\r\n1111 1111.",
+        ] {
+            let hits = detect_pii(sample);
+            assert!(
+                hits.iter()
+                    .any(|(id, _)| *id == "local:pii-payment-card-luhn"),
+                "missed Luhn card in {sample:?}"
+            );
+        }
+
+        for sample in [
+            // Luhn-invalid groups on separate lines.
+            "4111 1111\n1111 1112",
+            "4111,1111,1111,1112",
+            // Luhn-valid but no known card IIN: only a punctuation/space-separated
+            // number is accepted on a bare left boundary, never a line-split one.
+            "1234 5678\n9012 3452",
+            "1234,5678,9012,3452",
+            "1234_5678_9012_3452",
+            // A hyphen plus line break is still a weak separator.
+            "1234 5678-\n9012 3452",
+            // Aligned numeric columns (four spaces or tabs, no line break) do not bridge.
+            "1234    5678    9012    3452",
+            "4111\t\t\t\t1111\t\t\t\t1111\t\t\t\t1111",
+            // Numeric ID lists on separate lines stay clean.
+            "12345\n67890\n12345\n67890",
+        ] {
+            assert!(
+                !detect_pii(sample)
+                    .iter()
+                    .any(|(id, _)| *id == "local:pii-payment-card-luhn"),
+                "false positive on {sample:?}"
+            );
+        }
+
+        // Adversarial newline-separated digit flood remains linear time.
+        let flood = "1\n".repeat(25_000);
+        let start = std::time::Instant::now();
+        assert!(
+            !detect_pii(&flood)
+                .iter()
+                .any(|(id, _)| *id == "local:pii-payment-card-luhn")
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }
