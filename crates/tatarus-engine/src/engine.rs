@@ -10,7 +10,7 @@ use std::time::Instant;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use tatarus_core::{
     ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, OperationId, Outcome, Reason,
-    Refusal, RuleId, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
+    Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
     UnixMillis,
 };
 use tatarus_crypto::HmacKey;
@@ -24,7 +24,7 @@ use tatarus_policy::{
 };
 use tatarus_schema::{CompiledSchema, project};
 
-use crate::advisor::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
+use crate::advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, PolicyAdvisorPort};
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
 
 /// Derives a validated Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from
@@ -148,12 +148,15 @@ fn validate_and_merge_target(tool: &Tool, supplied: &Target) -> Option<Target> {
     })
 }
 
-fn hold_refusal_reason(cedar_holds: Option<&Holds>) -> Reason {
-    if cedar_holds.is_some_and(|holds| {
+fn hold_refusal_reason(cedar_holds: Option<&Holds>, advisor_hold: Option<&AdvisorHold>) -> Reason {
+    let cedar_group = cedar_holds.is_some_and(|holds| {
         holds
             .iter()
             .any(|h| matches!(h.approvers(), Approvers::Group { .. }))
-    }) {
+    });
+    let advisor_group =
+        advisor_hold.is_some_and(|h| matches!(h.approvers, Approvers::Group { .. }));
+    if cedar_group || advisor_group {
         Reason::ApprovalPendingGroup
     } else {
         Reason::ApprovalRequired
@@ -281,8 +284,8 @@ pub enum EngineDecision {
         refusal: Refusal,
         /// Cedar holds (if held by Cedar).
         cedar_holds: Option<Holds>,
-        /// Advisor hold rule ID when narrowed by the external advisor.
-        advisor_rule: Option<RuleId>,
+        /// Advisor hold (rule and approver specification) when narrowed by the external advisor.
+        advisor_hold: Option<Box<AdvisorHold>>,
         /// Optional ticket ID for PEP `Pending` replies.
         ticket: Option<TicketId>,
     },
@@ -368,12 +371,6 @@ impl DecisionEngine {
     #[must_use]
     pub const fn policy_store(&self) -> &PolicyStore {
         &self.policy_store
-    }
-
-    /// Mutable access to the identity-keyed [`BudgetLedger`].
-    #[must_use]
-    pub const fn budgets_mut(&mut self) -> &mut BudgetLedger {
-        &mut self.budgets
     }
 
     /// Read-only access to the identity-keyed [`BudgetLedger`].
@@ -480,6 +477,30 @@ impl DecisionEngine {
             };
         };
 
+        // An `OperationId` names one live reservation: reusing it would overwrite the open
+        // operation's mapping and orphan its reservation in the ledger (`CCA-044`). The
+        // request is refused here, as input validation and before Cedar or the advisor is
+        // asked, because no policy answer could make it admissible: a hold would come back
+        // to this same check once approved.
+        if self.open_operations.contains_key(&req.operation_id) {
+            let refusal =
+                Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(req.trace_id.clone());
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: None,
+                    policy_eval_micros: 0,
+                },
+            };
+        }
+
         let decision_input = DecisionInput {
             principal: req.principal.clone(),
             action: req.action,
@@ -533,7 +554,7 @@ impl DecisionEngine {
         // Runs on BOTH Cedar `Allow` and Cedar `RequireApproval` so the advisor can escalate a
         // Cedar hold to `RestrictDeny` or union an additional advisor hold, while NEVER lifting
         // a Cedar hold.
-        let mut advisor_rule: Option<RuleId> = None;
+        let mut advisor_hold: Option<Box<AdvisorHold>> = None;
         if req.consult_advisor {
             match advisor.consult(&decision_input) {
                 Ok(AdvisorVerdict::NoObjection) => {}
@@ -555,8 +576,20 @@ impl DecisionEngine {
                         },
                     };
                 }
-                Ok(AdvisorVerdict::RestrictHold { rule_id }) => {
-                    advisor_rule = Some(rule_id);
+                Ok(AdvisorVerdict::RestrictHold {
+                    rule_id,
+                    approvers,
+                    approver_count,
+                }) => {
+                    // `POL-049`: a verified approval already recorded for the advisor's
+                    // rule satisfies that hold; holding again would never terminate.
+                    if !req.approved_rules.contains(&rule_id) {
+                        advisor_hold = Some(Box::new(AdvisorHold {
+                            rule_id,
+                            approvers,
+                            approver_count,
+                        }));
+                    }
                 }
                 Err(AdvisorFailure::Malformed) => {
                     // `POL-035` / `PRIN-085`: an unusable/malformed advisor reply is a deny
@@ -597,16 +630,16 @@ impl DecisionEngine {
             }
         }
 
-        if cedar_holds.is_some() || advisor_rule.is_some() {
+        if cedar_holds.is_some() || advisor_hold.is_some() {
             // `Grok-3` / `NTG-SWARM-012`: Map group-approval holds to `Reason::ApprovalPendingGroup`
             // so `tatarus-mcp` / downstream surfaces emit `Pause::ByGroup` instead of self-approval.
-            let reason = hold_refusal_reason(cedar_holds.as_ref());
+            let reason = hold_refusal_reason(cedar_holds.as_ref(), advisor_hold.as_deref());
             let refusal = Refusal::new(reason, Stage::Authorize).with_trace(req.trace_id.clone());
             return EvaluationOutput {
                 decision: EngineDecision::Hold {
                     refusal,
                     cedar_holds,
-                    advisor_rule,
+                    advisor_hold,
                     ticket: req.hold_ticket_id.clone(),
                 },
                 record: EngineDecisionRecord {
@@ -722,9 +755,7 @@ impl DecisionEngine {
     /// Gate 8 settlement of exact call usage (`MED-167`).
     pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
         let ok = self.budgets.settle(reservation, actual_units);
-        if ok {
-            self.open_operations.retain(|_, &mut r| r != reservation);
-        }
+        self.forget_dead_operations(reservation);
         ok
     }
 
@@ -734,11 +765,38 @@ impl DecisionEngine {
         self.budgets.release(reservation)
     }
 
+    /// Drops the operation mapping of `reservation` once the ledger no longer holds it,
+    /// whether it settled within the cap, settled over it, or was released. A refused
+    /// settlement leaves the reservation live, so its mapping stays.
+    fn forget_dead_operations(&mut self, reservation: Reservation) {
+        if self.budgets.reserved_units(reservation).is_none() {
+            self.open_operations.retain(|_, &mut r| r != reservation);
+        }
+    }
+
     /// Closes an allowed operation by [`OperationId`] and PEP [`Outcome`] (`AG-AUD-013`).
     ///
-    /// Releases the Engine's internal budget reservation on [`Outcome::NotSent`] (e.g.,
-    /// Gate 7 revocation or token-exchange failure after an Engine `Allow`) without
-    /// requiring the adapter to stash side-channel reservation handles.
+    /// What each outcome does to the Engine's budget reservation, without the adapter
+    /// keeping side-channel reservation handles:
+    ///
+    /// - [`Outcome::NotSent`] (for example Gate 7 revocation or a failed token exchange
+    ///   after an Engine `Allow`) and [`Outcome::Rejected`] release it.
+    /// - [`Outcome::Committed`] settles it at `actual_units`, or at the reserved estimate
+    ///   when no usage is known (fail closed: the call happened, so it is charged).
+    /// - [`Outcome::Unknown`] with `actual_units` settles it at those units.
+    /// - [`Outcome::Unknown`] without usage changes nothing. The request was sent and no
+    ///   answer came, so the reservation stays live and keeps holding its units against
+    ///   the budget (the ledger never expires a reservation) until the adapter closes the
+    ///   operation again with the outcome it learns. The return value then says whether
+    ///   the operation is still open.
+    ///
+    /// Returns `true` when the release or settlement took effect and the operation is
+    /// closed, and for an [`Outcome::Unknown`] without usage when the operation is still
+    /// open. Returns `false` when the operation is not open, and also when the ledger
+    /// refuses a settlement (zero units on a non-zero reservation). A refused settlement
+    /// leaves the reservation live, so the operation stays open and can be closed again.
+    /// To tell the two `false` cases apart, check `budgets().reserved_units(reservation)`:
+    /// it is `Some` only while the operation is still open.
     pub fn close_operation(
         &mut self,
         operation: &OperationId,
@@ -748,16 +806,24 @@ impl DecisionEngine {
         if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
             return self.open_operations.contains_key(operation);
         }
-        let Some(reservation) = self.open_operations.remove(operation) else {
+        let Some(reservation) = self.open_operations.get(operation).copied() else {
             return false;
         };
-        match outcome {
+        let ok = match outcome {
             Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
-            Outcome::Committed | Outcome::Unknown => match actual_units {
-                Some(units) => self.budgets.settle(reservation, units),
-                None => true,
-            },
+            Outcome::Committed | Outcome::Unknown => {
+                let units = actual_units
+                    .or_else(|| self.budgets.reserved_units(reservation))
+                    .unwrap_or(0);
+                self.budgets.settle(reservation, units)
+            }
+        };
+        // The key is known here, so the mapping goes by key once the ledger no longer
+        // holds the reservation; a refused settlement leaves both in place.
+        if self.budgets.reserved_units(reservation).is_none() {
+            self.open_operations.remove(operation);
         }
+        ok
     }
 
     /// Checks a streaming response's cumulative usage against remaining budget (`MED-166`).
