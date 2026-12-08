@@ -42,6 +42,18 @@ pub const MAX_NODE_STATE_TTL: std::time::Duration = std::time::Duration::from_se
 /// evicting expired entries (`TG-AUD-068`).
 pub const MAX_TRACKED_TREE_WATERMARKS: usize = 65_536;
 
+/// Maximum active tree high-water marks any single node [`SpiffeId`] may hold in
+/// [`NodeStateVerifier`] (`CCA-008`), preventing one compromised node from starving
+/// other nodes of global watermark capacity.
+pub const MAX_WATERMARKS_PER_NODE: usize = 16_384;
+
+/// Maximum authoritative `Txn -> Subject` bindings retained by [`NodeStateVerifier`] (`CCA-008`).
+pub const MAX_AUTHORITATIVE_TXN_BINDINGS: usize = 65_536;
+
+/// Upper bound on plausible node `key_epoch` values accepted during non-authoritative
+/// compromise re-signing (`CCA-055`), preventing `u64::MAX` epoch inflation attacks.
+pub const MAX_KEY_EPOCH: u64 = 1_000_000;
+
 #[derive(Serialize)]
 struct CanonicalStateDigestInput<'a> {
     schema: &'static str,
@@ -184,6 +196,12 @@ pub enum NodeStateError {
     /// Reading or atomically persisting the durable [`NodeKeyRevocationList`] failed (`M-144-1`).
     #[error("node key revocation persistence failed: {0}")]
     Persistence(#[from] io::Error),
+    /// A single node exceeded its per-node watermark quota in [`NodeStateVerifier`] (`CCA-008`).
+    #[error("node {node_id} exceeded its per-node watermark quota")]
+    NodeQuotaExceeded {
+        /// Node SPIFFE ID whose watermark quota was exhausted.
+        node_id: SpiffeId,
+    },
 }
 
 /// Per-node revocation list of compromised node audit keys (`RMP-046`).
@@ -548,6 +566,13 @@ pub fn verify_node_state(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WatermarkScope {
+    txn: Txn,
+    node_id: SpiffeId,
+    pod_uid: Option<PodUid>,
+}
+
 #[derive(Debug, Clone)]
 struct TreeWatermark {
     sub: Subject,
@@ -558,38 +583,119 @@ struct TreeWatermark {
     tainted: bool,
 }
 
-/// Stateful node-state verifier enforcing per-tree monotonic high-water marks on
-/// `(key_epoch, revocation_seq, signed_at)`, irreversible taint (`tainted: true`
-/// can never regress to `false`), and cryptographic `state_digest` verification
-/// (`TG-AUD-068`).
-#[derive(Debug, Default, Clone)]
+/// Stateful node-state verifier enforcing per-`(Txn, node_id, pod_uid)` monotonic
+/// high-water marks on `(key_epoch, revocation_seq, signed_at)`, per-node watermark
+/// quotas, authoritative `Txn -> Subject` consistency, irreversible taint
+/// (`tainted: true` can never regress to `false`), and cryptographic `state_digest`
+/// verification (`TG-AUD-068`, `CCA-008`).
+#[derive(Debug, Clone)]
 pub struct NodeStateVerifier {
-    trees: std::collections::BTreeMap<Txn, TreeWatermark>,
+    trees: std::collections::BTreeMap<WatermarkScope, TreeWatermark>,
+    per_node_counts: std::collections::BTreeMap<SpiffeId, usize>,
+    authoritative_txns: std::collections::BTreeMap<Txn, (Subject, UnixMillis)>,
+    max_total_watermarks: usize,
+    max_per_node_watermarks: usize,
+}
+
+impl Default for NodeStateVerifier {
+    fn default() -> Self {
+        Self::with_quotas(MAX_TRACKED_TREE_WATERMARKS, MAX_WATERMARKS_PER_NODE)
+    }
 }
 
 impl NodeStateVerifier {
-    /// Creates a fresh stateful verifier.
+    /// Creates a fresh stateful verifier with [`MAX_TRACKED_TREE_WATERMARKS`] global
+    /// capacity and [`MAX_WATERMARKS_PER_NODE`] per-node quota (`CCA-008`).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Number of active delegation tree watermarks currently tracked.
+    /// Creates a fresh stateful verifier with explicit global and per-node watermark caps.
+    #[must_use]
+    pub fn with_quotas(max_total_watermarks: usize, max_per_node_watermarks: usize) -> Self {
+        let total = max_total_watermarks.max(1);
+        let per_node = max_per_node_watermarks.clamp(1, total);
+        Self {
+            trees: std::collections::BTreeMap::new(),
+            per_node_counts: std::collections::BTreeMap::new(),
+            authoritative_txns: std::collections::BTreeMap::new(),
+            max_total_watermarks: total,
+            max_per_node_watermarks: per_node,
+        }
+    }
+
+    /// Number of active `(Txn, node_id, pod_uid)` watermarks currently tracked.
     #[must_use]
     pub fn tracked_trees(&self) -> usize {
         self.trees.len()
     }
 
+    /// Number of active watermarks currently tracked for `node_id`.
+    #[must_use]
+    pub fn tracked_trees_for_node(&self, node_id: &SpiffeId) -> usize {
+        self.per_node_counts.get(node_id).copied().unwrap_or(0)
+    }
+
+    /// Registers an authoritative `Txn -> Subject` record from the Token Service so
+    /// any node signing a state for `txn` with a different `sub` is rejected with
+    /// [`NodeStateError::IdentityMismatch`] (`CCA-008`).
+    ///
+    /// # Errors
+    /// Fails closed with [`NodeStateError::TimeWindow`] if `expires_at <= now`,
+    /// [`NodeStateError::IdentityMismatch`] if `txn` is already bound to a different
+    /// active `Subject`, or [`NodeStateError::StateRollback`] if capacity is exhausted.
+    pub fn bind_authoritative_txn(
+        &mut self,
+        txn: Txn,
+        sub: Subject,
+        expires_at: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), NodeStateError> {
+        if expires_at <= now {
+            return Err(NodeStateError::TimeWindow);
+        }
+        if let Some((existing_sub, existing_exp)) = self.authoritative_txns.get(&txn)
+            && *existing_exp > now
+            && existing_sub != &sub
+        {
+            return Err(NodeStateError::IdentityMismatch);
+        }
+        if !self.authoritative_txns.contains_key(&txn)
+            && self.authoritative_txns.len() >= MAX_AUTHORITATIVE_TXN_BINDINGS
+        {
+            self.authoritative_txns.retain(|_, (_, exp)| *exp > now);
+            if self.authoritative_txns.len() >= MAX_AUTHORITATIVE_TXN_BINDINGS {
+                return Err(NodeStateError::StateRollback);
+            }
+        }
+        self.authoritative_txns.insert(txn, (sub, expires_at));
+        Ok(())
+    }
+
+    fn prune_expired(&mut self, now: UnixMillis) {
+        self.trees.retain(|_, wm| wm.expires_at > now);
+        self.per_node_counts.clear();
+        for scope in self.trees.keys() {
+            let count = self
+                .per_node_counts
+                .entry(scope.node_id.clone())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+
     /// Verifies `signed` cryptographically via [`verify_node_state`], recomputes
     /// and compares `state_digest` (against `expected_payload` when provided, or
-    /// [`TreeSecurityState::compute_binding_digest`] otherwise), and enforces
-    /// monotonic per-tree `(key_epoch, revocation_seq, signed_at)` and sticky
-    /// taint (`TG-AUD-068`).
+    /// [`TreeSecurityState::compute_binding_digest`] otherwise), checks `sub`
+    /// against any registered authoritative `Txn` binding, and enforces monotonic
+    /// per-`(Txn, node_id, pod_uid)` `(key_epoch, revocation_seq, signed_at)`,
+    /// sticky taint, and per-node watermark quotas (`TG-AUD-068`, `CCA-008`).
     ///
     /// # Errors
     /// Fails closed on any [`verify_node_state`] failure, digest mismatch,
-    /// subject mismatch across states for the same `Txn`, epoch/sequence/time
-    /// rollback, taint clearing, or watermark capacity exhaustion.
+    /// authoritative or same-node subject mismatch, epoch/sequence/time rollback,
+    /// taint clearing, per-node quota exhaustion, or global watermark exhaustion.
     pub fn verify_and_advance(
         &mut self,
         signed: &SignedNodeState,
@@ -608,7 +714,20 @@ impl NodeStateVerifier {
             return Err(NodeStateError::DigestMismatch);
         }
 
-        if let Some(prev) = self.trees.get(&verified.state.txn) {
+        if let Some((expected_sub, auth_exp)) = self.authoritative_txns.get(&verified.state.txn)
+            && *auth_exp > now
+            && &verified.state.sub != expected_sub
+        {
+            return Err(NodeStateError::IdentityMismatch);
+        }
+
+        let scope = WatermarkScope {
+            txn: verified.state.txn.clone(),
+            node_id: verified.state.node_id.clone(),
+            pod_uid: verified.state.pod_uid.clone(),
+        };
+
+        if let Some(prev) = self.trees.get(&scope) {
             if verified.state.sub != prev.sub
                 || verified.state.key_epoch < prev.key_epoch
                 || verified.state.revocation_seq < prev.revocation_seq
@@ -617,15 +736,39 @@ impl NodeStateVerifier {
             {
                 return Err(NodeStateError::StateRollback);
             }
-        } else if self.trees.len() >= MAX_TRACKED_TREE_WATERMARKS {
-            self.trees.retain(|_, wm| wm.expires_at > now);
-            if self.trees.len() >= MAX_TRACKED_TREE_WATERMARKS {
+        } else {
+            let node_count = self
+                .per_node_counts
+                .get(&verified.state.node_id)
+                .copied()
+                .unwrap_or(0);
+            if node_count >= self.max_per_node_watermarks
+                || self.trees.len() >= self.max_total_watermarks
+            {
+                self.prune_expired(now);
+            }
+            let refreshed_node_count = self
+                .per_node_counts
+                .get(&verified.state.node_id)
+                .copied()
+                .unwrap_or(0);
+            if refreshed_node_count >= self.max_per_node_watermarks {
+                return Err(NodeStateError::NodeQuotaExceeded {
+                    node_id: verified.state.node_id.clone(),
+                });
+            }
+            if self.trees.len() >= self.max_total_watermarks {
                 return Err(NodeStateError::StateRollback);
             }
+            let entry = self
+                .per_node_counts
+                .entry(verified.state.node_id.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
         }
 
         self.trees.insert(
-            verified.state.txn.clone(),
+            scope,
             TreeWatermark {
                 sub: verified.state.sub.clone(),
                 key_epoch: verified.state.key_epoch,

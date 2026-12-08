@@ -521,6 +521,8 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
         AuthoritativeTreeRecord {
             txn: txn(7),
             sub: honest_sub.clone(),
+            authoritative_key_epoch: 1,
+            ledger_observed_at: Some(NOW),
             min_revocation_seq: 88,
             max_expires_at: NOW.plus(Duration::from_secs(600)),
             tainted: false,
@@ -740,4 +742,174 @@ fn revocation_list_persists_atomically_across_restart_and_refuses_symlinks_or_ta
         NodeKeyRevocationList::load_from_path(&non_canonical),
         Err(NodeStateError::Canonical)
     ));
+}
+
+#[test]
+fn per_node_watermark_scoping_quotas_and_compromise_epoch_bounds_defeat_cross_node_poisoning() {
+    use std::collections::BTreeMap;
+    use tatarus_node_state::{
+        AuthoritativeTreeRecord, MAX_KEY_EPOCH, NodeStateVerifier, execute_compromise_resign_drill,
+        execute_compromise_resign_from_authority,
+    };
+
+    let pki = TestPki::new();
+    let node_a = spiffe("gateway", "node-a-poison");
+    let node_b = spiffe("gateway", "node-b-honest");
+    let signer_a = pki.enroll_node(&node_a, Some(pod(1)));
+    let signer_b = pki.enroll_node(&node_b, Some(pod(2)));
+    let revocations = NodeKeyRevocationList::new();
+
+    // 1. CCA-008: Node A signs an inflated key_epoch state for Txn 42; Node B's
+    //    genuine lower-epoch state for Txn 42 MUST still verify without false StateRollback!
+    let mut verifier = NodeStateVerifier::with_quotas(64, 16);
+    let honest_sub = Subject::User(UserHandle::from_bytes([0x42; 8]));
+    let spoofed_sub = Subject::User(UserHandle::from_bytes([0xFE; 8]));
+    verifier
+        .bind_authoritative_txn(txn(42), honest_sub.clone(), NOW.plus(HOUR), NOW)
+        .unwrap();
+
+    // Cross-node Subject spoofing against authoritative Txn binding is rejected immediately.
+    let mut bad_sub_from_a = tree_state(&node_a, Some(pod(1)), 42);
+    bad_sub_from_a.sub = spoofed_sub;
+    bad_sub_from_a = bad_sub_from_a.with_computed_digest().unwrap();
+    let signed_bad_sub = signer_a.sign_tree_state(&bad_sub_from_a, NOW).unwrap();
+    assert!(matches!(
+        verifier.verify_and_advance(&signed_bad_sub, None, None, &pki.roots, &revocations, NOW),
+        Err(NodeStateError::IdentityMismatch)
+    ));
+
+    let mut high_epoch_a = tree_state(&node_a, Some(pod(1)), 42);
+    high_epoch_a.sub = honest_sub.clone();
+    high_epoch_a.key_epoch = 500_000;
+    high_epoch_a.revocation_seq = 9_999;
+    high_epoch_a = high_epoch_a.with_computed_digest().unwrap();
+    let signed_high_a = signer_a.sign_tree_state(&high_epoch_a, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed_high_a, None, None, &pki.roots, &revocations, NOW)
+        .unwrap();
+
+    let mut genuine_b = tree_state(&node_b, Some(pod(2)), 42);
+    genuine_b.sub = honest_sub.clone();
+    genuine_b.key_epoch = 1;
+    genuine_b.revocation_seq = 10;
+    genuine_b = genuine_b.with_computed_digest().unwrap();
+    let signed_genuine_b = signer_b.sign_tree_state(&genuine_b, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed_genuine_b, None, None, &pki.roots, &revocations, NOW)
+        .expect("Node A high-epoch state must not poison Node B watermark for same Txn");
+
+    // 2. CCA-008: Flooding from Node A hits NodeQuotaExceeded at 16 without starving Node B!
+    for i in 100..164_u16 {
+        let st = tree_state(&node_a, Some(pod(1)), i)
+            .with_computed_digest()
+            .unwrap();
+        let signed = signer_a.sign_tree_state(&st, NOW).unwrap();
+        let res = verifier.verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW);
+        if i < 115 {
+            res.expect("first 15 additional watermarks up to 16 quota must succeed");
+        } else {
+            assert!(matches!(res, Err(NodeStateError::NodeQuotaExceeded { .. })));
+        }
+    }
+    assert_eq!(verifier.tracked_trees_for_node(&node_a), 16);
+
+    let new_b = tree_state(&node_b, Some(pod(2)), 200)
+        .with_computed_digest()
+        .unwrap();
+    let signed_new_b = signer_b.sign_tree_state(&new_b, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed_new_b, None, None, &pki.roots, &revocations, NOW)
+        .expect("Node B must still verify new Txns after Node A hits per-node quota");
+
+    // 3. CCA-055:
+    //    - `key_epoch = u64::MAX - 1` is refused by JCS (`>= 2^53`) before signing.
+    //    - Maximum JCS-serializable `key_epoch = (1 << 53) - 1` (which on unpatched `main`
+    //      overflowed I-JSON to `2^53` on `+ 1` *after* mutating `revocations`, or at
+    //      `(1 << 53) - 2` pinned the replacement key at `2^53 - 1`) is refused by the
+    //      non-authoritative drill (`>= MAX_KEY_EPOCH`) without mutating `revocations`.
+    //    - Authoritative recovery refuses backdated `signed_at` when `ledger_observed_at`
+    //      falls inside `suspected_compromise_since`, and derives replacement `key_epoch`
+    //      strictly from `authoritative_key_epoch + 1` (< MAX_KEY_EPOCH).
+    let repl_a = pki.enroll_node(&node_a, Some(pod(1)));
+    let mut u64_max_state = tree_state(&node_a, Some(pod(1)), 76);
+    u64_max_state.key_epoch = u64::MAX - 1;
+    assert!(matches!(
+        u64_max_state.with_computed_digest(),
+        Err(NodeStateError::Canonical)
+    ));
+
+    let mut inflated = tree_state(&node_a, Some(pod(1)), 77);
+    inflated.sub = honest_sub.clone();
+    inflated.key_epoch = (1_u64 << 53) - 1;
+    // Attacker backdates `signed_at` to NOW while compromise actually occurred at NOW + 5s
+    // and ledger observed the forged state at NOW + 10s.
+    inflated.signed_at = NOW;
+    inflated.expires_at = NOW.plus(HOUR);
+    inflated = inflated.with_computed_digest().unwrap();
+    let signed_inflated = signer_a.sign_tree_state(&inflated, NOW).unwrap();
+
+    let drill_now = NOW.plus(Duration::from_secs(30));
+    let mut rev_drill = NodeKeyRevocationList::new();
+    assert!(matches!(
+        execute_compromise_resign_drill(
+            std::slice::from_ref(&signed_inflated),
+            &repl_a,
+            &pki.roots,
+            &mut rev_drill,
+            drill_now,
+        ),
+        Err(NodeStateError::DrillPrecondition(_))
+    ));
+    assert_eq!(rev_drill.revoked_count(), 0);
+
+    let mut auth_late_obs = BTreeMap::new();
+    auth_late_obs.insert(
+        txn(77),
+        AuthoritativeTreeRecord {
+            txn: txn(77),
+            sub: honest_sub.clone(),
+            authoritative_key_epoch: 4,
+            ledger_observed_at: Some(NOW.plus(Duration::from_secs(10))),
+            min_revocation_seq: 55,
+            max_expires_at: NOW.plus(HOUR),
+            tainted: false,
+            state_digest: None,
+        },
+    );
+    assert!(matches!(
+        execute_compromise_resign_from_authority(
+            std::slice::from_ref(&signed_inflated),
+            &auth_late_obs,
+            Some(NOW.plus(Duration::from_secs(5))),
+            &repl_a,
+            &pki.roots,
+            &mut rev_drill,
+            drill_now,
+        ),
+        Err(NodeStateError::CompromiseWindow)
+    ));
+
+    // When `ledger_observed_at` precedes the compromise window, authoritative recovery
+    // discards the attacker's `u64::MAX - 1` epoch and emits bounded epoch `4 + 1 = 5`.
+    auth_late_obs.get_mut(&txn(77)).unwrap().ledger_observed_at = Some(NOW);
+    let (rebuilt, _) = execute_compromise_resign_from_authority(
+        std::slice::from_ref(&signed_inflated),
+        &auth_late_obs,
+        Some(NOW.plus(Duration::from_secs(5))),
+        &repl_a,
+        &pki.roots,
+        &mut rev_drill,
+        drill_now,
+    )
+    .unwrap();
+    let verified_rebuilt = verify_node_state(
+        &rebuilt[0],
+        Some(&node_a),
+        &pki.roots,
+        &rev_drill,
+        drill_now,
+    )
+    .unwrap();
+    assert_eq!(verified_rebuilt.state.key_epoch, 5);
+    assert!(verified_rebuilt.state.key_epoch < MAX_KEY_EPOCH);
 }
