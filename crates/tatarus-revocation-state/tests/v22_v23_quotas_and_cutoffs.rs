@@ -214,7 +214,6 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
             std::slice::from_ref(&alice),
             Some(5_000),
             Operation::ReadOnly,
-            true,
             now,
         ),
         Err(Block::Revoked)
@@ -232,7 +231,7 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
             .listed
     );
     assert_eq!(
-        replica.check(std::slice::from_ref(&alice), Operation::ReadOnly, true, now),
+        replica.check(std::slice::from_ref(&alice), Operation::ReadOnly, now),
         Err(Block::Revoked)
     );
 
@@ -247,7 +246,6 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
             std::slice::from_ref(&alice),
             Some(5_001),
             Operation::ReadOnly,
-            true,
             now,
         ),
         Ok(())
