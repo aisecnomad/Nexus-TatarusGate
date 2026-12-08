@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 488 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 491 named tests.
 
 ## By section
 
@@ -1712,12 +1712,14 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** EgressGateway refuses model and agent routes targeting any server not registered as agentic.
+**Shows.** EgressGateway refuses a server not registered as agentic on a route registered as a model or an agent, whatever kind the request declares; the declared kind can add the check to a tool route but never lift it. A server registered as agentic is allowed on every route, and is refused again once the registration is withdrawn. Registering an origin again cannot change its recorded kind without `remove_route`.
 
-**Does not show.** Live Registry sync and HTTP proxy wiring on a deployed cluster.
+**Does not show.** Live Registry sync and HTTP proxy wiring on a deployed cluster. The route kind and the agentic registration are inputs to the gateway; nothing here reads them from a Registry entry.
 
 Tests:
 - `tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration`
+- `tatarus-egress::egress_security::a_model_or_agent_route_refuses_a_non_agentic_caller_whatever_kind_the_request_declares`
+- `tatarus-egress::egress_security::registering_a_route_again_cannot_change_its_registered_kind`
 
 ### DEL-084: Two reviewers sign stateIsolation with the entry's grants
 
@@ -3429,12 +3431,13 @@ Tests:
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** An egress point in EgressPool::UntrustedTier refuses requests targeting DestinationClass::InternalBackend.
+**Shows.** An egress gateway built for EgressPool::UntrustedTier (trust tier 3) refuses every request to a DestinationClass::InternalBackend route, whatever its kind and under break-glass. The pool is fixed when the gateway is built and a request carries none. The same gateway reaches an external route, and a gateway built for tier 2 reaches the internal backend.
 
 **Does not show.** Kubernetes NetworkPolicy enforcement between trust-tier pods.
 
 Tests:
 - `tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration`
+- `tatarus-egress::egress_security::an_untrusted_tier_gateway_refuses_every_request_to_an_internal_backend`
 
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 

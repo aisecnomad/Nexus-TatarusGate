@@ -12,9 +12,10 @@
 //!   credentials are attached solely to their pinned origin—even under
 //!   break-glass bypass—and emit exactly one [`CredentialInjectionReceipt`].
 //! - **Egress isolation & hygiene** (`OBS-126`, `DEL-080`, `REV-032`, `DEP-035`):
-//!   strips `baggage` headers toward external destinations, refuses model/agent
-//!   routes from non-agentic callers, blocks killed workloads at egress without a
-//!   token, and isolates untrusted-tier pools from internal backends.
+//!   strips `baggage` headers toward external destinations, refuses routes the
+//!   Registry records as a model or an agent to non-agentic callers, blocks killed
+//!   workloads at egress without a token, and isolates a gateway built for the
+//!   untrusted-tier pool from internal backends.
 
 pub mod gateway;
 pub mod origin;

@@ -23,6 +23,9 @@ use crate::partner::{
 };
 
 /// Pool tier of the egress enforcement point (`DEP-034`, `DEP-035`).
+///
+/// It is a property of the deployment, fixed when the gateway is built with
+/// [`EgressGateway::new`]. A request carries no pool of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EgressPool {
     /// High-assurance / trusted enforcement pool.
@@ -55,6 +58,10 @@ pub enum DestinationClass {
 }
 
 /// Kind of egress traffic (`DEL-080`).
+///
+/// A route carries the kind the Registry records for its destination
+/// ([`EgressRoutePolicy::kind`]); a request carries the kind the hosting data
+/// plane classified the call as ([`EgressRequest::traffic_kind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EgressTrafficKind {
     /// Standard tool call.
@@ -65,6 +72,15 @@ pub enum EgressTrafficKind {
     AgentRoute,
 }
 
+impl EgressTrafficKind {
+    /// Whether traffic of this kind is refused to a caller not registered as
+    /// agentic (`DEL-080`): true for a model route and an agent route.
+    #[must_use]
+    pub const fn needs_agentic_caller(self) -> bool {
+        matches!(self, Self::ModelRoute | Self::AgentRoute)
+    }
+}
+
 /// Registered allowlist entry for an outbound destination (`SUP-056`, `DEL-080`, `REL-074`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressRoutePolicy {
@@ -72,6 +88,10 @@ pub struct EgressRoutePolicy {
     pub origin: PinnedOrigin,
     /// Destination classification (external SaaS, partner, or internal).
     pub class: DestinationClass,
+    /// What the Registry records the destination to be: a tool, a model or an
+    /// agent (`DEL-080`). A route registered as a model or an agent is refused to
+    /// any caller not registered as agentic, whatever kind the request declares.
+    pub kind: EgressTrafficKind,
     /// Partner ID used to sign outbound requests when `class == ExternalPartner` (`RMP-055`).
     pub partner_id: Option<String>,
 }
@@ -256,9 +276,9 @@ pub struct EgressRequest<'a> {
     pub workload: &'a SpiffeId,
     /// Delegation tree (`Txn`) identifier.
     pub txn: &'a Txn,
-    /// Egress pool serving this request (`DEP-035`).
-    pub pool: EgressPool,
-    /// Traffic kind (`ToolCall`, `ModelRoute`, or `AgentRoute`).
+    /// How the hosting data plane classifies this call (`DEL-080`). It can only
+    /// add the agentic-caller check: a route registered as a model or an agent
+    /// needs an agentic caller even when this says `ToolCall`.
     pub traffic_kind: EgressTrafficKind,
     /// HTTP method (`GET`, `POST`, etc.).
     pub method: &'a str,
@@ -347,6 +367,16 @@ pub enum RouteRegistrationError {
     /// Non-partner routes must not carry a `partner_id`.
     #[error("non-partner route must not declare a partner_id")]
     UnexpectedPartnerId,
+    /// Overwriting an existing route attempted to change its registered kind (`DEL-080`).
+    #[error(
+        "refusing route kind change from {existing:?} to {attempted:?} without explicit remove_route"
+    )]
+    RouteKindChange {
+        /// Currently registered route kind.
+        existing: EgressTrafficKind,
+        /// Attempted replacement route kind.
+        attempted: EgressTrafficKind,
+    },
     /// Overwriting an existing route attempted to change or downgrade its destination security class.
     #[error(
         "refusing destination class change from {existing:?} to {attempted:?} without explicit remove_route"
@@ -362,6 +392,7 @@ pub enum RouteRegistrationError {
 /// Stateful egress enforcement point (`egress` component).
 #[derive(Debug)]
 pub struct EgressGateway {
+    pool: EgressPool,
     routes: BTreeMap<PinnedOrigin, EgressRoutePolicy>,
     agentic_callers: BTreeSet<SpiffeId>,
     killed_workloads: BTreeSet<String>,
@@ -371,9 +402,17 @@ pub struct EgressGateway {
     total_receipts_emitted: u64,
 }
 
-impl Default for EgressGateway {
-    fn default() -> Self {
+impl EgressGateway {
+    /// Creates a new default-deny [`EgressGateway`] for the enforcement-point
+    /// pool it is deployed in (`DEP-034`, `DEP-035`).
+    ///
+    /// The pool is fixed for the gateway's lifetime. A request carries no pool of
+    /// its own, so no request can take an untrusted-tier gateway to an internal
+    /// backend.
+    #[must_use]
+    pub const fn new(pool: EgressPool) -> Self {
         Self {
+            pool,
             routes: BTreeMap::new(),
             agentic_callers: BTreeSet::new(),
             killed_workloads: BTreeSet::new(),
@@ -383,13 +422,11 @@ impl Default for EgressGateway {
             total_receipts_emitted: 0,
         }
     }
-}
 
-impl EgressGateway {
-    /// Creates a new default-deny [`EgressGateway`].
+    /// The enforcement-point pool this gateway was built for (`DEP-035`).
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn pool(&self) -> EgressPool {
+        self.pool
     }
 
     /// Configures the maximum number of [`CredentialInjectionReceipt`] records
@@ -402,11 +439,12 @@ impl EgressGateway {
 
     /// Validates and registers an explicitly allowlisted destination route,
     /// refusing missing `partner_id` on `ExternalPartner` routes and refusing
-    /// destination security-class changes/downgrades (`REL-074`, `F104-2`).
+    /// destination security-class changes/downgrades (`REL-074`, `F104-2`) and
+    /// changes of the registered route kind (`DEL-080`).
     ///
     /// # Errors
-    /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID or
-    /// class-immutability invariants.
+    /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID,
+    /// class-immutability or kind-immutability invariants.
     pub fn try_register_route(
         &mut self,
         policy: EgressRoutePolicy,
@@ -427,13 +465,19 @@ impl EgressGateway {
                 }
             }
         }
-        if let Some(existing) = self.routes.get(&policy.origin)
-            && existing.class != policy.class
-        {
-            return Err(RouteRegistrationError::SecurityClassDowngrade {
-                existing: existing.class,
-                attempted: policy.class,
-            });
+        if let Some(existing) = self.routes.get(&policy.origin) {
+            if existing.class != policy.class {
+                return Err(RouteRegistrationError::SecurityClassDowngrade {
+                    existing: existing.class,
+                    attempted: policy.class,
+                });
+            }
+            if existing.kind != policy.kind {
+                return Err(RouteRegistrationError::RouteKindChange {
+                    existing: existing.kind,
+                    attempted: policy.kind,
+                });
+            }
         }
         self.routes.insert(policy.origin.clone(), policy);
         Ok(())
@@ -551,8 +595,9 @@ impl EgressGateway {
     /// 1. Workload kill (`REV-032`) — enforced even without a token or under break-glass.
     /// 2. Tree kill (`IDN-140`) — stops brokered credential use immediately.
     /// 3. Default-deny destination allowlist (`REL-074`).
-    /// 4. Untrusted-tier pool isolation (`DEP-035`).
-    /// 5. Non-agentic model/agent route refusal (`DEL-080`).
+    /// 4. Untrusted-tier pool isolation, on the gateway's own pool (`DEP-035`).
+    /// 5. Non-agentic caller refusal on a route registered as a model or an
+    ///    agent, or a call the data plane classified as one (`DEL-080`).
     /// 6. SSRF check on resolved IP addresses for external destinations.
     /// 7. Pinned-origin credential verification (`SUP-056`, `OPS-030` — immune to bypass!).
     /// 8. Header sanitization: strip `baggage` on external destinations (`OBS-126`) and
@@ -592,8 +637,10 @@ impl EgressGateway {
             };
         };
 
-        // 4. Untrusted-tier pool cannot reach an internal backend (`DEP-035`).
-        if req.pool == EgressPool::UntrustedTier && route.class == DestinationClass::InternalBackend
+        // 4. Untrusted-tier pool cannot reach an internal backend (`DEP-035`). The
+        //    pool is the gateway's own, fixed at construction; the request has none.
+        if self.pool == EgressPool::UntrustedTier
+            && route.class == DestinationClass::InternalBackend
         {
             return EgressOutcome::Deny {
                 http_status: 403,
@@ -603,10 +650,10 @@ impl EgressGateway {
         }
 
         // 5. Model and agent routes require a server registered as agentic (`DEL-080`).
-        if matches!(
-            req.traffic_kind,
-            EgressTrafficKind::ModelRoute | EgressTrafficKind::AgentRoute
-        ) && !self.agentic_callers.contains(req.workload)
+        //    The kind the Registry recorded for the route decides; the data plane's
+        //    classification of the call can add the check but never lift it.
+        if (route.kind.needs_agentic_caller() || req.traffic_kind.needs_agentic_caller())
+            && !self.agentic_callers.contains(req.workload)
         {
             return EgressOutcome::Deny {
                 http_status: 403,

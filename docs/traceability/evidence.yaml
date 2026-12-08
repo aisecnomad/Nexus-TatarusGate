@@ -2274,8 +2274,19 @@ evidence:
   covers: partial
   tests:
   - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
-  shows: EgressGateway refuses model and agent routes targeting any server not registered as agentic.
-  not_shown: Live Registry sync and HTTP proxy wiring on a deployed cluster.
+  - tatarus-egress::egress_security::a_model_or_agent_route_refuses_a_non_agentic_caller_whatever_kind_the_request_declares
+  - tatarus-egress::egress_security::registering_a_route_again_cannot_change_its_registered_kind
+  shows: 'EgressGateway refuses a server not registered as agentic on a route registered as a model or
+    an agent, whatever kind the request declares; the declared kind can add the check to a tool route but
+    never lift it. A server registered as agentic is allowed on every route, and is refused again once
+    the registration is withdrawn. Registering an origin again cannot change its recorded kind without
+    `remove_route`.
+
+    '
+  not_shown: 'Live Registry sync and HTTP proxy wiring on a deployed cluster. The route kind and the agentic
+    registration are inputs to the gateway; nothing here reads them from a Registry entry.
+
+    '
 - requirement: DEL-084
   covers: partial
   tests:
@@ -4144,7 +4155,13 @@ evidence:
   covers: partial
   tests:
   - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
-  shows: An egress point in EgressPool::UntrustedTier refuses requests targeting DestinationClass::InternalBackend.
+  - tatarus-egress::egress_security::an_untrusted_tier_gateway_refuses_every_request_to_an_internal_backend
+  shows: 'An egress gateway built for EgressPool::UntrustedTier (trust tier 3) refuses every request to a
+    DestinationClass::InternalBackend route, whatever its kind and under break-glass. The pool is fixed
+    when the gateway is built and a request carries none. The same gateway reaches an external route, and
+    a gateway built for tier 2 reaches the internal backend.
+
+    '
   not_shown: Kubernetes NetworkPolicy enforcement between trust-tier pods.
 - requirement: DEP-058
   covers: partial
