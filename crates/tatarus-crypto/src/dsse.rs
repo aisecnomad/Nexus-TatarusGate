@@ -70,7 +70,7 @@ pub const MAX_PAYLOAD_TYPE_LEN: usize = 256;
 ///
 /// Reading accepts a JSON object and nothing else. Unknown and repeated
 /// members are refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Envelope {
     /// What kind of document the payload is, for example
     /// `application/vnd.in-toto+json`. It is covered by every signature.
@@ -84,7 +84,7 @@ pub struct Envelope {
 }
 
 /// One signature in an [`Envelope`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct EnvelopeSignature {
     /// The identifier of the key that is claimed to have signed. It is a
     /// hint for finding the key and is not itself signed: it proves nothing
@@ -93,6 +93,25 @@ pub struct EnvelopeSignature {
     /// The signature over [`pae`] of the envelope's type and payload.
     #[serde(with = "base64_standard")]
     pub sig: Vec<u8>,
+}
+
+impl fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Envelope")
+            .field("payload_type", &self.payload_type)
+            .field("payload_len", &self.payload.len())
+            .field("signatures", &self.signatures)
+            .finish()
+    }
+}
+
+impl fmt::Debug for EnvelopeSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvelopeSignature")
+            .field("keyid", &self.keyid)
+            .field("sig_len", &self.sig.len())
+            .finish()
+    }
 }
 
 /// The members of an [`Envelope`] as they are read from JSON.
@@ -338,13 +357,25 @@ pub fn sign(
 /// key the caller's resolver knows has signed this payload type and payload.
 /// It says who signed. Whether those signers are enough is for the caller to
 /// decide from [`VerifiedEnvelope::signers`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedEnvelope {
     payload_type: String,
     payload: Vec<u8>,
     signers: BTreeSet<KeyId>,
     invalid_signatures: usize,
     unknown_keys: usize,
+}
+
+impl fmt::Debug for VerifiedEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedEnvelope")
+            .field("payload_type", &self.payload_type)
+            .field("payload_len", &self.payload.len())
+            .field("signers", &self.signers)
+            .field("invalid_signatures", &self.invalid_signatures)
+            .field("unknown_keys", &self.unknown_keys)
+            .finish()
+    }
 }
 
 impl VerifiedEnvelope {
@@ -954,6 +985,29 @@ mod tests {
         );
         // Writing it back gives the same text: one spelling.
         assert_eq!(serde_json::to_string(&envelope).unwrap(), ENVELOPE);
+    }
+
+    #[test]
+    fn debug_redacts_payload_and_signature_bytes() {
+        let signer = ed25519();
+        let secret_payload = b"sensitive-intent-marker-xyzzy-12345";
+        let envelope = sign(TYPE, secret_payload, &[&signer]).unwrap();
+        let verified = verify(&envelope, &resolver(&[&signer]), LIMIT).unwrap();
+
+        let env_dbg = format!("{envelope:?}");
+        let ver_dbg = format!("{verified:?}");
+        let b64_payload = b64_encode(secret_payload);
+        let b64_sig = b64_encode(&envelope.signatures[0].sig);
+
+        assert!(env_dbg.contains("payload_len: 35"));
+        assert!(env_dbg.contains("sig_len: 64"));
+        assert!(!env_dbg.contains("xyzzy"));
+        assert!(!env_dbg.contains(&b64_payload));
+        assert!(!env_dbg.contains(&b64_sig));
+
+        assert!(ver_dbg.contains("payload_len: 35"));
+        assert!(!ver_dbg.contains("xyzzy"));
+        assert!(!ver_dbg.contains(&b64_payload));
     }
 
     proptest! {
