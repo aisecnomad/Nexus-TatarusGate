@@ -411,7 +411,19 @@ impl<P: AsRef<[u8]>> EnvoyForward<P> {
         let (payload, dispatched) = forward.dispatch();
         // Envoy keeps the client's `content-length` on a buffered body unless
         // the reply sets one; it rejects a body replacement whose length does
-        // not match. The name and a decimal length are always accepted.
+        // not match. Remove `transfer-encoding` alongside setting
+        // `content-length` so a chunked inbound request cannot reach upstream
+        // with both framing headers (RFC 9112 §6.3). The name and a decimal
+        // length are always accepted.
+        if !header_mutation
+            .remove_headers
+            .iter()
+            .any(|h| h == "transfer-encoding")
+        {
+            header_mutation
+                .remove_headers
+                .push("transfer-encoding".to_owned());
+        }
         let _ = header_mutation.set_header("content-length", &payload.as_ref().len().to_string());
         (
             EnvoyUpstreamRequest {

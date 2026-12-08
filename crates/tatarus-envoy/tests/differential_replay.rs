@@ -837,6 +837,14 @@ fn envoy_forward_replaces_client_body_with_engine_authorised_payload() {
                 .any(|h| h == "content-length"),
             "content-length is set, not removed"
         );
+        assert!(
+            reply
+                .header_mutation
+                .remove_headers
+                .iter()
+                .any(|h| h == "transfer-encoding"),
+            "transfer-encoding must be removed alongside content-length (RFC 9112 §6.3)"
+        );
         assert_eq!(
             reply.header_mutation.authorization(),
             Some("Bearer backend-jwt-body")
