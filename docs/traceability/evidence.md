@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 515 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 520 named tests.
 
 ## By section
 
@@ -3849,7 +3849,7 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until an incident commander and security, each holding that review role, sign reviews dated after the mode ended and no later than they are recorded, both citing the same reconciliation report digest. A mode ends at its declared expiry, or earlier when end_partition_mode records that contact returned. No review is signed or recorded while partition mode is in force for that cluster, a renewal included. Neither reviewer may be a declarer or hold a declarer's key, and the two reviewers may not share a key. Uses that have ended without a complete review are listed; they do not block a renewal.
+**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until an incident commander and security, each holding that review role, sign reviews dated after the mode ended, not before it was activated and no later than they are recorded, both citing the same reconciliation report digest, which may not be all zeros. A mode ends at its declared expiry, or earlier when end_partition_mode records that contact returned; it refuses an end before the activation. No review is signed or recorded while partition mode is in force for that cluster, a renewal included. Neither reviewer may be a declarer or hold a declarer's key, and the two reviewers may not share a key. Uses that have ended without a complete review are listed. They do not block a renewal (a declaration dated at or before the end of the cluster's latest use); a declaration dated later is refused until every earlier use for that cluster has been reviewed.
 
 **Does not show.** External ticketing/audit workflow integration. Calling end_partition_mode when contact returns is the operator's duty; admission stops honouring the mode on its own once a full sync completes (RMP-059). Checking that the cited reconciliation report exists is the caller's duty.
 
@@ -3861,6 +3861,11 @@ Tests:
 - `tatarus-revocation-global::audit_regressions::a_reviewer_who_shares_a_key_with_a_declarer_or_the_other_reviewer_is_refused`
 - `tatarus-revocation-global::audit_regressions::ended_unreviewed_uses_are_listed_and_do_not_block_a_renewal`
 - `tatarus-revocation-global::audit_regressions::a_use_ended_when_contact_returned_is_reviewed_from_that_end`
+- `tatarus-revocation-global::audit_regressions::a_new_use_waits_for_the_review_of_an_earlier_use_that_has_ended`
+- `tatarus-revocation-global::audit_regressions::renewals_continue_a_use_and_a_declaration_after_it_ended_waits_for_its_review`
+- `tatarus-revocation-global::audit_regressions::partition_mode_cannot_end_before_it_was_activated`
+- `tatarus-revocation-global::audit_regressions::a_review_that_cites_no_reconciliation_report_is_refused`
+- `tatarus-revocation-global::lib::partition::tests::a_review_dated_before_the_activation_is_refused`
 
 ### CMP-067: The map from sub to a person is a single record that can be erased
 
