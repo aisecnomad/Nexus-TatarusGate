@@ -126,6 +126,10 @@ pub enum CatalogError {
     /// Duplicate canonical [`ResourceUri`] audience.
     #[error("duplicate resource URI `{0}`")]
     DuplicateResourceUri(ResourceUri),
+    /// An entry declares a namespace other than the one its workload identity is in. Tenant
+    /// revocation (`REV-020`, `REV-021`) acts on the declared namespace, so the two must agree.
+    #[error("entry `{0}` declares a namespace its workload identity is not in")]
+    NamespaceMismatch(BackendName),
     /// An agent grant names an unknown backend or a scope that backend does not support.
     #[error("agent `{agent}` grant to `{backend}` references unknown backend or unsupported scope")]
     InvalidGrantTarget {
@@ -251,6 +255,9 @@ impl SignedEntryCatalog {
                     backend.spiffe_id.as_str().to_owned(),
                 ));
             }
+            if backend.spiffe_id.namespace().as_ref() != Some(&backend.namespace) {
+                return Err(CatalogError::NamespaceMismatch(backend.name));
+            }
             if !claimed_identities.insert(backend.spiffe_id.clone()) {
                 return Err(CatalogError::DuplicateWorkloadIdentity(backend.spiffe_id));
             }
@@ -272,6 +279,9 @@ impl SignedEntryCatalog {
                 return Err(CatalogError::TrustDomainMismatch(
                     agent.spiffe_id.as_str().to_owned(),
                 ));
+            }
+            if agent.spiffe_id.namespace().as_ref() != Some(&agent.namespace) {
+                return Err(CatalogError::NamespaceMismatch(agent.name));
             }
             // `RMP-028`: One identity belongs to one agent, enforced at admission!
             if !claimed_identities.insert(agent.spiffe_id.clone()) {

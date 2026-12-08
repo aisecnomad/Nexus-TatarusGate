@@ -5,15 +5,19 @@ use std::fmt;
 use aws_lc_rs::digest as lc;
 use tatarus_core::Sha256Digest;
 
+/// Tries to copy a library output of a fixed, known length into an array,
+/// returning `None` if the slice length does not match `N`.
+pub(crate) fn try_fixed_output<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    <[u8; N]>::try_from(bytes).ok()
+}
+
 /// Copies a library output of a fixed, known length into an array.
 ///
 /// The callers pass the output of SHA-256 or HMAC-SHA-256, which is always 32
-/// bytes, so the fallback is never taken. It exists because the alternative is
-/// a panic path in non-test code. If it were ever taken the result would be
-/// all zeros, which matches no real digest or tag; the known-answer tests of
-/// this crate fail in that case.
+/// bytes. Never falls back to an all-zero array on length mismatch so a faulty
+/// backend change can never yield a predictable all-zero digest or MAC tag.
 pub(crate) fn fixed_output<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    <[u8; N]>::try_from(bytes).unwrap_or([0u8; N])
+    try_fixed_output(bytes).unwrap_or_else(|| std::process::abort())
 }
 
 /// The SHA-256 digest of `data`.
@@ -109,9 +113,10 @@ mod tests {
     }
 
     #[test]
-    fn fixed_output_of_the_wrong_length_is_zero_and_never_panics() {
-        assert_eq!(fixed_output::<4>(&[1, 2, 3]), [0u8; 4]);
-        assert_eq!(fixed_output::<4>(&[1, 2, 3, 4, 5]), [0u8; 4]);
+    fn fixed_output_requires_exact_length_and_try_fixed_output_fails_closed() {
+        assert_eq!(try_fixed_output::<4>(&[1, 2, 3]), None);
+        assert_eq!(try_fixed_output::<4>(&[1, 2, 3, 4, 5]), None);
+        assert_eq!(try_fixed_output::<4>(&[1, 2, 3, 4]), Some([1, 2, 3, 4]));
         assert_eq!(fixed_output::<4>(&[1, 2, 3, 4]), [1, 2, 3, 4]);
     }
 
