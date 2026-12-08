@@ -2,26 +2,34 @@
 
 Every dependency is a supply-chain decision. This page is the procedure the
 root `Cargo.toml` points at. CI enforces advisory, ban, licence, registry-source,
-wildcard-ban, and lockfile-consistency checks (`cargo deny --locked --all-features
+`*`-requirement, and lockfile-consistency checks (`cargo deny --locked --all-features
 check advisories bans licenses sources` in the `deny` lane and `--locked` across
 build/test lanes of `Verified CI`), while manifest structure conventions (rules 1–2
 below) are verified during pull-request review.
 
 ## The rules
 
-1. **One line, one review (review convention).** Declare third-party crates once,
-   in the `[workspace.dependencies]` table of the root `Cargo.toml`. Member
-   crates write `foo.workspace = true` and avoid adding member-level features
-   unless keeping an optional feature out of the rest of the workspace is
-   explicitly justified in review (for example, `serde_json/raw_value` or
-   `http-body-util/channel`). Keeping declarations centralized makes dependency
-   changes easy to audit in a single place.
+1. **One line, one review (review convention).** Declare each third-party crate
+   once, with its features, in the `[workspace.dependencies]` table of the root
+   `Cargo.toml`. Member crates write `foo.workspace = true`. A member-level
+   feature does not keep that feature out of the rest of the workspace: Cargo
+   unifies features across every package in one build, and CI builds with
+   `--workspace`, so there the feature is on for every member. Only a
+   per-package build (`cargo build -p <crate>`) of a crate that does not depend
+   on that member leaves it off. Two member-level features exist, each with its
+   reason on its manifest line: `serde_json/raw_value` in `tatarus-idp-events`
+   and `http-body-util/channel` in `tatarus-revocation-api`. A new one needs the
+   same written reason and the reviewer's agreement; otherwise name the feature
+   on the root line. Keeping declarations in one place makes a dependency
+   change one reviewable line.
 
-2. **Exact pin, fixed features (review convention + `--locked` / `wildcards = "deny"`).**
-   Declare `version = "=x.y.z"` and set `default-features = false`, then name the
-   smallest feature set that compiles. Avoid caret or tilde ranges in review; CI
-   rejects wildcard requirements via `deny.toml` (`wildcards = "deny"`) and fails
-   `--locked` builds whenever `Cargo.toml` and `Cargo.lock` diverge.
+2. **Exact pin, fixed features (review convention).** Declare
+   `version = "=x.y.z"` and set `default-features = false`, then name the
+   smallest feature set that compiles. CI checks less than this rule asks:
+   `deny.toml`'s `wildcards = "deny"` refuses only a `*` requirement, not a
+   caret or tilde range, and no CI step checks for an `=` pin or for
+   `default-features = false`, so the reviewer checks both. CI does fail a
+   `--locked` build whenever `Cargo.toml` and `Cargo.lock` disagree.
 
 3. **One registry.** crates.io only. `deny.toml` refuses git dependencies and
    every other registry (`[sources]`), so an un-vetted mirror cannot slip in.

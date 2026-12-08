@@ -139,14 +139,28 @@ func TestTatarusCanonStrictAndNumberVectors(t *testing.T) {
 		}
 	}
 
-	exact4096 := "[1." + strings.Repeat("0", 4094) + "]"
-	if got, err := Canonicalize([]byte(exact4096)); err != nil || string(got) != "[1]" {
-		t.Fatalf("expected 4096-char number literal to canonicalize to [1], got %q err=%v", got, err)
+	// The 4,096-character ceiling counts the whole token, whatever its shape.
+	for _, shape := range numberCeilingShapes {
+		zeros := 4096 - len(shape.prefix)
+		exact := "[" + shape.prefix + strings.Repeat("0", zeros) + "]"
+		if got, err := Canonicalize([]byte(exact)); err != nil || string(got) != shape.canonical {
+			t.Fatalf("4096-char %q… literal: got %q err=%v, want %s", shape.prefix, got, err, shape.canonical)
+		}
+		over := "[" + shape.prefix + strings.Repeat("0", zeros+1) + "]"
+		if got, err := Canonicalize([]byte(over)); err == nil {
+			t.Fatalf("accepted 4097-char %q… literal as %s", shape.prefix, got)
+		}
 	}
-	over4097 := "[1." + strings.Repeat("0", 4095) + "]"
-	if got, err := Canonicalize([]byte(over4097)); err == nil {
-		t.Fatalf("accepted 4097-char number literal as %s", got)
-	}
+}
+
+// numberCeilingShapes are the spellings a number at the 4,096-character
+// ceiling can take, each with the canonical form of its 4,096-character
+// literal: the prefix, then zeros up to the ceiling.
+var numberCeilingShapes = []struct{ prefix, canonical string }{
+	{"1.", "[1]"},
+	{"-1.", "[-1]"},
+	{"-0.", "[0]"},
+	{"1e", "[1]"},
 }
 
 func TestSizeAndNodeLimitsMatchRustCanon(t *testing.T) {

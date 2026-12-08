@@ -53,17 +53,21 @@ class SharedNumberVectorsTest(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"contract oracle accepted vector[{idx}] {vec['input']}"):
                     contract_canon.canonicalize(raw)
 
-        # Exact 4,096-character raw number token is accepted; 4,097 characters is refused (CCA-053).
-        exact_4096 = ("[1." + ("0" * 4094) + "]").encode("ascii")
-        over_4097 = ("[1." + ("0" * 4095) + "]").encode("ascii")
+        # A raw number token of exactly 4,096 characters is accepted and one of 4,097 is
+        # refused, whatever its shape: the prefix, then zeros up to the length (CCA-053).
+        for prefix, canonical in (("1.", b"[1]"), ("-1.", b"[-1]"), ("-0.", b"[0]"), ("1e", b"[1]")):
+            with self.subTest(prefix=prefix):
+                zeros = 4096 - len(prefix)
+                exact_4096 = ("[" + prefix + "0" * zeros + "]").encode("ascii")
+                over_4097 = ("[" + prefix + "0" * (zeros + 1) + "]").encode("ascii")
 
-        self.assertEqual(rfc8785.dumps(protocol.parse(exact_4096)), b"[1]")
-        self.assertEqual(contract_canon.canonicalize(exact_4096), b"[1]")
+                self.assertEqual(rfc8785.dumps(protocol.parse(exact_4096)), canonical)
+                self.assertEqual(contract_canon.canonicalize(exact_4096), canonical)
 
-        with self.assertRaises(Refusal):
-            protocol.parse(over_4097)
-        with self.assertRaises(ValueError):
-            contract_canon.canonicalize(over_4097)
+                with self.assertRaises(Refusal):
+                    protocol.parse(over_4097)
+                with self.assertRaises(ValueError):
+                    contract_canon.canonicalize(over_4097)
 
 
 if __name__ == "__main__":

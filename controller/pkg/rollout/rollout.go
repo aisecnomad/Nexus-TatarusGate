@@ -311,7 +311,8 @@ func (c *Controller) clampTransitionTime(callerUTC time.Time, floorUTC time.Time
 }
 
 // RegisterFoundation registers an additional Phase 0 foundation control as
-// permanently enforced (RMP-003).
+// permanently enforced (RMP-003). A `now` later than the Controller clock is
+// stored as the Controller's reading (CCA-048).
 func (c *Controller) RegisterFoundation(id string, now time.Time) error {
 	if err := validateControlID(id); err != nil {
 		return err
@@ -338,7 +339,8 @@ func (c *Controller) RegisterFoundation(id string, now time.Time) error {
 // RegisterTunable registers a new Phase 1+ tunable control in StageOff
 // (RMP-002). auditPeriod must be at least MinAuditPeriod (14 days); passing 0
 // selects MinAuditPeriod. rollbackTarget must be StageAudit (default when
-// empty) or StageOff.
+// empty) or StageOff. A `now` later than the Controller clock is stored as the
+// Controller's reading (CCA-048).
 func (c *Controller) RegisterTunable(
 	id string,
 	auditPeriod time.Duration,
@@ -392,7 +394,10 @@ func (c *Controller) RegisterTunable(
 }
 
 // EnterAudit transitions a tunable control from StageOff to StageAudit and
-// records the verified audit start time. Phase 0 foundations are refused.
+// records the verified audit start time. Phase 0 foundations are refused. A
+// `now` before the control's last transition is refused with ErrClockRollback;
+// a `now` later than the Controller clock is stored as the Controller's reading
+// (CCA-048).
 func (c *Controller) EnterAudit(id string, now time.Time) error {
 	if now.IsZero() {
 		return ErrClockRollback
@@ -488,7 +493,8 @@ func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now ti
 // Disable transitions a tunable control back to StageOff. Phase 0 foundations
 // cannot be disabled and fail closed with ErrFoundationHasNoAuditMode. As an
 // emergency safety valve, Disable never refuses a non-zero timestamp due to
-// prior transition skew (CCA-048).
+// prior transition skew (CCA-048): the time stored is `now`, lowered to the
+// Controller clock when later and raised to the last transition when earlier.
 func (c *Controller) Disable(id string, now time.Time) error {
 	if now.IsZero() {
 		return ErrClockRollback
@@ -535,7 +541,9 @@ func (c *Controller) rollbackTelemetryFloor(lastTransition time.Time) time.Time 
 // telemetry older than min(lastTransition, controllerClock) is refused with
 // ErrClockRollback so replayed pre-enforcement snapshots cannot downgrade
 // enforcement, while clamped transition timestamps and step-back tolerance
-// prevent CCA-048 wedges.
+// prevent CCA-048 wedges. The event time is ObservedAt, lowered to the
+// Controller clock and, after a clock step-back, raised to the last
+// transition, so RollbackEvent.OccurredAt can differ from snapshot.ObservedAt.
 func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*RollbackEvent, error) {
 	if snapshot.ObservedAt.IsZero() {
 		return nil, ErrClockRollback

@@ -557,14 +557,23 @@ func TestEmbeddedMarshalerStructsDoNotPanicOrBypassUTF8(t *testing.T) {
 }
 
 func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
-	exact4096 := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling-2) + "]"
-	if out, err := jcs.CanonicalizeJSON([]byte(exact4096), jcs.ParseOptions{MaxBytes: 1 << 20}); err != nil || string(out) != "[1]" {
-		t.Fatalf("expected 4096-char number literal to canonicalize to [1], got out=%q err=%v", out, err)
-	}
-
-	long4097 := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling-1) + "]"
-	if _, err := jcs.CanonicalizeJSON([]byte(long4097), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
-		t.Fatalf("expected ErrUnsafeInteger for 4097-char number spelling, got %v", err)
+	// The ceiling counts the whole token, whatever its shape: the prefix, then
+	// zeros up to MaxNumberSpelling characters, is accepted; one more is refused.
+	for _, shape := range []struct{ prefix, canonical string }{
+		{"1.", "[1]"},
+		{"-1.", "[-1]"},
+		{"-0.", "[0]"},
+		{"1e", "[1]"},
+	} {
+		zeros := jcs.MaxNumberSpelling - len(shape.prefix)
+		exact := "[" + shape.prefix + strings.Repeat("0", zeros) + "]"
+		if out, err := jcs.CanonicalizeJSON([]byte(exact), jcs.ParseOptions{MaxBytes: 1 << 20}); err != nil || string(out) != shape.canonical {
+			t.Fatalf("%d-char %q… literal: got out=%q err=%v, want %s", jcs.MaxNumberSpelling, shape.prefix, out, err, shape.canonical)
+		}
+		over := "[" + shape.prefix + strings.Repeat("0", zeros+1) + "]"
+		if _, err := jcs.CanonicalizeJSON([]byte(over), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
+			t.Fatalf("%d-char %q… literal: expected ErrUnsafeInteger, got %v", jcs.MaxNumberSpelling+1, shape.prefix, err)
+		}
 	}
 
 	if _, err := jcs.CanonicalizeJSON([]byte(`[1,2,3,4]`), jcs.ParseOptions{MaxNodes: 4}); !errors.Is(err, jcs.ErrTooManyNodes) {
