@@ -1,7 +1,8 @@
 //! The Receipt WAL's side of a Token Service test: node audit keys, signed dispatch intents, and
 //! the reader that turns a verified record into the attested statement the service takes.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tatarus_core::{
@@ -14,8 +15,8 @@ use tatarus_crypto::{
     SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_trust::{
-    CertificateRequest, NodeCertificateRequest, TrustRoot, TrustRoots, TrustRootsDocument,
-    WorkingKeyClass, issue_key_certificate, issue_node_certificate,
+    CertificateRequest, NodeCertificateRequest, NodeChain, TrustRoot, TrustRoots,
+    TrustRootsDocument, WorkingKeyClass, issue_key_certificate, issue_node_certificate,
 };
 use tatarus_wal::reconcile::{Attested, VerifiedRecords};
 use tatarus_wal::statement::{BundleVersions, DispatchIntent};
@@ -105,6 +106,9 @@ pub(crate) struct ReceiptWal {
     roots: TrustRoots,
     enrolment_key: SigningKey,
     enrolment_cert: Envelope,
+    /// One node audit key for each workload that signed, so that a statement signed twice is
+    /// one record, as it is for a pod that signs with one key.
+    nodes: Mutex<BTreeMap<SpiffeId, (Arc<SigningKey>, NodeChain)>>,
 }
 
 impl ReceiptWal {
@@ -150,7 +154,42 @@ impl ReceiptWal {
             roots,
             enrolment_key,
             enrolment_cert,
+            nodes: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The node audit key of `node`, made and certified the first time it is asked for.
+    fn node(&self, node: &SpiffeId) -> (Arc<SigningKey>, NodeChain) {
+        let mut nodes = self.nodes.lock().unwrap();
+        nodes
+            .entry(node.clone())
+            .or_insert_with(|| {
+                let key = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+                let chain = issue_node_certificate(
+                    &self.enrolment_key,
+                    &self.enrolment_cert,
+                    NodeCertificateRequest {
+                        key: key.public_key(),
+                        subject: node.clone(),
+                        pod_uid: None,
+                        issued_at: T0,
+                        not_before: T0,
+                        not_after: T0.plus(HOUR.saturating_mul(9)),
+                    },
+                )
+                .unwrap();
+                (key, chain)
+            })
+            .clone()
+    }
+
+    /// `statement` as the Token Service is given it: signed by the engine's node audit key
+    /// and kept by the reader. The same statement gives the same record each time.
+    pub(crate) fn attest(&self, statement: DispatchIntent) -> Attested<DispatchIntent> {
+        let (mut intents, refused) = self.read(&engine(), statement);
+        assert!(refused.is_empty(), "the reader refused: {refused:?}");
+        assert_eq!(intents.len(), 1);
+        intents.remove(0)
     }
 
     /// Signs `statement` with a node audit key certified for `node`, verifies the record as a
@@ -161,20 +200,7 @@ impl ReceiptWal {
         node: &SpiffeId,
         statement: DispatchIntent,
     ) -> (Vec<Attested<DispatchIntent>>, Vec<UnverifiedRecord>) {
-        let key = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
-        let chain = issue_node_certificate(
-            &self.enrolment_key,
-            &self.enrolment_cert,
-            NodeCertificateRequest {
-                key: key.public_key(),
-                subject: node.clone(),
-                pod_uid: None,
-                issued_at: T0,
-                not_before: T0,
-                not_after: T0.plus(HOUR.saturating_mul(9)),
-            },
-        )
-        .unwrap();
+        let (key, chain) = self.node(node);
         let at = T0.plus(MINUTE);
         let signer: Arc<dyn Signer> = key;
         let clock: &dyn Clock = &ManualClock::new(at);
@@ -188,14 +214,12 @@ impl ReceiptWal {
     }
 }
 
-/// `statement` as the Token Service is given it: signed by the engine's node audit key and
-/// kept by the reader.
+/// `statement` as the Token Service is given it, signed by a node audit key of the engine made
+/// for this one record. Two calls sign with two keys and give two records: use
+/// [`ReceiptWal::attest`] where a test offers one record twice.
 pub(crate) fn attested_intent(
     world: &Phase1World,
     statement: DispatchIntent,
 ) -> Attested<DispatchIntent> {
-    let (mut intents, refused) = ReceiptWal::new(world).read(&engine(), statement);
-    assert!(refused.is_empty(), "the reader refused: {refused:?}");
-    assert_eq!(intents.len(), 1);
-    intents.remove(0)
+    ReceiptWal::new(world).attest(statement)
 }

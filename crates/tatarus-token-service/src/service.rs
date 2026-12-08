@@ -53,6 +53,7 @@ use tatarus_trust::{
     verify_key_certificate,
 };
 use tatarus_wal::reconcile::Attested;
+use tatarus_wal::server::MAX_STATEMENT_SKEW;
 use tatarus_wal::statement::{DispatchIntent, MintKind, MintRecord, Scopes};
 
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
@@ -67,6 +68,24 @@ pub const SUPERSEDED_KEY_GRACE: Duration = Duration::from_secs(
         .as_secs()
         .saturating_add(MAX_CLOCK_SKEW.as_secs()),
 );
+
+/// The longest an intent's call deadline may be after the time the intent was written.
+///
+/// One hour is the ceiling a dispatch recorder may be configured with
+/// (`MAX_CALL_WINDOW_CEILING` in `tatarus-dispatch-record`), so an intent with a longer window
+/// is not one an enforcement point writes. If that ceiling is ever raised and this is not,
+/// the Token Service refuses the longer intents, and nothing is minted for their calls.
+///
+/// It is also how long an intent stays on record after its call deadline: see
+/// [`TokenService::register_durable_intent`].
+pub const MAX_INTENT_CALL_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// The most dispatch intents the service keeps on record at once (proposed).
+///
+/// An intent is on record from the moment it is read until one call window after its call
+/// deadline, so at most two hours and one minute. The service refuses a new one at this
+/// count, and nothing is minted for its call, until the oldest have aged out.
+pub const MAX_INTENTS_ON_RECORD: usize = 262_144;
 
 /// The revocation selectors checked at mint and renewal (`REV-012..023`), and the authenticated
 /// IdP session cutoff (`RMP-033`, `V23`).
@@ -560,10 +579,23 @@ pub enum MintError {
     /// Transactional [`tatarus_token::mint`] core refusal or dependency outage.
     #[error("transactional mint core error: {0}")]
     CoreMint(CoreMintError),
-    /// A second dispatch intent for an operation says something else than the one held. An
-    /// enforcement point writes one intent for a call, so two that differ are not both true.
+    /// A second dispatch intent record was read for an operation. An enforcement point
+    /// writes one intent for a call, so the second is refused and, from then on, neither is
+    /// given to a mint for the operation.
     #[error("another dispatch intent is held for operation `{0}`")]
     ConflictingIntent(OperationId),
+    /// A dispatch intent's call deadline is not after its own time or is more than
+    /// [`MAX_INTENT_CALL_WINDOW`] after it, or its time is further ahead of this service's
+    /// clock than a Receipt WAL replica allows. No enforcement point writes such an intent.
+    #[error(
+        "the dispatch intent for operation `{0}` has a call window no enforcement point writes"
+    )]
+    IntentOutsideCallWindow(OperationId),
+    /// The service has [`MAX_INTENTS_ON_RECORD`] dispatch intents on record and takes no more
+    /// until the oldest have aged out. Nothing is minted for the call of an intent it did
+    /// not take.
+    #[error("the dispatch intent for operation `{0}` was not taken: too many are on record")]
+    TooManyIntents(OperationId),
     /// Invalid `client_id` or tree TTL parameter.
     #[error("invalid mint request parameter: {0}")]
     InvalidParameter(&'static str),
@@ -575,6 +607,18 @@ pub enum MintError {
     Random(#[from] RandomError),
 }
 
+/// The first dispatch intent the service read for an operation.
+struct HeldIntent {
+    /// What a mint for the operation is checked against.
+    intent: Intent,
+    /// The digest of the record that carried it. Two intents are the same intent when they
+    /// are the same record, as they are for a Receipt WAL replica.
+    record: Sha256Digest,
+    /// Whether another record was read for the operation. An enforcement point writes one
+    /// intent for a call, so once two have been read neither is given to a mint.
+    contradicted: bool,
+}
+
 #[derive(Default)]
 struct TransactionalStore {
     trees: BTreeMap<Txn, (TreeRecord, Version, TxnRecord)>,
@@ -584,10 +628,10 @@ struct TransactionalStore {
     /// The trees by the time they end, so that the ended ones are found without reading every
     /// tree.
     ends: BTreeSet<(UnixMillis, Txn)>,
-    intents: BTreeMap<OperationId, Intent>,
-    /// The intents by the time their calls must have ended, so that those nothing can be
-    /// minted against any more are found without reading every intent.
-    intent_deadlines: BTreeSet<(UnixMillis, OperationId)>,
+    intents: BTreeMap<OperationId, HeldIntent>,
+    /// The intents by the time they go off the record, so that those are found without
+    /// reading every intent.
+    intents_forgotten_at: BTreeSet<(UnixMillis, OperationId)>,
     totals: BTreeMap<TotalKey, (Vec<Reservation>, Version)>,
     reserved_ops: BTreeSet<OperationId>,
 }
@@ -618,36 +662,77 @@ impl TransactionalStore {
         self.lineages.insert(jti, (lineage, meta));
     }
 
-    /// Holds `intent` for its operation, after dropping every intent whose call must have ended
-    /// by `now`. A mint is refused once its intent's deadline has passed, so nothing can be
-    /// minted against what is dropped, and the intents held are those of calls still in flight.
+    /// Takes `intent`, read from the record with digest `record`, for its operation, after
+    /// dropping every intent that has been on record for [`MAX_INTENT_CALL_WINDOW`] past its
+    /// call deadline. At most `capacity` are on record.
+    ///
+    /// An intent is kept that long past its deadline, and one first read after its deadline
+    /// is put on record too, so that another intent for the operation written before that
+    /// deadline is refused whenever it is read: such an intent's own deadline is at most one
+    /// call window later, so by the time the first is dropped the other has expired. A mint
+    /// is refused once its intent's deadline has passed, so nothing can be minted against an
+    /// intent that is on record only for this.
     fn hold_intent(
         &mut self,
         intent: Intent,
+        record: Sha256Digest,
         now: UnixMillis,
-    ) -> Result<IntentRegistration, OperationId> {
+        capacity: usize,
+    ) -> Result<IntentRegistration, IntentRefused> {
         while self
-            .intent_deadlines
+            .intents_forgotten_at
             .first()
-            .is_some_and(|(deadline, _)| *deadline <= now)
+            .is_some_and(|(forgotten_at, _)| *forgotten_at <= now)
         {
-            if let Some((_, operation)) = self.intent_deadlines.pop_first() {
+            if let Some((_, operation)) = self.intents_forgotten_at.pop_first() {
                 self.intents.remove(&operation);
             }
         }
-        if intent.call_deadline <= now {
+        let expired = intent.call_deadline <= now;
+        // What is on record is asked before the deadline is: an intent that contradicts the
+        // first is refused as that, whether or not its own call could still run.
+        if let Some(held) = self.intents.get_mut(&intent.operation) {
+            return if held.record != record {
+                held.contradicted = true;
+                Err(IntentRefused::Conflicting)
+            } else if expired {
+                Ok(IntentRegistration::Expired)
+            } else {
+                Ok(IntentRegistration::AlreadyHeld)
+            };
+        }
+        let forgotten_at = intent.call_deadline.plus(MAX_INTENT_CALL_WINDOW);
+        if forgotten_at <= now {
             return Ok(IntentRegistration::Expired);
         }
-        match self.intents.get(&intent.operation) {
-            Some(held) if *held == intent => Ok(IntentRegistration::AlreadyHeld),
-            Some(_) => Err(intent.operation),
-            None => {
-                self.intent_deadlines
-                    .insert((intent.call_deadline, intent.operation.clone()));
-                self.intents.insert(intent.operation.clone(), intent);
-                Ok(IntentRegistration::Stored)
-            }
+        if self.intents.len() >= capacity {
+            return Err(IntentRefused::Full);
         }
+        self.intents_forgotten_at
+            .insert((forgotten_at, intent.operation.clone()));
+        self.intents.insert(
+            intent.operation.clone(),
+            HeldIntent {
+                intent,
+                record,
+                contradicted: false,
+            },
+        );
+        Ok(if expired {
+            IntentRegistration::Expired
+        } else {
+            IntentRegistration::Stored
+        })
+    }
+
+    /// The intent a mint for `operation` is checked against: the one on record, unless a
+    /// second record was read for the operation. "When two different ones are written for
+    /// `operation`, the reader gives neither" ([`MintPorts::read_intent`]).
+    fn intent_for(&self, operation: &OperationId) -> Option<&Intent> {
+        self.intents
+            .get(operation)
+            .filter(|held| !held.contradicted)
+            .map(|held| &held.intent)
     }
 
     /// Drops every tree that has ended by `now`, with the lineage records of its tokens, and
@@ -691,7 +776,7 @@ struct ActiveMintSession<'a> {
 
 impl MintPorts for ActiveMintSession<'_> {
     fn read_intent(&mut self, operation: &OperationId) -> Result<Option<Intent>, Unavailable> {
-        Ok(self.store.intents.get(operation).cloned())
+        Ok(self.store.intent_for(operation).cloned())
     }
 
     fn read(&mut self, txn: &Txn, parent: &Jti) -> Result<Stored, Unavailable> {
@@ -838,11 +923,21 @@ impl MintPorts for ActiveMintSession<'_> {
 pub enum IntentRegistration {
     /// The intent is held, and a mint for its operation is checked against it.
     Stored,
-    /// The same intent was already held. A reader that reads a record twice changes nothing.
+    /// The same record was already held. A reader that reads a record twice changes nothing.
     AlreadyHeld,
-    /// The call's deadline has passed, so nothing may be minted for it and the intent is not
-    /// held. A reader that starts from the beginning of the log meets these.
+    /// The call's deadline has passed, so nothing may be minted for it. A reader that starts
+    /// from the beginning of the log meets these. The intent may still be on record, for one
+    /// call window past its deadline, so that a second intent for its operation is refused.
     Expired,
+}
+
+/// Why [`TransactionalStore::hold_intent`] did not take an intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntentRefused {
+    /// Another record is on record for the operation.
+    Conflicting,
+    /// As many intents are on record as the service keeps.
+    Full,
 }
 
 /// How much the service holds in memory: for an operator's gauge, and to show what is dropped.
@@ -855,8 +950,9 @@ pub struct StoreSize {
     pub trees: usize,
     /// Lineage records, one for each token of those trees.
     pub lineages: usize,
-    /// Dispatch intents: those of calls whose deadline has not passed, and the passed ones
-    /// not dropped yet.
+    /// Dispatch intents on record: those of calls whose deadline has not passed, and those
+    /// kept for one call window after it so that a second intent for their operation is
+    /// refused. At most [`MAX_INTENTS_ON_RECORD`].
     pub intents: usize,
     /// Pods bound to a tree or to a user. A binding is kept for the life of the process:
     /// dropping one would let a pod that held one tree's state serve another.
@@ -1076,25 +1172,57 @@ impl TokenService {
     /// Only an [`Attested`] statement is taken. One exists only as the result of
     /// [`VerifiedRecords::from_verified`](tatarus_wal::reconcile::VerifiedRecords::from_verified):
     /// its record verified under a certified node audit key, and the workload that signed it
-    /// holds the Receipt WAL's grant to write dispatch intents. An intent that nobody signed, or
-    /// one signed by a workload that is not an enforcement point, cannot be given to this
-    /// function, whoever calls it.
+    /// holds a grant to write dispatch intents. So a caller cannot pass an intent that nobody
+    /// signed, or a struct it filled in itself. What the value proves is what its reader
+    /// proved: the reader pins the trust roots and passes the grants, and this function
+    /// trusts both. Build the reader once, from the deployment's configuration, with the
+    /// grants the Receipt WAL replicas hold.
     ///
-    /// The first intent for an operation is the one held. The same intent again changes
-    /// nothing, and one whose deadline has passed is not held. Intents whose deadline has
-    /// passed are dropped here, so the service holds those of calls still in flight.
+    /// **What reads the intent.** A mint through [`tatarus_token::mint`] reads it when the
+    /// call is under cumulative limits, and refuses the call when none is held or it is for
+    /// another call. No mint through [`TokenService`] is under cumulative limits yet: its
+    /// entry catalog carries none, so `exchange` and `renew` pass no limits and no spend, and
+    /// read no intent. Until they do, holding an intent here changes no mint.
+    ///
+    /// **Which intent is held.** The first record read for an operation. The same record
+    /// again changes nothing. Any other record for the operation is refused, also one that
+    /// says the same under another key: an operation has one intent record, as it does on a
+    /// Receipt WAL replica. Once a second record has been read, no intent is given to a mint
+    /// for the operation: its enforcement point said two things about one call. An intent
+    /// stays on record for [`MAX_INTENT_CALL_WINDOW`] after
+    /// its call deadline, and one first read after its deadline is put on record for the
+    /// rest of that time. So an intent for the operation that was written before the first
+    /// one's deadline is never held, whenever it is read. One written after that deadline
+    /// and read more than a call window after it is taken as a new intent: the service does
+    /// not keep every operation for ever. A Receipt WAL replica does, and refuses it, and a
+    /// reader reports two intents for one operation.
+    ///
+    /// `now` is this service's clock. It only moves the moment intents age out.
     ///
     /// # Errors
-    /// [`MintError::ConflictingIntent`] when another intent is held for the operation. The one
-    /// held stays: a later intent does not replace the request a mint is checked against.
+    /// - [`MintError::IntentOutsideCallWindow`] when the intent's call deadline is not after
+    ///   its time or is more than [`MAX_INTENT_CALL_WINDOW`] after it, or its time is more
+    ///   than [`MAX_STATEMENT_SKEW`] ahead of `now`.
+    /// - [`MintError::ConflictingIntent`] when another record is on record for the operation.
+    ///   The one on record stays, so that a later intent cannot take its place, and from
+    ///   then on neither is given to a mint.
+    /// - [`MintError::TooManyIntents`] when [`MAX_INTENTS_ON_RECORD`] are on record.
     pub fn register_durable_intent(
         &mut self,
         intent: &Attested<DispatchIntent>,
         now: UnixMillis,
     ) -> Result<IntentRegistration, MintError> {
         let statement = intent.statement();
-        let intent = Intent {
-            operation: statement.operation_id.clone(),
+        let operation = || statement.operation_id.clone();
+        let latest = statement.time.plus(MAX_INTENT_CALL_WINDOW);
+        let no_such_window = statement.call_deadline <= statement.time
+            || statement.call_deadline > latest
+            || statement.time > now.plus(MAX_STATEMENT_SKEW);
+        if no_such_window {
+            return Err(MintError::IntentOutsideCallWindow(operation()));
+        }
+        let held = Intent {
+            operation: operation(),
             txn: statement.txn.clone(),
             sub: statement.sub.clone(),
             actor: statement.actor.clone(),
@@ -1104,8 +1232,11 @@ impl TokenService {
             call_deadline: statement.call_deadline,
         };
         self.store
-            .hold_intent(intent, now)
-            .map_err(MintError::ConflictingIntent)
+            .hold_intent(held, intent.digest(), now, MAX_INTENTS_ON_RECORD)
+            .map_err(|refused| match refused {
+                IntentRefused::Conflicting => MintError::ConflictingIntent(operation()),
+                IntentRefused::Full => MintError::TooManyIntents(operation()),
+            })
     }
 
     /// Derives an opaque, pseudonymous [`UserHandle`] (`usr_<16hex>`) via [`KeyManager::derive`]
@@ -2316,4 +2447,125 @@ fn percentile(sorted: &[u64], pct: usize) -> u64 {
         .saturating_sub(1)
         .min(sorted.len().saturating_sub(1));
     sorted.get(idx).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod intent_store_tests {
+    use super::*;
+
+    const NOW: UnixMillis = UnixMillis(1_800_000_000_000);
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn operation(n: u8) -> OperationId {
+        OperationId::parse(&format!("op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a{n:04x}"))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// An intent for operation `n` whose call must end at `deadline`, and the digest of the
+    /// record that carried it.
+    fn intent(n: u8, deadline: UnixMillis) -> (Intent, Sha256Digest) {
+        let parse = |error: &dyn std::fmt::Display| -> ! { panic!("{error}") };
+        let intent = Intent {
+            operation: operation(n),
+            txn: Txn::parse("del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0001")
+                .unwrap_or_else(|error| parse(&error)),
+            sub: Subject::parse("usr_0123456789abcdef").unwrap_or_else(|error| parse(&error)),
+            actor: SpiffeId::parse("spiffe://dev.example/ns/finance/sa/agent")
+                .unwrap_or_else(|error| parse(&error)),
+            target: ResourceUri::parse("https://payments.internal/mcp")
+                .unwrap_or_else(|error| parse(&error)),
+            request: Sha256Digest::from_bytes([n; 32]),
+            high_impact: true,
+            call_deadline: deadline,
+        };
+        (intent, Sha256Digest::from_bytes([n; 32]))
+    }
+
+    #[test]
+    fn no_more_intents_are_taken_than_the_store_keeps_and_room_returns_as_they_age_out() {
+        let mut store = TransactionalStore::default();
+        let deadline = NOW.plus(MINUTE);
+        for n in 0..3 {
+            let (held, record) = intent(n, deadline);
+            assert_eq!(
+                store.hold_intent(held, record, NOW, 3),
+                Ok(IntentRegistration::Stored)
+            );
+        }
+        // A fourth is refused, and is not on record. One that is on record is still answered.
+        let (fourth, record) = intent(3, deadline);
+        assert_eq!(
+            store.hold_intent(fourth, record, NOW, 3),
+            Err(IntentRefused::Full)
+        );
+        assert!(store.intent_for(&operation(3)).is_none());
+        let (first, record) = intent(0, deadline);
+        assert_eq!(
+            store.hold_intent(first, record, NOW, 3),
+            Ok(IntentRegistration::AlreadyHeld)
+        );
+
+        // One call window after their deadline the three go, and there is room again.
+        let later = deadline.plus(MAX_INTENT_CALL_WINDOW);
+        let (fourth, record) = intent(3, later.plus(MINUTE));
+        assert_eq!(
+            store.hold_intent(fourth, record, later, 3),
+            Ok(IntentRegistration::Stored)
+        );
+        assert_eq!(store.intents.len(), 1);
+        assert_eq!(store.intents_forgotten_at.len(), 1);
+    }
+
+    #[test]
+    fn once_two_records_were_read_for_an_operation_neither_is_given_to_a_mint() {
+        let mut store = TransactionalStore::default();
+        let deadline = NOW.plus(MINUTE);
+        let (first, record) = intent(1, deadline);
+        assert_eq!(
+            store.hold_intent(first.clone(), record, NOW, 8),
+            Ok(IntentRegistration::Stored)
+        );
+        assert_eq!(store.intent_for(&operation(1)), Some(&first));
+
+        // Another record for the operation: the same words under another digest are enough.
+        let other_record = Sha256Digest::from_bytes([200; 32]);
+        assert_eq!(
+            store.hold_intent(first.clone(), other_record, NOW, 8),
+            Err(IntentRefused::Conflicting)
+        );
+        assert_eq!(store.intent_for(&operation(1)), None);
+        // The first record read again does not undo it.
+        assert_eq!(
+            store.hold_intent(first, record, NOW, 8),
+            Ok(IntentRegistration::AlreadyHeld)
+        );
+        assert_eq!(store.intent_for(&operation(1)), None);
+        // Another operation is untouched.
+        let (second, record) = intent(2, deadline);
+        assert_eq!(
+            store.hold_intent(second.clone(), record, NOW, 8),
+            Ok(IntentRegistration::Stored)
+        );
+        assert_eq!(store.intent_for(&operation(2)), Some(&second));
+    }
+
+    #[test]
+    fn an_intent_on_record_past_its_deadline_is_one_a_mint_refuses() {
+        // The record is kept so that a second intent is refused. What stops a mint is the
+        // deadline the mint itself checks, which this pins the store does not hide.
+        let mut store = TransactionalStore::default();
+        let deadline = NOW.plus(MINUTE);
+        let (held, record) = intent(1, deadline);
+        assert_eq!(
+            store.hold_intent(held, record, NOW, 8),
+            Ok(IntentRegistration::Stored)
+        );
+        let (again, record) = intent(1, deadline);
+        assert_eq!(
+            store.hold_intent(again, record, deadline, 8),
+            Ok(IntentRegistration::Expired)
+        );
+        let on_record = store.intent_for(&operation(1));
+        assert_eq!(on_record.map(|intent| intent.call_deadline), Some(deadline));
+    }
 }

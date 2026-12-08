@@ -31,7 +31,8 @@ pub use entry_file::{
 };
 pub use service::{
     ExchangeCaller, ExchangeRequest, ForwardedProof, HighAssuranceCostSample, IntentRegistration,
-    MintError, MintedToken, RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest,
-    SUPERSEDED_KEY_GRACE, StoreSize, TokenService, TxnRecord, measure_assurance_cost,
+    MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken, RenewalRequest,
+    RevocationSelector, RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE, StoreSize,
+    TokenService, TxnRecord, measure_assurance_cost,
 };
 pub use tatarus_token::{ActorChain, Confirmation, IssuerKeys, Scope, VerifiedToken, WorkingKey};
