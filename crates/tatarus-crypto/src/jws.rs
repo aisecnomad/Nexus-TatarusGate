@@ -38,8 +38,11 @@
 //! one-use check or a revocation list on the token, on its signature, or on a
 //! hash of either: the second spelling is a token that the list has not seen.
 //! Key it on [`VerifiedCompact::token_digest`], which covers the signed bytes
-//! and so is the same for both spellings, or on a claim that the issuer put in
-//! the payload, such as `jti`.
+//! and the key that verified them, and so is the same for both spellings, or
+//! on a claim that the issuer put in the payload, such as `jti`, held next to
+//! the issuer. An RS256 or Ed25519 signature has one spelling, which the
+//! backend enforces and a test here pins for Ed25519; the rule is the same for
+//! every algorithm, so that a list does not depend on which one a token uses.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -47,13 +50,14 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::Value;
-use tatarus_core::Sha256Digest;
+use tatarus_core::{KeyId, Sha256Digest};
 use zeroize::Zeroize;
 
 pub use crate::b64::{
     Base64Error, b64_decode_strict, b64_encode, b64url_decode_strict, b64url_encode,
 };
 use crate::digest::sha256;
+use crate::framing::frame_fields;
 use crate::rsa::RsaPublicKey;
 use crate::sig::{PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer};
 
@@ -233,10 +237,15 @@ pub fn split_compact(token: &str, max_len: usize) -> Result<CompactParts, JwsErr
 /// A value of this type exists only as the result of [`verify_compact_pinned`]
 /// or [`verify_compact_rs256_pinned`]. The bytes are authentic for the key that
 /// was used; what they *say* is still for the caller to parse and judge.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct VerifiedCompact<'a> {
     parts: &'a CompactParts,
+    key: KeyId,
 }
+
+/// Domain of [`VerifiedCompact::token_digest`], so that the digest is not the
+/// digest of anything else this workspace hashes.
+const TOKEN_DIGEST_DOMAIN: &[u8] = b"tatarusgate/jws/token-digest/v1";
 
 impl<'a> VerifiedCompact<'a> {
     /// The header bytes, authenticated.
@@ -251,22 +260,51 @@ impl<'a> VerifiedCompact<'a> {
         &self.parts.payload
     }
 
+    /// The identifier of the key the signature verified under: its RFC 7638
+    /// thumbprint. It says which key, and nothing about whose key it is.
+    #[must_use]
+    pub fn key_id(&self) -> &KeyId {
+        &self.key
+    }
+
     /// The SHA-256 digest of the bytes the signature covers: the header
     /// segment, the dot and the payload segment, as they were in the token.
     ///
-    /// This is what to hold in a replay cache, a one-use check or a
-    /// revocation list. The signature is not part of what is hashed, so the
-    /// two spellings of an ES256 token (see the module documentation) give
-    /// one digest, and a token whose header or payload differs by one byte
-    /// gives another. A token signed twice over the same bytes gives one
-    /// digest.
+    /// The signature is not part of what is hashed, so the two spellings of
+    /// an ES256 token (see the module documentation) give one digest, and a
+    /// token whose header or payload differs by one byte gives another.
     ///
-    /// The digest does not name the key. Two issuers that sign the same
-    /// bytes give the same digest, so a list that must keep issuers apart
-    /// holds the key's identifier next to it.
+    /// The digest does not name the key, and anyone can compute it for a
+    /// string nobody verified ([`CompactParts::signing_input`]). Two keys
+    /// that sign the same bytes give the same digest. To identify a token in
+    /// a list, use [`token_digest`](Self::token_digest).
+    #[must_use]
+    pub fn signed_digest(&self) -> Sha256Digest {
+        sha256(&self.parts.signing_input)
+    }
+
+    /// The identity of this token: a SHA-256 digest over the identifier of
+    /// the key that verified it and the bytes that key signed, each framed by
+    /// its length, under a domain of its own.
+    ///
+    /// This is what to hold in a replay cache, a one-use check or a
+    /// revocation list. The two spellings of an ES256 token give one digest,
+    /// and so does a token signed twice over the same bytes. A token whose
+    /// header or payload differs by one byte gives another, and so do the
+    /// same bytes verified under another key: a party that holds another
+    /// accepted key cannot sign the bytes of a token it has seen and so use up
+    /// that token's entry in a list that several issuers share.
+    ///
+    /// The digest is this workspace's own and no other verifier computes it.
+    /// Where a standard defines the hash, as RFC 9449 does for `ath`, use
+    /// what the standard defines.
     #[must_use]
     pub fn token_digest(&self) -> Sha256Digest {
-        sha256(&self.parts.signing_input)
+        sha256(&frame_fields(&[
+            TOKEN_DIGEST_DOMAIN,
+            self.key.as_str().as_bytes(),
+            &self.parts.signing_input,
+        ]))
     }
 }
 
@@ -293,7 +331,10 @@ pub(crate) fn verify_compact<'a>(
     key: &PublicKey,
 ) -> Result<VerifiedCompact<'a>, JwsError> {
     key.verify(&parts.signing_input, &parts.signature)?;
-    Ok(VerifiedCompact { parts })
+    Ok(VerifiedCompact {
+        parts,
+        key: key.key_id(),
+    })
 }
 
 /// Checks the signature under `key`, and then that the authenticated header
@@ -349,7 +390,11 @@ pub fn verify_compact_rs256_pinned<'a>(
     key: &RsaPublicKey,
 ) -> Result<VerifiedCompact<'a>, JwsError> {
     key.verify(&parts.signing_input, &parts.signature)?;
-    require_pinned_header(VerifiedCompact { parts }, &["RS256"])
+    let verified = VerifiedCompact {
+        parts,
+        key: key.key_id(),
+    };
+    require_pinned_header(verified, &["RS256"])
 }
 
 /// The header policy of the pinned verifiers, applied to a token whose
@@ -537,12 +582,61 @@ mod tests {
         let key = PublicKey::from_jwk(RFC7515_JWK.as_bytes()).unwrap();
         let expected = Sha256Digest::from_hex(RFC7515_SIGNED_BYTES_SHA256).unwrap();
         let twin = rfc7515_twin();
+        let mut identities = Vec::new();
         for token in [RFC7515_TOKEN, twin.as_str()] {
             let parts = split_compact(token, MAX).unwrap();
             let verified = verify_compact_pinned(&parts, &key).unwrap();
-            assert_eq!(verified.token_digest(), expected, "{token}");
-            assert_eq!(verified.token_digest(), sha256(parts.signing_input()));
+            assert_eq!(verified.signed_digest(), expected, "{token}");
+            assert_eq!(verified.signed_digest(), sha256(parts.signing_input()));
+            identities.push(verified.token_digest());
         }
+        // The identity of the token is one for both spellings too.
+        assert_eq!(identities[0], identities[1]);
+    }
+
+    /// The token digest is written out here from its definition, so that a
+    /// change to the framing or to the domain is a change to this test: the
+    /// domain, the key's RFC 7638 thumbprint and the signed bytes, each after
+    /// its length as eight big-endian bytes.
+    #[test]
+    fn the_token_digest_is_the_framed_key_and_signed_bytes_under_its_own_domain() {
+        let key = PublicKey::from_jwk(RFC7515_JWK.as_bytes()).unwrap();
+        let parts = split_compact(RFC7515_TOKEN, MAX).unwrap();
+        let verified = verify_compact_pinned(&parts, &key).unwrap();
+        assert_eq!(verified.key_id(), &key.key_id());
+
+        let (signed, _) = RFC7515_TOKEN.rsplit_once('.').unwrap();
+        let mut framed = Vec::new();
+        for field in [
+            b"tatarusgate/jws/token-digest/v1".as_slice(),
+            key.key_id().as_str().as_bytes(),
+            signed.as_bytes(),
+        ] {
+            framed.extend_from_slice(&u64::try_from(field.len()).unwrap().to_be_bytes());
+            framed.extend_from_slice(field);
+        }
+        assert_eq!(verified.token_digest(), sha256(&framed));
+        // It is not the digest of the signed bytes alone.
+        assert_ne!(verified.token_digest(), verified.signed_digest());
+    }
+
+    /// Two keys that sign the same bytes make two tokens. A list that several
+    /// issuers share and that is keyed on the signed bytes alone would let the
+    /// holder of one accepted key use up the entry of another issuer's token.
+    #[test]
+    fn the_same_bytes_under_another_key_are_another_token() {
+        let (first, second) = (es256(), es256());
+        let payload = br#"{"jti":"a"}"#;
+        let identity = |key: &SigningKey| {
+            let token = sign_compact(ES256_HEADER, payload, key).unwrap();
+            let parts = split_compact(&token, MAX).unwrap();
+            let verified = verify_compact_pinned(&parts, &key.public_key()).unwrap();
+            (verified.signed_digest(), verified.token_digest())
+        };
+        let (signed_first, token_first) = identity(&first);
+        let (signed_second, token_second) = identity(&second);
+        assert_eq!(signed_first, signed_second);
+        assert_ne!(token_first, token_second);
     }
 
     #[test]
@@ -551,7 +645,7 @@ mod tests {
         let parts = split_compact(RFC8037_TOKEN, MAX).unwrap();
         let verified = verify_compact_pinned(&parts, &key).unwrap();
         assert_eq!(
-            verified.token_digest(),
+            verified.signed_digest(),
             Sha256Digest::from_hex(RFC8037_SIGNED_BYTES_SHA256).unwrap()
         );
     }
@@ -581,6 +675,7 @@ mod tests {
         // Signing the same bytes again, which gives another signature for
         // ECDSA, gives the same digest.
         let again = sign_compact(ES256_HEADER, br#"{"jti":"a"}"#, &key).unwrap();
+        assert_ne!(again, tokens[0]);
         let parts = split_compact(&again, MAX).unwrap();
         let verified = verify_compact_pinned(&parts, &key.public_key()).unwrap();
         assert_eq!(verified.token_digest(), digests[0]);
