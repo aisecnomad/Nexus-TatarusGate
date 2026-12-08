@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 493 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 497 named tests.
 
 ## By section
 
@@ -4046,9 +4046,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 2 s, verifies DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback, and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained) when statements are withheld, stopping high-impact and destructive operations first. With a durable VersionGuard (with_version_guard) the guard records each statement's time, revocation sequence and bundle version before acting on it. After a restart under a rolled-back host clock it refuses a captured older statement, the last statement it accepted, a lower sequence or bundle version, and a second statement for one instant, stays Unverified until a newer statement arrives, and fails closed when the state cannot be written (CC-SWARM-019).
+**Shows.** AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 500 ms, verifies DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback, and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained) when statements are withheld, stopping high-impact and destructive operations first. With a durable VersionGuard (with_version_guard) the guard records each statement's time, revocation sequence and bundle version before acting on it. After a restart under a rolled-back host clock it refuses a captured older statement, the last statement it accepted, a lower sequence or bundle version, and a second statement for one instant, stays Unverified until a newer statement arrives, and fails closed when the state cannot be written (CC-SWARM-019). The ladder ages by the longer of the wall-clock age and the monotonic time since the last accepted statement, so a host clock held still steps down to Contained. A heartbeat or registered NTS sample newer than any accepted that refutes the local clock by more than 500 ms marks the node stale (no better than Restricted) until a statement is accepted; a replayed older statement does not (CCA-020, CCA-021).
 
-**Does not show.** A live RFC 8915 NTS daemon on cluster hosts or continuous multi-node freshness measurement in production. No node service constructs the guard yet, so nothing yet shows a deployed node using the durable watermark. Statements are signed with the Freshness root key itself, not a certified WorkingKeyClass::Freshness key. Statements carry no node nonce, so a node that never recorded a newer statement, such as a new node, still accepts a captured one when its clock is set back to that statement's time.
+**Does not show.** A live RFC 8915 NTS daemon on cluster hosts or continuous multi-node freshness measurement in production. No node service constructs the guard yet, so nothing yet shows a deployed node using the durable watermark or a monotonic clock. A statement's revocation_seq is not compared with the node's applied revocation journal head. Statements are signed with the Freshness root key itself, not a certified WorkingKeyClass::Freshness key. Statements carry no node nonce, so a node that never recorded a newer statement, such as a new node, still accepts a captured one when its clock is set back to that statement's time.
 
 Tests:
 - `tatarus-node-state::node_state_and_compromise::authenticated_time_refuses_unauthenticated_and_skewed_sources_and_steps_down_freshness_ladder`
@@ -4057,6 +4057,10 @@ Tests:
 - `tatarus-node-state::freshness_replay::a_restart_restores_the_counters_and_stays_unverified_until_a_new_statement`
 - `tatarus-node-state::freshness_replay::a_second_statement_for_one_instant_is_refused_and_records_nothing`
 - `tatarus-node-state::freshness_replay::a_statement_that_cannot_be_recorded_does_not_move_the_ladder`
+- `tatarus-node-state::authenticated_clock::the_default_skew_is_the_specifications_500_ms`
+- `tatarus-node-state::authenticated_clock::a_wall_clock_held_still_does_not_keep_the_node_fresh`
+- `tatarus-node-state::authenticated_clock::a_heartbeat_that_refutes_the_local_clock_marks_the_node_stale`
+- `tatarus-node-state::authenticated_clock::a_replayed_older_statement_does_not_mark_the_node_stale`
 
 ### RMP-041: Phase 1 runs PostgreSQL in three zones
 

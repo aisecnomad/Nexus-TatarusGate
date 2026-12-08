@@ -15,8 +15,9 @@
 //! lower sequence or bundle version, and any time sample older than the
 //! recorded time, whatever its host clock reads (`CC-SWARM-019`).
 
+use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
@@ -28,7 +29,53 @@ use tatarus_revocation::Freshness;
 use tatarus_trust::{RollbackError, TrustRoots, VersionGuard, payload_type};
 
 /// Default maximum accepted clock skew between local host clock and authenticated time (`RMP-040`).
-pub const MAX_AUTH_TIME_SKEW: Duration = Duration::from_secs(2);
+///
+/// The specification's figure: "a node whose clock differs from the heartbeat
+/// by more than 500 ms marks itself stale" (`docs/spec/architecture.md`,
+/// "Time is authenticated"), the same bound `tatarus-revocation-state` applies
+/// to a signed revocation head (`CCA-021`).
+pub const MAX_AUTH_TIME_SKEW: Duration = Duration::from_millis(500);
+
+/// A monotonic clock the guard reads when a statement is accepted and when the
+/// ladder is evaluated (`CCA-020`).
+///
+/// [`AuthenticatedTimeGuard::freshness_at`] ages the ladder by the longer of
+/// the caller's wall-clock age and the monotonic time since the last accepted
+/// statement, so a host clock held still, or set back by less than the time
+/// since that statement, cannot keep a node fresh. The default is
+/// [`Instant::now`]; tests replace it with [`MonotonicClock::from_fn`].
+#[derive(Clone)]
+pub struct MonotonicClock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl MonotonicClock {
+    /// The process's monotonic clock, [`Instant::now`].
+    #[must_use]
+    pub fn system() -> Self {
+        Self(Arc::new(Instant::now))
+    }
+
+    /// A clock that reads `read`. It must never go backwards.
+    #[must_use]
+    pub fn from_fn(read: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for MonotonicClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MonotonicClock")
+    }
+}
+
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::system()
+    }
+}
 
 const MAX_FRESHNESS_BYTES: usize = 4 * 1024;
 const FRESHNESS_LIMITS: Limits = Limits::new(MAX_FRESHNESS_BYTES, 6, 64);
@@ -181,6 +228,12 @@ pub struct AuthenticatedTimeGuard {
     /// before it.
     floor: Option<UnixMillis>,
     versions: Option<Arc<VersionGuard>>,
+    clock: MonotonicClock,
+    /// When the statement behind `last_verified_at` was accepted, on `clock`.
+    verified_mono: Option<Instant>,
+    /// An authenticated source newer than any accepted refuted the local clock
+    /// by more than `max_skew`. Cleared by the next accepted statement.
+    clock_stale: bool,
 }
 
 impl AuthenticatedTimeGuard {
@@ -202,7 +255,19 @@ impl AuthenticatedTimeGuard {
             last_bundle_version: 0,
             floor: None,
             versions: None,
+            clock: MonotonicClock::system(),
+            verified_mono: None,
+            clock_stale: false,
         }
+    }
+
+    /// Replaces the monotonic clock the guard ages its ladder by
+    /// ([`MonotonicClock::system`] by default). Set it before the guard is
+    /// used.
+    #[must_use]
+    pub fn with_monotonic_clock(mut self, clock: MonotonicClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Creates a guard for `cluster` whose watermark survives a restart
@@ -268,9 +333,34 @@ impl AuthenticatedTimeGuard {
         sample_time: UnixMillis,
         local_now: UnixMillis,
     ) -> Result<UnixMillis, TimeError> {
-        self.check_time_sample(kind, sample_time, local_now)?;
+        let authenticated = match kind {
+            TimeSourceKind::UnauthenticatedNtp => false,
+            TimeSourceKind::AuthenticatedNts { server_key_id } => {
+                self.trusted_nts_keys.contains(server_key_id)
+            }
+            TimeSourceKind::SignedFreshnessStatement => true,
+        };
+        self.check_time_sample(kind, sample_time, local_now)
+            .inspect_err(|error| self.note_refuted_clock(error, authenticated, sample_time))?;
         self.last_authority_at = Some(sample_time);
         Ok(sample_time)
+    }
+
+    /// The spec's "a node whose clock differs from the heartbeat by more than
+    /// 500 ms marks itself stale" (`CCA-020`). Only an authenticated time newer
+    /// than every one the guard accepted counts: a replayed older statement
+    /// would always disagree with a correct clock.
+    fn note_refuted_clock(&mut self, error: &TimeError, authenticated: bool, at: UnixMillis) {
+        let newest = [self.last_authority_at, self.last_verified_at, self.floor]
+            .into_iter()
+            .flatten()
+            .max();
+        if authenticated
+            && matches!(error, TimeError::ExcessiveSkew { .. })
+            && newest.is_none_or(|newest| at > newest)
+        {
+            self.clock_stale = true;
+        }
     }
 
     fn check_time_sample(
@@ -377,13 +467,16 @@ impl AuthenticatedTimeGuard {
             &TimeSourceKind::SignedFreshnessStatement,
             statement.authenticated_at,
             local_now,
-        )?;
+        )
+        .inspect_err(|error| self.note_refuted_clock(error, true, statement.authenticated_at))?;
         if let Some(versions) = &self.versions {
             self.record(versions, &statement, &envelope.payload)?;
         }
         self.last_authority_at = Some(statement.authenticated_at);
         let floor = statement.authenticated_at.min(local_now);
         self.last_verified_at = Some(self.last_verified_at.map_or(floor, |prev| prev.max(floor)));
+        self.verified_mono = Some(self.clock.now());
+        self.clock_stale = false;
         self.last_revocation_seq = statement.revocation_seq;
         self.last_bundle_version = statement.bundle_version;
         Ok(statement)
@@ -434,6 +527,13 @@ impl AuthenticatedTimeGuard {
     /// `Fresh -> Warning -> Restricted -> SustainedPartition -> Contained`.
     /// If no freshness statement has ever been verified, or if `now` moves
     /// backwards before the last verified timestamp, returns [`Freshness::Unverified`].
+    ///
+    /// The age is the longer of `now` minus the last verified time and the
+    /// time since that statement was accepted on the guard's
+    /// [`MonotonicClock`], so a wall clock held still keeps ageing. After an
+    /// authenticated source refuted the local clock, the node is stale: no
+    /// better than [`Freshness::Restricted`] until a statement is accepted
+    /// (`CCA-020`).
     #[must_use]
     pub fn freshness_at(&self, now: UnixMillis) -> Freshness {
         let Some(last) = self.last_verified_at else {
@@ -442,7 +542,27 @@ impl AuthenticatedTimeGuard {
         if now < last {
             return Freshness::Unverified;
         }
-        Freshness::at_gateway(Some(now.since(last)))
+        let monotonic = self.verified_mono.map_or(Duration::ZERO, |accepted| {
+            self.clock.now().saturating_duration_since(accepted)
+        });
+        let ladder = Freshness::at_gateway(Some(now.since(last).max(monotonic)));
+        match ladder {
+            Freshness::Fresh | Freshness::Warning if self.clock_stale => Freshness::Restricted,
+            Freshness::Fresh
+            | Freshness::Warning
+            | Freshness::Restricted
+            | Freshness::SustainedPartition
+            | Freshness::Contained
+            | Freshness::Unverified => ladder,
+        }
+    }
+
+    /// Whether an authenticated time source newer than any the guard accepted
+    /// refuted the local clock by more than the skew bound since the last
+    /// accepted statement (`CCA-020`).
+    #[must_use]
+    pub const fn clock_stale(&self) -> bool {
+        self.clock_stale
     }
 
     /// Last verified authenticated timestamp, if any.
