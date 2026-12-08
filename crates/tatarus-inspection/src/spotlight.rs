@@ -291,6 +291,7 @@ fn is_ignorable_in_marker(ch: char) -> bool {
     crate::normalize::is_unicode_tag(ch)
         || crate::normalize::is_bidi_control(ch)
         || crate::normalize::is_invisible_format(ch)
+        || unicode_normalization::char::is_combining_mark(ch)
         || (ch.is_control() && !ch.is_ascii_whitespace())
 }
 
@@ -298,9 +299,27 @@ fn fold_marker_char(ch: char) -> char {
     match ch {
         '\u{2039}' | '\u{300A}' => '«',
         '\u{203A}' | '\u{300B}' => '»',
-        _ => crate::normalize::fold_confusable(ch)
-            .unwrap_or(ch)
-            .to_ascii_uppercase(),
+        _ => {
+            let mut single_base: Option<char> = None;
+            let mut base_count = 0usize;
+            unicode_normalization::char::decompose_compatible(ch, |d| {
+                if !unicode_normalization::char::is_combining_mark(d)
+                    && !crate::normalize::is_invisible_format(d)
+                {
+                    if base_count == 0 {
+                        single_base = Some(d);
+                    }
+                    base_count = base_count.saturating_add(1);
+                }
+            });
+            let resolved = match single_base {
+                Some(b) if base_count == 1 => b,
+                _ => ch,
+            };
+            crate::normalize::fold_confusable(resolved)
+                .unwrap_or(resolved)
+                .to_ascii_uppercase()
+        }
     }
 }
 
