@@ -900,11 +900,15 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
     }
     for warning in result.validation_warnings() {
         let msg = sanitize(&warning.to_string());
-        let kind = if msg.to_ascii_lowercase().contains("impossible") {
+        let lower = msg.to_ascii_lowercase();
+        let kind = if lower.contains("impossible")
+            || lower.contains("unable to find an applicable action")
+        {
             FindingKind::ValidationWarning(msg)
         } else {
-            // CC-SWARM-017: Promote mixed-script, bidi, and confusable Cedar
-            // validation warnings to hard errors so deceptive policies never load.
+            // CC-SWARM-017: Promote mixed-script, bidi, confusable, and any
+            // unexpected Cedar validation warnings to hard errors so deceptive
+            // policies never load.
             FindingKind::Validation(msg)
         };
         findings.push(Finding {

@@ -28,9 +28,9 @@ use tatarus_core::{
     TrustTier,
 };
 use tatarus_policy::{
-    ANNOTATION_SEMANTICS, ApproverCount, BundleOwner, BundleSource, BundleVersion, CallContext,
-    CodeMode, Decision, DecisionInput, FindingKind, Hold, LoadError, MAX_POLICY_DEPTH,
-    PlatformFloor, PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
+    ANNOTATION_SEMANTICS, ApproverCount, BundleOwner, BundleSource, BundleVersion, CEDAR_NAMESPACE,
+    CallContext, CodeMode, Decision, DecisionInput, FindingKind, Hold, LoadError, MAX_POLICY_DEPTH,
+    PlatformFloor, PolicyAction, PolicyRef, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
     VerifiedApprovals, evaluate, lint,
 };
 use tatarus_registry::{BackendEntry, Registry, RemoteSaasMcpEntry, ToolEntry};
@@ -531,7 +531,9 @@ pub fn prove_platform_bundle(
         owner: RuleId::PLATFORM.to_owned(),
         error,
     })?;
-    reject_floor_validation_warnings(&floor_source)?;
+    if input.previous_floor.is_none() {
+        reject_floor_validation_warnings(&floor_source)?;
+    }
 
     prove_non_skippable_and_value_rules(
         &BundleOwner::Platform,
@@ -2179,7 +2181,6 @@ pub(crate) fn prove_floor_monotonicity(
         owner: RuleId::PLATFORM.to_owned(),
         error,
     })?;
-    reject_floor_validation_warnings(&cand_source)?;
 
     let prev_rule_set: BTreeSet<RuleId> = prev_floor.rule_ids().cloned().collect();
     let exceptions: BTreeSet<RuleId> = floor_exceptions.iter().cloned().collect();
@@ -2330,7 +2331,10 @@ pub(crate) fn prove_floor_monotonicity(
     let cand_set = PolicySet::from_str_with_depth_limit(candidate_floor_cedar, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
 
+    let prev_warnings = validator_warnings(&prev_non_excepted_cedar, prev_schema);
+    let cand_warnings = validator_warnings(candidate_floor_cedar, candidate_schema);
     let mut cand_rules: Vec<(RuleId, &Policy, Value)> = Vec::new();
+    let mut warned_rules: Vec<(RuleId, Value)> = Vec::new();
     for cp in cand_set.policies() {
         let raw_id = cp
             .annotation("id")
@@ -2340,7 +2344,11 @@ pub(crate) fn prove_floor_monotonicity(
         let json_ast = cp
             .to_json()
             .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
-        cand_rules.push((rid, cp, json_ast));
+        if cand_warnings.contains_key(&rid) {
+            warned_rules.push((rid, json_ast));
+        } else {
+            cand_rules.push((rid, cp, json_ast));
+        }
     }
 
     let mut prev_rules: Vec<(RuleId, &Policy)> = Vec::new();
@@ -2366,7 +2374,13 @@ pub(crate) fn prove_floor_monotonicity(
                 &old_json,
                 prev_schema,
             )
-        });
+        }) || kept_as_it_was(
+            &old_id,
+            &old_json,
+            &prev_warnings,
+            &warned_rules,
+            &cand_warnings,
+        );
         if !covered {
             let mut hints = LiteralHints::default();
             collect_literal_hints(&old_json, &mut hints);
@@ -2409,19 +2423,31 @@ pub(crate) fn compute_weakened_or_removed_floor_rules(
     prev_floor_cedar: &str,
     prev_schema: &PolicySchema,
     candidate_floor_cedar: &str,
-    _candidate_schema: &PolicySchema,
+    candidate_schema: &PolicySchema,
 ) -> Result<Vec<RuleId>, ProofError> {
     let prev_set = PolicySet::from_str_with_depth_limit(prev_floor_cedar, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
     let cand_set = PolicySet::from_str_with_depth_limit(candidate_floor_cedar, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
 
+    let prev_warnings = validator_warnings(prev_floor_cedar, prev_schema);
+    let cand_warnings = validator_warnings(candidate_floor_cedar, candidate_schema);
     let mut cand_rules: Vec<(&Policy, Value)> = Vec::new();
+    let mut warned_rules: Vec<(RuleId, Value)> = Vec::new();
     for cp in cand_set.policies() {
+        let raw_id = cp
+            .annotation("id")
+            .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
+        let rid = RuleId::parse(&qualify_id(&BundleOwner::Platform, raw_id))
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
         let json_ast = cp
             .to_json()
             .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
-        cand_rules.push((cp, json_ast));
+        if cand_warnings.contains_key(&rid) {
+            warned_rules.push((rid, json_ast));
+        } else {
+            cand_rules.push((cp, json_ast));
+        }
     }
 
     let mut exceptions = BTreeSet::new();
@@ -2436,12 +2462,75 @@ pub(crate) fn compute_weakened_or_removed_floor_rules(
             .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
         let covered = cand_rules.iter().any(|(cand_policy, cand_json)| {
             floor_rule_at_least_as_strong(cand_policy, cand_json, pp, &old_json, prev_schema)
-        });
+        }) || kept_as_it_was(
+            &rid,
+            &old_json,
+            &prev_warnings,
+            &warned_rules,
+            &cand_warnings,
+        );
         if !covered {
             exceptions.insert(rid);
         }
     }
     Ok(exceptions.into_iter().collect())
+}
+
+/// The validator's warnings about each rule of a floor, by rule. Cedar warns
+/// that a rule can never apply (`ImpossiblePolicy`, `InvalidActionApplication`),
+/// and a rule that never applies stops nothing, so a candidate rule with a
+/// warning must never count as covering a different rule of the previous
+/// floor: `forbid (principal is Tatarus::Tool, ...)` loads with a warning, and
+/// before this it passed Layer B in place of the forbid it replaced
+/// (CC-SWARM-005). A rule with any other warning is treated the same way,
+/// which can only make the proof stricter. The one thing such a rule may
+/// stand for is itself: see [`kept_as_it_was`].
+fn validator_warnings(
+    floor_cedar: &str,
+    schema: &PolicySchema,
+) -> BTreeMap<RuleId, BTreeSet<String>> {
+    let source = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: BundleVersion(2),
+        schema,
+        policies: floor_cedar,
+    };
+    let mut warnings: BTreeMap<RuleId, BTreeSet<String>> = BTreeMap::new();
+    for finding in lint(&BundleOwner::Platform, &source) {
+        if let (Some(PolicyRef::Rule(rule)), FindingKind::ValidationWarning(message)) =
+            (finding.policy, finding.kind)
+        {
+            warnings.entry(rule).or_default().insert(message);
+        }
+    }
+    warnings
+}
+
+/// Whether the candidate floor keeps the previous rule `old_id` exactly as it
+/// was, where that rule carries a validator warning on the candidate side.
+///
+/// A rule with a warning never covers another rule. Left at that, a floor
+/// that already held such a rule could not be published again unchanged: the
+/// rule would cover nothing, itself included, and the proof would report the
+/// untouched rule as weakened. So a previous rule counts as kept when the
+/// candidate has a rule with the same id and the same policy (its JSON form,
+/// annotations included), and the validator says the same about it under
+/// each side's schema. The last condition matters when the schema changes: a
+/// rule that applied before and can no longer apply is not the rule it was,
+/// although its text is the same.
+fn kept_as_it_was(
+    old_id: &RuleId,
+    old_json: &Value,
+    prev_warnings: &BTreeMap<RuleId, BTreeSet<String>>,
+    warned_rules: &[(RuleId, Value)],
+    cand_warnings: &BTreeMap<RuleId, BTreeSet<String>>,
+) -> bool {
+    warned_rules.iter().any(|(cand_id, cand_json)| {
+        cand_id == old_id
+            && cand_json == old_json
+            && prev_warnings.get(old_id).is_some()
+            && prev_warnings.get(old_id) == cand_warnings.get(cand_id)
+    })
 }
 
 fn filter_floor_cedar_excluding(
@@ -2591,17 +2680,20 @@ fn policy_subsumes(
     true
 }
 
+/// Whether `name` is `Tatarus::<basename>`, the one entity type that requests
+/// build for a principal (`Agent`) or for a resource (`Tool`).
+fn is_request_type(name: &cedar_policy::EntityTypeName, basename: &str) -> bool {
+    name.to_string() == format!("{CEDAR_NAMESPACE}::{basename}")
+}
+
+/// Every principal of a request is a `Tatarus::Agent`, so `principal is
+/// Tatarus::Agent` covers every principal and `principal is` any other type
+/// covers none: such a scope must never stand in for a broader one
+/// (CC-SWARM-005).
 fn principal_subsumes(broad: PrincipalConstraint, narrow: PrincipalConstraint) -> bool {
     match broad {
         PrincipalConstraint::Any => true,
-        PrincipalConstraint::Is(ref b_ty) => {
-            b_ty.to_string() == "Tatarus::Agent"
-                || matches!(
-                    narrow,
-                    PrincipalConstraint::Is(ref n_ty) | PrincipalConstraint::IsIn(ref n_ty, _)
-                        if n_ty == b_ty
-                )
-        }
+        PrincipalConstraint::Is(ref name) => is_request_type(name, "Agent"),
         PrincipalConstraint::In(ref b_uid) => matches!(
             narrow,
             PrincipalConstraint::Eq(ref n_uid)
@@ -2611,7 +2703,7 @@ fn principal_subsumes(broad: PrincipalConstraint, narrow: PrincipalConstraint) -
         ),
         PrincipalConstraint::IsIn(ref b_ty, ref b_uid) => {
             broad == narrow
-                || (b_ty.to_string() == "Tatarus::Agent"
+                || (is_request_type(b_ty, "Agent")
                     && matches!(
                         narrow,
                         PrincipalConstraint::Eq(ref n_uid) | PrincipalConstraint::In(ref n_uid)
@@ -2645,17 +2737,12 @@ fn action_subsumes(broad: &ActionConstraint, narrow: &ActionConstraint) -> bool 
     }
 }
 
+/// As [`principal_subsumes`], for the resource, which is always a
+/// `Tatarus::Tool`.
 fn resource_subsumes(broad: ResourceConstraint, narrow: ResourceConstraint) -> bool {
     match broad {
         ResourceConstraint::Any => true,
-        ResourceConstraint::Is(ref b_ty) => {
-            b_ty.to_string() == "Tatarus::Tool"
-                || matches!(
-                    narrow,
-                    ResourceConstraint::Is(ref n_ty) | ResourceConstraint::IsIn(ref n_ty, _)
-                        if n_ty == b_ty
-                )
-        }
+        ResourceConstraint::Is(ref name) => is_request_type(name, "Tool"),
         ResourceConstraint::In(ref b_uid) => matches!(
             narrow,
             ResourceConstraint::Eq(ref n_uid)

@@ -148,5 +148,40 @@ class RuleR(unittest.TestCase):
             canonicalize(over_4097)
 
 
+
+class UnicodeEscapes(unittest.TestCase):
+    """A \\u escape is a backslash, `u` and exactly four ASCII hex digits (CC-SWARM-046)."""
+
+    def test_four_ascii_hex_digits_are_read(self):
+        self.assertEqual(canonicalize('["\\u0041"]'), b'["A"]')
+        self.assertEqual(canonicalize('["\\u00e9"]'), '["\u00e9"]'.encode("utf-8"))
+        self.assertEqual(canonicalize('["\\u00E9"]'), '["\u00e9"]'.encode("utf-8"))
+
+    def test_anything_else_after_u_is_refused(self):
+        for escape in [
+            "+041",
+            " 041",
+            "0_41",
+            "-041",
+            "\u0660\u0660\u0664\u0661",
+            "\uff10\uff10\uff14\uff11",
+            "004",
+            "00g1",
+            "0x41",
+        ]:
+            document = '["\\u' + escape + '"]'
+            with self.subTest(escape=escape), self.assertRaises(CanonError):
+                canonicalize(document)
+
+    def test_a_malformed_escape_cannot_alias_an_object_key(self):
+        with self.assertRaises(CanonError):
+            canonicalize('{"\\u+041":1,"B":2}')
+
+    def test_a_malformed_low_surrogate_is_not_taken_for_one(self):
+        for low in ["+c00", " c00", "dc_0"]:
+            with self.subTest(low=low), self.assertRaises(CanonError):
+                canonicalize('["\\ud83d\\u' + low + '"]')
+
+
 if __name__ == "__main__":
     unittest.main()

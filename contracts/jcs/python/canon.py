@@ -115,16 +115,22 @@ def _reject_lone_surrogates(text: str) -> None:
         i += 6
 
 
-_ASCII_HEX = frozenset("0123456789abcdefABCDEF")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 def _hex4(text: str, at: int) -> int | None:
-    if at + 4 > len(text):
+    """The value of the four hex digits of a \\u escape at `at`, or None.
+
+    Only the ASCII hex digits count. `int(..., 16)` alone would also take a
+    sign, white space, an underscore and the digits of other scripts, so
+    `\\u+041`, `\\u 041`, `\\u0_41` and Arabic-Indic digits read as `A`, and
+    `\\u-041` gave a negative code point that `chr` raised on (CC-SWARM-046).
+    RFC 8259 section 7 allows exactly four HEXDIG.
+    """
+    digits = text[at : at + 4]
+    if len(digits) != 4 or not all(char in _HEX_DIGITS for char in digits):
         return None
-    chunk = text[at : at + 4]
-    if not all(char in _ASCII_HEX for char in chunk):
-        return None
-    return int(chunk, 16)
+    return int(digits, 16)
 
 
 def _is_ascii_digit(char: str) -> bool:
