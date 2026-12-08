@@ -1239,19 +1239,27 @@ fn is_known_card_iin_and_len(digits: &[u8]) -> bool {
     false
 }
 
-/// Consumes a valid intra-card separator run (`' '`, `'\t'`, `'  '`, `' - '`,
-/// `'-'`, `'.'`, `'/'`) at `bytes[idx..]` iff immediately followed by an ASCII
-/// digit, returning `(next_digit_idx, primary_sep_byte)`.
+/// Consumes a valid intra-card separator run (spaces, tabs, `CR`/`LF` line
+/// breaks, and at most one punctuation byte from `-`, `.`, `/`, `,`, `:`, `_`,
+/// `|`, up to four bytes in total) at `bytes[idx..]` iff immediately followed by
+/// an ASCII digit, returning `(next_digit_idx, primary_sep_byte)`. The primary
+/// byte is the punctuation byte when present, else `b'\n'` when the run holds a
+/// line break, else `b' '`.
 fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
     let mut k = idx;
     let mut punct: Option<u8> = None;
+    let mut line_break = false;
     let mut count = 0usize;
-    while k < bytes.len() && count < 3 {
+    while k < bytes.len() && count < 4 {
         let b = bytes.get(k).copied().unwrap_or(0);
         if matches!(b, b' ' | b'\t') {
             k = k.saturating_add(1);
             count = count.saturating_add(1);
-        } else if matches!(b, b'-' | b'.' | b'/') && punct.is_none() {
+        } else if matches!(b, b'\r' | b'\n') {
+            line_break = true;
+            k = k.saturating_add(1);
+            count = count.saturating_add(1);
+        } else if matches!(b, b'-' | b'.' | b'/' | b',' | b':' | b'_' | b'|') && punct.is_none() {
             punct = Some(b);
             k = k.saturating_add(1);
             count = count.saturating_add(1);
@@ -1260,10 +1268,17 @@ fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
         }
     }
     if count > 0 && bytes.get(k).is_some_and(u8::is_ascii_digit) {
-        Some((k, punct.unwrap_or(b' ')))
+        Some((k, punct.unwrap_or(if line_break { b'\n' } else { b' ' })))
     } else {
         None
     }
+}
+
+/// Separators that commonly split unrelated numbers (line breaks, CSV/log
+/// delimiters). A number bridged by one of these is only a card when it carries
+/// a known IIN and length, so ID lists and delimited numeric fields stay clean.
+const fn is_weak_card_separator(sep_kind: u8) -> bool {
+    matches!(sep_kind, b'\n' | b',' | b':' | b'_' | b'|')
 }
 
 /// Linear-time local PII detector (Luhn payment cards, ISO 13616 MOD-97 IBANs,
@@ -1276,7 +1291,7 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
 
     // 1. Luhn-verified payment card sequences (13 to 19 digits, supporting
-    //    space/tab/hyphen/dot/slash group separators, suffixed tokens, and
+    //    space/tab/line-break/punctuation group separators, suffixed tokens, and
     //    contiguous digit runs containing an IIN-valid Luhn PAN).
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -1299,6 +1314,7 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
             let mut j = i;
             let mut last_digit_end = i;
             let mut first_sep: Option<u8> = None;
+            let mut weak_inside = false;
             let mut best_prefix_match: Option<usize> = None;
 
             while j < bytes.len() && digits.len() <= 20 {
@@ -1317,11 +1333,16 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
                     // a valid payment-card IIN+length so non-card 20-digit tracking IDs never match.
                     if (13..=19).contains(&digits.len())
                         && luhn_valid(&digits)
-                        && ((left_non_alnum && (sep_kind == b' ' || sep_switched))
+                        && ((left_non_alnum
+                            && !weak_inside
+                            && (sep_kind == b' '
+                                || sep_switched
+                                || is_weak_card_separator(sep_kind)))
                             || is_known_card_iin_and_len(&digits))
                     {
                         best_prefix_match = Some(last_digit_end);
                     }
+                    weak_inside |= is_weak_card_separator(sep_kind);
                     j = next_digit;
                 } else {
                     break;
@@ -1343,7 +1364,7 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
             if right_non_alnum
                 && (13..=19).contains(&digits.len())
                 && luhn_valid(&digits)
-                && (left_non_alnum || is_known_card_iin_and_len(&digits))
+                && ((left_non_alnum && !weak_inside) || is_known_card_iin_and_len(&digits))
             {
                 hits.push(("local:pii-payment-card-luhn", (start, last_digit_end)));
                 i = last_digit_end.max(i.saturating_add(1));
@@ -2093,5 +2114,60 @@ mod tests {
         assert!(id_of(&format!("{jwt}...")).contains(&"local:secret-jwt"));
         // A fourth segment makes the whole run a non-JWT, as before.
         assert!(!id_of(&format!("{jwt}.extra")).contains(&"local:secret-jwt"));
+    }
+
+    #[test]
+    fn luhn_detector_bridges_newline_and_punctuation_separators_between_groups() {
+        for sample in [
+            "4111 1111\n1111 1111",
+            "4111 1111\r\n1111 1111",
+            "4111111\n11111111\n1",
+            "4111\n1111\n1111\n1111",
+            "4111,1111,1111,1111",
+            "4111, 1111, 1111, 1111",
+            "4111:1111:1111:1111",
+            "4111_1111_1111_1111",
+            "4111|1111|1111|1111",
+            "card\n4111111111111111",
+            "4111111111111111\n2026",
+            "1234 5678 9012 3452,2026",
+        ] {
+            let hits = detect_pii(sample);
+            assert!(
+                hits.iter()
+                    .any(|(id, _)| *id == "local:pii-payment-card-luhn"),
+                "missed Luhn card in {sample:?}"
+            );
+        }
+
+        for sample in [
+            // Luhn-invalid groups on separate lines.
+            "4111 1111\n1111 1112",
+            "4111,1111,1111,1112",
+            // Luhn-valid but no known card IIN: only a punctuation/space-separated
+            // number is accepted on a bare left boundary, never a line-split one.
+            "1234 5678\n9012 3452",
+            "1234,5678,9012,3452",
+            "1234_5678_9012_3452",
+            // Numeric ID lists on separate lines stay clean.
+            "12345\n67890\n12345\n67890",
+        ] {
+            assert!(
+                !detect_pii(sample)
+                    .iter()
+                    .any(|(id, _)| *id == "local:pii-payment-card-luhn"),
+                "false positive on {sample:?}"
+            );
+        }
+
+        // Adversarial newline-separated digit flood remains linear time.
+        let flood = "1\n".repeat(25_000);
+        let start = std::time::Instant::now();
+        assert!(
+            !detect_pii(&flood)
+                .iter()
+                .any(|(id, _)| *id == "local:pii-payment-card-luhn")
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }
