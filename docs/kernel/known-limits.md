@@ -62,7 +62,6 @@ development CA signs any pod UID, so the cap is not a security control there.
 
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |
-| W1 | Low | `reconcile` reports nothing for contradictory outcomes, and accepts a "resolution" outcome when nothing was unknown. | None. | Add the two findings. |
 | W2 | Low | `call_deadline` on an intent is unbounded. `NodeSigner::sign` does not apply the 60 s skew check that the replica applies, and a writer whose clock is more than 60 s off is refused with the same reason as a malformed request. | Keep node clocks synchronised. | Bound the deadline; add a distinct reason. |
 | W3 | Low | Whether a Mint is high-impact depends on the `approval_h` field the writer sets. | The Token Service must set it. | Derive it from the token. |
 | W4 | Low | There is no revocation lookup for a node chain on the write path. | None. | Check the revocation set in `verify_with_chain`. |
@@ -71,6 +70,10 @@ development CA signs any pod UID, so the cap is not a security control there.
 | W7 | Info | The in-memory index grows with every record and is rebuilt by a full scan at open. There is no compaction, retention, snapshot catch-up or anti-entropy between replicas. A poisoned replica recovers only by being reopened. | Size disks and restarts for it. | Design retention and catch-up. |
 | W8 | Info | A torn tail truncated at open can drop acknowledged records when the damage is mid-file on the last segment. With `Replication::single` that risk is accepted. The directory lock is advisory and may not be honoured on network file systems. | Use a quorum; use local disks. | None in this release. |
 | W9 | Info | There is no multi-replica reader that merges all replicas for `reconcile`. Callers page through `MtlsTransport::read_page`. | None. | Add the union reader. |
+| W10 | Low | The writers' grants (`WalAccess`) have no dates. A reader judges every record, however old, by the grants it is given today: remove or rename a workload's grant and its past records are reported as written without a grant; add one and old records from that workload are kept. | Keep every workload that ever wrote in the reader's grants, and treat a change of grants as a change to how history reads. | Grants with a validity interval, read against the statement's time. |
+| W11 | Low | Resolutions are not ordered in time. A re-send, a status call or a person's decision dated before the `unknown` it resolves counts, and a person's decision written while the call is still in flight closes its intent. A person's decision names no person and no evidence. | Review the resolver's decisions against its own audit trail. | Require a resolution to be later than the outcome it resolves, and name who decided. |
+| W12 | Low | Where a node audit certificate names no pod, the key is the instance, so a renewed key is another writer. The outcome of a call that is open across the renewal is signed by the old key while that key is in force. Once it has expired the outcome cannot be recorded, and reconciliation reports the intent. | Certify node audit keys for their pod. Where that is not possible, renew a key at least one call window (at most one hour) before it expires. | A renewal certificate that names the key it replaces. |
+| W13 | Low | `VerifiedRecord`, `Attested` and `Durable` prove what their caller's configuration proved. A reader is given its trust roots, verification time and grants by its caller, a client its transport, and `WalStore::append` applies no grant: the replica server does, before it calls the store. The types stop code from skipping a check, and do not stop a caller that builds roots, grants or a transport of its own. | Build roots, grants and transport once, from the deployment's configuration, and write to a store only through the replica server. | Hold the grants in the store. |
 
 ## tatarus-registry
 
@@ -124,6 +127,12 @@ Gates 1 and 2 for a user's token at the edge (ADR 0025).
 | E5 | Low | A hold covers the user and the client as well as the session (ADR 0025, R3). Once one session of a user with one client uses DPoP, the user's other sessions with that client cannot use bearer tokens until the hold lapses, even on another device. | Have every instance of a client use DPoP. | None needed: it fails toward DPoP. |
 | E6 | Low | A key rotation at an identity provider needs a configuration change first; until it is made, tokens under the new `kid` are refused with `401`. | Pin the next key before the provider switches to it. | Signed key updates through the trust bundle, as for other pinned keys. |
 | E7 | Info | The gate returns the verified subject, client, session and expiry; while `tatarus-token-service` and `tatarus-pep` are merged on `main` as libraries, wiring `Gate::admit` into the networked edge proxy ahead of the Token Service exchange remains deployment integration. | None. | Wire `Gate::admit` into the deployed enforcement point's request path ahead of the exchange. |
+
+## controller/pkg/rollout (dormant)
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| D-ROLL-1 | Medium | DORMANT (2026-12-07, M-140-1): the rollout Controller has no production caller — no Go file imports `controller/pkg/rollout`, and `controller/pkg/reconcile` runs its own unrelated policy-version rollout. RMP-002 is scaffolding, not a live control. | Do not rely on it as an enforcement control until it is wired into an enforcement path. | Wire `NewController` into the enforcement path. (M-140-2 fixed 2026-12-07: the audit window is now measured on the Controller's own monotonic clock, not caller-supplied wall clock.) |
 
 ## The workspace as a whole
 
