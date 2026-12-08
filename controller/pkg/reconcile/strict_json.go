@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	strictJSONMaxDepth = 8
-	strictJSONMaxNodes = 100_000
+	strictEnvelopeMaxDepth = 8
+	strictEnvelopeMaxNodes = 1024
+	strictPayloadMaxDepth  = 64
+	strictPayloadMaxNodes  = 1_000_000
 )
 
 type strictJSONNumber string
@@ -26,7 +28,7 @@ type strictJSONParser struct {
 }
 
 func parseStrictDSSEEnvelope(raw []byte) (registryDSSEEnvelope, error) {
-	val, err := parseStrictJSON(raw, maxRegistryEnvelopeBytes, strictJSONMaxDepth)
+	val, err := parseStrictJSON(raw, maxRegistryEnvelopeBytes, strictEnvelopeMaxDepth, strictEnvelopeMaxNodes)
 	if err != nil {
 		return registryDSSEEnvelope{}, fmt.Errorf("%w: %v", ErrInvalidSnapshotSignature, err)
 	}
@@ -89,8 +91,73 @@ func parseStrictDSSEEnvelope(raw []byte) (registryDSSEEnvelope, error) {
 	}, nil
 }
 
+func parseStrictUint64(v any, allowZero bool) (uint64, bool) {
+	num, ok := v.(strictJSONNumber)
+	if !ok {
+		return 0, false
+	}
+	lexeme := string(num)
+	if lexeme == "" || strings.ContainsAny(lexeme, "-.eE") {
+		return 0, false
+	}
+	parsed, err := strconv.ParseUint(lexeme, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	if !allowZero && parsed == 0 {
+		return 0, false
+	}
+	return parsed, true
+}
+
+func parseStrictObjectArray(v any, field string) ([]map[string]any, error) {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s must be an array", ErrInvalidSnapshotSignature, field)
+	}
+	out := make([]map[string]any, 0, len(arr))
+	for _, elem := range arr {
+		entry, ok := elem.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s entry must be an object", ErrInvalidSnapshotSignature, field)
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+func extractNamedBackends(entries []map[string]any, field string, seen map[string]bool, backends *[]string, namespaces map[string]string) error {
+	for _, entry := range entries {
+		nameRaw, ok := entry["name"]
+		if !ok {
+			return fmt.Errorf("%w: %s entry missing name", ErrInvalidSnapshotSignature, field)
+		}
+		name, ok := nameRaw.(string)
+		if !ok || !isSafeLabel(name) {
+			return fmt.Errorf("%w: %s entry has invalid name", ErrInvalidSnapshotSignature, field)
+		}
+		nsRaw, ok := entry["namespace"]
+		if !ok {
+			return fmt.Errorf("%w: %s entry %q missing namespace", ErrInvalidSnapshotSignature, field, name)
+		}
+		ns, ok := nsRaw.(string)
+		if !ok || !isSafeLabel(ns) {
+			return fmt.Errorf("%w: %s entry %q has invalid namespace", ErrInvalidSnapshotSignature, field, name)
+		}
+		if seen[name] {
+			return fmt.Errorf("%w: duplicate backend name %q in %s", ErrInvalidSnapshotSignature, name, field)
+		}
+		seen[name] = true
+		*backends = append(*backends, name)
+		namespaces[name] = ns
+	}
+	return nil
+}
+
+// parseStrictRegistryPayload validates the canonical Rust RegistryFile v1 schema
+// (`crates/tatarus-registry/src/file.rs`) under deny_unknown_fields.
 func parseStrictRegistryPayload(raw []byte) (signedRegistryPayload, error) {
-	val, err := parseStrictJSON(raw, maxRegistryEnvelopeBytes, strictJSONMaxDepth)
+	val, err := parseStrictJSON(raw, maxRegistryPayloadBytes, strictPayloadMaxDepth, strictPayloadMaxNodes)
 	if err != nil {
 		return signedRegistryPayload{}, fmt.Errorf("%w: %v", ErrInvalidSnapshotSignature, err)
 	}
@@ -99,74 +166,88 @@ func parseStrictRegistryPayload(raw []byte) (signedRegistryPayload, error) {
 		return signedRegistryPayload{}, fmt.Errorf("%w: signed payload must be a JSON object", ErrInvalidSnapshotSignature)
 	}
 
+	requiredKeys := []string{
+		"schema",
+		"version",
+		"trust_domain",
+		"generated_at",
+		"agents",
+		"edges",
+		"backends",
+		"routes",
+		"approvers",
+		"groups",
+		"rotas",
+	}
+	for _, req := range requiredKeys {
+		if _, ok := obj[req]; !ok {
+			return signedRegistryPayload{}, fmt.Errorf("%w: signed registry payload missing required field %q", ErrInvalidSnapshotSignature, req)
+		}
+	}
+
 	var out signedRegistryPayload
-	hasVersion := false
+	var backendEntries []map[string]any
+	var remoteEntries []map[string]any
+
 	for k, v := range obj {
 		switch k {
+		case "schema":
+			s, ok := v.(string)
+			if !ok || s != RegistryFileSchema {
+				return signedRegistryPayload{}, fmt.Errorf("%w: unexpected registry schema %q", ErrInvalidSnapshotSignature, s)
+			}
+			out.Schema = s
 		case "version":
-			num, ok := v.(strictJSONNumber)
+			parsedVer, ok := parseStrictUint64(v, false)
 			if !ok {
-				return signedRegistryPayload{}, fmt.Errorf("%w: version must be an unsigned integer", ErrInvalidSnapshotSignature)
-			}
-			lexeme := string(num)
-			if lexeme == "" || strings.ContainsAny(lexeme, "-.eE") {
-				return signedRegistryPayload{}, fmt.Errorf("%w: version must be a positive integer", ErrInvalidSnapshotSignature)
-			}
-			parsedVer, err := strconv.ParseUint(lexeme, 10, 64)
-			if err != nil || parsedVer == 0 {
-				return signedRegistryPayload{}, fmt.Errorf("%w: invalid version integer", ErrInvalidSnapshotSignature)
+				return signedRegistryPayload{}, fmt.Errorf("%w: version must be a positive unsigned integer", ErrInvalidSnapshotSignature)
 			}
 			out.Version = parsedVer
-			hasVersion = true
-		case "parent_digest":
+		case "trust_domain":
 			s, ok := v.(string)
-			if !ok {
-				return signedRegistryPayload{}, fmt.Errorf("%w: parent_digest must be a string", ErrInvalidSnapshotSignature)
+			if !ok || s == "" {
+				return signedRegistryPayload{}, fmt.Errorf("%w: trust_domain must be a non-empty string", ErrInvalidSnapshotSignature)
 			}
-			out.ParentDigest = s
+			out.TrustDomain = s
+		case "generated_at":
+			parsedTS, ok := parseStrictUint64(v, true)
+			if !ok {
+				return signedRegistryPayload{}, fmt.Errorf("%w: generated_at must be an unsigned integer", ErrInvalidSnapshotSignature)
+			}
+			out.GeneratedAt = parsedTS
+		case "agents", "edges", "routes", "approvers", "groups", "rotas":
+			if _, err := parseStrictObjectArray(v, k); err != nil {
+				return signedRegistryPayload{}, err
+			}
 		case "backends":
-			if v == nil {
-				out.Backends = nil
-				continue
+			entries, err := parseStrictObjectArray(v, "backends")
+			if err != nil {
+				return signedRegistryPayload{}, err
 			}
-			arr, ok := v.([]any)
-			if !ok {
-				return signedRegistryPayload{}, fmt.Errorf("%w: backends must be an array", ErrInvalidSnapshotSignature)
+			backendEntries = entries
+		case "remote_saas_mcp":
+			entries, err := parseStrictObjectArray(v, "remote_saas_mcp")
+			if err != nil {
+				return signedRegistryPayload{}, err
 			}
-			backends := make([]string, 0, len(arr))
-			for _, elem := range arr {
-				s, ok := elem.(string)
-				if !ok {
-					return signedRegistryPayload{}, fmt.Errorf("%w: backend element must be a string", ErrInvalidSnapshotSignature)
-				}
-				backends = append(backends, s)
-			}
-			out.Backends = backends
-		case "backend_namespaces":
-			if v == nil {
-				out.BackendNamespaces = nil
-				continue
-			}
-			nsObj, ok := v.(map[string]any)
-			if !ok {
-				return signedRegistryPayload{}, fmt.Errorf("%w: backend_namespaces must be an object", ErrInvalidSnapshotSignature)
-			}
-			nsMap := make(map[string]string, len(nsObj))
-			for bk, nsVal := range nsObj {
-				nsStr, ok := nsVal.(string)
-				if !ok {
-					return signedRegistryPayload{}, fmt.Errorf("%w: backend_namespaces value must be a string", ErrInvalidSnapshotSignature)
-				}
-				nsMap[bk] = nsStr
-			}
-			out.BackendNamespaces = nsMap
+			remoteEntries = entries
 		default:
 			return signedRegistryPayload{}, fmt.Errorf("%w: unknown field %q in signed registry payload", ErrInvalidSnapshotSignature, k)
 		}
 	}
-	if !hasVersion {
-		return signedRegistryPayload{}, fmt.Errorf("%w: signed registry payload missing version", ErrInvalidSnapshotSignature)
+
+	totalBackends := len(backendEntries) + len(remoteEntries)
+	seen := make(map[string]bool, totalBackends)
+	backends := make([]string, 0, totalBackends)
+	namespaces := make(map[string]string, totalBackends)
+	if err := extractNamedBackends(backendEntries, "backends", seen, &backends, namespaces); err != nil {
+		return signedRegistryPayload{}, err
 	}
+	if err := extractNamedBackends(remoteEntries, "remote_saas_mcp", seen, &backends, namespaces); err != nil {
+		return signedRegistryPayload{}, err
+	}
+	out.Backends = backends
+	out.BackendNamespaces = namespaces
 	return out, nil
 }
 
@@ -185,7 +266,7 @@ func isCanonicalSHA256Hex(s string) bool {
 	return true
 }
 
-func parseStrictJSON(raw []byte, maxBytes, maxDepth int) (any, error) {
+func parseStrictJSON(raw []byte, maxBytes, maxDepth, maxNodes int) (any, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("empty json")
 	}
@@ -201,7 +282,7 @@ func parseStrictJSON(raw []byte, maxBytes, maxDepth int) (any, error) {
 	p := strictJSONParser{
 		data:     raw,
 		maxDepth: maxDepth,
-		maxNodes: strictJSONMaxNodes,
+		maxNodes: maxNodes,
 	}
 	p.skipWS()
 	val, err := p.readValue(0)

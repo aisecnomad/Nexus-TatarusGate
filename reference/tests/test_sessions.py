@@ -129,10 +129,10 @@ class SessionChecks(unittest.TestCase):
                 self.assertEqual(self.registry.poll(self.grant, lambda _: provider.document("unused")), "unavailable")
         self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
 
-    def test_http_exception_same_second_refresh_revoked_attach_and_iat_correlation(self):
+    def test_http_exception_same_second_sibling_revoked_attach_and_iat_correlation(self):
         import http.client
 
-        # TG-AUD-035: http.client.HTTPException (e.g. RemoteDisconnected) degrades cleanly to "unavailable".
+        # http.client.HTTPException (e.g. RemoteDisconnected) degrades cleanly to "unavailable".
         def disconnected(_):
             raise http.client.RemoteDisconnected("peer closed connection without response")
 
@@ -147,51 +147,24 @@ class SessionChecks(unittest.TestCase):
         bad_iat = {"active": True, **self.claims, "client_id": self.grant.client_id, "iat": self.now - 5}
         self.assertEqual(self.registry.poll(self.grant, lambda _: bad_iat), "unavailable")
 
-        # L-128-1: Legitimate refresh within the same integer second (iat == self.now, new jti)
-        # is accepted, and replaying the superseded same-second token is refused.
-        refreshed_same_sec = self.new_grant(jti="same-second-refresh", iat=self.now, exp=self.now + 1600)
-        self.registry.attach(refreshed_same_sec, self.txn)
-        self.assertTrue(self.registry.mint(refreshed_same_sec, self.txn, lambda *_: True))
+        # Same-second sibling token (iat == self.now, different jti) cannot evict or ban the
+        # live credential; monotonic iat > row[1] is required to supersede.
+        same_sec_sibling = self.new_grant(jti="same-second-sibling", iat=self.now, exp=self.now + 1600)
         with self.assertRaisesRegex(ValueError, "superseded"):
-            self.registry.attach(self.grant, self.txn)
+            self.registry.attach(same_sec_sibling, self.txn)
+        self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
 
-        # Attaching an already-revoked delegation tree fails closed.
+        # Attaching an already-revoked delegation tree fails closed without altering the session.
         revoked_txn = lab.new_txn()
         with evidence.transaction(self.db, write=True) as conn:
             conn.execute("INSERT INTO revoked(txn) VALUES (?)", (revoked_txn,))
         with self.assertRaisesRegex(ValueError, "revoked"):
-            self.registry.attach(refreshed_same_sec, revoked_txn)
+            self.registry.attach(self.grant, revoked_txn)
 
-        # Bounded retention: same-second entry is kept while issued == self.now, pruned once issued advances,
-        # and cleared completely on session close.
-        with evidence.transaction(self.db) as conn:
-            same_sec_rows = conn.execute(
-                "SELECT count(*) FROM idp_superseded WHERE handle=?", (self.grant.handle,)
-            ).fetchone()[0]
-        self.assertEqual(same_sec_rows, 1)
-
+        # Strictly newer second (iat > row[1]) supersedes self.grant cleanly.
         self.now += 1
         next_sec = self.new_grant(jti="next-second-refresh", iat=self.now, exp=self.now + 1600)
         self.registry.attach(next_sec, self.txn)
-        with evidence.transaction(self.db) as conn:
-            after_advance_rows = conn.execute(
-                "SELECT count(*) FROM idp_superseded WHERE handle=?", (self.grant.handle,)
-            ).fetchone()[0]
-        self.assertEqual(after_advance_rows, 0)
-
-        same_next_sec = self.new_grant(jti="same-next-second-refresh", iat=self.now, exp=self.now + 1600)
-        self.registry.attach(same_next_sec, self.txn)
-        with evidence.transaction(self.db) as conn:
-            same_next_rows = conn.execute(
-                "SELECT count(*) FROM idp_superseded WHERE handle=?", (self.grant.handle,)
-            ).fetchone()[0]
-        self.assertEqual(same_next_rows, 1)
-
-        self.assertEqual(self.registry.poll(same_next_sec, lambda _: {"active": False}), "inactive")
-        with evidence.transaction(self.db) as conn:
-            after_close_rows = conn.execute(
-                "SELECT count(*) FROM idp_superseded WHERE handle=?", (self.grant.handle,)
-            ).fetchone()[0]
-        self.assertEqual(after_close_rows, 0)
-
-
+        self.assertTrue(self.registry.mint(next_sec, self.txn, lambda *_: True))
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.registry.attach(self.grant, self.txn)

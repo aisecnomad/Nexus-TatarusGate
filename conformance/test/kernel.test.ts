@@ -654,6 +654,24 @@ test("decide refuses top-level and deep lone surrogates without crashing receipt
   assert.equal(depthRes.decision, "deny");
   assert.equal(depthRes.reason, "malformed");
   assert.equal(depthRes.http, 400);
+
+  // 6. Distinct ill-formed surrogates (\uD800, \uDC00) and U+FFFD must seal distinct receipt hashes,
+  //    and non-string receipt fields must not throw TypeError at Gate 1 or Gate 4.
+  const low = String.fromCharCode(0xdc00);
+  const rHigh = decide(base({ authenticated: false, sub: `usr_${lone}` }));
+  const rLow = decide(base({ authenticated: false, sub: `usr_${low}` }));
+  const rRepl = decide(base({ authenticated: false, sub: "usr_\uFFFD" }));
+  assert.notEqual(rHigh.receipt.hash, rLow.receipt.hash);
+  assert.notEqual(rHigh.receipt.hash, rRepl.receipt.hash);
+  assert.notEqual(rLow.receipt.hash, rRepl.receipt.hash);
+
+  const nonStringGate1 = decide(base({ authenticated: false, sub: 123 as never }));
+  assert.equal(nonStringGate1.decision, "deny");
+  assert.equal(nonStringGate1.reason, "unauthenticated");
+  assert.equal(nonStringGate1.http, 401);
+
+  const nonStringGate4 = decide(base({ sub: 123 as never }));
+  assert.equal(nonStringGate4.decision, "deny");
+  assert.equal(nonStringGate4.reason, "malformed");
+  assert.equal(nonStringGate4.http, 400);
 });
-
-

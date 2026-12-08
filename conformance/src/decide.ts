@@ -240,8 +240,24 @@ function actorChainsEqual(
   return true;
 }
 
-function safeReceiptString(value: string): string {
-  return value.isWellFormed() ? value : value.toWellFormed();
+function safeReceiptString(value: unknown): string {
+  if (typeof value !== "string") {
+    return "[non-string]";
+  }
+  if (value.isWellFormed()) {
+    return value;
+  }
+  let hex = "";
+  for (let i = 0; i < value.length; i++) {
+    hex += value.charCodeAt(i).toString(16).padStart(4, "0");
+  }
+  return `[ill-formed-utf16:${hex}]`;
+}
+
+function hasMalformedReceiptFields(call: Call): boolean {
+  const fields: unknown[] = [call.traceId, call.txn, call.sub, call.actor, call.tool];
+  if (call.prevHash !== undefined) fields.push(call.prevHash);
+  return fields.some((v) => typeof v !== "string");
 }
 
 function criticalInspection(call: Call): boolean {
@@ -351,7 +367,7 @@ export function decide(call: Call): Decision {
   if (call.bytes > call.limit) {
     return finish(4, "stop", "too_large", "The body is over the route limit.", "deny", 413);
   }
-  if (call.duplicateKeys || !call.headerAgrees || hasLoneSurrogate(call)) {
+  if (call.duplicateKeys || !call.headerAgrees || hasLoneSurrogate(call) || hasMalformedReceiptFields(call)) {
     return finish(4, "stop", "malformed", "Duplicate keys, lone surrogates, or a header that disagrees with the body.", "deny", 400);
   }
   if (!call.schemaOk) {

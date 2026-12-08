@@ -21,11 +21,16 @@ const (
 	// MinRegistryReviewers is the mandatory two-person quorum on signed Registry
 	// snapshots verified upstream before control-plane reconciliation (RMP-051).
 	MinRegistryReviewers = 2
-	// RegistryBundlePayloadType is the expected DSSE payloadType for signed Registry snapshots (F102-1).
-	RegistryBundlePayloadType = "application/vnd.tatarus.registry+json"
-	maxRegistryEnvelopeBytes  = 2 << 20
-	maxRegistrySignatures     = 16
-	bpsScale                  = 10000
+	// RegistryBundlePayloadType is the expected DSSE payloadType for signed Registry
+	// files (`crates/tatarus-trust/src/payload_type.rs`: REGISTRY).
+	RegistryBundlePayloadType = "application/vnd.tatarusgate.registry.v1+json"
+	// RegistryFileSchema is the expected `schema` member of a canonical RegistryFile
+	// (`crates/tatarus-registry/src/file.rs`: SCHEMA).
+	RegistryFileSchema       = "tatarusgate/registry/v1"
+	maxRegistryPayloadBytes  = 8 << 20
+	maxRegistryEnvelopeBytes = 12 << 20
+	maxRegistrySignatures    = 16
+	bpsScale                 = 10000
 )
 
 var (
@@ -61,10 +66,18 @@ const (
 )
 
 // RegistryReviewerKey pins one trusted Ed25519 reviewer key for verifying DSSE
-// Registry snapshots in-process (F102-1).
+// Registry snapshots in-process (F102-1). PersonID identifies the human reviewer
+// holding the key so two keys of one person cannot satisfy the 2-reviewer quorum;
+// if empty, KeyID is used as the person identifier.
 type RegistryReviewerKey struct {
 	KeyID     string
+	PersonID  string
 	PublicKey ed25519.PublicKey
+}
+
+type trustedReviewer struct {
+	personID  string
+	publicKey ed25519.PublicKey
 }
 
 // RegistrySnapshot represents a verified Registry state handed to the Go
@@ -79,11 +92,25 @@ type RegistrySnapshot struct {
 	DSSEEnvelopeJSON      []byte
 }
 
+// RegistryCheckpoint captures the reconciler's in-process Registry version,
+// digest chain, active/quarantined backends, and backend-namespace ownership so
+// an external durable store can restore continuity across process restarts.
+type RegistryCheckpoint struct {
+	Version           uint64
+	DigestHex         string
+	PrevDigestHex     string
+	Backends          []string
+	BackendNamespaces map[string]string
+	Quarantined       []string
+}
+
 type signedRegistryPayload struct {
-	Version           uint64            `json:"version"`
-	ParentDigest      string            `json:"parent_digest,omitempty"`
-	Backends          []string          `json:"backends"`
-	BackendNamespaces map[string]string `json:"backend_namespaces,omitempty"`
+	Schema            string
+	Version           uint64
+	TrustDomain       string
+	GeneratedAt       uint64
+	Backends          []string
+	BackendNamespaces map[string]string
 }
 
 type registryDSSEEnvelope struct {
@@ -198,6 +225,10 @@ type XdsClusterSnapshot struct {
 
 // ControlPlaneReconciler is a thread-safe, stdlib-only Kubernetes/Gateway API
 // reconciler for Nexus TatarusGate (ADR-M001, RMP-051).
+//
+// Quarantine, version/digest chain, and rejected policy version sets are held
+// in process memory; callers requiring continuity across restarts should persist
+// ExportRegistryCheckpoint() and restore it with RestoreRegistryCheckpoint().
 type ControlPlaneReconciler struct {
 	mu sync.RWMutex
 
@@ -205,7 +236,7 @@ type ControlPlaneReconciler struct {
 	registryDigest         string
 	prevRegistryDigest     string
 	requireSignedSnapshots bool
-	trustedReviewers       map[string]ed25519.PublicKey
+	trustedReviewers       map[string]trustedReviewer
 
 	backends    map[string]BackendStatus
 	quarantined map[string]bool
@@ -220,6 +251,7 @@ type ControlPlaneReconciler struct {
 	rollout              RolloutStatus
 	thresholds           CanaryThresholds
 	rolloutWindow        time.Duration
+	clock                func() time.Time
 	highestPolicyVersion uint64
 	rejectedVersions     map[uint64]bool
 	registeredEngines    map[string]bool
@@ -227,8 +259,17 @@ type ControlPlaneReconciler struct {
 }
 
 // NewControlPlaneReconciler creates an initialized reconciler with no active
-// backends or routes (fail-closed empty state).
+// backends or routes (fail-closed empty state) using time.Now as its clock.
 func NewControlPlaneReconciler(rolloutWindow time.Duration) *ControlPlaneReconciler {
+	return NewControlPlaneReconcilerWithClock(rolloutWindow, time.Now)
+}
+
+// NewControlPlaneReconcilerWithClock creates a reconciler with an explicit
+// clock for deterministic testing; a nil clock defaults to time.Now.
+func NewControlPlaneReconcilerWithClock(rolloutWindow time.Duration, clock func() time.Time) *ControlPlaneReconciler {
+	if clock == nil {
+		clock = time.Now
+	}
 	return &ControlPlaneReconciler{
 		backends:                 make(map[string]BackendStatus),
 		quarantined:              make(map[string]bool),
@@ -237,6 +278,7 @@ func NewControlPlaneReconciler(rolloutWindow time.Duration) *ControlPlaneReconci
 		registryBackendOwner:     make(map[string]string),
 		routes:                   make(map[string]EnvoyXdsRoute),
 		rolloutWindow:            rolloutWindow,
+		clock:                    clock,
 		rejectedVersions:         make(map[uint64]bool),
 		registeredEngines:        make(map[string]bool),
 		engineVersions:           make(map[string]uint64),
@@ -246,15 +288,25 @@ func NewControlPlaneReconciler(rolloutWindow time.Duration) *ControlPlaneReconci
 	}
 }
 
+func (r *ControlPlaneReconciler) currentTime() time.Time {
+	if r.clock != nil {
+		return r.clock()
+	}
+	return time.Now()
+}
+
 // ConfigureRegistryTrust pins at least MinRegistryReviewers distinct non-weak
-// Ed25519 reviewer keys and requires every subsequent ApplyRegistrySnapshot call
-// to carry a cryptographically verified DSSE envelope and parent-digest chain (F102-1..2).
+// Ed25519 reviewer keys (across distinct persons) and requires every subsequent
+// ApplyRegistrySnapshot call to carry a cryptographically verified DSSE envelope
+// and parent-digest chain (F102-1..2). It refuses to enable trust if unsigned
+// snapshots have already been applied to this reconciler instance.
 func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryReviewerKey) error {
 	if len(reviewers) < MinRegistryReviewers {
 		return ErrInsufficientReviewers
 	}
-	pinned := make(map[string]ed25519.PublicKey, len(reviewers))
+	pinned := make(map[string]trustedReviewer, len(reviewers))
 	seenKeys := make(map[string]bool, len(reviewers))
+	seenPersons := make(map[string]bool, len(reviewers))
 	for _, rev := range reviewers {
 		if rev.KeyID == "" || len(rev.PublicKey) != ed25519.PublicKeySize || isSmallOrderEd25519(rev.PublicKey) {
 			return fmt.Errorf("%w: invalid or weak reviewer key %q", ErrInvalidSnapshotSignature, rev.KeyID)
@@ -267,20 +319,135 @@ func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryRevi
 			return fmt.Errorf("%w: duplicate reviewer public key", ErrInvalidSnapshotSignature)
 		}
 		seenKeys[rawHex] = true
+		personID := rev.PersonID
+		if personID == "" {
+			personID = rev.KeyID
+		}
+		seenPersons[personID] = true
 		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
 		copy(cp, rev.PublicKey)
-		pinned[rev.KeyID] = cp
+		pinned[rev.KeyID] = trustedReviewer{personID: personID, publicKey: cp}
+	}
+	if len(seenPersons) < MinRegistryReviewers {
+		return ErrInsufficientReviewers
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.registryVersion > 0 && !r.requireSignedSnapshots {
+		return fmt.Errorf("%w: cannot enable signed Registry verification after unsigned snapshots were applied", ErrInvalidTransition)
+	}
 	r.trustedReviewers = pinned
 	r.requireSignedSnapshots = true
 	return nil
 }
 
+// ExportRegistryCheckpoint returns a copy of the reconciler's in-process
+// Registry version, digest chain, backends, ownership, and quarantine set so
+// callers can persist them across restarts.
+func (r *ControlPlaneReconciler) ExportRegistryCheckpoint() RegistryCheckpoint {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	backends := make([]string, 0, len(r.backends))
+	for b := range r.backends {
+		backends = append(backends, b)
+	}
+	sort.Strings(backends)
+
+	owners := make(map[string]string, len(r.registryBackendOwner))
+	for b, ns := range r.registryBackendOwner {
+		owners[b] = ns
+	}
+
+	quarantined := make([]string, 0, len(r.quarantined))
+	for b := range r.quarantined {
+		quarantined = append(quarantined, b)
+	}
+	sort.Strings(quarantined)
+
+	return RegistryCheckpoint{
+		Version:           r.registryVersion,
+		DigestHex:         r.registryDigest,
+		PrevDigestHex:     r.prevRegistryDigest,
+		Backends:          backends,
+		BackendNamespaces: owners,
+		Quarantined:       quarantined,
+	}
+}
+
+// RestoreRegistryCheckpoint seeds a fresh reconciler (before any snapshot is
+// applied) with a persisted RegistryCheckpoint so restarts preserve the
+// monotonic version/digest chain and active quarantine set.
+func (r *ControlPlaneReconciler) RestoreRegistryCheckpoint(cp RegistryCheckpoint) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.registryVersion > 0 {
+		return fmt.Errorf("%w: cannot restore checkpoint after snapshots have been applied", ErrInvalidTransition)
+	}
+	if cp.Version == 0 {
+		if cp.DigestHex != "" || cp.PrevDigestHex != "" || len(cp.Backends) > 0 || len(cp.BackendNamespaces) > 0 {
+			return ErrRollbackRefused
+		}
+	} else {
+		if cp.DigestHex == "" {
+			return ErrRollbackRefused
+		}
+		if r.requireSignedSnapshots {
+			if !isCanonicalSHA256Hex(cp.DigestHex) {
+				return fmt.Errorf("%w: checkpoint digest must be canonical lowercase SHA-256 hex", ErrInvalidSnapshotSignature)
+			}
+			if cp.PrevDigestHex != "" && !isCanonicalSHA256Hex(cp.PrevDigestHex) {
+				return fmt.Errorf("%w: checkpoint parent digest must be canonical lowercase SHA-256 hex", ErrInvalidSnapshotSignature)
+			}
+		}
+	}
+
+	nextQuarantined := make(map[string]bool, len(cp.Quarantined))
+	for _, b := range cp.Quarantined {
+		if !isSafeLabel(b) {
+			return fmt.Errorf("reconcile: invalid quarantined backend name %q", b)
+		}
+		nextQuarantined[b] = true
+	}
+
+	nextBackends := make(map[string]BackendStatus, len(cp.Backends))
+	for _, b := range cp.Backends {
+		if !isSafeLabel(b) {
+			return fmt.Errorf("reconcile: invalid backend name %q", b)
+		}
+		if nextQuarantined[b] {
+			nextBackends[b] = BackendQuarantined
+		} else {
+			nextBackends[b] = BackendActive
+		}
+	}
+
+	nextOwners := make(map[string]string, len(cp.BackendNamespaces))
+	for b, ns := range cp.BackendNamespaces {
+		if !isSafeLabel(b) || !isSafeLabel(ns) {
+			return fmt.Errorf("reconcile: invalid backend namespace mapping %q -> %q", b, ns)
+		}
+		if _, ok := nextBackends[b]; !ok {
+			return fmt.Errorf("reconcile: checkpoint backend namespace names unlisted backend %q", b)
+		}
+		nextOwners[b] = ns
+	}
+
+	r.registryVersion = cp.Version
+	r.registryDigest = cp.DigestHex
+	r.prevRegistryDigest = cp.PrevDigestHex
+	r.quarantined = nextQuarantined
+	r.backends = nextBackends
+	r.registryBackendOwner = nextOwners
+	r.revision++
+	return nil
+}
+
 // BindHostNamespaces restricts a virtual host to routes declared in the specified
-// namespaces (Gateway API allowedRoutes host ownership; CC-SWARM-016).
+// namespaces (Gateway API allowedRoutes host ownership; CC-SWARM-016) and immediately
+// evicts any already-admitted routes on that host from unauthorized namespaces.
 func (r *ControlPlaneReconciler) BindHostNamespaces(host string, namespaces ...string) error {
 	if !isSafeHost(host) || len(namespaces) == 0 {
 		return errors.New("reconcile: invalid host or empty namespace binding")
@@ -292,14 +459,22 @@ func (r *ControlPlaneReconciler) BindHostNamespaces(host string, namespaces ...s
 		}
 		allowed[ns] = true
 	}
+	lowerHost := strings.ToLower(host)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.allowedHostNamespaces[strings.ToLower(host)] = allowed
+	r.allowedHostNamespaces[lowerHost] = allowed
+	for key, rt := range r.routes {
+		if rt.Host == lowerHost && !allowed[rt.Namespace] {
+			delete(r.routes, key)
+		}
+	}
+	r.revision++
 	return nil
 }
 
 // BindBackendNamespaces restricts which RouteSpec namespaces may target backendName
-// (ReferenceGrant equivalent; CC-SWARM-016).
+// (ReferenceGrant equivalent; CC-SWARM-016) and immediately evicts any already-admitted
+// routes targeting backendName from unauthorized namespaces.
 func (r *ControlPlaneReconciler) BindBackendNamespaces(backendName string, namespaces ...string) error {
 	if !isSafeLabel(backendName) || len(namespaces) == 0 {
 		return errors.New("reconcile: invalid backend name or empty namespace grant")
@@ -314,6 +489,12 @@ func (r *ControlPlaneReconciler) BindBackendNamespaces(backendName string, names
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.allowedBackendNamespaces[backendName] = allowed
+	for key, rt := range r.routes {
+		if stringsTrimPrefixCluster(rt.BackendCluster) == backendName && !allowed[rt.Namespace] {
+			delete(r.routes, key)
+		}
+	}
+	r.revision++
 	return nil
 }
 
@@ -583,14 +764,18 @@ func (r *ControlPlaneReconciler) StartCanary() error {
 }
 
 // AbortPolicyRollout transitions an in-flight rollout back to RolloutStageRolledBack,
-// marking CandidateVersion as rejected while preserving ActiveVersion and PublishedAt.
+// marking CandidateVersion as rejected while preserving ActiveVersion and PublishedAt
+// and recording RolledBackAt from the reconciler clock.
 func (r *ControlPlaneReconciler) AbortPolicyRollout(reason string) error {
-	return r.AbortPolicyRolloutAt(reason, time.Time{})
+	return r.AbortPolicyRolloutAt(reason, r.currentTime())
 }
 
 // AbortPolicyRolloutAt transitions an in-flight rollout back to RolloutStageRolledBack
 // and records the explicit rollback timestamp `now` for POL-142 convergence alerting (CC-SWARM-015).
 func (r *ControlPlaneReconciler) AbortPolicyRolloutAt(reason string, now time.Time) error {
+	if now.IsZero() {
+		return ErrInvalidTransition
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch r.rollout.Stage {
@@ -605,19 +790,17 @@ func (r *ControlPlaneReconciler) AbortPolicyRolloutAt(reason string, now time.Ti
 	r.rollout.Stage = RolloutStageRolledBack
 	r.rollout.ActiveVersion = r.rollout.LastGoodVersion
 	r.rollout.RollbackCause = reason
-	if !now.IsZero() {
-		r.rollout.RolledBackAt = now.UTC()
-	}
+	r.rollout.RolledBackAt = now.UTC()
 	r.revision++
 	return nil
 }
 
 // ObserveCanary evaluates canary telemetry against baseline metrics (POL-135).
 // Any denial or error rate jump triggers automatic rollback to LastGoodVersion
-// with no operator action required, preserving PublishedAt and banning reuse
-// of the rejected candidate version.
+// with no operator action required, preserving PublishedAt, recording RolledBackAt
+// from the reconciler clock, and banning reuse of the rejected candidate version.
 func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) (RolloutStatus, error) {
-	return r.ObserveCanaryAt(baseline, canary, time.Time{})
+	return r.ObserveCanaryAt(baseline, canary, r.currentTime())
 }
 
 // ObserveCanaryAt evaluates canary telemetry at explicit timestamp `now`, recording
@@ -627,6 +810,9 @@ func (r *ControlPlaneReconciler) ObserveCanaryAt(baseline, canary TrafficMetrics
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if now.IsZero() {
+		return r.rollout, ErrInvalidTransition
+	}
 	if r.rollout.Stage != RolloutStageCanaryRunning {
 		return r.rollout, ErrInvalidTransition
 	}
@@ -642,9 +828,7 @@ func (r *ControlPlaneReconciler) ObserveCanaryAt(baseline, canary TrafficMetrics
 			r.rollout.Stage = RolloutStageRolledBack
 			r.rollout.ActiveVersion = r.rollout.LastGoodVersion
 			r.rollout.RollbackCause = fmt.Sprintf("error_jump: baseline=%dbps canary=%dbps max_delta=%dbps", baseErr, canErr, r.thresholds.MaxErrorRateIncreaseBPS)
-			if !now.IsZero() {
-				r.rollout.RolledBackAt = now.UTC()
-			}
+			r.rollout.RolledBackAt = now.UTC()
 			r.revision++
 			return r.rollout, nil
 		}
@@ -656,9 +840,7 @@ func (r *ControlPlaneReconciler) ObserveCanaryAt(baseline, canary TrafficMetrics
 			r.rollout.Stage = RolloutStageRolledBack
 			r.rollout.ActiveVersion = r.rollout.LastGoodVersion
 			r.rollout.RollbackCause = fmt.Sprintf("denial_jump: baseline=%dbps canary=%dbps max_delta=%dbps", baseDeny, canDeny, r.thresholds.MaxDenialRateIncreaseBPS)
-			if !now.IsZero() {
-				r.rollout.RolledBackAt = now.UTC()
-			}
+			r.rollout.RolledBackAt = now.UTC()
 			r.revision++
 			return r.rollout, nil
 		}
@@ -703,14 +885,16 @@ func (r *ControlPlaneReconciler) RegisterEngines(engines map[string]uint64) {
 }
 
 // ReportEngineVersion records the latest policy version reported by an enrolled
-// Engine, refusing unregistered engine IDs and versions above highestPolicyVersion (POL-142, CC-SWARM-015).
+// Engine, refusing unregistered engine IDs (POL-142, CC-SWARM-015). Versions
+// above highestPolicyVersion are still recorded so CheckConvergence flags the
+// engine as AheadEngines / non-converged rather than masking drift.
 func (r *ControlPlaneReconciler) ReportEngineVersion(engineID string, version uint64) {
 	if engineID == "" {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.registeredEngines[engineID] || version > r.highestPolicyVersion {
+	if !r.registeredEngines[engineID] {
 		return
 	}
 	r.engineVersions[engineID] = version
@@ -894,7 +1078,7 @@ func dssePAE(payloadType string, payload []byte) []byte {
 	return buf.Bytes()
 }
 
-func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]ed25519.PublicKey) (int, error) {
+func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]trustedReviewer) (int, error) {
 	if len(reviewers) < MinRegistryReviewers {
 		return 0, ErrInsufficientReviewers
 	}
@@ -915,8 +1099,11 @@ func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]ed2
 		return 0, fmt.Errorf("%w: non-canonical parent digest", ErrInvalidSnapshotSignature)
 	}
 	payloadBytes, err := base64.StdEncoding.Strict().DecodeString(env.Payload)
-	if err != nil {
+	if err != nil || base64.StdEncoding.EncodeToString(payloadBytes) != env.Payload {
 		return 0, fmt.Errorf("%w: invalid base64 payload", ErrInvalidSnapshotSignature)
+	}
+	if len(payloadBytes) > maxRegistryPayloadBytes {
+		return 0, fmt.Errorf("%w: decoded payload exceeds %d bytes", ErrInvalidSnapshotSignature, maxRegistryPayloadBytes)
 	}
 	sum := sha256.Sum256(payloadBytes)
 	computedDigest := hex.EncodeToString(sum[:])
@@ -926,28 +1113,33 @@ func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]ed2
 
 	pae := dssePAE(env.PayloadType, payloadBytes)
 	verifiedKeyIDs := make(map[string]bool, len(env.Signatures))
+	verifiedPersons := make(map[string]bool, len(env.Signatures))
 	for _, s := range env.Signatures {
-		pub, ok := reviewers[s.KeyID]
-		if !ok || verifiedKeyIDs[s.KeyID] {
+		rev, ok := reviewers[s.KeyID]
+		if !ok || verifiedKeyIDs[s.KeyID] || verifiedPersons[rev.personID] {
+			continue
+		}
+		if len(s.Sig) != base64.StdEncoding.EncodedLen(ed25519.SignatureSize) {
 			continue
 		}
 		sigBytes, err := base64.StdEncoding.Strict().DecodeString(s.Sig)
-		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		if err != nil || len(sigBytes) != ed25519.SignatureSize || base64.StdEncoding.EncodeToString(sigBytes) != s.Sig {
 			continue
 		}
-		if ed25519.Verify(pub, pae, sigBytes) {
+		if ed25519.Verify(rev.publicKey, pae, sigBytes) {
 			verifiedKeyIDs[s.KeyID] = true
+			verifiedPersons[rev.personID] = true
 		}
 	}
-	if len(verifiedKeyIDs) < MinRegistryReviewers {
-		return len(verifiedKeyIDs), ErrInsufficientReviewers
+	if len(verifiedPersons) < MinRegistryReviewers {
+		return len(verifiedPersons), ErrInsufficientReviewers
 	}
 
 	signed, err := parseStrictRegistryPayload(payloadBytes)
 	if err != nil {
 		return 0, err
 	}
-	if signed.Version != snap.Version || signed.ParentDigest != snap.ParentDigestHex || len(signed.Backends) != len(snap.Backends) {
+	if signed.Version != snap.Version || len(signed.Backends) != len(snap.Backends) {
 		return 0, fmt.Errorf("%w: snapshot fields disagree with signed DSSE payload", ErrInvalidSnapshotSignature)
 	}
 	for i := range signed.Backends {
@@ -959,9 +1151,10 @@ func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]ed2
 		return 0, fmt.Errorf("%w: backend namespace map disagrees with signed DSSE payload", ErrInvalidSnapshotSignature)
 	}
 	for k, v := range signed.BackendNamespaces {
-		if snap.BackendNamespaces[k] != v {
+		got, ok := snap.BackendNamespaces[k]
+		if !ok || got != v {
 			return 0, fmt.Errorf("%w: backend namespace mapping for %q disagrees with signed DSSE payload", ErrInvalidSnapshotSignature, k)
 		}
 	}
-	return len(verifiedKeyIDs), nil
+	return len(verifiedPersons), nil
 }

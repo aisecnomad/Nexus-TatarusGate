@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"testing"
@@ -698,7 +700,7 @@ func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.
 	}
 
 	// CC-SWARM-015:
-	// 1. Unregistered engine IDs and bogus versions > highestPolicyVersion are ignored by ReportEngineVersion.
+	// 1. Unregistered engine IDs are ignored; registered engines reporting > highestPolicyVersion are flagged non-converged (Lagging + Ahead).
 	// 2. During CanaryRunning, canary engine on CandidateVersion (v1) + fleet on ActiveVersion (v0) is NOT lagging.
 	// 3. First-rollout auto-rollback (LastGoodVersion == 0, PublishedAt zero) sets RolledBackAt and alerts after window while canary engine stays on rejected v1!
 	t0 := time.Unix(1800000000, 0).UTC()
@@ -711,8 +713,12 @@ func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.
 	_ = rec.StartCanary()
 
 	rec.ReportEngineVersion("rogue-unregistered", 999)
-	rec.ReportEngineVersion("engine-b", 999) // > highestPolicyVersion (1) -> ignored
-	rec.ReportEngineVersion("engine-b", 1)   // canary engine loads candidate v1
+	rec.ReportEngineVersion("engine-b", 999) // > highestPolicyVersion (1) -> flagged, never silently dropped
+	drift := rec.CheckConvergence(t0.Add(5 * time.Second))
+	if drift.Converged || len(drift.AheadEngines) != 1 || drift.AheadEngines[0] != "engine-b" || len(drift.LaggingEngines) != 1 || drift.LaggingEngines[0] != "engine-b" {
+		t.Fatalf("expected registered engine reporting version > highestPolicyVersion to fail convergence, got %+v", drift)
+	}
+	rec.ReportEngineVersion("engine-b", 1) // canary engine loads candidate v1
 
 	duringCanary := rec.CheckConvergence(t0.Add(5 * time.Second))
 	if !duringCanary.Converged {
@@ -732,6 +738,170 @@ func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.
 	}
 }
 
+func TestBindHostAndBackendNamespacesEvictAlreadyAdmittedRoutes(t *testing.T) {
+	rec := NewControlPlaneReconciler(30 * time.Second)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      "1111",
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments", "squatter-svc"},
+	}); err != nil {
+		t.Fatalf("ApplyRegistrySnapshot: %v", err)
+	}
+
+	// Admit squatting route BEFORE BindHostNamespaces or BindBackendNamespaces is called.
+	squat := validBufferedRoute("squatter-svc")
+	squat.Namespace = "aaa"
+	squat.Name = "squat-root"
+	squat.Host = "pay.example.com"
+	squat.PathPrefix = "/"
+	if emitted, v := rec.ReconcileRoute(squat); emitted == nil || len(v) != 0 {
+		t.Fatalf("expected initial route admission before host binding, got %v", v)
+	}
+
+	// BindHostNamespaces must immediately evict the unauthorized route and bump revision.
+	revBeforeHost := rec.Snapshot().Revision
+	if err := rec.BindHostNamespaces("pay.example.com", "payments-team"); err != nil {
+		t.Fatalf("BindHostNamespaces: %v", err)
+	}
+	snapAfterHost := rec.Snapshot()
+	if snapAfterHost.Revision <= revBeforeHost || len(snapAfterHost.Routes) != 0 {
+		t.Fatalf("BindHostNamespaces must evict unauthorized routes and bump revision, got %+v", snapAfterHost)
+	}
+
+	// Now owner namespace can admit /mcp on pay.example.com!
+	owner := validBufferedRoute("payments")
+	owner.Namespace = "payments-team"
+	owner.Name = "pay-mcp"
+	owner.Host = "pay.example.com"
+	owner.PathPrefix = "/mcp"
+	if emitted, v := rec.ReconcileRoute(owner); emitted == nil || len(v) != 0 {
+		t.Fatalf("expected owner route admission after squatter eviction, got %v", v)
+	}
+
+	// Also admit a route on an unowned host targeting "payments" from "other-ns", then restrict backend grant.
+	other := validBufferedRoute("payments")
+	other.Namespace = "other-ns"
+	other.Name = "other-pay"
+	other.Host = "other.example.com"
+	other.PathPrefix = "/pay"
+	if emitted, v := rec.ReconcileRoute(other); emitted == nil || len(v) != 0 {
+		t.Fatalf("expected route admission before BindBackendNamespaces, got %v", v)
+	}
+	revBeforeBackend := rec.Snapshot().Revision
+	if err := rec.BindBackendNamespaces("payments", "payments-team"); err != nil {
+		t.Fatalf("BindBackendNamespaces: %v", err)
+	}
+	snapAfterBackend := rec.Snapshot()
+	if snapAfterBackend.Revision <= revBeforeBackend || len(snapAfterBackend.Routes) != 1 || snapAfterBackend.Routes[0].Namespace != "payments-team" {
+		t.Fatalf("BindBackendNamespaces must evict unauthorized backend route and bump revision, got %+v", snapAfterBackend)
+	}
+}
+
+func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	rec := NewControlPlaneReconcilerWithClock(30*time.Second, func() time.Time { return now })
+	rec.RegisterEngines(map[string]uint64{"engine-a": 0})
+
+	thresholds := CanaryThresholds{MinSamples: 10, MaxDenialRateIncreaseBPS: 50, MaxErrorRateIncreaseBPS: 50}
+	if err := rec.BeginPolicyRollout(1, thresholds); err != nil {
+		t.Fatalf("BeginPolicyRollout v1: %v", err)
+	}
+	if err := rec.AbortPolicyRollout("manual_stop"); err != nil {
+		t.Fatalf("AbortPolicyRollout: %v", err)
+	}
+	rec.ReportEngineVersion("engine-a", 1)
+	convAbort := rec.CheckConvergence(now.Add(31 * time.Second))
+	if convAbort.Converged || !convAbort.AlertTriggered {
+		t.Fatalf("AbortPolicyRollout must set RolledBackAt via reconciler clock, got %+v", convAbort)
+	}
+
+	now = now.Add(40 * time.Second)
+	rec.ReportEngineVersion("engine-a", 0)
+	if err := rec.BeginPolicyRollout(2, thresholds); err != nil {
+		t.Fatalf("BeginPolicyRollout v2: %v", err)
+	}
+	_ = rec.MarkShadowEvaluated()
+	_ = rec.StartCanary()
+	base := TrafficMetrics{TotalRequests: 100, Denials: 0, Errors: 0}
+	bad := TrafficMetrics{TotalRequests: 100, Denials: 20, Errors: 0}
+	st, err := rec.ObserveCanary(base, bad)
+	if err != nil || st.Stage != RolloutStageRolledBack || !st.RolledBackAt.Equal(now) {
+		t.Fatalf("ObserveCanary must record RolledBackAt from clock, got %+v err=%v", st, err)
+	}
+	if err := rec.AbortPolicyRolloutAt("bad", time.Time{}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("AbortPolicyRolloutAt with zero time must fail, got %v", err)
+	}
+
+	// Unsigned snapshot followed by ConfigureRegistryTrust must fail closed rather than wedging silently.
+	unsignedRec := NewControlPlaneReconciler(30 * time.Second)
+	if err := unsignedRec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      "deadbeef",
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+	}); err != nil {
+		t.Fatalf("unsigned ApplyRegistrySnapshot: %v", err)
+	}
+	pub1, priv1 := deterministicEd25519Key(t, 0x41)
+	pub2, priv2 := deterministicEd25519Key(t, 0x42)
+	if err := unsignedRec.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PublicKey: pub1},
+		{KeyID: "rev-2", PublicKey: pub2},
+	}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition enabling trust after unsigned snapshots, got %v", err)
+	}
+
+	// Signed reconciler exports checkpoint, restarts cleanly, blocks v1 rollback, preserves quarantine, and chains v3.
+	signers := map[string][]byte{"rev-1": priv1, "rev-2": priv2}
+	rec1 := NewControlPlaneReconciler(30 * time.Second)
+	if err := rec1.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+	}); err != nil {
+		t.Fatalf("ConfigureRegistryTrust rec1: %v", err)
+	}
+	v1 := buildSignedRegistrySnapshot(t, 1, "", []string{"payments", "billing"}, map[string]string{"payments": "payments-team", "billing": "billing"}, signers)
+	if err := rec1.ApplyRegistrySnapshot(v1); err != nil {
+		t.Fatalf("rec1 v1: %v", err)
+	}
+	rec1.QuarantineBackend("payments")
+	v2 := buildSignedRegistrySnapshot(t, 2, v1.PayloadDigestHex, []string{"billing"}, map[string]string{"billing": "billing"}, signers)
+	if err := rec1.ApplyRegistrySnapshot(v2); err != nil {
+		t.Fatalf("rec1 v2: %v", err)
+	}
+	cp := rec1.ExportRegistryCheckpoint()
+
+	rec2 := NewControlPlaneReconciler(30 * time.Second)
+	if err := rec2.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+	}); err != nil {
+		t.Fatalf("ConfigureRegistryTrust rec2: %v", err)
+	}
+	if err := rec2.RestoreRegistryCheckpoint(cp); err != nil {
+		t.Fatalf("RestoreRegistryCheckpoint: %v", err)
+	}
+	// Superseded v1 must be refused after restart!
+	if err := rec2.ApplyRegistrySnapshot(v1); !errors.Is(err, ErrRollbackRefused) {
+		t.Fatalf("expected ErrRollbackRefused on v1 after checkpoint restore, got %v", err)
+	}
+	// Replay of v2 is idempotent!
+	if err := rec2.ApplyRegistrySnapshot(v2); err != nil {
+		t.Fatalf("expected idempotent v2 replay after checkpoint restore, got %v", err)
+	}
+	// v3 re-adding payments chains from v2 and keeps payments quarantined!
+	v3 := buildSignedRegistrySnapshot(t, 3, v2.PayloadDigestHex, []string{"payments", "billing"}, map[string]string{"payments": "payments-team", "billing": "billing"}, signers)
+	if err := rec2.ApplyRegistrySnapshot(v3); err != nil {
+		t.Fatalf("expected v3 chaining after checkpoint restore, got %v", err)
+	}
+	payRoute := validBufferedRoute("payments")
+	payRoute.Namespace = "payments-team"
+	if emitted, _ := rec2.ReconcileRoute(payRoute); emitted != nil {
+		t.Fatalf("quarantined backend must remain quarantined across restart checkpoint restore")
+	}
+}
+
 func deterministicEd25519Key(t *testing.T, seedByte byte) (ed25519.PublicKey, ed25519.PrivateKey) {
 	t.Helper()
 	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seedByte}, ed25519.SeedSize))
@@ -740,6 +910,52 @@ func deterministicEd25519Key(t *testing.T, seedByte byte) (ed25519.PublicKey, ed
 		t.Fatal("failed to derive ed25519.PublicKey")
 	}
 	return pub, priv
+}
+
+func buildRegistryFilePayloadBytes(t *testing.T, version uint64, backends []string, backendNS map[string]string) []byte {
+	t.Helper()
+	type backendObj struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	}
+	entries := make([]backendObj, 0, len(backends))
+	for _, b := range backends {
+		ns := backendNS[b]
+		if ns == "" {
+			ns = "default"
+		}
+		entries = append(entries, backendObj{Name: b, Namespace: ns})
+	}
+	doc := struct {
+		Schema      string       `json:"schema"`
+		Version     uint64       `json:"version"`
+		TrustDomain string       `json:"trust_domain"`
+		GeneratedAt uint64       `json:"generated_at"`
+		Agents      []struct{}   `json:"agents"`
+		Edges       []struct{}   `json:"edges"`
+		Backends    []backendObj `json:"backends"`
+		Routes      []struct{}   `json:"routes"`
+		Approvers   []struct{}   `json:"approvers"`
+		Groups      []struct{}   `json:"groups"`
+		Rotas       []struct{}   `json:"rotas"`
+	}{
+		Schema:      RegistryFileSchema,
+		Version:     version,
+		TrustDomain: "eval.example",
+		GeneratedAt: 1800000000000,
+		Agents:      []struct{}{},
+		Edges:       []struct{}{},
+		Backends:    entries,
+		Routes:      []struct{}{},
+		Approvers:   []struct{}{},
+		Groups:      []struct{}{},
+		Rotas:       []struct{}{},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal RegistryFile payload: %v", err)
+	}
+	return raw
 }
 
 func buildSignedRegistrySnapshot(
@@ -751,15 +967,7 @@ func buildSignedRegistrySnapshot(
 	signers map[string][]byte,
 ) RegistrySnapshot {
 	t.Helper()
-	payloadBytes, err := json.Marshal(signedRegistryPayload{
-		Version:           version,
-		ParentDigest:      parentDigest,
-		Backends:          backends,
-		BackendNamespaces: backendNS,
-	})
-	if err != nil {
-		t.Fatalf("marshal signedRegistryPayload: %v", err)
-	}
+	payloadBytes := buildRegistryFilePayloadBytes(t, version, backends, backendNS)
 	sum := sha256.Sum256(payloadBytes)
 	digestHex := hex.EncodeToString(sum[:])
 
@@ -799,48 +1007,80 @@ func buildSignedRegistrySnapshot(
 func TestControlPlaneReconciler_StrictDSSEEnvelopeAndCanonicalHex(t *testing.T) {
 	pub1, priv1 := deterministicEd25519Key(t, 0x31)
 	pub2, priv2 := deterministicEd25519Key(t, 0x32)
+	pub3, priv3 := deterministicEd25519Key(t, 0x33)
 	rec := NewControlPlaneReconciler(60 * time.Second)
+
+	// Two keys belonging to the same PersonID must fail quorum configuration.
 	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
-		{KeyID: "rev-1", PublicKey: pub1},
-		{KeyID: "rev-2", PublicKey: pub2},
+		{KeyID: "rev-1a", PersonID: "same-person", PublicKey: pub1},
+		{KeyID: "rev-1b", PersonID: "same-person", PublicKey: pub2},
+	}); !errors.Is(err, ErrInsufficientReviewers) {
+		t.Fatalf("expected ErrInsufficientReviewers when two keys share one PersonID, got %v", err)
+	}
+
+	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+		{KeyID: "rev-1-backup", PersonID: "alice", PublicKey: pub3},
 	}); err != nil {
 		t.Fatalf("ConfigureRegistryTrust: %v", err)
 	}
 
 	signers := map[string][]byte{"rev-1": priv1, "rev-2": priv2}
-	makeEnvelope := func(payloadBytes []byte, wrapKeyID func(string) string) []byte {
-		pae := dssePAE(RegistryBundlePayloadType, payloadBytes)
+	makeEnvelopeWith := func(payloadType string, payloadBytes []byte, sigKeys []string, wrapKeyID func(string) string) []byte {
+		pae := dssePAE(payloadType, payloadBytes)
 		var sigs []string
-		for _, id := range []string{"rev-1", "rev-2"} {
-			sig := ed25519.Sign(ed25519.PrivateKey(signers[id]), pae)
+		for _, id := range sigKeys {
+			keyBytes := signers[id]
+			if id == "rev-1-backup" {
+				keyBytes = priv3
+			}
+			sig := ed25519.Sign(ed25519.PrivateKey(keyBytes), pae)
 			kid := id
 			if wrapKeyID != nil {
 				kid = wrapKeyID(id)
 			}
 			sigs = append(sigs, `{"keyid":`+kid+`,"sig":"`+base64.StdEncoding.EncodeToString(sig)+`"}`)
 		}
-		return []byte(`{"payloadType":"` + RegistryBundlePayloadType + `","payload":"` +
+		return []byte(`{"payloadType":"` + payloadType + `","payload":"` +
 			base64.StdEncoding.EncodeToString(payloadBytes) +
 			`","signatures":[` + sigs[0] + `,` + sigs[1] + `]}`)
 	}
+	makeEnvelope := func(payloadBytes []byte, wrapKeyID func(string) string) []byte {
+		return makeEnvelopeWith(RegistryBundlePayloadType, payloadBytes, []string{"rev-1", "rev-2"}, wrapKeyID)
+	}
+
+	goodPayload := buildRegistryFilePayloadBytes(t, 1, []string{"alpha"}, map[string]string{"alpha": "billing"})
+	goodSum := sha256.Sum256(goodPayload)
+	goodDigest := hex.EncodeToString(goodSum[:])
 
 	// 1. Duplicate keys inside signed payload are strictly refused.
-	dupPayload := []byte(`{"version":1,"backends":["alpha"],"backends":["evil"]}`)
+	dupPayload := []byte(`{"schema":"tatarusgate/registry/v1","version":1,"trust_domain":"eval.example","generated_at":1,"agents":[],"edges":[],"backends":[{"name":"alpha","namespace":"billing"}],"backends":[{"name":"evil","namespace":"billing"}],"routes":[],"approvers":[],"groups":[],"rotas":[]}`)
 	dupSum := sha256.Sum256(dupPayload)
-	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
-		Version:          1,
-		PayloadDigestHex: hex.EncodeToString(dupSum[:]),
-		Backends:         []string{"evil"},
-		DSSEEnvelopeJSON: makeEnvelope(dupPayload, func(id string) string { return `"` + id + `"` }),
-	})
-	if !errors.Is(err, ErrInvalidSnapshotSignature) {
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  hex.EncodeToString(dupSum[:]),
+		Backends:          []string{"evil"},
+		BackendNamespaces: map[string]string{"evil": "billing"},
+		DSSEEnvelopeJSON:  makeEnvelope(dupPayload, func(id string) string { return `"` + id + `"` }),
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
 		t.Fatalf("expected duplicate payload key rejection, got %v", err)
 	}
 
-	// 2. Case-folded envelope keys (PAYLOADTYPE/PAYLOAD/SIGNATURES) are refused.
-	goodPayload := []byte(`{"version":1,"backends":["alpha"]}`)
-	goodSum := sha256.Sum256(goodPayload)
-	goodDigest := hex.EncodeToString(goodSum[:])
+	// 2. Unknown fields inside signed RegistryFile payload are refused.
+	unknownPayload := []byte(`{"schema":"tatarusgate/registry/v1","version":1,"trust_domain":"eval.example","generated_at":1,"agents":[],"edges":[],"backends":[{"name":"alpha","namespace":"billing"}],"routes":[],"approvers":[],"groups":[],"rotas":[],"extra":1}`)
+	unknownSum := sha256.Sum256(unknownPayload)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  hex.EncodeToString(unknownSum[:]),
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  makeEnvelope(unknownPayload, func(id string) string { return `"` + id + `"` }),
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected unknown payload field rejection, got %v", err)
+	}
+
+	// 3. Case-folded envelope keys (PAYLOADTYPE/PAYLOAD/SIGNATURES) are refused.
 	goodPAE := dssePAE(RegistryBundlePayloadType, goodPayload)
 	sig1 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv1, goodPAE))
 	sig2 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv2, goodPAE))
@@ -848,21 +1088,78 @@ func TestControlPlaneReconciler_StrictDSSEEnvelopeAndCanonicalHex(t *testing.T) 
 		base64.StdEncoding.EncodeToString(goodPayload) +
 		`","SIGNATURES":[{"KEYID":"rev-1","SIG":"` + sig1 + `"},{"KEYID":"rev-2","SIG":"` + sig2 + `"}]}`)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
-		Version:          1,
-		PayloadDigestHex: goodDigest,
-		Backends:         []string{"alpha"},
-		DSSEEnvelopeJSON: foldedEnv,
+		Version:           1,
+		PayloadDigestHex:  goodDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  foldedEnv,
 	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
 		t.Fatalf("expected case-folded envelope key rejection, got %v", err)
 	}
 
-	// 3. Lone UTF-16 surrogate in JSON string, UTF-8 BOM, and invalid UTF-8 bytes are refused.
+	// 4. Negative mutant tests: wrong payloadType, corrupted signature, duplicate reviewer / single-person two-keys, digest mismatch, field disagreement.
+	wrongTypeEnv := makeEnvelopeWith("application/vnd.tatarus.registry+json", goodPayload, []string{"rev-1", "rev-2"}, func(id string) string { return `"` + id + `"` })
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  goodDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  wrongTypeEnv,
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected wrong payloadType rejection, got %v", err)
+	}
+
+	corruptedSigEnv := bytes.Replace(makeEnvelope(goodPayload, func(id string) string { return `"` + id + `"` }), []byte(sig1[:8]), []byte("AAAAAAAA"), 1)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  goodDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  corruptedSigEnv,
+	}); !errors.Is(err, ErrInsufficientReviewers) {
+		t.Fatalf("expected corrupted signature to fail reviewer quorum, got %v", err)
+	}
+
+	onePersonTwoKeysEnv := makeEnvelopeWith(RegistryBundlePayloadType, goodPayload, []string{"rev-1", "rev-1-backup"}, func(id string) string { return `"` + id + `"` })
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  goodDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  onePersonTwoKeysEnv,
+	}); !errors.Is(err, ErrInsufficientReviewers) {
+		t.Fatalf("expected single person with two keys to fail reviewer quorum, got %v", err)
+	}
+
+	badDigest := "0000" + goodDigest[4:]
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  badDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  makeEnvelope(goodPayload, func(id string) string { return `"` + id + `"` }),
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected payload digest mismatch rejection, got %v", err)
+	}
+
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  goodDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"beta": "billing"},
+		DSSEEnvelopeJSON:  makeEnvelope(goodPayload, func(id string) string { return `"` + id + `"` }),
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected backend_namespaces key mismatch rejection, got %v", err)
+	}
+
+	// 5. Lone UTF-16 surrogate in JSON string, UTF-8 BOM, and invalid UTF-8 bytes are refused.
 	loneEnv := makeEnvelope(goodPayload, func(id string) string { return `"` + id + `\udc00"` })
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
-		Version:          1,
-		PayloadDigestHex: goodDigest,
-		Backends:         []string{"alpha"},
-		DSSEEnvelopeJSON: loneEnv,
+		Version:           1,
+		PayloadDigestHex:  goodDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  loneEnv,
 	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
 		t.Fatalf("expected lone surrogate escape rejection, got %v", err)
 	}
@@ -870,26 +1167,28 @@ func TestControlPlaneReconciler_StrictDSSEEnvelopeAndCanonicalHex(t *testing.T) 
 	validEnv := makeEnvelope(goodPayload, func(id string) string { return `"` + id + `"` })
 	bomEnv := append([]byte{0xEF, 0xBB, 0xBF}, validEnv...)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
-		Version:          1,
-		PayloadDigestHex: goodDigest,
-		Backends:         []string{"alpha"},
-		DSSEEnvelopeJSON: bomEnv,
+		Version:           1,
+		PayloadDigestHex:  goodDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  bomEnv,
 	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
 		t.Fatalf("expected UTF-8 BOM rejection, got %v", err)
 	}
 
-	badUTF8Payload := []byte("{\"version\":1,\"backends\":[\"alpha\xff\"]}")
+	badUTF8Payload := []byte("{\"schema\":\"tatarusgate/registry/v1\",\"version\":1,\"trust_domain\":\"eval.example\",\"generated_at\":1,\"agents\":[],\"edges\":[],\"backends\":[{\"name\":\"alpha\xff\",\"namespace\":\"billing\"}],\"routes\":[],\"approvers\":[],\"groups\":[],\"rotas\":[]}")
 	badUTF8Sum := sha256.Sum256(badUTF8Payload)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
-		Version:          1,
-		PayloadDigestHex: hex.EncodeToString(badUTF8Sum[:]),
-		Backends:         []string{"alpha\xff"},
-		DSSEEnvelopeJSON: makeEnvelope(badUTF8Payload, func(id string) string { return `"` + id + `"` }),
+		Version:           1,
+		PayloadDigestHex:  hex.EncodeToString(badUTF8Sum[:]),
+		Backends:          []string{"alpha\xff"},
+		BackendNamespaces: map[string]string{"alpha\xff": "billing"},
+		DSSEEnvelopeJSON:  makeEnvelope(badUTF8Payload, func(id string) string { return `"` + id + `"` }),
 	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
 		t.Fatalf("expected invalid UTF-8 signed payload rejection, got %v", err)
 	}
 
-	// 4. Uppercase PayloadDigestHex is refused at the boundary rather than wedging subsequent parent_digest.
+	// 6. Uppercase PayloadDigestHex is refused at the boundary rather than wedging subsequent parent_digest.
 	upperDigest := ""
 	for i := 0; i < len(goodDigest); i++ {
 		c := goodDigest[i]
@@ -900,15 +1199,16 @@ func TestControlPlaneReconciler_StrictDSSEEnvelopeAndCanonicalHex(t *testing.T) 
 		}
 	}
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
-		Version:          1,
-		PayloadDigestHex: upperDigest,
-		Backends:         []string{"alpha"},
-		DSSEEnvelopeJSON: validEnv,
+		Version:           1,
+		PayloadDigestHex:  upperDigest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  validEnv,
 	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
 		t.Fatalf("expected uppercase PayloadDigestHex rejection, got %v", err)
 	}
 
-	// 5. Canonical lowercase v1 followed by v2 chains cleanly.
+	// 7. Canonical lowercase v1 followed by v2 chains cleanly.
 	v1 := buildSignedRegistrySnapshot(t, 1, "", []string{"alpha"}, map[string]string{"alpha": "billing"}, signers)
 	if err := rec.ApplyRegistrySnapshot(v1); err != nil {
 		t.Fatalf("v1 ApplyRegistrySnapshot: %v", err)
@@ -916,5 +1216,110 @@ func TestControlPlaneReconciler_StrictDSSEEnvelopeAndCanonicalHex(t *testing.T) 
 	v2 := buildSignedRegistrySnapshot(t, 2, v1.PayloadDigestHex, []string{"alpha"}, map[string]string{"alpha": "billing"}, signers)
 	if err := rec.ApplyRegistrySnapshot(v2); err != nil {
 		t.Fatalf("v2 ApplyRegistrySnapshot: %v", err)
+	}
+}
+
+func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
+	fixtureDir := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-registry")
+	rootsBytes, err := os.ReadFile(filepath.Join(fixtureDir, "trust-roots.json"))
+	if err != nil {
+		t.Fatalf("read trust-roots.json: %v", err)
+	}
+	var rootsDoc struct {
+		Signers []struct {
+			Subject string `json:"subject"`
+			Key     struct {
+				Crv string `json:"crv"`
+				Kty string `json:"kty"`
+				X   string `json:"x"`
+			} `json:"key"`
+		} `json:"signers"`
+	}
+	if err := json.Unmarshal(rootsBytes, &rootsDoc); err != nil {
+		t.Fatalf("unmarshal trust-roots.json: %v", err)
+	}
+	reviewers := make([]RegistryReviewerKey, 0, len(rootsDoc.Signers))
+	for _, s := range rootsDoc.Signers {
+		pubBytes, err := base64.RawURLEncoding.DecodeString(s.Key.X)
+		if err != nil {
+			t.Fatalf("decode Ed25519 JWK x for %s: %v", s.Subject, err)
+		}
+		jwkCanon := []byte(`{"crv":"` + s.Key.Crv + `","kty":"` + s.Key.Kty + `","x":"` + s.Key.X + `"}`)
+		kidSum := sha256.Sum256(jwkCanon)
+		kid := base64.RawURLEncoding.EncodeToString(kidSum[:])
+		reviewers = append(reviewers, RegistryReviewerKey{
+			KeyID:     kid,
+			PersonID:  s.Subject,
+			PublicKey: ed25519.PublicKey(pubBytes),
+		})
+	}
+
+	rec := NewControlPlaneReconciler(30 * time.Second)
+	if err := rec.ConfigureRegistryTrust(reviewers); err != nil {
+		t.Fatalf("ConfigureRegistryTrust from Rust trust-roots: %v", err)
+	}
+
+	digestOfEnvelope := func(envBytes []byte) string {
+		env, err := parseStrictDSSEEnvelope(envBytes)
+		if err != nil {
+			t.Fatalf("parseStrictDSSEEnvelope: %v", err)
+		}
+		payloadBytes, err := base64.StdEncoding.Strict().DecodeString(env.Payload)
+		if err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		sum := sha256.Sum256(payloadBytes)
+		return hex.EncodeToString(sum[:])
+	}
+
+	v1Env, err := os.ReadFile(filepath.Join(fixtureDir, "registry-v1.dsse.json"))
+	if err != nil {
+		t.Fatalf("read registry-v1.dsse.json: %v", err)
+	}
+	v1Digest := digestOfEnvelope(v1Env)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:          1,
+		PayloadDigestHex: v1Digest,
+		Backends:         []string{"payments", "billing"},
+		BackendNamespaces: map[string]string{
+			"payments": "payments-team",
+			"billing":  "billing-team",
+		},
+		DSSEEnvelopeJSON: v1Env,
+	}); err != nil {
+		t.Fatalf("ApplyRegistrySnapshot Rust v1 fixture: %v", err)
+	}
+
+	payRoute := validBufferedRoute("payments")
+	payRoute.Namespace = "payments-team"
+	if emitted, v := rec.ReconcileRoute(payRoute); emitted == nil || len(v) != 0 {
+		t.Fatalf("expected payments route admission from Rust v1 fixture, got %v", v)
+	}
+
+	v2Env, err := os.ReadFile(filepath.Join(fixtureDir, "registry-v2.dsse.json"))
+	if err != nil {
+		t.Fatalf("read registry-v2.dsse.json: %v", err)
+	}
+	v2Digest := digestOfEnvelope(v2Env)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:          2,
+		PayloadDigestHex: v2Digest,
+		ParentDigestHex:  v1Digest,
+		Backends:         []string{"payments", "saas-crm"},
+		BackendNamespaces: map[string]string{
+			"payments": "payments-team",
+			"saas-crm": "sales",
+		},
+		DSSEEnvelopeJSON: v2Env,
+	}); err != nil {
+		t.Fatalf("ApplyRegistrySnapshot Rust v2 fixture: %v", err)
+	}
+
+	crmRoute := validBufferedRoute("saas-crm")
+	crmRoute.Namespace = "sales"
+	crmRoute.Name = "crm-mcp"
+	crmRoute.Host = "crm.corp.example"
+	if emitted, v := rec.ReconcileRoute(crmRoute); emitted == nil || len(v) != 0 {
+		t.Fatalf("expected remote_saas_mcp route admission from Rust v2 fixture, got %v", v)
 	}
 }
