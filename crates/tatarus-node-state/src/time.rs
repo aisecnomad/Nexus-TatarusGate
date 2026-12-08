@@ -5,7 +5,17 @@
 //! pinned [`RootKeyClass::Freshness`] root key, and drives
 //! [`tatarus_revocation::Freshness`] step-down whenever freshness statements
 //! are withheld.
+//!
+//! A freshness statement is a broadcast heartbeat: it names no node and carries
+//! no challenge, so a captured statement stays valid proof of its own time. A
+//! node therefore records the newest statement time, revocation sequence and
+//! bundle version it accepted on stable storage
+//! ([`AuthenticatedTimeGuard::with_version_guard`]). After a restart it refuses
+//! any statement that is not newer than the recorded time or that carries a
+//! lower sequence or bundle version, and any time sample older than the
+//! recorded time, whatever its host clock reads (`CC-SWARM-019`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -13,8 +23,9 @@ use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{KeyId, SpiffeId, UnixMillis};
 use tatarus_crypto::dsse::{self, Envelope};
 use tatarus_crypto::keymanager::{KeyManager, RootKeyClass};
+use tatarus_crypto::sha256;
 use tatarus_revocation::Freshness;
-use tatarus_trust::{TrustRoots, payload_type};
+use tatarus_trust::{RollbackError, TrustRoots, VersionGuard, payload_type};
 
 /// Default maximum accepted clock skew between local host clock and authenticated time (`RMP-040`).
 pub const MAX_AUTH_TIME_SKEW: Duration = Duration::from_secs(2);
@@ -22,6 +33,44 @@ pub const MAX_AUTH_TIME_SKEW: Duration = Duration::from_secs(2);
 const MAX_FRESHNESS_BYTES: usize = 4 * 1024;
 const FRESHNESS_LIMITS: Limits = Limits::new(MAX_FRESHNESS_BYTES, 6, 64);
 const ALLOWED_TIME_SOURCES: [&str; 2] = ["rfc8915-nts", "signed-freshness"];
+
+/// The [`VersionGuard`] kind under which a node records, per cluster, the
+/// `authenticated_at` of the newest freshness statement it accepted, with the
+/// statement's payload digest (`CC-SWARM-019`). The scope is the cluster.
+pub const FRESHNESS_TIME_KIND: &str = "freshness-authenticated-at";
+
+/// The [`VersionGuard`] kind under which a node records, per cluster, the
+/// highest `revocation_seq` of an accepted freshness statement (`CC-SWARM-019`).
+pub const FRESHNESS_REVOCATION_SEQ_KIND: &str = "freshness-revocation-seq";
+
+/// The [`VersionGuard`] kind under which a node records, per cluster, the
+/// highest `bundle_version` of an accepted freshness statement (`CC-SWARM-019`).
+pub const FRESHNESS_BUNDLE_VERSION_KIND: &str = "freshness-bundle-version";
+
+/// The digest recorded with a counter. Many statements carry one sequence or
+/// bundle version, so the digest names the counter value, not a statement: the
+/// same value always gives the same digest and never conflicts with itself.
+fn counter_digest(kind: &str, value: u64) -> tatarus_core::Sha256Digest {
+    sha256(format!("{kind}:{value}").as_bytes())
+}
+
+fn watermark_error(error: RollbackError) -> TimeError {
+    match error {
+        RollbackError::Rollback { .. } | RollbackError::ConflictingDigest { .. } => {
+            TimeError::Rollback
+        }
+        RollbackError::InvalidName => TimeError::InvalidScope,
+        // A value above `MAX_VERSION` cannot be recorded either, so it is
+        // refused like a write that failed.
+        RollbackError::VersionOutOfRange
+        | RollbackError::TooManyEntries
+        | RollbackError::StateCorrupt { .. }
+        | RollbackError::Io { .. }
+        | RollbackError::Locked
+        | RollbackError::InvalidPath
+        | RollbackError::Unusable => TimeError::Watermark,
+    }
+}
 
 /// Classification of a time sample offered to a node (`RMP-040`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +128,10 @@ pub enum TimeError {
     /// DSSE signature failed under every valid `RootKeyClass::Freshness` root key.
     #[error("freshness statement signature failed under pinned Freshness roots")]
     Signature,
+    /// The durable watermark could not be read or recorded, so nothing it
+    /// would have protected is accepted (`CC-SWARM-019`).
+    #[error("the freshness watermark could not be read or recorded on stable storage")]
+    Watermark,
 }
 
 /// Signs a [`FreshnessStatement`] with the deployment's [`RootKeyClass::Freshness`] root key.
@@ -123,10 +176,20 @@ pub struct AuthenticatedTimeGuard {
     last_verified_at: Option<UnixMillis>,
     last_revocation_seq: u64,
     last_bundle_version: u64,
+    /// The newest statement time recorded on stable storage before this guard
+    /// started. No statement at or before it is accepted, and no time sample
+    /// before it.
+    floor: Option<UnixMillis>,
+    versions: Option<Arc<VersionGuard>>,
 }
 
 impl AuthenticatedTimeGuard {
     /// Creates a new guard for `cluster` starting in [`Freshness::Unverified`].
+    ///
+    /// Its watermark lives in memory only, so after a restart it accepts a
+    /// captured older statement if the host clock is set back to that
+    /// statement's time. A node uses [`Self::with_version_guard`]. This one
+    /// suits a guard whose state need not survive a restart, such as a test's.
     #[must_use]
     pub fn new(cluster: impl Into<String>, max_skew: Duration) -> Self {
         Self {
@@ -137,7 +200,57 @@ impl AuthenticatedTimeGuard {
             last_verified_at: None,
             last_revocation_seq: 0,
             last_bundle_version: 0,
+            floor: None,
+            versions: None,
         }
+    }
+
+    /// Creates a guard for `cluster` whose watermark survives a restart
+    /// (`RMP-040`, `CC-SWARM-019`).
+    ///
+    /// Before the guard acts on a statement it records the statement's
+    /// `authenticated_at` ([`FRESHNESS_TIME_KIND`]), `revocation_seq`
+    /// ([`FRESHNESS_REVOCATION_SEQ_KIND`]) and `bundle_version`
+    /// ([`FRESHNESS_BUNDLE_VERSION_KIND`]) in `versions`, scoped to the
+    /// cluster. A new guard reads them back. It then refuses a statement that
+    /// is not newer than the recorded time, so not even the last statement
+    /// accepted before the restart is taken again, and one that carries a lower
+    /// sequence or bundle version. It also refuses a time sample older than
+    /// the recorded time. The guard still starts in [`Freshness::Unverified`]:
+    /// a recorded time proves only what the node saw before, not how current it
+    /// is now.
+    ///
+    /// `versions` should be the node's own state file on storage that survives
+    /// a restart and only the node's user can write, and one guard per cluster
+    /// should use it.
+    ///
+    /// # Errors
+    /// [`TimeError::InvalidScope`] when `cluster` is not a name the version
+    /// guard can record (1 to 128 characters of `[A-Za-z0-9._:/-]`), and
+    /// [`TimeError::Watermark`] when the recorded state cannot be read.
+    pub fn with_version_guard(
+        cluster: impl Into<String>,
+        max_skew: Duration,
+        versions: Arc<VersionGuard>,
+    ) -> Result<Self, TimeError> {
+        let mut guard = Self::new(cluster, max_skew);
+        let recorded = |kind| {
+            versions
+                .highest(kind, &guard.cluster)
+                .map(|entry| entry.map(|(value, _digest)| value))
+                .map_err(watermark_error)
+        };
+        let floor = recorded(FRESHNESS_TIME_KIND)?
+            .map(|at| i64::try_from(at).map(UnixMillis))
+            .transpose()
+            .map_err(|_| TimeError::Watermark)?;
+        let revocation_seq = recorded(FRESHNESS_REVOCATION_SEQ_KIND)?.unwrap_or(0);
+        let bundle_version = recorded(FRESHNESS_BUNDLE_VERSION_KIND)?.unwrap_or(0);
+        guard.floor = floor;
+        guard.last_revocation_seq = revocation_seq;
+        guard.last_bundle_version = bundle_version;
+        guard.versions = Some(versions);
+        Ok(guard)
     }
 
     /// Registers a trusted RFC 8915 NTS server key ID (`NTG-SWARM-044`).
@@ -155,6 +268,17 @@ impl AuthenticatedTimeGuard {
         sample_time: UnixMillis,
         local_now: UnixMillis,
     ) -> Result<UnixMillis, TimeError> {
+        self.check_time_sample(kind, sample_time, local_now)?;
+        self.last_authority_at = Some(sample_time);
+        Ok(sample_time)
+    }
+
+    fn check_time_sample(
+        &self,
+        kind: &TimeSourceKind,
+        sample_time: UnixMillis,
+        local_now: UnixMillis,
+    ) -> Result<(), TimeError> {
         if matches!(kind, TimeSourceKind::UnauthenticatedNtp) {
             return Err(TimeError::UnauthenticatedSource);
         }
@@ -174,11 +298,11 @@ impl AuthenticatedTimeGuard {
             .last_authority_at
             .is_some_and(|last| sample_time < last)
             || self.last_verified_at.is_some_and(|last| sample_time < last)
+            || self.floor.is_some_and(|floor| sample_time < floor)
         {
             return Err(TimeError::Rollback);
         }
-        self.last_authority_at = Some(sample_time);
-        Ok(sample_time)
+        Ok(())
     }
 
     /// Verifies a signed [`FreshnessStatement`] under pinned [`RootKeyClass::Freshness`] roots
@@ -186,7 +310,13 @@ impl AuthenticatedTimeGuard {
     ///
     /// # Errors
     /// Fails closed on bad signature, wrong cluster, unauthenticated `time_source`,
-    /// excessive skew, or sequence/bundle/time rollback (`TG-AUD-074`).
+    /// excessive skew, or sequence/bundle/time rollback (`TG-AUD-074`). With a
+    /// durable watermark ([`Self::with_version_guard`]) it also refuses, with
+    /// [`TimeError::Rollback`], a statement that is not newer than the time
+    /// recorded before this guard started, a lower recorded sequence or bundle
+    /// version, and a different statement for an instant already recorded. It
+    /// fails closed with [`TimeError::Watermark`] when the statement cannot be
+    /// recorded, and acts on nothing it did not record (`CC-SWARM-019`).
     pub fn accept_freshness_statement(
         &mut self,
         envelope: &Envelope,
@@ -235,16 +365,67 @@ impl AuthenticatedTimeGuard {
         {
             return Err(TimeError::Rollback);
         }
-        let _ = self.accept_time_sample(
+        // The newest statement recorded before a restart is refused too: the
+        // node has no way to tell its redelivery from a replay.
+        if self
+            .floor
+            .is_some_and(|floor| statement.authenticated_at <= floor)
+        {
+            return Err(TimeError::Rollback);
+        }
+        self.check_time_sample(
             &TimeSourceKind::SignedFreshnessStatement,
             statement.authenticated_at,
             local_now,
         )?;
+        if let Some(versions) = &self.versions {
+            self.record(versions, &statement, &envelope.payload)?;
+        }
+        self.last_authority_at = Some(statement.authenticated_at);
         let floor = statement.authenticated_at.min(local_now);
         self.last_verified_at = Some(self.last_verified_at.map_or(floor, |prev| prev.max(floor)));
         self.last_revocation_seq = statement.revocation_seq;
         self.last_bundle_version = statement.bundle_version;
         Ok(statement)
+    }
+
+    /// Records the statement on stable storage before anything acts on it: a
+    /// statement that is not durable must not move the ladder.
+    ///
+    /// The recorded time is checked first, so a statement older than it, or a
+    /// different statement for the same instant, records nothing. The counters
+    /// are recorded next and the time last. A failure part-way leaves counters
+    /// at most the statement's own and no recorded time, so the same statement
+    /// is still accepted later.
+    fn record(
+        &self,
+        versions: &VersionGuard,
+        statement: &FreshnessStatement,
+        payload: &[u8],
+    ) -> Result<(), TimeError> {
+        // Every recorded time is at or after the epoch, so a time before it is
+        // older than any watermark.
+        let at = u64::try_from(statement.authenticated_at.0).map_err(|_| TimeError::Rollback)?;
+        let digest = sha256(payload);
+        if let Some((recorded, recorded_digest)) = versions
+            .highest(FRESHNESS_TIME_KIND, &self.cluster)
+            .map_err(watermark_error)?
+            && (at < recorded || (at == recorded && recorded_digest != digest))
+        {
+            return Err(TimeError::Rollback);
+        }
+        for (kind, value) in [
+            (FRESHNESS_REVOCATION_SEQ_KIND, statement.revocation_seq),
+            (FRESHNESS_BUNDLE_VERSION_KIND, statement.bundle_version),
+        ] {
+            versions
+                .accept(kind, &self.cluster, value, &counter_digest(kind, value))
+                .map_err(watermark_error)?;
+        }
+        versions
+            .accept(FRESHNESS_TIME_KIND, &self.cluster, at, &digest)
+            .map_err(watermark_error)?;
+        Ok(())
     }
 
     /// Evaluates the [`Freshness`] ladder at `now`.
