@@ -1207,6 +1207,7 @@ fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
                 secret_ref: Some(&sref),
                 proof: Some(&tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
