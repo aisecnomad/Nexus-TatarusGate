@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 528 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 552 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-cr
 | Enforcement modes | MODE | 182 | 0 | 27 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 20 |
-| Delegation | DEL | 124 | 4 | 44 |
+| Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 5 |
@@ -744,9 +744,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes.
+**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes. The service that composes the mint holds an intent only as a statement the Receipt WAL's reader attested: its record verified under a certified node audit key and its signer holds the grant to write dispatch intents. A record from a workload without that grant is refused by the reader and never reaches the service. The first record read for an operation is the one held. Any other record for the operation is refused, also one that says the same under another key and one whose call window no enforcement point writes. From then on every record offered for the operation is refused, the first too, and nothing is minted for it. An intent stays on record for one call window (one hour) past its call deadline and is then dropped, so a second intent written before the first one's deadline is never held, whenever it is read. An operation that two records were read for stays on record for two call windows and 60 seconds after the last of them was offered, so a record that was refused is not taken once the first has aged out. An intent whose deadline is not after its time, or is more than one hour after it, or whose time is more than 60 seconds ahead of the service's clock, is refused. The service keeps at most 262,144 intents, or the fewer it is set to keep, and refuses more until some age out; an intent refused for that leaves no trace and is taken when it is offered again. An exchange through the service that names an operation is refused without a held intent, and refused when the held intent is for another tree, user, caller, target or request, was not written as high-impact, or has less than two seconds left to its call deadline. The target is the resource, the Registry entry and the tool: an exchange that names another tool, or none, is refused, and with the intent's tool revoked the exchange is refused whichever tool it names. The token expires no later than the call deadline. One token is minted for an operation: a second exchange that names it is refused and charges nothing. A root mint that names an operation is refused and opens no tree: an intent names its tree, and the tree does not exist before its root is minted.
 
-**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The reader of intents is the test's: the WAL's replicas offer no read by operation, and verifying each intent's signature under a certified node audit key, and reading enough replicas to see every intent a quorum acknowledged, are not built. A high-impact call under no cumulative limit is minted without reading its intent, because the mint is not told that the call is high-impact.
+**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The WAL's replicas offer no read by operation, so what feeds the service its attested intents, and reading enough replicas to see every intent a quorum acknowledged, are not built. The core mint is not told that a call is high-impact, so it reads an intent only for a call under cumulative limits. The service makes up for it only for an exchange that names an operation: an exchange for a high-impact call that names none reads no intent. The intent's approval digest is not read. A second intent written after the first one's deadline and first read after the first has gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So is a record refused as a second intent while its own time was more than 60 seconds ahead of the service's clock, once the operation has gone off the record and that time has come; no replica stores such a record. The one-hour window and the limit of 262,144 intents are constants of the service and are not sized against a measured load. The limit is for the whole service: a workload that may write intents can fill the record, or write a second intent for an operation, and so stop mints. No share of the record for each writer is built.
 
 Tests:
 - `tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent`
@@ -754,6 +754,27 @@ Tests:
 - `tatarus-token::running_totals::a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent`
 - `tatarus-token::running_totals::an_operation_with_two_intents_has_none`
 - `tatarus-token::running_totals::the_intent_is_read_once_however_many_attempts_the_mint_takes`
+- `tatarus-token-service::attested_intent::an_intent_an_enforcement_point_signed_is_held`
+- `tatarus-token-service::attested_intent::an_intent_from_a_workload_that_may_not_write_intents_never_reaches_the_service`
+- `tatarus-token-service::attested_intent::the_first_intent_for_an_operation_is_the_one_held`
+- `tatarus-token-service::attested_intent::once_two_records_were_read_nothing_is_minted_for_the_operation`
+- `tatarus-token-service::attested_intent::one_token_is_minted_for_an_operation`
+- `tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent`
+- `tatarus-token-service::attested_intent::a_token_for_a_call_does_not_outlive_the_calls_deadline`
+- `tatarus-token-service::attested_intent::no_more_intents_are_taken_than_the_service_is_set_to_keep`
+- `tatarus-token-service::attested_intent::a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged`
+- `tatarus-token-service::attested_intent::an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped`
+- `tatarus-token-service::attested_intent::a_second_intent_written_before_the_first_ones_deadline_is_never_held`
+- `tatarus-token-service::attested_intent::an_intent_first_read_after_its_deadline_still_refuses_a_second_for_its_operation`
+- `tatarus-token-service::attested_intent::an_intent_with_a_window_no_enforcement_point_writes_is_refused`
+- `tatarus-token-service::lib::service::intent_store_tests::no_more_intents_are_taken_than_the_store_keeps_and_room_returns_as_they_age_out`
+- `tatarus-token-service::lib::service::intent_store_tests::once_two_records_were_read_for_an_operation_every_record_for_it_is_refused`
+- `tatarus-token-service::lib::service::intent_store_tests::a_record_refused_as_a_second_intent_is_not_taken_once_the_first_has_aged_out`
+- `tatarus-token-service::lib::service::intent_store_tests::a_second_record_with_a_window_nobody_writes_still_contradicts_the_first`
+- `tatarus-token-service::lib::service::intent_store_tests::an_intent_on_record_past_its_deadline_is_one_a_mint_refuses`
+- `tatarus-token-service::phase1_attack_matrix::operation_bound_exchange_requires_matching_durable_intent`
+- `tatarus-token-service::phase1_attack_matrix::operation_bound_exchange_rejects_every_intent_field_mismatch`
+- `tatarus-token-service::attested_intent::a_root_mint_that_names_an_operation_is_refused_and_opens_no_tree`
 
 ### LIFE-138: The mint log and the receipt carry the intent's operation ID, so the three records join
 
@@ -1567,7 +1588,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** Along random chains (hop budget 2 or 3, agents with two scope names), compared with its parent, a child never has more hops, never a scope outside the tree's ceiling, and never an `exp` past the tree's end, and its `sub`, `txn` and earlier actors are unchanged. At its own audience, every child's scope is within the scope of every earlier token of its lineage at that audience, and the lineage record it is minted with equals, for each audience, the nearest token's scope as the test works it out from the tokens. A round trip through another audience gains nothing: the reconciler's token holds `agent:invoke`, the summariser delegates back, and `agent:invoke agent:admin` or `agent:admin` at the reconciler is refused (`ScopeTooWide`) although the ceiling and the policy maximum there allow both. Two children of one token do not narrow each other, and the tree's ceiling is unchanged. A lineage record kept for another `jti`, naming another scope or none at the parent's audience, or naming more audiences than the parent's actor chain allows, is refused (`LineageMismatch`); a caller that is not the audience is refused for that first. A scope the parent holds at one audience gains nothing at another. `Lineage::root` makes a record only for a token with no actor chain, and every token `exchange` mints has one, so a child is never given a new lineage in place of its record. Eight tool servers, each a new audience, reach the deepest chain with nine audiences in its record; each record the last seven mints return is read back unchanged through `Lineage::new`, and from the end of the chain a wider scope at the first audience is `ScopeTooWide` and the same scope is `ChainTooDeep`. A child is refused its parent's `jti` (`JtiReused`, told `policy_error`), under which its record would replace the parent's. Through `mint`, the child's record is stored under its own `jti` in the commit that charges the tree, and it is the record the child's own exchange reads: the reconciler's mint toward the ERP tool reads it and returns a record of three audiences. A `jti` the store already keeps is refused with nothing written and the earlier token's record unchanged (`JtiTaken`, told `record_unavailable`, a 503). A parent whose record is missing is answered 503 (`LineageMissing`, told `dependency_unavailable`) and is never given a new lineage. Removing any one of these checks, or the child's own entry in its record, makes at least one of these tests fail.
 
-**Does not show.** The Token Service's database: the tests keep the records in an in-memory store, behind a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler allows the widening again: the record's integrity is the mint log's. Lifetime is not compared with the parent's (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
+**Does not show.** The Token Service's database: the tests keep the records in an in-memory store, behind a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler allows the widening again: the record's integrity is the mint log's. Lifetime is covered under DEL-074: a child expires no later than its parent. Typed grants (DEL-071) are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -1639,13 +1660,18 @@ Tests:
 
 ### DEL-074: Rejected alternative: child tokens are not capped at the parent's remaining lifetime
 
-Full; not security-critical; components at level library.
+Partial; not security-critical; components at level library.
 
-**Shows.** A parent with 5 seconds left yields a child that lives 60 seconds, past the parent's `exp`. What caps a child is the tree's record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds.
+**Shows.** No ceiling of 120 seconds exists, and the tree's lifetime is set by its record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds. A child's `exp` is the earliest of the lifetime asked for, 60 seconds, the tree's end and its parent's `exp`: a parent with 5 seconds left yields a child with 5. A parent in its last second is refused (`ParentExpired`), since the child would live less than a second, and the mint reads no record, draws no `jti` and commits nothing for it, so the tree is not charged. The parent's expiry is asked before the tree is read: a parent that expires with its tree is refused as `ParentExpired` in its last second and after it, and a tree cut short while the parent is still good is refused as `TreeEnded`.
+
+**Does not show.** That a child may outlive its parent, which is how this requirement's statement reads. The code caps a child at its parent's `exp`, as INV-02 vector 2.1 asks (ledger TG-AUD-011), and work that outlives one token is renewed. The specification's rejected alternative and INV-02 are not yet reconciled in the text (ledger CCA-025); that is a maintainer decision. The cap is on the exchange only: a renewal gives the successor up to 60 seconds, or what is left of the tree, whatever the renewed token had left, so a child given its parent's last five seconds is renewed to sixty. Whether INV-02 allows that is part of the same decision. Not shown either: the five-minute workflow with a model call that the verification names.
 
 Tests:
-- `tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime`
+- `tatarus-token::exchange_rules::a_child_expires_no_later_than_its_parent`
+- `tatarus-token::exchange_rules::a_parent_with_less_than_a_second_left_is_not_exchanged`
 - `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
+- `tatarus-token::exchange_rules::the_parents_expiry_is_asked_before_the_trees_end`
+- `tatarus-token::mint_transaction::a_caller_that_may_not_exchange_the_parent_causes_no_read`
 
 ### DEL-075: Hop spending follows what the callee is, never how it is reached
 
