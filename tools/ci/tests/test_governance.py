@@ -236,6 +236,7 @@ class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
     def test_the_dependency_policy_runs_whole(self):
         runs = [line.strip() for line in self.job("deny") if line.strip().startswith("run:")]
         self.assertEqual(runs, [
+            "run: python3 tools/ci/check_workspace_deps.py",
             'run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }',
             'run: test -f fuzz/deny.toml || { echo "::error::fuzz/deny.toml is missing; the fuzz workspace needs its dependency policy"; exit 1; }',
             "run: cargo install --locked --version 0.22.3 cargo-deny",
@@ -423,6 +424,10 @@ DENY = (
     ],
     [
         CHECKOUT,
+        [
+            "      - name: Workspace pins, single declaration and no member-level features",
+            "        run: python3 tools/ci/check_workspace_deps.py",
+        ],
         [
             "      - name: deny.toml is present",
             '        run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }',

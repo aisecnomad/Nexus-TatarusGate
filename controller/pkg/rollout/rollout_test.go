@@ -532,6 +532,93 @@ func TestCheckRollbackTriggerCanInspectControllerWithoutDeadlockAndBoundsStrings
 	}
 }
 
+func TestTriggerPanicTelemetryValidationRingOrderAndSanitization(t *testing.T) {
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want error
+	}{
+		{"explicit_empty_rollback_target", `{"id":"ok_ctrl","initial_stage":"off","audit_period_days":14,"rollback_target":""}`, ErrInvalidRollbackTarget},
+		{"embedded_dotdot_id", `{"id":"a..b","initial_stage":"off","audit_period_days":14}`, ErrInvalidControlID},
+		{"leading_dash_id", `{"id":"-bad","initial_stage":"off","audit_period_days":14}`, ErrInvalidControlID},
+		{"trailing_dot_id", `{"id":"bad.","initial_stage":"off","audit_period_days":14}`, ErrInvalidControlID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := c.RegisterFromSpec([]byte(tc.raw), baseTime); !errors.Is(err, tc.want) {
+				t.Fatalf("RegisterFromSpec(%s) = %v, want %v", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	spec, err := c.RegisterFromSpec([]byte(`{"id":"sanitized.ctrl-1","initial_stage":"off","audit_period_days":14}`), baseTime)
+	if err != nil || spec.RollbackTarget != StageAudit {
+		t.Fatalf("RegisterFromSpec valid = (%+v, %v)", spec, err)
+	}
+	tAudit := baseTime.Add(time.Second)
+	fc.set(tAudit)
+	if err := c.EnterAudit(spec.ID, tAudit); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+
+	// Control bytes / ANSI escapes stripped from audit records; ring buffer wraps in chronological order.
+	if _, err := c.Evaluate(spec.ID, "req-1\r\n\x1b[31mFAKE", true, "reason\n\t\x1b[0m", tAudit.Add(time.Second)); err != nil {
+		t.Fatalf("Evaluate sanitized: %v", err)
+	}
+	ev0, err := c.AuditEvents(spec.ID)
+	if err != nil || len(ev0) != 1 || ev0[0].RequestID != "req-1[31mFAKE" || ev0[0].WouldRefuseReason != "reason[0m" {
+		t.Fatalf("unexpected sanitized audit record: %+v err=%v", ev0, err)
+	}
+	for i := 0; i < DefaultMaxAuditEvents+5; i++ {
+		if _, err := c.Evaluate(spec.ID, fmt.Sprintf("seq-%04d", i), true, "ok", tAudit.Add(time.Duration(i+2)*time.Second)); err != nil {
+			t.Fatalf("Evaluate(%d): %v", i, err)
+		}
+	}
+	wrapped, err := c.AuditEvents(spec.ID)
+	if err != nil || len(wrapped) != DefaultMaxAuditEvents {
+		t.Fatalf("wrapped len = %d err=%v", len(wrapped), err)
+	}
+	if wrapped[0].RequestID != "seq-0005" || wrapped[len(wrapped)-1].RequestID != fmt.Sprintf("seq-%04d", DefaultMaxAuditEvents+4) {
+		t.Fatalf("ring chronology broken: first=%q last=%q", wrapped[0].RequestID, wrapped[len(wrapped)-1].RequestID)
+	}
+
+	// Promote and verify invalid telemetry rejection + panicking trigger fail-safe rollback.
+	tEnf := tAudit.Add(MinAuditPeriod + 2*time.Hour)
+	fc.set(tEnf)
+	if err := c.PromoteToEnforce(spec.ID, highErrorRateTrigger(100), tEnf); err != nil {
+		t.Fatalf("PromoteToEnforce: %v", err)
+	}
+	if _, err := c.CheckRollback(spec.ID, TelemetrySnapshot{ObservedAt: tEnf.Add(time.Minute), TotalRequests: 10, Errors: 11}); !errors.Is(err, ErrInvalidTelemetry) {
+		t.Fatalf("Errors > TotalRequests = %v, want ErrInvalidTelemetry", err)
+	}
+	if _, err := c.CheckRollback(spec.ID, TelemetrySnapshot{ObservedAt: tEnf.Add(time.Minute), TotalRequests: 10, Refusals: 11}); !errors.Is(err, ErrInvalidTelemetry) {
+		t.Fatalf("Refusals > TotalRequests = %v, want ErrInvalidTelemetry", err)
+	}
+
+	const panicCtrl = "panic_ctrl"
+	if err := c.RegisterTunable(panicCtrl, MinAuditPeriod, StageOff, baseTime); err != nil {
+		t.Fatalf("RegisterTunable(panicCtrl): %v", err)
+	}
+	fc.set(tAudit)
+	if err := c.EnterAudit(panicCtrl, tAudit); err != nil {
+		t.Fatalf("EnterAudit(panicCtrl): %v", err)
+	}
+	fc.set(tEnf)
+	if err := c.PromoteToEnforce(panicCtrl, func(TelemetrySnapshot) (bool, string) {
+		panic("simulated panic in trigger")
+	}, tEnf); err != nil {
+		t.Fatalf("PromoteToEnforce(panicCtrl): %v", err)
+	}
+	ev, err := c.CheckRollback(panicCtrl, TelemetrySnapshot{ObservedAt: tEnf.Add(time.Minute), TotalRequests: 50, Errors: 1})
+	if err != nil || ev == nil || ev.ToStage != StageOff {
+		t.Fatalf("panicking trigger CheckRollback = (%+v, %v), want fail-safe rollback to StageOff", ev, err)
+	}
+}
+
 func TestFuturePromotionTimestampCannotWedgeDisableOrCheckRollback(t *testing.T) {
 	// CCA-048 regression: after a genuine 14-day audit window on the Controller
 	// clock, passing a far-future `now` (+30 days) to PromoteToEnforce must not
@@ -543,7 +630,6 @@ func TestFuturePromotionTimestampCannotWedgeDisableOrCheckRollback(t *testing.T)
 	if err != nil {
 		t.Fatalf("NewControllerWithClock: %v", err)
 	}
-
 	const ctrlA = "cca048_disable_probe"
 	const ctrlB = "cca048_rollback_probe"
 	for _, id := range []string{ctrlA, ctrlB} {
@@ -776,5 +862,101 @@ func TestRollbackWithoutATriggerIsStampedNoEarlierThanTheLastTransition(t *testi
 	}
 	if st, err := c.State(id); err != nil || st.Stage != StageOff || !st.LastTransition.Equal(tEnforce) {
 		t.Fatalf("State after rollback = %+v err=%v", st, err)
+	}
+}
+
+func TestCheckRollbackFutureHealthySnapshotAndStepBackDoNotWedge(t *testing.T) {
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+	const id = "cca048_healthy_future_and_stepback"
+	if err := c.RegisterTunable(id, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	if err := c.EnterAudit(id, baseTime); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+	tEnforce := baseTime.Add(MinAuditPeriod)
+	fc.set(tEnforce)
+	if err := c.PromoteToEnforce(id, highErrorRateTrigger(100), tEnforce); err != nil {
+		t.Fatalf("PromoteToEnforce: %v", err)
+	}
+
+	// 1. A non-tripping snapshot with a far-future ObservedAt must NOT wedge
+	// subsequent genuine outage snapshots at the real Controller time (CCA-048).
+	tCheck := tEnforce.Add(2 * time.Minute)
+	fc.set(tCheck)
+	if ev, err := c.CheckRollback(id, TelemetrySnapshot{
+		ObservedAt:    tCheck.Add(30 * 24 * time.Hour),
+		TotalRequests: 100,
+		Errors:        0,
+	}); err != nil || ev != nil {
+		t.Fatalf("healthy future snapshot: ev=%+v err=%v", ev, err)
+	}
+	// 2. An NTP step-back after a healthy poll must still permit a fresh outage rollback.
+	steppedBack := tEnforce.Add(-1 * time.Minute)
+	fc.set(steppedBack)
+	ev, err := c.CheckRollback(id, TelemetrySnapshot{
+		ObservedAt:    steppedBack,
+		TotalRequests: 100,
+		Errors:        50,
+	})
+	if err != nil || ev == nil {
+		t.Fatalf("outage snapshot after healthy future poll + NTP step-back was wedged: ev=%+v err=%v", ev, err)
+	}
+	if !ev.OccurredAt.Equal(tEnforce) {
+		t.Fatalf("OccurredAt = %v, want monotonic %v", ev.OccurredAt, tEnforce)
+	}
+}
+
+func TestStageAuditConcurrentEvaluateWithSkewedTimestampsAndBidiSanitization(t *testing.T) {
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+	const id = "audit_concurrent_skew"
+	if err := c.RegisterTunable(id, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	if err := c.EnterAudit(id, baseTime); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+
+	// Concurrent StageAudit evaluations with out-of-order timestamps (including
+	// slight negative clock skew) must never fail closed with ErrClockRollback.
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := 0; j < 8; j++ {
+				skew := time.Duration(worker*100-j*50) * time.Microsecond
+				res, evalErr := c.Evaluate(id, "req-\u202e\u2028spoof", true, "reason-\u2066bidi", baseTime.Add(skew))
+				if evalErr != nil {
+					errs <- evalErr
+					return
+				}
+				if !res.Allow || !res.WouldRefuse {
+					errs <- errors.New("expected StageAudit Allow=true WouldRefuse=true")
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for evalErr := range errs {
+		t.Fatalf("concurrent StageAudit Evaluate failed: %v", evalErr)
+	}
+	events, err := c.AuditEvents(id)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("AuditEvents: len=%d err=%v", len(events), err)
+	}
+	if events[0].RequestID != "req-spoof" || events[0].WouldRefuseReason != "reason-bidi" {
+		t.Fatalf("Unicode Bidi / line separator not stripped: %+v", events[0])
 	}
 }

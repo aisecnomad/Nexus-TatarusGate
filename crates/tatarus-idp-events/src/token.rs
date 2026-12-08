@@ -218,12 +218,21 @@ fn verify_with<'c, S>(
         .cause_of(&event.event_type)
         .ok_or(Rejection::EventTypeNotAccepted)?;
     let event_time = match event.event_timestamp {
-        Some(seconds) => Some(
-            seconds
+        Some(seconds) => {
+            // `CCA-029`: Zero, negative, or ancient event_timestamp values would narrow a
+            // session revocation cutoff below active delegation trees while returning 202.
+            if seconds <= 0 {
+                return Err(Rejection::MalformedClaims.into());
+            }
+            let ts = seconds
                 .checked_mul(1000)
                 .map(UnixMillis)
-                .ok_or(Rejection::MalformedClaims)?,
-        ),
+                .ok_or(Rejection::MalformedClaims)?;
+            if ts < issued_at.minus(issuer.max_age()) {
+                return Err(Rejection::MalformedClaims.into());
+            }
+            Some(ts)
+        }
         None => None,
     };
 

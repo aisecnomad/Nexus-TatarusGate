@@ -368,7 +368,7 @@ impl InFlight {
 ///
 /// Code outside this crate cannot make one, or copy one into another:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// fn forge(seen: tatarus_pep::Forward<()>) -> tatarus_pep::Forward<()> {
 ///     tatarus_pep::Forward { ..seen }
 /// }
@@ -376,7 +376,7 @@ impl InFlight {
 ///
 /// Nor can it read the payload without taking on the duty to end the call:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn peek(seen: &tatarus_pep::Forward<String>) -> &String {
 ///     seen.payload()
 /// }
@@ -385,13 +385,13 @@ impl InFlight {
 /// Nor can it copy one, or make one from nothing. A forward is one call,
 /// and it is sent once:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// fn twice(seen: &tatarus_pep::Forward<()>) -> tatarus_pep::Forward<()> {
 ///     Clone::clone(seen)
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// fn from_nothing() -> tatarus_pep::Forward<()> {
 ///     Default::default()
 /// }
@@ -664,7 +664,7 @@ impl Answered {
 /// It has no public constructor: the one place that builds it is
 /// [`Answered::record`], on an explicit release.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// fn forge(response: String, seen: tatarus_pep::Delivery<String>) -> tatarus_pep::Delivery<String> {
 ///     tatarus_pep::Delivery { response, ..seen }
 /// }

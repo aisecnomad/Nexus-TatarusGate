@@ -74,7 +74,7 @@ Also still open, because neither text decided them and the ballot did not vote o
 - The JSON-RPC refusal code, which the specification places at `-32080` inside a range MCP reserves
 - Whether MIT crates may sit inside an Apache-2.0 agentgateway fork
 - Whether the maintainer controls `tatarusgate.dev`
-- The three missing specification tabs: Control matrix, Configuration reference, and Fork decision record
+- The four missing specification tabs: Control matrix, Configuration reference, Fork decision record, and Open questions
 
 ## Approval single-use and the receipt WAL
 
@@ -87,6 +87,19 @@ The ballot did not approve a landing order. V3 B and V3 D, which are the workspa
 - PR #3 is not the core. It is differential Go plus fixtures, and its Registry package waits on V2a.
 - A second `tatarusctl` in Go does not land.
 - Canonical bytes are the shared vectors. An implementation that re-canonicalises its own struct and treats that as the signed payload does not meet rule 1.
+
+## Subsequent Decisions (Addendum)
+
+The historical Dec-4 ballot text above is preserved verbatim as the record of that vote. Subsequent ledger votes, merged ADRs, and repository state settled several items that were open when ADR 0001 was written:
+
+- **V3 E (`Verified CI` ruleset):** Applied live on `main` (GitHub ruleset `28669761`, requiring the aggregate `Verified CI` check; enforced against drift by `tools/ci/tests/test_governance.py`).
+- **Round-2 ballot (`V5`–`V9`) and subsequent ADRs:**
+  - **V7 (`Library`):** Settled in [ADR 0018](0018-the-decision-path-is-a-library.md) — `tatarus-pep` holds the shared decision path across both the thin `agentgateway` fork ([ADR 0026](0026-phase2-fork-retention.md)) and Envoy `ext_authz`/`ext_proc` (`tatarus-envoy`).
+  - **V9 (`Range` numeric profile):** Settled across `tatarus-canon`, Go (`controller/internal/jcs`, `contracts/jcs/go`), and Python (`contracts/jcs/python`, `reference/`); see [`tests/fixtures/contracts/jcs/README.md`](../../tests/fixtures/contracts/jcs/README.md).
+  - **Tool-descriptor pins & workspace lints:** Settled in [ADR 0019](0019-unsupported-tool-members.md) and [ADR 0020](0020-rust-workspace-and-lints.md).
+  - **Licence:** Repository `LICENSE` is MIT; [ADR 0016](0016-licence.md) records the MIT choice (pending maintainer confirmation).
+- **Go canonical-JSON differential oracle (`Rule 1`):** `contracts/jcs/go` and `controller/internal/jcs` operate solely as verify-only differential oracles replaying the shared `tests/fixtures/contracts/jcs/vectors.json` corpus; `tools/ci/check_go_differential.py` verifies no production Go package imports `controller/internal/...`.
+- **Superseded historical branch references:** The pre-merge `claude/zealous-bardeen-biriqv` commits (`2531328`, `d9b5bfa`) cited in the Dec-4 snapshot above are historical only; single-use approval consumption and durable Receipt WAL intents are now implemented directly in the merged Rust workspace (`crates/tatarus-token`, `crates/tatarus-wal`, `crates/tatarus-dispatch-record`, `crates/tatarus-pep`).
 
 ## Confirmation
 

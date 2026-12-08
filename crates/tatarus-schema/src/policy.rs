@@ -109,6 +109,8 @@ struct Derive<'n> {
     nodes: &'n [Node],
     max_hops: usize,
     opaque: Vec<OpaqueProperty>,
+    opaque_paths: Vec<Vec<String>>,
+    opaque_seen: std::collections::HashSet<Vec<String>>,
     /// How many more properties may be looked at. A definition that several
     /// properties refer to is looked at once for each of them, so the work and
     /// the size of the result are not bounded by the size of the schema: a
@@ -141,6 +143,8 @@ pub(crate) fn derive(
         nodes,
         max_hops,
         opaque: Vec::new(),
+        opaque_paths: Vec::new(),
+        opaque_seen: std::collections::HashSet::new(),
         budget: max_properties,
         exhausted: false,
     };
@@ -172,22 +176,132 @@ impl<'n> Derive<'n> {
         for _ in 0..=self.max_hops {
             let rules = self.rules(id)?;
             match rules.reference {
-                Some(target) if rules.properties.is_empty() => id = target,
+                Some(target)
+                    if rules.properties.is_empty()
+                        && rules.all_of.is_empty()
+                        && rules.any_of.is_empty()
+                        && rules.one_of.is_empty() =>
+                {
+                    id = target;
+                }
                 Some(_) | None => return Some(rules),
             }
         }
         None
     }
 
-    /// The readable attributes of an object schema. A property that is not
-    /// readable is listed as opaque. `nesting` is the number of records
-    /// between this one and the input record.
+    /// Collects property names (and their subschema nodes) declared anywhere
+    /// inside unprojected composition branches (`allOf`, `anyOf`, `oneOf`, or
+    /// sibling `$ref`), including `required`-only branches, so reviewers and PAP
+    /// never see an empty `opaque_properties()` list when a composed schema hides
+    /// arguments from policy (`CCA-031`). Work is strictly bounded by
+    /// `visited.len() <= self.nodes.len()`.
+    fn collect_composed_properties(
+        &self,
+        rules: &'n Rules,
+    ) -> std::collections::BTreeMap<&'n str, Vec<NodeId>> {
+        let mut props: std::collections::BTreeMap<&'n str, Vec<NodeId>> =
+            std::collections::BTreeMap::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut stack: Vec<NodeId> = Vec::new();
+        if let Some(target) = rules.reference {
+            stack.push(target);
+        }
+        for &branch in rules
+            .all_of
+            .iter()
+            .chain(&rules.any_of)
+            .chain(&rules.one_of)
+        {
+            stack.push(branch);
+        }
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(sub) = self.rules(id) else {
+                continue;
+            };
+            for (name, &sub_id) in &sub.properties {
+                props.entry(name.as_str()).or_default().push(sub_id);
+            }
+            for req in &sub.required {
+                props.entry(req.as_str()).or_default();
+            }
+            if let Some(target) = sub.reference {
+                stack.push(target);
+            }
+            for &b in sub.all_of.iter().chain(&sub.any_of).chain(&sub.one_of) {
+                stack.push(b);
+            }
+        }
+        props
+    }
+
+    /// Collects all direct or composed property names declared on `root_id`
+    /// itself (used to surface nested properties added to an existing readable
+    /// object property inside an `allOf`/`anyOf`/`oneOf` branch).
+    fn collect_subschema_property_names(
+        &self,
+        root_id: NodeId,
+    ) -> std::collections::BTreeSet<&'n str> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![root_id];
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(sub) = self.rules(id) else {
+                continue;
+            };
+            for name in sub.properties.keys() {
+                names.insert(name.as_str());
+            }
+            for req in &sub.required {
+                names.insert(req.as_str());
+            }
+            if let Some(target) = sub.reference {
+                stack.push(target);
+            }
+            for &b in sub.all_of.iter().chain(&sub.any_of).chain(&sub.one_of) {
+                stack.push(b);
+            }
+        }
+        names
+    }
+
+    fn record_opaque(&mut self, path: &[&str], reason: OpaqueReason) {
+        let key: Vec<String> = path.iter().map(|part| (*part).to_owned()).collect();
+        if self.opaque_seen.insert(key.clone()) {
+            let segments: Vec<Seg<'_>> = path.iter().map(|part| Seg::Key(part)).collect();
+            let ptr = pointer_for_message(&segments);
+            self.opaque.push(OpaqueProperty {
+                pointer: ptr,
+                reason,
+            });
+            self.opaque_paths.push(key);
+        }
+    }
+
+    fn truncate_opaque(&mut self, mark: usize) {
+        self.opaque.truncate(mark);
+        for removed in self.opaque_paths.drain(mark..) {
+            let _ = self.opaque_seen.remove(&removed);
+        }
+    }
+
+    /// The readable attributes of an object schema. Any property that cannot
+    /// be read — including properties declared inside `allOf`, `anyOf`, `oneOf`,
+    /// or sibling `$ref` branches — is listed as opaque (`CCA-031`). `nesting`
+    /// is the number of records between this one and the input record.
     fn record(
         &mut self,
         rules: &'n Rules,
         nesting: usize,
         path: &mut Vec<&'n str>,
     ) -> Vec<(String, PolicyType, bool)> {
+        let composed = self.collect_composed_properties(rules);
         let mut fields = Vec::new();
         for (name, id) in &rules.properties {
             if self.budget == 0 {
@@ -202,6 +316,32 @@ impl<'n> Derive<'n> {
                 Some(reason) => Some(reason),
                 None => match self.classify(*id, nesting, 0, path) {
                     Class::Readable { ty, nullable } => {
+                        // Surface nested properties added to this readable object
+                        // property via a sibling composition branch (`CCA-031`).
+                        if let PolicyType::Record(ref child_fields) = ty
+                            && let Some(extra_nodes) = composed.get(name.as_str())
+                        {
+                            for &extra_id in extra_nodes {
+                                for child_name in self.collect_subschema_property_names(extra_id) {
+                                    if child_fields.iter().any(|(n, _, _)| n == child_name) {
+                                        continue;
+                                    }
+                                    if self.budget == 0 {
+                                        self.exhausted = true;
+                                        break;
+                                    }
+                                    self.budget = self.budget.saturating_sub(1);
+                                    path.push(child_name);
+                                    let reason = name_problem(child_name)
+                                        .unwrap_or(OpaqueReason::UnreadableType);
+                                    self.record_opaque(path, reason);
+                                    path.pop();
+                                }
+                                if self.exhausted {
+                                    break;
+                                }
+                            }
+                        }
                         // A null is read as absent, so a nullable property can
                         // be absent even when the schema requires it.
                         let required = !nullable && rules.required.contains(name);
@@ -212,14 +352,28 @@ impl<'n> Derive<'n> {
                 },
             };
             if let Some(reason) = refusal {
-                let segments: Vec<Seg<'_>> = path.iter().map(|part| Seg::Key(part)).collect();
-                self.opaque.push(OpaqueProperty {
-                    pointer: pointer_for_message(&segments),
-                    reason,
-                });
+                self.record_opaque(path, reason);
             }
             path.pop();
         }
+
+        if !self.exhausted {
+            for name in composed.keys() {
+                if rules.properties.contains_key(*name) {
+                    continue;
+                }
+                if self.budget == 0 {
+                    self.exhausted = true;
+                    break;
+                }
+                self.budget = self.budget.saturating_sub(1);
+                path.push(name);
+                let reason = name_problem(name).unwrap_or(OpaqueReason::UnreadableType);
+                self.record_opaque(path, reason);
+                path.pop();
+            }
+        }
+
         fields
     }
 
@@ -290,7 +444,7 @@ impl<'n> Derive<'n> {
         if fields.is_empty() {
             // The object as a whole is listed instead of each of its
             // properties.
-            self.opaque.truncate(mark);
+            self.truncate_opaque(mark);
             return Class::Opaque(OpaqueReason::NothingReadable);
         }
         Class::Readable {
@@ -327,8 +481,17 @@ impl<'n> Derive<'n> {
         }
     }
 
-    /// The other branch of `anyOf: [T, {"type": "null"}]`, in either order.
+    /// The other branch of `anyOf: [T, {"type": "null"}]`, in either order,
+    /// only when no sibling composition or property keywords could hide
+    /// additional fields outside `T`.
     fn nullable_branch(&self, rules: &Rules) -> Option<NodeId> {
+        if !rules.properties.is_empty()
+            || !rules.all_of.is_empty()
+            || !rules.one_of.is_empty()
+            || rules.reference.is_some()
+        {
+            return None;
+        }
         let [first, second] = rules.any_of.as_slice() else {
             return None;
         };

@@ -26,7 +26,7 @@ proptest! {
             StoredVaultSecret {
                 header_name: "authorization".to_owned(),
                 header_prefix: "Bearer".to_owned(),
-                secret: "tok_val".to_owned(),
+                secret: "tok_val_01".to_owned(),
                 kind: CredentialKind::ShortLivedAccessToken,
                 expires_at: T0.plus(Duration::from_secs(120)),
             },
@@ -86,7 +86,7 @@ proptest! {
             StoredVaultSecret {
                 header_name: "authorization".to_owned(),
                 header_prefix: "Bearer".to_owned(),
-                secret: "key_val".to_owned(),
+                secret: "key_val_01".to_owned(),
                 kind: CredentialKind::ShortLivedApiKey,
                 expires_at: T0.plus(Duration::from_secs(300)),
             },

@@ -4,12 +4,14 @@ Every dependency is a supply-chain decision. This page is the procedure the
 root `Cargo.toml` points at. CI enforces advisory, ban, licence, registry-source,
 `*`-requirement, and lockfile-consistency checks (`cargo deny --locked --all-features
 check advisories bans licenses sources` in the `deny` lane and `--locked` across
-build/test lanes of `Verified CI`), while manifest structure conventions (rules 1–2
-below) are verified during pull-request review.
+build/test lanes of `Verified CI`), while `python3 tools/ci/check_workspace_deps.py`
+enforces exact `=x.y.z` pins, `default-features = false`, crates.io-only sources,
+single `[workspace.dependencies]` declarations, and rejects any unapproved member-level
+feature overrides beyond the two reviewed exceptions in rule 1.
 
 ## The rules
 
-1. **One line, one review (review convention).** Declare each third-party crate
+1. **One line, one review.** Declare each third-party crate
    once, with its features, in the `[workspace.dependencies]` table of the root
    `Cargo.toml`. Member crates write `foo.workspace = true`. A member-level
    feature does not keep that feature out of the rest of the workspace: Cargo
@@ -19,17 +21,15 @@ below) are verified during pull-request review.
    on that member leaves it off. Two member-level features exist, each with its
    reason on its manifest line: `serde_json/raw_value` in `tatarus-idp-events`
    and `http-body-util/channel` in `tatarus-revocation-api`. A new one needs the
-   same written reason and the reviewer's agreement; otherwise name the feature
-   on the root line. Keeping declarations in one place makes a dependency
-   change one reviewable line.
+   same written reason, explicit CI allowlisting in `tools/ci/check_workspace_deps.py`,
+   and the reviewer's agreement; otherwise name the feature on the root line.
+   Keeping declarations in one place makes a dependency change one reviewable line.
 
-2. **Exact pin, fixed features (review convention).** Declare
+2. **Exact pin, fixed features.** Declare
    `version = "=x.y.z"` and set `default-features = false`, then name the
-   smallest feature set that compiles. CI checks less than this rule asks:
-   `deny.toml`'s `wildcards = "deny"` refuses only a `*` requirement, not a
-   caret or tilde range, and no CI step checks for an `=` pin or for
-   `default-features = false`, so the reviewer checks both. CI does fail a
-   `--locked` build whenever `Cargo.toml` and `Cargo.lock` disagree.
+   smallest feature set that compiles (`tools/ci/check_workspace_deps.py`
+   enforces both exact `=x.y.z` pins and `default-features = false`). CI also
+   fails a `--locked` build whenever `Cargo.toml` and `Cargo.lock` disagree.
 
 3. **One registry.** crates.io only. `deny.toml` refuses git dependencies and
    every other registry (`[sources]`), so an un-vetted mirror cannot slip in.

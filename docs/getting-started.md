@@ -140,15 +140,23 @@ unless { context.approved_rules.contains("demo::financial-needs-approval") };
 # permit refusal, annotation semantics, DSSE signatures, or VersionGuard state;
 # verify signed bundles with `tatarusctl policy verify`)
 cedar validate --schema tatarusgate-schema.cedarschema --policies team-policy.cedar
-tatarusctl policy verify bundle.json --schema bundle.schema.json --public-key key1.pub.pem
 
-# Build and sign a bundle [future]
+# Implemented today: verify a signed DSSE policy bundle against pinned trust roots
+tatarusctl policy verify \
+  --trust-roots trust-roots.json \
+  --trust-roots-digest "sha256:<64-hex-digest>" \
+  --bundle bundle.json \
+  --version-state version-guard.json \
+  --read-only-version-state
+
+# Build and sign a bundle with a hardware-backed KMS/HSM key (never store raw PEM
+# signing keys on developer laptops or CI runners in production) [future]
 tatarusctl policy build \
   --policies team-policy.cedar \
-  --sign-with key1.pem \
+  --signer-uri "awskms:///arn:aws:kms:us-east-1:123456789012:key/example" \
   --output bundle.tar.gz
 
-# Apply (requires a second signature for platform-floor changes) [future]
+# Apply (requires a second hardware-backed signature for platform-floor changes) [future]
 tatarusctl policy apply bundle.tar.gz --namespace my-team
 ```
 

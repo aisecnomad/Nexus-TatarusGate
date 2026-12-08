@@ -618,11 +618,12 @@ impl ProofReplayStore for MemoryProofReplay {
 }
 
 /// Session holds in memory, bounded globally and per key, with throttled
-/// expired-entry sweeps.
+/// expired-entry sweeps and optional post-restart fail-closed guard (`CCA-028`).
 pub struct MemoryDpopSessions {
     state: Mutex<SessionsState>,
     capacity: usize,
     per_key: usize,
+    restart_guard: Option<(UnixMillis, std::time::Duration)>,
 }
 
 #[derive(Default)]
@@ -798,12 +799,44 @@ impl SessionsState {
 impl MemoryDpopSessions {
     /// A store that holds at most `capacity` live sessions, and at most
     /// [`DEFAULT_SESSIONS_PER_KEY`] attributed to any one key.
+    ///
+    /// Production deployments running an in-memory session store should prefer
+    /// [`Self::with_restart_guard`] seeded with startup time and
+    /// `EdgeConfig::session_hold()` so unknown bearer requests fail closed after
+    /// restart (`CCA-028`).
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
             state: Mutex::new(SessionsState::default()),
             capacity,
             per_key: DEFAULT_SESSIONS_PER_KEY,
+            restart_guard: None,
+        }
+    }
+
+    /// A store with a fail-closed restart guard (`CCA-028`): for any session not yet
+    /// observed since `memory_since`, [`DpopSessions::is_held`] returns
+    /// `Err(StoreUnavailable)` (HTTP `503`) until `now >= memory_since + hold_window`,
+    /// preventing bearer downgrade after an in-memory restart.
+    ///
+    /// A zero `hold_window` is clamped to 1 second so the guard can never silently
+    /// behave as a no-op.
+    #[must_use]
+    pub fn with_restart_guard(
+        capacity: usize,
+        memory_since: UnixMillis,
+        hold_window: std::time::Duration,
+    ) -> Self {
+        let effective_window = if hold_window.is_zero() {
+            std::time::Duration::from_secs(1)
+        } else {
+            hold_window
+        };
+        Self {
+            state: Mutex::new(SessionsState::default()),
+            capacity,
+            per_key: DEFAULT_SESSIONS_PER_KEY,
+            restart_guard: Some((memory_since, effective_window)),
         }
     }
 
@@ -870,13 +903,22 @@ impl DpopSessions for MemoryDpopSessions {
     }
 
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable> {
-        Ok(self
+        let held = self
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .held
             .get(session)
-            .is_some_and(|(until, _)| *until >= now))
+            .is_some_and(|(until, _)| *until >= now);
+        if held {
+            return Ok(true);
+        }
+        if let Some((memory_since, hold_window)) = self.restart_guard
+            && now < memory_since.plus(hold_window)
+        {
+            return Err(StoreUnavailable);
+        }
+        Ok(false)
     }
 
     fn validate_sessions_hold(
@@ -1333,5 +1375,22 @@ mod tests {
         assert_eq!(tight.is_held(&s3, at(0)), Ok(false));
         assert_eq!(tight.is_held(&s4, at(0)), Ok(false));
         assert_eq!(tight.len(), 1);
+    }
+
+    #[test]
+    fn restart_guard_fails_closed_until_hold_window_elapses() {
+        // `CCA-028`: After restart, MemoryDpopSessions::with_restart_guard fails closed (503)
+        // for unknown sessions until a full hold_window has elapsed, preventing bearer downgrade.
+        let restarted =
+            MemoryDpopSessions::with_restart_guard(16, at(1_000), Duration::from_secs(3_600));
+        let sess = SessionId::of_sid("https://idp.example", "held-before-restart");
+        assert_eq!(restarted.is_held(&sess, at(1_005)), Err(StoreUnavailable));
+        // Once the session presents a DPoP proof after restart, `is_held` answers Ok(true).
+        restarted.hold(&sess, at(4_605), at(1_005)).unwrap();
+        assert_eq!(restarted.is_held(&sess, at(1_010)), Ok(true));
+        // Another unknown session fails closed until restart_guard window passes, then returns Ok(false).
+        let other = SessionId::of_sid("https://idp.example", "other-session");
+        assert_eq!(restarted.is_held(&other, at(4_599)), Err(StoreUnavailable));
+        assert_eq!(restarted.is_held(&other, at(4_600)), Ok(false));
     }
 }

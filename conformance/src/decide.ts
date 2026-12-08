@@ -87,10 +87,19 @@ export interface GateStep {
   detail: string;
 }
 
+export type RetryAfterContract = "present" | "absent";
+
+export function retryAfterFor(http: number): RetryAfterContract {
+  // TG-AUD-041: HTTP 429 and 503 outages carry Retry-After; 504 (outcome_unknown)
+  // and all non-retryable verdicts explicitly omit Retry-After.
+  return http === 429 || http === 503 ? "present" : "absent";
+}
+
 export interface Decision {
   steps: GateStep[];
   decision: "allow" | "deny" | "require_approval" | "unavailable" | "unknown";
   http: number;
+  retryAfter: RetryAfterContract;
   reason: string;
   rule?: string;
   token?: Token;
@@ -102,6 +111,19 @@ export interface Decision {
   holds: string[];
   outcome?: string;
 }
+
+const RESERVED_GATEWAY_FACT_KEYS = new Set([
+  "tainted",
+  "sensitive",
+  "trust_tier",
+  "high_impact",
+  "external_egress",
+  "memory_write",
+  "model_route",
+  "mnpi",
+  "new_delegation",
+  "freshness_age_seconds",
+]);
 
 const GATE_NAMES = [
   "Authenticate",
@@ -328,6 +350,7 @@ export function decide(call: Call): Decision {
       steps,
       decision,
       http,
+      retryAfter: retryAfterFor(http),
       reason,
       rule,
       token,
@@ -389,13 +412,25 @@ export function decide(call: Call): Decision {
   }
   pass(4, "Canonical request, schema and pin agree.");
 
+  // TG-AUD-044: Keep caller arguments and gateway-verified facts in separate null-prototype maps.
   const attributes: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(call.arguments)) {
-    attributes[key] = Object.getOwnPropertyDescriptor(call.arguments, key)?.value;
+    if (!RESERVED_GATEWAY_FACT_KEYS.has(key)) {
+      attributes[key] = Object.getOwnPropertyDescriptor(call.arguments, key)?.value;
+    }
   }
-  attributes.tainted = tainted ? 1 : 0;
-  attributes.sensitive = call.sensitive ? 1 : 0;
-  const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes };
+  const facts: Record<string, unknown> = Object.create(null);
+  facts.tainted = tainted ? 1 : 0;
+  facts.sensitive = call.sensitive ? 1 : 0;
+  facts.trust_tier = call.trustTier;
+  facts.high_impact = call.highImpact ? 1 : 0;
+  facts.external_egress = call.externalEgress ? 1 : 0;
+  facts.memory_write = call.memoryWrite ? 1 : 0;
+  facts.model_route = call.modelRoute ? 1 : 0;
+  facts.mnpi = call.mnpi ? 1 : 0;
+  facts.new_delegation = call.newDelegation ? 1 : 0;
+  facts.freshness_age_seconds = call.freshnessAgeSeconds;
+  const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes, facts };
   const policy = evaluatePolicy(policyInput, call.rules, call.advisor);
   if (policy.kind === "deny") {
     rule = policy.ruleId;
@@ -480,6 +515,7 @@ export function decide(call: Call): Decision {
         steps,
         decision: "require_approval",
         http: 403,
+        retryAfter: retryAfterFor(403),
         reason: "approval_pending",
         rule: holds[0],
         ...(digest === undefined ? {} : { digest }),
@@ -530,7 +566,7 @@ export function decide(call: Call): Decision {
     ) {
       return finish(7, "stop", "actor_mismatch", "The exchange subject, delegation tree, clock, or audience identity disagrees with the call.", "deny", 403);
     }
-    const exchanged = exchange(call.exchange);
+    const exchanged = exchange(call.exchange, digest !== undefined ? { digest } : null);
     if (!exchanged.ok) {
       return finish(7, "stop", exchanged.error, "The token exchange refused. Authority did not narrow.", "deny", exchanged.http);
     }
@@ -552,6 +588,7 @@ export function decide(call: Call): Decision {
       steps,
       decision: "unknown",
       http: 504,
+      retryAfter: retryAfterFor(504),
       reason: "outcome_unknown",
       rule,
       token,
@@ -573,6 +610,7 @@ export function decide(call: Call): Decision {
     steps,
     decision: "allow",
     http: 200,
+    retryAfter: retryAfterFor(200),
     reason: outcome ?? "forwarded",
     rule,
     token,

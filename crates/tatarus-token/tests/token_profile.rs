@@ -922,7 +922,7 @@ fn compact(vector: &Value) -> String {
 /// `verify` accepts it. The corpus expects 401 for it because the client is
 /// not registered, and that check is the resource's, after `verify`; this
 /// crate does not make it.
-const CORPUS: [(&str, u16, Result<(), TokenError>); 10] = [
+const CORPUS: [(&str, u16, Result<(), TokenError>); 19] = [
     ("valid-es256-opaque-subject", 200, Ok(())),
     (
         "missing-client-id",
@@ -934,7 +934,7 @@ const CORPUS: [(&str, u16, Result<(), TokenError>); 10] = [
         401,
         Err(TokenError::Claims(ClaimsError::Malformed("client_id"))),
     ),
-    // Accepted here: registration is checked after `verify`.
+    // Accepted by signature/profile verify; rejected by Gate 2 client registration check.
     ("unregistered-client-id", 401, Ok(())),
     (
         "email-subject",
@@ -954,6 +954,17 @@ const CORPUS: [(&str, u16, Result<(), TokenError>); 10] = [
         401,
         Err(TokenError::Signature),
     ),
+    // TG-AUD-042 expanded negative vectors:
+    ("expired", 401, Err(TokenError::Expired)),
+    ("overlong-ttl", 401, Err(TokenError::OutOfBounds)),
+    ("wrong-issuer", 401, Err(TokenError::WrongIssuer)),
+    // Accepted by issuer verify; rejected by Gate 2 audience / cnf / actor / pod_uid binding checks.
+    ("wrong-audience", 401, Ok(())),
+    ("cnf-mismatch", 401, Ok(())),
+    ("wrong-actor", 401, Ok(())),
+    ("wrong-pod-uid", 401, Ok(())),
+    ("alg-none", 401, Err(TokenError::Malformed)),
+    ("hs256-alg-confusion", 401, Err(TokenError::Signature)),
 ];
 
 #[test]
@@ -962,13 +973,54 @@ fn the_corpus_is_replayed_and_each_case_meets_its_own_check() {
     assert_eq!(corpus["profile"], "tatarusgate-reference-ingress-token-v1");
     let keys = corpus_keys(&corpus);
     let now = UnixMillis::from_secs(corpus["verify_at"].as_i64().unwrap());
+    let registration = &corpus["registration"];
+    let peer = b64_decode_strict(
+        registration["peer_certificate_der_base64"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let expected_cnf = Confirmation::SvidThumbprint(sha256(&peer));
+    let expected_aud = uri(registration["audience"].as_str().unwrap());
+    let expected_client = registration["client_id"].as_str().unwrap();
+    let expected_actor = registration["actor"].as_str().unwrap();
+    let expected_pod = registration["pod_uid"].as_str().unwrap();
+
     let vectors = corpus["vectors"].as_array().unwrap();
     assert_eq!(vectors.len(), CORPUS.len());
     for (vector, (id, http, expected)) in vectors.iter().zip(CORPUS) {
         assert_eq!(vector["id"], id);
         assert_eq!(vector["expected_http"], http, "{id}");
-        let got = verify(&compact(vector), &keys, now).map(|_| ());
-        assert_eq!(got, expected, "{id}");
+        let verified = verify(&compact(vector), &keys, now);
+        assert_eq!(
+            verified.as_ref().map(|_| ()).map_err(|&e| e),
+            expected,
+            "{id}"
+        );
+        if let Ok(token) = verified {
+            let claims = token.claims();
+            match id {
+                "valid-es256-opaque-subject" => {
+                    assert_eq!(claims.client_id.as_str(), expected_client);
+                    assert_eq!(claims.aud, expected_aud);
+                    assert_eq!(claims.cnf, expected_cnf);
+                    assert_eq!(
+                        claims.act.as_ref().unwrap().current().as_str(),
+                        expected_actor
+                    );
+                    assert_eq!(claims.pod_uid.as_str(), expected_pod);
+                }
+                "unregistered-client-id" => assert_ne!(claims.client_id.as_str(), expected_client),
+                "wrong-audience" => assert_ne!(claims.aud, expected_aud),
+                "cnf-mismatch" => assert_ne!(claims.cnf, expected_cnf),
+                "wrong-actor" => assert_ne!(
+                    claims.act.as_ref().unwrap().current().as_str(),
+                    expected_actor
+                ),
+                "wrong-pod-uid" => assert_ne!(claims.pod_uid.as_str(), expected_pod),
+                other => panic!("unexpected Ok verification for corpus vector {other}"),
+            }
+        }
     }
 }
 
@@ -1020,6 +1072,8 @@ fn the_corpus_claims_decode_to_its_registration() {
         "unknown-key-id",
         "unpinned-signing-key",
         "rs256-with-es256-issuer-pin",
+        "alg-none",
+        "hs256-alg-confusion",
     ] {
         assert_eq!(decoded(id).1.unwrap(), valid, "{id}");
     }
@@ -1090,6 +1144,7 @@ prop_compose! {
             .filter(|(i, _)| scope_mask & (1 << i) != 0)
             .map(|(_, name)| *name)
             .collect();
+        let iat = IAT + iat_offset;
         DelegationClaims {
             iss: uri(ISSUER),
             sub: match user {
@@ -1102,8 +1157,8 @@ prop_compose! {
                 "https://models.corp.example/v1",
                 "https://agent.corp.example:8443/a2a/v2",
             ][aud]),
-            iat: IAT + iat_offset,
-            exp: IAT + iat_offset + lifetime,
+            iat,
+            exp: iat + lifetime,
             jti: Jti::parse(&uuid(jti)).unwrap(),
             txn: Txn::parse(&format!("del-{}", uuid(txn))).unwrap(),
             scope: Scope::parse(&names.join(" ")).unwrap(),

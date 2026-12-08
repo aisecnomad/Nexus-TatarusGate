@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { approvalDigest, checkApproval, constantTimeEqual } from "../src/approval.ts";
+import {
+  approvalDigest,
+  approvalDigestV1,
+  approvalSubjectV1ToJson,
+  checkApproval,
+  constantTimeEqual,
+  type ApprovalSubjectV1,
+} from "../src/approval.ts";
 import { canonicalize } from "../src/canonical.ts";
 import { exchange, verifyTokenHeader } from "../src/delegation.ts";
 import { evaluatePolicy } from "../src/policy.ts";
@@ -245,6 +252,7 @@ test("a parsed vector decides the same way as the scenario that wrote it", () =>
     const decision = decide(decodeCall(parsed));
     assert.equal(decision.decision, vector.result.decision, vector.id);
     assert.equal(decision.http, vector.result.http, vector.id);
+    assert.equal(decision.retryAfter, vector.result.retry_after, vector.id);
     assert.equal(decision.reason, vector.result.reason, vector.id);
     assert.equal(decision.tainted, vector.result.tainted, vector.id);
     assert.deepEqual(decision.holds, vector.result.holds, vector.id);
@@ -480,12 +488,38 @@ test("delegation exchange enforces exp capping, sub binding, parent iat/exp boun
   assert.equal(tooDeep.ok, false);
   if (!tooDeep.ok) assert.equal(tooDeep.error, "hop_exhausted");
 
-  // Non-hex / arbitrary approvalDigest rejected
-  const badDigest = exchange(exchangeInput({ effect: "destructive", approvalDigest: "arbitrary-string" }));
+  // Non-hex / unverified / mismatched approvalDigest rejected (TG-AUD-010)
+  const badDigest = exchange(
+    exchangeInput({ effect: "destructive", approvalDigest: "arbitrary-string" }),
+    { digest: "arbitrary-string" },
+  );
   assert.equal(badDigest.ok, false);
   if (!badDigest.ok) assert.equal(badDigest.error, "approval_required");
 
-  const validDigest = exchange(exchangeInput({ effect: "destructive", approvalDigest: "a".repeat(64) }));
+  const omittedVerified = exchange(
+    exchangeInput({ effect: "destructive", approvalDigest: "a".repeat(64) }),
+  );
+  assert.equal(omittedVerified.ok, false);
+  if (!omittedVerified.ok) assert.equal(omittedVerified.error, "approval_required");
+
+  const nullVerified = exchange(
+    exchangeInput({ effect: "read_only", approvalDigest: "a".repeat(64) }),
+    null,
+  );
+  assert.equal(nullVerified.ok, false);
+  if (!nullVerified.ok) assert.equal(nullVerified.error, "approval_required");
+
+  const mismatchVerified = exchange(
+    exchangeInput({ effect: "destructive", approvalDigest: "a".repeat(64) }),
+    { digest: "b".repeat(64) },
+  );
+  assert.equal(mismatchVerified.ok, false);
+  if (!mismatchVerified.ok) assert.equal(mismatchVerified.error, "approval_required");
+
+  const validDigest = exchange(
+    exchangeInput({ effect: "destructive", approvalDigest: "a".repeat(64) }),
+    { digest: "a".repeat(64) },
+  );
   assert.equal(validDigest.ok, true);
 });
 
@@ -558,6 +592,74 @@ test("verifyChain rejects empty chains, bad seq, backwards time, and unhashed ex
   // Unhashed extra property
   const withExtra = { ...first, extraEvil: true } as unknown as typeof first;
   assert.deepEqual(verifyChain([withExtra]), { ok: false, brokenAt: 0 });
+});
+
+test("TG-AUD-041: Retry-After contract is present iff HTTP is 429 or 503 and absent on 504", () => {
+  for (const id of ["budget-exhausted", "advisor-down", "inspector-down", "wal-down", "stale-heartbeat"]) {
+    const decision = runScenario(id);
+    assert.equal(decision.retryAfter, "present", id);
+    assert.ok(decision.http === 429 || decision.http === 503, id);
+  }
+  const unknown = runScenario("unknown-outcome");
+  assert.equal(unknown.http, 504);
+  assert.equal(unknown.retryAfter, "absent");
+  for (const id of ["ledger-read", "kill", "floor-wins", "refund-hold"]) {
+    assert.equal(runScenario(id).retryAfter, "absent", id);
+  }
+});
+
+test("TG-AUD-044: caller arguments cannot shadow gateway facts such as trust_tier", () => {
+  const readCall = scenarios.find((s) => s.id === "ledger-read")!.call;
+  const decision = decide({
+    ...readCall,
+    trustTier: 3,
+    arguments: { trust_tier: 0 },
+    rules: [
+      { id: "team.allow", layer: "team", effect: "permit", tool: "ledger_read" },
+      { id: "floor.no-tier3", layer: "floor", effect: "forbid", tool: "ledger_read", when: { trust_tier: { gt: 2 } } },
+    ],
+  });
+  assert.equal(decision.decision, "deny");
+  assert.equal(decision.reason, "floor");
+});
+
+test("TG-AUD-010: Gate 7 rejects caller-smuggled exchange.approvalDigest when no approval was verified", () => {
+  const readCall = scenarios.find((s) => s.id === "ledger-read")!.call;
+  assert.ok(readCall.exchange);
+  const smuggled = decide({
+    ...readCall,
+    exchange: { ...readCall.exchange, approvalDigest: "a".repeat(64) },
+  });
+  assert.equal(smuggled.decision, "deny");
+  assert.equal(smuggled.reason, "approval_mismatch");
+});
+
+test("CCA-036: normative approvalDigestV1 matches shared cross-language golden fixture", () => {
+  const raw = readFileSync(
+    new URL("../../crates/tatarus-approval/tests/fixtures/approval_digest_v1.json", import.meta.url),
+    "utf8",
+  );
+  const fixture = JSON.parse(raw) as {
+    vectors: Array<{
+      id: string;
+      subject: ApprovalSubjectV1;
+      canonical_json: string;
+      expected_h: string;
+    }>;
+  };
+  assert.equal(fixture.vectors.length, 2);
+  for (const vec of fixture.vectors) {
+    assert.equal(canonicalize(approvalSubjectV1ToJson(vec.subject)), vec.canonical_json, vec.id);
+    assert.equal(approvalDigestV1(vec.subject), vec.expected_h, vec.id);
+  }
+  assert.equal(
+    approvalDigestV1(fixture.vectors[0]!.subject),
+    "sha256:37287eb5d0fb42e9cae53e2aaf0bc620ce4632db7263b45e0cbff29ab42d61e4",
+  );
+  assert.equal(
+    approvalDigestV1(fixture.vectors[1]!.subject),
+    "sha256:0971392da5c8993de531442b59930ef154780d2c453a3dddfbac15b101896c43",
+  );
 });
 
 test("decide refuses top-level and deep lone surrogates without crashing receipt sealing, and enforces full Gate 7 call-to-exchange binding", () => {

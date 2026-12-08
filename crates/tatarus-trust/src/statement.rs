@@ -87,11 +87,22 @@ pub struct StatementSigner {
 /// one cannot have skipped the check. It says who signed and in what
 /// capacity; whether the document is acceptable (its version, its scope, its
 /// content) is for the caller to decide.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedStatement {
     payload_type: String,
     payload: Vec<u8>,
     signers: Vec<StatementSigner>,
+}
+
+impl std::fmt::Debug for VerifiedStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedStatement")
+            .field("payload_type", &self.payload_type)
+            .field("payload_len", &self.payload.len())
+            .field("payload_digest", &self.payload_digest().to_prefixed())
+            .field("signers", &self.signers)
+            .finish()
+    }
 }
 
 impl VerifiedStatement {
@@ -724,6 +735,19 @@ mod tests {
                 prop_assert_eq!(statement.signers().len(), expected.len());
             }
         }
+    }
+
+    #[test]
+    fn verified_statement_debug_redacts_payload_bytes() {
+        let w = world();
+        let secret_payload = br#"{"secret":"do-not-log-this-statement-body"}"#;
+        let envelope = sign_with(payload_type::POLICY_BUNDLE, secret_payload, &[&w.alice]);
+        let verified = verify(&w, &envelope, Role::PolicySigner, 1, T0).unwrap();
+        let shown = format!("{verified:?} {verified:#?}");
+        assert!(shown.contains("payload_digest"));
+        assert!(shown.contains("payload_len"));
+        assert!(!shown.contains("do-not-log-this-statement-body"));
+        assert!(!shown.contains("secret"));
     }
 
     #[test]

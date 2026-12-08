@@ -1,6 +1,6 @@
 # Fuzz targets
 
-Five [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets drive the
+Six [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets drive the
 code that first touches untrusted bytes. Every target parses or validates
 under the same `Limits` the gateway applies; a crash, a hang or a stack
 overflow is a finding, a clean refusal is not.
@@ -11,6 +11,7 @@ overflow is a finding, a clean refusal is not.
 | `fuzz_schema_compile` | `tatarus-schema` | Compile arbitrary JSON as a tool-argument schema; attacks the compile bounds |
 | `fuzz_schema_validate` | `tatarus-schema` | Validate arbitrary JSON against a fixed, awkward schema; attacks the bounded-work accounting (known limit S1) |
 | `fuzz_mcp_sse` | `tatarus-mcp` | Feed arbitrary bytes to the SSE stream parser and close the stream |
+| `fuzz_mcp_request` | `tatarus-mcp` | Classify arbitrary HTTP headers and JSON-RPC request bodies across MCP eras, verify mirrored headers, and exercise forwarding/filtering |
 | `fuzz_mcp_response` | `tatarus-mcp` | Parse arbitrary bodies as tool-call responses in every declared content type |
 
 The fuzz crate is deliberately its own workspace: the targets build on a

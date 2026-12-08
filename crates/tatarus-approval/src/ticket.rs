@@ -1096,6 +1096,7 @@ impl Ticket {
     pub fn void_with_reason(&mut self, reason: VoidReason) -> Result<(), ApprovalError> {
         match &self.state {
             TicketState::Pending | TicketState::Approved => {
+                self.challenges.clear();
                 self.state = TicketState::Void(reason);
                 Ok(())
             }
@@ -1350,19 +1351,63 @@ pub enum PauseSignal {
     },
 }
 
+fn is_valid_https_origin(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@', '\\'])
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return false;
+    }
+    if let Some(port) = port_opt
+        && (port.is_empty()
+            || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    true
+}
+
 /// Builds the protocol-appropriate [`PauseSignal`] for a pending [`Ticket`] (`APR-055..060`).
 ///
 /// # Errors
-/// Returns [`ApprovalError::Invalid`] if `verifier_origin` is not an `https://` URL.
+/// Returns [`ApprovalError::Invalid`] if `verifier_origin` is not a strict
+/// `https://<host>[:<port>]` origin, or [`ApprovalError::NotPending`] if the
+/// ticket is no longer pending.
 pub fn pause_signal_for_ticket(
     ticket: &Ticket,
     surface: ProtocolSurface,
     verifier_origin: &str,
     poll_after_ms: u64,
 ) -> Result<PauseSignal, ApprovalError> {
-    if !verifier_origin.starts_with("https://") || verifier_origin.ends_with('/') {
+    if !matches!(ticket.state(), TicketState::Pending) {
+        return Err(ApprovalError::NotPending);
+    }
+    if !is_valid_https_origin(verifier_origin) {
         return Err(ApprovalError::Invalid(
-            "verifier_origin must be an https:// origin without trailing slash",
+            "verifier_origin must be a strict https://<host>[:<port>] origin",
         ));
     }
     if let Some(group) = ticket.holds.values().find_map(|h| match &h.approvers {

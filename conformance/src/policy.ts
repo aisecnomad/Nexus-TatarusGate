@@ -23,6 +23,8 @@ export interface PolicyInput {
   tool: string;
   action_class: string;
   attributes: Record<string, unknown>;
+  /** Optional separated gateway facts namespace so caller arguments can never shadow facts (TG-AUD-044). */
+  facts?: Record<string, unknown>;
 }
 
 export interface Advisor {
@@ -38,7 +40,21 @@ export type PolicyResult =
   | { kind: "unavailable"; http: 503; reason: "advisor_timeout" };
 
 function lookup(input: PolicyInput, path: string): unknown {
-  return Object.hasOwn(input.attributes, path) ? input.attributes[path] : undefined;
+  if (path.startsWith("facts.")) {
+    const key = path.slice("facts.".length);
+    const facts = input.facts;
+    if (facts && Object.hasOwn(facts, key)) return Object.getOwnPropertyDescriptor(facts, key)?.value;
+    return undefined;
+  }
+  if (path.startsWith("args.")) {
+    const key = path.slice("args.".length);
+    return Object.hasOwn(input.attributes, key) ? Object.getOwnPropertyDescriptor(input.attributes, key)?.value : undefined;
+  }
+  // When `facts` is supplied, gateway facts always take precedence over caller arguments (TG-AUD-044).
+  if (input.facts && Object.hasOwn(input.facts, path)) {
+    return Object.getOwnPropertyDescriptor(input.facts, path)?.value;
+  }
+  return Object.hasOwn(input.attributes, path) ? Object.getOwnPropertyDescriptor(input.attributes, path)?.value : undefined;
 }
 
 function matches(rule: Rule, input: PolicyInput): boolean {

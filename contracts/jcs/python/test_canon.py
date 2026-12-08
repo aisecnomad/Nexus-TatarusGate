@@ -97,6 +97,56 @@ class RuleR(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(CanonError):
                 canonicalize(raw)
 
+    def test_malformed_unicode_hex_escapes_are_refused(self):
+        # CC-SWARM-046: int(..., 16) accepts signs, spaces, underscores, and non-ASCII digits;
+        # RFC 8259 strictly requires 4 ASCII hex digits [0-9A-Fa-f]{4}.
+        self.assertEqual(canonicalize(r'"\u0041"'), b'"A"')
+        for raw in (
+            r'"\u+041"',
+            r'"\u-041"',
+            r'"\u 041"',
+            r'"\u0_41"',
+            r'"\u041 "',
+            '"\\u\u0660041"',
+            r'"\uD83D\u+C00"',
+        ):
+            with self.subTest(raw=raw), self.assertRaises(CanonError):
+                canonicalize(raw)
+
+    def test_crate_number_vectors_and_length_ceiling_cca_053(self):
+        from canon import MAX_NUMBER_SPELLING
+
+        crate_vectors_path = (
+            Path(__file__).resolve().parents[3]
+            / "crates"
+            / "tatarus-canon"
+            / "tests"
+            / "fixtures"
+            / "numbers"
+            / "vectors.json"
+        )
+        vectors = json.loads(crate_vectors_path.read_text(encoding="utf-8"))["vectors"]
+        self.assertGreaterEqual(len(vectors), 40)
+        for vector in vectors:
+            raw = vector["input"]
+            with self.subTest(raw=raw):
+                if vector["accepted"]:
+                    got = canonicalize(raw)
+                    self.assertEqual(got.decode("utf-8"), vector["canonical"])
+                    self.assertEqual(canonicalize(got), got)
+                else:
+                    with self.assertRaises(CanonError):
+                        canonicalize(raw)
+
+        self.assertEqual(MAX_NUMBER_SPELLING, 4096)
+        at_4096 = "[1." + "0" * (MAX_NUMBER_SPELLING - 2) + "]"
+        self.assertEqual(canonicalize(at_4096), b"[1]")
+        at_4096_neg_zero = "[-0." + "0" * (MAX_NUMBER_SPELLING - 3) + "]"
+        self.assertEqual(canonicalize(at_4096_neg_zero), b"[0]")
+        over_4097 = "[1." + "0" * (MAX_NUMBER_SPELLING - 1) + "]"
+        with self.assertRaises(CanonError):
+            canonicalize(over_4097)
+
 
 
 class UnicodeEscapes(unittest.TestCase):

@@ -75,7 +75,10 @@ impl<'c> Authenticated<'c> {
         let refuse =
             |reason: Reason| Err(Refused::local(reason, Stage::VerifyTokens, &call.trace_id));
         match (caller, call.token.is_some(), answer) {
-            (Caller::Workload { .. }, true, Some(Ok(TokenAnswer::Valid(facts)))) => {
+            (Caller::Workload { id, .. }, true, Some(Ok(TokenAnswer::Valid(facts)))) => {
+                if facts.actor.as_ref().is_some_and(|actor| actor != id) {
+                    return refuse(Reason::InvalidToken);
+                }
                 Ok(TokenChecked {
                     call,
                     tag,
@@ -557,7 +560,7 @@ impl<P> fmt::Debug for Ruling<'_, P> {
 /// The payload stays inside. Code outside this crate cannot make a
 /// `Cleared`, or reach the payload of one:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn peek(seen: &tatarus_pep::Cleared<'_, String>) -> &String {
 ///     seen.payload()
 /// }
@@ -809,7 +812,33 @@ fn engine_pause(given: &Refusal, trace_id: &TraceId) -> Option<Refusal> {
 /// the call. An Engine allow is checked against the current revocation
 /// view before forwarding. A refusal whose [`Refused::decider`] is the enforcement point
 /// has no receipt until the adapter spools one.
+///
+/// Production adapters that hold returned verdicts across async waits or
+/// cancellation boundaries should use [`decide_watched`] so dropped Gate 3
+/// reservations and Gate 5c operations are reported to an [`OrphanSink`].
 pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
+    decide_inner(call, ports, None)
+}
+
+/// Runs gates 1 to 7 for one call against `ports`, attaching `orphans` as
+/// soon as Gate 3 reserves budget (`M-60-1` / `AG-AUD-013`).
+///
+/// Any returned [`Forward`], [`Paused`], or [`Refused`] carries `orphans` so
+/// dropping it without settling/releasing the reservation or closing an open
+/// Engine operation reports an [`Orphan`] instead of silently leaking budget.
+pub fn decide_watched<P>(
+    call: &Call<'_>,
+    ports: &mut impl Ports<P>,
+    orphans: OrphanSink,
+) -> Verdict<P> {
+    decide_inner(call, ports, Some(orphans))
+}
+
+fn decide_inner<P>(
+    call: &Call<'_>,
+    ports: &mut impl Ports<P>,
+    orphans: Option<OrphanSink>,
+) -> Verdict<P> {
     let step = match authenticate(call) {
         Ok(step) => step,
         Err(refused) => return Verdict::Refuse(refused),
@@ -828,7 +857,10 @@ pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
     };
     let admission = ports.admit(call, step.token());
     let step = match step.admit(admission) {
-        Ok(step) => step,
+        Ok(step) => match orphans {
+            Some(sink) => step.watched(sink),
+            None => step,
+        },
         Err(refused) => return Verdict::Refuse(refused),
     };
     let rules = ports.route_rules(call);

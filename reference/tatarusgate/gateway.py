@@ -24,6 +24,7 @@ from .protocol import TOOL, Refusal, admission_pin, read_rpc
 class Node:
     def __init__(self, state, backend_port=9444, *, tracing=None, record_policy_inputs=False):
         self.db = state / "evidence.db"
+        self.anchor = state / evidence.ANCHOR_FILENAME
         self.signer = serialization.load_pem_private_key((state / "audit.key").read_bytes(), None)
         self.issuer = serialization.load_pem_public_key((state / "issuer.pub").read_bytes())
         if not isinstance(self.signer, ed25519.Ed25519PrivateKey):
@@ -33,7 +34,7 @@ class Node:
         self.mac_key = (state / "arguments.key").read_bytes()
         if len(self.mac_key) != 32:
             raise ValueError("invalid arguments key")
-        evidence.verify(self.db, self.signer.public_key())
+        evidence.verify(self.db, self.signer.public_key(), anchor_path=self.anchor)
         self.snapshot = Snapshot(state)
         self.pin = self.snapshot.pin
         self.policy = self.snapshot.policy
@@ -104,6 +105,7 @@ class Node:
                     if backend_method == "tools/list":
                         mint_event.pop("arguments_mac", None)
                     mint_receipt = evidence.append(conn, self.signer, mint_event)
+                evidence.sync_anchor(self.db, self.signer, anchor_path=self.anchor)
                 get_current_span().set_attribute("tatarus.receipt_hash", mint_receipt)
                 return token
 
@@ -124,6 +126,7 @@ class Node:
             if policy_sample is not None:
                 event["policy_sample"] = policy_sample
             receipt = evidence.append(conn, self.signer, dict(event, status=status, reason=reason))
+        evidence.sync_anchor(self.db, self.signer, anchor_path=self.anchor)
         if status != 200:
             response = {"error": reason}
         return status, response, receipt
@@ -163,6 +166,7 @@ class Server(TLSServer):
         # The listener and credentials must be ready before existing nodes are fenced.
         try:
             self.node.snapshot.activate(self.node.db)
+            evidence.sync_anchor(self.node.db, self.node.signer, anchor_path=self.node.anchor)
         except BaseException:
             self.server_close()
             raise

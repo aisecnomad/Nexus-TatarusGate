@@ -22,7 +22,7 @@ LEAF_AUDIENCE = "https://catalog.tatarusgate.test/mcp/catalog"
 EGRESS = "spiffe://tatarusgate.test/ns/reference/sa/gateway"
 REQUIRED = ["iss", "aud", "exp", "iat", "sub", "jti", "txn", "scope", "client_id",
             "hops_left", "pod_uid", "cnf", "act"]
-_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _JTI = re.compile(_UUID)
 _TXN = re.compile("del-" + _UUID)
 _USER_SUBJECT = re.compile(r"usr_[0-9a-f]{16}")

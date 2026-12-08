@@ -48,6 +48,10 @@ impl From<PemFiles> for IdentityPaths {
 struct WorkloadFiles {
     workload_api_socket: PathBuf,
     spiffe_id: SpiffeId,
+    #[serde(default)]
+    spire_agent_uid: Option<u32>,
+    #[serde(default)]
+    spire_agent_gid: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -61,13 +65,30 @@ impl IdentityFiles {
     async fn load(self) -> Result<Arc<IdentitySource>> {
         let clock = Arc::new(SystemClock);
         match self {
-            Self::Workload(files) => Ok(IdentitySource::from_workload_api(
-                files.workload_api_socket,
-                files.spiffe_id,
-                clock,
-                WORKLOAD_BOOTSTRAP_TIMEOUT,
-            )
-            .await?),
+            Self::Workload(files) => {
+                if let Some(uid) = files.spire_agent_uid {
+                    let policy = tatarus_net::PeerCredPolicy {
+                        uid,
+                        gid: files.spire_agent_gid,
+                    };
+                    Ok(IdentitySource::from_workload_api_with_peer_policy(
+                        files.workload_api_socket,
+                        files.spiffe_id,
+                        clock,
+                        WORKLOAD_BOOTSTRAP_TIMEOUT,
+                        Some(policy),
+                    )
+                    .await?)
+                } else {
+                    Ok(IdentitySource::from_workload_api(
+                        files.workload_api_socket,
+                        files.spiffe_id,
+                        clock,
+                        WORKLOAD_BOOTSTRAP_TIMEOUT,
+                    )
+                    .await?)
+                }
+            }
             Self::Pem(files) => {
                 let source = IdentitySource::from_files_pinned(files.into(), clock)?;
                 // The file watcher holds a weak reference to the source.

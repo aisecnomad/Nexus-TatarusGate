@@ -143,12 +143,17 @@ pub struct WorkloadApi {
 }
 
 impl WorkloadApi {
-    /// Opens the local agent's X.509-SVID stream. The caller should give
-    /// startup a deadline that includes the first accepted snapshot.
+    /// Opens the local agent's X.509-SVID stream, enforcing a default
+    /// `SO_PEERCRED` check matching the current process's UID (`AG-AUD-052`).
+    /// Deployments where `spire-agent` runs under a dedicated UID should call
+    /// [`Self::connect_with_peer_policy`] with that explicit UID/GID policy.
+    ///
     /// # Errors
-    /// Fails on an unusable local socket or an invalid gRPC response.
+    /// Fails on an unusable local socket, `SO_PEERCRED` mismatch, or an invalid gRPC response.
     pub async fn connect(socket: &Path) -> Result<Self, WorkloadApiError> {
-        Self::connect_with_peer_policy(socket, None).await
+        let policy =
+            PeerCredPolicy::current_process().map_err(|_| WorkloadApiError::PeerCredentials)?;
+        Self::connect_with_peer_policy(socket, Some(policy)).await
     }
 
     /// Opens the local agent's X.509-SVID stream, enforcing an optional Unix

@@ -355,7 +355,9 @@ fn the_public_functions_are_exactly_these() {
         "pipeline::Verified::token",
         "pipeline::authenticate",
         "pipeline::decide",
+        "pipeline::decide_watched",
         "ports::TokenFacts::new",
+        "ports::TokenFacts::with_actor",
         "ports::TokenFacts::with_session_started_at",
         "verdict::Answered::operation",
         "verdict::Answered::record",
@@ -469,6 +471,7 @@ fn the_crate_exports_exactly_these_names() {
         "abandoned",
         "authenticate",
         "decide",
+        "decide_watched",
     ];
     let sources = sources();
     let (_, lib) = sources.iter().find(|(name, _)| name == "lib").unwrap();

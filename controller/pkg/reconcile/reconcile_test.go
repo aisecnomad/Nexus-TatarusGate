@@ -18,24 +18,30 @@ import (
 
 func validBufferedRoute(backend string) RouteSpec {
 	return RouteSpec{
-		Namespace:                 "billing",
-		Name:                      "refunds-mcp",
-		Host:                      "mcp.corp.example",
-		PathPrefix:                "/v1/mcp",
-		BackendName:               backend,
-		Class:                     RouteClassMCP,
-		EnvoyVersion:              EnvoyVersion{Major: 1, Minor: 40, Patch: 0},
-		UseInlineDeepPath:         false,
-		UseHoldMode:               false,
-		BodyMode:                  BodyModeBuffered,
-		MessageTimeoutMS:          600,
-		ExtAuthzFailureModeAllow:  false,
-		ExtProcFailureModeAllow:   false,
-		ObservabilityMode:         false,
-		AllowModeOverride:         false,
-		DisableExtAuthzOverride:   false,
-		DisableExtProcOverride:    false,
-		StripInboundAuthorization: true,
+		Namespace:                      "billing",
+		Name:                           "refunds-mcp",
+		Host:                           "mcp.corp.example",
+		PathPrefix:                     "/v1/mcp",
+		BackendName:                    backend,
+		Class:                          RouteClassMCP,
+		EnvoyVersion:                   EnvoyVersion{Major: 1, Minor: 40, Patch: 0},
+		UseInlineDeepPath:              false,
+		UseHoldMode:                    false,
+		RequestHeaderMode:              HeaderModeSend,
+		BodyMode:                       BodyModeBuffered,
+		RequestTrailerMode:             TrailerModeSend,
+		ResponseHeaderMode:             HeaderModeSend,
+		ResponseBodyMode:               BodyModeBuffered,
+		ResponseTrailerMode:            TrailerModeSend,
+		MessageTimeoutMS:               600,
+		ExtAuthzFailureModeAllow:       false,
+		ExtProcFailureModeAllow:        false,
+		ObservabilityMode:              false,
+		AllowModeOverride:              false,
+		DisableExtAuthzOverride:        false,
+		DisableExtProcOverride:         false,
+		PerRouteProcessingModeOverride: false,
+		StripInboundAuthorization:      true,
 	}
 }
 
@@ -47,8 +53,11 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 	if len(violations) != 0 || emitted == nil {
 		t.Fatalf("expected valid route to pass, got violations=%v", violations)
 	}
-	if emitted.ExtAuthzFailureModeAllow || emitted.ExtProcFailureModeAllow || emitted.ObservabilityMode || emitted.AllowModeOverride {
+	if emitted.ExtAuthzFailureModeAllow || emitted.ExtProcFailureModeAllow || emitted.ObservabilityMode || emitted.AllowModeOverride || emitted.PerRouteProcessingModeOverride {
 		t.Fatalf("emitted route must never enable fail-open, observability, or mode override settings: %+v", emitted)
+	}
+	if emitted.RequestHeaderMode != HeaderModeSend || emitted.RequestTrailerMode != TrailerModeSend || emitted.ResponseHeaderMode != HeaderModeSend || emitted.ResponseBodyMode != BodyModeBuffered || emitted.ResponseTrailerMode != TrailerModeSend {
+		t.Fatalf("emitted route missing explicit request/response inspection modes: %+v", emitted)
 	}
 	if !emitted.EnvoyVersion.IsSupported() {
 		t.Fatalf("emitted route missing supported EnvoyVersion: %+v", emitted.EnvoyVersion)
@@ -111,9 +120,11 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 		t.Fatal("IsUntrustedEdgeHeader(\"content-type\") = true, want false")
 	}
 
-	// 2. Full-duplex streamed requires ServerHoldsBodyUntilChecked=true and exempts MessageTimeoutMS (MODE-079, MODE-081).
+	// 2. Full-duplex streamed requires ServerHoldsBodyUntilChecked=true on both directions
+	// and Request/ResponseTrailerMode=send to exempt MessageTimeoutMS (MODE-079, MODE-081, CC-SWARM-004).
 	fd := validBufferedRoute("payments")
 	fd.BodyMode = BodyModeFullDuplexStreamed
+	fd.ResponseBodyMode = BodyModeFullDuplexStreamed
 	fd.MessageTimeoutMS = 0
 	fd.ServerHoldsBodyUntilChecked = false
 	if _, v := ValidateAndEmitEnvoyRoute(fd, active); len(v) == 0 {
@@ -137,8 +148,28 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 		{"ext_proc_fail_open", func(s *RouteSpec) { s.ExtProcFailureModeAllow = true }, "MODE-080"},
 		{"disable_ext_authz_override", func(s *RouteSpec) { s.DisableExtAuthzOverride = true }, "MODE-083"},
 		{"disable_ext_proc_override", func(s *RouteSpec) { s.DisableExtProcOverride = true }, "MODE-083"},
+		{"per_route_processing_mode_override", func(s *RouteSpec) { s.PerRouteProcessingModeOverride = true }, "MODE-083"},
 		{"observability_mode", func(s *RouteSpec) { s.ObservabilityMode = true }, "MODE-082"},
 		{"allow_mode_override", func(s *RouteSpec) { s.AllowModeOverride = true }, "MODE-082"},
+		{"request_header_mode_skip", func(s *RouteSpec) { s.RequestHeaderMode = HeaderModeSkip }, "MODE-081"},
+		{"request_header_mode_empty", func(s *RouteSpec) { s.RequestHeaderMode = "" }, "MODE-081"},
+		{"request_trailer_mode_skip", func(s *RouteSpec) { s.RequestTrailerMode = TrailerModeSkip }, "MODE-081"},
+		{"request_trailer_mode_empty", func(s *RouteSpec) { s.RequestTrailerMode = "" }, "MODE-081"},
+		{"response_header_mode_skip", func(s *RouteSpec) { s.ResponseHeaderMode = HeaderModeSkip }, "MODE-076"},
+		{"response_header_mode_empty", func(s *RouteSpec) { s.ResponseHeaderMode = "" }, "MODE-076"},
+		{"response_body_mode_none", func(s *RouteSpec) { s.ResponseBodyMode = BodyModeNone }, "MODE-082"},
+		{"response_body_mode_empty", func(s *RouteSpec) { s.ResponseBodyMode = "" }, "MODE-082"},
+		{"response_body_mode_streamed", func(s *RouteSpec) { s.ResponseBodyMode = BodyModeStreamed }, "MODE-082"},
+		{"response_body_mode_buffered_partial", func(s *RouteSpec) { s.ResponseBodyMode = BodyModeBufferedPartial }, "MODE-082"},
+		{"response_trailer_mode_skip", func(s *RouteSpec) { s.ResponseTrailerMode = TrailerModeSkip }, "MODE-081"},
+		{"response_trailer_mode_empty", func(s *RouteSpec) { s.ResponseTrailerMode = "" }, "MODE-081"},
+		{"response_trailer_mode_unknown", func(s *RouteSpec) { s.ResponseTrailerMode = TrailerMode("bogus") }, "MODE-082"},
+		{"asymmetric_full_duplex_zero_timeout", func(s *RouteSpec) {
+			s.BodyMode = BodyModeFullDuplexStreamed
+			s.ResponseBodyMode = BodyModeBuffered
+			s.ServerHoldsBodyUntilChecked = true
+			s.MessageTimeoutMS = 0
+		}, "MODE-079"},
 		{"plain_streamed", func(s *RouteSpec) { s.BodyMode = BodyModeStreamed }, "MODE-082"},
 		{"buffered_partial", func(s *RouteSpec) { s.BodyMode = BodyModeBufferedPartial }, "MODE-082"},
 		{"inherited_200ms_default", func(s *RouteSpec) { s.MessageTimeoutMS = 0 }, "MODE-079"},

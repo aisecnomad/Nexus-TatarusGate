@@ -252,7 +252,7 @@ pub enum EnvoyBodyMode {
     ForbiddenUnheldStream,
 }
 
-/// Plain-Envoy `ext_authz` + `ext_proc` filter configuration audited on every stream.
+/// Plain-Envoy `ext_authz` + `ext_proc` filter configuration audited on every stream (`CC-SWARM-004`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvoyFilterSettings {
     /// Running Envoy major version.
@@ -267,14 +267,20 @@ pub struct EnvoyFilterSettings {
     pub allow_mode_override: bool,
     /// Must be `false` (`MODE-083`): route must not bypass `ext_authz` or `ext_proc`.
     pub route_bypass_detected: bool,
-    /// Request/response body mode.
+    /// Request header mode sends headers to `ext_proc` (`true` required).
+    pub request_headers_sent: bool,
+    /// Request body mode.
     pub body_mode: EnvoyBodyMode,
+    /// Response header mode sends headers to `ext_proc` (`true` required for Gate 8).
+    pub response_headers_sent: bool,
+    /// Response body mode (`Buffered` or `FullDuplexHeldUntilChecked` required for Gate 8).
+    pub response_body_mode: EnvoyBodyMode,
     /// Route can wait for the inline deep inspection deadline.
     pub use_inline_deep_path: bool,
     /// Route can wait for the hold-mode auditor before returning a pending ticket.
     pub use_hold_path: bool,
     /// Configured buffered `ext_proc` message timeout, in milliseconds.
-    /// Held full-duplex mode has no per-message timeout.
+    /// Held full-duplex mode in both directions has no per-message timeout.
     pub message_timeout_ms: u32,
     /// Whether Envoy strips untrusted inbound `Authorization` before upstream.
     pub strips_inbound_authorization: bool,
@@ -291,7 +297,10 @@ impl EnvoyFilterSettings {
             observability_mode: false,
             allow_mode_override: false,
             route_bypass_detected: false,
+            request_headers_sent: true,
             body_mode: EnvoyBodyMode::Buffered,
+            response_headers_sent: true,
+            response_body_mode: EnvoyBodyMode::Buffered,
             use_inline_deep_path: true,
             use_hold_path: false,
             message_timeout_ms: 2_000,
@@ -304,29 +313,40 @@ impl EnvoyFilterSettings {
     pub const fn is_compliant(&self) -> bool {
         let version_ok = self.envoy_major > MIN_ENVOY_MAJOR
             || (self.envoy_major == MIN_ENVOY_MAJOR && self.envoy_minor >= MIN_ENVOY_MINOR);
-        let body_ok = match self.body_mode {
-            EnvoyBodyMode::Buffered => {
-                use tatarus_core::limits::deadline;
-                let mut floor = deadline::ENGINE
-                    .saturating_add(deadline::FAST_PATH)
-                    .saturating_add(deadline::TOKEN_SERVICE);
-                if self.use_inline_deep_path {
-                    floor = floor.saturating_add(deadline::DEEP_PATH_INLINE);
-                }
-                if self.use_hold_path {
-                    floor = floor.saturating_add(deadline::DEEP_PATH_HOLD);
-                }
-                (self.message_timeout_ms as u128) > floor.as_millis()
+        let modes_permitted = !matches!(self.body_mode, EnvoyBodyMode::ForbiddenUnheldStream)
+            && !matches!(
+                self.response_body_mode,
+                EnvoyBodyMode::ForbiddenUnheldStream
+            );
+        let both_full_duplex = matches!(self.body_mode, EnvoyBodyMode::FullDuplexHeldUntilChecked)
+            && matches!(
+                self.response_body_mode,
+                EnvoyBodyMode::FullDuplexHeldUntilChecked
+            );
+        let timeout_ok = if both_full_duplex {
+            true
+        } else {
+            use tatarus_core::limits::deadline;
+            let mut floor = deadline::ENGINE
+                .saturating_add(deadline::FAST_PATH)
+                .saturating_add(deadline::TOKEN_SERVICE);
+            if self.use_inline_deep_path {
+                floor = floor.saturating_add(deadline::DEEP_PATH_INLINE);
             }
-            EnvoyBodyMode::FullDuplexHeldUntilChecked => true,
-            EnvoyBodyMode::ForbiddenUnheldStream => false,
+            if self.use_hold_path {
+                floor = floor.saturating_add(deadline::DEEP_PATH_HOLD);
+            }
+            (self.message_timeout_ms as u128) > floor.as_millis()
         };
         version_ok
             && !self.failure_mode_allow
             && !self.observability_mode
             && !self.allow_mode_override
             && !self.route_bypass_detected
-            && body_ok
+            && self.request_headers_sent
+            && self.response_headers_sent
+            && modes_permitted
+            && timeout_ok
             && self.strips_inbound_authorization
     }
 }

@@ -20,18 +20,20 @@
 //  3. StageEnforce is reachable ONLY from StageAudit after at least
 //     MinAuditPeriod (default and minimum 14 days / 336 hours) of monotonic
 //     elapsed time measured by the Controller's own clock — NOT by the
-//     caller-supplied wall-clock timestamp (M-140-2, fixed 2026-12-07) —
-//     AND only with an explicit non-nil RollbackTrigger
-//     attached (leaving the deployment-specific threshold predicate injectable
-//     until RMP-Q2 is resolved by the maintainer).
-//  4. In StageAudit, Evaluate records would-be refusals in a bounded audit log
-//     without refusing traffic.
+//     caller-supplied wall-clock timestamp (M-140-2, CCA-048) — AND only with
+//     an explicit non-nil RollbackTrigger attached (leaving the
+//     deployment-specific threshold predicate injectable until RMP-Q2 is
+//     resolved by the maintainer).
+//  4. In StageAudit, Evaluate records sanitized, bounded would-be refusals in
+//     an O(1) circular ring buffer without refusing traffic.
 //  5. While in StageEnforce, CheckRollback evaluates the attached
-//     RollbackTrigger and automatically rolls the control back to its
-//     configured RollbackTarget (StageAudit or StageOff), recording a
-//     RollbackEvent and resetting AuditStartedAt so a tripped control cannot
-//     immediately flap back into StageEnforce without completing a fresh audit
-//     window.
+//     RollbackTrigger outside internal mutexes with panic fail-safe recovery
+//     and automatically rolls the control back to its configured RollbackTarget
+//     (StageAudit or StageOff), recording a RollbackEvent and resetting
+//     AuditStartedAt / AuditStartedMono so a tripped control cannot immediately
+//     flap back into StageEnforce without completing a fresh audit window.
+//  6. A caller-supplied future wall-clock timestamp at PromoteToEnforce cannot
+//     wedge Disable or CheckRollback (CCA-048).
 package rollout
 
 import (
@@ -44,6 +46,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -64,6 +67,10 @@ const (
 	// control so an adversarial traffic burst cannot exhaust control-plane RAM.
 	DefaultMaxAuditEvents = 1024
 
+	// MaxControls bounds total registered controls per Controller to prevent
+	// unbounded map growth / memory exhaustion (AG-AUD-065).
+	MaxControls = 4096
+
 	// MaxAuditFieldBytes caps RequestID and WouldRefuseReason strings recorded in
 	// AuditRecord so oversized caller inputs cannot amplify ring-buffer memory.
 	MaxAuditFieldBytes = 512
@@ -73,8 +80,8 @@ const (
 )
 
 var (
-	// ErrInvalidControlID is returned for an empty or malformed control name.
-	ErrInvalidControlID = errors.New("rollout: control ID must be non-empty lowercase ASCII [a-z0-9._-]")
+	// ErrInvalidControlID is returned for an empty, traversal-like, or malformed control name.
+	ErrInvalidControlID = errors.New("rollout: control ID must be lowercase ASCII [a-z0-9._-] starting and ending with [a-z0-9] without '..'")
 	// ErrFoundationHasNoAuditMode is returned when any caller attempts to
 	// register a Phase 0 foundation as tunable or transition it to off/audit
 	// mode (RMP-003).
@@ -83,6 +90,8 @@ var (
 	ErrControlAlreadyRegistered = errors.New("rollout: control is already registered")
 	// ErrControlNotFound is returned when referencing an unregistered control.
 	ErrControlNotFound = errors.New("rollout: control not found")
+	// ErrMaxControlsExceeded is returned when the Controller's control table is full.
+	ErrMaxControlsExceeded = errors.New("rollout: maximum number of registered controls exceeded")
 	// ErrInvalidTransition is returned for any disallowed stage jump (e.g.
 	// Off -> Enforce directly, or starting a tunable control outside StageOff).
 	ErrInvalidTransition = errors.New("rollout: invalid rollout stage transition")
@@ -96,8 +105,11 @@ var (
 	// attempted before MinAuditPeriod has elapsed in StageAudit.
 	ErrAuditWindowIncomplete = errors.New("rollout: two-week audit window has not yet elapsed (RMP-002)")
 	// ErrClockRollback is returned when a supplied timestamp is zero or precedes
-	// the control's last state-transition timestamp (fail closed).
+	// the control's last state-transition / observation timestamp (fail closed).
 	ErrClockRollback = errors.New("rollout: non-monotonic or zero timestamp refused")
+	// ErrInvalidTelemetry is returned when a TelemetrySnapshot violates basic
+	// accounting invariants (Errors > TotalRequests or Refusals > TotalRequests).
+	ErrInvalidTelemetry = errors.New("rollout: invalid telemetry snapshot counters")
 	// ErrMissingRollbackTrigger is returned when promotion to StageEnforce is
 	// attempted without an automatic rollback predicate attached (RMP-002).
 	ErrMissingRollbackTrigger = errors.New("rollout: automatic rollback trigger is required to enforce (RMP-002)")
@@ -230,10 +242,46 @@ type controlEntry struct {
 	// this reading, never from a caller-supplied timestamp (M-140-2).
 	auditStartedMono time.Time
 	enforcedAt       time.Time
-	auditEvents      []AuditRecord
+	auditRing        []AuditRecord
+	auditHead        int
+	auditLen         int
 	auditEventCount  uint64
 	rollbackCount    uint64
 	lastRollback     *RollbackEvent
+}
+
+func (e *controlEntry) appendAuditLocked(rec AuditRecord, capLimit int) {
+	if capLimit <= 0 {
+		return
+	}
+	if len(e.auditRing) < capLimit {
+		e.auditRing = append(e.auditRing, rec)
+		e.auditLen = len(e.auditRing)
+		return
+	}
+	e.auditRing[e.auditHead] = rec
+	e.auditHead = (e.auditHead + 1) % capLimit
+	e.auditLen = capLimit
+}
+
+func (e *controlEntry) clearAuditLocked() {
+	e.auditRing = nil
+	e.auditHead = 0
+	e.auditLen = 0
+}
+
+func (e *controlEntry) snapshotAuditLocked() []AuditRecord {
+	if e.auditLen == 0 {
+		return nil
+	}
+	out := make([]AuditRecord, e.auditLen)
+	if len(e.auditRing) == e.auditLen && e.auditHead > 0 {
+		n := copy(out, e.auditRing[e.auditHead:])
+		copy(out[n:], e.auditRing[:e.auditHead])
+		return out
+	}
+	copy(out, e.auditRing[:e.auditLen])
+	return out
 }
 
 // Clock returns the Controller's own reading of the current time. The audit
@@ -270,7 +318,7 @@ func NewController(now time.Time) (*Controller, error) {
 // audit-window measurement. A nil clock behaves as time.Now. The clock is
 // the only time source for the promotion window; the `now` arguments to the
 // stage methods are record-keeping wall-clock timestamps and can no longer
-// shorten the window (M-140-2).
+// shorten the window or wedge Disable/CheckRollback (M-140-2, CCA-048).
 func NewControllerWithClock(now time.Time, clock Clock) (*Controller, error) {
 	if now.IsZero() {
 		return nil, ErrClockRollback
@@ -325,6 +373,9 @@ func (c *Controller) RegisterFoundation(id string, now time.Time) error {
 	defer c.mu.Unlock()
 	if _, exists := c.controls[id]; exists {
 		return ErrControlAlreadyRegistered
+	}
+	if len(c.controls) >= MaxControls {
+		return ErrMaxControlsExceeded
 	}
 	c.controls[id] = &controlEntry{
 		id:             id,
@@ -381,6 +432,9 @@ func (c *Controller) RegisterTunable(
 		}
 		return ErrControlAlreadyRegistered
 	}
+	if len(c.controls) >= MaxControls {
+		return ErrMaxControlsExceeded
+	}
 	c.controls[id] = &controlEntry{
 		id:             id,
 		class:          ClassTunable,
@@ -391,6 +445,20 @@ func (c *Controller) RegisterTunable(
 		lastTransition: utc,
 	}
 	return nil
+}
+
+// RegisterFromSpec strictly parses raw JSON ControlSpec bytes and registers
+// the tunable control in StageOff.
+func (c *Controller) RegisterFromSpec(raw []byte, now time.Time) (ControlSpec, error) {
+	spec, err := ParseControlSpecStrictly(raw)
+	if err != nil {
+		return ControlSpec{}, err
+	}
+	auditPeriod := time.Duration(spec.AuditPeriodDays) * 24 * time.Hour
+	if err := c.RegisterTunable(spec.ID, auditPeriod, spec.RollbackTarget, now); err != nil {
+		return ControlSpec{}, err
+	}
+	return spec, nil
 }
 
 // EnterAudit transitions a tunable control from StageOff to StageAudit and
@@ -423,6 +491,7 @@ func (c *Controller) EnterAudit(id string, now time.Time) error {
 	entry.auditStartedAt = stamped
 	entry.auditStartedMono = c.now()
 	entry.lastTransition = stamped
+	entry.clearAuditLocked()
 	return nil
 }
 
@@ -490,7 +559,8 @@ func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now ti
 	return nil
 }
 
-// Disable transitions a tunable control back to StageOff. Phase 0 foundations
+// Disable transitions a tunable control back to StageOff, clearing stale
+// enforcement/audit timestamps and retained audit records. Phase 0 foundations
 // cannot be disabled and fail closed with ErrFoundationHasNoAuditMode. As an
 // emergency safety valve, Disable never refuses a non-zero timestamp due to
 // prior transition skew (CCA-048): the time stored is `now`, lowered to the
@@ -515,6 +585,8 @@ func (c *Controller) Disable(id string, now time.Time) error {
 	entry.triggerGen++
 	entry.auditStartedAt = time.Time{}
 	entry.auditStartedMono = time.Time{}
+	entry.enforcedAt = time.Time{}
+	entry.clearAuditLocked()
 	entry.lastTransition = stamped
 	return nil
 }
@@ -534,19 +606,36 @@ func (c *Controller) rollbackTelemetryFloor(lastTransition time.Time) time.Time 
 	return floor
 }
 
+// invokeTriggerSafely runs a caller-supplied RollbackTrigger outside any
+// Controller lock and converts panics into a fail-safe rollback (AG-AUD-018,
+// TG-AUD-071).
+func invokeTriggerSafely(trig RollbackTrigger, snapshot TelemetrySnapshot) (shouldRollback bool, reason string) {
+	defer func() {
+		if r := recover(); r != nil {
+			shouldRollback = true
+			reason = "rollback trigger panicked (fail-safe)"
+		}
+	}()
+	return trig(snapshot)
+}
+
 // CheckRollback evaluates an enforcing control's RollbackTrigger against
 // snapshot. The user-supplied RollbackTrigger is invoked outside c.mu so a
 // trigger inspecting Controller state (State, AuditEvents, ControlIDs) cannot
-// deadlock and slow triggers cannot stall concurrent Evaluate calls. Stale
-// telemetry older than min(lastTransition, controllerClock) is refused with
-// ErrClockRollback so replayed pre-enforcement snapshots cannot downgrade
-// enforcement, while clamped transition timestamps and step-back tolerance
-// prevent CCA-048 wedges. The event time is ObservedAt, lowered to the
-// Controller clock and, after a clock step-back, raised to the last
-// transition, so RollbackEvent.OccurredAt can differ from snapshot.ObservedAt.
+// deadlock and slow triggers cannot stall concurrent Evaluate calls, and any
+// panic is converted to a fail-safe rollback. Stale telemetry older than
+// min(lastTransition, controllerClock) is refused with ErrClockRollback so
+// replayed pre-enforcement snapshots cannot downgrade enforcement, while
+// clamped transition timestamps and step-back tolerance prevent CCA-048 wedges.
+// The event time is ObservedAt, lowered to the Controller clock and, after a
+// clock step-back, raised to the last transition, so RollbackEvent.OccurredAt
+// can differ from snapshot.ObservedAt.
 func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*RollbackEvent, error) {
 	if snapshot.ObservedAt.IsZero() {
 		return nil, ErrClockRollback
+	}
+	if snapshot.Errors > snapshot.TotalRequests || snapshot.Refusals > snapshot.TotalRequests {
+		return nil, ErrInvalidTelemetry
 	}
 	utc := snapshot.ObservedAt.UTC()
 	snapshot.ObservedAt = utc
@@ -590,13 +679,9 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 		return c.applyRollbackLocked(entry, "missing rollback trigger", stamped), nil
 	}
 
-	shouldRollback, reason := trigger(snapshot)
+	shouldRollback, rawReason := invokeTriggerSafely(trigger, snapshot)
 	if !shouldRollback {
 		return nil, nil
-	}
-	reason = truncateUTF8(strings.TrimSpace(reason), MaxRolloutReasonBytes)
-	if reason == "" {
-		reason = "rollback trigger fired"
 	}
 
 	c.mu.Lock()
@@ -610,6 +695,10 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 	}
 	if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) {
 		return nil, ErrClockRollback
+	}
+	reason := sanitizeText(rawReason, MaxRolloutReasonBytes)
+	if reason == "" {
+		reason = "rollback trigger fired"
 	}
 	stamped := c.clampTransitionTime(utc, entry.lastTransition)
 	return c.applyRollbackLocked(entry, reason, stamped), nil
@@ -626,13 +715,16 @@ func (c *Controller) applyRollbackLocked(entry *controlEntry, reason string, now
 	entry.stage = entry.rollbackTarget
 	entry.trigger = nil
 	entry.triggerGen++
+	entry.enforcedAt = time.Time{}
 	entry.lastTransition = now
 	if entry.rollbackTarget == StageAudit {
 		entry.auditStartedAt = now
 		entry.auditStartedMono = c.now()
+		entry.clearAuditLocked()
 	} else {
 		entry.auditStartedAt = time.Time{}
 		entry.auditStartedMono = time.Time{}
+		entry.clearAuditLocked()
 	}
 	entry.rollbackCount++
 	eventCopy := event
@@ -642,10 +734,13 @@ func (c *Controller) applyRollbackLocked(entry *controlEntry, reason string, now
 
 // Evaluate applies the control's current stage to a candidate decision:
 //   - StageOff: allows traffic without recording an audit refusal.
-//   - StageAudit: allows traffic; if candidateWouldRefuse is true, records an
-//     AuditRecord and marks WouldRefuse=true.
+//   - StageAudit: allows traffic; if candidateWouldRefuse is true, records a
+//     sanitized, bounded AuditRecord and marks WouldRefuse=true.
 //   - StageEnforce / StageAlwaysEnforce: refuses when candidateWouldRefuse is
 //     true, otherwise allows.
+//
+// Read-only evaluation paths use RLock so concurrent checks never serialize
+// behind a write lock (L-140-4).
 func (c *Controller) Evaluate(
 	id string,
 	requestID string,
@@ -657,11 +752,55 @@ func (c *Controller) Evaluate(
 		return EvaluationResult{}, ErrClockRollback
 	}
 	utc := now.UTC()
-	boundedReqID := truncateUTF8(requestID, MaxAuditFieldBytes)
-	boundedReason := truncateUTF8(refuseReason, MaxAuditFieldBytes)
+	boundedReason := sanitizeText(refuseReason, MaxAuditFieldBytes)
+
+	c.mu.RLock()
+	entry, ok := c.controls[id]
+	if !ok {
+		c.mu.RUnlock()
+		return EvaluationResult{}, ErrControlNotFound
+	}
+	stage := entry.stage
+	if stage != StageAudit || !candidateWouldRefuse {
+		c.mu.RUnlock()
+		switch stage {
+		case StageOff:
+			return EvaluationResult{
+				Stage: StageOff,
+				Allow: true,
+			}, nil
+		case StageAudit:
+			return EvaluationResult{
+				Stage: StageAudit,
+				Allow: true,
+			}, nil
+		case StageEnforce, StageAlwaysEnforce:
+			if candidateWouldRefuse {
+				return EvaluationResult{
+					Stage:       stage,
+					Allow:       false,
+					WouldRefuse: true,
+					RefuseCode:  boundedReason,
+				}, nil
+			}
+			return EvaluationResult{
+				Stage: stage,
+				Allow: true,
+			}, nil
+		default:
+			return EvaluationResult{
+				Stage:      stage,
+				Allow:      false,
+				RefuseCode: "invalid_rollout_stage",
+			}, ErrInvalidTransition
+		}
+	}
+	c.mu.RUnlock()
+
+	boundedReqID := sanitizeText(requestID, MaxAuditFieldBytes)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.controls[id]
+	entry, ok = c.controls[id]
 	if !ok {
 		return EvaluationResult{}, ErrControlNotFound
 	}
@@ -672,43 +811,25 @@ func (c *Controller) Evaluate(
 			Allow: true,
 		}, nil
 	case StageAudit:
-		if candidateWouldRefuse {
-			entry.auditEventCount++
-			rec := AuditRecord{
-				ControlID:         entry.id,
-				RequestID:         boundedReqID,
-				WouldRefuseReason: boundedReason,
-				ObservedAt:        utc,
-			}
-			if len(entry.auditEvents) >= c.maxAuditEvents {
-				copy(entry.auditEvents, entry.auditEvents[1:])
-				entry.auditEvents[len(entry.auditEvents)-1] = rec
-			} else {
-				entry.auditEvents = append(entry.auditEvents, rec)
-			}
-			return EvaluationResult{
-				Stage:       StageAudit,
-				Allow:       true,
-				WouldRefuse: true,
-				RefuseCode:  boundedReason,
-			}, nil
-		}
+		entry.auditEventCount++
+		entry.appendAuditLocked(AuditRecord{
+			ControlID:         entry.id,
+			RequestID:         boundedReqID,
+			WouldRefuseReason: boundedReason,
+			ObservedAt:        utc,
+		}, c.maxAuditEvents)
 		return EvaluationResult{
-			Stage: StageAudit,
-			Allow: true,
+			Stage:       StageAudit,
+			Allow:       true,
+			WouldRefuse: true,
+			RefuseCode:  boundedReason,
 		}, nil
 	case StageEnforce, StageAlwaysEnforce:
-		if candidateWouldRefuse {
-			return EvaluationResult{
-				Stage:       entry.stage,
-				Allow:       false,
-				WouldRefuse: true,
-				RefuseCode:  boundedReason,
-			}, nil
-		}
 		return EvaluationResult{
-			Stage: entry.stage,
-			Allow: true,
+			Stage:       entry.stage,
+			Allow:       false,
+			WouldRefuse: true,
+			RefuseCode:  boundedReason,
 		}, nil
 	default:
 		// Fail closed on any impossible stage.
@@ -749,7 +870,7 @@ func (c *Controller) State(id string) (ControlState, error) {
 	}, nil
 }
 
-// AuditEvents returns a copy of recorded would-be-refusal events for a control.
+// AuditEvents returns a chronological copy of recorded would-be-refusal events for a control.
 func (c *Controller) AuditEvents(id string) ([]AuditRecord, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -757,9 +878,7 @@ func (c *Controller) AuditEvents(id string) ([]AuditRecord, error) {
 	if !ok {
 		return nil, ErrControlNotFound
 	}
-	out := make([]AuditRecord, len(entry.auditEvents))
-	copy(out, entry.auditEvents)
-	return out, nil
+	return entry.snapshotAuditLocked(), nil
 }
 
 // ControlIDs returns all registered control IDs in sorted order.
@@ -772,6 +891,39 @@ func (c *Controller) ControlIDs() []string {
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+// sanitizeText neutralizes terminal/log injection control bytes (< 0x20, 0x7F,
+// C1 0x80..0x9F), Unicode line/paragraph separators (U+2028/U+2029), and Cf
+// format/Bidi control runes, capping strings to maxBytes along valid UTF-8
+// rune boundaries.
+func sanitizeText(raw string, maxBytes int) string {
+	if maxBytes <= 0 || raw == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxBytes))
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) {
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if r == utf8.RuneError {
+			continue
+		}
+		n := utf8.RuneLen(r)
+		if n <= 0 || b.Len()+n > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // MaxControlSpecBytes bounds serialized ControlSpec JSON payloads to 64 KiB.
@@ -790,8 +942,8 @@ type ControlSpec struct {
 // rejecting payloads exceeding MaxControlSpecBytes, invalid UTF-8, BOM, lone
 // surrogate escapes, non-JSON whitespace, duplicate keys, unknown or
 // case-folded fields, fractional/exponent numbers, trailing JSON tokens, Phase 0
-// foundation IDs, initial stages other than StageOff, and audit windows
-// outside [14, MaxAuditPeriodDays] days.
+// foundation IDs, initial stages other than StageOff, explicit empty
+// rollback_target, and audit windows outside [14, MaxAuditPeriodDays] days.
 func ParseControlSpecStrictly(raw []byte) (ControlSpec, error) {
 	if len(raw) > MaxControlSpecBytes {
 		return ControlSpec{}, fmt.Errorf("%w: control spec exceeds %d bytes", ErrInvalidConfig, MaxControlSpecBytes)
@@ -892,11 +1044,12 @@ func ParseControlSpecStrictly(raw []byte) (ControlSpec, error) {
 	if spec.AuditPeriodDays > MaxAuditPeriodDays {
 		return ControlSpec{}, ErrAuditPeriodTooLong
 	}
-	if spec.RollbackTarget == "" {
+	if seen["rollback_target"] {
+		if spec.RollbackTarget != StageAudit && spec.RollbackTarget != StageOff {
+			return ControlSpec{}, ErrInvalidRollbackTarget
+		}
+	} else {
 		spec.RollbackTarget = StageAudit
-	}
-	if spec.RollbackTarget != StageAudit && spec.RollbackTarget != StageOff {
-		return ControlSpec{}, ErrInvalidRollbackTarget
 	}
 	return spec, nil
 }
@@ -1078,31 +1231,21 @@ func validateControlID(id string) error {
 	if len(id) == 0 || len(id) > 128 {
 		return ErrInvalidControlID
 	}
-	if strings.Trim(id, ".") == "" {
+	isAlnum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	if !isAlnum(id[0]) || !isAlnum(id[len(id)-1]) {
 		return ErrInvalidControlID
 	}
 	for i := 0; i < len(id); i++ {
 		b := id[i]
-		isLower := b >= 'a' && b <= 'z'
-		isDigit := b >= '0' && b <= '9'
 		isPunct := b == '.' || b == '_' || b == '-'
-		if !isLower && !isDigit && !isPunct {
+		if !isAlnum(b) && !isPunct {
+			return ErrInvalidControlID
+		}
+		if b == '.' && i > 0 && id[i-1] == '.' {
 			return ErrInvalidControlID
 		}
 	}
 	return nil
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
 }

@@ -723,11 +723,39 @@ fn envoy_requires_buffered_timeout_headroom_for_each_selected_inspection_path() 
         assert!(settings.is_compliant());
     }
 
+    // Both request & response full-duplex held modes exempt message_timeout, while
+    // buffered response direction still enforces timeout headroom (`CC-SWARM-004`).
     settings.body_mode = EnvoyBodyMode::FullDuplexHeldUntilChecked;
     settings.message_timeout_ms = 0;
+    assert!(
+        !settings.is_compliant(),
+        "buffered response direction still requires message_timeout > floor"
+    );
+    settings.response_body_mode = EnvoyBodyMode::FullDuplexHeldUntilChecked;
     assert!(settings.is_compliant());
     settings.body_mode = EnvoyBodyMode::ForbiddenUnheldStream;
     assert!(!settings.is_compliant());
+
+    // Response-side bypasses, mode overrides, and per-route bypasses all fail closed (`CC-SWARM-004`).
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.response_body_mode = EnvoyBodyMode::ForbiddenUnheldStream;
+    assert!(!bad.is_compliant());
+
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.response_headers_sent = false;
+    assert!(!bad.is_compliant());
+
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.request_headers_sent = false;
+    assert!(!bad.is_compliant());
+
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.allow_mode_override = true;
+    assert!(!bad.is_compliant());
+
+    let mut bad = EnvoyFilterSettings::hardened_default();
+    bad.route_bypass_detected = true;
+    assert!(!bad.is_compliant());
 }
 
 #[test]

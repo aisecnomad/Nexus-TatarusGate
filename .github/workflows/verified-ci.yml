@@ -549,6 +549,8 @@ jobs:
       # The policy is required: without deny.toml, cargo-deny would check
       # against its defaults and pass, so deleting the file would switch the
       # policy off without failing anything.
+      - name: Workspace pins, single declaration and no member-level features
+        run: python3 tools/ci/check_workspace_deps.py
       - name: deny.toml is present
         run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }
       - name: fuzz/deny.toml is present
