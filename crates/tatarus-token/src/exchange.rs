@@ -22,8 +22,9 @@ const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 /// The shortest lifetime a request may ask for. A token's `exp` is in whole
 /// seconds and is rounded down, which can take up to a second off; two
 /// seconds is the shortest request that always leaves
-/// [`MIN_TOKEN_LIFETIME`]. Only the tree's end can then cut a token shorter,
-/// and that is [`ExchangeError::TreeEnded`].
+/// [`MIN_TOKEN_LIFETIME`]. Only the tree's end or the parent's expiry can
+/// then cut a token shorter, and those are [`ExchangeError::TreeEnded`] and
+/// [`ExchangeError::ParentExpired`].
 const MIN_REQUESTED_LIFETIME: Duration = Duration::from_secs(2);
 
 /// What a callee is, as the Registry records it. Whether a delegation spends
@@ -196,8 +197,11 @@ pub struct Minted {
 /// then the tree's state, then the request. A caller that is not the parent's
 /// audience therefore learns nothing about the tree.
 ///
-/// Nothing is clamped except the token's lifetime, which is capped at sixty
-/// seconds and at the tree's end. Every other bound is refused when exceeded.
+/// Nothing is clamped except the token's lifetime: the child expires at the
+/// earliest of `now + lifetime` (sixty seconds at most), the parent's expiry
+/// and the tree's end. A child that would then live under one second is
+/// refused before the call is charged. Every other
+/// bound is refused when exceeded.
 ///
 /// A workload that exchanges a token for its own audience is nested in `act`
 /// again, as rule 1 says of every exchange, so `act` records each exchange
@@ -341,6 +345,11 @@ pub fn exchange(
         return Err(ExchangeError::TreeEnded);
     }
     let exp = tree_capped_exp.min(parent.exp);
+    // The parent's expiry can leave less than the minimum, which the tree's
+    // end check above does not see. Refused here, before the call is charged.
+    if UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME {
+        return Err(ExchangeError::ParentExpired);
+    }
 
     let claims = DelegationClaims {
         iss: ctx.issuer.clone(),

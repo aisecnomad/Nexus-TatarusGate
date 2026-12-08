@@ -594,20 +594,24 @@ fn an_expired_parent_is_refused_at_its_exp_and_not_before() {
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
     let request = ask(RECONCILER, "agent:invoke");
     let exp = UnixMillis::from_secs(world.root().exp);
+    // A parent is exchanged while at least the minimum token lifetime (one
+    // second) is left on it, because the child cannot outlive it.
     assert!(
         world
             .run(
                 &coordinator,
                 &world.root(),
                 &request,
-                exp.minus(Duration::from_millis(1))
+                exp.minus(Duration::from_secs(1))
             )
             .is_ok()
     );
-    assert_eq!(
-        refused(world.run(&coordinator, &world.root(), &request, exp)),
-        ExchangeError::ParentExpired
-    );
+    for now in [exp.minus(Duration::from_millis(1)), exp] {
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &request, now)),
+            ExchangeError::ParentExpired
+        );
+    }
 }
 
 #[test]
@@ -868,11 +872,11 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
 }
 
 #[test]
-fn a_child_is_not_capped_at_its_parents_remaining_lifetime() {
-    // Preserves the traceability test identifier (`DEL-074`) while enforcing
-    // normative temporal attenuation (`TG-AUD-011`): `exp = min(now + ttl,
-    // parent.exp, tree.ends_at())`. Renewal without a parent token is the
-    // distinct path for work outliving a single hop's token.
+fn a_child_is_capped_at_its_parents_expiry() {
+    // INV-02 and `DEL-074`: `exp = min(now + ttl, parent.exp, tree.ends_at())`.
+    // A child never outlives the token it was exchanged from. Work that
+    // outlasts a single token continues by renewal, which is a separate path
+    // that needs no parent token.
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
     let mut parent = world.root();
@@ -881,8 +885,7 @@ fn a_child_is_not_capped_at_its_parents_remaining_lifetime() {
         .run(&coordinator, &parent, &ask(RECONCILER, "agent:invoke"), NOW)
         .unwrap()
         .claims;
-    assert_eq!(claims.exp, NOW.as_secs() + 5);
-    assert!(claims.exp <= parent.exp);
+    assert_eq!(claims.exp, parent.exp);
 
     // When parent has a full 60s remaining and a shorter 15s TTL is requested,
     // `now + ttl` binds.
@@ -894,6 +897,31 @@ fn a_child_is_not_capped_at_its_parents_remaining_lifetime() {
         .unwrap()
         .claims;
     assert_eq!(short_claims.exp, NOW.as_secs() + 15);
+}
+
+#[test]
+fn a_child_that_the_parents_expiry_would_leave_under_a_second_is_refused() {
+    // `exp` is in whole seconds. A parent that expires at the next second
+    // boundary, asked 900 ms before it, would yield a 100 ms child: useless to
+    // its holder, and still charged to the tree. The cap is applied before
+    // the minimum lifetime is checked, so the exchange is refused and no
+    // token is minted for the tree to pay for.
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let mut parent = world.root();
+    parent.exp = NOW.as_secs() + 1;
+    let now = NOW.plus(Duration::from_millis(900));
+    let request = ask(RECONCILER, "agent:invoke");
+    assert_eq!(
+        refused(world.run(&coordinator, &parent, &request, now)),
+        ExchangeError::ParentExpired
+    );
+
+    // A full second left is the least that is minted, and it is not charged
+    // until it is.
+    let ok = world.run(&coordinator, &parent, &request, NOW).unwrap();
+    assert_eq!(ok.claims.exp, parent.exp);
+    assert_eq!(ok.tree.calls_made(), world.tree.calls_made() + 1);
 }
 
 // ---------------------------------------------------------------------------
