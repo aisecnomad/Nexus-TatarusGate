@@ -249,6 +249,7 @@ proptest! {
             failure_mode_allow: override_fails_open,
             grpc_service_overridden: false,
             processing_request_modifier: false,
+                async_mode: None,
         });
         let expected_ok = every_part_processed(&mode) && override_fails_open != Some(true);
         let audited = audit_envoy_config(&cfg);

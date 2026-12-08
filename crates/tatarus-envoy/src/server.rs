@@ -345,9 +345,10 @@ where
 /// ```
 /// fn release(
 ///     forward: tatarus_envoy::EnvoyForward<Vec<u8>>,
-/// ) -> (Vec<u8>, tatarus_pep::Dispatched) {
+/// ) -> (Vec<u8>, tatarus_envoy::HeaderMutation, tatarus_pep::Dispatched) {
 ///     let (reply, dispatched) = forward.dispatch();
-///     (reply.body_replacement, dispatched)
+///     let (body, headers) = reply.into_reply_parts();
+///     (body, headers, dispatched)
 /// }
 /// ```
 ///
@@ -455,17 +456,48 @@ impl<P: AsRef<[u8]>> EnvoyForward<P> {
 ///
 /// A reply that carries only the header mutation lets Envoy forward the
 /// client's own body, including fields the canonical rebuild drops, so the
-/// two data planes would send different bytes.
+/// two data planes would send different bytes. The fields are private so an
+/// adapter cannot move `header_mutation` out without also receiving
+/// `body_replacement` via [`EnvoyUpstreamRequest::into_reply_parts`]:
+///
+/// ```compile_fail,E0616
+/// fn drop_body(reply: tatarus_envoy::EnvoyUpstreamRequest<Vec<u8>>) -> tatarus_envoy::HeaderMutation {
+///     reply.header_mutation
+/// }
+/// ```
 ///
 /// `Debug` redacts `body_replacement`.
+#[must_use = "both body_replacement and header_mutation must be applied to the ext_proc reply"]
 pub struct EnvoyUpstreamRequest<P> {
     /// The Engine-authorised payload (for MCP, the canonical rebuild) that
     /// replaces the client's request body.
-    pub body_replacement: P,
+    body_replacement: P,
     /// Header mutations: untrusted-header removals, the Gate 7
-    /// `authorization` credential, `x-tatarus-operation-id` and the
-    /// replacement's `content-length`.
-    pub header_mutation: HeaderMutation,
+    /// `authorization` credential, `x-tatarus-operation-id`, `transfer-encoding`
+    /// removal, and the replacement's `content-length`.
+    header_mutation: HeaderMutation,
+}
+
+impl<P> EnvoyUpstreamRequest<P> {
+    /// Consumes the reply into `(body_replacement, header_mutation)` together so
+    /// the transport adapter receives both parts of the Envoy `ext_proc` answer
+    /// in a single step.
+    #[must_use]
+    pub fn into_reply_parts(self) -> (P, HeaderMutation) {
+        (self.body_replacement, self.header_mutation)
+    }
+
+    /// Borrow the Engine-authorised body replacement payload.
+    #[must_use]
+    pub const fn body_replacement(&self) -> &P {
+        &self.body_replacement
+    }
+
+    /// Borrow the upstream header mutations paired with [`Self::body_replacement`].
+    #[must_use]
+    pub const fn header_mutation(&self) -> &HeaderMutation {
+        &self.header_mutation
+    }
 }
 
 impl<P> fmt::Debug for EnvoyUpstreamRequest<P> {

@@ -161,6 +161,7 @@ fn wire_rehearsal_template_skips_the_response_and_the_audit_refuses_it() {
         failure_mode_allow: None,
         grpc_service_overridden: false,
         processing_request_modifier: false,
+        async_mode: None,
     });
     let errs = audit_envoy_config(&routed).unwrap_err();
     assert!(errs.iter().all(|e| matches!(

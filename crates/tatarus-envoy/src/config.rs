@@ -234,6 +234,11 @@ pub struct ExtProcRouteOverride {
     /// Whether `overrides.processing_request_modifier` is set. Must be
     /// `false` (see [`ExtProcConfig::processing_request_modifier`]).
     pub processing_request_modifier: bool,
+    /// `overrides.async_mode`, when set. Must not be `Some(true)`: async mode
+    /// makes Envoy forward the call without waiting for the processing server's
+    /// verdict, bypassing mediation (`MODE-082`, `MODE-083`).
+    #[serde(default)]
+    pub async_mode: Option<bool>,
 }
 
 /// Status Envoy's `ext_proc` filter returns when the processing server errs,
@@ -418,6 +423,9 @@ pub enum ConfigViolation {
     /// `ext_proc` is in observability mode (`MODE-082`).
     #[error("ext_proc observability_mode=true is forbidden on governed routes")]
     ObservabilityModeEnabled,
+    /// `ext_proc` route override enables `async_mode` (`MODE-082`, `MODE-083`).
+    #[error("ext_proc async_mode=true is forbidden on governed routes")]
+    ExtProcAsyncModeEnabled,
     /// `ext_proc` permits runtime processing-mode overrides (`MODE-081`, `MODE-082`).
     #[error("ext_proc allow_mode_override=true is forbidden on governed routes")]
     ModeOverrideAllowed,
@@ -662,6 +670,9 @@ pub fn audit_envoy_config(
             on_route.push(ConfigViolation::ExtProcDecoratorConfigured {
                 field: "processing_request_modifier",
             });
+        }
+        if route_override.async_mode == Some(true) {
+            on_route.push(ConfigViolation::ExtProcAsyncModeEnabled);
         }
         if let Some(mode) = &route_override.processing_mode {
             check_processing_mode(mode, &mut on_route);
@@ -1138,6 +1149,7 @@ mod tests {
             failure_mode_allow: None,
             grpc_service_overridden: true,
             processing_request_modifier: true,
+            async_mode: None,
         }];
         assert_eq!(
             only(&cfg),
@@ -1186,6 +1198,7 @@ mod tests {
                 failure_mode_allow: None,
                 grpc_service_overridden: false,
                 processing_request_modifier: false,
+                async_mode: None,
             },
             ExtProcRouteOverride {
                 route: "tools-closed".to_owned(),
@@ -1193,6 +1206,7 @@ mod tests {
                 failure_mode_allow: Some(false),
                 grpc_service_overridden: false,
                 processing_request_modifier: false,
+                async_mode: None,
             },
         ];
         assert!(audit_envoy_config(&cfg).is_ok());
@@ -1209,6 +1223,7 @@ mod tests {
                 failure_mode_allow: None,
                 grpc_service_overridden: false,
                 processing_request_modifier: false,
+                async_mode: None,
             },
             ExtProcRouteOverride {
                 route: "tools-open".to_owned(),
@@ -1216,6 +1231,7 @@ mod tests {
                 failure_mode_allow: Some(true),
                 grpc_service_overridden: false,
                 processing_request_modifier: false,
+                async_mode: None,
             },
         ];
         let found = weakened(&cfg);
@@ -1252,6 +1268,7 @@ mod tests {
                 failure_mode_allow: None,
                 grpc_service_overridden: false,
                 processing_request_modifier: false,
+                async_mode: None,
             }];
             assert_eq!(
                 weakened(&cfg),
@@ -1274,6 +1291,7 @@ mod tests {
             failure_mode_allow: None,
             grpc_service_overridden: false,
             processing_request_modifier: false,
+            async_mode: None,
         }];
         assert_eq!(
             weakened(&cfg),
@@ -1309,6 +1327,28 @@ mod tests {
             );
         }
         cfg.ext_authz.status_on_error = Some(REQUIRED_EXT_AUTHZ_STATUS_ON_ERROR);
+        assert!(audit_envoy_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn per_route_async_mode_override_is_refused() {
+        let mut cfg = valid_config();
+        cfg.ext_proc.route_overrides = vec![ExtProcRouteOverride {
+            route: "async-bypass".to_owned(),
+            processing_mode: None,
+            failure_mode_allow: None,
+            grpc_service_overridden: false,
+            processing_request_modifier: false,
+            async_mode: Some(true),
+        }];
+        assert_eq!(
+            audit_envoy_config(&cfg).unwrap_err(),
+            vec![ConfigViolation::ExtProcOverrideWeakensRoute {
+                route: "async-bypass".to_owned(),
+                violation: Box::new(ConfigViolation::ExtProcAsyncModeEnabled),
+            }]
+        );
+        cfg.ext_proc.route_overrides[0].async_mode = Some(false);
         assert!(audit_envoy_config(&cfg).is_ok());
     }
 }

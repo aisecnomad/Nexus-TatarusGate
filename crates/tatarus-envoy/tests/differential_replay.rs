@@ -336,13 +336,13 @@ const CLIENT_BODY: &[u8] = br#"{"jsonrpc":"2.0","method":"tools/call","id":1,"_m
 /// `ext_proc` answers the body message with `reply`: the body mutation
 /// replaces the client's buffered body ([`CLIENT_BODY`]).
 fn stock_envoy_upstream_body(reply: &EnvoyUpstreamRequest<Vec<u8>>) -> Vec<u8> {
-    reply.body_replacement.clone()
+    reply.body_replacement().clone()
 }
 
 /// The `content-length` the reply sets on the upstream request, if any.
 fn upstream_content_length(reply: &EnvoyUpstreamRequest<Vec<u8>>) -> Option<&str> {
     reply
-        .header_mutation
+        .header_mutation()
         .set_headers()
         .iter()
         .find(|(name, _)| name == "content-length")
@@ -831,7 +831,7 @@ fn envoy_forward_replaces_client_body_with_engine_authorised_payload() {
         assert_eq!(upstream_content_length(&reply), Some(length.as_str()));
         assert!(
             !reply
-                .header_mutation
+                .header_mutation()
                 .remove_headers
                 .iter()
                 .any(|h| h == "content-length"),
@@ -839,14 +839,14 @@ fn envoy_forward_replaces_client_body_with_engine_authorised_payload() {
         );
         assert!(
             reply
-                .header_mutation
+                .header_mutation()
                 .remove_headers
                 .iter()
                 .any(|h| h == "transfer-encoding"),
             "transfer-encoding must be removed alongside content-length (RFC 9112 §6.3)"
         );
         assert_eq!(
-            reply.header_mutation.authorization(),
+            reply.header_mutation().authorization(),
             Some("Bearer backend-jwt-body")
         );
 
