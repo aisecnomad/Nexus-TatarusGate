@@ -13,7 +13,7 @@ use tatarus_core::{
     BackendName, EnforcementMode, Jti, KeyId, OperationId, Outcome, PodUid, Reason, RuleId,
     Sha256Digest, SpiffeId, Subject, ToolName, TraceId, Txn, UnixMillis,
 };
-use tatarus_crypto::dsse::{self, Envelope};
+use tatarus_crypto::dsse::{self, Envelope, EnvelopeSignature};
 use tatarus_crypto::{
     KeyManager, KeyManagerError, PublicKey, RootKeyClass, RootSigner, SignatureAlgorithm, Signer,
     sha256,
@@ -32,6 +32,20 @@ pub const RUNTIME_RECEIPT_SCHEMA: &str = "nexus-symbiote/runtime-receipt/v1";
 
 /// Schema identifier for a node-signed RFC 6962 Merkle checkpoint (`OBS-072`, `OBS-073`).
 pub const CHECKPOINT_SCHEMA: &str = "tatarusgate/audit-checkpoint/v1";
+
+/// Schema identifier of the statement the Audit Ledger signs when it countersigns a checkpoint
+/// (`OBS-075`, `OBS-085`).
+pub const LEDGER_COUNTERSIGNATURE_SCHEMA: &str = "tatarusgate/ledger-countersignature/v1";
+
+/// DSSE payload type of a [`LedgerCountersignaturePayload`].
+///
+/// It has the form of the kinds in [`tatarus_trust::payload_type`] and names a kind of its own,
+/// so a node-signed checkpoint envelope ([`payload_type::CHECKPOINT`]) can never pass as the
+/// ledger's countersignature, nor the countersignature as a checkpoint. It is the Audit Ledger's
+/// own statement about a checkpoint it received, not a WAL statement, so it is not one of the
+/// kinds a WAL replica admits.
+pub const LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE: &str =
+    "application/vnd.tatarusgate.ledger-countersignature.v1+json";
 
 /// Maximum serialized DSSE receipt or checkpoint envelope size (`64 KiB`).
 pub const MAX_AUDIT_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -360,15 +374,55 @@ impl SignedCheckpoint {
     }
 }
 
+/// What the Audit Ledger attests when it countersigns a checkpoint (`OBS-075`, `OBS-085`).
+///
+/// The countersignature is the ledger's evidence of *which* node statement it received, under
+/// *which* node signature, *when* it arrived, whether it arrived late, and when the ledger signed.
+/// All of that is inside the signed body, so a holder of a stored checkpoint or an exported
+/// evidence pack cannot move `received_at`, clear `arrived_late`, or pick the instant at which
+/// the ledger root must have been in force: [`CountersignedCheckpoint::verify_signatures`] reads
+/// those facts from this body only and compares them with the record around it.
+///
+/// A countersignature made with a leaked root key after that root was retired is still
+/// detectable only through an external time anchor; what this body closes is the rewriting of
+/// arrival metadata and the choice of verifying root by whoever holds the record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerCountersignaturePayload {
+    /// Always [`LEDGER_COUNTERSIGNATURE_SCHEMA`].
+    pub schema: String,
+    /// The Audit Ledger that countersigned.
+    pub ledger_id: SpiffeId,
+    /// Identifier of the [`RootKeyClass::LedgerCheckpoint`] key that signed this statement.
+    pub ledger_key_id: KeyId,
+    /// SHA-256 of the canonical [`CheckpointPayload`] bytes the node signed.
+    pub node_payload_digest: Sha256Digest,
+    /// Identifier of the node audit key whose signature the ledger verified.
+    pub node_key_id: KeyId,
+    /// SHA-256 of the node's signature bytes, so the countersignature names one node envelope.
+    pub node_signature_digest: Sha256Digest,
+    /// When the ledger received the checkpoint (`OBS-085` tamper-window evidence).
+    pub received_at: UnixMillis,
+    /// Whether the checkpoint arrived two or more intervals after the previous one (`OBS-085`).
+    pub arrived_late: bool,
+    /// When the ledger signed. Never earlier than `received_at`; it may be much later when the
+    /// Key Manager was unavailable at arrival and the countersignature was deferred.
+    pub countersigned_at: UnixMillis,
+}
+
 /// Verification and countersignature state for a node-authenticated checkpoint (`OBS-075`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointStatus {
     /// Countersigned by [`RootKeyClass::LedgerCheckpoint`] inside the Key Manager.
     Countersigned {
-        /// DSSE envelope signed by `RootKeyClass::LedgerCheckpoint` over the canonical `CheckpointPayload`.
+        /// DSSE envelope of type [`LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE`], signed by
+        /// `RootKeyClass::LedgerCheckpoint` over a canonical [`LedgerCountersignaturePayload`]
+        /// that binds the node's checkpoint and signature, `received_at`, `arrived_late` and
+        /// `countersigned_at`.
         ledger_countersignature: Envelope,
-        /// Timestamp when the ledger countersigned the checkpoint.
+        /// Timestamp when the ledger countersigned the checkpoint. A convenience copy of the
+        /// signed body's `countersigned_at`; verification refuses a record where they differ.
         countersigned_at: UnixMillis,
     },
     /// The node signature is valid, but the ledger does not yet attest to the receipt prefix.
@@ -397,8 +451,18 @@ impl CountersignedCheckpoint {
     /// Verifies both the node's signature (against `node_key`) and, when countersigned, the
     /// Audit Ledger's `RootKeyClass::LedgerCheckpoint` signature (against `roots`).
     ///
+    /// The countersignature is accepted only when its signed [`LedgerCountersignaturePayload`]
+    /// names this exact node checkpoint and node signature and agrees with the record's
+    /// `received_at`, `arrived_late` and `countersigned_at`; when the node signed no later than
+    /// `received_at` plus [`MAX_RECEIPT_CLOCK_SKEW`] and the ledger signed no earlier than it
+    /// received; and when the ledger root that verified was in force at the *signed*
+    /// `countersigned_at`. The unsigned fields of the record therefore cannot steer which root
+    /// is consulted or rewrite the arrival evidence (`OBS-085`).
+    ///
     /// # Errors
-    /// Returns [`LedgerError`] if either cryptographic signature or canonical payload check fails.
+    /// Returns [`LedgerError`] if either cryptographic signature or canonical payload check fails,
+    /// or [`LedgerError::InvalidCountersignature`] when the countersignature does not bind this
+    /// record.
     pub fn verify_signatures(
         &self,
         node_key: &PublicKey,
@@ -407,6 +471,7 @@ impl CountersignedCheckpoint {
         if self.node_envelope.payload_type != payload_type::CHECKPOINT {
             return Err(LedgerError::WrongPayloadType);
         }
+        let node_signature = single_node_signature(&self.node_envelope)?;
         let expected_key_id = node_key.key_id();
         let resolve_node = |id: &KeyId| (*id == expected_key_id).then(|| node_key.clone());
         let verified_node =
@@ -423,12 +488,17 @@ impl CountersignedCheckpoint {
             countersigned_at,
         } = &self.status
         {
-            if ledger_countersignature.payload_type != payload_type::CHECKPOINT {
+            if ledger_countersignature.payload_type != LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE {
                 return Err(LedgerError::WrongPayloadType);
             }
+            // The root is found by key identifier among every `LedgerCheckpoint` root the
+            // deployment has pinned; whether it was in force is decided below, at the instant the
+            // ledger itself signed, never at an instant the record's holder wrote.
             let resolve_root = |id: &KeyId| {
                 roots
-                    .roots_for(RootKeyClass::LedgerCheckpoint, *countersigned_at)
+                    .roots()
+                    .iter()
+                    .filter(|r| r.class == RootKeyClass::LedgerCheckpoint)
                     .find(|r| r.key.key_id() == *id)
                     .map(|r| r.key.clone())
             };
@@ -438,12 +508,84 @@ impl CountersignedCheckpoint {
                 MAX_AUDIT_ENVELOPE_BYTES,
             )
             .map_err(|e| LedgerError::InvalidCountersignature(e.to_string()))?;
-            if verified_ledger.payload() != canonical {
+            let body: LedgerCountersignaturePayload =
+                parse_as(verified_ledger.payload(), &JSON_LIMITS)
+                    .map_err(|_| LedgerError::NonCanonicalPayload)?;
+            let body_canonical = canonical_bytes_of(&body)
+                .map_err(|e| LedgerError::CanonicalEncoding(e.to_string()))?;
+            if body_canonical != verified_ledger.payload() {
                 return Err(LedgerError::NonCanonicalPayload);
+            }
+            if body.schema != LEDGER_COUNTERSIGNATURE_SCHEMA {
+                return Err(LedgerError::InvalidSchema);
+            }
+            if body.node_payload_digest != sha256(&canonical) {
+                return Err(countersignature_mismatch(
+                    "countersignature names a different checkpoint payload",
+                ));
+            }
+            if body.node_key_id != node_signature.keyid
+                || body.node_signature_digest != sha256(&node_signature.sig)
+            {
+                return Err(countersignature_mismatch(
+                    "countersignature names a different node signature",
+                ));
+            }
+            if body.received_at != self.received_at {
+                return Err(countersignature_mismatch(
+                    "received_at differs from the countersigned received_at",
+                ));
+            }
+            if body.arrived_late != self.arrived_late {
+                return Err(countersignature_mismatch(
+                    "arrived_late differs from the countersigned arrived_late",
+                ));
+            }
+            if body.countersigned_at != *countersigned_at {
+                return Err(countersignature_mismatch(
+                    "countersigned_at differs from the countersigned countersigned_at",
+                ));
+            }
+            if self.payload.signed_at > body.received_at.plus(MAX_RECEIPT_CLOCK_SKEW) {
+                return Err(countersignature_mismatch(
+                    "checkpoint signed_at is later than its countersigned arrival allows",
+                ));
+            }
+            if body.countersigned_at < body.received_at {
+                return Err(countersignature_mismatch(
+                    "countersigned_at precedes received_at",
+                ));
+            }
+            if !verified_ledger.is_signed_by(&body.ledger_key_id) {
+                return Err(countersignature_mismatch(
+                    "countersignature was not made by the ledger key it names",
+                ));
+            }
+            let root_in_force = roots
+                .roots_for(RootKeyClass::LedgerCheckpoint, body.countersigned_at)
+                .any(|r| r.key.key_id() == body.ledger_key_id);
+            if !root_in_force {
+                return Err(countersignature_mismatch(
+                    "ledger root was not in force when the ledger signed",
+                ));
             }
         }
         Ok(())
     }
+}
+
+/// The one node signature a checkpoint envelope must carry.
+fn single_node_signature(envelope: &Envelope) -> Result<&EnvelopeSignature, LedgerError> {
+    match envelope.signatures.as_slice() {
+        [only] => Ok(only),
+        _ => Err(LedgerError::InvalidSignature(
+            "checkpoint envelope must carry exactly 1 node signature".to_owned(),
+        )),
+    }
+}
+
+fn countersignature_mismatch(what: &str) -> LedgerError {
+    LedgerError::InvalidCountersignature(what.to_owned())
 }
 
 /// Lifecycle state of a node replica's stream to the Audit Ledger (`OBS-064`, `OBS-065`).
@@ -1119,22 +1261,6 @@ impl AuditLedger {
             }
         }
 
-        let status = if parsed.tree_size <= state.merkle.len() {
-            parsed.verify_prefix(
-                &state.merkle,
-                receipt_link_at(parsed.tree_size, &state.receipts, &[]),
-                state.checkpoints.last().map(|cp| &cp.payload),
-            )?;
-            try_countersign_bytes(&self.ledger_identity, key_manager, &canonical, received_at)?
-        } else if parsed.last_receipt_link_hash.is_none() {
-            return Err(LedgerError::CheckpointRootMismatch {
-                node_id,
-                tree_size: parsed.tree_size,
-            });
-        } else {
-            CheckpointStatus::PendingReceiptVerification
-        };
-
         let prev_time = state
             .checkpoints
             .last()
@@ -1143,6 +1269,32 @@ impl AuditLedger {
             .plus(CHECKPOINT_INTERVAL)
             .plus(CHECKPOINT_INTERVAL);
         let arrived_late = received_at >= next_due;
+
+        let status = if parsed.tree_size <= state.merkle.len() {
+            parsed.verify_prefix(
+                &state.merkle,
+                receipt_link_at(parsed.tree_size, &state.receipts, &[]),
+                state.checkpoints.last().map(|cp| &cp.payload),
+            )?;
+            try_countersign(
+                &self.ledger_identity,
+                key_manager,
+                &CountersignInput {
+                    canonical_payload: &canonical,
+                    node_signature: only_sig,
+                    received_at,
+                    arrived_late,
+                    countersigned_at: received_at,
+                },
+            )?
+        } else if parsed.last_receipt_link_hash.is_none() {
+            return Err(LedgerError::CheckpointRootMismatch {
+                node_id,
+                tree_size: parsed.tree_size,
+            });
+        } else {
+            CheckpointStatus::PendingReceiptVerification
+        };
 
         let record = CountersignedCheckpoint {
             payload: parsed,
@@ -1242,6 +1394,16 @@ impl AuditLedger {
                     cp.status = CheckpointStatus::PendingCountersignature;
                 }
                 if matches!(cp.status, CheckpointStatus::PendingCountersignature) {
+                    if as_of < cp.received_at {
+                        // A countersignature dated before the arrival it attests would never
+                        // verify; refuse rather than record an unverifiable statement.
+                        if first_error.is_none() {
+                            first_error = Some(countersignature_mismatch(
+                                "countersigning instant precedes the checkpoint's received_at",
+                            ));
+                        }
+                        break;
+                    }
                     let canonical = match canonical_bytes_of(&cp.payload) {
                         Ok(bytes) => bytes,
                         Err(err) => {
@@ -1251,11 +1413,25 @@ impl AuditLedger {
                             break;
                         }
                     };
-                    let new_status = match try_countersign_bytes(
+                    let node_signature = match single_node_signature(&cp.node_envelope) {
+                        Ok(sig) => sig,
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                            break;
+                        }
+                    };
+                    let new_status = match try_countersign(
                         &self.ledger_identity,
                         key_manager,
-                        &canonical,
-                        as_of,
+                        &CountersignInput {
+                            canonical_payload: &canonical,
+                            node_signature,
+                            received_at: cp.received_at,
+                            arrived_late: cp.arrived_late,
+                            countersigned_at: as_of,
+                        },
                     ) {
                         Ok(status) => status,
                         Err(err) => {
@@ -1817,11 +1993,24 @@ fn receipt_link_at(
         .map(|receipt| receipt.link_hash)
 }
 
-fn try_countersign_bytes(
+/// What the Audit Ledger binds into one countersignature.
+struct CountersignInput<'a> {
+    /// Canonical bytes of the node's [`CheckpointPayload`].
+    canonical_payload: &'a [u8],
+    /// The node's one signature over those bytes.
+    node_signature: &'a EnvelopeSignature,
+    /// When the ledger received the checkpoint.
+    received_at: UnixMillis,
+    /// Whether it arrived late (`OBS-085`).
+    arrived_late: bool,
+    /// When the ledger signs; `received_at` on the live path, later for a deferred countersignature.
+    countersigned_at: UnixMillis,
+}
+
+fn try_countersign(
     ledger_identity: &SpiffeId,
     key_manager: &dyn KeyManager,
-    canonical_payload: &[u8],
-    countersigned_at: UnixMillis,
+    input: &CountersignInput<'_>,
 ) -> Result<CheckpointStatus, LedgerError> {
     let root_signer =
         match RootSigner::new(key_manager, RootKeyClass::LedgerCheckpoint, ledger_identity) {
@@ -1832,10 +2021,28 @@ fn try_countersign_bytes(
             Err(other) => return Err(LedgerError::KeyManager(other)),
         };
 
-    match dsse::sign(payload_type::CHECKPOINT, canonical_payload, &[&root_signer]) {
+    let body = LedgerCountersignaturePayload {
+        schema: LEDGER_COUNTERSIGNATURE_SCHEMA.to_owned(),
+        ledger_id: ledger_identity.clone(),
+        ledger_key_id: root_signer.key_id(),
+        node_payload_digest: sha256(input.canonical_payload),
+        node_key_id: input.node_signature.keyid.clone(),
+        node_signature_digest: sha256(&input.node_signature.sig),
+        received_at: input.received_at,
+        arrived_late: input.arrived_late,
+        countersigned_at: input.countersigned_at,
+    };
+    let body_bytes =
+        canonical_bytes_of(&body).map_err(|e| LedgerError::CanonicalEncoding(e.to_string()))?;
+
+    match dsse::sign(
+        LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE,
+        &body_bytes,
+        &[&root_signer],
+    ) {
         Ok(ledger_countersignature) => Ok(CheckpointStatus::Countersigned {
             ledger_countersignature,
-            countersigned_at,
+            countersigned_at: input.countersigned_at,
         }),
         Err(dsse::DsseError::Sign(tatarus_crypto::SignError::Unavailable)) => {
             Ok(CheckpointStatus::PendingCountersignature)
