@@ -672,3 +672,72 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
     assert_eq!(guard.last_bundle_version(), 5);
     assert_eq!(guard.last_revocation_seq(), 10);
 }
+
+#[test]
+fn revocation_list_persists_atomically_across_restart_and_refuses_symlinks_or_tampering() {
+    use tatarus_node_state::NodeStateVerifier;
+
+    let pki = TestPki::new();
+    let node_id = spiffe("gateway", "node-restart");
+    let compromised_signer = pki.enroll_node(&node_id, Some(pod(9)));
+    let state = tree_state(&node_id, Some(pod(9)), 11);
+    let signed_before_compromise = compromised_signer.sign_tree_state(&state, NOW).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let rev_path = dir.path().join("node-revocations.json");
+
+    let mut revocations = NodeKeyRevocationList::new();
+    revocations.revoke(compromised_signer.key_id(), *compromised_signer.serial());
+    revocations.save_to_path(&rev_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&rev_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "persisted revocation list must be mode 0o600");
+    }
+
+    // Simulate process restart: reload from disk into a fresh verifier and confirm the
+    // compromised node key remains revoked.
+    let reloaded = NodeKeyRevocationList::load_from_path(&rev_path).unwrap();
+    assert_eq!(reloaded, revocations);
+    let mut fresh_verifier = NodeStateVerifier::new();
+    assert!(matches!(
+        fresh_verifier.verify_and_advance(
+            &signed_before_compromise,
+            Some(&node_id),
+            None,
+            &pki.roots,
+            &reloaded,
+            NOW,
+        ),
+        Err(NodeStateError::KeyRevoked { .. })
+    ));
+
+    // Symlink targets must be refused on both save and load.
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("symlink-revocations.json");
+        std::os::unix::fs::symlink(&rev_path, &link_path).unwrap();
+        assert!(matches!(
+            revocations.save_to_path(&link_path),
+            Err(NodeStateError::Persistence(_))
+        ));
+        assert!(matches!(
+            NodeKeyRevocationList::load_from_path(&link_path),
+            Err(NodeStateError::Persistence(_))
+        ));
+    }
+
+    // Non-canonical JSON (extra whitespace or unknown fields) must fail closed.
+    let non_canonical = dir.path().join("non-canonical.json");
+    std::fs::write(
+        &non_canonical,
+        b"{ \"revoked_keys\": [], \"revoked_serials\": [] }\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        NodeKeyRevocationList::load_from_path(&non_canonical),
+        Err(NodeStateError::Canonical)
+    ));
+}

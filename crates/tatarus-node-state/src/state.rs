@@ -1,20 +1,23 @@
 //! Per-node certified security state signing and verification (`RMP-039`, `RMP-046`).
 //!
-//! DORMANT (2026-12-07, M-144-1): this crate has no production consumer on
-//! main — single commit `f1b86d21` (PR #144, 11 files, crate + tests + docs
-//! only) and no workspace crate depends on `tatarus-node-state`.
-//! `NodeKeyRevocationList` is in-memory only: a restart un-revokes a
-//! compromised key. Do not rely on it until it is wired into a
-//! delegation-tree consumer with durable, reloaded revocation state.
-//! See `docs/kernel/known-limits.md`.
+//! DORMANT (2026-12-07, M-144-1): no workspace crate currently depends on
+//! `tatarus-node-state` yet. [`NodeKeyRevocationList`] provides canonical JSON
+//! serialization and atomic `0o600` durable file persistence
+//! ([`NodeKeyRevocationList::save_to_path`] / [`NodeKeyRevocationList::load_from_path`]),
+//! and any future delegation-tree consumer MUST persist and reload the
+//! revocation list before verifying node states. See `docs/kernel/known-limits.md`.
 
 use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{KeyId, PodUid, Sha256Digest, SpiffeId, Subject, Txn, UnixMillis};
 use tatarus_crypto::dsse::{self, Envelope};
+use tatarus_crypto::random::random_array;
 use tatarus_crypto::sig::{SignatureAlgorithm, Signer};
 use tatarus_trust::{
     CertificateError, CertificateSerial, CertifiedKey, NodeChain, TrustRoots, verify_node_chain,
@@ -25,6 +28,11 @@ pub const NODE_STATE_PAYLOAD_TYPE: &str = "application/vnd.tatarusgate.node-stat
 
 const MAX_STATE_BYTES: usize = 16 * 1024;
 const STATE_LIMITS: Limits = Limits::new(MAX_STATE_BYTES, 8, 256);
+
+/// Maximum serialized size (`256 KiB`) accepted when loading a persisted
+/// [`NodeKeyRevocationList`] (`M-144-1`).
+pub const MAX_REVOCATION_LIST_BYTES: usize = 256 * 1024;
+const REVOCATION_LIST_LIMITS: Limits = Limits::new(MAX_REVOCATION_LIST_BYTES, 8, 16_384);
 
 /// Maximum lifetime (`expires_at - signed_at`) permitted for a signed node security
 /// state, matching the 8-hour maximum delegation tree lifetime (`TG-AUD-068`).
@@ -173,10 +181,14 @@ pub enum NodeStateError {
     /// Compromise re-signing drill inputs are empty, inconsistent, or reuse the revoked key.
     #[error("compromise re-sign drill preconditions violated: {0}")]
     DrillPrecondition(&'static str),
+    /// Reading or atomically persisting the durable [`NodeKeyRevocationList`] failed (`M-144-1`).
+    #[error("node key revocation persistence failed: {0}")]
+    Persistence(#[from] io::Error),
 }
 
 /// Per-node revocation list of compromised node audit keys (`RMP-046`).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeKeyRevocationList {
     revoked_keys: BTreeSet<KeyId>,
     revoked_serials: BTreeSet<CertificateSerial>,
@@ -205,6 +217,146 @@ impl NodeKeyRevocationList {
     #[must_use]
     pub fn revoked_count(&self) -> usize {
         self.revoked_keys.len()
+    }
+
+    /// Serializes this revocation list into RFC 8785 canonical JSON bytes.
+    ///
+    /// # Errors
+    /// Returns [`NodeStateError::Canonical`] if canonical encoding fails.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, NodeStateError> {
+        canonical_bytes_of(self).map_err(|_| NodeStateError::Canonical)
+    }
+
+    /// Parses and verifies a revocation list from strict RFC 8785 canonical JSON bytes.
+    ///
+    /// # Errors
+    /// Returns [`NodeStateError::Canonical`] if `bytes` exceed [`MAX_REVOCATION_LIST_BYTES`],
+    /// contain unknown or duplicate fields, or are not in canonical form.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, NodeStateError> {
+        if bytes.len() > MAX_REVOCATION_LIST_BYTES {
+            return Err(NodeStateError::Canonical);
+        }
+        let parsed: Self =
+            parse_as(bytes, &REVOCATION_LIST_LIMITS).map_err(|_| NodeStateError::Canonical)?;
+        let roundtrip = parsed.to_canonical_bytes()?;
+        if roundtrip != bytes {
+            return Err(NodeStateError::Canonical);
+        }
+        Ok(parsed)
+    }
+
+    /// Atomically persists this revocation list to `path` (`0o600` regular file,
+    /// `fsync`ed temporary file + atomic rename + parent directory sync) so a
+    /// process restart cannot un-revoke a compromised node key (`M-144-1`).
+    ///
+    /// # Errors
+    /// Refuses symlink destinations, missing parent directories, CSPRNG failures,
+    /// canonical encoding failures, or I/O errors.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), NodeStateError> {
+        if path.as_os_str().is_empty() {
+            return Err(NodeStateError::Persistence(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "revocation list path must not be empty",
+            )));
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Err(NodeStateError::Persistence(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "revocation list path must name a regular UTF-8 file",
+            )));
+        };
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+                    return Err(NodeStateError::Persistence(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to overwrite symlink or directory revocation list target",
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(NodeStateError::Persistence(err)),
+        }
+
+        let bytes = self.to_canonical_bytes()?;
+        let nonce = random_array::<8>().map_err(|_| {
+            NodeStateError::Persistence(io::Error::other("CSPRNG unavailable for temp file nonce"))
+        })?;
+        let mut suffix = String::with_capacity(16);
+        for b in nonce {
+            suffix.push_str(&format!("{b:02x}"));
+        }
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{suffix}"));
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp_path)?;
+        let write_and_sync = (|| -> io::Result<()> {
+            tmp_file.write_all(&bytes)?;
+            tmp_file.sync_all()?;
+            drop(tmp_file);
+            fs::rename(&tmp_path, path)?;
+            if let Ok(dir) = fs::File::open(parent) {
+                drop(dir.sync_all());
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_and_sync {
+            drop(fs::remove_file(&tmp_path));
+            return Err(NodeStateError::Persistence(err));
+        }
+        Ok(())
+    }
+
+    /// Loads and verifies a persisted revocation list from `path` (`M-144-1`).
+    ///
+    /// # Errors
+    /// Refuses symlinks, non-regular files, TOCTOU descriptor swaps, oversized files,
+    /// non-canonical JSON, or I/O failures.
+    pub fn load_from_path(path: &Path) -> Result<Self, NodeStateError> {
+        let sym = fs::symlink_metadata(path)?;
+        if !sym.file_type().is_file() {
+            return Err(NodeStateError::Persistence(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "revocation list path is not a regular file",
+            )));
+        }
+        let file = fs::File::open(path)?;
+        let fd_meta = file.metadata()?;
+        if !fd_meta.file_type().is_file() {
+            return Err(NodeStateError::Persistence(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "opened revocation list descriptor is not a regular file",
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if sym.dev() != fd_meta.dev() || sym.ino() != fd_meta.ino() {
+                return Err(NodeStateError::Persistence(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "revocation list path changed during open",
+                )));
+            }
+        }
+        let cap = u64::try_from(MAX_REVOCATION_LIST_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(cap).read_to_end(&mut buf)?;
+        if buf.len() > MAX_REVOCATION_LIST_BYTES {
+            return Err(NodeStateError::Canonical);
+        }
+        Self::from_canonical_bytes(&buf)
     }
 }
 

@@ -20,9 +20,9 @@ pub use compromise::{
     execute_compromise_resign_from_authority,
 };
 pub use state::{
-    MAX_NODE_STATE_TTL, MAX_TRACKED_TREE_WATERMARKS, NODE_STATE_PAYLOAD_TYPE,
-    NodeKeyRevocationList, NodeStateError, NodeStateSigner, NodeStateVerifier, SignedNodeState,
-    TreeSecurityState, VerifiedNodeState, verify_node_state,
+    MAX_NODE_STATE_TTL, MAX_REVOCATION_LIST_BYTES, MAX_TRACKED_TREE_WATERMARKS,
+    NODE_STATE_PAYLOAD_TYPE, NodeKeyRevocationList, NodeStateError, NodeStateSigner,
+    NodeStateVerifier, SignedNodeState, TreeSecurityState, VerifiedNodeState, verify_node_state,
 };
 pub use time::{
     AuthenticatedTimeGuard, FreshnessStatement, MAX_AUTH_TIME_SKEW, TimeError, TimeSourceKind,

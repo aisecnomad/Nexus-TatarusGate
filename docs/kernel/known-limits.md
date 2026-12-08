@@ -61,7 +61,7 @@ development CA signs any pod UID, so the cap is not a security control there.
 
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |
-| M-144-1 | Medium | DORMANT (2026-12-07): `NodeKeyRevocationList` (`crates/tatarus-node-state/src/state.rs:107-109`) has no production consumer — single commit `f1b86d21` (PR #144, 11 files, crate + tests + docs only) and no workspace crate depends on `tatarus-node-state`. The revocation list is in-memory only (`BTreeSet`s, no `Serialize`/`Deserialize`, no save/load): a restart un-revokes a compromised key. | Do not rely on node-state revocation until it is wired into a delegation-tree consumer. | Wire `verify_node_state` into the delegation-tree consumer; persist the revocation list durably and reload it before any verification; test restart-does-not-un-revoke. |
+| M-144-1 | Medium | DORMANT (2026-12-07): no workspace crate currently depends on `tatarus-node-state` yet. `NodeKeyRevocationList` provides canonical JSON serialization and atomic `0o600` durable file persistence (`save_to_path` / `load_from_path`), but `verify_node_state` and `NodeStateVerifier` are not yet wired into a deployed delegation-tree consumer process. | Persist and reload `NodeKeyRevocationList` at startup before calling `verify_node_state` or `NodeStateVerifier::verify_and_advance`; do not treat `tatarus-node-state` as an active runtime control until wired. | Wire `NodeStateVerifier` and `NodeKeyRevocationList::load_from_path` / `save_to_path` into the delegation-tree consumer binary. |
 
 ## tatarus-wal
 
