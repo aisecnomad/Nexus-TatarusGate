@@ -1,4 +1,11 @@
-"""Single-node, transactional evidence and revocation store for the reference rig."""
+"""Single-node, transactional evidence and revocation store for the reference rig.
+
+Limitation (TG-AUD H-04): this reference implementation stores the genesis
+hash in the same SQLite database as the receipt chain.  An attacker with
+filesystem access can truncate and re-compute from a chosen point.  The
+production Rust chain (``tatarus-revocation``) mitigates this with a separate
+signed, append-only journal whose integrity is rooted outside the database.
+"""
 
 import sqlite3
 import time
@@ -78,6 +85,9 @@ def verify(path, public_key):
 def export_verified(path, public_key, output, *, expected_head=None):
     """Authenticate the entire SQLite snapshot before writing its wire receipts."""
     with transaction(path) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        if mode != "wal":
+            raise RuntimeError(f"expected WAL journal mode, got {mode!r}")
         count, head = verify_snapshot(conn, public_key)
         if expected_head is not None and head != expected_head:
             raise ValueError("receipt head differs from the expected head")

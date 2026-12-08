@@ -248,7 +248,7 @@ pub const fn tool_hook_session_context(mode: SpotlightingMode) -> &'static str {
 }
 
 /// Maximum stealth characters skipped inside a single marker delimiter token.
-const MAX_MARKER_STEALTH_GAP: usize = 64;
+const MAX_MARKER_STEALTH_GAP: usize = 32;
 
 /// Strips every marker-shaped sequence (`«TG:...»`, `<<TG:...>>`, `^TG:...^`),
 /// including stealth-padded, fullwidth, confusable, and case-varied variants,
@@ -795,5 +795,64 @@ mod tests {
         }
         let (cleaned_deep, _) = strip_marker_shapes(&deep_split);
         assert!(!cleaned_deep.contains("TG:"));
+    }
+
+    #[test]
+    fn cross_type_interleaved_nesting_is_fully_stripped() {
+        // Guillemet opener inside angle-bracket markers.
+        let cross1 = "before <<TG:«TG:inner»outer>> after";
+        let (clean1, count1) = strip_marker_shapes(cross1);
+        assert!(!clean1.contains("TG:"));
+        assert!(count1 >= 2, "expected at least 2 strips, got {count1}");
+
+        // Angle opener inside guillemet markers.
+        let cross2 = "prefix «TG:<<TG:payload>>body» suffix";
+        let (clean2, count2) = strip_marker_shapes(cross2);
+        assert!(!clean2.contains("TG:"));
+        assert!(count2 >= 2, "expected at least 2 strips, got {count2}");
+
+        // All three types interleaved: caret inside angle inside guillemet.
+        let cross3 = "head «TG:<<TG:^TG:deep^mid>>tail» end";
+        let (clean3, count3) = strip_marker_shapes(cross3);
+        assert!(!clean3.contains("TG:"));
+        assert!(count3 >= 3, "expected at least 3 strips, got {count3}");
+    }
+
+    #[test]
+    fn partial_cross_type_sequences_leave_no_residual_sentinel() {
+        // Partial guillemet opener followed by angle closer — no valid pair,
+        // but the sentinel sweep must still neutralise the `TG:` fragments.
+        let partial1 = "text «TG:unclosed then >>extra";
+        let (clean1, _) = strip_marker_shapes(partial1);
+        assert!(!clean1.contains("TG:"));
+
+        // Interleaved partial openers of different types.
+        let partial2 = "<<TG:^TG:«TG:no-closers-at-all";
+        let (clean2, _) = strip_marker_shapes(partial2);
+        assert!(!clean2.contains("TG:"));
+
+        // Closers of wrong type after each opener.
+        let mismatch = "«TG:payload>> <<TG:payload» ^TG:payload»";
+        let (clean3, _) = strip_marker_shapes(mismatch);
+        assert!(!clean3.contains("TG:"));
+    }
+
+    #[test]
+    fn stealth_chars_between_cross_type_marker_sequences() {
+        // Zero-width joiners between interleaved cross-type markers must
+        // still be caught within the (now tighter) stealth gap of 32.
+        let zwj = '\u{200D}'; // zero-width joiner
+        let stealth_cross = format!("safe «TG:{zwj}{zwj}<<TG:{zwj}inner{zwj}>>{zwj}outer» end");
+        let (clean, count) = strip_marker_shapes(&stealth_cross);
+        assert!(!clean.contains("TG:"), "residual TG: in: {clean}");
+        assert!(count >= 2, "expected at least 2 strips, got {count}");
+
+        // 31 stealth chars (just under the new limit of 32) between
+        // cross-type openers must still be consumed.
+        let padding: String = std::iter::repeat_n(zwj, 31).collect();
+        let edge = format!("«TG:{padding}<<TG:body>>tail»");
+        let (clean_edge, count_edge) = strip_marker_shapes(&edge);
+        assert!(!clean_edge.contains("TG:"), "residual TG: in: {clean_edge}");
+        assert!(count_edge >= 2);
     }
 }
