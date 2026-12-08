@@ -34,3 +34,45 @@ updates:
     # specification asks for, so a compromised release is caught before it is pulled.
     cooldown:
       default-days: 3
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+  - package-ecosystem: gomod
+    directory: /examples/envoy-baseline
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+  - package-ecosystem: docker
+    directory: /examples/fork-benchmark
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+  - package-ecosystem: docker
+    directory: /examples/revocation-cluster
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+  - package-ecosystem: docker
+    directory: /examples/upstream-cluster
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
