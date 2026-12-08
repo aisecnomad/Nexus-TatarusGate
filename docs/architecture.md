@@ -260,7 +260,7 @@ flowchart TD
 - Open-weight classifiers (e.g., Prompt Guard 2, Granite Guardian, PIGuard)
 - Target: <100 ms per uncached window on the reference GPU; milliseconds on cache hit
 - Content cache keyed by content hash — repeated content is not re-scanned
-- A fast-path outage on high-impact routes returns 503; on other routes, optionally passes with taint
+- A late or absent fast path returns 503 on high-impact actions, external egress, model routes, memory writes, calls to a trust tier 2 or 3 destination and MNPI-governed routes. Any other route returns 503 too, unless it sets `inspection.fastPathOnMiss` to `pass_tainted`: then content on a tree not yet tainted passes uninspected, and the tree takes the `untrusted_content` and `sensitive_data` flags
 
 ### Deep Path
 

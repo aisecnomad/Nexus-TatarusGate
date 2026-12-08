@@ -86,6 +86,15 @@ class PublishedStatements(unittest.TestCase):
         # The fast-path miss is specified, not built.
         self.assertIn("That handling is not built yet", body)
 
+    def test_pages_use_the_specifications_action_classes_and_fast_path_outage_list(self):
+        started = read("docs/getting-started.md")
+        # read_only and additive are a tool's effect, not action classes.
+        self.assertNotIn("read_only,additive_write", started)
+        self.assertIn("--action-classes internal_record", started)
+        architecture = read("docs/architecture.md")
+        self.assertNotIn("A fast-path outage on high-impact routes returns 503", architecture)
+        self.assertIn("unless it sets `inspection.fastPathOnMiss` to `pass_tainted`", architecture)
+
     def test_examples_do_not_claim_the_tatarusgate_dev_domain(self):
         for relative in ("README.md", "SECURITY.md", "docs/getting-started.md", "CONTRIBUTING.md"):
             body = read(relative)

@@ -175,11 +175,14 @@ nexus-symbiote scan \
 tatarusctl registry submit agentbom.json --namespace my-team
 
 # A security reviewer grants trust tier, autonomy level, and action classes
-# (requires two reviewers for high-impact grants)
+# (requires two reviewers for high-impact grants). Action classes are
+# code_execution, financial_transaction, production_filesystem,
+# production_database, external_sink and internal_record; read-only, additive
+# and destructive are a tool's effect, not classes.
 tatarusctl registry approve assistant-v1 \
   --trust-tier 1 \
   --autonomy-level L3 \
-  --action-classes read_only,additive_write \
+  --action-classes internal_record \
   --sign-with reviewer1.pem
 ```
 
