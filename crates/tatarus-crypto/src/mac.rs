@@ -5,7 +5,7 @@ use std::fmt;
 use aws_lc_rs::hmac;
 
 use crate::ct::constant_time_eq;
-use crate::digest::fixed_output;
+use crate::digest::{fixed_output, try_fixed_output};
 use crate::framing::length_prefix;
 use crate::secret::Secret;
 
@@ -81,14 +81,21 @@ pub fn hmac_sha256_fields(key: &HmacKey, fields: &[&[u8]]) -> [u8; 32] {
 /// accepted.
 #[must_use]
 pub fn verify_hmac_sha256(key: &HmacKey, data: &[u8], tag: &[u8]) -> bool {
-    constant_time_eq(&hmac_sha256(key, data), tag)
+    try_fixed_output::<32>(hmac::sign(&key.0, data).as_ref())
+        .is_some_and(|computed| constant_time_eq(&computed, tag))
 }
 
 /// Whether `tag` is the tag [`hmac_sha256_fields`] gives for `fields` under
 /// `key`, compared in constant time.
 #[must_use]
 pub fn verify_hmac_sha256_fields(key: &HmacKey, fields: &[&[u8]], tag: &[u8]) -> bool {
-    constant_time_eq(&hmac_sha256_fields(key, fields), tag)
+    let mut context = hmac::Context::with_key(&key.0);
+    for field in fields {
+        context.update(&length_prefix(field.len()));
+        context.update(field);
+    }
+    try_fixed_output::<32>(context.sign().as_ref())
+        .is_some_and(|computed| constant_time_eq(&computed, tag))
 }
 
 #[cfg(test)]
@@ -196,6 +203,14 @@ mod tests {
         assert!(!shown.contains(&hex::encode(&bytes[..4])));
         assert!(!shown.contains(&b64_encode(&bytes)));
         assert!(!shown.contains(&b64url_encode(&bytes)));
+    }
+
+    #[test]
+    fn all_zero_tags_are_refused() {
+        let key = key(7);
+        let zeros = [0u8; 32];
+        assert!(!verify_hmac_sha256(&key, b"payload", &zeros));
+        assert!(!verify_hmac_sha256_fields(&key, &[b"a", b"b"], &zeros));
     }
 
     proptest! {
