@@ -1432,3 +1432,187 @@ func TestSignedReconcilerTrustImmutabilityAndDSSEAttackCases(t *testing.T) {
 		t.Fatalf("expected ErrRollbackRefused on same-version conflicting digest, got %v", err)
 	}
 }
+
+func TestRollbackConvergenceGraceWindowAndMonotonicClock(t *testing.T) {
+	rec := NewControlPlaneReconciler(60 * time.Second)
+	t0 := time.Unix(1700000000, 0).UTC()
+	rec.RegisterEngines(map[string]uint64{"e1": 0, "e2": 0})
+	thresholds := CanaryThresholds{MinSamples: 10, MaxDenialRateIncreaseBPS: 50, MaxErrorRateIncreaseBPS: 50}
+
+	// Publish v1 at t0 and converge both engines to v1.
+	if err := rec.BeginPolicyRollout(1, thresholds); err != nil {
+		t.Fatalf("BeginPolicyRollout v1: %v", err)
+	}
+	if err := rec.MarkShadowEvaluated(); err != nil {
+		t.Fatalf("MarkShadowEvaluated v1: %v", err)
+	}
+	if err := rec.StartCanary(); err != nil {
+		t.Fatalf("StartCanary v1: %v", err)
+	}
+	good := TrafficMetrics{TotalRequests: 100, Denials: 0, Errors: 0}
+	if _, err := rec.ObserveCanaryAt(good, good, t0); err != nil {
+		t.Fatalf("ObserveCanaryAt v1: %v", err)
+	}
+	if _, err := rec.PublishPolicy(t0); err != nil {
+		t.Fatalf("PublishPolicy v1: %v", err)
+	}
+	rec.ReportEngineVersion("e1", 1)
+	rec.ReportEngineVersion("e2", 1)
+	if conv := rec.CheckConvergence(t0.Add(10 * time.Second)); !conv.Converged || conv.AlertTriggered {
+		t.Fatalf("expected clean convergence on v1, got %+v", conv)
+	}
+
+	// One hour later, start canary v2 on e2, then verify backwards clock is refused.
+	if err := rec.BeginPolicyRollout(2, thresholds); err != nil {
+		t.Fatalf("BeginPolicyRollout v2: %v", err)
+	}
+	if err := rec.MarkShadowEvaluated(); err != nil {
+		t.Fatalf("MarkShadowEvaluated v2: %v", err)
+	}
+	if err := rec.StartCanary(); err != nil {
+		t.Fatalf("StartCanary v2: %v", err)
+	}
+	rec.ReportEngineVersion("e2", 2)
+
+	base := TrafficMetrics{TotalRequests: 100, Denials: 0, Errors: 0}
+	bad := TrafficMetrics{TotalRequests: 100, Denials: 0, Errors: 20}
+	if _, err := rec.ObserveCanaryAt(base, bad, t0.Add(-1*time.Second)); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected ObserveCanaryAt to reject timestamp before PublishedAt, got %v", err)
+	}
+	if err := rec.AbortPolicyRolloutAt("manual", t0.Add(-1*time.Second)); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected AbortPolicyRolloutAt to reject timestamp before PublishedAt, got %v", err)
+	}
+
+	// Auto-rollback at t1 = t0 + 1h: e2 still runs rolled-back candidate v2.
+	t1 := t0.Add(time.Hour)
+	st, err := rec.ObserveCanaryAt(base, bad, t1)
+	if err != nil || st.Stage != RolloutStageRolledBack || !st.RolledBackAt.Equal(t1) {
+		t.Fatalf("expected RolledBack at t1, got %+v err=%v", st, err)
+	}
+
+	// Immediately after rollback (t1 + 1s), e2 must be flagged non-converged (AheadEngines=[e2])
+	// WITHOUT triggering a false convergence alert while inside the 60s rollback grace window.
+	inWindow := rec.CheckConvergence(t1.Add(time.Second))
+	if inWindow.Converged || inWindow.AlertTriggered || len(inWindow.AheadEngines) != 1 || inWindow.AheadEngines[0] != "e2" {
+		t.Fatalf("expected non-alerting rollback grace window at t1+1s, got %+v", inWindow)
+	}
+
+	// Once the 60s rollback grace window expires (t1 + 61s), AlertTriggered MUST fire.
+	afterWindow := rec.CheckConvergence(t1.Add(61 * time.Second))
+	if afterWindow.Converged || !afterWindow.AlertTriggered || len(afterWindow.AheadEngines) != 1 || afterWindow.AheadEngines[0] != "e2" {
+		t.Fatalf("expected rollback alert after 60s grace window, got %+v", afterWindow)
+	}
+
+	// Subsequent manual abort also cannot step backwards before RolledBackAt.
+	if err := rec.BeginPolicyRollout(3, thresholds); err != nil {
+		t.Fatalf("BeginPolicyRollout v3: %v", err)
+	}
+	if err := rec.AbortPolicyRolloutAt("stale-clock", t1.Add(-time.Second)); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected AbortPolicyRolloutAt to reject timestamp before RolledBackAt, got %v", err)
+	}
+}
+
+func TestConfigureRegistryTrustRejectsNonCanonicalEd25519Key(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	seed[0] = 0x42
+	priv := ed25519.NewKeyFromSeed(seed)
+	validPub := priv.Public().(ed25519.PublicKey)
+
+	// y = 2^255 - 17 (> p = 2^255 - 19) is non-canonical per RFC 8032 / Go differential check.
+	nonCanon := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	for i := range nonCanon {
+		nonCanon[i] = 0xff
+	}
+	nonCanon[0] = 0xef
+	nonCanon[31] = 0x7f
+
+	rec := NewControlPlaneReconciler(30 * time.Second)
+	err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "k-valid", PersonID: "alice", PublicKey: validPub},
+		{KeyID: "k-noncanon", PersonID: "bob", PublicKey: nonCanon},
+	})
+	if !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected non-canonical Ed25519 key rejection, got %v", err)
+	}
+}
+
+func TestBindBackendNamespacesExplicitGrantAndCrossNamespaceHostPolicy(t *testing.T) {
+	rec := NewControlPlaneReconciler(30 * time.Second)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      "aaaa",
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments", "billing"},
+		BackendNamespaces: map[string]string{
+			"payments": "payments-team",
+			"billing":  "billing-team",
+		},
+	}); err != nil {
+		t.Fatalf("ApplyRegistrySnapshot: %v", err)
+	}
+
+	// Explicit BindBackendNamespaces grants cross-namespace access to "partner-team"
+	// and denies ungranted "other-team" via namespaceAllowedForBackendLocked.
+	if err := rec.BindBackendNamespaces("payments", "payments-team", "partner-team"); err != nil {
+		t.Fatalf("BindBackendNamespaces: %v", err)
+	}
+	partnerRoute := validBufferedRoute("payments")
+	partnerRoute.Namespace = "partner-team"
+	partnerRoute.Name = "partner-pay"
+	partnerRoute.Host = "partner.example.com"
+	partnerRoute.PathPrefix = "/pay"
+	if emitted, v := rec.ReconcileRoute(partnerRoute); emitted == nil || len(v) != 0 {
+		t.Fatalf("expected explicitly granted namespace to be admitted, got %v", v)
+	}
+
+	ungrantedRoute := validBufferedRoute("payments")
+	ungrantedRoute.Namespace = "other-team"
+	ungrantedRoute.Name = "other-pay"
+	ungrantedRoute.Host = "other.example.com"
+	ungrantedRoute.PathPrefix = "/pay"
+	if emitted, v := rec.ReconcileRoute(ungrantedRoute); emitted != nil || len(v) == 0 {
+		t.Fatalf("expected ungranted namespace to be refused by explicit BindBackendNamespaces grant")
+	}
+
+	// Unbound host: cross-namespace route is refused fail-closed even for disjoint prefixes.
+	alphaRoute := validBufferedRoute("payments")
+	alphaRoute.Namespace = "payments-team"
+	alphaRoute.Name = "alpha"
+	alphaRoute.Host = "unbound-shared.example.com"
+	alphaRoute.PathPrefix = "/alpha"
+	if emitted, v := rec.ReconcileRoute(alphaRoute); emitted == nil || len(v) != 0 {
+		t.Fatalf("ReconcileRoute alpha on unbound host: %v", v)
+	}
+	betaUnbound := validBufferedRoute("billing")
+	betaUnbound.Namespace = "billing-team"
+	betaUnbound.Name = "beta"
+	betaUnbound.Host = "unbound-shared.example.com"
+	betaUnbound.PathPrefix = "/beta"
+	if emitted, v := rec.ReconcileRoute(betaUnbound); emitted != nil || len(v) == 0 {
+		t.Fatalf("expected cross-namespace disjoint prefix on unbound host to be refused fail-closed")
+	}
+
+	// Bound multi-namespace host: disjoint prefixes across granted namespaces succeed,
+	// while overlapping prefixes remain refused.
+	if err := rec.BindHostNamespaces("shared-bound.example.com", "payments-team", "billing-team"); err != nil {
+		t.Fatalf("BindHostNamespaces: %v", err)
+	}
+	alphaBound := alphaRoute
+	alphaBound.Name = "alpha-bound"
+	alphaBound.Host = "shared-bound.example.com"
+	if emitted, v := rec.ReconcileRoute(alphaBound); emitted == nil || len(v) != 0 {
+		t.Fatalf("ReconcileRoute alpha on bound host: %v", v)
+	}
+	betaBound := betaUnbound
+	betaBound.Name = "beta-bound"
+	betaBound.Host = "shared-bound.example.com"
+	if emitted, v := rec.ReconcileRoute(betaBound); emitted == nil || len(v) != 0 {
+		t.Fatalf("expected disjoint cross-namespace route on explicitly bound host to be admitted, got %v", v)
+	}
+	overlapBound := betaBound
+	overlapBound.Name = "overlap-bound"
+	overlapBound.PathPrefix = "/alpha/sub"
+	if emitted, v := rec.ReconcileRoute(overlapBound); emitted != nil || len(v) == 0 {
+		t.Fatalf("expected overlapping cross-namespace prefix on bound host to remain refused")
+	}
+}

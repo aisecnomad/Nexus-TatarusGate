@@ -240,18 +240,29 @@ function actorChainsEqual(
   return true;
 }
 
+const NON_STRING_SENTINEL = "[non-string]";
+const ILL_FORMED_PREFIX = "[ill-formed-utf16:";
+const ESCAPED_PREFIX = "[escaped:";
+
 function safeReceiptString(value: unknown): string {
   if (typeof value !== "string") {
-    return "[non-string]";
+    return NON_STRING_SENTINEL;
   }
-  if (value.isWellFormed()) {
-    return value;
+  if (!value.isWellFormed()) {
+    const parts: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      parts.push(value.charCodeAt(i).toString(16).padStart(4, "0"));
+    }
+    return `${ILL_FORMED_PREFIX}${parts.join("")}]`;
   }
-  let hex = "";
-  for (let i = 0; i < value.length; i++) {
-    hex += value.charCodeAt(i).toString(16).padStart(4, "0");
+  if (
+    value === NON_STRING_SENTINEL ||
+    value.startsWith(ILL_FORMED_PREFIX) ||
+    value.startsWith(ESCAPED_PREFIX)
+  ) {
+    return `${ESCAPED_PREFIX}${value}]`;
   }
-  return `[ill-formed-utf16:${hex}]`;
+  return value;
 }
 
 function hasMalformedReceiptFields(call: Call): boolean {
@@ -453,10 +464,10 @@ export function decide(call: Call): Decision {
       call.approval &&
       (call.approval.actorChain.sub !== call.actor ||
         !call.approval.target ||
-        (call.presented !== null && call.approval.target !== call.presented.expectedAud) ||
-        (call.exchange !== undefined &&
-          (call.approval.target !== call.exchange.newAudience ||
-            !actorChainsEqual(call.approval.actorChain.act, call.exchange.parent.act))))
+        (call.exchange !== undefined
+          ? call.approval.target !== call.exchange.newAudience ||
+            !actorChainsEqual(call.approval.actorChain.act, call.exchange.parent.act)
+          : call.presented !== null && call.approval.target !== call.presented.expectedAud))
     ) {
       return finish(7, "stop", "approval_mismatch", "The approval actor chain or target does not match this call.", "deny", 403);
     }

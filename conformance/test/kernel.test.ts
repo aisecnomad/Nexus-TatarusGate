@@ -674,4 +674,42 @@ test("decide refuses top-level and deep lone surrogates without crashing receipt
   assert.equal(nonStringGate4.decision, "deny");
   assert.equal(nonStringGate4.reason, "malformed");
   assert.equal(nonStringGate4.http, 400);
+
+  // 7. safeReceiptString is injective: literal sentinel strings must not collide with
+  //    ill-formed UTF-16 surrogates, non-strings, or escaped prefixes.
+  const literalIllFormed = decide(base({ authenticated: false, sub: "[ill-formed-utf16:007500730072005fd800]" }));
+  assert.notEqual(literalIllFormed.receipt.hash, rHigh.receipt.hash);
+  const literalNonString = decide(base({ authenticated: false, sub: "[non-string]" }));
+  assert.notEqual(literalNonString.receipt.hash, nonStringGate1.receipt.hash);
+  const literalEscaped = decide(base({ authenticated: false, sub: "[escaped:[non-string]]" }));
+  assert.notEqual(literalEscaped.receipt.hash, literalNonString.receipt.hash);
+
+  // 8. Multi-hop held exchange binds approval.target to exchange.newAudience even when
+  //    call.presented.expectedAud names the calling hop (RECON != TOOL).
+  const multiHopCallBase = {
+    ...paidCall,
+    presented: {
+      header: { typ: "at+jwt" as const, alg: "ES256" as const },
+      exp: NOW + 60,
+      aud: RECON,
+      expectedAud: RECON,
+      cnfProof: true,
+    },
+    newDelegation: true,
+    exchange: exchangeInput({
+      approvalDigest: paidCall.approval!.presentedDigest,
+    }),
+  };
+  const multiHopAllow = decide(multiHopCallBase);
+  assert.equal(multiHopAllow.decision, "allow");
+
+  const wrongTargetCall = structuredClone(multiHopCallBase);
+  wrongTargetCall.approval!.target = RECON;
+  const wrongSubject = approvalSubjectFor(wrongTargetCall, ["refunds-over-500-need-approval"])!;
+  const wrongDigest = approvalDigest(wrongSubject);
+  wrongTargetCall.approval!.presentedDigest = wrongDigest;
+  wrongTargetCall.exchange = exchangeInput({ approvalDigest: wrongDigest });
+  const multiHopWrongTarget = decide(wrongTargetCall);
+  assert.equal(multiHopWrongTarget.decision, "deny");
+  assert.equal(multiHopWrongTarget.reason, "approval_mismatch");
 });

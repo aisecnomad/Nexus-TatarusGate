@@ -40,8 +40,9 @@ var (
 	// ErrInvalidSnapshotSignature is returned when a DSSE Registry envelope fails
 	// cryptographic signature, payload-type, or payload-binding checks (F102-1).
 	ErrInvalidSnapshotSignature = errors.New("reconcile: registry snapshot failed DSSE verification")
-	// ErrParentDigestMismatch is returned when a Registry snapshot's parent digest
-	// does not chain to the active Registry snapshot digest (F102-2).
+	// ErrParentDigestMismatch is returned when a Registry snapshot's caller-supplied
+	// ParentDigestHex does not match the active Registry snapshot digest (optimistic
+	// chain concurrency check; canonical Rust RegistryFile v1 has no signed parent_digest).
 	ErrParentDigestMismatch = errors.New("reconcile: registry snapshot parent digest does not match active digest")
 	// ErrRollbackRefused is returned when a Registry or policy version is older
 	// than the currently active version, reuses a rejected version, or presents a conflicting digest.
@@ -309,12 +310,13 @@ func (r *ControlPlaneReconciler) currentTime() time.Time {
 	return time.Now()
 }
 
-// ConfigureRegistryTrust pins at least MinRegistryReviewers distinct non-weak
-// Ed25519 reviewer keys (across distinct persons) and requires every subsequent
-// ApplyRegistrySnapshot call to carry a cryptographically verified DSSE envelope
-// and parent-digest chain (F102-1..2). Trust pinning is once-only and refuses
-// to enable trust after unsigned snapshots were applied or to silently replace
-// already-pinned trust roots.
+// ConfigureRegistryTrust pins at least MinRegistryReviewers distinct canonical,
+// non-weak Ed25519 reviewer keys (across distinct persons) and requires every
+// subsequent ApplyRegistrySnapshot call to carry a cryptographically verified
+// DSSE envelope over canonical RegistryFile v1 (F102-1) plus caller-supplied
+// ParentDigestHex CAS matching the active digest. Trust pinning is once-only
+// and refuses to enable trust after unsigned snapshots were applied or to
+// silently replace already-pinned trust roots.
 func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryReviewerKey) error {
 	if len(reviewers) < MinRegistryReviewers {
 		return ErrInsufficientReviewers
@@ -323,7 +325,7 @@ func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryRevi
 	seenKeys := make(map[string]bool, len(reviewers))
 	seenPersons := make(map[string]bool, len(reviewers))
 	for _, rev := range reviewers {
-		if rev.KeyID == "" || len(rev.PublicKey) != ed25519.PublicKeySize || isSmallOrderEd25519(rev.PublicKey) {
+		if rev.KeyID == "" || len(rev.PublicKey) != ed25519.PublicKeySize || !isCanonicalEd25519(rev.PublicKey) || isSmallOrderEd25519(rev.PublicKey) {
 			return fmt.Errorf("%w: invalid or weak reviewer key %q", ErrInvalidSnapshotSignature, rev.KeyID)
 		}
 		if _, dupID := pinned[rev.KeyID]; dupID {
@@ -516,9 +518,11 @@ func (r *ControlPlaneReconciler) BindBackendNamespaces(backendName string, names
 	return nil
 }
 
-// ApplyRegistrySnapshot reconciles a verified Registry snapshot (RMP-051, F102-1..2).
-// Requires at least 2 verified reviewers, monotonic version progression, and
-// parent-digest chain continuity when signed snapshots or ParentDigestHex are supplied.
+// ApplyRegistrySnapshot reconciles a verified Registry snapshot (RMP-051, F102-1).
+// Requires at least 2 distinct verified reviewers, monotonic version progression
+// (cryptographically bound to the DSSE-signed RegistryFile v1 payload when trust
+// is configured), and caller-supplied ParentDigestHex CAS matching the active
+// digest when signed snapshots or ParentDigestHex are supplied.
 // Any existing route whose backend was removed or whose namespace lost backend grant is evicted automatically.
 func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) error {
 	if snap.Version == 0 || snap.PayloadDigestHex == "" {
@@ -553,7 +557,9 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 		return nil
 	}
 
-	// F102-2: Enforce parent-digest chain continuity across Registry versions.
+	// Optimistic concurrency (CAS) check on caller-supplied ParentDigestHex against
+	// the active Registry digest (canonical RegistryFile v1 has no signed parent_digest;
+	// cryptographic anti-rollback comes from the DSSE-signed `version` field).
 	if r.registryVersion == 0 {
 		if snap.ParentDigestHex != "" {
 			return fmt.Errorf("%w: initial snapshot must have empty parent digest", ErrParentDigestMismatch)
@@ -660,6 +666,10 @@ func (r *ControlPlaneReconciler) namespaceAllowedForBackendLocked(routeNS, backe
 // (MODE-074, MODE-079..083, MODE-087), active Registry backends (RMP-051),
 // host/backend namespace authorization, and cross-namespace prefix shadowing (CC-SWARM-016)
 // before updating the xDS snapshot.
+//
+// Host sharing is fail-closed across namespaces: on an unbound host (no BindHostNamespaces
+// policy), once one namespace owns a route on that host, other namespaces are refused even
+// for disjoint path prefixes so tenants cannot share an origin without an explicit host grant.
 func (r *ControlPlaneReconciler) ReconcileRoute(spec RouteSpec) (*EnvoyXdsRoute, []AdmissionViolation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -708,6 +718,9 @@ func (r *ControlPlaneReconciler) ReconcileRoute(spec RouteSpec) (*EnvoyXdsRoute,
 			}}
 		}
 		if existing.Namespace != emitted.Namespace {
+			// Cross-namespace sharing of an unbound host is denied even for disjoint prefixes;
+			// multi-namespace host sharing requires an explicit BindHostNamespaces grant and
+			// non-overlapping prefixes.
 			if pathPrefixesOverlap(existing.PathPrefix, emitted.PathPrefix) || !hasHostPolicy {
 				return nil, []AdmissionViolation{{
 					Requirement: "RMP-051",
@@ -785,19 +798,35 @@ func (r *ControlPlaneReconciler) StartCanary() error {
 
 // AbortPolicyRollout transitions an in-flight rollout back to RolloutStageRolledBack,
 // marking CandidateVersion as rejected while preserving ActiveVersion and PublishedAt
-// and recording RolledBackAt from the reconciler clock.
+// and recording RolledBackAt from the reconciler clock (clamped to never move before
+// prior PublishedAt/RolledBackAt on wall-clock step-back).
 func (r *ControlPlaneReconciler) AbortPolicyRollout(reason string) error {
-	return r.AbortPolicyRolloutAt(reason, r.currentTime())
+	now := r.currentTime()
+	r.mu.RLock()
+	floor := r.rollout.PublishedAt
+	if r.rollout.RolledBackAt.After(floor) {
+		floor = r.rollout.RolledBackAt
+	}
+	r.mu.RUnlock()
+	if !floor.IsZero() && now.Before(floor) {
+		now = floor
+	}
+	return r.AbortPolicyRolloutAt(reason, now)
 }
 
 // AbortPolicyRolloutAt transitions an in-flight rollout back to RolloutStageRolledBack
-// and records the explicit rollback timestamp `now` for POL-142 convergence alerting (CC-SWARM-015).
+// and records the explicit monotonic rollback timestamp `now` for POL-142 convergence
+// alerting (CC-SWARM-015).
 func (r *ControlPlaneReconciler) AbortPolicyRolloutAt(reason string, now time.Time) error {
 	if now.IsZero() {
 		return ErrInvalidTransition
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if (!r.rollout.PublishedAt.IsZero() && now.Before(r.rollout.PublishedAt)) ||
+		(!r.rollout.RolledBackAt.IsZero() && now.Before(r.rollout.RolledBackAt)) {
+		return ErrInvalidTransition
+	}
 	switch r.rollout.Stage {
 	case RolloutStageDraft, RolloutStageShadowEvaluated, RolloutStageCanaryRunning, RolloutStageCanaryPassed:
 	default:
@@ -818,19 +847,32 @@ func (r *ControlPlaneReconciler) AbortPolicyRolloutAt(reason string, now time.Ti
 // ObserveCanary evaluates canary telemetry against baseline metrics (POL-135).
 // Any denial or error rate jump triggers automatic rollback to LastGoodVersion
 // with no operator action required, preserving PublishedAt, recording RolledBackAt
-// from the reconciler clock, and banning reuse of the rejected candidate version.
+// from the reconciler clock (clamped to never move before prior transition times),
+// and banning reuse of the rejected candidate version.
 func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) (RolloutStatus, error) {
-	return r.ObserveCanaryAt(baseline, canary, r.currentTime())
+	now := r.currentTime()
+	r.mu.RLock()
+	floor := r.rollout.PublishedAt
+	if r.rollout.RolledBackAt.After(floor) {
+		floor = r.rollout.RolledBackAt
+	}
+	r.mu.RUnlock()
+	if !floor.IsZero() && now.Before(floor) {
+		now = floor
+	}
+	return r.ObserveCanaryAt(baseline, canary, now)
 }
 
-// ObserveCanaryAt evaluates canary telemetry at explicit timestamp `now`, recording
-// RolledBackAt on automatic rollback so POL-142 convergence alerts fire even when
-// LastGoodVersion == 0 had no prior PublishedAt (CC-SWARM-015).
+// ObserveCanaryAt evaluates canary telemetry at explicit monotonic timestamp `now`,
+// recording RolledBackAt on automatic rollback so POL-142 convergence alerts fire
+// even when LastGoodVersion == 0 had no prior PublishedAt (CC-SWARM-015).
 func (r *ControlPlaneReconciler) ObserveCanaryAt(baseline, canary TrafficMetrics, now time.Time) (RolloutStatus, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if now.IsZero() {
+	if now.IsZero() ||
+		(!r.rollout.PublishedAt.IsZero() && now.Before(r.rollout.PublishedAt)) ||
+		(!r.rollout.RolledBackAt.IsZero() && now.Before(r.rollout.RolledBackAt)) {
 		return r.rollout, ErrInvalidTransition
 	}
 	if r.rollout.Stage != RolloutStageCanaryRunning {
@@ -922,17 +964,21 @@ func (r *ControlPlaneReconciler) ReportEngineVersion(engineID string, version ui
 
 // CheckConvergence checks whether all registered Engines have reached the
 // active published (or rolled-back) policy version within rolloutWindow as of `now` (POL-142, CC-SWARM-015).
+//
+// An engine that is still lagging behind ActiveVersion (or running an unexpected version)
+// is evaluated against PublishedAt (preserving alerts across rollbacks), while canary
+// engines rolling back solely from the rolled-back CandidateVersion receive a full
+// rolloutWindow grace period measured from RolledBackAt.
 func (r *ControlPlaneReconciler) CheckConvergence(now time.Time) ConvergenceResult {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	pubAlert := !r.rollout.PublishedAt.IsZero() && now.Sub(r.rollout.PublishedAt) > r.rolloutWindow
 	rbAlert := !r.rollout.RolledBackAt.IsZero() && now.Sub(r.rollout.RolledBackAt) > r.rolloutWindow
-	alert := pubAlert || rbAlert
 	if len(r.engineVersions) == 0 {
 		return ConvergenceResult{
 			Converged:      false,
-			AlertTriggered: alert,
+			AlertTriggered: pubAlert || rbAlert,
 		}
 	}
 
@@ -940,6 +986,7 @@ func (r *ControlPlaneReconciler) CheckConvergence(now time.Time) ConvergenceResu
 	inFlightCanary := r.rollout.Stage == RolloutStageCanaryRunning || r.rollout.Stage == RolloutStageCanaryPassed
 	var lagging []string
 	var ahead []string
+	onlyRolledBackCanary := r.rollout.Stage == RolloutStageRolledBack && !r.rollout.RolledBackAt.IsZero() && r.rollout.CandidateVersion > target
 	for id, ver := range r.engineVersions {
 		if inFlightCanary && (ver == target || ver == r.rollout.CandidateVersion) {
 			continue
@@ -949,6 +996,9 @@ func (r *ControlPlaneReconciler) CheckConvergence(now time.Time) ConvergenceResu
 			if ver > target {
 				ahead = append(ahead, id)
 			}
+			if ver != r.rollout.CandidateVersion {
+				onlyRolledBackCanary = false
+			}
 		}
 	}
 	sort.Strings(lagging)
@@ -957,6 +1007,10 @@ func (r *ControlPlaneReconciler) CheckConvergence(now time.Time) ConvergenceResu
 		return ConvergenceResult{Converged: true}
 	}
 
+	alert := pubAlert || rbAlert
+	if onlyRolledBackCanary {
+		alert = rbAlert
+	}
 	return ConvergenceResult{
 		Converged:      false,
 		AlertTriggered: alert,
@@ -1068,6 +1122,30 @@ var smallOrderEd25519Reconcile = [7][ed25519.PublicKeySize]byte{
 		0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
 	},
+}
+
+// ed25519FieldPrimeReconcile is 2^255 - 19 in little-endian RFC 8032 encoding.
+var ed25519FieldPrimeReconcile = [ed25519.PublicKeySize]byte{
+	0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+}
+
+func isCanonicalEd25519(pub ed25519.PublicKey) bool {
+	if len(pub) != ed25519.PublicKeySize {
+		return false
+	}
+	var masked [ed25519.PublicKeySize]byte
+	copy(masked[:], pub)
+	masked[ed25519.PublicKeySize-1] &= 0x7f
+	for i := ed25519.PublicKeySize - 1; i >= 0; i-- {
+		if masked[i] < ed25519FieldPrimeReconcile[i] {
+			return true
+		}
+		if masked[i] > ed25519FieldPrimeReconcile[i] {
+			return false
+		}
+	}
+	return false
 }
 
 func isSmallOrderEd25519(pub ed25519.PublicKey) bool {
