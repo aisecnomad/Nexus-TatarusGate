@@ -182,13 +182,26 @@ fn is_valid_external_hostname(host: &str) -> bool {
             return false;
         }
     }
-    // Reject all-numeric final label (catches decimal/octal IPv4 obfuscation).
-    if let Some(tld) = labels.last()
-        && tld.bytes().all(|b| b.is_ascii_digit())
-    {
+    // Reject a final label the resolver library reads as a number, in decimal,
+    // octal or hexadecimal (`CCA-010`). `inet_aton` and the `getaddrinfo` built
+    // on it read `0x7f.0x1`, `127.0.0.0x1` and `0177.0.0.01` as 127.0.0.1, and no
+    // public suffix is a number, so such a host is an address in disguise.
+    let Some(tld) = labels.last() else {
         return false;
+    };
+    !is_resolver_number(tld.as_bytes())
+}
+
+/// Whether a DNS label is a number as the resolver library reads one inside an
+/// IPv4 literal: decimal digits only (an octal part is a run of digits with a
+/// leading zero, so it is covered), or `0x` and hexadecimal digits. `0x` alone
+/// counts, because it reads as zero. The label is already known to be lowercase.
+/// This is the predicate `tatarus_core` applies to a resource URI's host.
+fn is_resolver_number(label: &[u8]) -> bool {
+    match label.strip_prefix(b"0x") {
+        Some(digits) => digits.iter().all(u8::is_ascii_hexdigit),
+        None => label.iter().all(u8::is_ascii_digit),
     }
-    true
 }
 
 /// Returns `true` strictly if `ip` is a globally routable unicast address,
@@ -428,5 +441,62 @@ mod tests {
         assert!(is_globally_routable_ip(
             "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
         ));
+    }
+
+    /// `CCA-010`: a host whose last label the resolver reads as a number is an
+    /// IPv4 literal in disguise, whether the parts are decimal, octal or
+    /// hexadecimal, and `parse` refuses it as it refuses the dotted-decimal
+    /// spelling. Case is folded before the check, so the uppercase `0X` prefix
+    /// is caught too. A numeric or hex-looking label anywhere but last stays
+    /// legal, because the resolver reads such a name as a name.
+    #[test]
+    fn refuses_hex_and_octal_ipv4_spellings_as_the_core_and_registry_checks_do() {
+        let disguised = [
+            "0x7f.0x1",
+            "127.0.0.0x1",
+            "0x7f.0.0.0x1",
+            "0177.0.0.01",
+            "0xa9.0xfe.0xa9.0xfe",
+            "0x7f.0x0.0x0.0x1",
+            "0X7F.0X1",
+            "0xa9fea9fe.0x",
+            "api.partner.0x",
+            "api.partner.0177",
+        ];
+        for host in disguised {
+            assert!(
+                PinnedOrigin::parse(&format!("https://{host}")).is_err(),
+                "expected {host} to be refused as an IPv4 literal in disguise"
+            );
+            assert!(
+                PinnedOrigin::parse(&format!("https://{host}:8443")).is_err(),
+                "expected {host}:8443 to be refused as an IPv4 literal in disguise"
+            );
+        }
+
+        let names = [
+            "0x1.partner.example",
+            "0177.partner.example",
+            "7f.example",
+            "0xg.example",
+        ];
+        for host in names {
+            let origin = PinnedOrigin::parse(&format!("https://{host}")).unwrap();
+            assert_eq!(
+                origin.host(),
+                host,
+                "a numeric label that is not last names a host"
+            );
+        }
+
+        assert!(is_resolver_number(b"0x"));
+        assert!(is_resolver_number(b"0x7f"));
+        assert!(is_resolver_number(b"0177"));
+        assert!(is_resolver_number(b"1"));
+        assert!(!is_resolver_number(b"7f"));
+        assert!(!is_resolver_number(b"0xg"));
+        assert!(!is_resolver_number(b"0x-1"));
+        assert!(!is_resolver_number(b"example"));
+        assert!(!is_resolver_number(b"x1"));
     }
 }
