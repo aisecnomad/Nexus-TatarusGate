@@ -555,6 +555,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
         &clean_served_list,
         None,
         Era::Modern,
+        T0,
     )
     .unwrap();
     assert!(clean_mediated.findings.is_empty());
@@ -568,6 +569,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
             &refund_tool,
             &[approved_refund_def, approved_lookup_def.clone()],
             &trace_id,
+            T0,
         )
         .is_ok()
     );
@@ -610,6 +612,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
         &drifted_served_list,
         None,
         Era::Modern,
+        T0,
     )
     .unwrap();
     assert_eq!(drifted_mediated.filtered.kept(), 1);
@@ -639,6 +642,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
         &refund_tool,
         &[drifted_refund_def, approved_lookup_def.clone()],
         &trace_id,
+        T0,
     )
     .unwrap_err();
     match call_err {
@@ -658,6 +662,7 @@ fn changed_tool_definition_at_server_is_caught_on_list_and_call() {
             &lookup_tool,
             &[approved_lookup_def],
             &trace_id,
+            T0,
         )
         .is_ok()
     );
