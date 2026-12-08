@@ -8,6 +8,8 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{Mode, OFlags, open};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Namespace, RuleId, Sha256Digest, TrustDomain, UnixMillis};
@@ -819,17 +821,23 @@ const fn floor_corrupt(reason: &'static str) -> BundleLoadError {
 /// error. The digest is computed here from the bytes read, never taken from the
 /// file, so a record names a bundle only by being that bundle's payload.
 fn read_floor_record(path: &Path) -> Result<Option<FloorAnchor>, BundleLoadError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(floor_io("floor record")(error)),
-    };
     // A link or a device at this path is somebody's decision to point the
-    // loader elsewhere.
-    if !metadata.is_file() {
+    // loader elsewhere. The path is opened without following a link and
+    // without waiting on a FIFO, and the opened file is what gets checked, so
+    // nothing can be swapped in between a check and the open.
+    let file = match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => File::from(descriptor),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(floor_corrupt("the path is not a regular file")),
+        Err(errno) => return Err(floor_io("floor record")(errno.into())),
+    };
+    if !file.metadata().map_err(floor_io("floor record"))?.is_file() {
         return Err(floor_corrupt("the path is not a regular file"));
     }
-    let file = File::open(path).map_err(floor_io("floor record"))?;
     let mut bytes = Vec::new();
     let read_limit = u64::try_from(MAX_FLOOR_RECORD_BYTES)
         .unwrap_or(u64::MAX)

@@ -379,6 +379,55 @@ fn a_read_only_verify_leaves_the_state_directory_as_it_found_it() {
 }
 
 #[test]
+fn a_read_only_verify_refuses_a_temporary_directory_other_accounts_can_rename_in() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let cli = Cli::new();
+    let v5 = cli.bundle(5, STRICT_FLOOR, "");
+    assert_success(&cli.verify(&v5, &cli.state(), false));
+    let state_dir = cli.path("state");
+    let before = listing(&state_dir);
+    let verify_in = |tmpdir: &Path| {
+        cli.run_with_tmpdir(
+            tmpdir,
+            &[
+                "verify",
+                "--bundle",
+                v5.to_str().unwrap(),
+                "--version-state",
+                cli.state().to_str().unwrap(),
+                "--read-only-version-state",
+            ],
+        )
+    };
+
+    // Anyone may write here, and nothing stops them renaming the private copy.
+    let shared = cli.path("shared-tmp");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert_failure(
+        &verify_in(&shared),
+        "lets other accounts rename entries in it",
+    );
+    assert_eq!(
+        listing(&shared),
+        Vec::new(),
+        "the private copy was left behind"
+    );
+    assert_eq!(listing(&state_dir), before);
+
+    // Sticky, like /tmp: only the owner of an entry may rename it.
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    assert_eq!(assert_success(&verify_in(&shared))["version"], 5);
+    assert_eq!(
+        listing(&shared),
+        Vec::new(),
+        "the private copy was not removed"
+    );
+    assert_eq!(listing(&state_dir), before);
+}
+
+#[test]
 fn a_read_only_verify_of_a_missing_state_file_fails() {
     let cli = Cli::new();
     let v4 = cli.bundle(4, "", "");

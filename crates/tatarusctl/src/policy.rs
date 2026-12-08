@@ -1,7 +1,7 @@
 //! `tatarusctl policy` subcommands: `rollback` (`POL-139`, `MODE-158`, `MODE-170`) and `verify`.
 
 use std::io::Read as _;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
@@ -306,6 +306,13 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
 /// bundle against the copy, and removes the directory with everything the check created
 /// in it (`AG-AUD-029`, `CCA-041`). A state file that is not there is an error: the
 /// version guard would not be checked.
+///
+/// The private directory is made under the temporary directory (`TMPDIR`), which must be
+/// one no other account can rename entries in: owned by this account and closed to group
+/// and other writes, or sticky like `/tmp`. Otherwise another account could swap the copy
+/// for state of its own choosing and decide the check's answer. A process killed during
+/// the check leaves its directory, named `tatarusctl-verify-ro-<pid>-<nonce>`, behind; no
+/// later run reads it, and it holds only the copied state, which is not secret.
 fn check_read_only_copy(
     state_path: &Path,
     doc: &tatarus_pap::PolicyBundleDocument,
@@ -339,7 +346,8 @@ fn check_read_only_copy(
         tatarus_crypto::random::random_array::<8>()
             .context("generate temporary read-only state nonce")?,
     );
-    let copy_dir = std::env::temp_dir().join(format!(
+    let temporary = std::env::temp_dir();
+    let copy_dir = temporary.join(format!(
         "tatarusctl-verify-ro-{}-{nonce:016x}",
         std::process::id()
     ));
@@ -347,6 +355,11 @@ fn check_read_only_copy(
         .mode(0o700)
         .create(&copy_dir)
         .context("create private directory for the read-only VersionGuard copy")?;
+    if let Err(error) = require_private_copy_dir(&temporary, &copy_dir) {
+        // Removing it is best effort: the directory may not be the one made above.
+        let _ignored = std::fs::remove_dir(&copy_dir);
+        return Err(error);
+    }
     let check_res = (|| -> Result<()> {
         let copy_state = copy_dir.join(state_name);
         write_new(&copy_state, &state_bytes)
@@ -361,6 +374,34 @@ fn check_read_only_copy(
         .context("remove private directory of the read-only VersionGuard copy");
     check_res?;
     cleanup_res
+}
+
+/// Checks that no other account can replace `copy_dir`, a directory just made in
+/// `temporary`, before anything is copied into it.
+fn require_private_copy_dir(temporary: &Path, copy_dir: &Path) -> Result<()> {
+    const STICKY: u32 = 0o1000;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    let euid = rustix::process::geteuid().as_raw();
+    let parent = std::fs::metadata(temporary)
+        .context("inspect the temporary directory for the read-only VersionGuard copy")?;
+    ensure!(
+        parent.is_dir()
+            && (parent.mode() & STICKY != 0
+                || (parent.uid() == euid && parent.mode() & GROUP_OR_OTHER_WRITE == 0)),
+        "the temporary directory {} lets other accounts rename entries in it; set TMPDIR to a \
+         directory owned by this account, or a sticky one like /tmp, for the read-only \
+         VersionGuard copy",
+        temporary.display()
+    );
+    let made = std::fs::symlink_metadata(copy_dir)
+        .context("inspect private directory for the read-only VersionGuard copy")?;
+    ensure!(
+        made.is_dir() && made.uid() == euid && made.mode() & 0o077 == 0,
+        "the private directory for the read-only VersionGuard copy is not private to this \
+         account ({})",
+        copy_dir.display()
+    );
+    Ok(())
 }
 
 fn read_private_copy_source(path: &Path) -> Result<Vec<u8>> {

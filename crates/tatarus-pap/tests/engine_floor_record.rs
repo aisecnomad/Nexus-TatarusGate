@@ -621,6 +621,28 @@ fn a_corrupt_floor_record_stops_the_loader_from_opening() {
     corrupt("the path is not a regular file", &fx);
     std::fs::remove_dir(fx.record()).unwrap();
 
+    // A link to a good record is still a link: the loader reads the record at
+    // its own path or nothing.
+    let mut elsewhere = fx.record().into_os_string();
+    elsewhere.push(".elsewhere");
+    std::fs::write(&elsewhere, &good).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fx.record()).unwrap();
+    corrupt("the path is not a regular file", &fx);
+    std::fs::remove_file(fx.record()).unwrap();
+
+    // A FIFO with no writer is refused at once rather than left to block the
+    // loader.
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        fx.record(),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .unwrap();
+    corrupt("the path is not a regular file", &fx);
+    std::fs::remove_file(fx.record()).unwrap();
+
     std::fs::write(fx.record(), &good).unwrap();
     assert!(fx.open().is_ok(), "the record the loader wrote reads back");
 }
