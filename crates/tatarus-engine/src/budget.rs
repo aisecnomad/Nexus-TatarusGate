@@ -668,7 +668,10 @@ impl BudgetLedger {
                 .and_then(|s| s.checked_add(ledger.reserved_units))
                 .is_some_and(|total| total <= policy.unit_cap);
             // Spend counts from when it was reserved, but never before the ledger's
-            // current window began.
+            // current window began. A reservation that straddles a signed window
+            // reset is therefore kept when the reset is applied before the
+            // settlement and cleared when it is applied after; the engine has no
+            // settlement-time clock to attribute it more precisely.
             let consumed_at = active.reserved_at.max(ledger.window_start);
             ledger.record_settled(consumed_at, actual_units);
         }
