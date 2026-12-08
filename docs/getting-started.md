@@ -218,14 +218,15 @@ spec:
   targetRef:
     name: assistant-to-model
   inspection:
-    fastPath: required
-    deepPath: on_escalation
-  dataZones:
-    defaultInputZone: zone2
+    routerMode: deep_on_risk
   delegation:
     maxHops: 2
     stateIsolation: per_txn_pod
 ```
+
+A route policy does not set data zones. The zone of each input comes from its source, never from the route, and a source with no valid grant in the Registry is Zone 3. See [Data Zones](architecture.md#data-zones).
+
+A route policy cannot turn the fast path off. It screens every inspected message, and on a model route such as this one a late or absent fast path gives 503.
 
 ## Step 6: Verify **[future — use `tatarusctl receipt-verify` and `examples/local_drill.py` today]**
 
@@ -265,7 +266,7 @@ Deploy progressively. Each step waits for the one before it.
 
 A deployment that handles regulated data does not pass Step 1 before Release 2 (MNPI barriers and processing-domain matrix).
 
-## Key Configuration Reference
+## Key Configuration Reference **[future]**
 
 | Field | Location | Description |
 |-------|----------|-------------|
@@ -273,11 +274,11 @@ A deployment that handles regulated data does not pass Step 1 before Release 2 (
 | `engine.policy.bundlePath` | `values.yaml` | Path to the signed Cedar policy bundle |
 | `keyManager.provider` | `values.yaml` | `aws-kms`, `azure-keyvault`, `gcp-kms`, `pkcs11` |
 | `auth.issuer` | `values.yaml` | OIDC issuer URL for user authentication |
-| `spec.inspection.fastPath` | `RoutePolicy` CRD | `required`, `optional`, or `skip` |
-| `spec.inspection.deepPath` | `RoutePolicy` CRD | `inline`, `hold`, `on_escalation`, or `skip` |
+| `spec.inspection.routerMode` | `RoutePolicy` CRD | When the deep path runs: `deep_on_risk` (the default), `deep_always`, or `fast_only`. A route that carries `code_execution` or `financial_transaction` cannot be set to `fast_only` |
+| `spec.inspection.deepPath` | `RoutePolicy` CRD | `inline` for a route that is not high-impact, or `hold`, the default on a high-impact route |
+| `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | Unset or `pass_tainted`. When unset, a late or absent fast path gives 503. With `pass_tainted`, content on a tree not yet tainted passes uninspected and the tree takes the `untrusted_content` and `sensitive_data` flags. High-impact actions, external egress, model routes, memory writes, calls to a trust tier 2 or 3 destination and MNPI-governed routes get 503 whatever this field says |
 | `spec.delegation.maxHops` | `RoutePolicy` CRD | Maximum delegation depth (platform ceiling: 3) |
 | `spec.delegation.stateIsolation` | `RoutePolicy` CRD | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` |
-| `spec.dataZones.defaultInputZone` | `RoutePolicy` CRD | Default zone for inputs: `zone1`, `zone2`, `zone3` |
 
 ---
 

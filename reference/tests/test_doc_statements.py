@@ -63,6 +63,14 @@ class PublishedStatements(unittest.TestCase):
         self.assertIn("for code execution whatever effect", body)
         self.assertIn("by an agent at autonomy L3 or above", body)
 
+    def test_route_policy_offers_no_default_zone_or_fast_path_switch(self):
+        body = read("docs/getting-started.md")
+        for gone in ("defaultInputZone", "dataZones", "fastPath:", "spec.inspection.fastPath`", "on_escalation"):
+            self.assertNotIn(gone, body)
+        self.assertIn("`spec.inspection.fastPathOnMiss`", body)
+        self.assertIn("cannot be set to `fast_only`", body)
+        self.assertIn("a source with no valid grant in the Registry is Zone 3", body)
+
     def test_examples_do_not_claim_the_tatarusgate_dev_domain(self):
         for relative in ("README.md", "SECURITY.md", "docs/getting-started.md", "CONTRIBUTING.md"):
             body = read(relative)
