@@ -25,13 +25,14 @@ pub enum AdvisorVerdict {
     /// the Engine matches approvals by rule id alone and does not compare `approvers` or
     /// `approver_count` with what the approval was verified against. So an advisor must
     /// return the same approver requirement for a given `rule_id` every time. An advisor
-    /// that tightens its answer for the same rule id (for example `self` at hold time and
-    /// a group of two on re-evaluation) is satisfied by the weaker approval; it must use
-    /// a new rule id for the stricter requirement instead.
+    /// that tightens its answer for the same rule id (for example `Approvers::SelfUser` at
+    /// hold time and `Approvers::Group` with two approvers on re-evaluation) is satisfied by
+    /// the weaker approval; it must use a new rule id for the stricter requirement instead.
     RestrictHold {
         /// Rule identifier requiring human approval.
         rule_id: RuleId,
-        /// Who may approve (`self` or a `group` + `rota`, `POL-036`).
+        /// Who may approve (`Approvers::SelfUser`, or `Approvers::Group` with its `group` and
+        /// `rota`, `POL-036`).
         approvers: Approvers,
         /// Number of distinct approvers required (`1` or `2`).
         approver_count: ApproverCount,

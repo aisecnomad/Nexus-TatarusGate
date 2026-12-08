@@ -373,12 +373,6 @@ impl DecisionEngine {
         &self.policy_store
     }
 
-    /// Mutable access to the identity-keyed [`BudgetLedger`].
-    #[must_use]
-    pub const fn budgets_mut(&mut self) -> &mut BudgetLedger {
-        &mut self.budgets
-    }
-
     /// Read-only access to the identity-keyed [`BudgetLedger`].
     #[must_use]
     pub const fn budgets(&self) -> &BudgetLedger {
@@ -796,9 +790,13 @@ impl DecisionEngine {
     ///   operation again with the outcome it learns. The return value then says whether
     ///   the operation is still open.
     ///
-    /// When the ledger refuses a settlement (zero units on a non-zero reservation) the
-    /// reservation is still live, so the operation stays open and can be closed again.
-    /// Returns `false` for an operation that is not open.
+    /// Returns `true` when the release or settlement took effect and the operation is
+    /// closed, and for an [`Outcome::Unknown`] without usage when the operation is still
+    /// open. Returns `false` when the operation is not open, and also when the ledger
+    /// refuses a settlement (zero units on a non-zero reservation). A refused settlement
+    /// leaves the reservation live, so the operation stays open and can be closed again.
+    /// To tell the two `false` cases apart, check `budgets().reserved_units(reservation)`:
+    /// it is `Some` only while the operation is still open.
     pub fn close_operation(
         &mut self,
         operation: &OperationId,

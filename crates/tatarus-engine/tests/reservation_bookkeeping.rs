@@ -191,3 +191,28 @@ fn an_unknown_outcome_without_usage_holds_the_reservation_until_the_outcome_is_k
     assert_eq!(engine.budgets().total_used(&key()), 40);
     assert!(!engine.close_operation(&allow.operation, Outcome::Unknown, None));
 }
+
+#[test]
+fn a_rejected_outcome_releases_the_reservation() {
+    let mut engine = engine();
+    let allow = allowed(call(&mut engine, OP_A));
+    assert_eq!(engine.budgets().total_used(&key()), UNITS);
+
+    // The PEP refused the call after Allow: nothing was sent, so the units come back.
+    assert!(engine.close_operation(&allow.operation, Outcome::Rejected, None));
+    assert_eq!(engine.budgets().reserved_units(allow.reservation), None);
+    assert_eq!(engine.budgets().total_used(&key()), 0);
+    assert!(!engine.close_operation(&allow.operation, Outcome::Rejected, None));
+}
+
+#[test]
+fn an_unknown_outcome_with_usage_settles_at_those_units() {
+    let mut engine = engine();
+    let allow = allowed(call(&mut engine, OP_A));
+
+    // The call was sent and the adapter knows its usage: settle at that, not the estimate.
+    assert!(engine.close_operation(&allow.operation, Outcome::Unknown, Some(40)));
+    assert_eq!(engine.budgets().reserved_units(allow.reservation), None);
+    assert_eq!(engine.budgets().total_used(&key()), 40);
+    assert!(!engine.close_operation(&allow.operation, Outcome::Unknown, None));
+}
