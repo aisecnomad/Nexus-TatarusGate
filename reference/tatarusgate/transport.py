@@ -141,9 +141,20 @@ class TLSServer(ThreadingMixIn, HTTPServer):
     request_timeout = 3.0
     write_timeout = 1.0
     close_timeout = 0.5
+    # Connections served at once. A slot is held from accept to close, and
+    # the deadlines above reap a peer that drips its handshake or headers.
+    # The listener binds 127.0.0.1, so every peer address is in 127.0.0.0/8
+    # and identifies nobody: a per-address quota would cap all honest clients
+    # together, and a hostile local process would bind another loopback
+    # address to escape it. The slot count is the bound; nothing is keyed by
+    # the peer address.
+    MAX_CONNECTIONS = 16
+    # Completed TCP handshakes the kernel holds for accept(). A connection
+    # past the slot count is accepted and closed at once, never queued.
+    request_queue_size = 64
 
     def __init__(self, state, port, handler):
-        self.slots = threading.BoundedSemaphore(16)
+        self.slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
         self.tls.verify_mode = ssl.CERT_REQUIRED
@@ -152,10 +163,16 @@ class TLSServer(ThreadingMixIn, HTTPServer):
         super().__init__(("127.0.0.1", port), handler)
 
     def process_request(self, request, addr):
-        if self.slots.acquire(blocking=False):
-            super().process_request(request, addr)
-        else:
+        if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, addr)
+        except BaseException:
+            # The handler thread did not start, so nothing else releases the slot.
+            self.slots.release()
+            self.shutdown_request(request)
+            raise
 
     def process_request_thread(self, request, addr):
         started = time.monotonic()

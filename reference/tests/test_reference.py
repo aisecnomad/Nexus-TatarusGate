@@ -260,6 +260,41 @@ class Gateway(unittest.TestCase):
         # Healthy request immediately succeeds afterwards (no leaked slot).
         self.assertEqual(self.post()[0], 200)
 
+    def test_every_loopback_client_up_to_the_slot_count_is_held_and_the_next_is_refused(self):
+        import select
+        import socket
+
+        # Every peer of the loopback listener is 127.0.0.1. The bound is the
+        # slot count: all of them are served at once, whatever address they
+        # share, and the connection past the last slot is closed at accept.
+        old_hs = self.server.handshake_timeout
+        self.addCleanup(setattr, self.server, "handshake_timeout", old_hs)
+        self.server.handshake_timeout = 3.0
+        slots = self.server.MAX_CONNECTIONS
+        raws = []
+        try:
+            for _ in range(slots + 1):
+                raws.append(socket.create_connection(("127.0.0.1", self.port), timeout=2.0))
+            # A held connection waits in silence for the client's TLS hello; a
+            # refused one is closed at once, so it alone turns readable (EOF).
+            readable, _, _ = select.select(raws, [], [], 1.0)
+            self.assertEqual(readable, [raws[-1]])
+            self.assertEqual(raws[-1].recv(16), b"")
+        finally:
+            for raw in raws:
+                raw.close()
+        # Closing them returns every slot: a healthy request is served again.
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                status = self.post()[0]
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+        self.assertEqual(status, 200)
+
     def test_pin_drift(self):
         old = self.server.node.pin
         self.addCleanup(setattr, self.server.node, "pin", old)

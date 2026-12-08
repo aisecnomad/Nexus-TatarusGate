@@ -7,14 +7,17 @@
 
 use std::time::Duration;
 
-use tatarus_core::{PersonId, SpiffeId, Subject, Txn, UnixMillis};
+use tatarus_core::{PersonId, Sha256Digest, SpiffeId, Subject, Txn, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_revocation_global::{
     CROSS_CLUSTER_DRILL_INTERVAL, ClusterRevocationNode, CrossClusterKillDrill,
     GlobalRevocationTier, GlobalTierError, KillDrillSample, KillPropagationStatus,
     MAX_PENDING_OUTBOX, PartitionDeclaration, PartitionModeController, PartitionModeError,
-    RevocationTarget, sign_partition_declaration, sign_post_use_review,
+    ReviewRole, RevocationTarget, sign_partition_declaration, sign_post_use_review,
 };
+
+/// The digest of a reconciliation report, as a review cites it (`OPS-121`).
+const REPORT: Sha256Digest = Sha256Digest::from_bytes([0x5a; 32]);
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 
@@ -65,7 +68,8 @@ fn requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills(
             assert_eq!(committed_regions, 3);
             sequence
         }
-        KillPropagationStatus::LocalOnlyNotYetGlobal => panic!("expected GlobalCommitted"),
+        KillPropagationStatus::LocalOnlyNotYetGlobal
+        | KillPropagationStatus::LocalOnlyOutboxFull => panic!("expected GlobalCommitted"),
     };
 
     // 2. Lose the ENTIRE originating region (`us-east-1`) (`DEP-074`, `DEP-207`, `DEP-233`).
@@ -77,13 +81,15 @@ fn requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills(
     let sync_ap_at = T0.plus(Duration::from_millis(1_420));
     assert_eq!(cluster_eu.sync_from_global(&tier, sync_eu_at).unwrap(), 1);
     assert_eq!(cluster_ap.sync_from_global(&tier, sync_ap_at).unwrap(), 1);
-    assert!(cluster_eu.is_revoked(&target_tree, false));
-    assert!(cluster_ap.is_revoked(&target_tree, false));
+    assert!(cluster_eu.is_listed(&target_tree));
+    assert!(cluster_ap.is_listed(&target_tree));
     assert!(cluster_ap.applied_at(seq).unwrap().since(T0) <= Duration::from_secs(5));
 
-    // 3. Break-glass bypass NEVER lifts or suspends a revocation (`OPS-026`).
-    assert!(cluster_eu.is_revoked(&target_tree, true));
-    assert!(cluster_ap.is_revoked(&target_tree, true));
+    // 3. Nothing lifts or suspends a revocation: the list has no removal and
+    // no break-glass input (`OPS-026`). `partition_freshness` shows that
+    // `admit` refuses a listed call whatever the freshness or partition mode.
+    assert!(cluster_eu.is_listed(&target_tree));
+    assert!(cluster_ap.is_listed(&target_tree));
 
     // 4. Cut AP cluster off from global tier and issue a local kill: MUST be flagged `LocalOnlyNotYetGlobal` at issue time (`DEP-234`, `RMP-059`).
     cluster_ap.set_global_connectivity(false);
@@ -97,10 +103,10 @@ fn requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills(
         receipt_local.status,
         KillPropagationStatus::LocalOnlyNotYetGlobal
     );
-    // Still enforced locally on AP immediately, even under bypass!
-    assert!(cluster_ap.is_revoked(&target_workload, true));
+    // Still enforced locally on AP immediately.
+    assert!(cluster_ap.is_listed(&target_workload));
     // And EU did not receive the local-only kill yet.
-    assert!(!cluster_eu.is_revoked(&target_workload, false));
+    assert!(!cluster_eu.is_listed(&target_workload));
 }
 
 #[test]
@@ -121,6 +127,10 @@ fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
     ctrl.register_operator(bob.clone(), op_bob_key.public_key().clone());
     ctrl.register_operator(ic.clone(), op_ic_key.public_key().clone());
     ctrl.register_operator(sec.clone(), op_sec_key.public_key().clone());
+    ctrl.grant_review_role(&ic, ReviewRole::IncidentCommander)
+        .unwrap();
+    ctrl.grant_review_role(&sec, ReviewRole::SecurityReviewer)
+        .unwrap();
 
     let decl = PartitionDeclaration {
         incident_id: "INC-2026-042".to_owned(),
@@ -160,13 +170,18 @@ fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
     // Automatically expires after declared window.
     assert!(!ctrl.is_in_partition_mode("cluster-ap", T0.plus(Duration::from_secs(3_601))));
 
-    // 5. Mandatory signed post-use review by independent Incident Commander and Security (`OPS-121`, `AG-AUD-071`).
+    // 5. Mandatory signed post-use review by independent Incident Commander
+    // and Security, dated after the mode ended and citing the reconciliation
+    // report (`OPS-121`, `AG-AUD-071`).
     assert!(!ctrl.review_records()[0].is_review_complete());
-    let review_at = T0.plus(Duration::from_secs(120));
+    assert!(ctrl.outstanding_reviews(T0).is_empty());
+    let review_at = decl.expires_at.plus(Duration::from_secs(120));
+    assert_eq!(ctrl.outstanding_reviews(review_at).len(), 1);
     let ic_sig = sign_post_use_review(
         ic,
         "incident_commander",
         review_at,
+        REPORT,
         &op_ic_key,
         "INC-2026-042",
     )
@@ -175,14 +190,17 @@ fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
         sec,
         "security_reviewer",
         review_at,
+        REPORT,
         &op_sec_key,
         "INC-2026-042",
     )
     .unwrap();
     let rec = ctrl
-        .record_post_use_review("INC-2026-042", &ic_sig, &sec_sig)
+        .record_post_use_review("INC-2026-042", &ic_sig, &sec_sig, review_at)
         .unwrap();
     assert!(rec.is_review_complete());
+    assert_eq!(rec.reconciliation_report, Some(REPORT));
+    assert!(ctrl.outstanding_reviews(review_at).is_empty());
 }
 
 #[test]
@@ -194,13 +212,15 @@ fn cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percenti
     let mut now = T0;
     for i in 0_u64..100 {
         let latency_ms = 400_u64.saturating_add(i.saturating_mul(25)); // 400 ms .. 2,875 ms
-        drill.record_sample(
-            KillDrillSample {
-                issued_at: now,
-                max_cluster_latency_ms: latency_ms,
-            },
-            now,
-        );
+        drill
+            .record_sample(
+                KillDrillSample {
+                    issued_at: now,
+                    max_cluster_latency_ms: latency_ms,
+                },
+                now,
+            )
+            .unwrap();
         // Not due again until 60s elapse (`OPS-086`).
         assert!(!drill.is_drill_due(now.plus(Duration::from_secs(59))));
         assert!(drill.is_drill_due(now.plus(CROSS_CLUSTER_DRILL_INTERVAL)));
@@ -224,7 +244,7 @@ fn cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percenti
         max_cluster_latency_ms: 5_200,
     };
     assert!(!slow_sample.meets_five_second_gate());
-    drill.record_sample(slow_sample, day_31);
+    drill.record_sample(slow_sample, day_31).unwrap();
     let slow_report = drill.rolling_report(day_31).unwrap();
     assert!(!slow_report.passes_five_second_target);
 
@@ -238,7 +258,7 @@ fn cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percenti
     )
     .unwrap();
     let _ = node.issue_kill(&mut tier, &tier_signer, sub_target.clone(), T0);
-    assert!(node.is_revoked(&sub_target, true));
+    assert!(node.is_listed(&sub_target));
 }
 
 #[test]
@@ -263,7 +283,7 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
     let receipt = cluster_ap.issue_kill(&mut tier, &tier_signer, offline_target.clone(), T0);
     assert_eq!(receipt.status, KillPropagationStatus::LocalOnlyNotYetGlobal);
     assert_eq!(cluster_ap.pending_outbox_len(), 1);
-    assert!(!cluster_eu.is_revoked(&offline_target, false));
+    assert!(!cluster_eu.is_listed(&offline_target));
 
     // Reconnect and reconcile: offline kill propagates globally and reaches EU!
     cluster_ap.set_global_connectivity(true);
@@ -278,7 +298,7 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
             .unwrap(),
         1
     );
-    assert!(cluster_eu.is_revoked(&offline_target, false));
+    assert!(cluster_eu.is_listed(&offline_target));
 
     // Bounded capacity fails closed with OutboxFull without dropping local enforcement.
     cluster_ap.set_global_connectivity(false);
@@ -305,7 +325,7 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
         .unwrap_err();
     assert_eq!(overflow_err, GlobalTierError::OutboxFull);
     // Locally still revoked even when global outbox is full!
-    assert!(cluster_ap.is_revoked(&overflow_tgt, true));
+    assert!(cluster_ap.is_listed(&overflow_tgt));
 
     // 2. `NTG-SWARM-032` & `AG-AUD-071`: Future declared_at, active partition overwrite, forged/declarer self-review.
     let alice_k = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
@@ -322,6 +342,12 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
     ctrl.register_operator(bob.clone(), bob_k.public_key().clone());
     ctrl.register_operator(ic.clone(), ic_k.public_key().clone());
     ctrl.register_operator(sec.clone(), sec_k.public_key().clone());
+    ctrl.grant_review_role(&alice, ReviewRole::IncidentCommander)
+        .unwrap();
+    ctrl.grant_review_role(&ic, ReviewRole::IncidentCommander)
+        .unwrap();
+    ctrl.grant_review_role(&sec, ReviewRole::SecurityReviewer)
+        .unwrap();
 
     let future_decl = PartitionDeclaration {
         incident_id: "INC-FUTURE".to_owned(),
@@ -364,37 +390,55 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
     );
 
     // Declaring operator (`alice`) cannot act as reviewer on her own incident; forged sig rejected.
-    let r_at = T0.plus(Duration::from_secs(120));
-    let alice_review =
-        sign_post_use_review(alice, "incident_commander", r_at, &alice_k, "INC-ACT-1").unwrap();
-    let sec_review =
-        sign_post_use_review(sec.clone(), "security_reviewer", r_at, &sec_k, "INC-ACT-1").unwrap();
+    let r_at = T0.plus(Duration::from_secs(3_720));
+    let alice_review = sign_post_use_review(
+        alice,
+        "incident_commander",
+        r_at,
+        REPORT,
+        &alice_k,
+        "INC-ACT-1",
+    )
+    .unwrap();
+    let sec_review = sign_post_use_review(
+        sec.clone(),
+        "security_reviewer",
+        r_at,
+        REPORT,
+        &sec_k,
+        "INC-ACT-1",
+    )
+    .unwrap();
     assert_eq!(
-        ctrl.record_post_use_review("INC-ACT-1", &alice_review, &sec_review),
+        ctrl.record_post_use_review("INC-ACT-1", &alice_review, &sec_review, r_at),
         Err(PartitionModeError::SelfReviewDisallowed)
     );
     let forged_ic =
-        sign_post_use_review(ic, "incident_commander", r_at, &sec_k, "INC-ACT-1").unwrap();
+        sign_post_use_review(ic, "incident_commander", r_at, REPORT, &sec_k, "INC-ACT-1").unwrap();
     assert_eq!(
-        ctrl.record_post_use_review("INC-ACT-1", &forged_ic, &sec_review),
+        ctrl.record_post_use_review("INC-ACT-1", &forged_ic, &sec_review, r_at),
         Err(PartitionModeError::InvalidSignature)
     );
 
     // 3. Monotonic drill schedule: stale sample does not push `last_drill_at` backwards.
     let mut drill = CrossClusterKillDrill::new();
-    drill.record_sample(
-        KillDrillSample {
-            issued_at: T0.plus(Duration::from_secs(120)),
-            max_cluster_latency_ms: 500,
-        },
-        T0.plus(Duration::from_secs(120)),
-    );
-    drill.record_sample(
-        KillDrillSample {
-            issued_at: T0,
-            max_cluster_latency_ms: 500,
-        },
-        T0.plus(Duration::from_secs(120)),
-    );
+    drill
+        .record_sample(
+            KillDrillSample {
+                issued_at: T0.plus(Duration::from_secs(120)),
+                max_cluster_latency_ms: 500,
+            },
+            T0.plus(Duration::from_secs(120)),
+        )
+        .unwrap();
+    drill
+        .record_sample(
+            KillDrillSample {
+                issued_at: T0,
+                max_cluster_latency_ms: 500,
+            },
+            T0.plus(Duration::from_secs(120)),
+        )
+        .unwrap();
     assert!(!drill.is_drill_due(T0.plus(Duration::from_secs(150))));
 }
