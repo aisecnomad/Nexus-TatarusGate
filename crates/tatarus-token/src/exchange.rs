@@ -22,9 +22,16 @@ const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 /// The shortest lifetime a request may ask for. A token's `exp` is in whole
 /// seconds and is rounded down, which can take up to a second off; two
 /// seconds is the shortest request that always leaves
-/// [`MIN_TOKEN_LIFETIME`]. Only the tree's end can then cut a token shorter,
-/// and that is [`ExchangeError::TreeEnded`].
+/// [`MIN_TOKEN_LIFETIME`]. Only the tree's end or the parent's expiry can
+/// then cut a token shorter, and those are [`ExchangeError::TreeEnded`] and
+/// [`ExchangeError::ParentExpired`].
 const MIN_REQUESTED_LIFETIME: Duration = Duration::from_secs(2);
+
+/// Whether a token that expires at `exp`, in whole seconds, would have less
+/// than [`MIN_TOKEN_LIFETIME`] left at `now`. One that has expired has none.
+fn too_short(exp: i64, now: UnixMillis) -> bool {
+    UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME
+}
 
 /// What a callee is, as the Registry records it. Whether a delegation spends
 /// a hop depends on this and never on the wire protocol.
@@ -197,7 +204,8 @@ pub struct Minted {
 /// audience therefore learns nothing about the tree.
 ///
 /// Nothing is clamped except the token's lifetime, which is capped at sixty
-/// seconds and at the tree's end. Every other bound is refused when exceeded.
+/// seconds, at the tree's end and at the parent's expiry. Every other bound
+/// is refused when exceeded.
 ///
 /// A workload that exchanges a token for its own audience is nested in `act`
 /// again, as rule 1 says of every exchange, so `act` records each exchange
@@ -327,7 +335,8 @@ pub fn exchange(
         None => ActorChain::new(caller.spiffe_id.clone()),
     };
 
-    // Rule 5 & TG-AUD-011, short tokens attenuated by parent.exp and tree end.
+    // Rule 5, short tokens: no longer than asked for, than sixty seconds,
+    // than the tree, or than the parent (INV-02).
     let lifetime = request.lifetime.unwrap_or(TOKEN_MAX_TTL);
     if lifetime < MIN_REQUESTED_LIFETIME {
         return Err(ExchangeError::MalformedLifetime);
@@ -337,10 +346,17 @@ pub fn exchange(
         .plus(lifetime.min(TOKEN_MAX_TTL))
         .min(tree.ends_at())
         .as_secs();
-    if UnixMillis::from_secs(tree_capped_exp).since(now) < MIN_TOKEN_LIFETIME {
+    if too_short(tree_capped_exp, now) {
         return Err(ExchangeError::TreeEnded);
     }
+    // The minimum is asked of the token that is minted, so it is asked
+    // again after the parent's cap. `admit` has refused such a parent
+    // already; this keeps the rule where the lifetime is decided, and ahead
+    // of the charge below.
     let exp = tree_capped_exp.min(parent.exp);
+    if too_short(exp, now) {
+        return Err(ExchangeError::ParentExpired);
+    }
 
     let claims = DelegationClaims {
         iss: ctx.issuer.clone(),
@@ -378,8 +394,13 @@ pub fn exchange(
 }
 
 /// The first checks of [`exchange`], the ones that need nothing the Token
-/// Service stores: the caller is registered, the parent has not expired, and
-/// the caller is the parent's audience. Returns the caller's Registry entry.
+/// Service stores: the caller is registered, the parent has at least
+/// [`MIN_TOKEN_LIFETIME`] left, and the caller is the parent's audience.
+/// Returns the caller's Registry entry.
+///
+/// A child expires no later than its parent, so a parent with less than a
+/// second left could only yield a token that is useless to its holder and
+/// is still charged to the tree. It is refused as expired.
 ///
 /// [`crate::mint`] makes them before it reads the store, so a caller that
 /// may not exchange the parent causes no read and learns nothing of what the
@@ -397,7 +418,7 @@ pub(crate) fn admit<'a>(
     let Some(client_id) = caller.entry.as_ref() else {
         return Err(ExchangeError::CallerNotRegistered);
     };
-    if now.as_secs() >= parent.exp {
+    if too_short(parent.exp, now) {
         return Err(ExchangeError::ParentExpired);
     }
     // Rule 2, only the audience exchanges. The identity compared is the

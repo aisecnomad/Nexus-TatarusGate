@@ -2114,8 +2114,8 @@ evidence:
     a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens
     held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange
     adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler
-    allows the widening again: the record''s integrity is the mint log''s. Lifetime is not compared with
-    the parent''s (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
+    allows the widening again: the record''s integrity is the mint log''s. Lifetime is covered under
+    DEL-074: a child expires no later than its parent. Typed grants (DEL-071) are not built.
 
     '
 - requirement: DEL-068
@@ -2192,13 +2192,24 @@ evidence:
 
     '
 - requirement: DEL-074
-  covers: full
+  covers: partial
   tests:
-  - tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime
+  - tatarus-token::exchange_rules::a_child_expires_no_later_than_its_parent
+  - tatarus-token::exchange_rules::a_parent_with_less_than_a_second_left_is_not_exchanged
   - tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree
-  shows: 'A parent with 5 seconds left yields a child that lives 60 seconds, past the parent''s `exp`.
-    What caps a child is the tree''s record: its expiry and the session''s end (a session ending in 30
-    seconds gives a 30-second child). Every token stays at most 60 seconds.
+  shows: 'No ceiling of 120 seconds exists, and the tree''s lifetime is set by its record: its expiry
+    and the session''s end (a session ending in 30 seconds gives a 30-second child). Every token stays
+    at most 60 seconds. A child''s `exp` is the earliest of the lifetime asked for, 60 seconds, the tree''s
+    end and its parent''s `exp`: a parent with 5 seconds left yields a child with 5. A parent in its
+    last second is refused (`ParentExpired`) and the tree is not charged, since the child would live
+    less than a second.
+
+    '
+  not_shown: 'That a child may outlive its parent, which is how this requirement''s statement reads.
+    The code caps a child at its parent''s `exp`, as INV-02 vector 2.1 asks (ledger TG-AUD-011), and
+    work that outlives one token is renewed. The specification''s rejected alternative and INV-02 are
+    not yet reconciled in the text (ledger CCA-025); that is a maintainer decision. Not shown either:
+    the five-minute workflow with a model call that the verification names.
 
     '
 - requirement: DEL-075
