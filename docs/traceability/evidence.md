@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 622 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 626 named tests.
 
 ## By section
 
@@ -2148,12 +2148,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Comparing unqualified `context.input.amount` without an ISO 4217 `currency` equality check fails with `UnqualifiedAmountWithoutCurrency`; pairing `currency == "EUR"` or using `amount_usd` passes.
+**Shows.** Comparing unqualified `context.input.amount` without an ISO 4217 `currency` equality check fails with `UnqualifiedAmountWithoutCurrency`; pairing `currency == "EUR"` or using `amount_usd` passes. The amount is found wherever it sits in a comparison operand: inside an `if`, under addition, subtraction, multiplication or negation of integer minor units, or in a set that `contains`, `containsAll` or `containsAny` tests, it is refused without its currency and accepted with it. The currency must be the attribute beside the amount: `context.input.fee.currency` does not pair `context.input.amount`, and `context.input.currency` does not pair `context.input.fee.amount`. An amount read through a record computed from `context` by an `if` or a record literal fails with `UninspectablePolicy`.
 
-**Does not show.** Runtime currency conversion at Gate 4.
+**Does not show.** Runtime currency conversion at Gate 4. An amount that is not an operand of a comparison, a `decimal` ordering method or a set-membership method (for example one passed to a method not listed here) is not inspected.
 
 Tests:
 - `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+- `tatarus-pap::proofs_and_lint::pol070_an_amount_read_through_a_computed_record_is_uninspectable`
+- `tatarus-pap::proofs_and_lint::pol070_currency_must_be_the_sibling_of_the_compared_amount`
+- `tatarus-pap::proofs_and_lint::pol070_currency_pairing_sees_the_amount_through_wrapped_operands`
 
 ### POL-075: A trust tier runs from 0 to 3
 
@@ -2194,12 +2197,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A policy defining a per-call monetary threshold on a `FinancialTransaction` tool whose Registry `ToolEntry` has `cumulative_limit: None` is rejected with `ThresholdWithoutVelocityLimit`.
+**Shows.** A policy defining a per-call monetary threshold on a `FinancialTransaction` tool whose Registry `ToolEntry` has `cumulative_limit: None` is rejected with `ThresholdWithoutVelocityLimit`, also when the amount is wrapped in an `if` or in integer arithmetic inside the comparison, or sits in a set that `contains`, `containsAll` or `containsAny` tests.
 
 **Does not show.** PostgreSQL running-total enforcement in the Token Service (`POL-124..125`).
 
 Tests:
 - `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+- `tatarus-pap::proofs_and_lint::pol123_velocity_pairing_sees_the_amount_through_wrapped_operands`
 
 ### POL-125: The running total is reserved in the same transaction as the mint
 
