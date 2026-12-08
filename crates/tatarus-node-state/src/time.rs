@@ -112,6 +112,69 @@ pub fn sign_freshness_statement(
     })
 }
 
+/// Domain separation tag for signed RFC 8915 NTS time samples (`NTG-SWARM-044`).
+pub const NTS_SAMPLE_DOMAIN: &[u8] = b"tatarus.time.nts.sample.v1";
+
+/// Cryptographically signed RFC 8915 NTS authenticated time sample (`NTG-SWARM-044`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedNtsSample {
+    /// Deployment cluster identifier.
+    pub cluster: String,
+    /// Signing NTS server key ID.
+    pub server_key_id: KeyId,
+    /// Authenticated UTC timestamp produced by the NTS server.
+    pub sample_time: UnixMillis,
+    /// Signature over domain-separated framed `(cluster, server_key_id, sample_time)`.
+    pub signature: Vec<u8>,
+}
+
+impl SignedNtsSample {
+    fn transcript(cluster: &str, server_key_id: &KeyId, sample_time: UnixMillis) -> Vec<u8> {
+        tatarus_crypto::frame_fields(&[
+            NTS_SAMPLE_DOMAIN,
+            cluster.as_bytes(),
+            server_key_id.as_str().as_bytes(),
+            &sample_time.0.to_be_bytes(),
+        ])
+    }
+
+    /// Signs a [`SignedNtsSample`] with an NTS server signing key (`NTG-SWARM-044`).
+    ///
+    /// # Errors
+    /// Returns [`TimeError::Signature`] if signing fails.
+    pub fn sign(
+        signer: &dyn tatarus_crypto::Signer,
+        cluster: impl Into<String>,
+        sample_time: UnixMillis,
+    ) -> Result<Self, TimeError> {
+        let cluster = cluster.into();
+        let server_key_id = signer.key_id();
+        let transcript = Self::transcript(&cluster, &server_key_id, sample_time);
+        let signature = signer.sign(&transcript).map_err(|_| TimeError::Signature)?;
+        Ok(Self {
+            cluster,
+            server_key_id,
+            sample_time,
+            signature,
+        })
+    }
+
+    /// Verifies this sample's cryptographic signature against `trusted_key`.
+    ///
+    /// # Errors
+    /// Returns [`TimeError::Signature`] if the key ID mismatches or signature verification fails.
+    pub fn verify(&self, trusted_key: &tatarus_crypto::PublicKey) -> Result<(), TimeError> {
+        if trusted_key.key_id() != self.server_key_id {
+            return Err(TimeError::Signature);
+        }
+        let transcript = Self::transcript(&self.cluster, &self.server_key_id, self.sample_time);
+        trusted_key
+            .verify(&transcript, &self.signature)
+            .map_err(|_| TimeError::Signature)
+    }
+}
+
 /// Stateful per-node guard combining authenticated time checks with the
 /// [`Freshness`] step-down ladder (`RMP-040`).
 #[derive(Debug, Clone)]
@@ -119,6 +182,7 @@ pub struct AuthenticatedTimeGuard {
     cluster: String,
     max_skew: Duration,
     trusted_nts_keys: std::collections::BTreeSet<KeyId>,
+    trusted_nts_pubkeys: std::collections::BTreeMap<KeyId, tatarus_crypto::PublicKey>,
     last_authority_at: Option<UnixMillis>,
     last_verified_at: Option<UnixMillis>,
     last_revocation_seq: u64,
@@ -133,6 +197,7 @@ impl AuthenticatedTimeGuard {
             cluster: cluster.into(),
             max_skew,
             trusted_nts_keys: std::collections::BTreeSet::new(),
+            trusted_nts_pubkeys: std::collections::BTreeMap::new(),
             last_authority_at: None,
             last_verified_at: None,
             last_revocation_seq: 0,
@@ -141,34 +206,92 @@ impl AuthenticatedTimeGuard {
     }
 
     /// Registers a trusted RFC 8915 NTS server key ID (`NTG-SWARM-044`).
+    ///
+    /// For cryptographic verification of signed NTS samples, prefer
+    /// [`Self::register_nts_public_key`] paired with [`Self::accept_verified_nts_sample`].
     pub fn register_nts_key(&mut self, key_id: KeyId) {
         self.trusted_nts_keys.insert(key_id);
     }
 
-    /// Validates an offered time sample against authentication, skew, and monotonicity rules.
+    /// Registers a trusted RFC 8915 NTS server public key for cryptographic verification
+    /// via [`Self::accept_verified_nts_sample`] (`NTG-SWARM-044`).
+    pub fn register_nts_public_key(&mut self, public_key: tatarus_crypto::PublicKey) {
+        let key_id = public_key.key_id();
+        self.trusted_nts_keys.insert(key_id.clone());
+        self.trusted_nts_pubkeys.insert(key_id, public_key);
+    }
+
+    /// Cryptographically verifies a [`SignedNtsSample`] against a registered NTS public
+    /// key, checks cluster scope, skew, and monotonicity, and advances the guard's
+    /// authority time watermark (`NTG-SWARM-044`).
     ///
     /// # Errors
-    /// Refuses unauthenticated sources, unregistered NTS keys, excessive skew, or backward time jumps.
+    /// Returns [`TimeError::InvalidScope`] on cluster mismatch, [`TimeError::UnauthenticatedSource`]
+    /// if the server public key is not registered, [`TimeError::Signature`] on invalid signature,
+    /// [`TimeError::ExcessiveSkew`] on clock skew beyond `max_skew`, or [`TimeError::Rollback`]
+    /// on non-monotonic timestamps.
+    pub fn accept_verified_nts_sample(
+        &mut self,
+        sample: &SignedNtsSample,
+        local_now: UnixMillis,
+    ) -> Result<UnixMillis, TimeError> {
+        if sample.cluster != self.cluster {
+            return Err(TimeError::InvalidScope);
+        }
+        let Some(pubkey) = self.trusted_nts_pubkeys.get(&sample.server_key_id) else {
+            return Err(TimeError::UnauthenticatedSource);
+        };
+        sample.verify(pubkey)?;
+        self.accept_verified_timestamp(sample.sample_time, local_now)
+    }
+
+    /// Validates an offered time sample against authentication, skew, and monotonicity rules.
+    ///
+    /// Refuses [`TimeSourceKind::UnauthenticatedNtp`] and unverified
+    /// [`TimeSourceKind::SignedFreshnessStatement`] (callers MUST verify DSSE freshness
+    /// statements through [`Self::accept_freshness_statement`] and cryptographically signed
+    /// NTS samples through [`Self::accept_verified_nts_sample`], `NTG-SWARM-044`).
+    ///
+    /// # Errors
+    /// Refuses unauthenticated sources, unverified freshness statements, unregistered NTS
+    /// keys, excessive skew, or backward time jumps.
     pub fn accept_time_sample(
         &mut self,
         kind: &TimeSourceKind,
         sample_time: UnixMillis,
         local_now: UnixMillis,
     ) -> Result<UnixMillis, TimeError> {
-        if matches!(kind, TimeSourceKind::UnauthenticatedNtp) {
-            return Err(TimeError::UnauthenticatedSource);
+        match kind {
+            TimeSourceKind::UnauthenticatedNtp | TimeSourceKind::SignedFreshnessStatement => {
+                return Err(TimeError::UnauthenticatedSource);
+            }
+            TimeSourceKind::AuthenticatedNts { server_key_id } => {
+                let skew = sample_time.abs_diff(local_now);
+                if skew > self.max_skew {
+                    return Err(TimeError::ExcessiveSkew {
+                        skew_ms: skew.as_millis(),
+                        max_ms: self.max_skew.as_millis(),
+                    });
+                }
+                if !self.trusted_nts_keys.contains(server_key_id) {
+                    return Err(TimeError::UnauthenticatedSource);
+                }
+            }
         }
+        self.accept_verified_timestamp(sample_time, local_now)
+    }
+
+    fn accept_verified_timestamp(
+        &mut self,
+        sample_time: UnixMillis,
+        local_now: UnixMillis,
+    ) -> Result<UnixMillis, TimeError> {
         let skew = sample_time.abs_diff(local_now);
         if skew > self.max_skew {
             return Err(TimeError::ExcessiveSkew {
                 skew_ms: skew.as_millis(),
                 max_ms: self.max_skew.as_millis(),
             });
-        }
-        if let TimeSourceKind::AuthenticatedNts { server_key_id } = kind
-            && !self.trusted_nts_keys.contains(server_key_id)
-        {
-            return Err(TimeError::UnauthenticatedSource);
         }
         if self
             .last_authority_at
@@ -235,11 +358,7 @@ impl AuthenticatedTimeGuard {
         {
             return Err(TimeError::Rollback);
         }
-        let _ = self.accept_time_sample(
-            &TimeSourceKind::SignedFreshnessStatement,
-            statement.authenticated_at,
-            local_now,
-        )?;
+        let _ = self.accept_verified_timestamp(statement.authenticated_at, local_now)?;
         let floor = statement.authenticated_at.min(local_now);
         self.last_verified_at = Some(self.last_verified_at.map_or(floor, |prev| prev.max(floor)));
         self.last_revocation_seq = statement.revocation_seq;

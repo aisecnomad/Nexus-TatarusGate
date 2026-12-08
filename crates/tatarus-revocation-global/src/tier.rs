@@ -165,9 +165,14 @@ pub enum KillPropagationStatus {
         /// Number of regions that durably committed the entry.
         committed_regions: usize,
     },
-    /// Originating cluster accepted the kill locally, but could NOT reach global quorum;
-    /// explicitly flagged to the operator at issue time (`DEP-234`).
+    /// Originating cluster accepted the kill locally, queued it for global
+    /// reconciliation, and could NOT yet reach global quorum; explicitly flagged
+    /// to the operator at issue time (`DEP-234`).
     LocalOnlyNotYetGlobal,
+    /// Originating cluster accepted the kill locally, but could NOT reach global
+    /// quorum AND its bounded local outbox was already saturated (`AG-AUD-036`);
+    /// operator MUST manually reconcile once global connectivity returns.
+    LocalOnlyOutboxFull,
 }
 
 /// Receipt returned to an operator when issuing a kill in a cluster (`DEP-233`, `DEP-234`).
@@ -334,6 +339,7 @@ pub struct ClusterRevocationNode {
     local_revocations: BTreeSet<RevocationTarget>,
     applied_sequences: BTreeMap<u64, UnixMillis>,
     pending_outbox: VecDeque<(RevocationTarget, UnixMillis)>,
+    outbox_dropped_count: u64,
 }
 
 impl ClusterRevocationNode {
@@ -346,6 +352,7 @@ impl ClusterRevocationNode {
             local_revocations: BTreeSet::new(),
             applied_sequences: BTreeMap::new(),
             pending_outbox: VecDeque::new(),
+            outbox_dropped_count: 0,
         }
     }
 
@@ -372,6 +379,14 @@ impl ClusterRevocationNode {
         self.pending_outbox.len()
     }
 
+    /// Cumulative count of offline-issued revocations enforced locally that could
+    /// NOT be queued for automatic global reconciliation because `pending_outbox`
+    /// was saturated (`AG-AUD-036`).
+    #[must_use]
+    pub const fn outbox_dropped_count(&self) -> u64 {
+        self.outbox_dropped_count
+    }
+
     fn enqueue_outbox(
         &mut self,
         target: RevocationTarget,
@@ -381,6 +396,7 @@ impl ClusterRevocationNode {
             return Ok(());
         }
         if self.pending_outbox.len() >= MAX_PENDING_OUTBOX {
+            self.outbox_dropped_count = self.outbox_dropped_count.saturating_add(1);
             return Err(GlobalTierError::OutboxFull);
         }
         self.pending_outbox.push_back((target, issued_at));
@@ -432,8 +448,11 @@ impl ClusterRevocationNode {
     }
 
     /// Issues a kill on this cluster, forwarding to the global tier if connected
-    /// (`DEP-233`) or flagging [`KillPropagationStatus::LocalOnlyNotYetGlobal`]
-    /// immediately to the operator and queuing into the bounded local outbox (`DEP-234`, `AG-AUD-036`).
+    /// (`DEP-233`), flagging [`KillPropagationStatus::LocalOnlyNotYetGlobal`] when
+    /// queued into the bounded local outbox (`DEP-234`), or explicitly returning
+    /// [`KillPropagationStatus::LocalOnlyOutboxFull`] if the outbox is saturated
+    /// so operators are never misled that an unqueued kill will auto-reconcile
+    /// (`AG-AUD-036`).
     pub fn issue_kill(
         &mut self,
         tier: &mut GlobalRevocationTier,
@@ -443,6 +462,12 @@ impl ClusterRevocationNode {
     ) -> KillDispatchReceipt {
         match self.try_issue_kill(tier, signer, target.clone(), issued_at) {
             Ok(receipt) => receipt,
+            Err(GlobalTierError::OutboxFull) => KillDispatchReceipt {
+                target,
+                origin_cluster: self.cluster_id.clone(),
+                issued_at,
+                status: KillPropagationStatus::LocalOnlyOutboxFull,
+            },
             Err(_) => KillDispatchReceipt {
                 target,
                 origin_cluster: self.cluster_id.clone(),

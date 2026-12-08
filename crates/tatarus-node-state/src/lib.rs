@@ -17,7 +17,7 @@ pub mod time;
 
 pub use compromise::{
     AuthoritativeTreeRecord, ResignDrillReport, execute_compromise_resign_drill,
-    execute_compromise_resign_from_authority,
+    execute_compromise_resign_from_authority, execute_compromise_resign_from_authority_with_epoch,
 };
 pub use state::{
     MAX_NODE_STATE_TTL, MAX_TRACKED_TREE_WATERMARKS, NODE_STATE_PAYLOAD_TYPE,
@@ -25,6 +25,6 @@ pub use state::{
     TreeSecurityState, VerifiedNodeState, verify_node_state,
 };
 pub use time::{
-    AuthenticatedTimeGuard, FreshnessStatement, MAX_AUTH_TIME_SKEW, TimeError, TimeSourceKind,
-    sign_freshness_statement,
+    AuthenticatedTimeGuard, FreshnessStatement, MAX_AUTH_TIME_SKEW, NTS_SAMPLE_DOMAIN,
+    SignedNtsSample, TimeError, TimeSourceKind, sign_freshness_statement,
 };

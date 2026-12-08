@@ -9,7 +9,7 @@ pub mod tier;
 
 pub use drill::{
     CROSS_CLUSTER_DRILL_INTERVAL, CrossClusterKillDrill, KillDrillReport, KillDrillSample,
-    ROLLING_REPORT_WINDOW,
+    MAX_DRILL_SAMPLES, ROLLING_REPORT_WINDOW,
 };
 pub use partition::{
     MAX_PARTITION_MODE_TTL, MIN_PARTITION_SIGNERS, PARTITION_DECLARATION_DOMAIN,

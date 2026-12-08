@@ -671,4 +671,143 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
     );
     assert_eq!(guard.last_bundle_version(), 5);
     assert_eq!(guard.last_revocation_seq(), 10);
+
+    // 5. `NTG-SWARM-044`: Public `accept_time_sample` refuses unverified `SignedFreshnessStatement`,
+    //    and `SignedNtsSample` enforces Ed25519 signature, cluster scope, skew, and monotonicity.
+    assert_eq!(
+        guard
+            .accept_time_sample(
+                &TimeSourceKind::SignedFreshnessStatement,
+                NOW.plus(Duration::from_secs(1)),
+                NOW.plus(Duration::from_secs(1)),
+            )
+            .unwrap_err(),
+        TimeError::UnauthenticatedSource
+    );
+    let nts_signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let sample_t1 = NOW.plus(Duration::from_secs(2));
+    let signed_nts =
+        tatarus_node_state::SignedNtsSample::sign(&nts_signer, "cluster-b", sample_t1).unwrap();
+    // Unregistered NTS public key fails closed.
+    assert_eq!(
+        guard
+            .accept_verified_nts_sample(&signed_nts, sample_t1)
+            .unwrap_err(),
+        TimeError::UnauthenticatedSource
+    );
+    guard.register_nts_public_key(nts_signer.public_key());
+    assert_eq!(
+        guard
+            .accept_verified_nts_sample(&signed_nts, sample_t1)
+            .unwrap(),
+        sample_t1
+    );
+    // Tampered signature fails closed.
+    let mut tampered = signed_nts.clone();
+    tampered.signature[0] ^= 0xFF;
+    assert_eq!(
+        guard
+            .accept_verified_nts_sample(&tampered, sample_t1)
+            .unwrap_err(),
+        TimeError::Signature
+    );
+    // Wrong cluster scope fails closed.
+    let wrong_cluster =
+        tatarus_node_state::SignedNtsSample::sign(&nts_signer, "cluster-other", sample_t1).unwrap();
+    assert_eq!(
+        guard
+            .accept_verified_nts_sample(&wrong_cluster, sample_t1)
+            .unwrap_err(),
+        TimeError::InvalidScope
+    );
+
+    // 6. `TG-AUD-003`: Forged `key_epoch == (1 << 53) - 1` (JCS MAX_SAFE_INTEGER) fails closed
+    //    BEFORE revoking the key (preventing post-revoke canonicalization DoS), and
+    //    `execute_compromise_resign_from_authority_with_epoch` enforces explicit epoch floor.
+    let compromised_node = spiffe("gateway", "node-epoch-max");
+    let bad_signer = pki.enroll_node(&compromised_node, Some(pod(9)));
+    let fresh_signer = pki.enroll_node(&compromised_node, Some(pod(9)));
+    let max_epoch_state = TreeSecurityState {
+        txn: txn(99),
+        sub: subject(),
+        node_id: compromised_node.clone(),
+        pod_uid: Some(pod(9)),
+        key_epoch: (1_u64 << 53) - 1,
+        revocation_seq: 1,
+        signed_at: NOW,
+        expires_at: NOW.plus(Duration::from_secs(600)),
+        tainted: false,
+        state_digest: Sha256Digest::from_bytes([0u8; 32]),
+    }
+    .with_computed_digest()
+    .unwrap();
+    let signed_max_epoch = bad_signer.sign_tree_state(&max_epoch_state, NOW).unwrap();
+    let mut auth_max = std::collections::BTreeMap::new();
+    auth_max.insert(
+        txn(99),
+        AuthoritativeTreeRecord {
+            txn: txn(99),
+            sub: subject(),
+            min_revocation_seq: 5,
+            max_expires_at: NOW.plus(Duration::from_secs(600)),
+            tainted: true,
+            state_digest: None,
+        },
+    );
+    let mut rev_max = NodeKeyRevocationList::new();
+    assert!(matches!(
+        execute_compromise_resign_from_authority(
+            std::slice::from_ref(&signed_max_epoch),
+            &auth_max,
+            None,
+            &fresh_signer,
+            &pki.roots,
+            &mut rev_max,
+            drill_now,
+        ),
+        Err(NodeStateError::DrillPrecondition(_))
+    ));
+    assert_eq!(rev_max.revoked_count(), 0);
+
+    let normal_state = TreeSecurityState {
+        key_epoch: 5,
+        ..max_epoch_state
+    }
+    .with_computed_digest()
+    .unwrap();
+    let signed_normal = bad_signer.sign_tree_state(&normal_state, NOW).unwrap();
+    assert!(matches!(
+        tatarus_node_state::execute_compromise_resign_from_authority_with_epoch(
+            std::slice::from_ref(&signed_normal),
+            &auth_max,
+            None,
+            5, // not strictly greater than prior key_epoch 5
+            &fresh_signer,
+            &pki.roots,
+            &mut rev_max,
+            drill_now,
+        ),
+        Err(NodeStateError::DrillPrecondition(_))
+    ));
+    let (resigned_explicit, _) =
+        tatarus_node_state::execute_compromise_resign_from_authority_with_epoch(
+            std::slice::from_ref(&signed_normal),
+            &auth_max,
+            None,
+            42,
+            &fresh_signer,
+            &pki.roots,
+            &mut rev_max,
+            drill_now,
+        )
+        .unwrap();
+    let verified_explicit = verify_node_state(
+        &resigned_explicit[0],
+        Some(&compromised_node),
+        &pki.roots,
+        &rev_max,
+        drill_now,
+    )
+    .unwrap();
+    assert_eq!(verified_explicit.state.key_epoch, 42);
 }

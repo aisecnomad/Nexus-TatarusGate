@@ -14,6 +14,10 @@ pub const CROSS_CLUSTER_DRILL_INTERVAL: Duration = Duration::from_secs(60);
 /// Rolling reporting window (`OPS-086`): 30 days.
 pub const ROLLING_REPORT_WINDOW: Duration = Duration::from_secs(30 * 86_400);
 
+/// Maximum in-memory drill samples retained by [`CrossClusterKillDrill`] (`AG-AUD-036`).
+/// 30 days at 1/minute is 43,200 samples; 50,000 allows burst headroom while bounding RAM.
+pub const MAX_DRILL_SAMPLES: usize = 50_000;
+
 /// Single measured cross-cluster kill drill sample (`OPS-086`, `RMP-065`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KillDrillSample {
@@ -62,6 +66,12 @@ impl CrossClusterKillDrill {
         Self::default()
     }
 
+    /// Number of currently retained drill samples (always `<= MAX_DRILL_SAMPLES`).
+    #[must_use]
+    pub fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+
     /// Returns `true` when the 60-second schedule requires another automated drill (`OPS-086`).
     #[must_use]
     pub fn is_drill_due(&self, now: UnixMillis) -> bool {
@@ -71,27 +81,36 @@ impl CrossClusterKillDrill {
         }
     }
 
-    /// Records a drill sample and evicts entries older than 30 days (`OPS-086`).
+    /// Records a drill sample, evicting all entries older than 30 days (including
+    /// out-of-order stale entries) and capping retained samples at [`MAX_DRILL_SAMPLES`]
+    /// (`OPS-086`, `AG-AUD-036`).
     pub fn record_sample(&mut self, sample: KillDrillSample, now: UnixMillis) {
-        self.samples.push_back(sample);
         self.last_drill_at = Some(
             self.last_drill_at
                 .map_or(sample.issued_at, |prev| prev.max(sample.issued_at)),
         );
         self.evict_outside_window(now);
+        let cutoff = window_cutoff(now);
+        if sample.issued_at.0 < cutoff {
+            return;
+        }
+        if self.samples.len() >= MAX_DRILL_SAMPLES {
+            // Evict the oldest sample by `issued_at` (tie-breaking on queue position).
+            if let Some((oldest_idx, _)) = self
+                .samples
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.issued_at.0)
+            {
+                let _ = self.samples.remove(oldest_idx);
+            }
+        }
+        self.samples.push_back(sample);
     }
 
     fn evict_outside_window(&mut self, now: UnixMillis) {
-        let cutoff = now
-            .0
-            .saturating_sub(i64::try_from(ROLLING_REPORT_WINDOW.as_millis()).unwrap_or(i64::MAX));
-        while let Some(front) = self.samples.front() {
-            if front.issued_at.0 < cutoff {
-                let _ = self.samples.pop_front();
-            } else {
-                break;
-            }
-        }
+        let cutoff = window_cutoff(now);
+        self.samples.retain(|s| s.issued_at.0 >= cutoff);
     }
 
     /// Computes exact rolling 30-day percentiles (`OPS-086`, `RMP-065`).
@@ -122,6 +141,11 @@ impl CrossClusterKillDrill {
             passes_five_second_target: max_ms <= limit_ms,
         })
     }
+}
+
+fn window_cutoff(now: UnixMillis) -> i64 {
+    now.0
+        .saturating_sub(i64::try_from(ROLLING_REPORT_WINDOW.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn percentile(sorted: &[u64], pct: usize) -> u64 {

@@ -77,6 +77,7 @@ pub fn execute_compromise_resign_drill(
         compromised_states,
         None,
         None,
+        None,
         replacement_signer,
         roots,
         revocations,
@@ -89,13 +90,14 @@ pub fn execute_compromise_resign_drill(
 ///
 /// - Refuses any state whose `signed_at >= suspected_compromise_since` (`CompromiseWindow`).
 /// - Refuses any `Txn` absent from `authoritative_trees` or duplicated in `compromised_states`.
+/// - Refuses any forged `key_epoch == u64::MAX` that cannot strictly advance (`TG-AUD-003`).
 /// - Derives `sub`, `revocation_seq`, `expires_at` (`<= min(authoritative.max_expires_at, now + MAX_NODE_STATE_TTL)`),
 ///   and `state_digest` strictly from `authoritative_trees`, never from compromised-key claims,
 ///   and forces `tainted = true` on every re-signed tree.
 ///
 /// # Errors
 /// Fails closed if any compromised state falls inside `suspected_compromise_since`,
-/// references an unknown/unauthoritative `Txn`, or violates drill preconditions.
+/// references an unknown/unauthoritative `Txn`, overflows `key_epoch`, or violates drill preconditions.
 pub fn execute_compromise_resign_from_authority(
     compromised_states: &[SignedNodeState],
     authoritative_trees: &BTreeMap<Txn, AuthoritativeTreeRecord>,
@@ -109,6 +111,7 @@ pub fn execute_compromise_resign_from_authority(
         compromised_states,
         Some(authoritative_trees),
         suspected_compromise_since,
+        None,
         replacement_signer,
         roots,
         revocations,
@@ -116,11 +119,43 @@ pub fn execute_compromise_resign_from_authority(
     )
 }
 
-#[allow(clippy::too_many_lines)]
+/// Variant of [`execute_compromise_resign_from_authority`] accepting an authoritative
+/// minimum replacement `new_key_epoch` floor (e.g. from the cluster key-epoch registry),
+/// failing closed if `new_key_epoch` does not strictly exceed every prior state's `key_epoch`
+/// (`TG-AUD-003`).
+///
+/// # Errors
+/// As [`execute_compromise_resign_from_authority`], plus [`NodeStateError::DrillPrecondition`]
+/// if `new_key_epoch <= prior.key_epoch` for any compromised state.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_compromise_resign_from_authority_with_epoch(
+    compromised_states: &[SignedNodeState],
+    authoritative_trees: &BTreeMap<Txn, AuthoritativeTreeRecord>,
+    suspected_compromise_since: Option<UnixMillis>,
+    new_key_epoch: u64,
+    replacement_signer: &NodeStateSigner,
+    roots: &TrustRoots,
+    revocations: &mut NodeKeyRevocationList,
+    now: UnixMillis,
+) -> Result<(Vec<SignedNodeState>, ResignDrillReport), NodeStateError> {
+    resign_compromised_internal(
+        compromised_states,
+        Some(authoritative_trees),
+        suspected_compromise_since,
+        Some(new_key_epoch),
+        replacement_signer,
+        roots,
+        revocations,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn resign_compromised_internal(
     compromised_states: &[SignedNodeState],
     authoritative_trees: Option<&BTreeMap<Txn, AuthoritativeTreeRecord>>,
     suspected_compromise_since: Option<UnixMillis>,
+    explicit_new_key_epoch: Option<u64>,
     replacement_signer: &NodeStateSigner,
     roots: &TrustRoots,
     revocations: &mut NodeKeyRevocationList,
@@ -223,9 +258,27 @@ fn resign_compromised_internal(
         ));
     }
 
+    const MAX_SAFE_KEY_EPOCH: u64 = (1_u64 << 53) - 1;
     let max_allowed_expiry = now.plus(MAX_NODE_STATE_TTL);
     let mut rebuilt_states = Vec::with_capacity(verified_before.len());
     for prior in verified_before {
+        let next_epoch = prior
+            .state
+            .key_epoch
+            .checked_add(1)
+            .filter(|&e| e <= MAX_SAFE_KEY_EPOCH)
+            .ok_or(NodeStateError::DrillPrecondition(
+                "prior key_epoch reached maximum canonical safe integer and cannot strictly advance",
+            ))?;
+        let key_epoch = match explicit_new_key_epoch {
+            Some(explicit) if explicit < next_epoch || explicit > MAX_SAFE_KEY_EPOCH => {
+                return Err(NodeStateError::DrillPrecondition(
+                    "explicit replacement key_epoch must strictly exceed prior key_epoch and fit canonical safe integers",
+                ));
+            }
+            Some(explicit) => explicit,
+            None => next_epoch,
+        };
         let mut updated = if let Some(auth_map) = authoritative_trees {
             let auth = auth_map
                 .get(&prior.state.txn)
@@ -241,7 +294,7 @@ fn resign_compromised_internal(
                 sub: auth.sub.clone(),
                 node_id: replacement_signer.subject().clone(),
                 pod_uid: replacement_signer.pod_uid().cloned(),
-                key_epoch: prior.state.key_epoch.saturating_add(1),
+                key_epoch,
                 revocation_seq: auth.min_revocation_seq,
                 signed_at: now,
                 expires_at,
@@ -264,7 +317,7 @@ fn resign_compromised_internal(
                 sub: prior.state.sub,
                 node_id: replacement_signer.subject().clone(),
                 pod_uid: replacement_signer.pod_uid().cloned(),
-                key_epoch: prior.state.key_epoch.saturating_add(1),
+                key_epoch,
                 revocation_seq: prior.state.revocation_seq,
                 signed_at: now,
                 expires_at,

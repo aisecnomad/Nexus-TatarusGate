@@ -65,7 +65,8 @@ fn requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills(
             assert_eq!(committed_regions, 3);
             sequence
         }
-        KillPropagationStatus::LocalOnlyNotYetGlobal => panic!("expected GlobalCommitted"),
+        KillPropagationStatus::LocalOnlyNotYetGlobal
+        | KillPropagationStatus::LocalOnlyOutboxFull => panic!("expected GlobalCommitted"),
     };
 
     // 2. Lose the ENTIRE originating region (`us-east-1`) (`DEP-074`, `DEP-207`, `DEP-233`).
@@ -397,4 +398,68 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
         T0.plus(Duration::from_secs(120)),
     );
     assert!(!drill.is_drill_due(T0.plus(Duration::from_secs(150))));
+
+    // 4. Out-of-order stale sample eviction (`AG-AUD-036`): a newer sample at the front
+    //    must NOT prevent stale samples behind it from being evicted after 30 days.
+    let mut ooo_drill = CrossClusterKillDrill::new();
+    let t_day0 = T0;
+    let t_day29 = T0.plus(Duration::from_secs(29 * 86_400));
+    let t_day31 = T0.plus(Duration::from_secs(31 * 86_400));
+    ooo_drill.record_sample(
+        KillDrillSample {
+            issued_at: t_day29,
+            max_cluster_latency_ms: 100,
+        },
+        t_day29,
+    );
+    // Out-of-order older sample pushed behind the newer front entry.
+    ooo_drill.record_sample(
+        KillDrillSample {
+            issued_at: t_day0,
+            max_cluster_latency_ms: 4_900,
+        },
+        t_day29,
+    );
+    assert_eq!(ooo_drill.sample_count(), 2);
+    // At day 31, `t_day0` is outside the 30-day window and MUST be evicted even though `t_day29` sits at front!
+    let report = ooo_drill.rolling_report(t_day31).unwrap();
+    assert_eq!(report.sample_count, 1);
+    assert_eq!(report.max_ms, 100);
+
+    // 5. `issue_kill` on saturated offline outbox reports `LocalOnlyOutboxFull` and increments `outbox_dropped_count` (`AG-AUD-036`).
+    let mut tier_full = GlobalRevocationTier::new(
+        [
+            "us-east-1".to_owned(),
+            "eu-west-1".to_owned(),
+            "ap-south-1".to_owned(),
+        ],
+        tier_signer.public_key(),
+    )
+    .unwrap();
+    let mut offline_node = ClusterRevocationNode::new("cluster-offline-sat");
+    offline_node.set_global_connectivity(false);
+    for i in 0..tatarus_revocation_global::MAX_PENDING_OUTBOX {
+        let sub = Subject::parse(&format!("usr_{i:016x}")).unwrap();
+        let r = offline_node.issue_kill(
+            &mut tier_full,
+            &tier_signer,
+            RevocationTarget::Principal(sub),
+            T0,
+        );
+        assert_eq!(r.status, KillPropagationStatus::LocalOnlyNotYetGlobal);
+    }
+    assert_eq!(offline_node.outbox_dropped_count(), 0);
+    let overflow_sub = Subject::parse("usr_fffffffffffffffe").unwrap();
+    let overflow_receipt = offline_node.issue_kill(
+        &mut tier_full,
+        &tier_signer,
+        RevocationTarget::Principal(overflow_sub.clone()),
+        T0,
+    );
+    assert_eq!(
+        overflow_receipt.status,
+        KillPropagationStatus::LocalOnlyOutboxFull
+    );
+    assert_eq!(offline_node.outbox_dropped_count(), 1);
+    assert!(offline_node.is_revoked(&RevocationTarget::Principal(overflow_sub), false));
 }
