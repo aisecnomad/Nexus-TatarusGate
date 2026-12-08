@@ -117,6 +117,12 @@ func (p *processor) Process(stream procv3.ExternalProcessor_ProcessServer) error
 		})
 	}
 	p.exchanged.Add(1)
+	// Header mutation only, so Envoy forwards the client's buffered body as is;
+	// the backend checks exactly that. This rehearsal has no Engine. A governed
+	// processor must also send the Engine-authorised payload as the body
+	// mutation, with its content-length (tatarus-envoy EnvoyForward::dispatch
+	// and EnvoyUpstreamRequest): stock Envoy forwards the client's body
+	// otherwise, including fields the canonical rebuild drops.
 	return stream.Send(&procv3.ProcessingResponse{
 		Response: &procv3.ProcessingResponse_RequestBody{
 			RequestBody: &procv3.BodyResponse{Response: &procv3.CommonResponse{
