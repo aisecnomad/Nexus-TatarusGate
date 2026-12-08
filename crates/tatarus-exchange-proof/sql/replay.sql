@@ -26,6 +26,13 @@
 -- lifetime past its own clock. A proof that expires at or below the lowered
 -- mark is refused, so proofs issued in the first 60 s after the repair fail
 -- closed and are retried with a fresh proof.
+-- Two limits of the repair: a nonce that the earlier unbounded `consume`
+-- admitted with a later expiry and the earlier `collect` already deleted is
+-- gone, so a proof carrying it could be replayed once until its own expiry (the
+-- watermark only protects proofs that expire at or before it); and a proof whose
+-- expiry lies beyond the lowered mark is refused until the database clock
+-- reaches it. Both are bounded by the proof lifetime; the repair does not undo
+-- either.
 BEGIN;
 CREATE SCHEMA tatarus_proof;
 REVOKE ALL ON SCHEMA tatarus_proof FROM PUBLIC;
