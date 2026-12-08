@@ -24,9 +24,11 @@ const CONSUME: &str = "SELECT CASE WHEN current_setting('synchronous_standby_nam
     THEN tatarus_proof.consume($1::text, $2::text::uuid, $3::bigint) END";
 
 /// The session's server-side `statement_timeout`. It is only a backstop for a
-/// stuck statement and must stay well above the client deadline, so the client
-/// always abandons first and the server never cancels a synchronous-replication
-/// wait that the client could still accept.
+/// stuck statement (a lock wait, say) and must stay well above the client
+/// deadline, so the client always abandons first. It does not bound the
+/// commit-time synchronous-replication wait: PostgreSQL disables it before the
+/// commit, and that wait lasts until a standby acknowledges or the backend is
+/// cancelled or terminated.
 const STATEMENT_TIMEOUT: Duration = Duration::from_millis(500);
 
 const _: () = assert!(
@@ -34,10 +36,15 @@ const _: () = assert!(
     "the server statement timeout must leave a wide margin above the client deadline"
 );
 
-/// Startup options for every session.
+/// Startup options for every session. `client_min_messages=warning` keeps the
+/// server sending the warning that ends a cancelled synchronous-replication
+/// wait: a server, database or role setting of `error` would otherwise remove
+/// it, and the local-only COMMIT behind it would look acknowledged. Startup
+/// options override those settings, and the connect-time check confirms it.
 fn session_options() -> String {
     format!(
-        "-c search_path=pg_catalog -c statement_timeout={}ms -c synchronous_commit=remote_apply",
+        "-c search_path=pg_catalog -c statement_timeout={}ms -c synchronous_commit=remote_apply \
+         -c client_min_messages=warning",
         STATEMENT_TIMEOUT.as_millis()
     )
 }
@@ -47,6 +54,7 @@ fn session_options() -> String {
 const WRITER: &str = "SELECT ssl AND version = 'TLSv1.3' AND client_dn IS NOT NULL
     AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'
     AND current_setting('synchronous_standby_names') <> ''
+    AND current_setting('client_min_messages') = 'warning'
     AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
     AND has_function_privilege(current_user, 'tatarus_proof.consume(text,uuid,bigint)', 'EXECUTE')
     AND NOT has_function_privilege(current_user, 'tatarus_proof.collect(bigint)', 'EXECUTE')
@@ -131,8 +139,8 @@ impl Session {
         // A successful SELECT may arrive before the WAL is durable. Only
         // an acknowledged COMMIT can admit the exchange.
         txn.commit().await.map_err(|_| ReplayError::Unavailable)?;
-        // PostgreSQL ends a sync-rep wait it cancels (statement timeout,
-        // shutdown, query cancel) with a warning and a successful COMMIT that
+        // PostgreSQL ends a sync-rep wait it cancels (query cancel, backend
+        // termination, shutdown) with a warning and a successful COMMIT that
         // exists only on the primary. The notice precedes that COMMIT result
         // on the wire, so any notice means the standbys may lack the nonce.
         if self.notice.load(Ordering::SeqCst) {
@@ -326,9 +334,11 @@ mod tests {
     }
 
     /// A scripted PostgreSQL backend: it answers the startup, one prepare and
-    /// one BEGIN / SELECT / COMMIT transaction. With `notice` set it reports
-    /// the cancelled synchronous-replication wait warning and still returns
-    /// COMMIT success, as PostgreSQL does after a local commit.
+    /// one START TRANSACTION / SELECT / COMMIT transaction, and panics on any
+    /// other simple query so that a change in what the driver sends is seen.
+    /// With `notice` set it reports the cancelled synchronous-replication wait
+    /// warning with the COMMIT result only, and still returns COMMIT success, as
+    /// PostgreSQL does after a local commit.
     async fn backend(mut sock: TcpStream, notice: bool) {
         let mut startup =
             vec![0; usize::try_from(sock.read_u32().await.unwrap().saturating_sub(4)).unwrap()];
@@ -344,12 +354,13 @@ mod tests {
             let mut out = Vec::new();
             match tag {
                 b'B' => executing = true,
-                b'Q' if body.starts_with(b"BEGIN") => {
+                // tokio-postgres opens a transaction with START TRANSACTION.
+                b'Q' if body.starts_with(b"START TRANSACTION") || body.starts_with(b"BEGIN") => {
                     in_txn = true;
                     out.extend(frame(b'C', b"BEGIN\0"));
                     out.extend(frame(b'Z', b"T"));
                 }
-                b'Q' => {
+                b'Q' if body.starts_with(b"COMMIT") => {
                     in_txn = false;
                     if notice {
                         out.extend(frame(b'N', CANCELLED_WAIT));
@@ -372,6 +383,7 @@ mod tests {
                     ));
                     out.extend(frame(b'Z', if in_txn { b"T" } else { b"I" }));
                 }
+                b'Q' => panic!("unexpected query {:?}", String::from_utf8_lossy(&body)),
                 b'X' => return,
                 _ => {}
             }
@@ -449,6 +461,12 @@ mod tests {
     fn server_timeout_is_a_backstop_above_the_client_deadline() {
         let options = session_options();
         assert!(options.contains("statement_timeout=500ms"), "{options}");
+        assert!(
+            options.contains("synchronous_commit=remote_apply"),
+            "{options}"
+        );
+        assert!(options.contains("client_min_messages=warning"), "{options}");
+        assert!(WRITER.contains("current_setting('client_min_messages') = 'warning'"));
         assert!(STATEMENT_TIMEOUT >= POSTGRES * 4);
     }
 
@@ -483,6 +501,8 @@ mod tests {
         assert_eq!(admit(false).await, Ok(true));
     }
 
+    /// The warning arrives with the COMMIT result only, so this fails if the
+    /// notice flag is read before COMMIT.
     #[tokio::test]
     async fn commit_after_cancelled_replication_wait_is_unavailable() {
         assert_eq!(admit(true).await, Err(ReplayError::Unavailable));
