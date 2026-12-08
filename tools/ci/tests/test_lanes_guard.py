@@ -48,6 +48,8 @@ class LaneMarkers(unittest.TestCase):
         })
 
     def test_every_lane_is_present_in_this_repository(self):
+        # `any` lets a wrong second marker pass here. That is safe only because the exact
+        # mapping above pins every marker; keep both tests rather than folding into this one.
         root = Path(__file__).resolve().parents[3]
         for name, markers in lanes.LANES.items():
             with self.subTest(lane=name):
