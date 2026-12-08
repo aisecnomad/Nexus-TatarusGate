@@ -39,8 +39,8 @@ pub const MAX_REGION_NAME_LEN: usize = 63;
 /// failure domains. What remains must be a DNS label: 1 to
 /// [`MAX_REGION_NAME_LEN`] ASCII letters, digits or hyphens, not starting or
 /// ending with a hyphen. Anything else, including any character outside
-/// ASCII, is refused. This is the rule `tatarus-state-store` applies to zone
-/// names.
+/// ASCII, is refused. This is the rule
+/// `tatarus_state_store::topology::normalize_zone_name` applies to zone names.
 #[must_use]
 pub fn normalize_region_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -692,6 +692,16 @@ impl ClusterRevocationNode {
 
     /// Synchronizes all authoritative global revocations into this cluster (`DEP-268`, `RMP-065`),
     /// returning the count of newly applied entries.
+    ///
+    /// The time of the last full sync only moves forward: a full sync whose
+    /// `now` is earlier than it leaves it where it is, so a replayed old
+    /// reading cannot make the cluster look current. This relies on the
+    /// node's trusted time source. A single `now` that runs ahead is kept as
+    /// the last sync: once the clock is corrected, the cluster is
+    /// [`Freshness::Unverified`] and fails closed until real time passes that
+    /// reading. After that its age is measured from that reading, so a cluster
+    /// cut off in the meantime reads younger than it is, by up to the size of
+    /// the skew.
     ///
     /// # Errors
     /// Returns [`GlobalTierError::QuorumUnavailable`] if this cluster is partitioned
