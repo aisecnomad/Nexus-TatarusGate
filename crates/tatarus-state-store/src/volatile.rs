@@ -20,18 +20,38 @@ pub const MAX_REPLAY_CLOCK_SKEW: Duration = Duration::from_secs(30);
 pub const MAX_REPLAY_CACHE_ENTRIES: usize = 65_536;
 
 /// Live entries one enrolled workload may hold in [`VolatileReplayCache`] at a
-/// time: an eighth of [`MAX_REPLAY_CACHE_ENTRIES`] (`CCA-056`).
+/// time: a sixteenth of [`MAX_REPLAY_CACHE_ENTRIES`], 4,096 (`CCA-056`).
 ///
 /// Proofs live up to [`MAX_REPLAY_PROOF_TTL`], so one workload presenting
 /// distinct valid proofs at about 220 per second held the whole cache and every
 /// other workload's exchange was refused with `503`. With this quota a workload
-/// that floods the cache refuses only itself, with `429`, and at least eight
-/// workloads can be at their quota before the global bound is reached.
-pub const MAX_REPLAY_ENTRIES_PER_WORKLOAD: usize = MAX_REPLAY_CACHE_ENTRIES / 8;
+/// that floods the cache refuses only itself, with `429`; an honest workload
+/// reaches it at about 14 distinct proofs per second sustained for a whole
+/// proof lifetime.
+pub const MAX_REPLAY_ENTRIES_PER_WORKLOAD: usize = MAX_REPLAY_CACHE_ENTRIES / 16;
+
+/// Live entries a workload may hold and still count as light: a sixty-fourth of
+/// [`MAX_REPLAY_CACHE_ENTRIES`], 1,024 (`CCA-056`). Once the cache is inside its
+/// last [`REPLAY_RESERVED_ENTRIES`], a workload holding this many is refused
+/// with `429` whatever its quota, so heavy workloads, honest or not, cannot take
+/// the last slots from light ones however many of them there are.
+pub const REPLAY_FAIR_SHARE_ENTRIES: usize = MAX_REPLAY_CACHE_ENTRIES / 64;
+
+/// Entries at the top of [`MAX_REPLAY_CACHE_ENTRIES`] that only workloads under
+/// [`REPLAY_FAIR_SHARE_ENTRIES`] may fill: a quarter of the cache, 16,384, room
+/// for at least sixteen light workloads at their full share (`CCA-056`).
+pub const REPLAY_RESERVED_ENTRIES: usize = MAX_REPLAY_CACHE_ENTRIES / 4;
+
+/// Live entries at which the reserve begins.
+const REPLAY_RESERVE_FLOOR: usize = MAX_REPLAY_CACHE_ENTRIES - REPLAY_RESERVED_ENTRIES;
 
 const _: () = {
-    assert!(MAX_REPLAY_ENTRIES_PER_WORKLOAD >= 1);
-    assert!(MAX_REPLAY_ENTRIES_PER_WORKLOAD * 8 == MAX_REPLAY_CACHE_ENTRIES);
+    assert!(MAX_REPLAY_ENTRIES_PER_WORKLOAD * 16 == MAX_REPLAY_CACHE_ENTRIES);
+    assert!(REPLAY_FAIR_SHARE_ENTRIES * 64 == MAX_REPLAY_CACHE_ENTRIES);
+    assert!(REPLAY_RESERVED_ENTRIES * 4 == MAX_REPLAY_CACHE_ENTRIES);
+    assert!(REPLAY_FAIR_SHARE_ENTRIES < MAX_REPLAY_ENTRIES_PER_WORKLOAD);
+    assert!(REPLAY_RESERVED_ENTRIES >= 16 * REPLAY_FAIR_SHARE_ENTRIES);
+    assert!(REPLAY_RESERVE_FLOOR + REPLAY_RESERVED_ENTRIES == MAX_REPLAY_CACHE_ENTRIES);
 };
 
 /// Errors returned by [`VolatileReplayCache::check_and_record`].
@@ -53,8 +73,10 @@ pub enum ReplayCacheError {
     #[error("proof validity window is malformed, skewed, or exceeds maximum TTL")]
     InvalidProofWindow,
     /// The presenting workload already holds [`MAX_REPLAY_ENTRIES_PER_WORKLOAD`]
+    /// live entries, or holds [`REPLAY_FAIR_SHARE_ENTRIES`] while the cache is
+    /// inside the [`REPLAY_RESERVED_ENTRIES`] kept for lighter workloads
     /// live entries; other workloads are unaffected (`CCA-056` -> HTTP 429).
-    #[error("workload holds its quota of live replay-cache entries (HTTP 429, CCA-056)")]
+    #[error("workload holds its share of live replay-cache entries (HTTP 429, CCA-056)")]
     WorkloadQuotaExhausted,
 }
 
@@ -82,9 +104,11 @@ impl ReplayCacheError {
 ///   proof created before `rebuilt_at` is refused (`DEP-093`).
 /// - Bounds the entries one workload may hold at
 ///   [`MAX_REPLAY_ENTRIES_PER_WORKLOAD`] beside the global
-///   [`MAX_REPLAY_CACHE_ENTRIES`], and evicts expired entries in expiry order, so
-///   one flooding workload is refused alone and a call costs the eviction of what
-///   has expired, not a scan of every live entry (`CCA-056`).
+///   [`MAX_REPLAY_CACHE_ENTRIES`], keeps the last [`REPLAY_RESERVED_ENTRIES`]
+///   for workloads under [`REPLAY_FAIR_SHARE_ENTRIES`], and evicts expired
+///   entries in expiry order, so flooding workloads are refused alone, light
+///   ones keep exchanging beside them, and a call costs the eviction of what has
+///   expired, not a scan of every live entry (`CCA-056`).
 #[derive(Debug)]
 pub struct VolatileReplayCache {
     reachable: bool,
@@ -176,8 +200,8 @@ impl VolatileReplayCache {
     /// # Errors
     /// Returns [`ReplayCacheError`] if unreachable/late (`503`), created before
     /// `rebuilt_at`, malformed/oversized validity window, expired (`proof_expires_at <= now`),
-    /// already seen, the workload at its quota (`429`), or the cache at its global
-    /// bound (`503`).
+    /// already seen, the workload at its quota or at its fair share inside the
+    /// reserve (`429`), or the cache at its global bound (`503`).
     pub fn check_and_record(
         &mut self,
         workload: &SpiffeId,
@@ -207,7 +231,10 @@ impl VolatileReplayCache {
         if self.seen.contains_key(&proof_digest) {
             return Err(ReplayCacheError::ReplayDetected);
         }
-        if self.live_entries_for(workload) >= MAX_REPLAY_ENTRIES_PER_WORKLOAD {
+        let held = self.live_entries_for(workload);
+        if held >= MAX_REPLAY_ENTRIES_PER_WORKLOAD
+            || (held >= REPLAY_FAIR_SHARE_ENTRIES && self.seen.len() >= REPLAY_RESERVE_FLOOR)
+        {
             return Err(ReplayCacheError::WorkloadQuotaExhausted);
         }
         if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {

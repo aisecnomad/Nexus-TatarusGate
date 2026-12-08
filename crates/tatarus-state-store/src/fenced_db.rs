@@ -136,8 +136,9 @@ pub enum StateStoreError {
     /// Primary database is lost; governed traffic stops until restored (`DEP-172`).
     #[error("primary database lost; governed traffic stopped until restored (DEP-172)")]
     PrimaryLostStopped,
-    /// Primary database was lost more than 60 seconds ago; live tree has ended (`DEP-171`).
-    #[error("live tree ended after 60 seconds without primary database (DEP-171)")]
+    /// The tree was live when the primary database was lost and has ended: it
+    /// takes no mint, and reads only for 60 seconds after the loss (`DEP-171`).
+    #[error("live tree ended after the loss of the primary database (DEP-171)")]
     LiveTreeExpiredAfterPrimaryLoss,
     /// High-impact running total would exceed the hard limit (`RMP-037`, `DEP-097`).
     #[error(
@@ -199,12 +200,20 @@ pub struct FencedTokenDatabase {
     zones: BTreeMap<String, ZoneReplicaState>,
     active_lease: PrimaryLease,
     db_state: ClusterDbState,
-    /// Every instant at which the primary was lost, kept after the database is
-    /// restored (`CCA-019`). A tree that existed at a loss ends 60 s after it
-    /// (`DEP-171`) whether or not a failover restored the primary in between,
-    /// so these instants are the watermarks that [`Self::read_live_txn`] and
-    /// [`Self::commit_mint_tx`] check for the rest of the database's life.
-    primary_losses: BTreeSet<UnixMillis>,
+    /// Every tree that a replica held when the primary was lost, with the
+    /// earliest such loss, kept after the database is restored (`CCA-019`).
+    /// Membership is decided by what the replicas held at the instant of the
+    /// report, never by a timestamp the tree carries, so a tree opened on a
+    /// skewed clock cannot read as newer than the loss. Such a tree takes no
+    /// further mint and reads only inside the 60 s survival window (`DEP-171`),
+    /// whether or not a failover has restored the primary in between. The map
+    /// is bounded by the trees the replicas hold; a repeated report adds no entry.
+    ended_trees: BTreeMap<Txn, UnixMillis>,
+    /// The latest instant this database has acted on: a committed mint's `now`
+    /// or a reported loss. A read with an earlier `now` is judged at this
+    /// instant, so a replayed timestamp cannot reopen a survival window the
+    /// database has already seen close (`CCA-019`).
+    clock_high_water: UnixMillis,
 }
 
 impl FencedTokenDatabase {
@@ -246,27 +255,43 @@ impl FencedTokenDatabase {
                 zones,
                 active_lease: lease.clone(),
                 db_state: ClusterDbState::Healthy,
-                primary_losses: BTreeSet::new(),
+                ended_trees: BTreeMap::new(),
+                clock_high_water: UnixMillis(0),
             },
             lease,
         ))
     }
 
-    /// Instants at which the primary was lost, oldest first (`CCA-019`). They
-    /// survive a restoring failover: trees that existed at a loss stay ended.
-    pub fn primary_losses(&self) -> impl Iterator<Item = UnixMillis> + '_ {
-        self.primary_losses.iter().copied()
+    /// The instant of the primary loss that ended `txn`, if a replica held the
+    /// tree when the primary was lost (`CCA-019`); the earliest such instant when
+    /// the loss was reported more than once. `None` for a tree opened after every
+    /// loss on record, and for an unknown tree. The record survives a restoring
+    /// failover.
+    #[must_use]
+    pub fn tree_ended_at(&self, txn: &Txn) -> Option<UnixMillis> {
+        self.ended_trees.get(txn).copied()
     }
 
-    /// Whether a tree created at `created_at` has ended under `DEP-171` as seen at
-    /// `now`: it existed at a primary loss and 60 s have passed since that loss,
-    /// or the clock reads earlier than that loss and cannot be trusted. The verdict
-    /// does not depend on whether the primary has since been restored (`CCA-019`).
-    fn tree_ended_after_primary_loss(&self, created_at: UnixMillis, now: UnixMillis) -> bool {
-        self.primary_losses.iter().any(|&lost_at| {
-            created_at.0 <= lost_at.0
-                && (now.0 < lost_at.0 || now.since(lost_at) > PRIMARY_LOSS_TREE_SURVIVAL)
+    /// Whether `txn` may no longer be read at `now` (`DEP-171`, `CCA-019`): a
+    /// tree a primary loss caught reads for 60 s after the loss and not after,
+    /// and never at a clock that reads earlier than the loss. `now` is judged
+    /// against the latest instant the database has acted on, so a caller cannot
+    /// wind the window back open with an old timestamp once a later one has
+    /// been seen. A tree no loss caught never ends this way.
+    fn tree_read_ended(&self, txn: &Txn, now: UnixMillis) -> bool {
+        self.ended_trees.get(txn).is_some_and(|&lost_at| {
+            now < lost_at || self.observed_now(now).since(lost_at) > PRIMARY_LOSS_TREE_SURVIVAL
         })
+    }
+
+    /// `now`, or the latest instant this database has acted on if that is later.
+    fn observed_now(&self, now: UnixMillis) -> UnixMillis {
+        now.max(self.clock_high_water)
+    }
+
+    /// Records that this database has acted at `now`.
+    fn advance_clock(&mut self, now: UnixMillis) {
+        self.clock_high_water = self.clock_high_water.max(now);
     }
 
     /// Current authoritative [`FencingEpoch`].
@@ -366,8 +391,9 @@ impl FencedTokenDatabase {
     /// permanently fenced (`RMP-038`, `DEP-078`).
     ///
     /// This is also how a region leaves [`ClusterDbState::PrimaryLost`]. The loss
-    /// stays on record: trees that existed at it still end 60 s after it
-    /// (`DEP-171`, `CCA-019`); only trees opened on the new primary are unaffected.
+    /// stays on record: the trees it caught take no mint on the new primary and
+    /// read only inside their 60 s window (`DEP-171`, `CCA-019`); only trees
+    /// opened on the new primary are unaffected.
     ///
     /// # Errors
     /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online.
@@ -394,15 +420,29 @@ impl FencedTokenDatabase {
 
     /// Marks the entire primary database as lost in the region (`DEP-171`, `DEP-172`).
     ///
-    /// The instant is kept for the life of the database (`CCA-019`): see
-    /// [`Self::primary_losses`]. A loss reported while one is already in force
-    /// keeps the earlier instant as the state's `lost_at`, since trees end from
-    /// the first loss, and records the later one too.
+    /// Every tree any replica holds at this instant is recorded as ended by this
+    /// loss, for the life of the database (`CCA-019`): see
+    /// [`Self::tree_ended_at`]. A report while a loss is already in force moves
+    /// `lost_at` earlier when the new report is earlier, for the state and for
+    /// every tree the loss caught, and never later: a loss can turn out to have
+    /// begun sooner than first reported, not later. It adds no entry for a tree
+    /// already on record, so any number of reports stays bounded by the trees held.
     pub fn simulate_primary_loss(&mut self, lost_at: UnixMillis) {
-        self.primary_losses.insert(lost_at);
-        if !matches!(self.db_state, ClusterDbState::PrimaryLost { .. }) {
-            self.db_state = ClusterDbState::PrimaryLost { lost_at };
+        for txn in self.zones.values().flat_map(|replica| replica.txns.keys()) {
+            self.ended_trees
+                .entry(txn.clone())
+                .and_modify(|at| *at = (*at).min(lost_at))
+                .or_insert(lost_at);
         }
+        self.db_state = match self.db_state {
+            ClusterDbState::PrimaryLost { lost_at: earlier } => ClusterDbState::PrimaryLost {
+                lost_at: earlier.min(lost_at),
+            },
+            ClusterDbState::Healthy | ClusterDbState::FailoverInProgress => {
+                ClusterDbState::PrimaryLost { lost_at }
+            }
+        };
+        self.advance_clock(lost_at);
     }
 
     fn verify_write_lease(
@@ -538,9 +578,11 @@ impl FencedTokenDatabase {
     /// across all online zones (`RMP-037`, `RMP-038`, `DEP-076`, `DEP-077`,
     /// `DEP-078`, `DEP-097`, `DEP-155`, `DEP-165`).
     ///
-    /// `now` is the authenticated time of the mint. A tree that existed at a
-    /// primary loss has ended 60 s after it (`DEP-171`) even once a failover has
-    /// restored the primary, and no mint lands on it (`CCA-019`).
+    /// `now` is the authenticated time of the mint; a committed mint makes it the
+    /// latest instant the database has acted on. A tree that a replica held when
+    /// the primary was lost takes no further mint, whatever `now` says (`DEP-171`,
+    /// `CCA-019`): the only primary that could accept one is the fenced successor,
+    /// and the tree is ending. Trees opened on that successor are unaffected.
     ///
     /// # Errors
     /// Returns [`StateStoreError`] without mutating any state if the primary is
@@ -570,7 +612,7 @@ impl FencedTokenDatabase {
         if existing_txn.tenant_id != tx.tenant_id {
             return Err(StateStoreError::TenantMismatch);
         }
-        if self.tree_ended_after_primary_loss(existing_txn.created_at, now) {
+        if self.ended_trees.contains_key(&tx.txn) {
             return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
         }
         if existing_txn.remaining_calls == 0 {
@@ -644,6 +686,7 @@ impl FencedTokenDatabase {
                 replicated_zones = replicated_zones.saturating_add(1);
             }
         }
+        self.advance_clock(now);
 
         Ok(MintCommitReceipt {
             epoch: self.active_lease.epoch,
@@ -656,9 +699,10 @@ impl FencedTokenDatabase {
     /// Reads an already-live delegation tree (`Txn`) record (`DEP-086`, `DEP-166`, `DEP-171`).
     ///
     /// - During `FailoverInProgress`, live trees continue reading from any online zone replica (`DEP-166`).
-    /// - A tree that existed at a primary loss ends once `now - lost_at > 60s`
-    ///   (`DEP-171`), and stays ended after a failover restores the primary; a
-    ///   clock that reads earlier than the loss ends it too (`CCA-019`).
+    /// - A tree that a replica held at a primary loss reads for 60 s after the
+    ///   loss and not after (`DEP-171`), failover or no failover; a clock earlier
+    ///   than the loss ends it too, and `now` cannot wind the window back open
+    ///   once the database has acted at a later instant (`CCA-019`).
     ///
     /// # Errors
     /// Returns [`StateStoreError`] if no online replica exists, the tree is unknown,
@@ -672,7 +716,7 @@ impl FencedTokenDatabase {
             .get(txn)
             .cloned()
             .ok_or(StateStoreError::UnknownTxn)?;
-        if self.tree_ended_after_primary_loss(record.created_at, now) {
+        if self.tree_read_ended(txn, now) {
             return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
         }
         Ok(record)
