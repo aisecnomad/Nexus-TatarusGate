@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/ed25519util"
 )
 
 func TestPinnedSymbioteChain(t *testing.T) {
@@ -126,7 +128,7 @@ func TestPinnedSymbioteChain(t *testing.T) {
 }
 
 func TestRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
-	for i, base := range smallOrderEd25519 {
+	for i, base := range ed25519util.SmallOrderPoints() {
 		for _, signBit := range []byte{0x00, 0x80} {
 			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
 			copy(pub, base[:])

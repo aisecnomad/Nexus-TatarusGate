@@ -8,6 +8,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/ed25519util"
 )
 
 // sign is test-only: production Go code never signs.
@@ -136,7 +138,7 @@ func TestVerifyRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
 	forgedSig[0] = 0x01
 	encodedSig := base64.StdEncoding.EncodeToString(forgedSig[:])
 
-	for i, base := range smallOrderEd25519 {
+	for i, base := range ed25519util.SmallOrderPoints() {
 		for _, signBit := range []byte{0x00, 0x80} {
 			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
 			copy(pub, base[:])
