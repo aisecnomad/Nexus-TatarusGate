@@ -6,6 +6,7 @@
 //! `DEP-168`, `DEP-171`, `DEP-172`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -26,15 +27,63 @@ pub const PRIMARY_LOSS_TREE_SURVIVAL: Duration = Duration::from_secs(60);
 pub struct FencingEpoch(pub u64);
 
 /// Lease held by a Token Service database primary (`RMP-038`, `DEP-078`).
+///
+/// A lease is what lets a caller write. It comes from the database that grants it,
+/// [`FencedTokenDatabase::new`] or [`FencedTokenDatabase::complete_failover`], and from
+/// nowhere else (`F111-3`): the fields are private, there is no constructor, and it is
+/// not read from serialised data. A lease is also bound to the database that issued it,
+/// so the lease of another database is refused even when it names the same primary, zone
+/// and epoch. A copy of a lease is the same lease.
+///
+/// ```compile_fail
+/// use tatarus_state_store::{FencingEpoch, PrimaryLease};
+/// // A lease cannot be written down: this does not compile.
+/// let forged = PrimaryLease {
+///     primary_id: "pg-primary".to_owned(),
+///     zone: "az-1".to_owned(),
+///     epoch: FencingEpoch(99),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrimaryLease {
+    primary_id: String,
+    zone: String,
+    epoch: FencingEpoch,
+    /// The database that issued this lease.
+    issuer: DatabaseInstance,
+}
+
+impl PrimaryLease {
     /// Primary instance identifier.
-    pub primary_id: String,
+    #[must_use]
+    pub fn primary_id(&self) -> &str {
+        &self.primary_id
+    }
+
     /// Availability zone hosting this primary.
-    pub zone: String,
-    /// Monotonic fencing epoch. Any write carrying an epoch below the store's
-    /// current epoch is rejected immediately.
-    pub epoch: FencingEpoch,
+    #[must_use]
+    pub fn zone(&self) -> &str {
+        &self.zone
+    }
+
+    /// Monotonic fencing epoch. A write under a lease whose epoch is not the
+    /// database's current one is rejected.
+    #[must_use]
+    pub const fn epoch(&self) -> FencingEpoch {
+        self.epoch
+    }
+}
+
+/// Which [`FencedTokenDatabase`] in this process a lease came from. Each database takes
+/// the next number when it is created, so two databases never share one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DatabaseInstance(u64);
+
+impl DatabaseInstance {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 /// Availability state of the cluster's primary database (`DEP-166`, `DEP-168`, `DEP-171`, `DEP-172`).
@@ -82,7 +131,12 @@ pub struct MintTransaction {
     pub limit_bucket: String,
     /// Amount to add to the high-impact running total (`RMP-037`).
     pub spend_amount: u64,
-    /// Hard cap on the running total (`DEP-097`).
+    /// The highest running total the caller accepts for this mint (`DEP-097`).
+    ///
+    /// The bucket's own limit is the one
+    /// [`FencedTokenDatabase::configure_bucket_limit`] stored. This value can only
+    /// narrow it for this mint: a higher one is refused, and a bucket with no stored
+    /// limit is refused whatever this says (`F111-1`).
     pub hard_limit: u64,
     /// Optional human-approval ticket consumed atomically in this mint (`DEP-076`).
     pub consume_approval: Option<TicketId>,
@@ -180,6 +234,11 @@ pub enum StateStoreError {
         /// Higher ceiling supplied by the caller.
         requested: u64,
     },
+    /// A mint named a `(tenant, bucket)` that no
+    /// [`FencedTokenDatabase::configure_bucket_limit`] call has given a limit (`F111-1`).
+    /// Nothing is spent and nothing is pinned.
+    #[error("no hard limit is configured for this tenant and bucket (F111-1)")]
+    BucketLimitNotConfigured,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -249,6 +308,7 @@ impl FencedTokenDatabase {
             primary_id: initial_primary_id.into(),
             zone: first_zone,
             epoch: FencingEpoch(1),
+            issuer: DatabaseInstance::next(),
         };
         Ok((
             Self {
@@ -310,6 +370,13 @@ impl FencedTokenDatabase {
     #[must_use]
     pub fn online_zone_count(&self) -> usize {
         self.zones.values().filter(|z| z.online).count()
+    }
+
+    /// Whether strictly more than half of the configured availability zones are
+    /// online (`online > total / 2`, equivalent to `online * 2 > total` without
+    /// overflow) so disjoint partitions cannot both form a quorum.
+    fn has_zone_quorum(&self) -> bool {
+        self.online_zone_count() > self.zones.len() / 2
     }
 
     /// Simulates losing one availability zone (`RMP-041`, `DEP-077`, `DEP-087`).
@@ -395,8 +462,18 @@ impl FencedTokenDatabase {
     /// read only inside their 60 s window (`DEP-171`, `CCA-019`); only trees
     /// opened on the new primary are unaffected.
     ///
+    /// A primary is promoted only where a strict majority of the configured zones
+    /// is online to elect it (`AG-AUD-035`). Without a strict majority no write
+    /// could commit (and in an even-sized cluster two disjoint halves could
+    /// otherwise both elect a primary), so a failover there would advance the
+    /// epoch, fence the former primary and report [`ClusterDbState::Healthy`]
+    /// for a region that cannot take a write. It is refused, and the epoch, the
+    /// lease and the state stay as they were.
+    ///
     /// # Errors
-    /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online.
+    /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online,
+    /// and [`StateStoreError::QuorumUnavailable`] if a strict majority of zones
+    /// is not online.
     pub fn complete_failover(
         &mut self,
         new_primary_id: impl Into<String>,
@@ -407,11 +484,15 @@ impl FencedTokenDatabase {
         if !is_online {
             return Err(StateStoreError::ZoneUnavailable);
         }
+        if !self.has_zone_quorum() {
+            return Err(StateStoreError::QuorumUnavailable);
+        }
         let next_epoch = FencingEpoch(self.active_lease.epoch.0.saturating_add(1));
         let new_lease = PrimaryLease {
             primary_id: new_primary_id.into(),
             zone: new_zone,
             epoch: next_epoch,
+            issuer: self.active_lease.issuer,
         };
         self.active_lease = new_lease.clone();
         self.db_state = ClusterDbState::Healthy;
@@ -458,29 +539,28 @@ impl FencedTokenDatabase {
             ClusterDbState::FailoverInProgress => return Err(StateStoreError::FailoverWait),
             ClusterDbState::PrimaryLost { .. } => return Err(StateStoreError::PrimaryLostStopped),
         }
-        if lease.epoch != self.active_lease.epoch
-            || lease.primary_id != self.active_lease.primary_id
-            || lease.zone != self.active_lease.zone
-        {
+        // The whole lease, the database that issued it included (`F111-3`).
+        if *lease != self.active_lease {
             return Err(StateStoreError::FencedStalePrimary {
                 lease_epoch: lease.epoch.0,
                 current_epoch: self.active_lease.epoch.0,
             });
         }
-        let online_zones = self.zones.values().filter(|r| r.online).count();
-        if online_zones < 2 {
+        if !self.has_zone_quorum() {
             return Err(StateStoreError::QuorumUnavailable);
         }
         Ok(())
     }
 
-    /// Pins the authoritative `hard_limit` for `(tenant_id, limit_bucket)` across
-    /// all online zones (`F111-1`, `TG-AUD-061`, `DEP-097`).
+    /// Stores the hard limit of `(tenant_id, limit_bucket)` across all online zones
+    /// (`F111-1`, `TG-AUD-061`, `DEP-097`).
     ///
-    /// Once configured, any subsequent [`Self::commit_mint_tx`] call attempting
-    /// to pass a higher `hard_limit` fails closed with
-    /// [`StateStoreError::HardLimitTampered`], and narrowing cannot drop below
-    /// already-committed spend.
+    /// Every bucket needs this before its first mint:
+    /// [`Self::commit_mint_tx`] refuses a bucket that has no stored limit with
+    /// [`StateStoreError::BucketLimitNotConfigured`], and never takes one from the
+    /// mint itself. A mint that names a higher limit than the stored one is refused
+    /// with [`StateStoreError::HardLimitTampered`]. The stored limit can be changed
+    /// here, and not to less than what has already been spent.
     ///
     /// # Errors
     /// Returns [`StateStoreError`] if fenced, timed out, failing over, or below
@@ -588,8 +668,9 @@ impl FencedTokenDatabase {
     /// Returns [`StateStoreError`] without mutating any state if the primary is
     /// fenced, the 50 ms deadline is exceeded, failover/loss is active, the tree
     /// ended after a primary loss, the approval was already consumed, the caller
-    /// attempted to raise an established bucket's `hard_limit` (`F111-1`), or the
-    /// hard limit would be exceeded.
+    /// attempted to raise an established bucket's `hard_limit` (`F111-1`), the
+    /// bucket has no configured limit (`F111-1`), or the hard limit would be
+    /// exceeded.
     pub fn commit_mint_tx(
         &mut self,
         lease: &PrimaryLease,
@@ -636,7 +717,9 @@ impl FencedTokenDatabase {
                 });
             }
             Some(configured) => configured.min(tx.hard_limit),
-            None => tx.hard_limit,
+            // A limit the caller brings is not a limit: the first mint into a bucket
+            // could name any number and it would then be the bucket's for good.
+            None => return Err(StateStoreError::BucketLimitNotConfigured),
         };
         let current = primary_replica
             .running_totals
@@ -670,10 +753,6 @@ impl FencedTokenDatabase {
         let mut replicated_zones = 0_usize;
         for replica in self.zones.values_mut() {
             if replica.online {
-                replica
-                    .bucket_limits
-                    .entry(total_key.clone())
-                    .or_insert(effective_limit);
                 replica.running_totals.insert(total_key.clone(), new_total);
                 if let Some(ticket) = &tx.consume_approval {
                     replica.consumed_approvals.insert(ticket.clone());
@@ -740,5 +819,133 @@ impl FencedTokenDatabase {
     pub fn is_approval_consumed(&self, ticket: &TicketId) -> bool {
         self.authoritative_online_replica()
             .is_some_and(|r| r.consumed_approvals.contains(ticket))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database() -> (FencedTokenDatabase, PrimaryLease) {
+        FencedTokenDatabase::new(
+            ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+            "pg-primary-az1",
+        )
+        .unwrap()
+    }
+
+    /// Outside this crate a lease cannot be written down or changed (`F111-3`). Here it
+    /// can, which is how the comparison itself is tested: a lease that differs from the
+    /// active one in any single part is refused.
+    #[test]
+    fn a_lease_that_differs_from_the_active_one_in_any_part_is_refused() {
+        let (db, lease) = database();
+        let latency = Duration::from_millis(1);
+        assert_eq!(db.verify_write_lease(&lease, latency), Ok(()));
+
+        let changed = [
+            PrimaryLease {
+                epoch: FencingEpoch(99),
+                ..lease.clone()
+            },
+            PrimaryLease {
+                epoch: FencingEpoch(0),
+                ..lease.clone()
+            },
+            PrimaryLease {
+                zone: "az-2".to_owned(),
+                ..lease.clone()
+            },
+            PrimaryLease {
+                primary_id: "pg-primary-az2".to_owned(),
+                ..lease.clone()
+            },
+            PrimaryLease {
+                issuer: DatabaseInstance(lease.issuer.0.wrapping_add(1)),
+                ..lease.clone()
+            },
+        ];
+        for forged in changed {
+            assert_eq!(
+                db.verify_write_lease(&forged, latency),
+                Err(StateStoreError::FencedStalePrimary {
+                    lease_epoch: forged.epoch.0,
+                    current_epoch: 1,
+                }),
+                "{forged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failover_keeps_the_database_and_changes_the_lease() {
+        let (mut db, first) = database();
+        let second = db.complete_failover("pg-primary-az2", "az-2").unwrap();
+        assert_eq!(second.issuer, first.issuer);
+        assert_eq!(second.epoch(), FencingEpoch(2));
+        assert_eq!(
+            (second.primary_id(), second.zone()),
+            ("pg-primary-az2", "az-2")
+        );
+        let latency = Duration::from_millis(1);
+        assert_eq!(db.verify_write_lease(&second, latency), Ok(()));
+        assert!(db.verify_write_lease(&first, latency).is_err());
+    }
+
+    #[test]
+    fn no_two_databases_issue_the_same_lease() {
+        let (_, one) = database();
+        let (_, other) = database();
+        assert_ne!(one.issuer, other.issuer);
+        assert_ne!(one, other);
+    }
+
+    #[test]
+    fn four_zone_cluster_requires_strict_majority_for_writes_and_failover() {
+        let (mut db, lease) = FencedTokenDatabase::new(
+            [
+                "az-1".to_owned(),
+                "az-2".to_owned(),
+                "az-3".to_owned(),
+                "az-4".to_owned(),
+            ],
+            "pg-primary-az1",
+        )
+        .unwrap();
+        let latency = Duration::from_millis(1);
+
+        // 3 of 4 online: strict majority holds.
+        db.simulate_zone_loss("az-4").unwrap();
+        assert_eq!(db.verify_write_lease(&lease, latency), Ok(()));
+
+        // 2 of 4 online: NOT a strict majority — writes and failover must both fail closed.
+        db.simulate_zone_loss("az-3").unwrap();
+        assert_eq!(
+            db.verify_write_lease(&lease, latency),
+            Err(StateStoreError::QuorumUnavailable)
+        );
+        assert_eq!(
+            db.complete_failover("pg-primary-az2", "az-2"),
+            Err(StateStoreError::QuorumUnavailable)
+        );
+        assert_eq!(db.active_lease, lease);
+
+        // Partition losing primary az-1 and az-2 (leaving az-3, az-4 = 2 of 4 online):
+        // failover must still fail closed with QuorumUnavailable.
+        db.recover_zone("az-3").unwrap();
+        db.recover_zone("az-4").unwrap();
+        db.simulate_zone_loss("az-1").unwrap();
+        db.simulate_zone_loss("az-2").unwrap();
+        assert_eq!(
+            db.complete_failover("pg-primary-az3", "az-3"),
+            Err(StateStoreError::QuorumUnavailable)
+        );
+        assert_eq!(db.db_state(), ClusterDbState::FailoverInProgress);
+
+        // Recovering a third zone restores strict majority (3 of 4) and permits failover.
+        db.recover_zone("az-2").unwrap();
+        let promoted = db.complete_failover("pg-primary-az3", "az-3").unwrap();
+        assert_eq!(promoted.epoch(), FencingEpoch(2));
+        assert_eq!(db.verify_write_lease(&promoted, latency), Ok(()));
     }
 }

@@ -40,6 +40,9 @@ proptest! {
         )
         .unwrap();
 
+        db.configure_bucket_limit(&first_lease, "t-prop", "limit", 1_000, Duration::from_millis(5))
+            .unwrap();
+
         let mut old_leases = vec![first_lease];
         for i in 1..=failovers {
             let zone = match i.checked_rem(3).unwrap_or(0) {
