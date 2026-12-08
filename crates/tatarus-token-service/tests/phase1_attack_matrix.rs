@@ -2359,7 +2359,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
     let exchange = |world: &Phase1World, svc: &mut TokenService, token: &str| {
         svc.exchange(
             ExchangeRequest {
-subject_token: <redacted>
+                subject_token: token.to_owned(),
                 caller: ExchangeCaller::Direct(tls_peer(
                     &world.transport_ca,
                     &spiffe("finance", "specialist-agent"),
@@ -2437,4 +2437,154 @@ subject_token: <redacted>
             IntentField::Request
         )))
     ));
+}
+
+#[test]
+fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
+    use tatarus_token::{Intent, IntentField, MintError as CoreMintError};
+
+    type IntentMutationCase = (&'static str, IntentField, fn(&mut Intent), UnixMillis);
+    let cases: &[IntentMutationCase] = &[
+        (
+            "txn",
+            IntentField::Txn,
+            |intent| {
+                intent.txn = tatarus_core::Txn::from_random([0xEE; 16]);
+            },
+            T0,
+        ),
+        (
+            "sub",
+            IntentField::Sub,
+            |intent| {
+                intent.sub = Subject::parse("usr_fedcba9876543210").unwrap();
+            },
+            T0,
+        ),
+        (
+            "actor",
+            IntentField::Actor,
+            |intent| {
+                intent.actor = spiffe("finance", "other-agent");
+            },
+            T0,
+        ),
+        (
+            "target",
+            IntentField::Target,
+            |intent| {
+                intent.target = ResourceUri::parse("https://other.internal/mcp").unwrap();
+            },
+            T0,
+        ),
+        (
+            "request",
+            IntentField::Request,
+            |intent| {
+                intent.request = sha256(b"other-payload");
+            },
+            T0,
+        ),
+        (
+            "high_impact",
+            IntentField::HighImpact,
+            |intent| {
+                intent.high_impact = false;
+            },
+            T0,
+        ),
+        (
+            "deadline_equal",
+            IntentField::Deadline,
+            |intent| {
+                intent.call_deadline = T0.plus(Duration::from_secs(30));
+            },
+            T0.plus(Duration::from_secs(30)),
+        ),
+        (
+            "deadline_past",
+            IntentField::Deadline,
+            |intent| {
+                intent.call_deadline = T0.plus(Duration::from_secs(29));
+            },
+            T0.plus(Duration::from_secs(30)),
+        ),
+    ];
+
+    let rev = RevocationSet::new();
+    let spec_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000042").unwrap();
+    let target_uri = ResourceUri::parse("https://payments.internal/mcp").unwrap();
+    let digest = sha256(b"operation request");
+
+    for (idx, (label, expected_field, mutate, check_time)) in cases.iter().enumerate() {
+        let world = Phase1World::new();
+        let mut svc = world.new_service();
+        let op = tatarus_core::OperationId::from_random([0x20 + u8::try_from(idx).unwrap(); 16]);
+        let root = svc
+            .mint_root(
+                RootMintRequest {
+                    edge_caller: world.edge_spiffe.clone(),
+                    client_id: "portal".to_owned(),
+                    sub: Subject::parse("usr_0123456789abcdef").unwrap(),
+                    session_started_at: Some(T0),
+                    entry_agent: BackendName::parse("planner-agent").unwrap(),
+                    agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000041")
+                        .unwrap(),
+                    agent_cnf: cnf_for(b"pod-41"),
+                    target_backend: BackendName::parse("specialist-agent").unwrap(),
+                    target_tool: None,
+                    requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                    requested_hops: Some(1),
+                    requested_tree_ttl: Some(Duration::from_secs(60 * 60)),
+                    high_assurance: false,
+                    advisory_label: None,
+                    operation_binding: None,
+                },
+                &rev,
+                T0,
+            )
+            .unwrap();
+
+        let mut intent = Intent {
+            operation: op.clone(),
+            txn: root.claims.txn.clone(),
+            sub: root.claims.sub.clone(),
+            actor: spiffe("finance", "specialist-agent"),
+            target: target_uri.clone(),
+            request: digest,
+            high_impact: true,
+            call_deadline: T0.plus(Duration::from_secs(3_600)),
+        };
+        mutate(&mut intent);
+        svc.register_durable_intent(intent);
+
+        let err = svc
+            .exchange(
+                ExchangeRequest {
+                    subject_token: root.compact_jws,
+                    caller: ExchangeCaller::Direct(tls_peer(
+                        &world.transport_ca,
+                        &spiffe("finance", "specialist-agent"),
+                        &spec_pod,
+                    )),
+                    target_backend: BackendName::parse("payments-mcp").unwrap(),
+                    target_tool: None,
+                    requested_scopes: BTreeSet::from(
+                        [ScopeName::parse("payments:refund").unwrap()],
+                    ),
+                    operation_binding: Some((op, digest)),
+                },
+                &world.roots,
+                &rev,
+                *check_time,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MintError::CoreMint(CoreMintError::IntentMismatch(field)) if field == *expected_field
+            ),
+            "case `{label}` expected IntentMismatch({expected_field:?}), got {err:?}",
+        );
+    }
 }

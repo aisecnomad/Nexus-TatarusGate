@@ -43,9 +43,8 @@ use tatarus_registry::StateIsolation;
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, IntentField,
-    Limit,
-    Lineage, MintEntry, MintError as CoreMintError, MintInputs, MintPorts, Reservation, Scope,
-    Snapshot, Spend, Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead,
+    Limit, Lineage, MintEntry, MintError as CoreMintError, MintInputs, MintPorts, Reservation,
+    Scope, Snapshot, Spend, Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead,
     TreeError, TreeRecord, TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint,
     sign as core_sign,
 };
@@ -1503,6 +1502,11 @@ impl TokenService {
                 .get(operation)
                 .cloned()
                 .ok_or(MintError::CoreMint(CoreMintError::NoIntent))?;
+            if intent.operation != *operation {
+                return Err(MintError::CoreMint(CoreMintError::Unavailable(
+                    tatarus_token::Step::Intent,
+                )));
+            }
             let holds = [
                 (intent.txn == parent.txn, IntentField::Txn),
                 (intent.sub == parent.sub, IntentField::Sub),
