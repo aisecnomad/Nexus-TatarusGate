@@ -1518,7 +1518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_handshake_slot_is_given_back_when_the_global_budget_or_listener_refuses() {
+    async fn a_remote_slot_is_given_back_when_the_handshake_budget_refuses() {
         let limits = ServerLimits {
             max_connections: 1,
             max_handshakes_per_remote: 1,
@@ -1528,9 +1528,32 @@ mod tests {
         let remote: IpAddr = "192.0.2.1".parse().unwrap();
         let other: IpAddr = "192.0.2.2".parse().unwrap();
         let held = connections.admit_tls(remote).unwrap();
-        // The listener is full: the refusal must not keep `other`'s share.
+        // The handshake budget (one) is spent: the refusal must not keep
+        // `other`'s share.
         assert!(connections.admit_tls(other).is_none());
         drop(held);
+        assert!(connections.admit_tls(other).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_remote_slot_is_given_back_when_the_listener_is_full_but_the_budget_is_free() {
+        let limits = ServerLimits {
+            max_connections: 4,
+            max_handshakes_per_remote: 1,
+            ..ServerLimits::default()
+        };
+        assert_eq!(limits.handshake_budget(), 2, "the budget is not the limit");
+        let connections = Connections::new(&limits);
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        // Established sessions fill the listener; the handshake budget is
+        // untouched, so the refusal comes from the listener alone.
+        let mut established: Vec<_> = (0..4)
+            .map(|_| connections.admit().expect("a free listener slot"))
+            .collect();
+        assert!(connections.admit_tls(other).is_none());
+        // `other` must not have kept its one share: with a slot free again
+        // it is admitted.
+        drop(established.pop());
         assert!(connections.admit_tls(other).is_some());
     }
 
