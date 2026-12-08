@@ -14,9 +14,9 @@ use tatarus_core::{
     PersonId, Sha256Digest, SpiffeId, Subject, TaintFlags, TicketId, Txn, UnixMillis,
 };
 use tatarus_state_store::{
-    ErasableSubjectDirectory, FencedTokenDatabase, MintTransaction, PRIMARY_LOSS_TREE_SURVIVAL,
-    ReplayCacheError, StateStoreError, StoreDeploymentConfig, StoreEncryptionConfig, TopologyError,
-    TxnRecord, VolatileReplayCache,
+    ClusterDbState, ErasableSubjectDirectory, FencedTokenDatabase, MintTransaction,
+    PRIMARY_LOSS_TREE_SURVIVAL, ReplayCacheError, StateStoreError, StoreDeploymentConfig,
+    StoreEncryptionConfig, TopologyError, TxnRecord, VolatileReplayCache,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -984,4 +984,57 @@ fn a_mint_into_a_bucket_with_no_stored_limit_is_refused_and_leaves_nothing_behin
         db.commit_mint_tx(&lease, &elsewhere, latency, T0),
         Err(StateStoreError::BucketLimitNotConfigured)
     );
+}
+
+/// A primary is promoted only where a majority of the zones can elect it
+/// (`AG-AUD-035`). Before this check a failover onto the one zone left online
+/// advanced the epoch, fenced the former primary and reported `Healthy`,
+/// although no write could commit there.
+#[test]
+fn a_failover_onto_the_only_zone_left_is_refused_and_changes_nothing() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+
+    // The primary's zone and one more go: one zone of three is left.
+    db.simulate_zone_loss("az-1").unwrap();
+    db.simulate_zone_loss("az-2").unwrap();
+    assert_eq!(db.online_zone_count(), 1);
+    assert_eq!(db.db_state(), ClusterDbState::FailoverInProgress);
+
+    assert_eq!(
+        db.complete_failover("pg-primary-az3", "az-3"),
+        Err(StateStoreError::QuorumUnavailable)
+    );
+    // Nothing moved: the region still says it is failing over, and the epoch
+    // the former primary holds is still the current one.
+    assert_eq!(db.db_state(), ClusterDbState::FailoverInProgress);
+    assert_eq!(db.current_epoch(), lease.epoch());
+
+    // The same refusal while the primary is recorded as lost: a failover is
+    // the way out of that state, and it needs the majority too.
+    db.simulate_primary_loss(T0);
+    assert_eq!(
+        db.complete_failover("pg-primary-az3", "az-3"),
+        Err(StateStoreError::QuorumUnavailable)
+    );
+    assert!(matches!(
+        db.db_state(),
+        ClusterDbState::PrimaryLost { lost_at } if lost_at == T0
+    ));
+    assert_eq!(db.current_epoch(), lease.epoch());
+
+    // A zone that is offline is still named first, as before.
+    assert_eq!(
+        db.complete_failover("pg-primary-az2", "az-2"),
+        Err(StateStoreError::ZoneUnavailable)
+    );
+
+    // With a second zone back there is a majority, and the failover goes through.
+    db.recover_zone("az-2").unwrap();
+    let promoted = db.complete_failover("pg-primary-az3", "az-3").unwrap();
+    assert!(promoted.epoch() > lease.epoch());
+    assert_eq!(db.db_state(), ClusterDbState::Healthy);
 }

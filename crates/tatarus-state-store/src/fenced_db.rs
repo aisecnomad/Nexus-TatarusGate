@@ -455,8 +455,16 @@ impl FencedTokenDatabase {
     /// read only inside their 60 s window (`DEP-171`, `CCA-019`); only trees
     /// opened on the new primary are unaffected.
     ///
+    /// A primary is promoted only where a majority of the three zones is
+    /// online to elect it (`AG-AUD-035`). On one zone alone no write could
+    /// commit, so a failover there would advance the epoch, fence the former
+    /// primary and report [`ClusterDbState::Healthy`] for a region that cannot
+    /// take a write. It is refused, and the epoch, the lease and the state stay
+    /// as they were.
+    ///
     /// # Errors
-    /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online.
+    /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online,
+    /// and [`StateStoreError::QuorumUnavailable`] if fewer than two zones are.
     pub fn complete_failover(
         &mut self,
         new_primary_id: impl Into<String>,
@@ -466,6 +474,9 @@ impl FencedTokenDatabase {
         let is_online = self.zones.get(&new_zone).is_some_and(|z| z.online);
         if !is_online {
             return Err(StateStoreError::ZoneUnavailable);
+        }
+        if self.online_zone_count() < 2 {
+            return Err(StateStoreError::QuorumUnavailable);
         }
         let next_epoch = FencingEpoch(self.active_lease.epoch.0.saturating_add(1));
         let new_lease = PrimaryLease {
