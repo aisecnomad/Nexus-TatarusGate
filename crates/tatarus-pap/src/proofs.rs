@@ -658,11 +658,13 @@ fn prove_non_skippable_and_value_rules(
             collect_all_compared_input_attrs(body, &mut compared_attrs, 0)?;
             match cond.get("kind").and_then(Value::as_str) {
                 Some("when") => {
-                    let g = currency_guarantees(body, policy.effect(), 0)?.0;
+                    let allow_t = policy.effect() == CedarEffect::Forbid;
+                    let g = currency_guarantees(body, policy.effect(), allow_t, false, 0)?.0;
                     rule_guarantees_currency = rule_guarantees_currency.union(&g);
                 }
                 Some("unless") => {
-                    let g = currency_guarantees(body, policy.effect(), 0)?.1;
+                    let allow_f = policy.effect() == CedarEffect::Forbid;
+                    let g = currency_guarantees(body, policy.effect(), false, allow_f, 0)?.1;
                     rule_guarantees_currency = rule_guarantees_currency.union(&g);
                 }
                 _ => {}
@@ -1034,6 +1036,8 @@ impl CurrencyScope {
 fn currency_guarantees(
     expr: &Value,
     effect: CedarEffect,
+    allow_forbid_when_true: bool,
+    allow_forbid_when_false: bool,
     depth: usize,
 ) -> Result<(CurrencyScope, CurrencyScope), ProofError> {
     if depth > MAX_AST_DEPTH {
@@ -1058,23 +1062,41 @@ fn currency_guarantees(
             let Some(arg) = body.get("arg") else {
                 return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
-            let (t, f) = currency_guarantees(arg, effect, next)?;
+            let (t, f) = currency_guarantees(
+                arg,
+                effect,
+                allow_forbid_when_false,
+                allow_forbid_when_true,
+                next,
+            )?;
             Ok((f, t))
         }
         "&&" => {
             let (Some(l), Some(r)) = (body.get("left"), body.get("right")) else {
                 return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
-            let (lt, lf) = currency_guarantees(l, effect, next)?;
-            let (rt, rf) = currency_guarantees(r, effect, next)?;
+            let (lt, lf) = currency_guarantees(l, effect, allow_forbid_when_true, false, next)?;
+            let (rt, rf) = currency_guarantees(r, effect, allow_forbid_when_true, false, next)?;
             Ok((lt.union(&rt), lf.intersect(&rf)))
         }
         "||" => {
             let (Some(l), Some(r)) = (body.get("left"), body.get("right")) else {
                 return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
-            let (lt, lf) = currency_guarantees(l, effect, next)?;
-            let (rt, rf) = currency_guarantees(r, effect, next)?;
+            let (lt, lf) = currency_guarantees(
+                l,
+                effect,
+                allow_forbid_when_true,
+                allow_forbid_when_false,
+                next,
+            )?;
+            let (rt, rf) = currency_guarantees(
+                r,
+                effect,
+                allow_forbid_when_true,
+                allow_forbid_when_false,
+                next,
+            )?;
             Ok((lt.intersect(&rt), lf.union(&rf)))
         }
         "if-then-else" => {
@@ -1083,14 +1105,31 @@ fn currency_guarantees(
             else {
                 return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
-            let (ct, cf) = currency_guarantees(c, effect, next)?;
-            let (th_t, th_f) = currency_guarantees(th, effect, next)?;
-            let (el_t, el_f) = currency_guarantees(el, effect, next)?;
-            // In a POL-063 non-skippable `forbid`, `if context.input has currency then
-            // context.input.currency == "EUR" else true` fails closed (`true`) when
-            // `currency` is omitted, scoped strictly to that `has` test's parent path!
+            let (ct, cf) = currency_guarantees(c, effect, false, false, next)?;
+            let (th_t, th_f) = currency_guarantees(
+                th,
+                effect,
+                allow_forbid_when_true,
+                allow_forbid_when_false,
+                next,
+            )?;
+            let (el_t, el_f) = currency_guarantees(
+                el,
+                effect,
+                allow_forbid_when_true,
+                allow_forbid_when_false,
+                next,
+            )?;
+            // In a positive-polarity POL-063 non-skippable `forbid`,
+            // `if context.input has currency then context.input.currency == "EUR" else true`
+            // fails closed (`true` triggers the forbid) when `currency` is omitted.
+            // Under negative polarity (`unless { ... }` or `when { !(...) }`), `else true`
+            // is fail-OPEN (skips the forbid), so `allow_forbid_when_true` is false!
             let base_true = ct.union(&th_t).intersect(&cf.union(&el_t));
-            let when_true = if effect == CedarEffect::Forbid && is_constant_true(el) {
+            let when_true = if allow_forbid_when_true
+                && effect == CedarEffect::Forbid
+                && is_constant_true(el)
+            {
                 if let Some(has_parent) = currency_has_parent(c) {
                     let guard_scope = CurrencyScope::single(has_parent).intersect(&th_t);
                     base_true.union(&guard_scope)
@@ -1243,8 +1282,9 @@ fn verify_amount_comparisons_guarded(
             "&&" => {
                 if let (Some(l), Some(r)) = (body.get("left"), body.get("right")) {
                     if polarity {
-                        let lg = currency_guarantees(l, effect, next)?.0;
-                        let rg = currency_guarantees(r, effect, next)?.0;
+                        let allow_t = effect == CedarEffect::Forbid;
+                        let lg = currency_guarantees(l, effect, allow_t, false, next)?.0;
+                        let rg = currency_guarantees(r, effect, allow_t, false, next)?.0;
                         let for_l = assumed_currency.union(&rg);
                         let for_r = assumed_currency.union(&lg);
                         verify_amount_comparisons_guarded(l, effect, true, &for_l, rule_id, next)?;
@@ -1293,8 +1333,9 @@ fn verify_amount_comparisons_guarded(
                         )?;
                     } else {
                         // De Morgan: `!(A || B)` is `(!A) && (!B)` — both must be false!
-                        let lg_false = currency_guarantees(l, effect, next)?.1;
-                        let rg_false = currency_guarantees(r, effect, next)?.1;
+                        let allow_f = effect == CedarEffect::Forbid;
+                        let lg_false = currency_guarantees(l, effect, false, allow_f, next)?.1;
+                        let rg_false = currency_guarantees(r, effect, false, allow_f, next)?.1;
                         let for_l = assumed_currency.union(&rg_false);
                         let for_r = assumed_currency.union(&lg_false);
                         verify_amount_comparisons_guarded(l, effect, false, &for_l, rule_id, next)?;
@@ -1307,7 +1348,9 @@ fn verify_amount_comparisons_guarded(
                 if let (Some(c), Some(th), Some(el)) =
                     (body.get("if"), body.get("then"), body.get("else"))
                 {
-                    let (ct, cf) = currency_guarantees(c, effect, next)?;
+                    let allow_t = effect == CedarEffect::Forbid && polarity;
+                    let allow_f = effect == CedarEffect::Forbid && !polarity;
+                    let (ct, cf) = currency_guarantees(c, effect, allow_t, allow_f, next)?;
                     verify_amount_comparisons_guarded(
                         c,
                         effect,
@@ -1327,7 +1370,7 @@ fn verify_amount_comparisons_guarded(
                     return Ok(());
                 }
             }
-            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+            "==" | "!=" | "<" | "<=" | ">" | ">=" | "contains" | "containsAll" | "containsAny" => {
                 if let Some(map) = body.as_object() {
                     let mut local_attrs = BTreeSet::new();
                     record_input_attrs_recursive(map.get("left"), &mut local_attrs, next)?;
@@ -1425,7 +1468,7 @@ fn reject_complex_monetary_operands(
     {
         let mut operands: Vec<&Value> = Vec::new();
         match op.as_str() {
-            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+            "==" | "!=" | "<" | "<=" | ">" | ">=" | "contains" | "containsAll" | "containsAny" => {
                 if let Some(map) = body.as_object() {
                     if let Some(l) = map.get("left") {
                         operands.push(l);
@@ -1449,7 +1492,12 @@ fn reject_complex_monetary_operands(
             },
             _ => {}
         }
-        for operand in operands {
+        for operand in &operands {
+            if operand_uses_whole_or_monetary_record(operand, schema_decimals, next)? {
+                return Err(ProofError::UninspectablePolicy(
+                    "comparison compares whole `context.input` record, decimal-bearing sub-record, or monetary record literal whose currency and velocity pairing cannot be proven".to_owned(),
+                ));
+            }
             if operand_uses_arithmetic_or_conditional(operand, next)? {
                 let mut attrs = BTreeSet::new();
                 record_input_attrs_recursive(Some(operand), &mut attrs, next)?;
@@ -1477,6 +1525,67 @@ fn reject_complex_monetary_operands(
         }
     }
     Ok(())
+}
+
+fn operand_uses_whole_or_monetary_record(
+    expr: &Value,
+    schema_decimals: &BTreeSet<String>,
+    depth: usize,
+) -> Result<bool, ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
+    }
+    if let Some(path) = attr_path(expr)
+        && path.first().map(String::as_str) == Some("context")
+        && path.get(1).map(String::as_str) == Some("input")
+    {
+        if path.len() == 2 {
+            // Whole `context.input == { ... }` or `[lit].contains(context.input)`
+            return Ok(true);
+        }
+        if let Some(rest) = path.get(2..) {
+            let prefix = format!("{}.", rest.join("."));
+            if schema_decimals.iter().any(|d| d.starts_with(&prefix)) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let next = depth.saturating_add(1);
+    match expr {
+        Value::Object(map) => {
+            if let Some(Value::Object(rec)) = (map.len() == 1).then(|| map.get("Record")).flatten()
+            {
+                for (field, field_val) in rec {
+                    if is_monetary_attr(field)
+                        || schema_decimals
+                            .iter()
+                            .any(|d| d == field || d.ends_with(&format!(".{field}")))
+                        || operand_uses_whole_or_monetary_record(field_val, schema_decimals, next)?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            for val in map.values() {
+                if operand_uses_whole_or_monetary_record(val, schema_decimals, next)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Value::Array(items) => {
+            for item in items {
+                if operand_uses_whole_or_monetary_record(item, schema_decimals, next)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(false),
+    }
 }
 
 fn operand_uses_arithmetic_or_conditional(expr: &Value, depth: usize) -> Result<bool, ProofError> {
@@ -1533,7 +1642,7 @@ fn collect_all_compared_input_attrs(
         && let Some((op, body)) = obj.iter().next()
     {
         match op.as_str() {
-            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+            "==" | "!=" | "<" | "<=" | ">" | ">=" | "contains" | "containsAll" | "containsAny" => {
                 if let Some(map) = body.as_object() {
                     record_input_attrs_recursive(map.get("left"), compared_attrs, next)?;
                     record_input_attrs_recursive(map.get("right"), compared_attrs, next)?;

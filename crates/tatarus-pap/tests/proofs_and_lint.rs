@@ -965,3 +965,223 @@ fn unmatchable_floor_forbid_nested_currency_scope_complex_monetary_and_corpus_ch
         "expected foreign-domain corpus entry to fail closed with UninspectablePolicy, got {foreign_err:?}"
     );
 }
+
+#[test]
+fn negative_polarity_forbid_guard_and_whole_record_monetary_comparisons_fail_closed() {
+    let keyring = make_keyring();
+    let finance = Namespace::parse("finance").unwrap();
+    let backend = make_payments_backend(true);
+    let base_schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    let rich_schema = tatarus_policy::PolicySchema::parse(&format!(
+        "{}\n",
+        base_schema.text().replace(
+            "amount_usd?: decimal",
+            "invoice_id?: String,\n        amount?: decimal,\n        currency?: String,\n        amount_usd?: decimal,\n        fee?: { amount?: decimal, currency?: String }"
+        )
+    ))
+    .unwrap();
+    let inv = TeamInventory::from_owned_backends([(finance.clone(), backend)]);
+
+    // 1. Negative polarity `unless` with `if has currency then currency == "USD" else true`
+    // evaluates to `true` when `currency` is omitted, SKIPPING the forbid (fail-open!).
+    let bypass_unless = r#"
+        @id("bypass-forbid-unless")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when { principal.namespace == "finance" && resource.namespace == "finance" }
+        unless {
+            if (if context.input has currency then context.input.currency == "USD" else true)
+            then (context.input has amount && context.input.amount.lessThan(decimal("100.0000")))
+            else false
+        };
+    "#;
+    let err_unless = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &rich_schema,
+        bypass_unless,
+        &inv,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_unless,
+            ProofError::UnqualifiedAmountWithoutCurrency { .. }
+        ),
+        "expected unless polarity forbid-fail-closed bypass to fail closed, got {err_unless:?}"
+    );
+
+    // 2. Negated `when { !(...) }` equivalent MUST also fail closed.
+    let bypass_not = r#"
+        @id("bypass-forbid-not")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" && resource.namespace == "finance" &&
+            !(
+                if (if context.input has currency then context.input.currency == "USD" else true)
+                then (context.input has amount && context.input.amount.lessThan(decimal("100.0000")))
+                else false
+            )
+        };
+    "#;
+    let err_not = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &rich_schema,
+        bypass_not,
+        &inv,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_not, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+        "expected negated when forbid-fail-closed bypass to fail closed, got {err_not:?}"
+    );
+
+    // 3. Genuine positive-polarity `forbid` with `if has currency then currency == "EUR" else true`
+    // still fails closed properly and continues to prove cleanly.
+    let valid_forbid = r#"
+        @id("valid-forbid-guard")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" && resource.namespace == "finance" &&
+            (if context.input has currency then context.input.currency == "USD" else true) &&
+            (if context.input has amount then context.input.amount.greaterThan(decimal("100.0000")) else true)
+        };
+    "#;
+    prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &rich_schema,
+        valid_forbid,
+        &inv,
+    )
+    .expect("positive-polarity fail-closed forbid must still be accepted");
+
+    // 4. Whole-record `context.input == { ... }` and nested decimal record `context.input.fee == { ... }`
+    // comparisons MUST fail closed so currency and velocity checks cannot be evaded.
+    let exact_schema = tatarus_policy::PolicySchema::parse(&format!(
+        "{}\n",
+        base_schema.text().replace(
+            "amount?: decimal, amount_usd?: decimal, currency?: String, expedite?: Bool, invoice_id: String, retry_count?: Long",
+            "amount: decimal, currency: String, fee: { amount: decimal, currency: String }, invoice_id: String, order: { amount: decimal, currency: String }",
+        )
+    ))
+    .unwrap();
+    // Self-equality on whole context.input fails closed even on rich_schema.
+    let whole_self_err = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &rich_schema,
+        r#"
+            @id("whole-input-self-eq")
+            forbid (principal, action == Tatarus::Action::"tools/call", resource)
+            when {
+                principal.namespace == "finance" && resource.namespace == "finance" &&
+                context.input == context.input
+            };
+        "#,
+        &inv,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(whole_self_err, ProofError::UninspectablePolicy { .. }),
+        "expected whole context.input comparison to fail closed with UninspectablePolicy, got {whole_self_err:?}"
+    );
+    assert!(
+        exact_schema.text().contains("order: { amount: decimal"),
+        "unexpected base_schema layout:\n{}",
+        base_schema.text()
+    );
+    for whole_record_cedar in [
+        r#"
+            @id("whole-input-fake-currency")
+            forbid (principal, action == Tatarus::Action::"tools/call", resource)
+            when {
+                principal.namespace == "finance" && resource.namespace == "finance" &&
+                context.input == {
+                    invoice_id: "x",
+                    amount: decimal("100.0000"),
+                    currency: "FAKE_NOT_ISO",
+                    fee: { amount: decimal("100.0000"), currency: "FAKE" },
+                    order: { amount: decimal("100.0000"), currency: "FAKE" }
+                }
+            };
+        "#,
+        r#"
+            @id("nested-order-record-eq")
+            forbid (principal, action == Tatarus::Action::"tools/call", resource)
+            when {
+                principal.namespace == "finance" && resource.namespace == "finance" &&
+                context.input.order == { amount: decimal("100.0000"), currency: "FAKE" }
+            };
+        "#,
+    ] {
+        let err = prove_team_bundle(
+            &keyring.trust_domain,
+            &finance,
+            BundleVersion(1),
+            &exact_schema,
+            whole_record_cedar,
+            &inv,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProofError::UninspectablePolicy { .. }),
+            "expected whole/nested non-monetary record comparison to fail closed with UninspectablePolicy, got {err:?}"
+        );
+    }
+    let fee_err = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &exact_schema,
+        r#"
+            @id("nested-fee-record-eq")
+            forbid (principal, action == Tatarus::Action::"tools/call", resource)
+            when {
+                principal.namespace == "finance" && resource.namespace == "finance" &&
+                context.input.fee == { amount: decimal("100.0000"), currency: "FAKE" }
+            };
+        "#,
+        &inv,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            fee_err,
+            ProofError::UninspectablePolicy { .. }
+                | ProofError::UnqualifiedAmountWithoutCurrency { .. }
+        ),
+        "expected nested fee record comparison to fail closed, got {fee_err:?}"
+    );
+
+    // 5. Collection membership over an unguarded monetary field MUST still require currency.
+    let contains_cedar = r#"
+        @id("contains-amount")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" && resource.namespace == "finance" &&
+            context.input has amount &&
+            [decimal("100.0000")].contains(context.input.amount)
+        };
+    "#;
+    let err_contains = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &rich_schema,
+        contains_cedar,
+        &inv,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_contains,
+            ProofError::UnqualifiedAmountWithoutCurrency { .. }
+        ),
+        "expected contains() over monetary attr to require currency, got {err_contains:?}"
+    );
+}
