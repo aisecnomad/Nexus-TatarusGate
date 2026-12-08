@@ -25,5 +25,59 @@
       "effect": "forbid",
       "when": { "prototype": { "eq": 1 } }
     }
+  },
+  {
+    "id": "rule-rejects-prototype-setter",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "__proto__": { "effect": "permit" }
+    }
+  },
+  {
+    "id": "rule-rejects-constructor",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "constructor": { "effect": "permit" }
+    }
+  },
+  {
+    "id": "rule-rejects-prototype",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "prototype": { "effect": "permit" }
+    }
+  },
+  {
+    "id": "clause-rejects-prototype-setter",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "when": { "amount": { "__proto__": 1 } }
+    }
+  },
+  {
+    "id": "clause-rejects-constructor",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "when": { "amount": { "constructor": 1 } }
+    }
+  },
+  {
+    "id": "clause-rejects-prototype",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "when": { "amount": { "prototype": 1 } }
+    }
   }
 ]
