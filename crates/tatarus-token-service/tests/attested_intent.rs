@@ -430,6 +430,31 @@ fn no_more_intents_are_taken_than_the_service_is_set_to_keep() {
     assert_eq!(held(&svc), 1);
 }
 
+/// A call whose intent found no room has no intent on record, so nothing is minted for it
+/// and its tree is not charged. A full record refuses calls; it never lets one through.
+#[test]
+fn a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged() {
+    let mut refund = Refund::new();
+    assert_eq!(refund.svc.set_intent_capacity(1), 1);
+    let another = refund.wal.attest(intent(&engine(), 2, T0));
+    assert_eq!(
+        refund.svc.register_durable_intent(&another, T0),
+        Ok(IntentRegistration::Stored)
+    );
+    assert_eq!(
+        refund.register(refund.statement.clone()),
+        Err(MintError::TooManyIntents(op(1)))
+    );
+
+    let charged = refund.charged();
+    assert_eq!(
+        refund.exchange(T0.plus(SECOND)).err(),
+        Some(MintError::CoreMint(CoreMintError::NoIntent))
+    );
+    assert_eq!(refund.charged(), charged);
+    assert_eq!(held(&refund.svc), 1);
+}
+
 #[test]
 fn an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped() {
     let world = Phase1World::new();

@@ -935,6 +935,7 @@ evidence:
   - tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent
   - tatarus-token-service::attested_intent::a_token_for_a_call_does_not_outlive_the_calls_deadline
   - tatarus-token-service::attested_intent::no_more_intents_are_taken_than_the_service_is_set_to_keep
+  - tatarus-token-service::attested_intent::a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged
   - tatarus-token-service::attested_intent::an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped
   - tatarus-token-service::attested_intent::a_second_intent_written_before_the_first_ones_deadline_is_never_held
   - tatarus-token-service::attested_intent::an_intent_first_read_after_its_deadline_still_refuses_a_second_for_its_operation
