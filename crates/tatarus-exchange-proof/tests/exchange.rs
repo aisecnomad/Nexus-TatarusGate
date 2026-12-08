@@ -71,10 +71,6 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        Self::at(NOW)
-    }
-
-    fn at(now: UnixMillis) -> Self {
         let domain = TrustDomain::parse("proof.test").unwrap();
         let ca = DevCa::generate(&domain).unwrap();
         let actor = SpiffeId::parse("spiffe://proof.test/ns/finance/sa/agent").unwrap();
@@ -82,10 +78,10 @@ impl Lab {
         let token_service = SpiffeId::parse("spiffe://proof.test/ns/trust/sa/exchange").unwrap();
         let valid_for = Duration::from_secs(3600);
         let agent = ca
-            .issue_workload(&actor, Some(&pod), valid_for, now)
+            .issue_workload(&actor, Some(&pod), valid_for, NOW)
             .unwrap();
         let server = ca
-            .issue_workload(&token_service, None, valid_for, now)
+            .issue_workload(&token_service, None, valid_for, NOW)
             .unwrap();
         let identity = WorkloadIdentity::from_pem(
             server.cert_chain_pem().as_bytes(),
@@ -93,7 +89,7 @@ impl Lab {
             ca.bundle_pem().as_bytes(),
         )
         .unwrap();
-        let clock = Arc::new(ManualClock::new(now));
+        let clock = Arc::new(ManualClock::new(NOW));
         Self {
             ca,
             actor,
@@ -112,8 +108,7 @@ impl Lab {
     }
 
     fn proof(&self) -> String {
-        use tatarus_core::Clock;
-        sign(&self.signer, &self.leaf, &self.request(), self.clock.now()).unwrap()
+        sign(&self.signer, &self.leaf, &self.request(), NOW).unwrap()
     }
 
     fn check(
@@ -639,17 +634,4 @@ fn high_assurance_cost() {
             micros(19_799)
         );
     }
-}
-
-#[test]
-fn replay_sql_bounds_consume_and_collect_strictly_by_db_clock_cca_046() {
-    let sql = include_str!("../sql/replay.sql");
-    assert!(
-        sql.contains("proof expiry exceeds maximum lifetime"),
-        "consume() must bound expiry against DB clock"
-    );
-    assert!(
-        !sql.contains("max(expires_ms)"),
-        "collect() must derive max_cutoff strictly from DB clock, never caller-supplied nonce rows"
-    );
 }

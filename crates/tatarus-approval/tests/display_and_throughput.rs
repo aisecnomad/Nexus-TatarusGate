@@ -579,7 +579,10 @@ fn governor_admit_and_void_shed_makes_evicted_ticket_unredeemable_and_rejects_ba
     ));
 
     let shed = tickets.get_mut(&low_id).unwrap();
-    assert_eq!(shed.state(), &TicketState::Void(VoidReason::CapacityShed));
+    assert_eq!(
+        shed.state(),
+        &TicketState::Void(VoidReason::ExplicitlyVoided)
+    );
     assert!(matches!(
         pause_signal_for_ticket(
             shed,
@@ -591,7 +594,7 @@ fn governor_admit_and_void_shed_makes_evicted_ticket_unredeemable_and_rejects_ba
     ));
     assert!(matches!(
         shed.void(),
-        Err(ApprovalError::Void(VoidReason::CapacityShed))
+        Err(ApprovalError::Void(VoidReason::ExplicitlyVoided))
     ));
 }
 

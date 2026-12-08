@@ -698,7 +698,7 @@ impl ThroughputGovernor {
         } = outcome
             && let Some(victim) = tickets.get_mut(victim_id)
             && victim
-                .void_with_reason(crate::VoidReason::CapacityShed)
+                .void_with_reason(crate::VoidReason::ExplicitlyVoided)
                 .is_err()
         {
             // Ticket was already terminal (e.g., expired or denied concurrently); nothing more to void.
