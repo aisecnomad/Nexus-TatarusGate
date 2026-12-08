@@ -39,19 +39,33 @@ SLSA_BUILDER_RE = re.compile(
 RELEASE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 TAG_COMMENT_RE = re.compile(r"#\s*v?\d+(\.\d+)*")
 USES_ANY_RE = re.compile(
-    r"""(?:^|[\s,{])uses:\s*(?P<quote>["']?)(?P<ref>[^\s"',}]+)(?P=quote)"""
+    r"""(?:^|[\s,{])["']?uses["']?\s*:\s*(?P<quote>["']?)(?P<ref>[^\s"',}]+)(?P=quote)"""
 )
 BLOCK_USES_RE = re.compile(
-    r"""^(?P<indent>\s*)(?P<dash>-\s+)?uses:\s*["']?(?P<ref>[^\s"'#]+)["']?\s*(?P<comment>#.*)?$"""
+    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*["']?(?P<ref>[^\s"'#|>][^\s"'#]*)["']?\s*(?P<comment>#.*)?$"""
+)
+BARE_OR_MULTILINE_USES_RE = re.compile(
+    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*(?P<scalar>[|>][+-0-9]*)?\s*$"""
 )
 FLOW_USES_RE = re.compile(
     r"""^(?P<indent>\s*)(?P<dash>-\s+)?\{(?P<body>.*)\}\s*(?P<comment>#.*)?$"""
 )
 STEP_START_RE = re.compile(r"^(\s*)-\s")
-TOP_PERMISSIONS_RE = re.compile(r"^permissions:\s*(?P<val>.*?)\s*$")
-JOB_HEADER_RE = re.compile(r"^  (?P<name>[A-Za-z0-9_-]+):\s*$")
-JOB_PERMISSIONS_RE = re.compile(r"^    permissions:\s*(?P<val>.*?)\s*$")
-PERM_ENTRY_RE = re.compile(r"^\s*(?P<scope>[a-z][a-z0-9-]*)\s*:\s*(?P<level>\S+)\s*$")
+SEQ_PREFIX_RE = re.compile(r"^(\s*-\s+)")
+JOBS_KEY_RE = re.compile(r"""^["']?jobs["']?\s*:\s*$""")
+MAPPING_KEY_RE = re.compile(
+    r"""^(?P<indent>\s*)["']?(?P<name>[A-Za-z0-9_-]+)["']?\s*:\s*$"""
+)
+PERM_KEY_RE = re.compile(
+    r"""^(?P<indent>\s*)["']?permissions["']?\s*:\s*(?P<val>.*?)\s*$"""
+)
+PERM_ENTRY_RE = re.compile(
+    r"""^\s*["']?(?P<scope>[a-z][a-z0-9-]*)["']?\s*:\s*["']?(?P<level>[^\s"',}]+)["']?\s*$"""
+)
+ON_KEY_RE = re.compile(r"""^["']?on["']?\s*:""")
+FORBIDDEN_TRIGGER_RE = re.compile(
+    r"""["']?\b(?P<trig>pull_request_target|workflow_run)\b["']?"""
+)
 BLOCK_SCALAR_START_RE = re.compile(r":\s*[|>][+-0-9]*\s*$")
 
 # Explicit least-privilege allowlist for job-level write scopes.
@@ -110,7 +124,11 @@ def yaml_code_mask(lines: list[str]) -> list[bool]:
         code = strip_yaml_comment(line)
         mask.append(True)
         if BLOCK_SCALAR_START_RE.search(code):
-            scalar_indent = len(line) - len(line.lstrip(" "))
+            seq_m = SEQ_PREFIX_RE.match(code)
+            if seq_m:
+                scalar_indent = len(seq_m.group(1))
+            else:
+                scalar_indent = len(line) - len(line.lstrip(" "))
     return mask
 
 
@@ -133,8 +151,9 @@ def step_block(lines: list[str], is_yaml: list[bool], start: int, step_indent: i
 
 def parse_inline_permissions(raw: str) -> dict[str, str] | str | None:
     val = raw.strip()
-    if val in ("{}", "read-all", "write-all"):
-        return val
+    unquoted = val.strip("\"'")
+    if val == "{}" or unquoted in ("read-all", "write-all"):
+        return "{}" if val == "{}" else unquoted
     if val.startswith("{") and val.endswith("}"):
         inner = val[1:-1].strip()
         if not inner:
@@ -155,6 +174,7 @@ def check_permissions(
     has_top_permissions = False
     current_job: str | None = None
     in_jobs = False
+    job_indent: int | None = None
     idx = 0
     n = len(lines)
 
@@ -170,31 +190,44 @@ def check_permissions(
             idx += 1
             continue
 
-        if re.match(r"^jobs:\s*$", code):
+        line_indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if line_indent == 0 and JOBS_KEY_RE.match(code):
             in_jobs = True
+            job_indent = None
             current_job = None
             idx += 1
             continue
 
-        if in_jobs:
-            jm = JOB_HEADER_RE.match(code)
-            if jm:
-                current_job = jm.group("name")
-                idx += 1
-                continue
-            if not raw_line.startswith(" "):
-                in_jobs = False
-                current_job = None
+        if in_jobs and line_indent == 0:
+            in_jobs = False
+            job_indent = None
+            current_job = None
 
-        top_m = TOP_PERMISSIONS_RE.match(code) if not in_jobs else None
-        job_m = JOB_PERMISSIONS_RE.match(code) if in_jobs and current_job else None
-        m = top_m or job_m
-        if m:
-            is_top = top_m is not None
+        pm_key = PERM_KEY_RE.match(code)
+        if in_jobs and not pm_key:
+            km = MAPPING_KEY_RE.match(code)
+            if km and line_indent > 0:
+                if job_indent is None:
+                    job_indent = line_indent
+                if line_indent == job_indent:
+                    current_job = km.group("name")
+                    idx += 1
+                    continue
+
+        if pm_key:
+            is_top = not in_jobs and line_indent == 0
             if is_top:
                 has_top_permissions = True
-            val = m.group("val").strip()
-            perm_indent = len(raw_line) - len(raw_line.lstrip(" "))
+            elif not in_jobs or current_job is None or (job_indent is not None and line_indent <= job_indent):
+                errors.append(
+                    f"{path}:{line_no}: misplaced `permissions:` block outside top-level or job scope"
+                )
+                idx += 1
+                continue
+
+            val = pm_key.group("val").strip()
+            perm_indent = line_indent
             scopes: dict[str, str] = {}
             if val:
                 parsed = parse_inline_permissions(val)
@@ -306,19 +339,26 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
         if not stripped:
             continue
 
-        if re.match(r"^on\s*:", code):
+        is_on_header = ON_KEY_RE.match(code) is not None
+        if is_on_header:
             in_on = True
         elif not line.startswith(" ") and not line.startswith("-"):
             in_on = False
 
-        if (in_on or re.match(r"^on\s*:", code)) and re.search(r"\bpull_request_target\b", code):
-            errors.append(
-                f"{path}:{number}: `pull_request_target` workflow trigger is forbidden"
-            )
+        if in_on or is_on_header:
+            for tm in FORBIDDEN_TRIGGER_RE.finditer(code):
+                trig = tm.group("trig")
+                errors.append(f"{path}:{number}: `{trig}` workflow trigger is forbidden")
 
         comment = ""
         if len(code) < len(line):
             comment = line[len(code):].strip()
+
+        if BARE_OR_MULTILINE_USES_RE.match(code):
+            errors.append(
+                f"{path}:{number}: multiline or empty `uses:` is forbidden; place `uses: owner/repo@<40-hex-sha>` on one line"
+            )
+            continue
 
         bm = BLOCK_USES_RE.match(line)
         if bm:
@@ -349,7 +389,7 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                             break
                         preceding.append(prev_code)
                 if not any(
-                    re.search(r"\bpersist-credentials:\s*false\b", l)
+                    re.search(r"""["']?persist-credentials["']?\s*:\s*false\b""", l)
                     for l in block + preceding
                 ):
                     errors.append(
@@ -369,7 +409,8 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                     block = step_block(lines, is_yaml, number - 1, step_indent)
                     combined = [code] + block
                     if not any(
-                        re.search(r"\bpersist-credentials:\s*false\b", l) for l in combined
+                        re.search(r"""["']?persist-credentials["']?\s*:\s*false\b""", l)
+                        for l in combined
                     ):
                         errors.append(
                             f"{path}:{number}: actions/checkout without `persist-credentials: false`"

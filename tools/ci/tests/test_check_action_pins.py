@@ -175,6 +175,44 @@ class CheckActionPins(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn(":8: actions/checkout without `persist-credentials: false`", errors[0])
 
+    def test_sequence_block_scalar_name_does_not_mask_sibling_uses(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n"
+            "      - name: |\n          multiline step title\n"
+            "        uses: actions/checkout@main\n"
+        )
+        self.assertTrue(any("not a 40-hex commit SHA" in e for e in errors), errors)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_nonstandard_indent_and_quoted_permissions_are_enforced(self):
+        errors, _ = self.check(
+            'permissions: {}\n"jobs":\n    rogue:\n        "permissions":\n            "contents": "write"\n        steps: []\n'
+        )
+        self.assertTrue(any("unallowlisted write permission" in e for e in errors), errors)
+
+        errors, _ = self.check(
+            'permissions: "write-all"\njobs:\n  a:\n    steps: []\n'
+        )
+        self.assertTrue(any("write-all" in e for e in errors), errors)
+
+    def test_quoted_on_and_workflow_run_triggers_are_rejected(self):
+        for body, expected in (
+            ('"on":\n  pull_request_target:\npermissions: {}\njobs:\n  a:\n    steps: []\n', "pull_request_target"),
+            ("'on': [workflow_run]\npermissions: {}\njobs:\n  a:\n    steps: []\n", "workflow_run"),
+            ("on:\n  workflow_run:\n    workflows: [CI]\npermissions: {}\njobs:\n  a:\n    steps: []\n", "workflow_run"),
+        ):
+            errors, _ = self.check(body)
+            self.assertTrue(any(expected in e for e in errors), (expected, errors))
+
+    def test_multiline_or_folded_uses_is_rejected(self):
+        for body in (
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses:\n          actions/checkout@main\n",
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: >-\n          actions/checkout@main\n",
+        ):
+            errors, _ = self.check(body)
+            self.assertTrue(any("multiline or empty `uses:` is forbidden" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
+
