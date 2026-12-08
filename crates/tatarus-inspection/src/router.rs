@@ -39,7 +39,8 @@ pub const DEFAULT_PENDING_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
 /// Default capacity of a [`PendingAuditTicketStore`].
 pub const DEFAULT_MAX_PENDING_TICKETS: usize = 4_096;
 
-/// Default number of live tickets one delegation transaction may hold in a
+/// Default number of unexpired tickets, including terminal (redeemed or voided)
+/// tombstones, one delegation transaction may hold in a
 /// [`PendingAuditTicketStore`]. The store knows no identity beyond [`Txn`], so
 /// this bounds what a single transaction can take from the shared capacity.
 pub const DEFAULT_MAX_PENDING_TICKETS_PER_TXN: usize = 16;
@@ -138,7 +139,8 @@ pub enum RouterError {
         /// Maximum accepted request length.
         max: usize,
     },
-    /// The delegation transaction already holds its quota of live tickets.
+    /// The delegation transaction already holds its quota of unexpired tickets
+    /// (terminal tombstones included).
     #[error("delegation transaction already holds {max_per_txn} pending audit tickets")]
     TicketTxnQuotaExceeded {
         /// Configured per-transaction ticket quota.
@@ -1147,6 +1149,10 @@ impl PendingAuditTicket {
 /// per-transaction quota limits one transaction, and the retained-bytes budget
 /// limits the memory of callers that rotate through many transactions. Keying
 /// quotas by principal needs the caller to pass one in.
+///
+/// Every insert prunes expired tickets first, so a ticket that expired and was
+/// pruned by a later insert reports [`RouterError::UnknownTicketId`] rather than
+/// [`RouterError::TicketExpired`] when redeemed; both outcomes deny.
 #[derive(Debug)]
 pub struct PendingAuditTicketStore {
     max_tickets: usize,
@@ -1174,7 +1180,8 @@ impl PendingAuditTicketStore {
     }
 
     /// Creates an empty ticket store with explicit limits: total tickets,
-    /// live tickets per [`Txn`], and total retained request-byte capacity.
+    /// unexpired tickets (terminal tombstones included) per [`Txn`], and total
+    /// retained request-byte capacity.
     #[must_use]
     pub const fn with_limits(
         max_tickets: usize,
@@ -1217,7 +1224,8 @@ impl PendingAuditTicketStore {
     /// (including already-redeemed tickets still within TTL, preventing replay),
     /// [`RouterError::TicketStoreFull`] when capacity is saturated,
     /// [`RouterError::TicketTxnQuotaExceeded`] when the ticket's transaction
-    /// already holds its quota of live tickets, or
+    /// already holds its quota of unexpired tickets (redeemed and voided
+    /// tombstones included), or
     /// [`RouterError::TicketBytesBudgetExceeded`] when the ticket's request bytes
     /// would exceed the retained-bytes budget.
     pub fn insert(

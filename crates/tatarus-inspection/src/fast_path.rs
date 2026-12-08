@@ -1239,18 +1239,25 @@ fn is_known_card_iin_and_len(digits: &[u8]) -> bool {
     false
 }
 
+/// Longest intra-card separator run without a line break.
+const MAX_CARD_SEPARATOR: usize = 3;
+/// Longest intra-card separator run that contains a line break.
+const MAX_CARD_SEPARATOR_WITH_BREAK: usize = 4;
+
 /// Consumes a valid intra-card separator run (spaces, tabs, `CR`/`LF` line
 /// breaks, and at most one punctuation byte from `-`, `.`, `/`, `,`, `:`, `_`,
-/// `|`, up to four bytes in total) at `bytes[idx..]` iff immediately followed by
-/// an ASCII digit, returning `(next_digit_idx, primary_sep_byte)`. The primary
-/// byte is the punctuation byte when present, else `b'\n'` when the run holds a
-/// line break, else `b' '`.
+/// `|`) at `bytes[idx..]` iff immediately followed by an ASCII digit, returning
+/// `(next_digit_idx, primary_sep_byte)`. The run is at most three bytes, or four
+/// when it holds a line break (so `-\r\n` still bridges). The primary byte is
+/// `b'\n'` when the run holds a line break (a weak separator whatever
+/// punctuation accompanies it), else the punctuation byte when present, else
+/// `b' '`.
 fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
     let mut k = idx;
     let mut punct: Option<u8> = None;
     let mut line_break = false;
     let mut count = 0usize;
-    while k < bytes.len() && count < 4 {
+    while k < bytes.len() && count < MAX_CARD_SEPARATOR_WITH_BREAK {
         let b = bytes.get(k).copied().unwrap_or(0);
         if matches!(b, b' ' | b'\t') {
             k = k.saturating_add(1);
@@ -1267,8 +1274,18 @@ fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
             break;
         }
     }
-    if count > 0 && bytes.get(k).is_some_and(u8::is_ascii_digit) {
-        Some((k, punct.unwrap_or(if line_break { b'\n' } else { b' ' })))
+    let max_len = if line_break {
+        MAX_CARD_SEPARATOR_WITH_BREAK
+    } else {
+        MAX_CARD_SEPARATOR
+    };
+    if count > 0 && count <= max_len && bytes.get(k).is_some_and(u8::is_ascii_digit) {
+        let kind = if line_break {
+            b'\n'
+        } else {
+            punct.unwrap_or(b' ')
+        };
+        Some((k, kind))
     } else {
         None
     }
@@ -2131,6 +2148,9 @@ mod tests {
             "card\n4111111111111111",
             "4111111111111111\n2026",
             "1234 5678 9012 3452,2026",
+            // Known-IIN Luhn card across a newline with trailing punctuation.
+            "4111 1111-\n1111 1111",
+            "4111 1111\r\n1111 1111.",
         ] {
             let hits = detect_pii(sample);
             assert!(
@@ -2149,6 +2169,11 @@ mod tests {
             "1234 5678\n9012 3452",
             "1234,5678,9012,3452",
             "1234_5678_9012_3452",
+            // A hyphen plus line break is still a weak separator.
+            "1234 5678-\n9012 3452",
+            // Aligned numeric columns (four spaces or tabs, no line break) do not bridge.
+            "1234    5678    9012    3452",
+            "4111\t\t\t\t1111\t\t\t\t1111\t\t\t\t1111",
             // Numeric ID lists on separate lines stay clean.
             "12345\n67890\n12345\n67890",
         ] {
