@@ -165,8 +165,7 @@ impl StoreDeploymentConfig {
         let distinct_zones: BTreeSet<String> = self
             .postgres_zones
             .iter()
-            .map(|z| z.trim().to_ascii_lowercase())
-            .filter(|z| !z.is_empty())
+            .filter_map(|z| normalize_failure_domain_id(z))
             .collect();
         if distinct_zones.len() < MIN_POSTGRES_ZONES {
             return Err(TopologyError::InsufficientPostgresZones {
@@ -192,4 +191,26 @@ impl StoreDeploymentConfig {
 
         Ok(())
     }
+}
+
+/// Normalizes and validates an availability-zone / region identifier (`CCA-024`):
+/// trims ASCII whitespace, folds to ASCII lowercase, and requires a valid
+/// RFC 1123 DNS label (`1..=63` bytes of `[a-z0-9-]`, no leading or trailing `-`).
+#[must_use]
+pub fn normalize_failure_domain_id(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 63 {
+        return None;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return None;
+    }
+    Some(normalized)
 }

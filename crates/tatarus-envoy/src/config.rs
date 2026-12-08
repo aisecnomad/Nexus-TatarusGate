@@ -698,8 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn full_duplex_streamed_requires_server_hold_back_response_trailers_and_exempts_message_timeout()
-     {
+    fn full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout() {
         let mut cfg = valid_config();
         cfg.ext_proc.body_mode = ExtProcBodyMode::FullDuplexStreamed {
             server_holds_body_until_checked: true,

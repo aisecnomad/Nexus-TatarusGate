@@ -628,3 +628,60 @@ fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fa
         tatarus_relationship::TypeError::TooManyRecords.to_string()
     );
 }
+
+#[test]
+fn late_authoritative_deny_overrides_stale_cached_allow_and_evicts_cache() {
+    // Covers `CC-SWARM-021`: if OpenFGA answers after the 50 ms deadline with an
+    // authoritative DENY (e.g. relationship just revoked), the adapter MUST honor
+    // the fresh deny and evict the stale positive cache entry instead of serving
+    // the stale allow.
+    let mut store = InMemoryOpenFga::new();
+    let subj = user();
+    let rel = viewer();
+    let tid = task("task_late_deny");
+    let record = rec("doc:revoked_rec");
+    store.grant_direct(subj.as_str(), rel.clone(), record.clone());
+    store.add_task_record(tid.clone(), record.clone());
+    store.simulated_latency = Duration::from_millis(2);
+
+    let mut adapter = RelationshipAdapter::default();
+    let q = RelationshipQuery {
+        route_requires_check: true,
+        subject: &subj,
+        relation: &rel,
+        record: Some(&record),
+        task_id: &tid,
+        token_task_scope: None,
+        tool_effect: Effect::ReadOnly,
+    };
+
+    // t0: fast allow populates the ReadOnly cache.
+    assert_eq!(
+        adapter.evaluate(&q, &mut store, T0),
+        RelationshipOutcome::Allowed {
+            record_in_task_scope: true,
+            served_from_cache: false,
+        }
+    );
+
+    // t0 + 1s: relationship is revoked AND store answers slowly (60 ms > 50 ms deadline).
+    // Adapter MUST return Denied (NOT stale Allowed{served_from_cache: true})!
+    let mut revoked_store = InMemoryOpenFga::new();
+    revoked_store.add_task_record(tid.clone(), record.clone());
+    revoked_store.simulated_latency = Duration::from_millis(60);
+    assert!(matches!(
+        adapter.evaluate(&q, &mut revoked_store, T0.plus(Duration::from_secs(1))),
+        RelationshipOutcome::Denied {
+            detail: RelationshipDenyReason::NoUserRelationship,
+            ..
+        }
+    ));
+
+    // t0 + 2s: if OpenFGA now goes completely unavailable, the evicted cache entry must NOT
+    // resurrect the revoked allow (fails closed with 503).
+    revoked_store.forced_error = Some(StoreError::Unavailable);
+    assert!(matches!(
+        adapter.evaluate(&q, &mut revoked_store, T0.plus(Duration::from_secs(2))),
+        RelationshipOutcome::Outage(ref o) if o.http_status == 503
+    ));
+}

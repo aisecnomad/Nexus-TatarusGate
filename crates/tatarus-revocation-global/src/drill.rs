@@ -14,6 +14,10 @@ pub const CROSS_CLUSTER_DRILL_INTERVAL: Duration = Duration::from_secs(60);
 /// Rolling reporting window (`OPS-086`): 30 days.
 pub const ROLLING_REPORT_WINDOW: Duration = Duration::from_secs(30 * 86_400);
 
+/// Maximum age of the newest drill sample before the rolling report is marked stale
+/// and fails the target (`3 * CROSS_CLUSTER_DRILL_INTERVAL`, `CCA-023`).
+pub const MAX_DRILL_STALENESS: Duration = Duration::from_secs(180);
+
 /// Maximum in-memory drill samples retained by [`CrossClusterKillDrill`] (`AG-AUD-036`).
 /// 30 days at 1/minute is 43,200 samples; 50,000 allows burst headroom while bounding RAM.
 pub const MAX_DRILL_SAMPLES: usize = 50_000;
@@ -35,27 +39,48 @@ impl KillDrillSample {
     }
 }
 
-/// Rolling 30-day percentile report produced by [`CrossClusterKillDrill`] (`OPS-086`).
+/// Outcome of one automated cross-cluster kill drill (`CCA-023`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillDrillOutcome {
+    /// Every cluster applied the kill with the measured worst-case latency in milliseconds.
+    Applied(u64),
+    /// At least one cluster failed to apply the drill kill within the observation window.
+    NotApplied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrillEntry {
+    issued_at: UnixMillis,
+    outcome: KillDrillOutcome,
+}
+
+/// Rolling 30-day percentile report produced by [`CrossClusterKillDrill`] (`OPS-086`, `CCA-023`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KillDrillReport {
     /// Total samples inside the rolling 30-day window.
     pub sample_count: usize,
-    /// 50th percentile latency (ms).
+    /// 50th percentile latency (ms) across applied samples.
     pub p50_ms: u64,
-    /// 95th percentile latency (ms).
+    /// 95th percentile latency (ms) across applied samples.
     pub p95_ms: u64,
-    /// 99th percentile latency (ms).
+    /// 99th percentile latency (ms) across applied samples.
     pub p99_ms: u64,
-    /// Maximum observed latency (ms).
+    /// Maximum observed latency (ms) across applied samples.
     pub max_ms: u64,
-    /// Whether `max_ms <= 5_000` (5 seconds, `RMP-065`, `DEP-268`).
+    /// Age in milliseconds of the newest retained drill sample (`CCA-023`).
+    pub newest_sample_age_ms: u64,
+    /// Count of retained drill runs where at least one cluster failed to apply (`CCA-023`).
+    pub not_applied_count: usize,
+    /// Whether the newest retained drill sample is older than [`MAX_DRILL_STALENESS`] (`CCA-023`).
+    pub stale: bool,
+    /// Whether `!stale && not_applied_count == 0 && max_ms <= 5_000` (`RMP-065`, `DEP-268`, `CCA-023`).
     pub passes_five_second_target: bool,
 }
 
-/// Rolling 30-day cross-cluster kill drill tracker (`OPS-086`, `RMP-065`).
+/// Rolling 30-day cross-cluster kill drill tracker (`OPS-086`, `RMP-065`, `CCA-023`).
 #[derive(Debug, Default)]
 pub struct CrossClusterKillDrill {
-    samples: VecDeque<KillDrillSample>,
+    samples: VecDeque<DrillEntry>,
     last_drill_at: Option<UnixMillis>,
 }
 
@@ -77,21 +102,50 @@ impl CrossClusterKillDrill {
     pub fn is_drill_due(&self, now: UnixMillis) -> bool {
         match self.last_drill_at {
             None => true,
-            Some(prev) => now.since(prev) >= CROSS_CLUSTER_DRILL_INTERVAL,
+            Some(prev) => now.0 < prev.0 || now.since(prev) >= CROSS_CLUSTER_DRILL_INTERVAL,
         }
     }
 
-    /// Records a drill sample, evicting all entries older than 30 days (including
-    /// out-of-order stale entries) and capping retained samples at [`MAX_DRILL_SAMPLES`]
-    /// (`OPS-086`, `AG-AUD-036`).
+    /// Records an applied drill sample, ignoring future-dated timestamps (`issued_at > now`,
+    /// `CCA-023`), evicting all entries older than 30 days, and capping retained samples at
+    /// [`MAX_DRILL_SAMPLES`] (`OPS-086`, `AG-AUD-036`).
     pub fn record_sample(&mut self, sample: KillDrillSample, now: UnixMillis) {
+        self.record_entry(
+            DrillEntry {
+                issued_at: sample.issued_at,
+                outcome: KillDrillOutcome::Applied(sample.max_cluster_latency_ms),
+            },
+            now,
+        );
+    }
+
+    /// Records a drill run where at least one cluster failed to apply the kill (`CCA-023`).
+    ///
+    /// Ignores future-dated timestamps (`issued_at > now`). Any retained `NotApplied` sample
+    /// causes [`Self::rolling_report`] to set `passes_five_second_target = false`.
+    pub fn record_not_applied(&mut self, issued_at: UnixMillis, now: UnixMillis) {
+        self.record_entry(
+            DrillEntry {
+                issued_at,
+                outcome: KillDrillOutcome::NotApplied,
+            },
+            now,
+        );
+    }
+
+    fn record_entry(&mut self, entry: DrillEntry, now: UnixMillis) {
+        // `CCA-023`: Reject future-dated samples so a bad timestamp cannot advance `last_drill_at`
+        // into the future and suppress the 60-second drill schedule.
+        if entry.issued_at.0 > now.0 {
+            return;
+        }
         self.last_drill_at = Some(
             self.last_drill_at
-                .map_or(sample.issued_at, |prev| prev.max(sample.issued_at)),
+                .map_or(entry.issued_at, |prev| prev.max(entry.issued_at)),
         );
         self.evict_outside_window(now);
         let cutoff = window_cutoff(now);
-        if sample.issued_at.0 < cutoff {
+        if entry.issued_at.0 < cutoff {
             return;
         }
         if self.samples.len() >= MAX_DRILL_SAMPLES {
@@ -105,7 +159,7 @@ impl CrossClusterKillDrill {
                 let _ = self.samples.remove(oldest_idx);
             }
         }
-        self.samples.push_back(sample);
+        self.samples.push_back(entry);
     }
 
     fn evict_outside_window(&mut self, now: UnixMillis) {
@@ -113,20 +167,40 @@ impl CrossClusterKillDrill {
         self.samples.retain(|s| s.issued_at.0 >= cutoff);
     }
 
-    /// Computes exact rolling 30-day percentiles (`OPS-086`, `RMP-065`).
+    /// Computes exact rolling 30-day percentiles, freshness, and failure counts
+    /// (`OPS-086`, `RMP-065`, `CCA-023`).
     #[must_use]
     pub fn rolling_report(&mut self, now: UnixMillis) -> Option<KillDrillReport> {
         self.evict_outside_window(now);
         if self.samples.is_empty() {
             return None;
         }
-        let mut sorted: Vec<u64> = self
+        let newest_issued_at = self
             .samples
             .iter()
-            .map(|s| s.max_cluster_latency_ms)
-            .collect();
+            .map(|s| s.issued_at)
+            .max()
+            .unwrap_or(now);
+        let newest_age = if now.0 >= newest_issued_at.0 {
+            now.since(newest_issued_at)
+        } else {
+            Duration::ZERO
+        };
+        let newest_sample_age_ms = u64::try_from(newest_age.as_millis()).unwrap_or(u64::MAX);
+        let stale = newest_age > MAX_DRILL_STALENESS;
+
+        let mut sorted = Vec::with_capacity(self.samples.len());
+        let mut not_applied_count = 0_usize;
+        for entry in &self.samples {
+            match entry.outcome {
+                KillDrillOutcome::Applied(ms) => sorted.push(ms),
+                KillDrillOutcome::NotApplied => {
+                    not_applied_count = not_applied_count.saturating_add(1);
+                }
+            }
+        }
         sorted.sort_unstable();
-        let n = sorted.len();
+        let n = self.samples.len();
         let p50_ms = percentile(&sorted, 50);
         let p95_ms = percentile(&sorted, 95);
         let p99_ms = percentile(&sorted, 99);
@@ -138,7 +212,13 @@ impl CrossClusterKillDrill {
             p95_ms,
             p99_ms,
             max_ms,
-            passes_five_second_target: max_ms <= limit_ms,
+            newest_sample_age_ms,
+            not_applied_count,
+            stale,
+            passes_five_second_target: !stale
+                && not_applied_count == 0
+                && !sorted.is_empty()
+                && max_ms <= limit_ms,
         })
     }
 }

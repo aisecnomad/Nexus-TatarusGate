@@ -26,7 +26,7 @@ use tatarus_core::limits::delegation::{
 };
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
 use tatarus_core::{
-    BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
+    BackendName, Jti, KeyId, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
     SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::dsse::Envelope;
@@ -43,10 +43,10 @@ use tatarus_registry::StateIsolation;
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, Limit,
-    Lineage, MintEntry, MintError as CoreMintError, MintInputs, MintPorts, Reservation, Scope,
-    Snapshot, Spend, Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead,
-    TreeError, TreeRecord, TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint,
-    sign as core_sign,
+    Lineage, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MintEntry, MintError as CoreMintError, MintInputs,
+    MintPorts, Reservation, Scope, Snapshot, Spend, Standing, Stored, Target as CoreTarget, Total,
+    TotalKey, TotalsRead, TreeError, TreeRecord, TreeSpec, Unavailable, Version, WorkingKey,
+    mint as core_mint, sign as core_sign,
 };
 use tatarus_trust::{
     CertificateError, CertificateRequest, KeyCertificate, TrustRoots, WorkingKeyClass,
@@ -55,7 +55,7 @@ use tatarus_trust::{
 use tatarus_wal::statement::{MintKind, MintRecord, Scopes};
 
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
-use crate::entry_file::SignedEntryCatalog;
+use crate::entry_file::{PRODUCTION_MIN_REVIEWERS, SignedEntryCatalog};
 
 const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 
@@ -156,6 +156,23 @@ impl RevocationSet {
         }
     }
 
+    fn check_workload_and_namespace(&self, id: &SpiffeId) -> Result<(), MintError> {
+        let namespace = id.namespace().ok_or(MintError::InvalidParameter(
+            "workload SPIFFE ID has no platform namespace",
+        ))?;
+        let kind = if self.workloads.contains(id) {
+            "spiffe_id"
+        } else if self.namespaces.contains(&namespace) {
+            "tenant_namespace"
+        } else {
+            return Ok(());
+        };
+        Err(MintError::Revoked {
+            kind,
+            advisory: false,
+        })
+    }
+
     fn check_transport_peer(&self, peer: &PeerIdentity, pod: &PodUid) -> Result<(), MintError> {
         let namespace = peer
             .spiffe_id()
@@ -220,17 +237,43 @@ impl RevocationSet {
                 advisory: false,
             });
         }
-        if let Some(tool) = q.target_tool
-            && self
-                .tools
-                .contains(&(q.target_backend.clone(), tool.clone()))
-        {
-            return Err(MintError::Revoked {
-                kind: "tool",
-                advisory: false,
-            });
+        // `CC-SWARM-011`: Because minted tokens carry backend `aud` + `scope` without a
+        // per-tool claim, omitting `target_tool` when ANY tool on `target_backend` is
+        // revoked must fail closed rather than issuing a backend-wide token.
+        match q.target_tool {
+            Some(tool) => {
+                if self
+                    .tools
+                    .contains(&(q.target_backend.clone(), tool.clone()))
+                {
+                    return Err(MintError::Revoked {
+                        kind: "tool",
+                        advisory: false,
+                    });
+                }
+            }
+            None => {
+                if self
+                    .tools
+                    .iter()
+                    .any(|(backend, _)| backend == q.target_backend)
+                {
+                    return Err(MintError::Revoked {
+                        kind: "tool",
+                        advisory: false,
+                    });
+                }
+            }
         }
-        if self.namespaces.contains(q.actor_ns) || self.namespaces.contains(q.target_ns) {
+        if self.namespaces.contains(q.actor_ns)
+            || self.namespaces.contains(q.target_ns)
+            || q.actor_spiffe
+                .namespace()
+                .is_some_and(|ns| self.namespaces.contains(&ns))
+            || q.target_spiffe
+                .namespace()
+                .is_some_and(|ns| self.namespaces.contains(&ns))
+        {
             return Err(MintError::Revoked {
                 kind: "tenant_namespace",
                 advisory: false,
@@ -677,6 +720,11 @@ pub struct TokenService {
     working_key: SigningKey,
     working_cert: Envelope,
     published_certs: Vec<Envelope>,
+    /// Per-cert retention deadline in lockstep with `published_certs`.
+    /// The active cert (last entry) is retained until its `not_after`;
+    /// superseded certs are clamped to `rotation_time + TOKEN_MAX_TTL + MAX_CLOCK_SKEW`
+    /// (`CC-SWARM-012`).
+    published_cert_retain_until: Vec<UnixMillis>,
     catalog: SignedEntryCatalog,
     store: TransactionalStore,
     pod_isolation: BTreeMap<(SpiffeId, PodUid), PodBindingState>,
@@ -706,6 +754,7 @@ impl TokenService {
         }
         let working_key =
             SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        let not_after = now.plus(WORKING_KEY_TTL);
         let working_cert = issue_key_certificate(
             key_manager,
             RootKeyClass::Issuer,
@@ -717,7 +766,7 @@ impl TokenService {
                 pod_uid: None,
                 issued_at: now,
                 not_before: now,
-                not_after: now.plus(WORKING_KEY_TTL),
+                not_after,
             },
         )
         .map_err(|e: CertificateError| MintError::KeyManagement(e.to_string()))?;
@@ -727,6 +776,7 @@ impl TokenService {
             issuer_uri,
             working_key,
             published_certs: vec![working_cert.clone()],
+            published_cert_retain_until: vec![not_after],
             working_cert,
             catalog,
             store: TransactionalStore::default(),
@@ -734,8 +784,12 @@ impl TokenService {
         })
     }
 
-    /// Rotates the active ES256 `TokenSigning` working key via `key_manager`, retaining non-expired
-    /// previous certificates in `published_working_certificates` so in-flight 60s tokens continue to verify.
+    /// Rotates the active ES256 `TokenSigning` working key via `key_manager`.
+    ///
+    /// Superseded certificates are retained only for the in-flight token grace window
+    /// (`TOKEN_MAX_TTL + MAX_CLOCK_SKEW` = 61 s, bounded by `not_after`), and the published set
+    /// is bounded to [`MAX_PINNED_KEYS`] (evicting the oldest superseded certificates and never
+    /// the newly active certificate) so rapid rotations never brick verification (`CC-SWARM-012`).
     ///
     /// # Errors
     /// Returns [`MintError`] if `alg != Es256`, key generation, or Key-Manager certification fails.
@@ -752,6 +806,7 @@ impl TokenService {
         }
         let next_key =
             SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        let next_not_after = now.plus(WORKING_KEY_TTL);
         let next_cert = issue_key_certificate(
             key_manager,
             RootKeyClass::Issuer,
@@ -763,18 +818,156 @@ impl TokenService {
                 pod_uid: None,
                 issued_at: now,
                 not_before: now,
-                not_after: now.plus(WORKING_KEY_TTL),
+                not_after: next_not_after,
+            },
+        )
+        .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+
+        // Clamp the previously active cert's retention to the in-flight token grace window
+        // (`TOKEN_MAX_TTL + MAX_CLOCK_SKEW`) instead of leaving it published for 12 hours.
+        let grace_until = now.plus(TOKEN_MAX_TTL).plus(MAX_CLOCK_SKEW);
+        if let Some(prev_deadline) = self.published_cert_retain_until.last_mut() {
+            *prev_deadline = (*prev_deadline).min(grace_until);
+        }
+
+        // Retain only superseded certs whose grace window and certificate `not_after` remain live.
+        let mut kept_certs = Vec::with_capacity(self.published_certs.len().min(MAX_PINNED_KEYS));
+        let mut kept_deadlines =
+            Vec::with_capacity(self.published_cert_retain_until.len().min(MAX_PINNED_KEYS));
+        for (env, deadline) in self
+            .published_certs
+            .drain(..)
+            .zip(self.published_cert_retain_until.drain(..))
+        {
+            let cert_live = serde_json::from_slice::<KeyCertificate>(&env.payload)
+                .is_ok_and(|kc| kc.not_after > now);
+            if deadline > now && cert_live {
+                kept_certs.push(env);
+                kept_deadlines.push(deadline);
+            }
+        }
+
+        // Enforce `MAX_PINNED_KEYS` by evicting the oldest superseded certs while leaving room
+        // for the newly minted active key.
+        while kept_certs.len() >= MAX_PINNED_KEYS {
+            kept_certs.remove(0);
+            kept_deadlines.remove(0);
+        }
+
+        kept_certs.push(next_cert.clone());
+        kept_deadlines.push(next_not_after);
+
+        self.working_key = next_key;
+        self.working_cert = next_cert.clone();
+        self.published_certs = kept_certs;
+        self.published_cert_retain_until = kept_deadlines;
+        Ok(next_cert)
+    }
+
+    /// Emergency working-key rotation for key compromise (`CC-SWARM-012`): certifies a fresh ES256
+    /// working key and immediately evicts *all* prior certificates from the published verifier set
+    /// so tokens forged with a compromised prior key stop verifying immediately.
+    ///
+    /// # Errors
+    /// Returns [`MintError`] if `alg != Es256`, key generation, or Key-Manager certification fails.
+    pub fn emergency_rotate_working_key(
+        &mut self,
+        alg: SignatureAlgorithm,
+        key_manager: &dyn KeyManager,
+        now: UnixMillis,
+    ) -> Result<Envelope, MintError> {
+        if alg != SignatureAlgorithm::Es256 {
+            return Err(MintError::KeyManagement(
+                "tatarus-token pins ES256 for WorkingKeyClass::TokenSigning".to_owned(),
+            ));
+        }
+        let next_key =
+            SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        let next_not_after = now.plus(WORKING_KEY_TTL);
+        let next_cert = issue_key_certificate(
+            key_manager,
+            RootKeyClass::Issuer,
+            &self.service_spiffe,
+            CertificateRequest {
+                class: WorkingKeyClass::TokenSigning,
+                key: next_key.public_key(),
+                subject: self.service_spiffe.clone(),
+                pod_uid: None,
+                issued_at: now,
+                not_before: now,
+                not_after: next_not_after,
             },
         )
         .map_err(|e| MintError::KeyManagement(e.to_string()))?;
         self.working_key = next_key;
         self.working_cert = next_cert.clone();
-        self.published_certs.retain(|env| {
-            serde_json::from_slice::<KeyCertificate>(&env.payload)
-                .is_ok_and(|kc| kc.not_after > now)
-        });
-        self.published_certs.push(next_cert.clone());
+        self.published_certs = vec![next_cert.clone()];
+        self.published_cert_retain_until = vec![next_not_after];
         Ok(next_cert)
+    }
+
+    /// Immediately retires a superseded working key by [`KeyId`] from the published verifier set
+    /// (`CC-SWARM-012`).
+    ///
+    /// Refuses retiring the currently active working key; callers must invoke
+    /// [`Self::emergency_rotate_working_key`] or [`Self::rotate_working_key`] first.
+    ///
+    /// # Errors
+    /// Returns [`MintError::KeyManagement`] if `kid` matches the currently active working key.
+    pub fn retire_working_key(&mut self, kid: &KeyId) -> Result<bool, MintError> {
+        if &self.working_key.public_key().key_id() == kid {
+            return Err(MintError::KeyManagement(
+                "cannot retire the currently active working key; rotate first".to_owned(),
+            ));
+        }
+        let mut removed = false;
+        let mut kept_certs = Vec::with_capacity(self.published_certs.len());
+        let mut kept_deadlines = Vec::with_capacity(self.published_cert_retain_until.len());
+        for (env, deadline) in self
+            .published_certs
+            .drain(..)
+            .zip(self.published_cert_retain_until.drain(..))
+        {
+            let matches_kid = serde_json::from_slice::<KeyCertificate>(&env.payload)
+                .is_ok_and(|kc| &kc.key.key_id() == kid);
+            if matches_kid {
+                removed = true;
+            } else {
+                kept_certs.push(env);
+                kept_deadlines.push(deadline);
+            }
+        }
+        self.published_certs = kept_certs;
+        self.published_cert_retain_until = kept_deadlines;
+        Ok(removed)
+    }
+
+    /// Prunes superseded working certificates whose grace window (`TOKEN_MAX_TTL + MAX_CLOCK_SKEW`)
+    /// or certificate `not_after` has elapsed at `now`, never dropping the active certificate.
+    pub fn prune_superseded_working_keys(&mut self, now: UnixMillis) -> usize {
+        let active_kid = self.working_key.public_key().key_id();
+        let before = self.published_certs.len();
+        let mut kept_certs = Vec::with_capacity(before);
+        let mut kept_deadlines = Vec::with_capacity(before);
+        for (env, deadline) in self
+            .published_certs
+            .drain(..)
+            .zip(self.published_cert_retain_until.drain(..))
+        {
+            let kc_info = serde_json::from_slice::<KeyCertificate>(&env.payload)
+                .ok()
+                .map(|kc| (kc.key.key_id(), kc.not_after));
+            let is_active = kc_info.as_ref().is_some_and(|(kid, _)| *kid == active_kid);
+            let is_live = deadline > now && kc_info.is_some_and(|(_, exp)| exp > now);
+            if is_active || is_live {
+                kept_certs.push(env);
+                kept_deadlines.push(deadline);
+            }
+        }
+        let removed = before.saturating_sub(kept_certs.len());
+        self.published_certs = kept_certs;
+        self.published_cert_retain_until = kept_deadlines;
+        removed
     }
 
     /// Returns the currently active `WorkingKeyClass::TokenSigning` certificate envelope.
@@ -783,10 +976,30 @@ impl TokenService {
         &self.working_cert
     }
 
-    /// Returns all published active working-key certificate envelopes for verifiers.
+    /// Returns all currently published working-key certificate envelopes for verifiers.
     #[must_use]
     pub fn published_working_certificates(&self) -> &[Envelope] {
         &self.published_certs
+    }
+
+    /// Returns the published working-key certificate envelopes still within their grace/validity
+    /// window at `now` (`CC-SWARM-012`), always including the active certificate while valid.
+    #[must_use]
+    pub fn published_working_certificates_at(&self, now: UnixMillis) -> Vec<Envelope> {
+        let active_kid = self.working_key.public_key().key_id();
+        self.published_certs
+            .iter()
+            .zip(self.published_cert_retain_until.iter())
+            .filter_map(|(env, &deadline)| {
+                let is_active = serde_json::from_slice::<KeyCertificate>(&env.payload)
+                    .is_ok_and(|kc| kc.key.key_id() == active_kid);
+                if is_active || deadline > now {
+                    Some(env.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Returns the verified [`SignedEntryCatalog`] currently loaded.
@@ -796,14 +1009,25 @@ impl TokenService {
     }
 
     /// Atomically replaces the loaded [`SignedEntryCatalog`] only when the new catalog has a
-    /// strictly higher `version` (`RMP-043` anti-rollback).
+    /// strictly higher `version` (`RMP-043` anti-rollback) and at least as many verified
+    /// `Role::RegistryReviewer` signers (and at least [`PRODUCTION_MIN_REVIEWERS`], `CCA-026`).
     ///
     /// # Errors
-    /// Returns [`MintError::InvalidParameter`] if `next.version() <= self.catalog.version()`.
+    /// Returns [`MintError::InvalidParameter`] if `next.version() <= self.catalog.version()`
+    /// or `next.verified_signers()` drops below the active catalog's signer quorum.
     pub fn update_catalog(&mut self, next: SignedEntryCatalog) -> Result<(), MintError> {
         if next.version() <= self.catalog.version() {
             return Err(MintError::InvalidParameter(
                 "entry catalog version must strictly increase",
+            ));
+        }
+        let min_signers = self
+            .catalog
+            .verified_signers()
+            .max(PRODUCTION_MIN_REVIEWERS);
+        if next.verified_signers() < min_signers {
+            return Err(MintError::InvalidParameter(
+                "entry catalog update must not weaken verified reviewer quorum",
             ));
         }
         self.catalog = next;
@@ -959,20 +1183,51 @@ impl TokenService {
         Ok(parsed)
     }
 
-    /// Mints the root token of a new delegation tree (`RMP-029`, `RMP-031`, `RMP-033`, `RMP-045`).
+    /// Mints the root token of a new delegation tree authenticated by a verified mTLS
+    /// [`PeerIdentity`] for the edge initiator (`CC-SWARM-010`, `RMP-029`, `RMP-031`).
     ///
-    /// Opens a [`tatarus_token::TreeRecord`] and stores its [`Lineage`] in the transactional store
-    /// so every subsequent [`TokenService::exchange`] executes directly through [`tatarus_token::mint`].
+    /// Runs `Workload`, `PodInstance`, and `TenantNamespace` revocation checks against `edge_peer`
+    /// as the very first step (before any state mutation) and derives the edge identity solely from
+    /// `edge_peer.spiffe_id()`, ignoring any caller-supplied `req.edge_caller`.
     ///
     /// # Errors
-    /// Returns [`MintError`] on unauthorized edge caller, unregistered agent/backend, ungranted
-    /// scopes, invalid `client_id`/TTL/hops, active revocation, or state-isolation conflict.
+    /// Returns [`MintError`] if the edge peer is expired/revoked, unauthorized, or fails any root
+    /// mint check.
+    pub fn mint_root_with_peer(
+        &mut self,
+        edge_peer: &PeerIdentity,
+        mut req: RootMintRequest,
+        revocations: &RevocationSet,
+        now: UnixMillis,
+    ) -> Result<MintedToken, MintError> {
+        let edge_pod = peer_pod(edge_peer, now)?;
+        revocations.check_transport_peer(edge_peer, edge_pod)?;
+        req.edge_caller = edge_peer.spiffe_id().clone();
+        self.mint_root(req, revocations, now)
+    }
+
+    /// Mints the root token of a new delegation tree (`RMP-029`, `RMP-031`, `RMP-033`, `RMP-045`).
+    ///
+    /// Checks `req.edge_caller` against both `Workload` and `TenantNamespace` revocations before
+    /// any state mutation (`CC-SWARM-010`), opens a [`tatarus_token::TreeRecord`], and stores its
+    /// [`Lineage`] in the transactional store so every subsequent [`TokenService::exchange`]
+    /// executes directly through [`tatarus_token::mint`].
+    ///
+    /// Production callers with a live mTLS connection should prefer [`Self::mint_root_with_peer`]
+    /// so `PodInstance` revocations and transport-authenticated SPIFFE identity are also enforced.
+    ///
+    /// # Errors
+    /// Returns [`MintError`] on revoked or unauthorized edge caller, unregistered agent/backend,
+    /// ungranted scopes, invalid `client_id`/TTL/hops, active revocation, or state-isolation conflict.
     pub fn mint_root(
         &mut self,
         req: RootMintRequest,
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
+        // `CC-SWARM-010`: Check edge-caller revocation (Workload + TenantNamespace) before
+        // any authorization or state mutation.
+        revocations.check_workload_and_namespace(&req.edge_caller)?;
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
@@ -1271,18 +1526,25 @@ impl TokenService {
         }
         let requested_scope = scope_from_set(&req.requested_scopes)?;
 
+        let active_certs = self.published_working_certificates_at(now);
         let verified_parent = verify_token_cryptography_and_profile(
             Some(&req.subject_token),
             &self.issuer_uri,
             &self.service_spiffe,
-            &self.published_certs,
+            &active_certs,
             roots,
             now,
         )?;
         let parent = verified_parent.claims();
 
         let (egress_peer, actor_peer, forwarder, mut actor_proof) = match &req.caller {
-            ExchangeCaller::Direct(peer) => (peer, peer, None, ActorProof::AgentProven),
+            ExchangeCaller::Direct(peer) => {
+                // `CC-SWARM-029`: Enforce transport-peer revocation (Workload, PodInstance, and
+                // SVID TenantNamespace) directly on the authenticated mTLS peer.
+                let direct_pod = peer_pod(peer, now)?;
+                revocations.check_transport_peer(peer, direct_pod)?;
+                (peer, peer, None, ActorProof::AgentProven)
+            }
             ExchangeCaller::Gateway { peer, actor } => {
                 let gateway_pod = peer_pod(peer, now)?;
                 revocations.check_transport_peer(peer, gateway_pod)?;
@@ -1580,11 +1842,12 @@ impl TokenService {
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
+        let active_certs = self.published_working_certificates_at(now);
         let verified = verify_token_cryptography_and_profile(
             Some(&req.current_token),
             &self.issuer_uri,
             &self.service_spiffe,
-            &self.published_certs,
+            &active_certs,
             roots,
             now,
         )?;

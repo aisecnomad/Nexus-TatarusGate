@@ -2451,3 +2451,391 @@ fn ntg_swarm_003_session_started_at_propagates_immutably_across_exchange_and_ren
         "a V23 SessionCutoff at T0 still catches the renewed token even though renewed iat > T0"
     );
 }
+
+#[test]
+fn revoked_edge_initiator_and_unbounded_tool_revocation_fail_closed() {
+    // Covers `CC-SWARM-010` (edge workload/namespace/pod revocation on mint_root /
+    // mint_root_with_peer) and `CC-SWARM-011` (omitted target_tool fails closed when
+    // any tool on target_backend is revoked).
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+
+    let edge_pod = PodUid::parse("550e8400-e29b-41d4-a716-446655449901").unwrap();
+    let edge_peer = tls_peer(&world.transport_ca, &world.edge_spiffe, &edge_pod);
+    let planner_pod = PodUid::parse("550e8400-e29b-41d4-a716-446655449902").unwrap();
+    let planner_spiffe = spiffe("finance", "planner-agent");
+    let planner_peer = tls_peer(&world.transport_ca, &planner_spiffe, &planner_pod);
+    let specialist_pod = PodUid::parse("550e8400-e29b-41d4-a716-446655449903").unwrap();
+    let specialist_spiffe = spiffe("finance", "specialist-agent");
+    let specialist_peer = tls_peer(&world.transport_ca, &specialist_spiffe, &specialist_pod);
+
+    let base_root_req = |edge_caller: SpiffeId| RootMintRequest {
+        edge_caller,
+        client_id: "edge-audit".to_owned(),
+        sub: Subject::parse("usr_00000000000000bb").unwrap(),
+        session_started_at: Some(T0),
+        entry_agent: BackendName::parse("planner-agent").unwrap(),
+        agent_pod_uid: planner_pod.clone(),
+        agent_cnf: Confirmation::SvidThumbprint(*planner_peer.certificate_thumbprint()),
+        target_backend: BackendName::parse("specialist-agent").unwrap(),
+        target_tool: None,
+        requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+        requested_hops: Some(2),
+        requested_tree_ttl: None,
+        high_assurance: false,
+        advisory_label: None,
+        operation_binding: None,
+    };
+
+    // 1a. `CC-SWARM-010`: Workload-revoked edge initiator is refused by `mint_root`.
+    let mut rev_edge_workload = RevocationSet::default();
+    rev_edge_workload.insert(RevocationSelector::Workload(world.edge_spiffe.clone()));
+    assert_eq!(
+        svc.mint_root(
+            base_root_req(world.edge_spiffe.clone()),
+            &rev_edge_workload,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "spiffe_id",
+            advisory: false,
+        }
+    );
+
+    // 1b. `CC-SWARM-010`: Namespace-revoked edge initiator is refused by `mint_root`.
+    let mut rev_edge_ns = RevocationSet::default();
+    rev_edge_ns.insert(RevocationSelector::TenantNamespace(
+        Namespace::parse("tatarus-system").unwrap(),
+    ));
+    assert_eq!(
+        svc.mint_root(base_root_req(world.edge_spiffe.clone()), &rev_edge_ns, T0)
+            .unwrap_err(),
+        MintError::Revoked {
+            kind: "tenant_namespace",
+            advisory: false,
+        }
+    );
+
+    // 1c. `CC-SWARM-010`: Pod-revoked edge peer is refused by `mint_root_with_peer` BEFORE
+    // any state mutation (so planner's PerTxnPod slot stays clean).
+    let mut rev_edge_pod = RevocationSet::default();
+    rev_edge_pod.insert(RevocationSelector::PodInstance(edge_pod));
+    assert_eq!(
+        svc.mint_root_with_peer(
+            &edge_peer,
+            base_root_req(world.edge_spiffe.clone()),
+            &rev_edge_pod,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "pod_uid",
+            advisory: false,
+        }
+    );
+
+    // 2. Clean mint_root_with_peer succeeds (proving prior refused call did not dirty pod state).
+    let clean_rev = RevocationSet::default();
+    let root = svc
+        .mint_root_with_peer(
+            &edge_peer,
+            base_root_req(spiffe("finance", "spoofed-ignored")),
+            &clean_rev,
+            T0,
+        )
+        .unwrap();
+
+    // 3. `CC-SWARM-011`: Revoking one tool on `payments-mcp` blocks BOTH explicit naming of
+    // that tool AND omitting `target_tool: None`, while naming an unrevoked tool succeeds.
+    let mut rev_tool = RevocationSet::default();
+    rev_tool.insert(RevocationSelector::Tool {
+        backend: BackendName::parse("payments-mcp").unwrap(),
+        tool: ToolName::parse("issue_refund").unwrap(),
+    });
+    assert_eq!(
+        svc.exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws.clone(),
+                caller: ExchangeCaller::Direct(specialist_peer.clone()),
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+                target_tool: Some(ToolName::parse("issue_refund").unwrap()),
+                requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev_tool,
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "tool",
+            advisory: false,
+        }
+    );
+    assert_eq!(
+        svc.exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws.clone(),
+                caller: ExchangeCaller::Direct(specialist_peer.clone()),
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev_tool,
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "tool",
+            advisory: false,
+        },
+        "omitting target_tool must fail closed when any tool on target_backend is revoked"
+    );
+    // Explicitly naming a different, unrevoked tool still succeeds.
+    let other_tool_tok = svc
+        .exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws,
+                caller: ExchangeCaller::Direct(specialist_peer),
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+                target_tool: Some(ToolName::parse("list_invoices").unwrap()),
+                requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev_tool,
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap();
+    assert_eq!(
+        other_tool_tok.claims.aud.as_str(),
+        "https://payments.internal/mcp"
+    );
+}
+
+#[test]
+fn working_key_rotation_bounds_published_certs_and_supports_immediate_retirement() {
+    // Covers `CC-SWARM-012`: rapid rotations stay <= MAX_PINNED_KEYS (64), superseded
+    // certs expire after TOKEN_MAX_TTL + MAX_CLOCK_SKEW, `retire_working_key` drops a
+    // specific superseded key, and `emergency_rotate_working_key` drops all prior keys.
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::default();
+
+    let planner = spiffe("finance", "planner-agent");
+    let pod_a = PodUid::parse("550e8400-e29b-41d4-a716-446655449801").unwrap();
+    let planner_peer = tls_peer(&world.transport_ca, &planner, &pod_a);
+    let cnf_a = Confirmation::SvidThumbprint(*planner_peer.certificate_thumbprint());
+
+    let old_cert = svc.active_working_certificate().clone();
+    let old_kid = serde_json::from_slice::<tatarus_trust::KeyCertificate>(&old_cert.payload)
+        .unwrap()
+        .key
+        .key_id();
+
+    let tok_k0 = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "rot-bound".to_owned(),
+                sub: Subject::parse("usr_abcdef0123456789").unwrap(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_a.clone(),
+                agent_cnf: cnf_a,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+
+    // Cannot retire the currently active working key.
+    assert!(matches!(
+        svc.retire_working_key(&old_kid),
+        Err(MintError::KeyManagement(_))
+    ));
+
+    // Rotate once: old key still verifies during the 61s grace window, then stops verifying
+    // once retired explicitly (or once the grace window elapses).
+    let t_rot1 = T0.plus(Duration::from_secs(5));
+    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, t_rot1)
+        .unwrap();
+    assert_eq!(svc.published_working_certificates().len(), 2);
+    // Past the 61s grace window, `published_working_certificates_at` excludes the superseded key.
+    assert_eq!(
+        svc.published_working_certificates_at(t_rot1.plus(Duration::from_secs(62)))
+            .len(),
+        1
+    );
+    // Retiring the superseded key drops it immediately.
+    assert!(svc.retire_working_key(&old_kid).unwrap());
+    assert_eq!(svc.published_working_certificates().len(), 1);
+    let ledger_rs = OAuthResourceServer::new(
+        ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
+        world.issuer_uri.clone(),
+        world.token_svc_spiffe.clone(),
+    );
+    let binding = PeerBinding {
+        spiffe_id: &planner,
+        pod_uid: &pod_a,
+        cnf: cnf_a,
+    };
+    assert!(
+        ledger_rs
+            .verify_access_token(
+                Some(&tok_k0.compact_jws),
+                svc.published_working_certificates(),
+                &world.roots,
+                &binding,
+                None,
+                t_rot1,
+            )
+            .is_err(),
+        "retired working key must stop verifying immediately"
+    );
+
+    // 70 rapid rotations within 1 minute must NEVER exceed MAX_PINNED_KEYS (64) or brick verification.
+    let mut t_cur = t_rot1;
+    for _ in 0..70 {
+        t_cur = t_cur.plus(Duration::from_millis(500));
+        svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, t_cur)
+            .unwrap();
+        assert!(svc.published_working_certificates().len() <= tatarus_token::MAX_PINNED_KEYS);
+    }
+    let pod_b = PodUid::parse("550e8400-e29b-41d4-a716-446655449802").unwrap();
+    let tok_after_burst = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "rot-bound".to_owned(),
+                sub: Subject::parse("usr_abcdef0123456789").unwrap(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_b.clone(),
+                agent_cnf: cnf_a,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            t_cur,
+        )
+        .unwrap();
+    let binding_b = PeerBinding {
+        spiffe_id: &planner,
+        pod_uid: &pod_b,
+        cnf: cnf_a,
+    };
+    ledger_rs
+        .verify_access_token(
+            Some(&tok_after_burst.compact_jws),
+            svc.published_working_certificates(),
+            &world.roots,
+            &binding_b,
+            None,
+            t_cur,
+        )
+        .unwrap();
+
+    // Emergency rotation drops ALL prior certificates immediately.
+    let t_emerg = t_cur.plus(Duration::from_secs(1));
+    svc.emergency_rotate_working_key(SignatureAlgorithm::Es256, &world.km, t_emerg)
+        .unwrap();
+    assert_eq!(svc.published_working_certificates().len(), 1);
+    assert!(
+        ledger_rs
+            .verify_access_token(
+                Some(&tok_after_burst.compact_jws),
+                svc.published_working_certificates(),
+                &world.roots,
+                &binding_b,
+                None,
+                t_emerg,
+            )
+            .is_err(),
+        "emergency rotation must invalidate every prior working key immediately"
+    );
+}
+
+#[test]
+fn catalog_enforces_dual_reviewers_disjoint_edge_gateway_and_spiffe_namespace_binding() {
+    // Covers `CC-SWARM-029` (entry namespace == SPIFFE namespace) and `CCA-026`
+    // (production 2-reviewer floor even if caller passes min_reviewers=1; disjoint
+    // edge_initiators vs forwarding_gateways).
+    let world = Phase1World::new();
+    let valid_doc = world.default_catalog_doc();
+
+    // 1. `CCA-026`: A 1-signer catalog is refused even when `min_reviewers = 1` is passed.
+    let one_signer: [&dyn tatarus_crypto::Signer; 1] = [&world.reviewer_a_key];
+    assert!(matches!(
+        sign_minimal_entry_catalog(&valid_doc, &world.roots, &one_signer, 1, T0),
+        Err(CatalogError::SignatureVerification(_))
+    ));
+    let raw_payload = tatarus_canon::canonical_bytes_of(&valid_doc).unwrap();
+    let single_signed_env = tatarus_trust::sign_statement(
+        tatarus_trust::payload_type::REGISTRY,
+        &raw_payload,
+        &one_signer,
+    )
+    .unwrap();
+    let single_signed_bytes = tatarus_canon::canonical_bytes_of(&single_signed_env).unwrap();
+    assert!(matches!(
+        SignedEntryCatalog::load_from_bytes(&single_signed_bytes, &world.roots, 1, T0),
+        Err(CatalogError::SignatureVerification(_))
+    ));
+
+    // 2. `CCA-026`: Same SPIFFE ID in both `edge_initiators` and `forwarding_gateways` fails.
+    let mut overlap_doc = valid_doc.clone();
+    overlap_doc
+        .forwarding_gateways
+        .insert(world.edge_spiffe.clone());
+    let two_signers: [&dyn tatarus_crypto::Signer; 2] =
+        [&world.reviewer_a_key, &world.reviewer_b_key];
+    assert_eq!(
+        sign_minimal_entry_catalog(&overlap_doc, &world.roots, &two_signers, 2, T0),
+        Err(CatalogError::DuplicateWorkloadIdentity(
+            world.edge_spiffe.clone()
+        ))
+    );
+
+    // 3. `CC-SWARM-029`: Entry whose `namespace` disagrees with its `spiffe_id.namespace()`
+    // is refused at catalog load AND at dynamic `check_agent_admission`.
+    let mut bad_ns_doc = valid_doc.clone();
+    bad_ns_doc.agents[0].namespace = Namespace::parse("billing").unwrap();
+    assert!(matches!(
+        sign_minimal_entry_catalog(&bad_ns_doc, &world.roots, &two_signers, 2, T0),
+        Err(CatalogError::NamespaceMismatch { .. })
+    ));
+
+    let (_, loaded) = world.sign_and_load_catalog(&valid_doc);
+    let mismatched_candidate = MinimalAgentEntry {
+        name: BackendName::parse("rogue-agent").unwrap(),
+        namespace: Namespace::parse("billing").unwrap(),
+        spiffe_id: spiffe("finance", "rogue-agent"),
+        resource_uri: None,
+        image_digest: sha256(b"rogue-image"),
+        state_isolation: None,
+        max_hops: Some(1),
+        allowed_targets: BTreeMap::new(),
+    };
+    assert!(matches!(
+        loaded.check_agent_admission(&mismatched_candidate),
+        Err(CatalogError::NamespaceMismatch { .. })
+    ));
+}

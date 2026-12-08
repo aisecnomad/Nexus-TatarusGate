@@ -177,8 +177,14 @@ one implementation.
 - The replay cache and the session store are ports with an in-memory
   implementation. With several edge replicas they must be shared, or a proof
   replayed at another replica is not seen and a held session can use a
-  bearer token at another replica. The specification puts replay caches in
-  the volatile Valkey instance.
+  bearer token at another replica. On a process restart, an unguarded
+  in-memory session store forgets active DPoP holds and would admit unbound
+  bearer tokens on optional-DPoP routes until the original hold window would
+  have expired (`CCA-028`). Production deployments must therefore back
+  `DpopSessions` with a durable/shared store (or construct
+  `MemoryDpopSessions::with_restart_guard` so unknown bearer requests fail
+  closed with `503` for one `session_hold` window after restart). The
+  specification puts replay caches in the volatile Valkey instance.
 - The edge hands the caller the verified token's issuer, subject, client,
   session and expiry. Exchanging the token at the Token Service, and never
   forwarding it, are the enforcement point's and the Token Service's

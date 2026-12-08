@@ -5,15 +5,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use tatarus_core::{PersonId, SpiffeId, Subject, Txn, UnixMillis};
-use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_revocation_global::{
-    CROSS_CLUSTER_DRILL_INTERVAL, ClusterRevocationNode, CrossClusterKillDrill,
+    CROSS_CLUSTER_DRILL_INTERVAL, ClusterFreshness, ClusterRevocationNode, CrossClusterKillDrill,
     GlobalRevocationTier, GlobalTierError, KillDrillSample, KillPropagationStatus,
     MAX_PENDING_OUTBOX, PartitionDeclaration, PartitionModeController, PartitionModeError,
-    RevocationTarget, sign_partition_declaration, sign_post_use_review,
+    PartitionOperatorRole, RevocationTarget, sign_partition_declaration, sign_post_use_review,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -120,8 +121,16 @@ fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
     let mut ctrl = PartitionModeController::new();
     ctrl.register_operator(alice.clone(), op_alice_key.public_key().clone());
     ctrl.register_operator(bob.clone(), op_bob_key.public_key().clone());
-    ctrl.register_operator(ic.clone(), op_ic_key.public_key().clone());
-    ctrl.register_operator(sec.clone(), op_sec_key.public_key().clone());
+    ctrl.register_operator_with_roles(
+        ic.clone(),
+        op_ic_key.public_key().clone(),
+        BTreeSet::from([PartitionOperatorRole::IncidentCommander]),
+    );
+    ctrl.register_operator_with_roles(
+        sec.clone(),
+        op_sec_key.public_key().clone(),
+        BTreeSet::from([PartitionOperatorRole::SecurityReviewer]),
+    );
 
     let decl = PartitionDeclaration {
         incident_id: "INC-2026-042".to_owned(),
@@ -161,21 +170,50 @@ fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
     // Automatically expires after declared window.
     assert!(!ctrl.is_in_partition_mode("cluster-ap", T0.plus(Duration::from_secs(3_601))));
 
-    // 5. Mandatory signed post-use review by independent Incident Commander and Security (`OPS-121`, `AG-AUD-071`).
+    // 5. Mandatory signed post-use review by independent Incident Commander and Security
+    //    dated AFTER partition end and bound to the reconciliation report (`OPS-121`, `CCA-022`).
     assert!(!ctrl.review_records()[0].is_review_complete());
-    let review_at = T0.plus(Duration::from_secs(120));
+    let report_digest = sha256(b"reconciliation-report-INC-2026-042");
+    let premature_at = T0.plus(Duration::from_secs(120));
+    let ic_early = sign_post_use_review(
+        ic.clone(),
+        PartitionOperatorRole::IncidentCommander,
+        premature_at,
+        report_digest,
+        &op_ic_key,
+        "INC-2026-042",
+    )
+    .unwrap();
+    let sec_early = sign_post_use_review(
+        sec.clone(),
+        PartitionOperatorRole::SecurityReviewer,
+        premature_at,
+        report_digest,
+        &op_sec_key,
+        "INC-2026-042",
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.record_post_use_review("INC-2026-042", &ic_early, &sec_early),
+        Err(PartitionModeError::InvalidValidityWindow),
+        "post-use review inside the open partition window must be refused"
+    );
+
+    let review_at = T0.plus(Duration::from_secs(3_601));
     let ic_sig = sign_post_use_review(
         ic,
-        "incident_commander",
+        PartitionOperatorRole::IncidentCommander,
         review_at,
+        report_digest,
         &op_ic_key,
         "INC-2026-042",
     )
     .unwrap();
     let sec_sig = sign_post_use_review(
         sec,
-        "security_reviewer",
+        PartitionOperatorRole::SecurityReviewer,
         review_at,
+        report_digest,
         &op_sec_key,
         "INC-2026-042",
     )
@@ -184,6 +222,7 @@ fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
         .record_post_use_review("INC-2026-042", &ic_sig, &sec_sig)
         .unwrap();
     assert!(rec.is_review_complete());
+    assert_eq!(rec.reconciliation_report_digest, Some(report_digest));
 }
 
 #[test]
@@ -319,10 +358,25 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
     let sec = PersonId::parse("person_security").unwrap();
 
     let mut ctrl = PartitionModeController::new();
-    ctrl.register_operator(alice.clone(), alice_k.public_key().clone());
+    ctrl.register_operator_with_roles(
+        alice.clone(),
+        alice_k.public_key().clone(),
+        BTreeSet::from([
+            PartitionOperatorRole::Operator,
+            PartitionOperatorRole::IncidentCommander,
+        ]),
+    );
     ctrl.register_operator(bob.clone(), bob_k.public_key().clone());
-    ctrl.register_operator(ic.clone(), ic_k.public_key().clone());
-    ctrl.register_operator(sec.clone(), sec_k.public_key().clone());
+    ctrl.register_operator_with_roles(
+        ic.clone(),
+        ic_k.public_key().clone(),
+        BTreeSet::from([PartitionOperatorRole::IncidentCommander]),
+    );
+    ctrl.register_operator_with_roles(
+        sec.clone(),
+        sec_k.public_key().clone(),
+        BTreeSet::from([PartitionOperatorRole::SecurityReviewer]),
+    );
 
     let future_decl = PartitionDeclaration {
         incident_id: "INC-FUTURE".to_owned(),
@@ -358,27 +412,94 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
         expires_at: T0.plus(Duration::from_secs(7200)),
     };
     let a2 = sign_partition_declaration(alice.clone(), &alice_k, &second_decl).unwrap();
-    let b2 = sign_partition_declaration(bob, &bob_k, &second_decl).unwrap();
+    let b2 = sign_partition_declaration(bob.clone(), &bob_k, &second_decl).unwrap();
     assert_eq!(
         ctrl.activate_partition_mode(second_decl, &[a2, b2], T0.plus(Duration::from_secs(60))),
         Err(PartitionModeError::PartitionAlreadyActive)
     );
 
     // Declaring operator (`alice`) cannot act as reviewer on her own incident; forged sig rejected.
-    let r_at = T0.plus(Duration::from_secs(120));
-    let alice_review =
-        sign_post_use_review(alice, "incident_commander", r_at, &alice_k, "INC-ACT-1").unwrap();
-    let sec_review =
-        sign_post_use_review(sec.clone(), "security_reviewer", r_at, &sec_k, "INC-ACT-1").unwrap();
+    let report_digest = sha256(b"reconciliation-INC-ACT-1");
+    let r_at = T0.plus(Duration::from_secs(3_601));
+    let alice_review = sign_post_use_review(
+        alice.clone(),
+        PartitionOperatorRole::IncidentCommander,
+        r_at,
+        report_digest,
+        &alice_k,
+        "INC-ACT-1",
+    )
+    .unwrap();
+    let sec_review = sign_post_use_review(
+        sec.clone(),
+        PartitionOperatorRole::SecurityReviewer,
+        r_at,
+        report_digest,
+        &sec_k,
+        "INC-ACT-1",
+    )
+    .unwrap();
     assert_eq!(
         ctrl.record_post_use_review("INC-ACT-1", &alice_review, &sec_review),
         Err(PartitionModeError::SelfReviewDisallowed)
     );
-    let forged_ic =
-        sign_post_use_review(ic, "incident_commander", r_at, &sec_k, "INC-ACT-1").unwrap();
+    let forged_ic = sign_post_use_review(
+        ic.clone(),
+        PartitionOperatorRole::IncidentCommander,
+        r_at,
+        report_digest,
+        &sec_k,
+        "INC-ACT-1",
+    )
+    .unwrap();
     assert_eq!(
         ctrl.record_post_use_review("INC-ACT-1", &forged_ic, &sec_review),
         Err(PartitionModeError::InvalidSignature)
+    );
+
+    // Plain Operator (`bob`) without `IncidentCommander` role is rejected (`CCA-022`).
+    let bob_as_ic = sign_post_use_review(
+        bob.clone(),
+        PartitionOperatorRole::IncidentCommander,
+        r_at,
+        report_digest,
+        &bob_k,
+        "INC-ACT-1",
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.record_post_use_review("INC-ACT-1", &bob_as_ic, &sec_review),
+        Err(PartitionModeError::UnauthorizedRole)
+    );
+
+    // Mismatched reconciliation report digests between IC and Security are rejected (`CCA-022`).
+    let ic_wrong_report = sign_post_use_review(
+        ic.clone(),
+        PartitionOperatorRole::IncidentCommander,
+        r_at,
+        sha256(b"different-report"),
+        &ic_k,
+        "INC-ACT-1",
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.record_post_use_review("INC-ACT-1", &ic_wrong_report, &sec_review),
+        Err(PartitionModeError::ReconciliationDigestMismatch)
+    );
+
+    // New partition activation after INC-ACT-1 expired without completed review is blocked (`CCA-022`)!
+    let next_decl = PartitionDeclaration {
+        incident_id: "INC-ACT-3".to_owned(),
+        cluster_id: "cluster-eu".to_owned(),
+        reason: "new incident while prior unreviewed".to_owned(),
+        declared_at: r_at,
+        expires_at: r_at.plus(Duration::from_secs(3600)),
+    };
+    let a3 = sign_partition_declaration(alice, &alice_k, &next_decl).unwrap();
+    let b3 = sign_partition_declaration(bob, &bob_k, &next_decl).unwrap();
+    assert_eq!(
+        ctrl.activate_partition_mode(next_decl, &[a3, b3], r_at),
+        Err(PartitionModeError::UnreviewedPriorPartition)
     );
 
     // 3. Monotonic drill schedule: stale sample does not push `last_drill_at` backwards.
@@ -425,8 +546,12 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
     let report = ooo_drill.rolling_report(t_day31).unwrap();
     assert_eq!(report.sample_count, 1);
     assert_eq!(report.max_ms, 100);
+    // Because the newest sample is 2 days old (> MAX_DRILL_STALENESS), `stale == true` and it does NOT pass (`CCA-023`).
+    assert!(report.stale);
+    assert!(!report.passes_five_second_target);
 
-    // 5. `issue_kill` on saturated offline outbox reports `LocalOnlyOutboxFull` and increments `outbox_dropped_count` (`AG-AUD-036`).
+    // 5. `issue_kill` on saturated offline outbox reports `LocalOnlyOutboxFull` AND flags full
+    //    reconciliation so ALL overflowed targets propagate on reconnect (`AG-AUD-036`, `CCA-052`).
     let mut tier_full = GlobalRevocationTier::new(
         [
             "us-east-1".to_owned(),
@@ -450,16 +575,161 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
     }
     assert_eq!(offline_node.outbox_dropped_count(), 0);
     let overflow_sub = Subject::parse("usr_fffffffffffffffe").unwrap();
-    let overflow_receipt = offline_node.issue_kill(
-        &mut tier_full,
-        &tier_signer,
-        RevocationTarget::Principal(overflow_sub.clone()),
-        T0,
-    );
+    let overflow_target = RevocationTarget::Principal(overflow_sub);
+    let overflow_receipt =
+        offline_node.issue_kill(&mut tier_full, &tier_signer, overflow_target.clone(), T0);
     assert_eq!(
         overflow_receipt.status,
         KillPropagationStatus::LocalOnlyOutboxFull
     );
     assert_eq!(offline_node.outbox_dropped_count(), 1);
-    assert!(offline_node.is_revoked(&RevocationTarget::Principal(overflow_sub), false));
+    assert!(offline_node.needs_full_reconcile());
+    assert!(offline_node.is_revoked(&overflow_target, false));
+
+    // Reconnect and reconcile: BOTH the 4,096 queued targets AND the overflowed 4,097th target push globally!
+    offline_node.set_global_connectivity(true);
+    let pushed = offline_node
+        .reconcile_with_global(
+            &mut tier_full,
+            &tier_signer,
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap();
+    assert_eq!(pushed, MAX_PENDING_OUTBOX + 1);
+    assert!(!offline_node.needs_full_reconcile());
+    let mut peer_cluster = ClusterRevocationNode::new("cluster-peer-check");
+    peer_cluster
+        .sync_from_global(&tier_full, T0.plus(Duration::from_secs(6)))
+        .unwrap();
+    assert!(peer_cluster.is_revoked(&overflow_target, false));
+}
+
+#[test]
+fn freshness_partition_gating_region_normalization_and_future_drill_rejection() {
+    // 1. `CCA-024`: Case variants and malformed region IDs do NOT satisfy 3 distinct regions.
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    assert_eq!(
+        GlobalRevocationTier::new(
+            ["A".to_owned(), "a".to_owned(), "A ".to_owned()],
+            signer.public_key(),
+        )
+        .unwrap_err(),
+        GlobalTierError::InsufficientRegions
+    );
+    let mut tier = GlobalRevocationTier::new(
+        [
+            "US-East-1".to_owned(),
+            "eu-west-1".to_owned(),
+            "AP-South-1".to_owned(),
+        ],
+        signer.public_key(),
+    )
+    .unwrap();
+
+    // 2. `CC-SWARM-014`: Never-synced and partitioned clusters fail closed; partition mode
+    //    only permits low-impact calls while keeping high-impact and listed targets blocked.
+    let target = RevocationTarget::Principal(Subject::parse("usr_0000000000000099").unwrap());
+    let mut eu = ClusterRevocationNode::new("cluster-eu");
+
+    // Never synced -> Unverified -> refuses BOTH high-impact and low-impact without partition mode!
+    let unverified_hi = eu.check_revocation(&target, true, false, T0, None);
+    assert_eq!(unverified_hi.freshness, ClusterFreshness::Unverified);
+    assert!(!unverified_hi.allowed);
+    let unverified_lo = eu.check_revocation(&target, false, false, T0, None);
+    assert!(!unverified_lo.allowed);
+
+    // Verified quorum sync -> Fresh -> admits clean calls.
+    eu.sync_from_global(&tier, T0).unwrap();
+    assert!(
+        eu.check_revocation(&target, true, false, T0.plus(Duration::from_secs(5)), None)
+            .allowed
+    );
+
+    // Cut connectivity & let 10 minutes pass -> Unverified again -> fails closed!
+    eu.set_global_connectivity(false);
+    let t_stale = T0.plus(Duration::from_secs(600));
+    assert!(
+        !eu.check_revocation(&target, false, false, t_stale, None)
+            .allowed
+    );
+
+    // Reconnecting alone (without syncing!) must NOT restore freshness.
+    eu.set_global_connectivity(true);
+    assert_eq!(eu.freshness_at(t_stale), ClusterFreshness::Unverified);
+    assert!(
+        !eu.check_revocation(&target, true, false, t_stale, None)
+            .allowed
+    );
+
+    // Declared two-person partition mode permits low-impact calls ONLY (never high-impact).
+    let a_k = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let b_k = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let a = PersonId::parse("person_op_a").unwrap();
+    let b = PersonId::parse("person_op_b").unwrap();
+    let mut pctrl = PartitionModeController::new();
+    pctrl.register_operator(a.clone(), a_k.public_key());
+    pctrl.register_operator(b.clone(), b_k.public_key());
+    let decl = PartitionDeclaration {
+        incident_id: "INC-PART-GATE".to_owned(),
+        cluster_id: "cluster-eu".to_owned(),
+        reason: "transatlantic cut".to_owned(),
+        declared_at: t_stale,
+        expires_at: t_stale.plus(Duration::from_secs(1800)),
+    };
+    let sa = sign_partition_declaration(a, &a_k, &decl).unwrap();
+    let sb = sign_partition_declaration(b, &b_k, &decl).unwrap();
+    pctrl
+        .activate_partition_mode(decl, &[sa, sb], t_stale)
+        .unwrap();
+
+    let degraded_lo = eu.check_revocation(&target, false, false, t_stale, Some(&pctrl));
+    assert!(degraded_lo.allowed);
+    assert!(degraded_lo.degraded_partition_permit);
+    let degraded_hi = eu.check_revocation(&target, true, false, t_stale, Some(&pctrl));
+    assert!(!degraded_hi.allowed);
+
+    // Syncing from a single non-quorum surviving region MUST NOT restore Freshness!
+    tier.simulate_region_loss("us-east-1").unwrap();
+    tier.simulate_region_loss("ap-south-1").unwrap();
+    assert_eq!(tier.healthy_region_count(), 1);
+    eu.sync_from_global(&tier, t_stale).unwrap();
+    assert_eq!(
+        eu.freshness_at(t_stale),
+        ClusterFreshness::Unverified,
+        "single-region sync without quorum must not advance freshness"
+    );
+
+    // 3. `CCA-023`: Future-dated drill sample cannot suppress schedule; NotApplied fails report.
+    let mut drill = CrossClusterKillDrill::new();
+    let ten_years = Duration::from_secs(10 * 365 * 86_400);
+    drill.record_sample(
+        KillDrillSample {
+            issued_at: T0.plus(ten_years),
+            max_cluster_latency_ms: 100,
+        },
+        T0,
+    );
+    assert_eq!(drill.sample_count(), 0);
+    assert!(
+        drill.is_drill_due(T0),
+        "future-dated sample must not suppress drill schedule"
+    );
+
+    drill.record_sample(
+        KillDrillSample {
+            issued_at: T0,
+            max_cluster_latency_ms: 250,
+        },
+        T0,
+    );
+    assert!(drill.rolling_report(T0).unwrap().passes_five_second_target);
+    drill.record_not_applied(
+        T0.plus(Duration::from_secs(60)),
+        T0.plus(Duration::from_secs(60)),
+    );
+    let failed_report = drill
+        .rolling_report(T0.plus(Duration::from_secs(60)))
+        .unwrap();
+    assert_eq!(failed_report.not_applied_count, 1);
+    assert!(!failed_report.passes_five_second_target);
 }

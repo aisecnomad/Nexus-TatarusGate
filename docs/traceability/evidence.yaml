@@ -2116,8 +2116,10 @@ evidence:
     a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens
     held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange
     adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler
-    allows the widening again: the record''s integrity is the mint log''s. Lifetime is not compared with
-    the parent''s (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
+    allows the widening again: the record''s integrity is the mint log''s. Child `exp` is attenuated to
+    `min(now + ttl, parent.exp, tree.ends_at())` per `TG-AUD-011` and `INV-02` (DEL-074 records that
+    the adopted parent cap supersedes the spec''s earlier rejected-alternative note). Typed grants
+    (DEL-071) are not built.
 
     '
 - requirement: DEL-068
@@ -2194,13 +2196,22 @@ evidence:
 
     '
 - requirement: DEL-074
-  covers: full
+  covers: partial
   tests:
-  - tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime
+  - tatarus-token::exchange_rules::a_child_is_capped_at_its_parents_remaining_lifetime_and_tree_end
+  - tatarus-token::exchange_rules::a_parent_with_less_than_one_second_left_is_refused_without_charging_tree
   - tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree
-  shows: 'A parent with 5 seconds left yields a child that lives 60 seconds, past the parent''s `exp`.
-    What caps a child is the tree''s record: its expiry and the session''s end (a session ending in 30
-    seconds gives a 30-second child). Every token stays at most 60 seconds.
+  shows: 'Child tokens remain capped at 60 seconds, at the tree''s expiry and IdP session end, and—following
+    normative temporal attenuation (`TG-AUD-011`, `INV-02`, `CCA-025`)—at the parent token''s `exp`
+    (`exp = min(now + ttl, parent.exp, tree.ends_at())`). A parent with 5 seconds left yields a 5-second
+    child, and a parent with less than 1 second remaining (`MIN_TOKEN_LIFETIME`) is refused with
+    `ParentExpired` without charging the tree.
+
+    '
+  not_shown: 'The earlier non-capped alternative noted in the spec''s rejected-alternatives prose; the
+    implementation intentionally enforces parent-expiry attenuation (`TG-AUD-011` / `INV-02` vector 2.1),
+    leaving explicit token renewal (`TokenService::renew`) as the distinct path for work outliving one
+    hop''s token.
 
     '
 - requirement: DEL-075

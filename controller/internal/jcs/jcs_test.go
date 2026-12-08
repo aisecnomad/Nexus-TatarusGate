@@ -1,6 +1,8 @@
 package jcs_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -596,6 +598,44 @@ func TestSharedVectors(t *testing.T) {
 			}
 		} else if err == nil {
 			t.Errorf("vector[%d] %s: expected refusal, got %q", i, vec.Input, string(out))
+		}
+	}
+}
+
+// TestApprovalDigestV1GoldenVectors verifies cross-language parity of canonical
+// approval subject serialization and SHA-256 H against Rust and TypeScript (CCA-036).
+func TestApprovalDigestV1GoldenVectors(t *testing.T) {
+	vecPath := filepath.Join("..", "..", "..", "crates", "tatarus-approval", "tests", "fixtures", "approval_digest_v1.json")
+	raw, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatalf("read approval digest vectors: %v", err)
+	}
+	var doc struct {
+		Vectors []struct {
+			ID            string          `json:"id"`
+			Subject       json.RawMessage `json:"subject"`
+			CanonicalJSON string          `json:"canonical_json"`
+			ExpectedH     string          `json:"expected_h"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal approval digest vectors: %v", err)
+	}
+	if len(doc.Vectors) < 2 {
+		t.Fatalf("expected >= 2 approval digest vectors, got %d", len(doc.Vectors))
+	}
+	for _, vec := range doc.Vectors {
+		canonBytes, err := jcs.CanonicalizeJSON(vec.Subject, jcs.ParseOptions{MaxBytes: 1 << 20})
+		if err != nil {
+			t.Fatalf("vector %s: canonicalize failed: %v", vec.ID, err)
+		}
+		if string(canonBytes) != vec.CanonicalJSON {
+			t.Errorf("vector %s canonical mismatch:\n got: %s\nwant: %s", vec.ID, string(canonBytes), vec.CanonicalJSON)
+		}
+		sum := sha256.Sum256(canonBytes)
+		gotH := "sha256:" + hex.EncodeToString(sum[:])
+		if gotH != vec.ExpectedH {
+			t.Errorf("vector %s digest H mismatch:\n got: %s\nwant: %s", vec.ID, gotH, vec.ExpectedH)
 		}
 	}
 }

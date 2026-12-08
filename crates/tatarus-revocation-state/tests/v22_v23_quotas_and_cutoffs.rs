@@ -361,3 +361,74 @@ fn v23_rejects_session_cutoff_on_non_user_selectors_and_invalid_timestamps() -> 
     assert!(authority.kill(huge_cutoff).is_err());
     Ok(())
 }
+
+#[test]
+fn v22_cross_tenant_floor_reserve_prevents_noisy_tenants_from_starving_fresh_tenants() -> Result<()>
+{
+    // Covers `CC-SWARM-013`: noisy tenants saturating the shared burst pool cannot exhaust
+    // the automated floor reserved for fresh tenants, and the guarantee survives restart.
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations-fairshare.jsonl");
+    Authority::initialize(&path)?;
+
+    // 20 total, 4 operator reserve -> 16 automated pool; cap=6, floor=2, floor_reserve=8 -> burst=8.
+    let cap = AuthorityCapacity::with_fair_share(20, 4, 6, 2, 8)?;
+    {
+        let (mut authority, _, _) = open_with_cap(&path, cap)?;
+        // Tenants A and B each take 2 floor + 4 burst = 6 (their full per-tenant cap),
+        // consuming all 8 burst slots (4 + 4).
+        for tenant in ["tenant-a", "tenant-b"] {
+            for idx in 0..6 {
+                authority.kill(Kill::automated(
+                    user_selector(tenant, &format!("u-{idx}")),
+                    "idp:okta",
+                    "idp_user_disabled",
+                ))?;
+            }
+        }
+        // Tenant C takes its 2 guaranteed floor slots, then is refused burst slot #3 because
+        // the 8-slot shared burst pool is exhausted!
+        for idx in 0..2 {
+            authority.kill(Kill::automated(
+                user_selector("tenant-c", &format!("u-{idx}")),
+                "idp:okta",
+                "idp_user_disabled",
+            ))?;
+        }
+        assert!(
+            authority
+                .kill(Kill::automated(
+                    user_selector("tenant-c", "u-burst"),
+                    "idp:okta",
+                    "idp_user_disabled",
+                ))
+                .is_err(),
+            "burst writes must stop once burst pool is saturated"
+        );
+
+        // Victim tenant D (0 prior writes) STILL gets its guaranteed 2 floor slots!
+        assert_eq!(
+            authority.remaining_automated_slots_for_tenant("tenant-d"),
+            2
+        );
+        authority.kill(Kill::automated(
+            user_selector("tenant-d", "terminated-emp-1"),
+            "idp:entra",
+            "idp_user_disabled",
+        ))?;
+        assert!(authority.automated_pool_utilization_bps() >= 8_000);
+    }
+
+    // Reopen from disk: floor + burst counters reconstruct cleanly so tenant D still gets slot #2
+    // while tenant C stays blocked on burst!
+    let (mut reopened, _, _) = open_with_cap(&path, cap)?;
+    assert_eq!(reopened.remaining_automated_slots_for_tenant("tenant-c"), 0);
+    assert_eq!(reopened.remaining_automated_slots_for_tenant("tenant-d"), 1);
+    reopened.kill(Kill::automated(
+        user_selector("tenant-d", "terminated-emp-2"),
+        "idp:entra",
+        "idp_user_disabled",
+    ))?;
+    assert_eq!(reopened.remaining_operator_slots(), 4);
+    Ok(())
+}

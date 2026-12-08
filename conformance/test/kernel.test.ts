@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { approvalDigest, checkApproval, constantTimeEqual } from "../src/approval.ts";
+import {
+  approvalDigest,
+  approvalDigestV1,
+  approvalSubjectV1ToJson,
+  checkApproval,
+  constantTimeEqual,
+  type ApprovalSubjectV1,
+} from "../src/approval.ts";
 import { canonicalize } from "../src/canonical.ts";
 import { exchange, verifyTokenHeader } from "../src/delegation.ts";
 import { evaluatePolicy } from "../src/policy.ts";
@@ -599,4 +606,32 @@ test("TG-AUD-010: Gate 7 rejects caller-smuggled exchange.approvalDigest when no
   });
   assert.equal(smuggled.decision, "deny");
   assert.equal(smuggled.reason, "approval_required");
+});
+
+test("CCA-036: normative approvalDigestV1 matches shared cross-language golden fixture", () => {
+  const raw = readFileSync(
+    new URL("../../crates/tatarus-approval/tests/fixtures/approval_digest_v1.json", import.meta.url),
+    "utf8",
+  );
+  const fixture = JSON.parse(raw) as {
+    vectors: Array<{
+      id: string;
+      subject: ApprovalSubjectV1;
+      canonical_json: string;
+      expected_h: string;
+    }>;
+  };
+  assert.equal(fixture.vectors.length, 2);
+  for (const vec of fixture.vectors) {
+    assert.equal(canonicalize(approvalSubjectV1ToJson(vec.subject)), vec.canonical_json, vec.id);
+    assert.equal(approvalDigestV1(vec.subject), vec.expected_h, vec.id);
+  }
+  assert.equal(
+    approvalDigestV1(fixture.vectors[0]!.subject),
+    "sha256:37287eb5d0fb42e9cae53e2aaf0bc620ce4632db7263b45e0cbff29ab42d61e4",
+  );
+  assert.equal(
+    approvalDigestV1(fixture.vectors[1]!.subject),
+    "sha256:0971392da5c8993de531442b59930ef154780d2c453a3dddfbac15b101896c43",
+  );
 });

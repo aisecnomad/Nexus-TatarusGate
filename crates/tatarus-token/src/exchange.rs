@@ -22,8 +22,9 @@ const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 /// The shortest lifetime a request may ask for. A token's `exp` is in whole
 /// seconds and is rounded down, which can take up to a second off; two
 /// seconds is the shortest request that always leaves
-/// [`MIN_TOKEN_LIFETIME`]. Only the tree's end can then cut a token shorter,
-/// and that is [`ExchangeError::TreeEnded`].
+/// [`MIN_TOKEN_LIFETIME`]. Only the parent token's remaining lifetime
+/// ([`ExchangeError::ParentExpired`]) or the tree's end
+/// ([`ExchangeError::TreeEnded`]) can then cut a token shorter.
 const MIN_REQUESTED_LIFETIME: Duration = Duration::from_secs(2);
 
 /// What a callee is, as the Registry records it. Whether a delegation spends
@@ -328,6 +329,8 @@ pub fn exchange(
     };
 
     // Rule 5 & TG-AUD-011, short tokens attenuated by parent.exp and tree end.
+    // Enforce `MIN_TOKEN_LIFETIME` *after* capping at `parent.exp` so a parent
+    // with less than one second left is refused before charging the tree (`CCA-025`).
     let lifetime = request.lifetime.unwrap_or(TOKEN_MAX_TTL);
     if lifetime < MIN_REQUESTED_LIFETIME {
         return Err(ExchangeError::MalformedLifetime);
@@ -337,10 +340,13 @@ pub fn exchange(
         .plus(lifetime.min(TOKEN_MAX_TTL))
         .min(tree.ends_at())
         .as_secs();
-    if UnixMillis::from_secs(tree_capped_exp).since(now) < MIN_TOKEN_LIFETIME {
+    let exp = tree_capped_exp.min(parent.exp);
+    if UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME {
+        if parent.exp < tree_capped_exp {
+            return Err(ExchangeError::ParentExpired);
+        }
         return Err(ExchangeError::TreeEnded);
     }
-    let exp = tree_capped_exp.min(parent.exp);
 
     let claims = DelegationClaims {
         iss: ctx.issuer.clone(),

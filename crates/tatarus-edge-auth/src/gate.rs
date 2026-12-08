@@ -269,6 +269,11 @@ impl<P: ProofReplayStore, S: DpopSessions> Gate<P, S> {
                 let seen = SeenProof {
                     key: &thumbprint,
                     jti: verified.jti(),
+                    principal: Some(crate::state::PrincipalId::of(
+                        access.issuer().issuer(),
+                        access.subject(),
+                    )),
+                    issuer: Some(crate::state::IssuerId::of(access.issuer().issuer())),
                     accepted_from: verified.issued_at().minus(MAX_PROOF_AHEAD),
                     until: verified.issued_at().plus(PROOF_MAX_AGE),
                 };

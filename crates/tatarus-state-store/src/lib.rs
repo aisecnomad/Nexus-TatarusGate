@@ -28,8 +28,10 @@ pub use fenced_db::{
 };
 pub use topology::{
     MIN_POSTGRES_ZONES, StoreDeploymentConfig, StoreEncryptionConfig, TopologyError,
+    normalize_failure_domain_id,
 };
 pub use volatile::{
     ErasableSubjectDirectory, MAX_REPLAY_CACHE_ENTRIES, MAX_REPLAY_CLOCK_SKEW,
-    MAX_REPLAY_PROOF_TTL, ReplayCacheError, VALKEY_DEADLINE, VolatileReplayCache,
+    MAX_REPLAY_ENTRIES_PER_SUBJECT, MAX_REPLAY_PROOF_TTL, ReplayCacheError, VALKEY_DEADLINE,
+    VolatileReplayCache,
 };

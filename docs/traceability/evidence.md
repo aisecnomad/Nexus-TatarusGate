@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 489 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 490 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-cr
 | Enforcement modes | MODE | 182 | 0 | 27 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 20 |
-| Delegation | DEL | 124 | 4 | 44 |
+| Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 5 |
@@ -1568,7 +1568,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** Along random chains (hop budget 2 or 3, agents with two scope names), compared with its parent, a child never has more hops, never a scope outside the tree's ceiling, and never an `exp` past the tree's end, and its `sub`, `txn` and earlier actors are unchanged. At its own audience, every child's scope is within the scope of every earlier token of its lineage at that audience, and the lineage record it is minted with equals, for each audience, the nearest token's scope as the test works it out from the tokens. A round trip through another audience gains nothing: the reconciler's token holds `agent:invoke`, the summariser delegates back, and `agent:invoke agent:admin` or `agent:admin` at the reconciler is refused (`ScopeTooWide`) although the ceiling and the policy maximum there allow both. Two children of one token do not narrow each other, and the tree's ceiling is unchanged. A lineage record kept for another `jti`, naming another scope or none at the parent's audience, or naming more audiences than the parent's actor chain allows, is refused (`LineageMismatch`); a caller that is not the audience is refused for that first. A scope the parent holds at one audience gains nothing at another. `Lineage::root` makes a record only for a token with no actor chain, and every token `exchange` mints has one, so a child is never given a new lineage in place of its record. Eight tool servers, each a new audience, reach the deepest chain with nine audiences in its record; each record the last seven mints return is read back unchanged through `Lineage::new`, and from the end of the chain a wider scope at the first audience is `ScopeTooWide` and the same scope is `ChainTooDeep`. A child is refused its parent's `jti` (`JtiReused`, told `policy_error`), under which its record would replace the parent's. Through `mint`, the child's record is stored under its own `jti` in the commit that charges the tree, and it is the record the child's own exchange reads: the reconciler's mint toward the ERP tool reads it and returns a record of three audiences. A `jti` the store already keeps is refused with nothing written and the earlier token's record unchanged (`JtiTaken`, told `record_unavailable`, a 503). A parent whose record is missing is answered 503 (`LineageMissing`, told `dependency_unavailable`) and is never given a new lineage. Removing any one of these checks, or the child's own entry in its record, makes at least one of these tests fail.
 
-**Does not show.** The Token Service's database: the tests keep the records in an in-memory store, behind a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler allows the widening again: the record's integrity is the mint log's. Lifetime is not compared with the parent's (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
+**Does not show.** The Token Service's database: the tests keep the records in an in-memory store, behind a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler allows the widening again: the record's integrity is the mint log's. Child `exp` is attenuated to `min(now + ttl, parent.exp, tree.ends_at())` per `TG-AUD-011` and `INV-02` (DEL-074 records that the adopted parent cap supersedes the spec's earlier rejected-alternative note). Typed grants (DEL-071) are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -1640,12 +1640,15 @@ Tests:
 
 ### DEL-074: Rejected alternative: child tokens are not capped at the parent's remaining lifetime
 
-Full; not security-critical; components at level library.
+Partial; not security-critical; components at level library.
 
-**Shows.** A parent with 5 seconds left yields a child that lives 60 seconds, past the parent's `exp`. What caps a child is the tree's record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds.
+**Shows.** Child tokens remain capped at 60 seconds, at the tree's expiry and IdP session end, and—following normative temporal attenuation (`TG-AUD-011`, `INV-02`, `CCA-025`)—at the parent token's `exp` (`exp = min(now + ttl, parent.exp, tree.ends_at())`). A parent with 5 seconds left yields a 5-second child, and a parent with less than 1 second remaining (`MIN_TOKEN_LIFETIME`) is refused with `ParentExpired` without charging the tree.
+
+**Does not show.** The earlier non-capped alternative noted in the spec's rejected-alternatives prose; the implementation intentionally enforces parent-expiry attenuation (`TG-AUD-011` / `INV-02` vector 2.1), leaving explicit token renewal (`TokenService::renew`) as the distinct path for work outliving one hop's token.
 
 Tests:
-- `tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime`
+- `tatarus-token::exchange_rules::a_child_is_capped_at_its_parents_remaining_lifetime_and_tree_end`
+- `tatarus-token::exchange_rules::a_parent_with_less_than_one_second_left_is_refused_without_charging_tree`
 - `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
 
 ### DEL-075: Hop spending follows what the callee is, never how it is reached

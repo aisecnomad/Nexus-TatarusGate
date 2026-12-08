@@ -206,18 +206,21 @@ pub struct FencedTokenDatabase {
 impl FencedTokenDatabase {
     /// Creates a 3-zone PostgreSQL state store and returns the initial [`PrimaryLease`] (`RMP-041`).
     ///
+    /// Zone names are normalized via [`crate::topology::normalize_failure_domain_id`] (trimmed,
+    /// ASCII-lowercased RFC 1123 DNS labels) so case variants of the same zone cannot spoof
+    /// distinct failure domains (`CCA-024`).
+    ///
     /// # Errors
-    /// Returns [`StateStoreError::InsufficientZones`] if fewer than 3 distinct zones are given.
+    /// Returns [`StateStoreError::InsufficientZones`] if fewer than 3 distinct valid zones are given.
     pub fn new(
         zone_names: impl IntoIterator<Item = String>,
         initial_primary_id: impl Into<String>,
     ) -> Result<(Self, PrimaryLease), StateStoreError> {
         let mut zones = BTreeMap::new();
         for z in zone_names {
-            let trimmed = z.trim().to_owned();
-            if !trimmed.is_empty() {
+            if let Some(normalized) = crate::topology::normalize_failure_domain_id(&z) {
                 zones.insert(
-                    trimmed,
+                    normalized,
                     ZoneReplicaState {
                         online: true,
                         ..ZoneReplicaState::default()
@@ -278,11 +281,14 @@ impl FencedTokenDatabase {
     /// # Errors
     /// Returns [`StateStoreError::ZoneUnavailable`] if `zone` is unknown.
     pub fn simulate_zone_loss(&mut self, zone: &str) -> Result<(), StateStoreError> {
-        let Some(replica) = self.zones.get_mut(zone) else {
+        let Some(norm) = crate::topology::normalize_failure_domain_id(zone) else {
+            return Err(StateStoreError::ZoneUnavailable);
+        };
+        let Some(replica) = self.zones.get_mut(&norm) else {
             return Err(StateStoreError::ZoneUnavailable);
         };
         replica.online = false;
-        if self.active_lease.zone == zone {
+        if self.active_lease.zone == norm {
             self.db_state = ClusterDbState::FailoverInProgress;
         }
         Ok(())
@@ -295,14 +301,17 @@ impl FencedTokenDatabase {
     /// Returns [`StateStoreError::ZoneUnavailable`] if `zone` is unknown or no
     /// online replica remains to resynchronize from.
     pub fn recover_zone(&mut self, zone: &str) -> Result<(), StateStoreError> {
-        if !self.zones.contains_key(zone) {
+        let Some(norm) = crate::topology::normalize_failure_domain_id(zone) else {
+            return Err(StateStoreError::ZoneUnavailable);
+        };
+        if !self.zones.contains_key(&norm) {
             return Err(StateStoreError::ZoneUnavailable);
         }
         let source = self
             .authoritative_online_replica()
             .cloned()
             .ok_or(StateStoreError::ZoneUnavailable)?;
-        let Some(target) = self.zones.get_mut(zone) else {
+        let Some(target) = self.zones.get_mut(&norm) else {
             return Err(StateStoreError::ZoneUnavailable);
         };
         if !target.online {
@@ -350,7 +359,10 @@ impl FencedTokenDatabase {
         new_primary_id: impl Into<String>,
         new_zone: &str,
     ) -> Result<PrimaryLease, StateStoreError> {
-        let is_online = self.zones.get(new_zone).is_some_and(|z| z.online);
+        let Some(norm_zone) = crate::topology::normalize_failure_domain_id(new_zone) else {
+            return Err(StateStoreError::ZoneUnavailable);
+        };
+        let is_online = self.zones.get(&norm_zone).is_some_and(|z| z.online);
         if !is_online {
             return Err(StateStoreError::ZoneUnavailable);
         }
@@ -360,7 +372,7 @@ impl FencedTokenDatabase {
         let next_epoch = FencingEpoch(self.active_lease.epoch.0.saturating_add(1));
         let new_lease = PrimaryLease {
             primary_id: new_primary_id.into(),
-            zone: new_zone.to_owned(),
+            zone: norm_zone,
             epoch: next_epoch,
         };
         self.active_lease = new_lease.clone();

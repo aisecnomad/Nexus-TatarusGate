@@ -25,7 +25,7 @@ pub use claims::{
 };
 pub use entry_file::{
     CatalogError, MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc,
-    SignedEntryCatalog, sign_minimal_entry_catalog,
+    PRODUCTION_MIN_REVIEWERS, SignedEntryCatalog, sign_minimal_entry_catalog,
 };
 pub use service::{
     ExchangeCaller, ExchangeRequest, ForwardedProof, HighAssuranceCostSample, MintError,

@@ -882,3 +882,102 @@ fn enforces_hop_budget_failover_quorum_and_strict_preconfigured_bucket_limits() 
         tatarus_state_store::ClusterDbState::FailoverInProgress
     );
 }
+
+#[test]
+fn zone_distinctness_normalizes_case_and_replay_cache_isolates_per_subject_quota() {
+    // 1. `CCA-024`: Case variants and invalid DNS labels do NOT satisfy 3 distinct zones.
+    assert_eq!(
+        FencedTokenDatabase::new(
+            ["A".to_owned(), "a".to_owned(), "A ".to_owned()],
+            "pg-primary",
+        )
+        .unwrap_err(),
+        StateStoreError::InsufficientZones
+    );
+    assert_eq!(
+        FencedTokenDatabase::new(
+            ["az-1".to_owned(), "az-2".to_owned(), "-bad-zone".to_owned(),],
+            "pg-primary",
+        )
+        .unwrap_err(),
+        StateStoreError::InsufficientZones
+    );
+
+    // Case-folded lookup still works seamlessly on valid normalized zones.
+    let (mut db, _) = FencedTokenDatabase::new(
+        ["AZ-1".to_owned(), "az-2".to_owned(), "Az-3".to_owned()],
+        "pg-primary",
+    )
+    .unwrap();
+    db.simulate_zone_loss("az-1").unwrap();
+    assert_eq!(db.online_zone_count(), 2);
+
+    // 2. `CCA-056`: A noisy subject hits its per-subject quota (429) without filling the
+    // global cache or causing 503 for another subject, and O(log n) expiry reclaims slots.
+    let mut cache = VolatileReplayCache::with_quotas(T0, 10, 3);
+    let attacker = Subject::parse("usr_0000000000000bad").unwrap();
+    let victim = Subject::parse("usr_0000000000000001").unwrap();
+
+    for i in 0_u8..3 {
+        cache
+            .check_and_record_for_subject(
+                &attacker,
+                Sha256Digest::from_bytes([0xA0_u8.saturating_add(i); 32]),
+                T0,
+                T0.plus(Duration::from_secs(30)),
+                Duration::from_millis(1),
+                T0,
+            )
+            .unwrap();
+    }
+    let err = cache
+        .check_and_record_for_subject(
+            &attacker,
+            Sha256Digest::from_bytes([0xAF; 32]),
+            T0,
+            T0.plus(Duration::from_secs(30)),
+            Duration::from_millis(1),
+            T0,
+        )
+        .unwrap_err();
+    assert_eq!(err, ReplayCacheError::SubjectQuotaExceeded);
+    assert_eq!(err.http_status(), 429);
+
+    // Victim subject is completely unaffected and admitted cleanly.
+    let victim_digest = Sha256Digest::from_bytes([0xBB; 32]);
+    cache
+        .check_and_record_for_subject(
+            &victim,
+            victim_digest,
+            T0,
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(1),
+            T0,
+        )
+        .unwrap();
+
+    // Once attacker's 30s proofs expire at T0 + 31s, expiry index evicts them while keeping victim's 60s proof!
+    let t_after = T0.plus(Duration::from_secs(31));
+    assert_eq!(
+        cache.check_and_record_for_subject(
+            &victim,
+            victim_digest,
+            T0,
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(1),
+            t_after,
+        ),
+        Err(ReplayCacheError::ReplayDetected)
+    );
+    assert_eq!(cache.len(), 1);
+    cache
+        .check_and_record_for_subject(
+            &attacker,
+            Sha256Digest::from_bytes([0xCC; 32]),
+            t_after,
+            t_after.plus(Duration::from_secs(30)),
+            Duration::from_millis(1),
+            t_after,
+        )
+        .unwrap();
+}

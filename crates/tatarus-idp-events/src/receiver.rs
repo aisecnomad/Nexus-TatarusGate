@@ -214,8 +214,11 @@ impl<R: SubjectResolver, S: RevocationSink, P: ReplayStore> Receiver<R, S, P> {
                     return Delivery::Unavailable(Dependency::SubjectResolver);
                 };
                 if !issuer.speaks_for(identity.issuer()) {
+                    // `CCA-027`: The enrolled SCIM mapping is receiver-side state, not a
+                    // malformed transmitter token; fail retryably (503) so fixing the
+                    // enrollment table allows the transmitter's retry to land the kill.
                     self.refund_write(issuer.issuer(), per_minute);
-                    return Delivery::Rejected(Rejection::SubjectIssuerNotAllowed);
+                    return Delivery::Unavailable(Dependency::SubjectResolver);
                 }
                 mapped = identity;
                 &mapped

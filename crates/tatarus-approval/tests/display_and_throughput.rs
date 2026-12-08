@@ -576,3 +576,242 @@ fn governor_admit_and_void_shed_makes_evicted_ticket_unredeemable_and_rejects_ba
         Err(ApprovalError::Void(VoidReason::CapacityShed))
     ));
 }
+
+#[test]
+fn group_pressure_alerts_attribute_dominant_flooder_not_bystander_cca_034() {
+    let limits = ThroughputLimits {
+        per_tree_pending: 10,
+        per_agent_hour: 20,
+        per_user_hour: 20,
+        per_team_hour: 50,
+        per_group_pending: 3,
+        group_hourly_arrival_band_max: 3,
+        expired_shed_min_resolved: 2,
+        expired_shed_alert_pct: 50,
+        ..ThroughputLimits::default()
+    };
+    let mut gov = ThroughputGovernor::new(limits);
+
+    let flooder = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/flooder").unwrap();
+    let bystander = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/bystander").unwrap();
+    let flooder_user = Subject::User(UserHandle::from_bytes([0xaa; 8]));
+    let bystander_user = Subject::User(UserHandle::from_bytes([0xbb; 8]));
+    let team = Namespace::parse("finance").unwrap();
+    let group = GroupName::parse("finance-approvers").unwrap();
+
+    // Flooder fills the group queue (3/3) and triggers one GroupQueueFull refusal (4 arrivals).
+    for i in 1_u8..=4 {
+        let _ = gov.admit(
+            tatarus_approval::ApprovalRequest {
+                ticket_id: TicketId::from_random([i; 16]),
+                request_key: sha256(&[i]),
+                txn: Txn::from_random([i; 16]),
+                agent: flooder.clone(),
+                sub: flooder_user.clone(),
+                team: team.clone(),
+                group: Some(group.clone()),
+                lane: Lane::Batch,
+            },
+            T0.plus(Duration::from_secs(u64::from(i))),
+        );
+    }
+
+    // Benign bystander sends a single request that hits GroupQueueFull and triggers
+    // ArrivalBandExceeded + ExpiredOrShedShareHigh: alerts MUST name flooder, NOT bystander!
+    let AdmissionOutcome::Refused { alerts, .. } = gov.admit(
+        tatarus_approval::ApprovalRequest {
+            ticket_id: TicketId::from_random([99; 16]),
+            request_key: sha256(b"bystander-req"),
+            txn: Txn::from_random([99; 16]),
+            agent: bystander.clone(),
+            sub: bystander_user,
+            team,
+            group: Some(group),
+            lane: Lane::Batch,
+        },
+        T0.plus(Duration::from_secs(5)),
+    ) else {
+        panic!("expected GroupQueueFull");
+    };
+
+    let arrival_alert = alerts
+        .iter()
+        .find(|a| a.kind == PressureKind::ArrivalBandExceeded)
+        .expect("expected ArrivalBandExceeded alert");
+    assert_eq!(arrival_alert.source_agent, flooder);
+    assert_eq!(arrival_alert.source_sub, flooder_user);
+    assert_ne!(arrival_alert.source_agent, bystander);
+
+    let shed_alert = alerts
+        .iter()
+        .find(|a| a.kind == PressureKind::ExpiredOrShedShareHigh)
+        .expect("expected ExpiredOrShedShareHigh alert");
+    assert_eq!(shed_alert.source_agent, flooder);
+    assert_ne!(shed_alert.source_agent, bystander);
+}
+
+#[test]
+fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_leak_slots_cca_035() {
+    use std::collections::BTreeMap;
+    use tatarus_approval::{
+        ApprovalError, ApprovalRequest, ApproverCount, TicketState, VoidReason,
+    };
+
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let txn = Txn::from_random([0xab; 16]);
+    let agent = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/reconciler").unwrap();
+    let user = Subject::User(world.requester_user.clone());
+    let team = Namespace::parse("finance").unwrap();
+    let group = GroupName::parse("finance-approvers").unwrap();
+
+    let mut gov = ThroughputGovernor::new(ThroughputLimits {
+        per_tree_pending: 4,
+        denials_to_suspend_tree: 3,
+        per_group_pending: 10,
+        ..ThroughputLimits::default()
+    });
+
+    // Register 4 pending tickets on the SAME delegation tree `txn`.
+    let mut tickets: BTreeMap<TicketId, Ticket> = BTreeMap::new();
+    let mut ids = Vec::new();
+    for idx in 1_u8..=4 {
+        let hold = group_hold(
+            "finance::grp",
+            "finance-approvers",
+            "finance-oncall",
+            ApproverCount::One,
+        );
+        let mut spec = world.default_spec(vec![hold]);
+        let tid = TicketId::from_random([idx; 16]);
+        spec.ticket_id = tid.clone();
+        spec.subject.txn = txn.clone();
+        spec.subject.ticket_nonce = [idx; 32];
+        spec.subject.arguments = parse(
+            format!(r#"{{"amount_minor":{}}}"#, 100_000 + u64::from(idx)).as_bytes(),
+            &Limits::DEFAULT,
+        )
+        .unwrap();
+        let req_key = spec.subject.request_key().unwrap();
+        let exp = spec.subject.expires_at;
+        let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+        tickets.insert(tid.clone(), ticket);
+
+        let out = gov.admit_with_expiry(
+            ApprovalRequest {
+                ticket_id: tid.clone(),
+                request_key: req_key,
+                txn: txn.clone(),
+                agent: agent.clone(),
+                sub: user.clone(),
+                team: team.clone(),
+                group: Some(group.clone()),
+                lane: Lane::InteractiveGroup,
+            },
+            exp,
+            T0,
+        );
+        assert!(matches!(out, AdmissionOutcome::Admitted { .. }));
+        ids.push(tid);
+    }
+    assert_eq!(gov.pending_count(), 4);
+
+    // Three denials suspend `txn`; `resolve_and_void_suspended` immediately voids
+    // ticket #4 (still pending on the suspended tree) with `VoidReason::ExplicitlyVoided`!
+    for (i, tid) in ids.iter().enumerate().take(2) {
+        let (_, voided) = gov.resolve_and_void_suspended(
+            tid,
+            ResolutionKind::Denied,
+            &mut tickets,
+            T0.plus(Duration::from_secs(5 + i as u64)),
+        );
+        assert!(voided.is_empty());
+        assert!(!gov.is_tree_suspended(&txn));
+    }
+    let (_, voided) = gov.resolve_and_void_suspended(
+        &ids[2],
+        ResolutionKind::Denied,
+        &mut tickets,
+        T0.plus(Duration::from_secs(10)),
+    );
+    assert!(gov.is_tree_suspended(&txn));
+    assert!(voided.contains(&ids[3]));
+    assert_eq!(gov.pending_count(), 0);
+
+    let survivor = tickets.get_mut(&ids[3]).unwrap();
+    assert_eq!(
+        survivor.state(),
+        &TicketState::Void(VoidReason::ExplicitlyVoided)
+    );
+    assert_eq!(
+        survivor.issue_challenge(T0.plus(Duration::from_secs(12))),
+        Err(ApprovalError::Void(VoidReason::ExplicitlyVoided))
+    );
+
+    // Expired pending entries whose caller never called `resolve()` stop counting
+    // toward `per_tree_pending` and `per_group_pending` once their TTL elapses!
+    let mut gov_ttl = ThroughputGovernor::new(ThroughputLimits {
+        per_tree_pending: 1,
+        per_group_pending: 1,
+        ..ThroughputLimits::default()
+    })
+    .with_pending_ttl(Duration::from_secs(60));
+    let txn_b = Txn::from_random([0xcd; 16]);
+    let first_admit = gov_ttl.admit(
+        ApprovalRequest {
+            ticket_id: TicketId::from_random([0x51; 16]),
+            request_key: sha256(b"stale-req"),
+            txn: txn_b.clone(),
+            agent: agent.clone(),
+            sub: user.clone(),
+            team: team.clone(),
+            group: Some(group.clone()),
+            lane: Lane::Batch,
+        },
+        T0,
+    );
+    assert!(matches!(first_admit, AdmissionOutcome::Admitted { .. }));
+    assert_eq!(gov_ttl.pending_count(), 1);
+
+    // Before TTL: blocked by per_tree_pending = 1.
+    let blocked = gov_ttl.admit(
+        ApprovalRequest {
+            ticket_id: TicketId::from_random([0x52; 16]),
+            request_key: sha256(b"next-req"),
+            txn: txn_b.clone(),
+            agent: agent.clone(),
+            sub: user.clone(),
+            team: team.clone(),
+            group: Some(group.clone()),
+            lane: Lane::Batch,
+        },
+        T0.plus(Duration::from_secs(30)),
+    );
+    assert!(matches!(
+        blocked,
+        AdmissionOutcome::Refused {
+            refusal: ThroughputRefusal::TreePendingCap,
+            ..
+        }
+    ));
+
+    // At T0 + 60s (TTL elapsed, without ever calling `resolve`): stale entry is pruned and new request is admitted!
+    let admitted_after_ttl = gov_ttl.admit(
+        ApprovalRequest {
+            ticket_id: TicketId::from_random([0x53; 16]),
+            request_key: sha256(b"after-ttl-req"),
+            txn: txn_b,
+            agent,
+            sub: user,
+            team,
+            group: Some(group),
+            lane: Lane::Batch,
+        },
+        T0.plus(Duration::from_secs(60)),
+    );
+    assert!(matches!(
+        admitted_after_ttl,
+        AdmissionOutcome::Admitted { .. }
+    ));
+    assert_eq!(gov_ttl.pending_count(), 1);
+}

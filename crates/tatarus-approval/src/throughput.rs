@@ -248,6 +248,14 @@ struct PendingEntry {
     group: Option<GroupName>,
     lane: Lane,
     created_at: UnixMillis,
+    expires_at: UnixMillis,
+}
+
+#[derive(Debug, Clone)]
+struct GroupArrival {
+    at: UnixMillis,
+    agent: SpiffeId,
+    sub: Subject,
 }
 
 #[derive(Debug, Clone)]
@@ -257,9 +265,10 @@ struct DenialMemoryEntry {
 }
 
 /// Deterministic approval throughput, duplicate-suppression, and pressure-alert governor.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ThroughputGovernor {
     limits: ThroughputLimits,
+    default_pending_ttl: Duration,
     pending: BTreeMap<TicketId, PendingEntry>,
     pending_by_request_key: BTreeMap<Sha256Digest, TicketId>,
     recent_denials: BTreeMap<Sha256Digest, DenialMemoryEntry>,
@@ -268,8 +277,14 @@ pub struct ThroughputGovernor {
     agent_arrivals: BTreeMap<SpiffeId, VecDeque<UnixMillis>>,
     user_arrivals: BTreeMap<Subject, VecDeque<UnixMillis>>,
     team_arrivals: BTreeMap<Namespace, VecDeque<UnixMillis>>,
-    group_arrivals_window: BTreeMap<GroupName, VecDeque<UnixMillis>>,
+    group_arrivals_window: BTreeMap<GroupName, VecDeque<GroupArrival>>,
     group_metrics: BTreeMap<GroupName, GroupMetrics>,
+}
+
+impl Default for ThroughputGovernor {
+    fn default() -> Self {
+        Self::new(ThroughputLimits::default())
+    }
 }
 
 impl ThroughputGovernor {
@@ -278,14 +293,44 @@ impl ThroughputGovernor {
     pub fn new(limits: ThroughputLimits) -> Self {
         Self {
             limits,
-            ..Self::default()
+            default_pending_ttl: crate::MAX_ASYNC_TTL,
+            pending: BTreeMap::new(),
+            pending_by_request_key: BTreeMap::new(),
+            recent_denials: BTreeMap::new(),
+            tree_denials: BTreeMap::new(),
+            suspended_trees: BTreeSet::new(),
+            agent_arrivals: BTreeMap::new(),
+            user_arrivals: BTreeMap::new(),
+            team_arrivals: BTreeMap::new(),
+            group_arrivals_window: BTreeMap::new(),
+            group_metrics: BTreeMap::new(),
         }
+    }
+
+    /// Overrides the default TTL applied to pending entries admitted via
+    /// [`Self::admit`] when no explicit per-ticket `expires_at` is supplied (`CCA-035`).
+    ///
+    /// A zero TTL is clamped to 1 second so pending entries are never instantaneously pruned.
+    #[must_use]
+    pub fn with_pending_ttl(mut self, ttl: Duration) -> Self {
+        self.default_pending_ttl = if ttl.is_zero() {
+            Duration::from_secs(1)
+        } else {
+            ttl.min(crate::MAX_ASYNC_TTL)
+        };
+        self
     }
 
     /// Configured limits.
     #[must_use]
     pub const fn limits(&self) -> &ThroughputLimits {
         &self.limits
+    }
+
+    /// Number of currently tracked pending tickets.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
     }
 
     /// Whether `txn` has been suspended after repeated approval denials (`APR-103`).
@@ -310,9 +355,30 @@ impl ThroughputGovernor {
         self.group_metrics.get(group)
     }
 
-    /// Evaluates capacity, duplicate suppression, and priority-lane shedding for `req`.
+    /// Prunes expired pending entries (`now >= entry.expires_at`), releasing
+    /// per-tree and per-group slots even when callers fail to call [`Self::resolve`]
+    /// (`CCA-035`), and returns the expired [`TicketId`]s.
+    pub fn prune_expired(&mut self, now: UnixMillis) -> Vec<TicketId> {
+        self.prune_expired_pending(now)
+    }
+
+    /// Evaluates capacity, duplicate suppression, and priority-lane shedding for `req`,
+    /// binding the pending slot to `now + default_pending_ttl`.
     pub fn admit(&mut self, req: ApprovalRequest, now: UnixMillis) -> AdmissionOutcome {
+        let expires_at = now.plus(self.default_pending_ttl);
+        self.admit_with_expiry(req, expires_at, now)
+    }
+
+    /// Evaluates capacity, duplicate suppression, and priority-lane shedding for `req`,
+    /// binding the pending slot's automatic expiry to `expires_at` (`CCA-035`).
+    pub fn admit_with_expiry(
+        &mut self,
+        req: ApprovalRequest,
+        expires_at: UnixMillis,
+        now: UnixMillis,
+    ) -> AdmissionOutcome {
         self.prune_denials(now);
+        let _ = self.prune_expired_pending(now);
 
         if self.suspended_trees.contains(&req.txn) {
             return AdmissionOutcome::Refused {
@@ -391,8 +457,12 @@ impl ThroughputGovernor {
             let metrics = self.group_metrics.entry(group.clone()).or_default();
             metrics.arrivals = metrics.arrivals.saturating_add(1);
             let grp_window = self.group_arrivals_window.entry(group.clone()).or_default();
-            let _ = window_len(grp_window, now, ONE_HOUR);
-            grp_window.push_back(now);
+            let _ = group_window_len(grp_window, now, ONE_HOUR);
+            grp_window.push_back(GroupArrival {
+                at: now,
+                agent: req.agent.clone(),
+                sub: req.sub.clone(),
+            });
 
             let group_pending_count = self
                 .pending
@@ -447,6 +517,11 @@ impl ThroughputGovernor {
         let group_opt = req.group.clone();
         let source_agent = req.agent.clone();
         let source_sub = req.sub.clone();
+        let effective_expiry = if expires_at > now {
+            expires_at
+        } else {
+            now.plus(Duration::from_secs(1))
+        };
 
         self.pending_by_request_key
             .insert(req.request_key, ticket_id.clone());
@@ -461,6 +536,7 @@ impl ThroughputGovernor {
                 group: req.group,
                 lane: req.lane,
                 created_at: now,
+                expires_at: effective_expiry,
             },
         );
 
@@ -501,16 +577,27 @@ impl ThroughputGovernor {
 
     /// Records completion/expiry of a pending ticket, updating metrics, denial memory,
     /// tree suspension, and returning any triggered [`ApprovalPressureAlert`]s.
+    ///
+    /// When `kind` is [`ResolutionKind::Denied`] and the denial count for the ticket's
+    /// delegation tree reaches `denials_to_suspend_tree`, any other pending entries
+    /// belonging to that suspended tree are immediately removed from the governor's
+    /// pending tables; callers holding live [`crate::Ticket`] instances should prefer
+    /// [`Self::resolve_and_void_suspended`] (or follow up with
+    /// [`Self::void_suspended_tree_tickets`]) so the tickets themselves are voided
+    /// (`CCA-035`).
     pub fn resolve(
         &mut self,
         ticket_id: &TicketId,
         kind: ResolutionKind,
         now: UnixMillis,
     ) -> Vec<ApprovalPressureAlert> {
+        let _ = self.prune_expired_pending(now);
         let Some(entry) = self.pending.remove(ticket_id) else {
             return Vec::new();
         };
-        let _ = self.pending_by_request_key.remove(&entry.request_key);
+        if self.pending_by_request_key.get(&entry.request_key) == Some(ticket_id) {
+            let _ = self.pending_by_request_key.remove(&entry.request_key);
+        }
         let latency_ms = u64::try_from(now.since(entry.created_at).as_millis()).unwrap_or(u64::MAX);
 
         match kind {
@@ -536,7 +623,9 @@ impl ThroughputGovernor {
                 let count = self.tree_denials.entry(entry.txn.clone()).or_insert(0);
                 *count = count.saturating_add(1);
                 if *count >= self.limits.denials_to_suspend_tree {
-                    self.suspended_trees.insert(entry.txn);
+                    let txn = entry.txn;
+                    self.suspended_trees.insert(txn.clone());
+                    let _ = self.drain_pending_for_tree(&txn);
                 }
                 if let Some(group) = &entry.group {
                     let m = self.group_metrics.entry(group.clone()).or_default();
@@ -559,6 +648,93 @@ impl ThroughputGovernor {
         }
     }
 
+    /// Resolves `ticket_id` and, if that resolution triggers tree suspension
+    /// (`APR-103`), immediately voids every remaining non-terminal [`crate::Ticket`]
+    /// belonging to the suspended delegation tree in `tickets` with
+    /// [`crate::VoidReason::ExplicitlyVoided`] (`CCA-035`).
+    ///
+    /// Returns `(alerts, voided_ticket_ids)`.
+    pub fn resolve_and_void_suspended(
+        &mut self,
+        ticket_id: &TicketId,
+        kind: ResolutionKind,
+        tickets: &mut BTreeMap<TicketId, crate::Ticket>,
+        now: UnixMillis,
+    ) -> (Vec<ApprovalPressureAlert>, Vec<TicketId>) {
+        let txn = self
+            .pending
+            .get(ticket_id)
+            .map(|e| e.txn.clone())
+            .or_else(|| tickets.get(ticket_id).map(|t| t.subject().txn.clone()));
+        let alerts = self.resolve(ticket_id, kind, now);
+        let voided = match txn {
+            Some(ref tree) if self.is_tree_suspended(tree) => {
+                self.void_suspended_tree_tickets(tree, tickets)
+            }
+            _ => Vec::new(),
+        };
+        (alerts, voided)
+    }
+
+    /// Voids all remaining non-terminal [`crate::Ticket`] instances in `tickets`
+    /// belonging to a suspended delegation tree `txn` using
+    /// [`crate::VoidReason::ExplicitlyVoided`] and removes any residual governor
+    /// pending entries for `txn` (`CCA-035`).
+    pub fn void_suspended_tree_tickets(
+        &mut self,
+        txn: &Txn,
+        tickets: &mut BTreeMap<TicketId, crate::Ticket>,
+    ) -> Vec<TicketId> {
+        let _ = self.drain_pending_for_tree(txn);
+        let mut voided = Vec::new();
+        for (id, ticket) in tickets.iter_mut() {
+            if &ticket.subject().txn == txn
+                && ticket.void(crate::VoidReason::ExplicitlyVoided).is_ok()
+            {
+                voided.push(id.clone());
+            }
+        }
+        voided
+    }
+
+    fn drain_pending_for_tree(&mut self, txn: &Txn) -> Vec<TicketId> {
+        let doomed: Vec<TicketId> = self
+            .pending
+            .iter()
+            .filter(|(_, e)| &e.txn == txn)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &doomed {
+            if let Some(removed) = self.pending.remove(id)
+                && self.pending_by_request_key.get(&removed.request_key) == Some(id)
+            {
+                let _ = self.pending_by_request_key.remove(&removed.request_key);
+            }
+        }
+        doomed
+    }
+
+    fn prune_expired_pending(&mut self, now: UnixMillis) -> Vec<TicketId> {
+        let expired: Vec<TicketId> = self
+            .pending
+            .iter()
+            .filter(|(_, e)| now >= e.expires_at)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &expired {
+            if let Some(removed) = self.pending.remove(id) {
+                if self.pending_by_request_key.get(&removed.request_key) == Some(id) {
+                    let _ = self.pending_by_request_key.remove(&removed.request_key);
+                }
+                if let Some(group) = &removed.group {
+                    let m = self.group_metrics.entry(group.clone()).or_default();
+                    m.expired_or_shed_count = m.expired_or_shed_count.saturating_add(1);
+                }
+            }
+        }
+        expired
+    }
+
     fn prune_denials(&mut self, now: UnixMillis) {
         let ttl = self.limits.denial_memory;
         self.recent_denials
@@ -574,17 +750,29 @@ impl ThroughputGovernor {
     ) -> Vec<ApprovalPressureAlert> {
         let mut alerts = Vec::new();
 
+        // Compute the top arrival source from the group's sliding 1-hour arrival
+        // window so group-wide alerts (`ArrivalBandExceeded`, `ExpiredOrShedShareHigh`)
+        // attribute pressure to the dominant arrival source rather than a bystander
+        // whose request happened to trigger the check (`CCA-034`).
+        let (arrivals_in_hour, top_window_source) = match self.group_arrivals_window.get_mut(group)
+        {
+            Some(q) => {
+                let len = group_window_len(q, now, ONE_HOUR);
+                let top = top_arrival_source(q);
+                (len, top)
+            }
+            None => (0, None),
+        };
+        let (attributed_agent, attributed_sub) =
+            top_window_source.unwrap_or_else(|| (fallback_agent.clone(), fallback_sub.clone()));
+
         // 1. Hourly arrival band check (`APR-119`).
-        let arrivals_in_hour = self
-            .group_arrivals_window
-            .get_mut(group)
-            .map_or(0, |q| window_len(q, now, ONE_HOUR));
         if arrivals_in_hour > self.limits.group_hourly_arrival_band_max {
             alerts.push(ApprovalPressureAlert {
                 group: group.clone(),
                 kind: PressureKind::ArrivalBandExceeded,
-                source_agent: fallback_agent.clone(),
-                source_sub: fallback_sub.clone(),
+                source_agent: attributed_agent.clone(),
+                source_sub: attributed_sub.clone(),
             });
         }
 
@@ -598,8 +786,8 @@ impl ThroughputGovernor {
                 alerts.push(ApprovalPressureAlert {
                     group: group.clone(),
                     kind: PressureKind::ExpiredOrShedShareHigh,
-                    source_agent: fallback_agent.clone(),
-                    source_sub: fallback_sub.clone(),
+                    source_agent: attributed_agent,
+                    source_sub: attributed_sub,
                 });
             }
         }
@@ -630,6 +818,33 @@ impl ThroughputGovernor {
 
         alerts
     }
+}
+
+fn top_arrival_source(queue: &VecDeque<GroupArrival>) -> Option<(SpiffeId, Subject)> {
+    let mut counts: BTreeMap<&SpiffeId, (usize, &Subject)> = BTreeMap::new();
+    for arrival in queue {
+        let slot = counts.entry(&arrival.agent).or_insert((0, &arrival.sub));
+        slot.0 = slot.0.saturating_add(1);
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, (cnt, _))| *cnt)
+        .map(|(agent, (_, sub))| (agent.clone(), sub.clone()))
+}
+
+fn group_window_len(
+    queue: &mut VecDeque<GroupArrival>,
+    now: UnixMillis,
+    window: Duration,
+) -> usize {
+    while let Some(front) = queue.front() {
+        if now >= front.at && now.since(front.at) >= window {
+            let _ = queue.pop_front();
+        } else {
+            break;
+        }
+    }
+    queue.len()
 }
 
 fn window_len(queue: &mut VecDeque<UnixMillis>, now: UnixMillis, window: Duration) -> usize {

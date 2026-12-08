@@ -384,7 +384,7 @@ fn unmapped_and_out_of_scope_scim_resources_make_no_write() {
         ),
         (
             "/Users/misconfigured",
-            Delivery::Rejected(Rejection::SubjectIssuerNotAllowed),
+            Delivery::Unavailable(Dependency::SubjectResolver),
         ),
         (
             "https://example.invalid/Users/42",
@@ -494,4 +494,31 @@ fn an_explicit_generic_event_keeps_its_registered_issuer_subject_profile() {
         h.sink.writes()[0].user,
         handle_of(ENTRA_TENANT, ENTRA, "person")
     );
+}
+
+#[test]
+fn zero_negative_and_ancient_caep_event_timestamps_are_rejected() {
+    // Covers `CCA-029`: zero, negative, or far-past `event_timestamp` values must
+    // be rejected as `MalformedClaims` instead of writing a narrowed revocation cutoff.
+    use tatarus_idp_events::Rejection;
+    let h = Harness::new();
+    let key = &keys().okta_current;
+    for (idx, bad_ts) in [0_i64, -5_i64, NOW_SECS - 7 * 86_400]
+        .into_iter()
+        .enumerate()
+    {
+        let mut c = claims(
+            OKTA,
+            CAEP_SESSION_REVOKED,
+            iss_sub(OKTA_USERS, "u-ts-check"),
+            &format!("bad-ts-{idx}"),
+        );
+        c["events"][CAEP_SESSION_REVOKED]["event_timestamp"] = json!(bad_ts);
+        assert_eq!(
+            h.receive(&sign(key, &header(key), &c)),
+            Delivery::Rejected(Rejection::MalformedClaims),
+            "event_timestamp={bad_ts} must be rejected"
+        );
+    }
+    assert!(h.sink.writes().is_empty());
 }

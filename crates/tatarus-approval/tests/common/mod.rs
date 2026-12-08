@@ -55,6 +55,10 @@ pub(crate) struct TestWorld {
     pub(crate) alice_user: UserHandle,
     pub(crate) bob_user: UserHandle,
     pub(crate) linked_user_handle: UserHandle,
+    base_file: RegistryFile,
+    roots: TrustRoots,
+    rev_a_key: SigningKey,
+    rev_b_key: SigningKey,
     _dir: TempDir,
 }
 
@@ -242,7 +246,7 @@ impl TestWorld {
         };
         let carol_entry = ApproverEntry {
             person: PersonId::parse("person:carol").unwrap(),
-            user: None,
+            user: Some(UserHandle::from_bytes([0x44; 8])),
             credentials: vec![cred(0x05, &keys.carol)],
             revoked: false,
         };
@@ -359,8 +363,24 @@ impl TestWorld {
             alice_user,
             bob_user,
             linked_user_handle,
+            base_file: file,
+            roots,
+            rev_a_key,
+            rev_b_key,
             _dir: dir,
         }
+    }
+
+    pub(crate) fn rebuild_registry(&self, mutate: impl FnOnce(&mut RegistryFile)) -> Registry {
+        let mut file = self.base_file.clone();
+        file.version = file.version.saturating_add(1);
+        mutate(&mut file);
+        let signers: [&dyn Signer; 2] = [&self.rev_a_key, &self.rev_b_key];
+        let envelope = sign_registry(&file, &signers).unwrap();
+        let env_bytes = canonical_bytes_of(&envelope).unwrap();
+        let dir = TempDir::new().unwrap();
+        let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
+        Registry::load(&env_bytes, &self.roots, &guard, T0).unwrap()
     }
 
     pub(crate) fn sample_subject(

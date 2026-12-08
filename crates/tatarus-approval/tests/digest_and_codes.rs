@@ -34,6 +34,93 @@ fn canonical_digest_h_matches_independent_rfc8785_sha256() {
 }
 
 #[test]
+fn approval_digest_h_matches_shared_cross_language_known_answer_vectors() {
+    use tatarus_approval::ApprovalSubject;
+    use tatarus_canon::to_canonical_string;
+    use tatarus_core::Sha256Digest;
+
+    let raw = include_str!("fixtures/approval_digest_v1.json");
+    let doc: serde_json::Value = serde_json::from_str(raw).expect("valid fixture json");
+    let vectors = doc["vectors"].as_array().expect("vectors array");
+    assert_eq!(vectors.len(), 2);
+
+    let mut seen_digests = Vec::new();
+    for vec in vectors {
+        let id = vec["id"].as_str().unwrap();
+        let subj = &vec["subject"];
+        let expected_canonical = vec["canonical_json"].as_str().unwrap();
+        let expected_h = vec["expected_h"].as_str().unwrap();
+
+        let args_json = serde_json::to_vec(&subj["arguments"]).unwrap();
+        let arguments = parse(&args_json, &Limits::DEFAULT).unwrap();
+
+        let nonce_hex = subj["ticket_nonce"].as_str().unwrap();
+        assert_eq!(nonce_hex.len(), 64);
+        let mut ticket_nonce = [0_u8; 32];
+        for (i, slot) in ticket_nonce.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&nonce_hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+
+        let preview = match subj["preview"]["mode"].as_str().unwrap() {
+            "digest" => PreviewBinding::Digest {
+                digest: Sha256Digest::from_prefixed(subj["preview"]["digest"].as_str().unwrap())
+                    .unwrap(),
+                enforced_at_commit: subj["preview"]["enforced_at_commit"].as_bool().unwrap(),
+            },
+            "not_supported" => PreviewBinding::NotSupported,
+            "not_required" => PreviewBinding::NotRequired,
+            other => panic!("unexpected preview mode {other}"),
+        };
+
+        let subject = ApprovalSubject {
+            backend: BackendName::parse(subj["backend"].as_str().unwrap()).unwrap(),
+            tool: ToolName::parse(subj["tool"].as_str().unwrap()).unwrap(),
+            tool_pin: Sha256Digest::from_prefixed(subj["tool_pin"].as_str().unwrap()).unwrap(),
+            arguments,
+            idempotency_key: subj["idempotency_key"].as_str().map(str::to_owned),
+            target: ResourceUri::parse(subj["target"].as_str().unwrap()).unwrap(),
+            sub: Subject::parse(subj["sub"].as_str().unwrap()).unwrap(),
+            actor_chain: subj["actor_chain"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| SpiffeId::parse(v.as_str().unwrap()).unwrap())
+                .collect(),
+            txn: Txn::parse(subj["txn"].as_str().unwrap()).unwrap(),
+            policy_version: subj["policy_version"].as_str().unwrap().to_owned(),
+            holding_rules: subj["holding_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| RuleId::parse(v.as_str().unwrap()).unwrap())
+                .collect(),
+            ticket_nonce,
+            expires_at: UnixMillis(subj["expires_at_ms"].as_i64().unwrap()),
+            preview,
+        };
+
+        let canonical_str = to_canonical_string(&subject.to_value().unwrap());
+        assert_eq!(
+            canonical_str, expected_canonical,
+            "canonical mismatch for {id}"
+        );
+        let digest = subject.digest().unwrap().to_prefixed();
+        assert_eq!(digest, expected_h, "digest H mismatch for {id}");
+        seen_digests.push(digest);
+    }
+
+    // Hardcoded known-answer literals so a schema rename cannot silently move both sides.
+    assert_eq!(
+        seen_digests[0],
+        "sha256:37287eb5d0fb42e9cae53e2aaf0bc620ce4632db7263b45e0cbff29ab42d61e4"
+    );
+    assert_eq!(
+        seen_digests[1],
+        "sha256:0971392da5c8993de531442b59930ef154780d2c453a3dddfbac15b101896c43"
+    );
+}
+
+#[test]
 fn changing_any_single_field_of_subject_changes_h() {
     let world = TestWorld::new();
     let base = world.sample_subject(&["finance::wire_hold"], UnixMillis(1_800_000_900_000));

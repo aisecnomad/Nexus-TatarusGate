@@ -203,23 +203,71 @@ pub struct GlobalRevocationTier {
     next_sequence: u64,
 }
 
+/// Normalizes and validates a global region identifier (`CCA-024`):
+/// trims ASCII whitespace, folds to ASCII lowercase, and requires a valid
+/// RFC 1123 DNS label (`1..=63` bytes of `[a-z0-9-]`, no leading or trailing `-`).
+#[must_use]
+pub fn normalize_region_id(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 63 {
+        return None;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Freshness state of a cluster's global revocation replica (`CC-SWARM-014`, `INV-04`),
+/// matching Phase 0 freshness-ladder thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterFreshness {
+    /// Verified quorum sync within the last 15 seconds.
+    Fresh,
+    /// Verified quorum sync aged `> 15 s` and `<= 60 s`: high-impact calls refused.
+    Restricted,
+    /// Verified quorum sync aged `> 60 s` and `<= 300 s`: requires declared partition mode for low-impact calls.
+    Contained,
+    /// Never synced with quorum, clock rolled back, or aged `> 300 s`: fails closed unless low-impact in declared partition mode.
+    Unverified,
+}
+
+/// Structured fail-closed result of [`ClusterRevocationNode::check_revocation`] (`CC-SWARM-014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevocationCheckOutcome {
+    /// Whether `target` is explicitly present in the local/synced revocation set.
+    pub listed: bool,
+    /// Current freshness of the cluster's global revocation view at evaluation time.
+    pub freshness: ClusterFreshness,
+    /// Final fail-closed decision (`false` if listed, or if stale/unverified without valid degraded permit).
+    pub allowed: bool,
+    /// `true` when a low-impact call was admitted solely under an active two-person partition-mode declaration (`OBS-161`).
+    pub degraded_partition_permit: bool,
+}
+
 impl GlobalRevocationTier {
     /// Creates a global revocation tier spanning at least [`MIN_GLOBAL_REGIONS`] (3)
-    /// distinct regions (`DEP-206`).
+    /// distinct normalized regions (`DEP-206`, `CCA-024`).
     ///
     /// # Errors
     /// Returns [`GlobalTierError::InsufficientRegions`] if fewer than 3 distinct
-    /// non-empty region identifiers are supplied.
+    /// valid region identifiers are supplied.
     pub fn new(
         region_ids: impl IntoIterator<Item = String>,
         trusted_key: PublicKey,
     ) -> Result<Self, GlobalTierError> {
         let mut regions = BTreeMap::new();
         for rid in region_ids {
-            let trimmed = rid.trim().to_owned();
-            if !trimmed.is_empty() {
+            if let Some(normalized) = normalize_region_id(&rid) {
                 regions.insert(
-                    trimmed,
+                    normalized,
                     RegionReplica {
                         health: RegionHealth::Healthy,
                         entries: BTreeMap::new(),
@@ -266,9 +314,12 @@ impl GlobalRevocationTier {
     /// local replica while leaving all surviving regions intact with zero restore delay.
     ///
     /// # Errors
-    /// Returns [`GlobalTierError::UnknownRegion`] if `region_id` is not registered.
+    /// Returns [`GlobalTierError::UnknownRegion`] if `region_id` is invalid or not registered.
     pub fn simulate_region_loss(&mut self, region_id: &str) -> Result<(), GlobalTierError> {
-        let Some(replica) = self.regions.get_mut(region_id) else {
+        let Some(norm) = normalize_region_id(region_id) else {
+            return Err(GlobalTierError::UnknownRegion);
+        };
+        let Some(replica) = self.regions.get_mut(&norm) else {
             return Err(GlobalTierError::UnknownRegion);
         };
         replica.health = RegionHealth::Lost;
@@ -313,9 +364,23 @@ impl GlobalRevocationTier {
     /// # Errors
     /// Returns [`GlobalTierError::QuorumUnavailable`] if zero healthy regions remain.
     pub fn authoritative_entries(&self) -> Result<Vec<SignedGlobalRevocation>, GlobalTierError> {
-        if self.healthy_region_count() == 0 {
+        Ok(self.authoritative_entries_with_head()?.0)
+    }
+
+    /// Reads the authoritative union of verified entries along with the highest observed
+    /// sequence and whether a read quorum (`healthy_region_count() >= quorum_size()`)
+    /// corroborated the head (`CC-SWARM-014`).
+    ///
+    /// # Errors
+    /// Returns [`GlobalTierError::QuorumUnavailable`] if zero healthy regions remain.
+    pub fn authoritative_entries_with_head(
+        &self,
+    ) -> Result<(Vec<SignedGlobalRevocation>, u64, bool), GlobalTierError> {
+        let healthy = self.healthy_region_count();
+        if healthy == 0 {
             return Err(GlobalTierError::QuorumUnavailable);
         }
+        let has_quorum = healthy >= self.quorum_size();
         let mut merged = BTreeMap::new();
         for replica in self.regions.values() {
             if replica.health == RegionHealth::Healthy {
@@ -326,33 +391,43 @@ impl GlobalRevocationTier {
                 }
             }
         }
-        Ok(merged.into_values().collect())
+        let head_seq = merged.keys().next_back().copied().unwrap_or(0);
+        Ok((merged.into_values().collect(), head_seq, has_quorum))
     }
 }
 
 /// Per-cluster revocation view participating in the global tier (`RMP-059`,
-/// `DEP-233`, `DEP-234`, `DEP-268`, `OPS-026`).
+/// `DEP-233`, `DEP-234`, `DEP-268`, `OPS-026`, `CC-SWARM-014`, `CCA-052`).
 #[derive(Debug)]
 pub struct ClusterRevocationNode {
     cluster_id: String,
     connected_to_global: bool,
     local_revocations: BTreeSet<RevocationTarget>,
+    globally_synced_targets: BTreeSet<RevocationTarget>,
     applied_sequences: BTreeMap<u64, UnixMillis>,
     pending_outbox: VecDeque<(RevocationTarget, UnixMillis)>,
     outbox_dropped_count: u64,
+    needs_full_reconcile: bool,
+    last_successful_sync: Option<UnixMillis>,
+    last_synced_sequence: u64,
 }
 
 impl ClusterRevocationNode {
-    /// Creates a new cluster revocation node connected to the global tier.
+    /// Creates a new cluster revocation node starting in [`ClusterFreshness::Unverified`]
+    /// until its first verified quorum sync (`CC-SWARM-014`).
     #[must_use]
     pub fn new(cluster_id: impl Into<String>) -> Self {
         Self {
             cluster_id: cluster_id.into(),
             connected_to_global: true,
             local_revocations: BTreeSet::new(),
+            globally_synced_targets: BTreeSet::new(),
             applied_sequences: BTreeMap::new(),
             pending_outbox: VecDeque::new(),
             outbox_dropped_count: 0,
+            needs_full_reconcile: false,
+            last_successful_sync: None,
+            last_synced_sequence: 0,
         }
     }
 
@@ -363,6 +438,9 @@ impl ClusterRevocationNode {
     }
 
     /// Simulates cutting or restoring this cluster's link to the global tier (`RMP-059`).
+    ///
+    /// Restoring connectivity alone never restores freshness: only a verified quorum
+    /// [`Self::sync_from_global`] advances `last_successful_sync` (`CC-SWARM-014`).
     pub fn set_global_connectivity(&mut self, connected: bool) {
         self.connected_to_global = connected;
     }
@@ -373,18 +451,56 @@ impl ClusterRevocationNode {
         self.connected_to_global
     }
 
+    /// Timestamp of the last verified quorum sync from the global tier (`CC-SWARM-014`).
+    #[must_use]
+    pub const fn last_successful_sync(&self) -> Option<UnixMillis> {
+        self.last_successful_sync
+    }
+
+    /// Highest global sequence verified during a quorum sync.
+    #[must_use]
+    pub const fn last_synced_sequence(&self) -> u64 {
+        self.last_synced_sequence
+    }
+
+    /// Evaluates the cluster's revocation freshness ladder at `now` (`CC-SWARM-014`, `INV-04`).
+    #[must_use]
+    pub fn freshness_at(&self, now: UnixMillis) -> ClusterFreshness {
+        let Some(last_sync) = self.last_successful_sync else {
+            return ClusterFreshness::Unverified;
+        };
+        if now.0 < last_sync.0 {
+            return ClusterFreshness::Unverified;
+        }
+        let age = now.since(last_sync);
+        if age <= Duration::from_secs(15) {
+            ClusterFreshness::Fresh
+        } else if age <= Duration::from_secs(60) {
+            ClusterFreshness::Restricted
+        } else if age <= Duration::from_secs(300) {
+            ClusterFreshness::Contained
+        } else {
+            ClusterFreshness::Unverified
+        }
+    }
+
     /// Number of offline-issued revocations currently waiting in the local outbox (`AG-AUD-036`).
     #[must_use]
     pub fn pending_outbox_len(&self) -> usize {
         self.pending_outbox.len()
     }
 
-    /// Cumulative count of offline-issued revocations enforced locally that could
-    /// NOT be queued for automatic global reconciliation because `pending_outbox`
-    /// was saturated (`AG-AUD-036`).
+    /// Cumulative count of offline-issued revocations enforced locally that overflowed the
+    /// bounded `pending_outbox` and will be pushed via full local-set reconciliation (`CCA-052`).
     #[must_use]
     pub const fn outbox_dropped_count(&self) -> u64 {
         self.outbox_dropped_count
+    }
+
+    /// Whether outbox saturation flagged a full local-vs-global reconciliation sweep on reconnect (`CCA-052`).
+    #[must_use]
+    pub const fn needs_full_reconcile(&self) -> bool {
+        self.needs_full_reconcile
     }
 
     fn enqueue_outbox(
@@ -397,6 +513,7 @@ impl ClusterRevocationNode {
         }
         if self.pending_outbox.len() >= MAX_PENDING_OUTBOX {
             self.outbox_dropped_count = self.outbox_dropped_count.saturating_add(1);
+            self.needs_full_reconcile = true;
             return Err(GlobalTierError::OutboxFull);
         }
         self.pending_outbox.push_back((target, issued_at));
@@ -405,11 +522,12 @@ impl ClusterRevocationNode {
 
     /// Fallible kill dispatch that enforces locally immediately and returns
     /// [`GlobalTierError::OutboxFull`] if disconnected/quorum-lost and the bounded local
-    /// outbox is already saturated (`AG-AUD-036`).
+    /// outbox is already saturated (`AG-AUD-036`, `CCA-052`).
     ///
     /// # Errors
     /// Returns [`GlobalTierError::OutboxFull`] when global propagation fails and `pending_outbox`
-    /// is at [`MAX_PENDING_OUTBOX`].
+    /// is at [`MAX_PENDING_OUTBOX`] (flagging `needs_full_reconcile` so [`Self::reconcile_with_global`]
+    /// still pushes every unsynced local revocation on reconnect).
     pub fn try_issue_kill(
         &mut self,
         tier: &mut GlobalRevocationTier,
@@ -424,6 +542,7 @@ impl ClusterRevocationNode {
             match tier.commit_global_kill(signer, &self.cluster_id, target.clone(), issued_at) {
                 Ok((entry, committed_regions)) => {
                     self.applied_sequences.insert(entry.sequence, issued_at);
+                    self.globally_synced_targets.insert(target.clone());
                     KillPropagationStatus::GlobalCommitted {
                         sequence: entry.sequence,
                         committed_regions,
@@ -451,8 +570,7 @@ impl ClusterRevocationNode {
     /// (`DEP-233`), flagging [`KillPropagationStatus::LocalOnlyNotYetGlobal`] when
     /// queued into the bounded local outbox (`DEP-234`), or explicitly returning
     /// [`KillPropagationStatus::LocalOnlyOutboxFull`] if the outbox is saturated
-    /// so operators are never misled that an unqueued kill will auto-reconcile
-    /// (`AG-AUD-036`).
+    /// (while flagging full reconciliation on reconnect, `AG-AUD-036`, `CCA-052`).
     pub fn issue_kill(
         &mut self,
         tier: &mut GlobalRevocationTier,
@@ -477,12 +595,13 @@ impl ClusterRevocationNode {
         }
     }
 
-    /// Reconciles buffered local-only revocations to the global tier once connectivity and quorum
-    /// return, then synchronizes remaining authoritative global entries (`AG-AUD-036`).
+    /// Reconciles buffered local-only revocations (plus any overflowed local revocations if
+    /// `OutboxFull` occurred during a partition, `CCA-052`) to the global tier once connectivity
+    /// and quorum return, then synchronizes remaining authoritative global entries (`AG-AUD-036`).
     ///
     /// # Errors
     /// Returns [`GlobalTierError`] if disconnected or if global commit fails (leaving unpushed
-    /// entries in the outbox).
+    /// entries pending).
     pub fn reconcile_with_global(
         &mut self,
         tier: &mut GlobalRevocationTier,
@@ -495,17 +614,35 @@ impl ClusterRevocationNode {
         let mut pushed = 0_usize;
         while let Some((target, issued_at)) = self.pending_outbox.front().cloned() {
             let (entry, _) =
-                tier.commit_global_kill(signer, &self.cluster_id, target, issued_at)?;
+                tier.commit_global_kill(signer, &self.cluster_id, target.clone(), issued_at)?;
             self.applied_sequences.insert(entry.sequence, now);
+            self.globally_synced_targets.insert(target);
             let _ = self.pending_outbox.pop_front();
             pushed = pushed.saturating_add(1);
+        }
+        // `CCA-052`: Push any local revocations that overflowed the bounded outbox.
+        if self.needs_full_reconcile {
+            let unsynced: Vec<RevocationTarget> = self
+                .local_revocations
+                .difference(&self.globally_synced_targets)
+                .cloned()
+                .collect();
+            for target in unsynced {
+                let (entry, _) =
+                    tier.commit_global_kill(signer, &self.cluster_id, target.clone(), now)?;
+                self.applied_sequences.insert(entry.sequence, now);
+                self.globally_synced_targets.insert(target);
+                pushed = pushed.saturating_add(1);
+            }
+            self.needs_full_reconcile = false;
         }
         let synced = self.sync_from_global(tier, now)?;
         Ok(pushed.saturating_add(synced))
     }
 
     /// Synchronizes all authoritative global revocations into this cluster (`DEP-268`, `RMP-065`),
-    /// returning the count of newly applied entries.
+    /// advancing [`Self::last_successful_sync`] ONLY when the global tier holds a read quorum
+    /// (`CC-SWARM-014`).
     ///
     /// # Errors
     /// Returns [`GlobalTierError::QuorumUnavailable`] if this cluster is partitioned
@@ -518,9 +655,10 @@ impl ClusterRevocationNode {
         if !self.connected_to_global {
             return Err(GlobalTierError::QuorumUnavailable);
         }
-        let entries = tier.authoritative_entries()?;
+        let (entries, head_seq, has_quorum) = tier.authoritative_entries_with_head()?;
         let mut newly_applied = 0_usize;
         for entry in entries {
+            self.globally_synced_targets.insert(entry.target.clone());
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 self.applied_sequences.entry(entry.sequence)
             {
@@ -528,6 +666,11 @@ impl ClusterRevocationNode {
                 self.local_revocations.insert(entry.target);
                 newly_applied = newly_applied.saturating_add(1);
             }
+        }
+        if has_quorum {
+            self.last_successful_sync =
+                Some(self.last_successful_sync.map_or(now, |prev| prev.max(now)));
+            self.last_synced_sequence = self.last_synced_sequence.max(head_seq);
         }
         Ok(newly_applied)
     }
@@ -538,9 +681,66 @@ impl ClusterRevocationNode {
         self.applied_sequences.get(&sequence).copied()
     }
 
-    /// Checks whether `target` is revoked (`OPS-026`).
+    /// Fail-closed enforcement check combining local/synced revocations, global freshness
+    /// ladder, and two-person partition-mode gating (`CC-SWARM-014`, `INV-04`, `OBS-161`).
     ///
-    /// A break-glass bypass NEVER lifts or suspends a revocation entry!
+    /// - Listed targets are ALWAYS denied (`allowed: false`), even under break-glass or partition mode.
+    /// - High-impact calls require [`ClusterFreshness::Fresh`].
+    /// - Low-impact calls in [`ClusterFreshness::Contained`] or [`ClusterFreshness::Unverified`]
+    ///   are admitted ONLY while `partition_controller` reports an active two-person partition-mode
+    ///   declaration for this cluster (`degraded_partition_permit: true`).
+    #[must_use]
+    pub fn check_revocation(
+        &self,
+        target: &RevocationTarget,
+        is_high_impact: bool,
+        break_glass_bypass: bool,
+        now: UnixMillis,
+        partition_controller: Option<&crate::partition::PartitionModeController>,
+    ) -> RevocationCheckOutcome {
+        let _bypass_cannot_lift_revocation = break_glass_bypass;
+        let freshness = self.freshness_at(now);
+        let listed = self.local_revocations.contains(target);
+        if listed {
+            return RevocationCheckOutcome {
+                listed: true,
+                freshness,
+                allowed: false,
+                degraded_partition_permit: false,
+            };
+        }
+        match freshness {
+            ClusterFreshness::Fresh => RevocationCheckOutcome {
+                listed: false,
+                freshness,
+                allowed: true,
+                degraded_partition_permit: false,
+            },
+            ClusterFreshness::Restricted => RevocationCheckOutcome {
+                listed: false,
+                freshness,
+                allowed: !is_high_impact,
+                degraded_partition_permit: false,
+            },
+            ClusterFreshness::Contained | ClusterFreshness::Unverified => {
+                let in_partition = !is_high_impact
+                    && partition_controller
+                        .is_some_and(|ctrl| ctrl.is_in_partition_mode(&self.cluster_id, now));
+                RevocationCheckOutcome {
+                    listed: false,
+                    freshness,
+                    allowed: in_partition,
+                    degraded_partition_permit: in_partition,
+                }
+            }
+        }
+    }
+
+    /// Checks whether `target` is explicitly listed in the local revocation set (`OPS-026`).
+    ///
+    /// A break-glass bypass NEVER lifts or suspends a revocation entry.
+    /// Enforcement points MUST use [`Self::check_revocation`] to enforce freshness and
+    /// partition-mode fail-closed semantics (`CC-SWARM-014`).
     #[must_use]
     pub fn is_revoked(&self, target: &RevocationTarget, break_glass_bypass: bool) -> bool {
         let _bypass_cannot_lift_revocation = break_glass_bypass;

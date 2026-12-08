@@ -149,6 +149,10 @@ pub enum ApprovalError {
     /// The same person already recorded an approval for this holding rule.
     #[error("approver has already signed for this holding rule")]
     DuplicateApproverForRule,
+    /// The same person already recorded an approval for another holding rule on
+    /// this ticket while `distinct_approvers_across_rules` is enforced (`CCA-033`).
+    #[error("approver has already signed another holding rule on this ticket")]
+    DuplicateApproverAcrossRules,
     /// Entry mode is required, and the typed code is missing or wrong, or no key was supplied.
     #[error("entry confirmation code is missing or invalid")]
     EntryCodeInvalid,
@@ -177,7 +181,8 @@ impl ApprovalError {
             | Self::UnknownActorInChain
             | Self::UnknownHoldingRule
             | Self::NotEligible(_)
-            | Self::DuplicateApproverForRule => Reason::PolicyError,
+            | Self::DuplicateApproverForRule
+            | Self::DuplicateApproverAcrossRules => Reason::PolicyError,
             Self::Crypto => Reason::DependencyUnavailable,
         }
     }

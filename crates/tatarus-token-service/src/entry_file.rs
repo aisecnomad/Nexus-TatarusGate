@@ -26,6 +26,10 @@ use tatarus_trust::{
 /// Schema identifier for the Phase 1 minimal signed entry file (`RMP-043`).
 pub const MINIMAL_ENTRY_SCHEMA: &str = "tatarusgate/minimal-entry-catalog/v1";
 
+/// Production minimum number of distinct `Role::RegistryReviewer` signatures required
+/// to admit a signed entry catalog (`DEL-084`, `RMP-043`, `CCA-026`).
+pub const PRODUCTION_MIN_REVIEWERS: usize = 2;
+
 /// Agent entry in the Phase 1 minimal signed entry file (`RMP-028`, `RMP-031`, `RMP-043`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,6 +130,18 @@ pub enum CatalogError {
     /// Duplicate canonical [`ResourceUri`] audience.
     #[error("duplicate resource URI `{0}`")]
     DuplicateResourceUri(ResourceUri),
+    /// An agent or backend declares a `namespace` that disagrees with its workload SPIFFE ID (`CC-SWARM-029`).
+    #[error(
+        "entry `{entry}` declares namespace `{declared}` which disagrees with SPIFFE ID `{spiffe_id}`"
+    )]
+    NamespaceMismatch {
+        /// Logical entry name.
+        entry: BackendName,
+        /// Declared catalog namespace.
+        declared: Namespace,
+        /// Workload SPIFFE ID whose path namespace disagreed or was absent.
+        spiffe_id: SpiffeId,
+    },
     /// An agent grant names an unknown backend or a scope that backend does not support.
     #[error("agent `{agent}` grant to `{backend}` references unknown backend or unsupported scope")]
     InvalidGrantTarget {
@@ -154,6 +170,7 @@ pub struct SignedEntryCatalog {
     version: u64,
     trust_domain: TrustDomain,
     digest: Sha256Digest,
+    verified_signers: usize,
     edge_initiators: BTreeSet<SpiffeId>,
     forwarding_gateways: BTreeSet<SpiffeId>,
     agents_by_spiffe: BTreeMap<SpiffeId, MinimalAgentEntry>,
@@ -165,13 +182,14 @@ pub struct SignedEntryCatalog {
 impl SignedEntryCatalog {
     /// Verifies and loads a signed entry catalog from raw DSSE envelope bytes (`RMP-043`).
     ///
-    /// Requires `min_reviewers` (`>= 1`; Phase 1 stand-in supports 1 or 2 `Role::RegistryReviewer`
-    /// signers, defaulting to `1` minimum and supporting `2` per `DEL-084`). Any byte alteration
-    /// in the envelope or payload is refused.
+    /// Enforces at least `min_reviewers.max(PRODUCTION_MIN_REVIEWERS)` (`>= 2`, `DEL-084`,
+    /// `CCA-026`) distinct `Role::RegistryReviewer` signatures. Any byte alteration in the
+    /// envelope or payload is refused.
     ///
     /// # Errors
-    /// Returns [`CatalogError`] on tampered bytes, bad signatures, trust-domain mismatch,
-    /// duplicate `SpiffeId` (`RMP-028`), duplicate `ResourceUri`, or invalid grants.
+    /// Returns [`CatalogError`] on tampered bytes, bad signatures, insufficient reviewers,
+    /// trust-domain mismatch, SPIFFE namespace mismatch (`CC-SWARM-029`), duplicate `SpiffeId`
+    /// (`RMP-028`, `CCA-026`), duplicate `ResourceUri`, or invalid grants.
     pub fn load_from_bytes(
         envelope_bytes: &[u8],
         roots: &TrustRoots,
@@ -193,6 +211,9 @@ impl SignedEntryCatalog {
 
     /// Verifies and loads a [`SignedEntryCatalog`] from a parsed DSSE [`Envelope`].
     ///
+    /// Always enforces at least [`PRODUCTION_MIN_REVIEWERS`] (`2`) distinct
+    /// `Role::RegistryReviewer` signatures (`CCA-026`).
+    ///
     /// # Errors
     /// Returns [`CatalogError`] if signature verification or structural validation fails.
     pub fn load_envelope(
@@ -201,8 +222,8 @@ impl SignedEntryCatalog {
         min_reviewers: usize,
         as_of: UnixMillis,
     ) -> Result<Self, CatalogError> {
-        let required = min_reviewers.max(1);
-        let (doc, _verified_stmt) = verify_and_parse::<MinimalEntryCatalogDoc>(
+        let required = min_reviewers.max(PRODUCTION_MIN_REVIEWERS);
+        let (doc, verified_stmt) = verify_and_parse::<MinimalEntryCatalogDoc>(
             envelope,
             roots,
             payload_type::REGISTRY,
@@ -210,14 +231,16 @@ impl SignedEntryCatalog {
             required,
             as_of,
         )?;
+        let verified_signers = verified_stmt.signers().len();
         let digest = sha256(&envelope.payload);
-        Self::validate_and_index(doc, roots.trust_domain(), digest)
+        Self::validate_and_index(doc, roots.trust_domain(), digest, verified_signers)
     }
 
     fn validate_and_index(
         doc: MinimalEntryCatalogDoc,
         expected_domain: &TrustDomain,
         digest: Sha256Digest,
+        verified_signers: usize,
     ) -> Result<Self, CatalogError> {
         if doc.schema != MINIMAL_ENTRY_SCHEMA || doc.version == 0 {
             return Err(CatalogError::InvalidHeader);
@@ -232,6 +255,15 @@ impl SignedEntryCatalog {
             if edge.trust_domain() != expected_domain.as_str() {
                 return Err(CatalogError::TrustDomainMismatch(edge.as_str().to_owned()));
             }
+        }
+
+        // `CCA-026`: An edge initiator may never simultaneously hold forwarding-gateway authority.
+        if let Some(overlap) = doc
+            .edge_initiators
+            .intersection(&doc.forwarding_gateways)
+            .next()
+        {
+            return Err(CatalogError::DuplicateWorkloadIdentity(overlap.clone()));
         }
 
         let mut claimed_identities: BTreeSet<SpiffeId> = doc
@@ -250,6 +282,13 @@ impl SignedEntryCatalog {
                 return Err(CatalogError::TrustDomainMismatch(
                     backend.spiffe_id.as_str().to_owned(),
                 ));
+            }
+            if backend.spiffe_id.namespace().as_ref() != Some(&backend.namespace) {
+                return Err(CatalogError::NamespaceMismatch {
+                    entry: backend.name,
+                    declared: backend.namespace,
+                    spiffe_id: backend.spiffe_id,
+                });
             }
             if !claimed_identities.insert(backend.spiffe_id.clone()) {
                 return Err(CatalogError::DuplicateWorkloadIdentity(backend.spiffe_id));
@@ -272,6 +311,13 @@ impl SignedEntryCatalog {
                 return Err(CatalogError::TrustDomainMismatch(
                     agent.spiffe_id.as_str().to_owned(),
                 ));
+            }
+            if agent.spiffe_id.namespace().as_ref() != Some(&agent.namespace) {
+                return Err(CatalogError::NamespaceMismatch {
+                    entry: agent.name,
+                    declared: agent.namespace,
+                    spiffe_id: agent.spiffe_id,
+                });
             }
             // `RMP-028`: One identity belongs to one agent, enforced at admission!
             if !claimed_identities.insert(agent.spiffe_id.clone()) {
@@ -319,6 +365,7 @@ impl SignedEntryCatalog {
             version: doc.version,
             trust_domain: doc.trust_domain,
             digest,
+            verified_signers,
             edge_initiators: doc.edge_initiators,
             forwarding_gateways: doc.forwarding_gateways,
             agents_by_spiffe,
@@ -329,16 +376,24 @@ impl SignedEntryCatalog {
     }
 
     /// Attempts to admit a new [`MinimalAgentEntry`] dynamically, enforcing `RMP-028`
-    /// (`DuplicateWorkloadIdentity` if another agent or workload already holds `entry.spiffe_id`).
+    /// (`DuplicateWorkloadIdentity` if another agent or workload already holds `entry.spiffe_id`)
+    /// and `CC-SWARM-029` (declared namespace must match the SPIFFE ID's path namespace).
     ///
     /// # Errors
-    /// Returns [`CatalogError`] if `spiffe_id`, `name`, or `resource_uri` is already held or
-    /// outside the trust domain.
+    /// Returns [`CatalogError`] if `spiffe_id`, `name`, or `resource_uri` is already held,
+    /// outside the trust domain, or declares a mismatched namespace.
     pub fn check_agent_admission(&self, candidate: &MinimalAgentEntry) -> Result<(), CatalogError> {
         if candidate.spiffe_id.trust_domain() != self.trust_domain.as_str() {
             return Err(CatalogError::TrustDomainMismatch(
                 candidate.spiffe_id.as_str().to_owned(),
             ));
+        }
+        if candidate.spiffe_id.namespace().as_ref() != Some(&candidate.namespace) {
+            return Err(CatalogError::NamespaceMismatch {
+                entry: candidate.name.clone(),
+                declared: candidate.namespace.clone(),
+                spiffe_id: candidate.spiffe_id.clone(),
+            });
         }
         if self.forwarding_gateways.contains(&candidate.spiffe_id)
             || self.edge_initiators.contains(&candidate.spiffe_id)
@@ -373,6 +428,12 @@ impl SignedEntryCatalog {
     #[must_use]
     pub const fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Number of distinct verified `Role::RegistryReviewer` signers on this catalog (`CCA-026`).
+    #[must_use]
+    pub const fn verified_signers(&self) -> usize {
+        self.verified_signers
     }
 
     /// SHA-256 digest of the canonical signed payload.

@@ -393,9 +393,14 @@ fn challenge_single_use_and_five_minute_boundary_are_enforced() {
     spec2.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
     spec2.effect = Effect::Additive;
     let mut t2 = Ticket::register(spec2, &world.registry, &exclusions).unwrap();
-    let (ch_once, _) = t2.issue_challenge(T0).unwrap();
+    assert!(matches!(
+        t2.issue_challenge(T0),
+        Err(ApprovalError::Invalid(_))
+    ));
     let r1 = tatarus_core::RuleId::parse("finance::r1").unwrap();
     let r2 = tatarus_core::RuleId::parse("finance::r2").unwrap();
+    let (ch_once, _) = t2.issue_challenge_for_rule(&r1, T0).unwrap();
+    assert_eq!(t2.challenge_rule(&ch_once), Some(&r1));
     let va_r1 = verify_with_challenge(
         &world,
         "person:requester",
@@ -773,4 +778,347 @@ fn mid_flight_group_removal_deactivation_preview_drift_and_pause_signals() {
         self_t2.state(),
         &TicketState::Void(VoidReason::ApproverDeactivated)
     );
+}
+
+#[test]
+fn group_hold_fails_closed_when_approver_lacks_user_handle_cc_swarm_026() {
+    use tatarus_crypto::{SignatureAlgorithm, b64url_encode};
+    use tatarus_registry::{ApproverEntry, Credential, CredentialId, RotaSchedule};
+
+    let world = TestWorld::new();
+    let no_handle_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let no_handle_person = PersonId::parse("person:no-handle-frank").unwrap();
+    let reg = world.rebuild_registry(|file| {
+        file.approvers.push(ApproverEntry {
+            person: no_handle_person.clone(),
+            user: None,
+            credentials: vec![Credential {
+                credential_id: CredentialId::parse(&b64url_encode(&[0x55; 16])).unwrap(),
+                public_key: no_handle_key.public_key(),
+                rp_id: crate::common::RP_ID.to_owned(),
+                enrolled_at: T0,
+            }],
+            revoked: false,
+        });
+        file.groups
+            .iter_mut()
+            .find(|g| g.name.as_str() == "finance-approvers")
+            .unwrap()
+            .members
+            .push(no_handle_person.clone());
+        // Make a dedicated rota where ONLY the user:None approver is on duty.
+        file.rotas.push(tatarus_registry::RotaEntry {
+            name: GroupName::parse("no-handle-oncall").unwrap(),
+            schedule: RotaSchedule::AlwaysOn(vec![no_handle_person.clone()]),
+        });
+    });
+
+    let exclusions = ExclusionContext::default();
+    let master = Secret::new(&[0x61; 32]);
+    let entry_key =
+        EntryCodeKey::derive(&master, &Namespace::parse("finance").unwrap(), 20_400).unwrap();
+
+    // 1. On-duty check MUST NOT count a user:None approver for a Subject::User call.
+    let no_handle_hold = group_hold(
+        "finance::only_no_handle",
+        "finance-approvers",
+        "no-handle-oncall",
+        ApproverCount::One,
+    );
+    let user_subj = world.sample_subject(
+        &["finance::only_no_handle"],
+        T0.plus(Duration::from_secs(900)),
+    );
+    assert_eq!(
+        check_on_duty_availability(
+            &reg,
+            std::slice::from_ref(&no_handle_hold),
+            &user_subj,
+            &exclusions,
+            T0,
+        ),
+        Err(ApprovalError::ApproverUnavailable)
+    );
+
+    // 2. Submitting an assertion from the user:None approver on a Subject::User call
+    //    fails closed as NotEligible.
+    let hold = group_hold(
+        "finance::grp",
+        "finance-approvers",
+        "finance-oncall",
+        ApproverCount::One,
+    );
+    let rule_id = hold.rule.clone();
+    let mut ticket = Ticket::register(world.default_spec(vec![hold]), &reg, &exclusions).unwrap();
+    let (ch, _) = ticket.issue_challenge(T0).unwrap();
+    let frank_entry = reg.approver_by_person(&no_handle_person).unwrap();
+    let frank_cred = &frank_entry.credentials[0];
+    let built = build_es256_assertion(&world.rp, &no_handle_key, &ch, ticket.h(), UP_UV, 1);
+    let va = verify_assertion(
+        &world.rp,
+        frank_entry,
+        frank_cred,
+        0,
+        &Ceremony {
+            challenge_id: ch,
+            h: ticket.h(),
+            rule_id: &rule_id,
+        },
+        &AssertionResponse {
+            credential_id: frank_cred.credential_id.as_str(),
+            authenticator_data: &built.auth_data,
+            client_data_json: &built.client_data_json,
+            signature: &built.signature_der,
+        },
+    )
+    .unwrap();
+    let code = entry_key.code_for(ticket.h());
+    let err = ticket
+        .record_assertion(
+            va,
+            Some(code.expose()),
+            Some(&entry_key),
+            &reg,
+            &exclusions,
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ApprovalError::NotEligible(_)));
+    assert_eq!(ticket.state(), &TicketState::Pending);
+
+    // 3. Even on a Subject::Service call, if linked_subjects is non-empty, user:None fails closed.
+    let mut svc_spec = world.default_spec(vec![no_handle_hold]);
+    svc_spec.subject.sub =
+        Subject::Service(SpiffeId::parse("spiffe://eval.example/ns/finance/sa/cron").unwrap());
+    let linked_excl = ExclusionContext {
+        linked_subjects: BTreeSet::from([world.linked_user_handle.clone()]),
+        ..ExclusionContext::default()
+    };
+    assert_eq!(
+        Ticket::register(svc_spec, &reg, &linked_excl),
+        Err(ApprovalError::ApproverUnavailable)
+    );
+}
+
+#[test]
+fn mint_time_recheck_withdraws_approval_when_signing_credential_is_removed_cca_032() {
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let master = Secret::new(&[0x62; 32]);
+    let entry_key =
+        EntryCodeKey::derive(&master, &Namespace::parse("finance").unwrap(), 20_400).unwrap();
+
+    let hold = group_hold(
+        "finance::grp",
+        "finance-approvers",
+        "finance-oncall",
+        ApproverCount::One,
+    );
+    let rule_id = hold.rule.clone();
+    let spec = world.default_spec(vec![hold]);
+    let recomputed = spec.subject.clone();
+    let mut ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    let code = entry_key.code_for(ticket.h());
+
+    // Alice signs with her PRIMARY credential (index 0) -> Ticket reaches Approved.
+    let alice_va = verify_for_person(
+        &world,
+        "person:alice",
+        0,
+        &world.keys.alice_primary,
+        &mut ticket,
+        &rule_id,
+        T0,
+    );
+    let primary_cred_id = alice_va.credential_id().clone();
+    assert_eq!(
+        ticket
+            .record_assertion(
+                alice_va,
+                Some(code.expose()),
+                Some(&entry_key),
+                &world.registry,
+                &exclusions,
+                T0.plus(Duration::from_secs(5)),
+            )
+            .unwrap(),
+        TicketProgress::AllRulesApproved
+    );
+    assert_eq!(ticket.state(), &TicketState::Approved);
+
+    // Operator removes Alice's compromised primary credential from Registry while
+    // keeping Alice unrevoked with her secondary credential.
+    let rotated_registry = world.rebuild_registry(|file| {
+        let alice = file
+            .approvers
+            .iter_mut()
+            .find(|a| a.person.as_str() == "person:alice")
+            .unwrap();
+        assert!(!alice.revoked);
+        alice
+            .credentials
+            .retain(|c| c.credential_id != primary_cred_id);
+        assert_eq!(alice.credentials.len(), 1);
+    });
+
+    // At mint redemption, the removed credential MUST be rejected and ticket reverted to Pending!
+    let err = ticket
+        .redeem_at_mint(
+            &recomputed,
+            OperationId::from_random([0x32; 16]),
+            &rotated_registry,
+            &exclusions,
+            T0.plus(Duration::from_secs(10)),
+        )
+        .unwrap_err();
+    assert_eq!(err, ApprovalError::NotApproved);
+    assert_eq!(ticket.state(), &TicketState::Pending);
+}
+
+#[test]
+fn multi_rule_ticket_binds_challenges_to_rules_and_rejects_same_person_across_rules_cca_033() {
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let master = Secret::new(&[0x63; 32]);
+    let entry_key =
+        EntryCodeKey::derive(&master, &Namespace::parse("finance").unwrap(), 20_400).unwrap();
+
+    // Enroll Alice in BOTH `finance-approvers` and `audit-leads`.
+    let reg = world.rebuild_registry(|file| {
+        file.groups
+            .iter_mut()
+            .find(|g| g.name.as_str() == "audit-leads")
+            .unwrap()
+            .members
+            .push(PersonId::parse("person:alice").unwrap());
+    });
+
+    let hold_fin = group_hold(
+        "finance::rule_fin",
+        "finance-approvers",
+        "finance-oncall",
+        ApproverCount::One,
+    );
+    let hold_audit = group_hold(
+        "finance::rule_audit",
+        "audit-leads",
+        "audit-oncall",
+        ApproverCount::One,
+    );
+    let r_fin = hold_fin.rule.clone();
+    let r_audit = hold_audit.rule.clone();
+
+    let mut ticket = Ticket::register(
+        world.default_spec(vec![hold_fin, hold_audit]),
+        &reg,
+        &exclusions,
+    )
+    .unwrap();
+    assert!(ticket.distinct_approvers_across_rules());
+    let code = entry_key.code_for(ticket.h());
+
+    // 1. Challenge issued for rule_fin MUST fail when presented for rule_audit!
+    let (ch_fin, _) = ticket.issue_challenge_for_rule(&r_fin, T0).unwrap();
+    assert_eq!(ticket.challenge_rule(&ch_fin), Some(&r_fin));
+    let wrong_rule_va = verify_with_challenge(
+        &world,
+        "person:alice",
+        0,
+        &world.keys.alice_primary,
+        ticket.h(),
+        ch_fin,
+        &r_audit,
+    );
+    assert_eq!(
+        ticket.record_assertion(
+            wrong_rule_va,
+            Some(code.expose()),
+            Some(&entry_key),
+            &reg,
+            &exclusions,
+            T0.plus(Duration::from_secs(5)),
+        ),
+        Err(ApprovalError::ChallengeInvalid)
+    );
+
+    // 2. Presenting ch_fin for the intended rule_fin succeeds.
+    let right_rule_va = verify_with_challenge(
+        &world,
+        "person:alice",
+        0,
+        &world.keys.alice_primary,
+        ticket.h(),
+        ch_fin,
+        &r_fin,
+    );
+    assert_eq!(
+        ticket
+            .record_assertion(
+                right_rule_va,
+                Some(code.expose()),
+                Some(&entry_key),
+                &reg,
+                &exclusions,
+                T0.plus(Duration::from_secs(6)),
+            )
+            .unwrap(),
+        TicketProgress::StillPending {
+            unsatisfied_rules: 1
+        }
+    );
+
+    // 3. Alice attempting to ALSO satisfy rule_audit with a fresh challenge fails
+    //    with DuplicateApproverAcrossRules by default!
+    let (ch_audit, _) = ticket
+        .issue_challenge_for_rule(&r_audit, T0.plus(Duration::from_secs(7)))
+        .unwrap();
+    let alice_audit_va = verify_with_challenge(
+        &world,
+        "person:alice",
+        1,
+        &world.keys.alice_secondary,
+        ticket.h(),
+        ch_audit,
+        &r_audit,
+    );
+    assert_eq!(
+        ticket.record_assertion(
+            alice_audit_va,
+            Some(code.expose()),
+            Some(&entry_key),
+            &reg,
+            &exclusions,
+            T0.plus(Duration::from_secs(12)),
+        ),
+        Err(ApprovalError::DuplicateApproverAcrossRules)
+    );
+    assert_eq!(ticket.state(), &TicketState::Pending);
+
+    // 4. A distinct eligible approver (Carol) satisfies rule_audit -> Approved!
+    let (ch_carol, _) = ticket
+        .issue_challenge_for_rule(&r_audit, T0.plus(Duration::from_secs(13)))
+        .unwrap();
+    let carol_va = verify_with_challenge(
+        &world,
+        "person:carol",
+        0,
+        &world.keys.carol,
+        ticket.h(),
+        ch_carol,
+        &r_audit,
+    );
+    assert_eq!(
+        ticket
+            .record_assertion(
+                carol_va,
+                Some(code.expose()),
+                Some(&entry_key),
+                &reg,
+                &exclusions,
+                T0.plus(Duration::from_secs(18)),
+            )
+            .unwrap(),
+        TicketProgress::AllRulesApproved
+    );
+    assert_eq!(ticket.state(), &TicketState::Approved);
 }

@@ -51,8 +51,9 @@ pub use gate::{Admitted, Binding, EdgeRequest, Gate};
 pub use metadata::{DPOP_ALGORITHMS, WELL_KNOWN_PATH, metadata_document, metadata_url};
 pub use refusal::{ErrorCode, Reason, Refusal};
 pub use state::{
-    DEFAULT_CAPACITY, DEFAULT_PROOFS_PER_KEY, DpopSessions, MemoryDpopSessions, MemoryProofReplay,
-    ProofReplayStore, ProofUse, SeenProof, SessionId, StoreUnavailable,
+    DEFAULT_CAPACITY, DEFAULT_PROOFS_PER_ISSUER, DEFAULT_PROOFS_PER_KEY,
+    DEFAULT_PROOFS_PER_PRINCIPAL, DpopSessions, IssuerId, MemoryDpopSessions, MemoryProofReplay,
+    PrincipalId, ProofReplayStore, ProofUse, SeenProof, SessionId, StoreUnavailable,
 };
 pub use tatarus_crypto::pinned::{IssuerKey, PinnedKey};
 pub use uri::{HttpsUri, MAX_URI_LEN, UriError};

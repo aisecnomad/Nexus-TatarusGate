@@ -233,7 +233,25 @@ impl RelationshipAdapter {
             RELATIONSHIP_DEADLINE,
         ) {
             Ok(reply) if reply.elapsed <= RELATIONSHIP_DEADLINE => Ok(reply),
-            Ok(_) => Err(StoreError::Timeout),
+            Ok(late_reply) => {
+                // `CC-SWARM-021`: A late reply that already arrived with an authoritative DENY
+                // (e.g., relationship revoked or record removed from task scope) MUST never be
+                // discarded in favor of a stale cached positive entry. Honor the deny immediately
+                // and evict the stale cache entry; late allows remain uncached timeouts.
+                let effective_scope = effective_task_scope(
+                    late_reply.record_in_task_scope,
+                    query.task_id,
+                    query.token_task_scope,
+                    record,
+                );
+                let late_outcome =
+                    decide_conjunction(late_reply.user_has_relationship, effective_scope, false);
+                if matches!(late_outcome, RelationshipOutcome::Denied { .. }) {
+                    self.cache.remove(&key);
+                    return late_outcome;
+                }
+                Err(StoreError::Timeout)
+            }
             Err(err) => Err(err),
         };
 

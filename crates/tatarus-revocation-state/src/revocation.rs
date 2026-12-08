@@ -27,12 +27,20 @@ pub const MAX_ENTRIES: usize = 10_000;
 pub const DEFAULT_OPERATOR_RESERVE: usize = 2_000;
 /// Default per-tenant cap on automated revocation entries (V22).
 pub const DEFAULT_PER_TENANT_AUTOMATED_CAP: usize = 1_000;
+/// Default guaranteed automated revocation floor per tenant protected from cross-tenant
+/// burst exhaustion (`CC-SWARM-013`).
+pub const DEFAULT_PER_TENANT_AUTOMATED_FLOOR: usize = 64;
+/// Default portion of the automated pool reserved exclusively for tenants below
+/// [`DEFAULT_PER_TENANT_AUTOMATED_FLOOR`] (`32` tenants x `64` slots = `2,048` entries),
+/// preventing 8 noisy tenants from permanently starving all other tenants (`CC-SWARM-013`).
+pub const DEFAULT_AUTOMATED_FLOOR_RESERVE: usize = 2_048;
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 
 /// Maximum number of signed records returned by one pull.
 pub const PULL_PAGE_ENTRIES: usize = 64;
 
-/// Admission capacity policy separating manual operator kills from automated tenant bursts (V22).
+/// Admission capacity policy separating manual operator kills from automated tenant bursts (V22)
+/// and reserving a dedicated floor pool so noisy tenants cannot starve fresh tenants (`CC-SWARM-013`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthorityCapacity {
     /// Maximum total entries the journal may hold (`1..=MAX_ENTRIES`).
@@ -41,21 +49,48 @@ pub struct AuthorityCapacity {
     pub operator_reserve: usize,
     /// Maximum [`KillOrigin::Automated`] entries any single tenant may occupy.
     pub per_tenant_automated_cap: usize,
+    /// Guaranteed automated slots per tenant that draw from the floor reserve even when
+    /// the shared burst pool is exhausted (`CC-SWARM-013`).
+    pub per_tenant_automated_floor: usize,
+    /// Portion of the automated pool reserved exclusively for writes where a tenant is
+    /// still below `per_tenant_automated_floor` (`<= automated_pool_limit()`).
+    pub automated_floor_reserve: usize,
 }
 
 impl AuthorityCapacity {
-    /// Production default capacity: 10,000 total, 2,000 operator-reserved, 1,000 per-tenant automated cap.
+    /// Production default capacity: 10,000 total, 2,000 operator-reserved, 1,000 per-tenant
+    /// automated cap, 64 per-tenant guaranteed floor, and 2,048 floor reserve (`CC-SWARM-013`).
     pub const DEFAULT: Self = Self {
         max_entries: MAX_ENTRIES,
         operator_reserve: DEFAULT_OPERATOR_RESERVE,
         per_tenant_automated_cap: DEFAULT_PER_TENANT_AUTOMATED_CAP,
+        per_tenant_automated_floor: DEFAULT_PER_TENANT_AUTOMATED_FLOOR,
+        automated_floor_reserve: DEFAULT_AUTOMATED_FLOOR_RESERVE,
     };
 
-    /// Validate and build a custom capacity policy.
+    /// Validate and build a custom capacity policy without a separate cross-tenant floor reserve.
     pub fn new(
         max_entries: usize,
         operator_reserve: usize,
         per_tenant_automated_cap: usize,
+    ) -> Result<Self> {
+        Self::with_fair_share(
+            max_entries,
+            operator_reserve,
+            per_tenant_automated_cap,
+            0,
+            0,
+        )
+    }
+
+    /// Validate and build a custom capacity policy with a cross-tenant guaranteed floor
+    /// (`CC-SWARM-013`).
+    pub fn with_fair_share(
+        max_entries: usize,
+        operator_reserve: usize,
+        per_tenant_automated_cap: usize,
+        per_tenant_automated_floor: usize,
+        automated_floor_reserve: usize,
     ) -> Result<Self> {
         ensure!(
             (1..=MAX_ENTRIES).contains(&max_entries),
@@ -70,10 +105,20 @@ impl AuthorityCapacity {
             per_tenant_automated_cap <= automated_pool,
             "per_tenant_automated_cap cannot exceed automated pool capacity"
         );
+        ensure!(
+            per_tenant_automated_floor <= per_tenant_automated_cap,
+            "per_tenant_automated_floor cannot exceed per_tenant_automated_cap"
+        );
+        ensure!(
+            automated_floor_reserve <= automated_pool,
+            "automated_floor_reserve cannot exceed automated pool capacity"
+        );
         Ok(Self {
             max_entries,
             operator_reserve,
             per_tenant_automated_cap,
+            per_tenant_automated_floor,
+            automated_floor_reserve,
         })
     }
 
@@ -81,6 +126,14 @@ impl AuthorityCapacity {
     #[must_use]
     pub const fn automated_pool_limit(self) -> usize {
         self.max_entries.saturating_sub(self.operator_reserve)
+    }
+
+    /// Maximum combined automated entries that tenants above their guaranteed floor may occupy
+    /// (`automated_pool_limit() - automated_floor_reserve`).
+    #[must_use]
+    pub const fn automated_burst_limit(self) -> usize {
+        self.automated_pool_limit()
+            .saturating_sub(self.automated_floor_reserve)
     }
 }
 
@@ -442,6 +495,7 @@ pub struct Authority {
     entries: Vec<Record<Kill>>,
     revoked: HashMap<Selector, SelectorState>,
     automated_total: usize,
+    automated_burst_used: usize,
     automated_by_tenant: HashMap<String, usize>,
 }
 
@@ -590,10 +644,12 @@ impl Authority {
         checkpoint: Option<&Head>,
         capacity: AuthorityCapacity,
     ) -> Result<Self> {
-        let capacity = AuthorityCapacity::new(
+        let capacity = AuthorityCapacity::with_fair_share(
             capacity.max_entries,
             capacity.operator_reserve,
             capacity.per_tenant_automated_cap,
+            capacity.per_tenant_automated_floor,
+            capacity.automated_floor_reserve,
         )?;
         require_distinct_keys(&entry_key.public_key(), &freshness_key.public_key())?;
         if let Some(checkpoint) = checkpoint {
@@ -605,6 +661,7 @@ impl Authority {
         let mut entries = Vec::new();
         let mut revoked: HashMap<Selector, SelectorState> = HashMap::new();
         let mut automated_total: usize = 0;
+        let mut automated_burst_used: usize = 0;
         let mut automated_by_tenant: HashMap<String, usize> = HashMap::new();
         let journal = Journal::open(
             path,
@@ -624,6 +681,9 @@ impl Authority {
                     let count = automated_by_tenant
                         .entry(record.body.payload.selector.tenant.clone())
                         .or_insert(0);
+                    if *count >= capacity.per_tenant_automated_floor {
+                        automated_burst_used = automated_burst_used.saturating_add(1);
+                    }
                     *count = count.saturating_add(1);
                 }
                 revoked.insert(
@@ -651,6 +711,7 @@ impl Authority {
             entries,
             revoked,
             automated_total,
+            automated_burst_used,
             automated_by_tenant,
         })
     }
@@ -661,13 +722,31 @@ impl Authority {
         self.capacity
     }
 
+    /// Return current automated revocation pool utilization in basis points (`0..=10_000`),
+    /// enabling operator alerting (e.g., at 8,000 bps / 80%, `CC-SWARM-013`).
+    #[must_use]
+    pub fn automated_pool_utilization_bps(&self) -> u16 {
+        let pool = self.capacity.automated_pool_limit();
+        if pool == 0 {
+            return 10_000;
+        }
+        let bps = self
+            .automated_total
+            .saturating_mul(10_000)
+            .checked_div(pool)
+            .unwrap_or(10_000)
+            .min(10_000);
+        u16::try_from(bps).unwrap_or(10_000)
+    }
+
     /// Return remaining journal slots available to [`KillOrigin::Operator`] kills.
     #[must_use]
     pub fn remaining_operator_slots(&self) -> usize {
         self.capacity.max_entries.saturating_sub(self.entries.len())
     }
 
-    /// Return remaining automated slots available to `tenant` under V22 pool and per-tenant caps.
+    /// Return remaining automated slots available to `tenant` under V22 pool, cross-tenant
+    /// guaranteed floor (`CC-SWARM-013`), and per-tenant caps.
     #[must_use]
     pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
         let total_remaining = self.capacity.max_entries.saturating_sub(self.entries.len());
@@ -680,7 +759,16 @@ impl Authority {
             .capacity
             .per_tenant_automated_cap
             .saturating_sub(tenant_used);
-        total_remaining.min(pool_remaining).min(tenant_remaining)
+        let floor_remaining = self
+            .capacity
+            .per_tenant_automated_floor
+            .saturating_sub(tenant_used);
+        let burst_remaining = self
+            .capacity
+            .automated_burst_limit()
+            .saturating_sub(self.automated_burst_used);
+        let allowed_by_pool = pool_remaining.min(floor_remaining.saturating_add(burst_remaining));
+        total_remaining.min(tenant_remaining).min(allowed_by_pool)
     }
 
     fn check_admission(&self, kill: &Kill) -> Result<()> {
@@ -704,6 +792,12 @@ impl Authority {
                     tenant_used < self.capacity.per_tenant_automated_cap,
                     "per-tenant automated revocation capacity exhausted"
                 );
+                if tenant_used >= self.capacity.per_tenant_automated_floor {
+                    ensure!(
+                        self.automated_burst_used < self.capacity.automated_burst_limit(),
+                        "automated revocation burst pool exhausted; remaining capacity reserved for tenant floors and operator kills"
+                    );
+                }
                 Ok(())
             }
         }
@@ -750,6 +844,9 @@ impl Authority {
                 .automated_by_tenant
                 .entry(record.body.payload.selector.tenant.clone())
                 .or_insert(0);
+            if *count >= self.capacity.per_tenant_automated_floor {
+                self.automated_burst_used = self.automated_burst_used.saturating_add(1);
+            }
             *count = count.saturating_add(1);
         }
         self.revoked.insert(
