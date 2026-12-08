@@ -14,9 +14,9 @@ use tatarus_core::{
     PersonId, Sha256Digest, SpiffeId, Subject, TaintFlags, TicketId, Txn, UnixMillis,
 };
 use tatarus_state_store::{
-    ErasableSubjectDirectory, FencedTokenDatabase, MintTransaction, PRIMARY_LOSS_TREE_SURVIVAL,
-    ReplayCacheError, StateStoreError, StoreDeploymentConfig, StoreEncryptionConfig, TopologyError,
-    TxnRecord, VolatileReplayCache,
+    ClusterDbState, ErasableSubjectDirectory, FencedTokenDatabase, MintTransaction,
+    PRIMARY_LOSS_TREE_SURVIVAL, ReplayCacheError, StateStoreError, StoreDeploymentConfig,
+    StoreEncryptionConfig, TopologyError, TxnRecord, VolatileReplayCache,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -106,6 +106,16 @@ fn concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limi
     let (mut db, lease) = FencedTokenDatabase::new(
         ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
         "pg-primary-1",
+    )
+    .unwrap();
+    // A bucket has no limit until it is given one, and a mint into it is refused
+    // until then (`F111-1`).
+    db.configure_bucket_limit(
+        &lease,
+        "tenant-a",
+        "daily_wire",
+        1_000,
+        Duration::from_millis(5),
     )
     .unwrap();
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000201").unwrap();
@@ -198,6 +208,16 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
     let (mut db, old_lease) = FencedTokenDatabase::new(
         ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
         "pg-primary-az1",
+    )
+    .unwrap();
+    // A bucket has no limit until it is given one, and a mint into it is refused
+    // until then (`F111-1`).
+    db.configure_bucket_limit(
+        &old_lease,
+        "tenant-a",
+        "refunds",
+        1_000,
+        Duration::from_millis(5),
     )
     .unwrap();
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000202").unwrap();
@@ -311,7 +331,7 @@ fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_e
 
     // 3. Complete fenced failover to AZ-2 -> epoch increments (`RMP-038`, `DEP-078`).
     let new_lease = db.complete_failover("pg-primary-az2", "az-2").unwrap();
-    assert!(new_lease.epoch > old_lease.epoch);
+    assert!(new_lease.epoch() > old_lease.epoch());
 
     // Partitioned-but-alive former primary attempts a write -> REJECTED (`RMP-038`, `DEP-078`)!
     assert!(matches!(
@@ -445,9 +465,24 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
         Err(ReplayCacheError::Unavailable503)
     );
 
-    // Rebuild after failover at T0 + 10s -> proof created at T0 + 9s is REFUSED (`DEP-093`)!
+    // A rebuild does not make an unreachable cache reachable (`F111-6`): it still answers
+    // 503, for a proof made after the rebuild too, until a health check has passed.
     let rebuild_ts = T0.plus(Duration::from_secs(10));
     cache.rebuild_after_failover(rebuild_ts);
+    assert_eq!(
+        cache.check_and_record(
+            &replay_actor(),
+            d2,
+            T0.plus(Duration::from_secs(11)),
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(2),
+            T0.plus(Duration::from_secs(11)),
+        ),
+        Err(ReplayCacheError::Unavailable503)
+    );
+    cache.set_reachable(true);
+
+    // Rebuild after failover at T0 + 10s -> proof created at T0 + 9s is REFUSED (`DEP-093`)!
     assert_eq!(
         cache.check_and_record(
             &replay_actor(),
@@ -488,6 +523,16 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
         "pg-primary-az1",
     )
     .unwrap();
+    // A bucket has no limit until it is given one, and a mint into it is refused
+    // until then (`F111-1`).
+    db.configure_bucket_limit(
+        &lease,
+        "tenant-a",
+        "refunds",
+        1_000,
+        Duration::from_millis(5),
+    )
+    .unwrap();
     let txn_a = Txn::parse("del-00000000-0000-4000-8000-000000000701").unwrap();
     let ticket = TicketId::parse("apr-00000000-0000-4000-8000-000000000701").unwrap();
 
@@ -525,46 +570,52 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
     );
     assert_eq!(db.running_total("tenant-b", "refunds"), 0);
 
-    // 2. Forged future epoch or wrong-zone lease MUST fail closed.
-    let mut future_lease = lease.clone();
-    future_lease.epoch.0 = 99;
+    // 2. A lease is good for the database that issued it and for no other (`F111-3`). A
+    //    second database created with the same zones and the same primary name issues a
+    //    lease that names what this one's names, and this database refuses it. A lease
+    //    cannot be written down or edited: see the `compile_fail` example on the type.
+    let (_, foreign_lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            foreign_lease.primary_id(),
+            foreign_lease.zone(),
+            foreign_lease.epoch()
+        ),
+        (lease.primary_id(), lease.zone(), lease.epoch())
+    );
+    assert_ne!(foreign_lease, lease);
+    let refund = MintTransaction {
+        tenant_id: "tenant-a".to_owned(),
+        txn: txn_a.clone(),
+        limit_bucket: "refunds".to_owned(),
+        spend_amount: 100,
+        hard_limit: 1_000,
+        consume_approval: None,
+        raise_taint: TaintFlags::CLEAN,
+    };
     assert!(matches!(
-        db.commit_mint_tx(
-            &future_lease,
-            &MintTransaction {
-                tenant_id: "tenant-a".to_owned(),
-                txn: txn_a.clone(),
-                limit_bucket: "refunds".to_owned(),
-                spend_amount: 100,
-                hard_limit: 1_000,
-                consume_approval: None,
-                raise_taint: TaintFlags::CLEAN,
-            },
-            Duration::from_millis(5),
-            T0,
+        db.commit_mint_tx(&foreign_lease, &refund, Duration::from_millis(5), T0),
+        Err(StateStoreError::FencedStalePrimary { .. })
+    ));
+    assert!(matches!(
+        db.configure_bucket_limit(
+            &foreign_lease,
+            "tenant-a",
+            "refunds",
+            u64::MAX,
+            Duration::from_millis(5)
         ),
         Err(StateStoreError::FencedStalePrimary { .. })
     ));
-
-    let mut wrong_zone_lease = lease.clone();
-    wrong_zone_lease.zone = "az-2".to_owned();
-    assert!(matches!(
-        db.commit_mint_tx(
-            &wrong_zone_lease,
-            &MintTransaction {
-                tenant_id: "tenant-a".to_owned(),
-                txn: txn_a.clone(),
-                limit_bucket: "refunds".to_owned(),
-                spend_amount: 100,
-                hard_limit: 1_000,
-                consume_approval: None,
-                raise_taint: TaintFlags::CLEAN,
-            },
-            Duration::from_millis(5),
-            T0,
-        ),
-        Err(StateStoreError::FencedStalePrimary { .. })
-    ));
+    assert_eq!(db.running_total("tenant-a", "refunds"), 0);
+    // A copy of the lease is the lease.
+    db.commit_mint_tx(&lease.clone(), &refund, Duration::from_millis(5), T0)
+        .unwrap();
+    assert_eq!(db.running_total("tenant-a", "refunds"), 100);
 
     // 3. Losing az-1, failing over to az-2, committing state, and recovering az-1 never
     //    re-exposes stale lower-named zone data.
@@ -586,8 +637,9 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
     )
     .unwrap();
 
+    // The 100 spent under the first lease and the 600 spent after the failover.
     db.recover_zone("az-1").unwrap();
-    assert_eq!(db.running_total("tenant-a", "refunds"), 600);
+    assert_eq!(db.running_total("tenant-a", "refunds"), 700);
     assert!(db.is_approval_consumed(&ticket));
 }
 
@@ -602,6 +654,10 @@ fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_c
         "pg-primary-az1",
     )
     .unwrap();
+    // A bucket has no limit until it is given one, and a mint into it is refused
+    // until then (`F111-1`).
+    db.configure_bucket_limit(&lease, "tenant-b", "ops", 1_000, Duration::from_millis(5))
+        .unwrap();
     let txn_id = Txn::parse("del-00000000-0000-4000-8000-0000000000b1").unwrap();
     db.open_txn(
         &lease,
@@ -836,4 +892,149 @@ fn authoritative_bucket_limit_refuses_caller_inflation_and_measures_monotonic_de
         Err(StateStoreError::DeadlineExceeded)
     );
     assert_eq!(db.running_total("tenant-limit", "daily_refunds"), 700);
+}
+
+/// `F111-1`: the limit of a bucket is the one that was stored for it. A mint cannot bring
+/// one, so the first mint into a bucket cannot name any number and have it kept.
+#[test]
+fn a_mint_into_a_bucket_with_no_stored_limit_is_refused_and_leaves_nothing_behind() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-0000000000d1").unwrap();
+    db.open_txn(
+        &lease,
+        TxnRecord {
+            txn: txn.clone(),
+            tenant_id: "tenant-limit".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 10,
+            remaining_hops: 2,
+            created_at: T0,
+        },
+        Duration::from_millis(3),
+    )
+    .unwrap();
+    let ticket = TicketId::parse("apr-00000000-0000-4000-8000-0000000000d1").unwrap();
+    let spend =
+        |amount: u64, hard_limit: u64, consume_approval: Option<TicketId>| MintTransaction {
+            tenant_id: "tenant-limit".to_owned(),
+            txn: txn.clone(),
+            limit_bucket: "daily_refunds".to_owned(),
+            spend_amount: amount,
+            hard_limit,
+            consume_approval,
+            raise_taint: TaintFlags {
+                untrusted_content: true,
+                sensitive_data: false,
+            },
+        };
+    let latency = Duration::from_millis(3);
+
+    // No limit is stored: refused whatever limit the mint names, the largest included.
+    for named in [1_000, u64::MAX] {
+        assert_eq!(
+            db.commit_mint_tx(&lease, &spend(1, named, Some(ticket.clone())), latency, T0),
+            Err(StateStoreError::BucketLimitNotConfigured)
+        );
+    }
+    // The refusal spent nothing, consumed no approval, raised no taint and charged no call.
+    assert_eq!(db.running_total("tenant-limit", "daily_refunds"), 0);
+    assert!(!db.is_approval_consumed(&ticket));
+    let record = db.read_live_txn(&txn, T0).unwrap();
+    assert_eq!(record.taint_watermark, TaintFlags::CLEAN);
+    assert_eq!(record.remaining_calls, 10);
+
+    // It also kept nothing: the limit stored afterwards is the limit, and the `u64::MAX`
+    // that was named first is not.
+    db.configure_bucket_limit(&lease, "tenant-limit", "daily_refunds", 1_000, latency)
+        .unwrap();
+    assert_eq!(
+        db.commit_mint_tx(&lease, &spend(1_001, 1_000, None), latency, T0),
+        Err(StateStoreError::HighImpactLimitExceeded {
+            current: 0,
+            requested: 1_001,
+            limit: 1_000,
+        })
+    );
+
+    // A mint may name less than the stored limit. That holds for that mint and no longer.
+    assert_eq!(
+        db.commit_mint_tx(&lease, &spend(200, 100, None), latency, T0),
+        Err(StateStoreError::HighImpactLimitExceeded {
+            current: 0,
+            requested: 200,
+            limit: 100,
+        })
+    );
+    db.commit_mint_tx(&lease, &spend(100, 100, None), latency, T0)
+        .unwrap();
+    db.commit_mint_tx(&lease, &spend(900, 1_000, None), latency, T0)
+        .unwrap();
+    assert_eq!(db.running_total("tenant-limit", "daily_refunds"), 1_000);
+
+    // Another bucket of the same tenant, and the same bucket of another tenant, have none.
+    let elsewhere = MintTransaction {
+        limit_bucket: "daily_wires".to_owned(),
+        ..spend(1, 1_000, None)
+    };
+    assert_eq!(
+        db.commit_mint_tx(&lease, &elsewhere, latency, T0),
+        Err(StateStoreError::BucketLimitNotConfigured)
+    );
+}
+
+/// A primary is promoted only where a majority of the zones can elect it
+/// (`AG-AUD-035`). Before this check a failover onto the one zone left online
+/// advanced the epoch, fenced the former primary and reported `Healthy`,
+/// although no write could commit there.
+#[test]
+fn a_failover_onto_the_only_zone_left_is_refused_and_changes_nothing() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+
+    // The primary's zone and one more go: one zone of three is left.
+    db.simulate_zone_loss("az-1").unwrap();
+    db.simulate_zone_loss("az-2").unwrap();
+    assert_eq!(db.online_zone_count(), 1);
+    assert_eq!(db.db_state(), ClusterDbState::FailoverInProgress);
+
+    assert_eq!(
+        db.complete_failover("pg-primary-az3", "az-3"),
+        Err(StateStoreError::QuorumUnavailable)
+    );
+    // Nothing moved: the region still says it is failing over, and the epoch
+    // the former primary holds is still the current one.
+    assert_eq!(db.db_state(), ClusterDbState::FailoverInProgress);
+    assert_eq!(db.current_epoch(), lease.epoch());
+
+    // The same refusal while the primary is recorded as lost: a failover is
+    // the way out of that state, and it needs the majority too.
+    db.simulate_primary_loss(T0);
+    assert_eq!(
+        db.complete_failover("pg-primary-az3", "az-3"),
+        Err(StateStoreError::QuorumUnavailable)
+    );
+    assert!(matches!(
+        db.db_state(),
+        ClusterDbState::PrimaryLost { lost_at } if lost_at == T0
+    ));
+    assert_eq!(db.current_epoch(), lease.epoch());
+
+    // A zone that is offline is still named first, as before.
+    assert_eq!(
+        db.complete_failover("pg-primary-az2", "az-2"),
+        Err(StateStoreError::ZoneUnavailable)
+    );
+
+    // With a second zone back there is a majority, and the failover goes through.
+    db.recover_zone("az-2").unwrap();
+    let promoted = db.complete_failover("pg-primary-az3", "az-3").unwrap();
+    assert!(promoted.epoch() > lease.epoch());
+    assert_eq!(db.db_state(), ClusterDbState::Healthy);
 }
