@@ -34,7 +34,11 @@ export function canonicalize(value: Json): string {
   if (typeof value === "object") {
     const keys = Object.keys(value).sort();
     return `{${keys
-      .map((key) => `${canonicalize(key)}:${canonicalize(value[key] as Json)}`)
+      .filter((key) => Object.hasOwn(value, key))
+      .map((key) => {
+        const desc = Object.getOwnPropertyDescriptor(value, key);
+        return `${canonicalize(key)}:${canonicalize(desc?.value as Json)}`;
+      })
       .join(",")}}`;
   }
   throw new CanonicalError("unsupported value");
