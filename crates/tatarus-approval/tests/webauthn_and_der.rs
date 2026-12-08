@@ -400,3 +400,45 @@ fn strict_minimal_der_rejects_all_ber_and_non_canonical_respellings() {
     over_r.extend_from_slice(&[0x02, 0x01, 0x01]);
     assert!(der_signature_to_fixed(&over_r).is_none());
 }
+
+#[test]
+fn verify_assertion_rejects_credential_not_owned_by_approver() {
+    let world = TestWorld::new();
+    let alice = world
+        .registry
+        .approver_by_person(&PersonId::parse("person:alice").unwrap())
+        .unwrap();
+    let bob = world
+        .registry
+        .approver_by_person(&PersonId::parse("person:bob").unwrap())
+        .unwrap();
+    let bob_cred = &bob.credentials[0];
+
+    let challenge_id = ChallengeId::from_bytes([0x44; 32]);
+    let h = sha256(b"cross-approver-credential-swap");
+    let rule_id = RuleId::parse("finance::wire_hold").unwrap();
+    let ceremony = Ceremony {
+        challenge_id,
+        h: &h,
+        rule_id: &rule_id,
+    };
+
+    // Bob signs validly using Bob's credential, but caller pairs Bob's credential with Alice's ApproverEntry.
+    let built = build_es256_assertion(&world.rp, &world.keys.bob, &challenge_id, &h, UP_UV, 1);
+    assert_eq!(
+        verify_assertion(
+            &world.rp,
+            alice,
+            bob_cred,
+            0,
+            &ceremony,
+            &AssertionResponse {
+                credential_id: bob_cred.credential_id.as_str(),
+                authenticator_data: &built.auth_data,
+                client_data_json: &built.client_data_json,
+                signature: &built.signature_der,
+            },
+        ),
+        Err(AssertionError::UnknownCredential)
+    );
+}

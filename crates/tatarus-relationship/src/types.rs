@@ -48,6 +48,9 @@ fn validate_segment(kind: &'static str, raw: &str) -> Result<(), TypeError> {
     if raw.is_empty() || raw.len() > MAX_IDENT_LEN {
         return Err(TypeError::InvalidLength { kind });
     }
+    if raw == "." || raw.contains("..") {
+        return Err(TypeError::InvalidCharacters { kind });
+    }
     if !raw
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -68,7 +71,8 @@ pub struct RecordRef {
 
 impl RecordRef {
     /// Parses `<object_type>:<object_id>`, rejecting tuple-syntax injection
-    /// characters (`#`, `@`, whitespace, control chars, multiple colons).
+    /// characters (`#`, `@`, whitespace, control chars, multiple colons) and
+    /// `.`/`..` path-traversal segments.
     ///
     /// # Errors
     /// Returns [`TypeError`] if the string is malformed or exceeds bounds.
@@ -131,7 +135,8 @@ impl From<RecordRef> for String {
 pub struct Relation(String);
 
 impl Relation {
-    /// Parses a validated relation name (`[a-zA-Z0-9_.-]+`, `<= 128` bytes).
+    /// Parses a validated relation name (`[a-zA-Z0-9_.-]+`, `<= 128` bytes,
+    /// excluding `.` and `..`).
     ///
     /// # Errors
     /// Returns [`TypeError`] on invalid length or characters.
@@ -172,7 +177,8 @@ impl From<Relation> for String {
 pub struct TaskId(String);
 
 impl TaskId {
-    /// Parses a validated task ID (`[a-zA-Z0-9_.-]+`, `<= 128` bytes).
+    /// Parses a validated task ID (`[a-zA-Z0-9_.-]+`, `<= 128` bytes,
+    /// excluding `.` and `..`).
     ///
     /// # Errors
     /// Returns [`TypeError`] on invalid length or characters.
@@ -203,6 +209,106 @@ impl TryFrom<String> for TaskId {
 
 impl From<TaskId> for String {
     fn from(value: TaskId) -> Self {
+        value.0
+    }
+}
+
+/// Validated OpenFGA store identifier scoping cache isolation across stores.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct StoreId(String);
+
+impl StoreId {
+    /// Parses a validated store identifier (`[a-zA-Z0-9_.-]+`, `<= 128` bytes,
+    /// excluding `.` and `..`).
+    ///
+    /// # Errors
+    /// Returns [`TypeError`] on invalid length or characters.
+    pub fn parse(raw: &str) -> Result<Self, TypeError> {
+        validate_segment("store_id", raw)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Store identifier string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for StoreId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for StoreId {
+    type Error = TypeError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<StoreId> for String {
+    fn from(value: StoreId) -> Self {
+        value.0
+    }
+}
+
+/// Validated group principal identifier, strictly disjoint from user and service
+/// [`Subject`](tatarus_core::Subject) identifiers (`TG-AUD-096`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GroupId(String);
+
+impl GroupId {
+    /// Parses a group principal identifier (`<group_type>:<group_id>` or `<group_id>`),
+    /// rejecting user (`usr_`, `user:`) and service (`spiffe://`) prefixes as well as
+    /// `.`/`..` path segments.
+    ///
+    /// # Errors
+    /// Returns [`TypeError`] if the identifier is malformed or collides with a user/service prefix.
+    pub fn parse(raw: &str) -> Result<Self, TypeError> {
+        if raw.is_empty() || raw.len() > MAX_IDENT_LEN {
+            return Err(TypeError::InvalidLength { kind: "group_id" });
+        }
+        if raw.starts_with("usr_") || raw.starts_with("spiffe://") {
+            return Err(TypeError::InvalidCharacters { kind: "group_id" });
+        }
+        if let Some((kind_seg, id_seg)) = raw.split_once(':') {
+            if id_seg.contains(':') || kind_seg == "user" {
+                return Err(TypeError::InvalidCharacters { kind: "group_id" });
+            }
+            validate_segment("group_type", kind_seg)?;
+            validate_segment("group_id", id_seg)?;
+        } else {
+            validate_segment("group_id", raw)?;
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Group identifier string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for GroupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for GroupId {
+    type Error = TypeError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<GroupId> for String {
+    fn from(value: GroupId) -> Self {
         value.0
     }
 }

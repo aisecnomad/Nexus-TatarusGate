@@ -91,27 +91,50 @@ impl CheckFailure {
 /// What a check showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// The provider says the session's token is active.
-    Active,
+    /// The provider says the session's token is active, optionally reporting
+    /// when it expires (`exp`).
+    Active {
+        /// The token's `exp` claim from the introspection response, if
+        /// present.
+        exp: Option<UnixMillis>,
+    },
     /// The provider says it is not: the session is over.
     Inactive,
     /// The check proved nothing.
     Failed(CheckFailure),
 }
 
+impl Answer {
+    /// The `exp` timestamp carried by [`Answer::Active`], if any.
+    #[must_use]
+    pub const fn exp(self) -> Option<UnixMillis> {
+        match self {
+            Self::Active { exp } => exp,
+            Self::Inactive | Self::Failed(_) => None,
+        }
+    }
+}
+
 /// What an `active` answer must agree with: the session's identity provider,
-/// the person's subject there, and this Token Service's client identifier.
+/// the person's subject there, this Token Service's client identifier, and
+/// optionally the session (`sid`) and token (`jti`) identifiers.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Expectation {
     issuer: String,
     subject: String,
     client_id: String,
+    sid: Option<String>,
+    jti: Option<String>,
 }
 
 /// Why an expectation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("an expectation member is empty, longer than 512 bytes or holds a control character")]
 pub struct ExpectationError;
+
+fn valid_expectation_member(text: &str) -> bool {
+    (1..=MAX_EXPECTATION_LEN).contains(&text.len()) && !text.chars().any(char::is_control)
+}
 
 impl Expectation {
     /// An expectation, each member 1 to [`MAX_EXPECTATION_LEN`] bytes without
@@ -120,18 +143,46 @@ impl Expectation {
     /// # Errors
     /// [`ExpectationError`] for a member outside those bounds.
     pub fn new(issuer: &str, subject: &str, client_id: &str) -> Result<Self, ExpectationError> {
-        let ok = |text: &str| {
-            (1..=MAX_EXPECTATION_LEN).contains(&text.len()) && !text.chars().any(char::is_control)
-        };
-        if ok(issuer) && ok(subject) && ok(client_id) {
+        if valid_expectation_member(issuer)
+            && valid_expectation_member(subject)
+            && valid_expectation_member(client_id)
+        {
             Ok(Self {
                 issuer: issuer.to_owned(),
                 subject: subject.to_owned(),
                 client_id: client_id.to_owned(),
+                sid: None,
+                jti: None,
             })
         } else {
             Err(ExpectationError)
         }
+    }
+
+    /// Binds this expectation to the identity provider's session identifier (`sid`).
+    ///
+    /// # Errors
+    /// [`ExpectationError`] if `sid` is empty, longer than [`MAX_EXPECTATION_LEN`],
+    /// or contains a control character.
+    pub fn with_sid(mut self, sid: &str) -> Result<Self, ExpectationError> {
+        if !valid_expectation_member(sid) {
+            return Err(ExpectationError);
+        }
+        self.sid = Some(sid.to_owned());
+        Ok(self)
+    }
+
+    /// Binds this expectation to the presented edge token identifier (`jti`).
+    ///
+    /// # Errors
+    /// [`ExpectationError`] if `jti` is empty, longer than [`MAX_EXPECTATION_LEN`],
+    /// or contains a control character.
+    pub fn with_jti(mut self, jti: &str) -> Result<Self, ExpectationError> {
+        if !valid_expectation_member(jti) {
+            return Err(ExpectationError);
+        }
+        self.jti = Some(jti.to_owned());
+        Ok(self)
     }
 
     /// The identity provider's issuer.
@@ -140,10 +191,62 @@ impl Expectation {
         &self.issuer
     }
 
+    /// The person's subject identifier at the identity provider. Personal data:
+    /// do not log.
+    #[must_use]
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
     /// The Token Service's client identifier at the provider.
     #[must_use]
     pub fn client_id(&self) -> &str {
         &self.client_id
+    }
+
+    /// The expected session identifier (`sid`), if bound.
+    #[must_use]
+    pub fn sid(&self) -> Option<&str> {
+        self.sid.as_deref()
+    }
+
+    /// The expected token identifier (`jti`), if bound.
+    #[must_use]
+    pub fn jti(&self) -> Option<&str> {
+        self.jti.as_deref()
+    }
+
+    pub(crate) fn update_token_claims(
+        &mut self,
+        sid: Option<&str>,
+        jti: Option<&str>,
+    ) -> Result<(), ExpectationError> {
+        if let Some(sid) = sid {
+            if !valid_expectation_member(sid) {
+                return Err(ExpectationError);
+            }
+            if let Some(existing) = &self.sid
+                && existing != sid
+            {
+                return Err(ExpectationError);
+            }
+        }
+        if let Some(jti) = jti
+            && !valid_expectation_member(jti)
+        {
+            return Err(ExpectationError);
+        }
+        if let Some(sid) = sid
+            && self.sid.is_none()
+        {
+            self.sid = Some(sid.to_owned());
+        }
+        self.jti = jti.map(str::to_owned);
+        Ok(())
+    }
+
+    pub(crate) fn clear_jti(&mut self) {
+        self.jti = None;
     }
 }
 
@@ -153,6 +256,8 @@ impl fmt::Debug for Expectation {
             .field("issuer", &self.issuer)
             .field("subject_len", &self.subject.len())
             .field("client_id", &self.client_id)
+            .field("has_sid", &self.sid.is_some())
+            .field("has_jti", &self.jti.is_some())
             .finish()
     }
 }
@@ -168,6 +273,10 @@ struct Facts {
     iss: Option<String>,
     #[serde(default, deserialize_with = "string_member")]
     client_id: Option<String>,
+    #[serde(default, deserialize_with = "string_member")]
+    sid: Option<String>,
+    #[serde(default, deserialize_with = "string_member")]
+    jti: Option<String>,
     #[serde(default, deserialize_with = "integer_member")]
     exp: Option<i64>,
 }
@@ -237,22 +346,46 @@ pub fn judge(reply: &IntrospectionReply, expect: &Expectation, now: UnixMillis) 
         None => Answer::Failed(CheckFailure::Malformed),
         Some(false) => Answer::Inactive,
         Some(true) => {
-            let disagrees =
-                |seen: Option<&String>, wanted: &str| seen.is_some_and(|value| value != wanted);
-            if disagrees(facts.sub.as_ref(), &expect.subject)
-                || disagrees(facts.iss.as_ref(), &expect.issuer)
-                || disagrees(facts.client_id.as_ref(), &expect.client_id)
+            if facts
+                .sid
+                .as_deref()
+                .is_some_and(|sid| !valid_expectation_member(sid))
+                || facts
+                    .jti
+                    .as_deref()
+                    .is_some_and(|jti| !valid_expectation_member(jti))
+            {
+                return Answer::Failed(CheckFailure::Malformed);
+            }
+            if facts.sub.as_deref() != Some(expect.subject.as_str())
+                || facts.iss.as_deref() != Some(expect.issuer.as_str())
+                || facts.client_id.as_deref() != Some(expect.client_id.as_str())
             {
                 return Answer::Failed(CheckFailure::Disagrees);
             }
-            if let Some(exp) = facts.exp
-                && exp
-                    .checked_mul(1000)
-                    .is_none_or(|millis| millis <= now.as_millis())
+            if let Some(expected_sid) = &expect.sid
+                && facts.sid.as_deref() != Some(expected_sid.as_str())
             {
-                return Answer::Failed(CheckFailure::Expired);
+                return Answer::Failed(CheckFailure::Disagrees);
             }
-            Answer::Active
+            if let Some(expected_jti) = &expect.jti
+                && facts.jti.as_deref() != Some(expected_jti.as_str())
+            {
+                return Answer::Failed(CheckFailure::Disagrees);
+            }
+            let exp = match facts.exp {
+                Some(exp_secs) => {
+                    let Some(millis) = exp_secs
+                        .checked_mul(1000)
+                        .filter(|millis| *millis > now.as_millis())
+                    else {
+                        return Answer::Failed(CheckFailure::Expired);
+                    };
+                    Some(UnixMillis(millis))
+                }
+                None => None,
+            };
+            Answer::Active { exp }
         }
     }
 }
@@ -352,13 +485,19 @@ mod tests {
 
     #[test]
     fn an_active_answer_that_agrees_is_proof() {
+        let minimal_correlated = r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service"}"#;
         assert_eq!(
-            judge(&reply(r#"{"active":true}"#), &expect(), NOW),
-            Answer::Active
+            judge(&reply(minimal_correlated), &expect(), NOW),
+            Answer::Active { exp: None }
         );
         let full = r#"{"active":true,"sub":"248289761001","iss":"https://idp.example",
             "client_id":"tatarus-token-service","exp":1800000060,"scope":"openid","username":"jdoe"}"#;
-        assert_eq!(judge(&reply(full), &expect(), NOW), Answer::Active);
+        assert_eq!(
+            judge(&reply(full), &expect(), NOW),
+            Answer::Active {
+                exp: Some(UnixMillis(1_800_000_060_000))
+            }
+        );
     }
 
     #[test]
@@ -391,11 +530,49 @@ mod tests {
             (r#"{"active":true} x"#, Malformed),
             (r#"{"active":true,"sub":1}"#, Malformed),
             (r#"{"active":true,"exp":1.5}"#, Malformed),
-            (r#"{"active":true,"sub":"other"}"#, Disagrees),
-            (r#"{"active":true,"iss":"https://evil.example"}"#, Disagrees),
-            (r#"{"active":true,"client_id":"someone-else"}"#, Disagrees),
-            (r#"{"active":true,"exp":1800000000}"#, Expired),
-            (r#"{"active":true,"exp":9223372036854775807}"#, Expired),
+            (r#"{"active":true,"sid":1}"#, Malformed),
+            (r#"{"active":true,"jti":1}"#, Malformed),
+            (
+                r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service","sid":""}"#,
+                Malformed,
+            ),
+            (
+                r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service","jti":"bad\n"}"#,
+                Malformed,
+            ),
+            (r#"{"active":true}"#, Disagrees),
+            (
+                r#"{"active":true,"sub":"248289761001","iss":"https://idp.example"}"#,
+                Disagrees,
+            ),
+            (
+                r#"{"active":true,"sub":"248289761001","client_id":"tatarus-token-service"}"#,
+                Disagrees,
+            ),
+            (
+                r#"{"active":true,"iss":"https://idp.example","client_id":"tatarus-token-service"}"#,
+                Disagrees,
+            ),
+            (
+                r#"{"active":true,"sub":"other","iss":"https://idp.example","client_id":"tatarus-token-service"}"#,
+                Disagrees,
+            ),
+            (
+                r#"{"active":true,"sub":"248289761001","iss":"https://evil.example","client_id":"tatarus-token-service"}"#,
+                Disagrees,
+            ),
+            (
+                r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"someone-else"}"#,
+                Disagrees,
+            ),
+            (
+                r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service","exp":1800000000}"#,
+                Expired,
+            ),
+            (
+                r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service","exp":9223372036854775807}"#,
+                Expired,
+            ),
         ];
         for (body, failure) in cases {
             assert_eq!(
@@ -415,7 +592,9 @@ mod tests {
 
     #[test]
     fn the_status_and_the_media_type_come_first() {
-        let mut r = reply(r#"{"active":true}"#);
+        let mut r = reply(
+            r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service"}"#,
+        );
         for status in [201, 204, 301, 400, 401, 500, 503] {
             r.status = status;
             assert_eq!(
@@ -433,7 +612,7 @@ mod tests {
             );
         }
         r.content_type = Some("Application/JSON; charset=utf-8".to_owned());
-        assert_eq!(judge(&r, &expect(), NOW), Answer::Active);
+        assert_eq!(judge(&r, &expect(), NOW), Answer::Active { exp: None });
     }
 
     #[test]
@@ -451,8 +630,15 @@ mod tests {
 
     #[test]
     fn nothing_personal_is_printed() {
-        let text = format!("{:?}", expect());
+        let expect_bound = expect()
+            .with_sid("secret-sid")
+            .unwrap()
+            .with_jti("secret-jti")
+            .unwrap();
+        let text = format!("{expect_bound:?}");
         assert!(!text.contains("248289761001"), "{text}");
+        assert!(!text.contains("secret-sid"), "{text}");
+        assert!(!text.contains("secret-jti"), "{text}");
         let text = format!("{:?}", reply(r#"{"active":true,"username":"jane"}"#));
         assert!(!text.contains("jane"), "{text}");
     }
@@ -463,5 +649,44 @@ mod tests {
         assert!(Expectation::new("i", "s\n", "c").is_err());
         assert!(Expectation::new("i", "s", &"c".repeat(513)).is_err());
         assert!(Expectation::new("i", &"s".repeat(512), "c").is_ok());
+        assert!(expect().with_sid("").is_err());
+        assert!(expect().with_jti("j\n").is_err());
+        assert!(expect().with_sid(&"s".repeat(513)).is_err());
+        assert!(expect().with_jti(&"j".repeat(512)).is_ok());
+    }
+
+    #[test]
+    fn sid_and_jti_correlation_is_enforced_when_configured() {
+        let bound = expect()
+            .with_sid("sid-1")
+            .unwrap()
+            .with_jti("jti-1")
+            .unwrap();
+        assert_eq!(bound.subject(), "248289761001");
+        assert_eq!(bound.sid(), Some("sid-1"));
+        assert_eq!(bound.jti(), Some("jti-1"));
+
+        let missing_both = r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service"}"#;
+        assert_eq!(
+            judge(&reply(missing_both), &bound, NOW),
+            Answer::Failed(CheckFailure::Disagrees)
+        );
+        let wrong_sid = r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service","sid":"sid-other","jti":"jti-1"}"#;
+        assert_eq!(
+            judge(&reply(wrong_sid), &bound, NOW),
+            Answer::Failed(CheckFailure::Disagrees)
+        );
+        let wrong_jti = r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service","sid":"sid-1","jti":"jti-other"}"#;
+        assert_eq!(
+            judge(&reply(wrong_jti), &bound, NOW),
+            Answer::Failed(CheckFailure::Disagrees)
+        );
+        let matched = r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service","sid":"sid-1","jti":"jti-1","exp":1800000010}"#;
+        assert_eq!(
+            judge(&reply(matched), &bound, NOW),
+            Answer::Active {
+                exp: Some(UnixMillis(1_800_000_010_000))
+            }
+        );
     }
 }

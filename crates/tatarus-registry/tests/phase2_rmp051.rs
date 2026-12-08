@@ -986,3 +986,26 @@ fn time_aware_tool_lookups_fail_closed_under_quarantine_for_internal_and_remote_
         Some(&billing_scope)
     );
 }
+
+#[test]
+fn cross_language_registry_fixture_loads_in_rust() {
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/contracts/tatarus-registry");
+
+    let roots_bytes = std::fs::read(fixture_dir.join("trust-roots.json")).unwrap();
+    let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
+    let v1_bytes = std::fs::read(fixture_dir.join("registry-v1.dsse.json")).unwrap();
+    let v2_bytes = std::fs::read(fixture_dir.join("registry-v2.dsse.json")).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let guard = VersionGuard::open(&dir.path().join("ver.json")).unwrap();
+    let r1 = Registry::load(&v1_bytes, &roots, &guard, NOW).unwrap();
+    assert_eq!(r1.version(), 1);
+    assert_eq!(r1.backends().len(), 2);
+    assert_eq!(r1.signers().len(), 2);
+
+    let r2 = Registry::load(&v2_bytes, &roots, &guard, NOW.plus(DAY)).unwrap();
+    assert_eq!(r2.version(), 2);
+    assert_eq!(r2.backends().len(), 1);
+    assert_eq!(r2.remote_saas_mcp().len(), 1);
+}

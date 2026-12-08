@@ -153,11 +153,17 @@ impl ApprovalSubject {
         if self.expires_at.as_millis() <= 0 {
             return Err(ApprovalError::Invalid("expires_at must be positive"));
         }
-        // `arguments` must be a JSON object and its canonical encoding must
-        // re-parse under `tatarus_canon::parse`, catching any programmatically
-        // constructed float in `[2^53, 10^21)` that would fail strict re-parse.
-        if !matches!(self.arguments, Value::Object(_)) {
+        // `arguments` must be a JSON object, fit within display bounds, and
+        // round-trip identically under `tatarus_canon::parse`, catching any
+        // programmatically constructed float in `[2^53, 10^21)` that would fail
+        // strict re-parse.
+        let Value::Object(arg_map) = &self.arguments else {
             return Err(ApprovalError::Invalid("arguments must be a JSON object"));
+        };
+        if arg_map.len() > crate::display::MAX_DISPLAY_ARGUMENTS {
+            return Err(ApprovalError::Invalid(
+                "arguments exceed maximum displayable argument count",
+            ));
         }
         let arg_bytes = to_canonical_bytes(&self.arguments);
         let reparsed = parse(&arg_bytes, &Limits::DEFAULT)

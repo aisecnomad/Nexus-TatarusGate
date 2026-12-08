@@ -388,6 +388,20 @@ fn cases() -> Vec<Case> {
             || with_claim("sub_id", iss_sub(OKTA, "00u-target")),
             SubjectIssuerNotAllowed,
         ),
+        (
+            "an unenrolled SCIM user resource",
+            || {
+                let mut c = claims(
+                    OKTA,
+                    SCIM_DEACTIVATE,
+                    json!({"format": "scim", "uri": "/Users/not-enrolled"}),
+                    "jti-scim-unenrolled",
+                );
+                c["sub_id"] = json!({"format": "scim", "uri": "/Users/not-enrolled"});
+                okta(&okta_header(), &c)
+            },
+            SubjectNotEnrolled,
+        ),
     ]
 }
 
@@ -417,15 +431,13 @@ fn a_body_that_is_not_utf8_is_not_compact() {
 
 #[test]
 fn a_reused_jti_with_other_bytes_is_processed_and_reported() {
-    // Review finding R3: refusing a validly signed token because its jti was
-    // used before (two feeds of one transmitter, or a decoy sent first by a
-    // holder of the issuer's key) only loses a revocation. It is processed,
-    // and the reuse is reported for an alert.
+    // Review finding R3 + NTG-SWARM-040: refusing a validly signed token because
+    // its jti was used before loses a revocation, while overwriting the first
+    // digest breaks idempotent retries of the first token. Both are processed
+    // and both preserve Seen::Same idempotency on retry.
     let h = Harness::new();
-    assert!(matches!(
-        h.receive(&okta_session_revoked("00u-alice", "1001")),
-        Delivery::Accepted(_)
-    ));
+    let alice = okta_session_revoked("00u-alice", "1001");
+    assert!(matches!(h.receive(&alice), Delivery::Accepted(_)));
     let bob = sign(
         &keys().okta_current,
         &okta_header(),
@@ -448,13 +460,24 @@ fn a_reused_jti_with_other_bytes_is_processed_and_reported() {
     let bob_handle = handle_of(OKTA_TENANT, OKTA_USERS, "00u-bob");
     assert!(h.sink.writes().iter().any(|w| w.user == bob_handle));
     assert_eq!(h.sink.writes().len(), 2);
-    // The newer token is what the store now holds: its repeat is a repeat.
+    // Retrying the original SET must remain idempotent (repeat: true, no extra write).
+    match h.receive(&alice) {
+        Delivery::Accepted(accepted) => {
+            assert!(accepted.repeat);
+            assert!(!accepted.jti_reused);
+        }
+        other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
+            panic!("alice's retry should be idempotent: {other:?}")
+        }
+    }
+    // Retrying the collided token is also a repeat.
     match h.receive(&bob) {
         Delivery::Accepted(accepted) => assert!(accepted.repeat),
         other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
             panic!("{other:?}")
         }
     }
+    assert_eq!(h.sink.writes().len(), 2);
 }
 
 #[test]
