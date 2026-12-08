@@ -212,7 +212,7 @@ async fn real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_o
         .into_parts();
     assert_eq!(payload, PAYLOAD);
     let intent_durable = open.intent().expect("durable intent");
-    assert!(intent_durable.acks.len() >= 2);
+    assert!(intent_durable.acks().len() >= 2);
 
     // Token Service writes its matching mint record and approval use to the same real mTLS WAL.
     let ts_transport = Arc::new(MtlsTransport::new(Client::new(id_source(

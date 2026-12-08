@@ -486,3 +486,144 @@ fn cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts(
         "rogue node cross-instance receipt must raise StructuralDiscrepancy"
     );
 }
+
+#[test]
+fn policy_enforced_bridge_reconciliation_rejects_engine_forged_mint_and_approval_cc_swarm_025() {
+    use tatarus_audit_ledger::reconcile_ledger_and_wal_with_policy;
+    use tatarus_core::{KeyId, PersonId, TicketId};
+    use tatarus_wal::statement::{ApprovalUse, Approver, Approvers};
+    use tatarus_wal::{FindingKind, StatementKind, WalAccess};
+
+    let world = AuditTestWorld::new();
+    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+
+    let (engine_node, engine_key, engine_enrolled) = world.enrol_node("gateway-engine-025", T0);
+    let (ts_node, _ts_key, ts_enrolled) = world.enrol_node("token-svc-025", T0);
+    let engine_chain = engine_enrolled.chain;
+    ledger
+        .register_node_chain(engine_chain.clone(), &world.roots, T0)
+        .unwrap();
+    ledger
+        .register_node_chain(ts_enrolled.chain, &world.roots, T0)
+        .unwrap();
+
+    let access = WalAccess::new()
+        .allow_writer(
+            engine_node.clone(),
+            [
+                StatementKind::DispatchIntent,
+                StatementKind::DispatchOutcome,
+            ],
+        )
+        .allow_writer(
+            ts_node,
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        );
+
+    let op_id = OperationId::from_random([0x25; 16]);
+    let approval_h = sha256(b"approved-high-impact-op-25");
+    let mut intent_stmt = make_intent(&engine_node, &op_id, T0);
+    intent_stmt.approval_h = Some(approval_h);
+    let intent_rec = WalRecord::sign(&Statement::Intent(intent_stmt), &engine_key)
+        .unwrap()
+        .with_chain(Arc::new(engine_chain.clone()));
+
+    let outcome_rec = WalRecord::sign(
+        &Statement::Outcome(DispatchOutcome {
+            operation_id: op_id.clone(),
+            node: engine_node.clone(),
+            time: T0.plus(Duration::from_secs(1)),
+            outcome: Outcome::Committed,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        }),
+        &engine_key,
+    )
+    .unwrap()
+    .with_chain(Arc::new(engine_chain.clone()));
+
+    // Compromised Engine key signs a self-named MintRecord and ApprovalUse to cover its tracks.
+    let mut forged_mint_stmt = make_mint(
+        &engine_node,
+        Some(op_id.clone()),
+        Jti::from_random([0x52; 16]),
+        T0,
+    );
+    forged_mint_stmt.approval_h = Some(approval_h);
+    let forged_mint_rec = WalRecord::sign(&Statement::Mint(forged_mint_stmt), &engine_key)
+        .unwrap()
+        .with_chain(Arc::new(engine_chain.clone()));
+
+    let forged_approval_rec = WalRecord::sign(
+        &Statement::ApprovalUse(ApprovalUse {
+            ticket_id: TicketId::parse("apr-7d4f9c40-83a0-4f31-8e4d-9a5b3c7d0025").unwrap(),
+            h: approval_h,
+            txn: Txn::from_random([0x22; 16]),
+            approvers: Approvers::new(vec![Approver {
+                person: PersonId::parse("person_alice").unwrap(),
+                key_id: KeyId::parse("ed25519_0000000000000001").unwrap(),
+            }])
+            .unwrap(),
+            time: T0,
+            operation_id: op_id.clone(),
+        }),
+        &engine_key,
+    )
+    .unwrap()
+    .with_chain(Arc::new(engine_chain));
+
+    // Engine also records an Allow receipt in the Audit Ledger.
+    let mut receipt_body = sample_receipt_body(
+        &engine_node,
+        1,
+        T0.plus(Duration::from_secs(1)),
+        Some(op_id.clone()),
+        None,
+    );
+    receipt_body.txn = Txn::from_random([0x22; 16]);
+    let (r1, _) = SignedReceipt::sign(receipt_body, None, &engine_key).unwrap();
+    ledger
+        .append_receipt(&r1, &world.roots, T0.plus(Duration::from_secs(1)))
+        .unwrap();
+
+    let check_time = T0.plus(Duration::from_secs(2));
+    let report = reconcile_ledger_and_wal_with_policy(
+        &ledger,
+        &[
+            intent_rec,
+            outcome_rec,
+            forged_mint_rec,
+            forged_approval_rec,
+        ],
+        &access,
+        |rec| {
+            let chain = rec.chain().ok_or(tatarus_wal::RecordError::UnknownKey)?;
+            let cert = verify_node_chain(chain, &world.roots, check_time)?;
+            rec.verify(&cert)
+        },
+        check_time,
+    );
+
+    let wal_kinds: Vec<FindingKind> = report.wal_findings.iter().map(|f| f.kind).collect();
+    assert!(
+        wal_kinds.contains(&FindingKind::HighImpactWithoutMint),
+        "{wal_kinds:?}"
+    );
+    assert!(
+        wal_kinds.contains(&FindingKind::ApprovedWithoutApprovalUse),
+        "{wal_kinds:?}"
+    );
+    assert!(
+        wal_kinds.contains(&FindingKind::UnverifiedRecord),
+        "{wal_kinds:?}"
+    );
+    assert!(
+        report
+            .alerts
+            .iter()
+            .any(|a| a.kind == AuditAlertKind::InvalidRecordSignature),
+        "policy-rejected forged WAL records must raise InvalidRecordSignature: {:?}",
+        report.alerts
+    );
+}

@@ -41,8 +41,12 @@ pub mod reconcile_bridge;
 
 pub use chain::{
     AuditLedger, ChainGap, CheckpointPayload, CheckpointStatus, CountersignedCheckpoint,
-    EvidencePack, GapStatus, LagAlert, LedgerError, NodeInstanceId, NodeStreamState, ReceiptBody,
-    ReceiptDecision, ReceiptEnvelopePayload, SignedCheckpoint, SignedReceipt,
+    EvidencePack, GapStatus, LEDGER_CHECKPOINT_COUNTERSIGNATURE_PAYLOAD_TYPE,
+    LEDGER_COUNTERSIGNATURE_SCHEMA, LagAlert, LedgerCountersignaturePayload, LedgerError,
+    MAX_CHECKPOINTS_PER_INSTANCE, MAX_PENDING_CHECKPOINT_DISTANCE,
+    MAX_PENDING_CHECKPOINTS_PER_INSTANCE, MAX_RECEIPTS_PER_INSTANCE, NodeInstanceId,
+    NodeStreamState, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload, SignedCheckpoint,
+    SignedReceipt,
 };
 pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,
@@ -55,4 +59,6 @@ pub use merkle::{
 };
 pub use reconcile_bridge::{
     AuditAlert, AuditAlertKind, LedgerReconciliationReport, reconcile_ledger_and_wal,
+    reconcile_ledger_and_wal_with_policy, reconcile_verified_records,
+    reconcile_verified_records_with_policy,
 };

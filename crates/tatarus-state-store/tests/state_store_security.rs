@@ -981,3 +981,69 @@ fn zone_distinctness_normalizes_case_and_replay_cache_isolates_per_subject_quota
         )
         .unwrap();
 }
+
+#[test]
+fn primary_loss_is_sticky_across_failover_and_clock_rollback_cca_019() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000219").unwrap();
+    db.open_txn(
+        &lease,
+        TxnRecord {
+            txn: txn.clone(),
+            tenant_id: "tenant-a".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 10,
+            remaining_hops: 2,
+            created_at: T0,
+        },
+        Duration::from_millis(2),
+    )
+    .unwrap();
+
+    let lost_at = T0.plus(Duration::from_secs(100));
+    db.simulate_primary_loss(lost_at);
+
+    // Clock rollback (`now < lost_at`) MUST fail closed as expired (`CCA-019`).
+    assert_eq!(
+        db.read_live_txn(&txn, lost_at.minus(Duration::from_secs(1))),
+        Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss)
+    );
+    // Past 60s survival window fails closed.
+    assert_eq!(
+        db.read_live_txn(&txn, lost_at.plus(Duration::from_secs(61))),
+        Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss)
+    );
+
+    // Attempting begin_failover, simulate_zone_loss, or complete_failover MUST NOT
+    // overwrite PrimaryLost or resurrect ended trees!
+    db.begin_failover();
+    db.simulate_zone_loss("az-1").unwrap();
+    assert_eq!(
+        db.complete_failover("pg-primary-az2", "az-2"),
+        Err(StateStoreError::PrimaryLostStopped)
+    );
+    assert_eq!(
+        db.read_live_txn(&txn, lost_at.plus(Duration::from_secs(3600))),
+        Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss)
+    );
+    assert_eq!(
+        db.commit_mint_tx(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn,
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 10,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(2),
+        ),
+        Err(StateStoreError::PrimaryLostStopped)
+    );
+}

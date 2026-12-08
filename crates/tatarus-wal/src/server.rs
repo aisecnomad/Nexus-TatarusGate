@@ -321,6 +321,7 @@ async fn append(
             tracing::debug!(%error, "refused a statement that did not verify");
             let stage = match error {
                 RecordError::EvaluationCustody => Stage::Dispatch,
+                RecordError::UnauthorizedKind => Stage::Admit,
                 RecordError::Statement(_) | RecordError::Malformed => Stage::Validate,
                 RecordError::UnknownPayloadType
                 | RecordError::PayloadTooLarge

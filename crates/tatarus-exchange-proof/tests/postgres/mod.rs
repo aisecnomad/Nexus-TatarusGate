@@ -192,8 +192,27 @@ fn durable_nonce_consumption() {
         .status
         .success()
     );
-    let lab = Lab::new();
+    let now = tatarus_core::Clock::now(&tatarus_core::SystemClock);
+    let lab = Lab::at(now);
     let proof = lab.proof();
+    // CCA-046: far-future expiry (including i64::MAX) is refused inside consume().
+    assert!(
+        !db.sql(
+            "SET ROLE proof_writer; SELECT tatarus_proof.consume('issuer', 'cde6cd57-7d48-47b5-861a-78379f016831', 9223372036854775807);",
+            &[]
+        )
+        .status
+        .success()
+    );
+    // CCA-046: far-future collect() cutoff is refused regardless of nonce rows.
+    assert!(
+        !db.sql(
+            "SET ROLE proof_collector; SELECT tatarus_proof.collect(3000000000000000000);",
+            &[]
+        )
+        .status
+        .success()
+    );
     let winners = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..8 {
@@ -212,7 +231,7 @@ fn durable_nonce_consumption() {
         lab.check(&proof, &lab.request(), &db),
         Err(ProofError::Replay(ReplayError::AlreadyUsed))
     );
-    let expiry = NOW.plus(Duration::from_secs(60)).as_millis();
+    let expiry = now.plus(Duration::from_secs(60)).as_millis();
     assert_eq!(
         db.must_sql(&format!(
             "SET ROLE proof_collector; SELECT tatarus_proof.collect({expiry});"
@@ -228,7 +247,7 @@ fn durable_nonce_consumption() {
         db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;"),
         "0"
     );
-    let fresh = NOW.plus(Duration::from_secs(61));
+    let fresh = now.plus(Duration::from_secs(61));
     lab.clock.set(fresh);
     let next = sign(&lab.signer, &lab.leaf, &lab.request(), fresh).unwrap();
     assert_eq!(lab.check(&next, &lab.request(), &db), Ok(()));

@@ -42,7 +42,10 @@ pub use client::{
     ReplicationMode, Transport, TransportError, WalClient, WalError,
 };
 pub use framed::{FramedLog, FramedLogOptions, LogError};
-pub use reconcile::{Finding, FindingKind, ReceiptSummary, UnverifiedRecord, reconcile};
+pub use reconcile::{
+    Finding, FindingKind, ReceiptSummary, UNRESOLVED_OUTCOME_AFTER, UnverifiedRecord, reconcile,
+    reconcile_with_policy,
+};
 pub use record::{NodeSigner, RecordError, SignerError, VerifiedRecord, WalRecord};
 pub use server::{ReplicaConfig, WalAccess, serve};
 pub use statement::{Statement, StatementKind};

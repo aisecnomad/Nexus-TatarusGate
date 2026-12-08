@@ -355,11 +355,7 @@ impl Transport for Replicas {
                         replica: slot,
                         digest,
                     });
-                    Ok(ReplicaAck {
-                        replica: replica_id(slot),
-                        digest,
-                        position: 1,
-                    })
+                    Ok(ReplicaAck::new(replica_id(slot), digest, 1))
                 }
                 Mode::Refuse => Err(TransportError::Refused(
                     tatarus_core::Reason::RecordUnavailable,

@@ -4050,7 +4050,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 2 s, verifies DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback, and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained) when statements are withheld, stopping high-impact and destructive operations first.
+**Shows.** AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 500 ms, verifies DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback, and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained) when statements are withheld, stopping high-impact and destructive operations first.
 
 **Does not show.** A live RFC 8915 NTS daemon on cluster hosts or continuous multi-node freshness measurement in production.
 

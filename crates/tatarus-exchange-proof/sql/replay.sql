@@ -54,6 +54,11 @@ BEGIN
     IF octet_length(actor) NOT BETWEEN 1 AND 2048 OR expiry < 0 THEN
         RAISE EXCEPTION 'invalid replay admission' USING ERRCODE = '22023';
     END IF;
+    -- Bound proof expiry against the database clock + TOKEN_MAX_TTL (60s) + skew (60s)
+    -- so a caller with EXECUTE cannot insert far-future rows (`CCA-046`).
+    IF expiry > (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint + 120000 THEN
+        RAISE EXCEPTION 'proof expiry exceeds maximum lifetime' USING ERRCODE = '22023';
+    END IF;
     SELECT through_ms INTO STRICT watermark FROM tatarus_proof.collection
         WHERE singleton FOR SHARE;
     IF expiry <= watermark THEN
@@ -67,8 +72,9 @@ END
 $$;
 
 -- A privileged collector supplies its authenticated time. Each transaction
--- bounds its writes and rejects unbounded future cutoffs (`TG-AUD-066`) so an
--- erroneous collector clock (e.g. year 2100) cannot permanently brick `consume`.
+-- bounds its writes and rejects unbounded future cutoffs (`TG-AUD-066`,
+-- `CCA-046`) using only the database clock so an erroneous collector clock or
+-- far-future nonce row cannot overflow `bigint` or permanently brick `consume`.
 CREATE FUNCTION tatarus_proof.collect(cutoff bigint)
 RETURNS bigint LANGUAGE plpgsql STRICT SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -81,10 +87,7 @@ BEGIN
         OR current_setting('synchronous_commit') NOT IN ('on', 'remote_apply') THEN
         RAISE EXCEPTION 'durable proof replay collection unavailable' USING ERRCODE = '55000';
     END IF;
-    SELECT greatest(
-        (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint + 60000,
-        COALESCE((SELECT max(expires_ms) FROM tatarus_proof.nonce), -1) + 60000
-    ) INTO STRICT max_cutoff;
+    max_cutoff := (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint + 60000;
     IF cutoff < 0 OR cutoff > max_cutoff THEN
         RAISE EXCEPTION 'invalid replay collection time' USING ERRCODE = '22023';
     END IF;

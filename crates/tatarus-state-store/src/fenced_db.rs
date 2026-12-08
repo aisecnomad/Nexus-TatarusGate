@@ -200,6 +200,7 @@ pub struct FencedTokenDatabase {
     zones: BTreeMap<String, ZoneReplicaState>,
     active_lease: PrimaryLease,
     db_state: ClusterDbState,
+    primary_loss_ended_before: Option<UnixMillis>,
     require_configured_bucket_limits: bool,
 }
 
@@ -242,6 +243,7 @@ impl FencedTokenDatabase {
                 zones,
                 active_lease: lease.clone(),
                 db_state: ClusterDbState::Healthy,
+                primary_loss_ended_before: None,
                 require_configured_bucket_limits: false,
             },
             lease,
@@ -278,6 +280,8 @@ impl FencedTokenDatabase {
     /// Simulates losing one availability zone (`RMP-041`, `DEP-077`, `DEP-087`).
     /// If the primary resided in the lost zone, caller must invoke [`Self::complete_failover`].
     ///
+    /// Preserves [`ClusterDbState::PrimaryLost`] if already active (`CCA-019`).
+    ///
     /// # Errors
     /// Returns [`StateStoreError::ZoneUnavailable`] if `zone` is unknown.
     pub fn simulate_zone_loss(&mut self, zone: &str) -> Result<(), StateStoreError> {
@@ -288,7 +292,9 @@ impl FencedTokenDatabase {
             return Err(StateStoreError::ZoneUnavailable);
         };
         replica.online = false;
-        if self.active_lease.zone == norm {
+        if self.active_lease.zone == norm
+            && !matches!(self.db_state, ClusterDbState::PrimaryLost { .. })
+        {
             self.db_state = ClusterDbState::FailoverInProgress;
         }
         Ok(())
@@ -339,19 +345,27 @@ impl FencedTokenDatabase {
     }
 
     /// Begins a planned or unplanned failover (`DEP-166`, `DEP-168`).
+    ///
+    /// [`ClusterDbState::PrimaryLost`] is sticky (`CCA-019`) and cannot be
+    /// overwritten by `begin_failover`.
     pub fn begin_failover(&mut self) {
-        self.db_state = ClusterDbState::FailoverInProgress;
+        if !matches!(self.db_state, ClusterDbState::PrimaryLost { .. }) {
+            self.db_state = ClusterDbState::FailoverInProgress;
+        }
     }
 
     /// Completes a fenced failover to `new_primary_id` in `new_zone`, strictly
     /// incrementing [`FencingEpoch`] so any partitioned former primary is
     /// permanently fenced (`RMP-038`, `DEP-078`).
     ///
-    /// Fails closed with [`StateStoreError::QuorumUnavailable`] if fewer than 2
-    /// availability zones are online (`AG-AUD-035`).
+    /// Fails closed with [`StateStoreError::PrimaryLostStopped`] while
+    /// [`ClusterDbState::PrimaryLost`] is active (`CCA-019`), or
+    /// [`StateStoreError::QuorumUnavailable`] if fewer than 2 availability zones
+    /// are online (`AG-AUD-035`).
     ///
     /// # Errors
-    /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online,
+    /// Returns [`StateStoreError::PrimaryLostStopped`] while regional primary loss
+    /// is active, [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online,
     /// or [`StateStoreError::QuorumUnavailable`] if write quorum (< 2 online zones)
     /// is lost.
     pub fn complete_failover(
@@ -359,6 +373,9 @@ impl FencedTokenDatabase {
         new_primary_id: impl Into<String>,
         new_zone: &str,
     ) -> Result<PrimaryLease, StateStoreError> {
+        if matches!(self.db_state, ClusterDbState::PrimaryLost { .. }) {
+            return Err(StateStoreError::PrimaryLostStopped);
+        }
         let Some(norm_zone) = crate::topology::normalize_failure_domain_id(new_zone) else {
             return Err(StateStoreError::ZoneUnavailable);
         };
@@ -380,9 +397,24 @@ impl FencedTokenDatabase {
         Ok(new_lease)
     }
 
-    /// Marks the entire primary database as lost in the region (`DEP-171`, `DEP-172`).
+    /// Marks the entire primary database as lost in the region (`DEP-171`, `DEP-172`, `CCA-019`).
+    ///
+    /// `PrimaryLost` is sticky: repeated calls keep the earliest `lost_at` and
+    /// persist `ended_before = lost_at + 60s` so trees active before primary loss
+    /// can never be resurrected.
     pub fn simulate_primary_loss(&mut self, lost_at: UnixMillis) {
-        self.db_state = ClusterDbState::PrimaryLost { lost_at };
+        let effective_lost_at = match self.db_state {
+            ClusterDbState::PrimaryLost { lost_at: existing } => existing.min(lost_at),
+            ClusterDbState::Healthy | ClusterDbState::FailoverInProgress => lost_at,
+        };
+        self.db_state = ClusterDbState::PrimaryLost {
+            lost_at: effective_lost_at,
+        };
+        let ended_before = effective_lost_at.plus(PRIMARY_LOSS_TREE_SURVIVAL);
+        self.primary_loss_ended_before = Some(
+            self.primary_loss_ended_before
+                .map_or(ended_before, |prev| prev.max(ended_before)),
+        );
     }
 
     fn verify_write_lease(
@@ -561,6 +593,12 @@ impl FencedTokenDatabase {
             .txns
             .get(&tx.txn)
             .ok_or(StateStoreError::UnknownTxn)?;
+        if self
+            .primary_loss_ended_before
+            .is_some_and(|ended_before| existing_txn.created_at <= ended_before)
+        {
+            return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
+        }
         if existing_txn.tenant_id != tx.tenant_id {
             return Err(StateStoreError::TenantMismatch);
         }
@@ -656,25 +694,33 @@ impl FencedTokenDatabase {
     /// Reads an already-live delegation tree (`Txn`) record (`DEP-086`, `DEP-166`, `DEP-171`).
     ///
     /// - During `FailoverInProgress`, live trees continue reading from any online zone replica (`DEP-166`).
-    /// - During `PrimaryLost`, live trees expire once `now - lost_at > 60s` (`DEP-171`).
+    /// - During `PrimaryLost`, live trees expire once `now - lost_at > 60s` or if `now < lost_at`
+    ///   (clock rollback fails closed, `DEP-171`, `CCA-019`).
     ///
     /// # Errors
     /// Returns [`StateStoreError`] if the tree expired after primary loss, no online
     /// replica exists, or the tree is unknown.
     pub fn read_live_txn(&self, txn: &Txn, now: UnixMillis) -> Result<TxnRecord, StateStoreError> {
         if let ClusterDbState::PrimaryLost { lost_at } = self.db_state
-            && now.since(lost_at) > PRIMARY_LOSS_TREE_SURVIVAL
+            && (now < lost_at || now.since(lost_at) > PRIMARY_LOSS_TREE_SURVIVAL)
         {
             return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
         }
         let replica = self
             .authoritative_online_replica()
             .ok_or(StateStoreError::ZoneUnavailable)?;
-        replica
+        let record = replica
             .txns
             .get(txn)
             .cloned()
-            .ok_or(StateStoreError::UnknownTxn)
+            .ok_or(StateStoreError::UnknownTxn)?;
+        if let Some(ended_before) = self.primary_loss_ended_before
+            && now > ended_before
+            && record.created_at <= ended_before
+        {
+            return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
+        }
+        Ok(record)
     }
 
     /// Reads the authoritative running total for `(tenant_id, limit_bucket)` from

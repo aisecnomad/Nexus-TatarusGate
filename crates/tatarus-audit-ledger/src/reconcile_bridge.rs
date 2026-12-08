@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use tatarus_core::{Jti, OperationId, Outcome, Sha256Digest, UnixMillis};
 use tatarus_wal::reconcile::{
     Finding, FindingKind, RECEIPT_GRACE, ReceiptSummary, UnverifiedRecord, VerifiedRecords,
-    reconcile,
+    reconcile, reconcile_with_policy,
 };
-use tatarus_wal::{VerifiedRecord, WalRecord};
+use tatarus_wal::{VerifiedRecord, WalAccess, WalRecord};
 
 use crate::chain::{AuditLedger, ReceiptBody, ReceiptDecision};
 
@@ -68,6 +68,10 @@ impl LedgerReconciliationReport {
 
 /// Verifies raw [`WalRecord`]s via `verify_record`, partitions verified vs [`UnverifiedRecord`]s,
 /// and reconciles them against `ledger` at timestamp `now` (`OBS-051`, `OBS-076..081`).
+///
+/// For end-to-end enforcement of writer statement-kind authority (rejecting e.g. an Engine key
+/// forging a `MintRecord` or `ApprovalUse` in a compromised replica or union reader,
+/// `CC-SWARM-025`), prefer [`reconcile_ledger_and_wal_with_policy`].
 pub fn reconcile_ledger_and_wal<F>(
     ledger: &AuditLedger,
     raw_wal_records: &[WalRecord],
@@ -95,9 +99,162 @@ where
     )
 }
 
+/// Verifies raw [`WalRecord`]s via `verify_record`, enforces `access` statement-kind write
+/// authority end-to-end (`CC-SWARM-025`), and reconciles them against `ledger` at `now`.
+///
+/// Any record whose certified signing workload is not permitted by `access` to write that
+/// statement kind is excluded from the join and reported as `InvalidRecordSignature` /
+/// `FindingKind::UnverifiedRecord`, preventing forged mints or approval uses from masking
+/// `HighImpactWithoutMint` or `ApprovedWithoutApprovalUse`.
+pub fn reconcile_ledger_and_wal_with_policy<F>(
+    ledger: &AuditLedger,
+    raw_wal_records: &[WalRecord],
+    access: &WalAccess,
+    mut verify_record: F,
+    now: UnixMillis,
+) -> LedgerReconciliationReport
+where
+    F: FnMut(&WalRecord) -> Result<VerifiedRecord, tatarus_wal::RecordError>,
+{
+    let mut verified_list = Vec::with_capacity(raw_wal_records.len());
+    let mut unverified_list = Vec::new();
+
+    for raw in raw_wal_records {
+        match verify_record(raw) {
+            Ok(v) => match v.check_access(access) {
+                Ok(()) => verified_list.push(v),
+                Err(err) => unverified_list.push(UnverifiedRecord::new(raw, err)),
+            },
+            Err(err) => unverified_list.push(UnverifiedRecord::new(raw, err)),
+        }
+    }
+
+    let (verified_records, policy_rejected) =
+        VerifiedRecords::from_verified_with_policy(verified_list, access);
+    unverified_list.extend(policy_rejected);
+
+    reconcile_verified_records_with_policy(ledger, &verified_records, &unverified_list, access, now)
+}
+
 fn is_valid_execution_receipt(receipt: &ReceiptBody) -> bool {
     receipt.decision == ReceiptDecision::Allow
         && matches!(receipt.dispatch_outcome, None | Some(Outcome::Committed))
+}
+
+/// Pure completeness reconciliation over already-partitioned [`VerifiedRecords`] and
+/// [`UnverifiedRecord`]s, additionally enforcing `access` statement-kind authority
+/// (`CC-SWARM-025`).
+#[must_use]
+pub fn reconcile_verified_records_with_policy(
+    ledger: &AuditLedger,
+    verified: &VerifiedRecords,
+    unverified: &[UnverifiedRecord],
+    access: &WalAccess,
+    now: UnixMillis,
+) -> LedgerReconciliationReport {
+    use tatarus_wal::StatementKind;
+
+    let mut filtered = VerifiedRecords::default();
+    let mut extra_unverified = Vec::new();
+    for r in &verified.intents {
+        if access.may_write(r.subject(), StatementKind::DispatchIntent) {
+            filtered.intents.push(r.clone());
+        } else {
+            extra_unverified.push(r.digest());
+        }
+    }
+    for r in &verified.outcomes {
+        if access.may_write(r.subject(), StatementKind::DispatchOutcome) {
+            filtered.outcomes.push(r.clone());
+        } else {
+            extra_unverified.push(r.digest());
+        }
+    }
+    for r in &verified.mints {
+        if access.may_write(r.subject(), StatementKind::MintRecord) {
+            filtered.mints.push(r.clone());
+        } else {
+            extra_unverified.push(r.digest());
+        }
+    }
+    for r in &verified.approval_uses {
+        if access.may_write(r.subject(), StatementKind::ApprovalUse) {
+            filtered.approval_uses.push(r.clone());
+        } else {
+            extra_unverified.push(r.digest());
+        }
+    }
+    for r in &verified.revocations {
+        if access.may_write(r.subject(), StatementKind::RevocationAccepted) {
+            filtered.revocations.push(r.clone());
+        } else {
+            extra_unverified.push(r.digest());
+        }
+    }
+
+    let wal_findings = reconcile_with_policy(
+        &verified.intents,
+        &verified.outcomes,
+        &verified.mints,
+        &verified.approval_uses,
+        &ReceiptSummary::new(collect_valid_execution_ops(ledger, &filtered)),
+        unverified,
+        access,
+        now,
+    );
+    let mut report = reconcile_verified_records_inner(ledger, &filtered, wal_findings, now);
+    // Ensure any policy-rejected revocation digest (which `reconcile_with_policy` skips)
+    // is still surfaced as an `InvalidRecordSignature` alert.
+    for digest in extra_unverified {
+        let already = report
+            .alerts
+            .iter()
+            .any(|a| a.wal_record_digests.contains(&digest));
+        if !already {
+            report.alerts.push(AuditAlert {
+                kind: AuditAlertKind::InvalidRecordSignature,
+                operation_id: None,
+                jti: None,
+                wal_record_digests: vec![digest],
+                summary: FindingKind::UnverifiedRecord.summary(),
+            });
+        }
+    }
+    report.alerts.sort();
+    report.alerts.dedup();
+    report
+}
+
+fn collect_valid_execution_ops(
+    ledger: &AuditLedger,
+    verified: &VerifiedRecords,
+) -> BTreeSet<OperationId> {
+    let mut intents_by_op: BTreeMap<&OperationId, Vec<_>> = BTreeMap::new();
+    for attested in &verified.intents {
+        intents_by_op
+            .entry(&attested.statement().operation_id)
+            .or_default()
+            .push(attested);
+    }
+    let mut valid_execution_ops: BTreeSet<OperationId> = BTreeSet::new();
+    for (inst, r) in ledger.verified_receipts_with_instance() {
+        if let Some(op_id) = &r.operation_id {
+            let intent_ok = intents_by_op.get(op_id).is_some_and(|intents| {
+                intents.iter().any(|attested| {
+                    let i = attested.statement();
+                    inst.node_id == i.node
+                        && r.node_id == i.node
+                        && r.txn == i.txn
+                        && r.sub == i.sub
+                        && r.actor == i.actor
+                })
+            });
+            if is_valid_execution_receipt(r) && intent_ok {
+                valid_execution_ops.insert(op_id.clone());
+            }
+        }
+    }
+    valid_execution_ops
 }
 
 /// Pure completeness reconciliation over already-partitioned [`VerifiedRecords`] and [`UnverifiedRecord`]s.
@@ -106,6 +263,25 @@ pub fn reconcile_verified_records(
     ledger: &AuditLedger,
     verified: &VerifiedRecords,
     unverified: &[UnverifiedRecord],
+    now: UnixMillis,
+) -> LedgerReconciliationReport {
+    let summary = ReceiptSummary::new(collect_valid_execution_ops(ledger, verified));
+    let wal_findings = reconcile(
+        &verified.intents,
+        &verified.outcomes,
+        &verified.mints,
+        &verified.approval_uses,
+        &summary,
+        unverified,
+        now,
+    );
+    reconcile_verified_records_inner(ledger, verified, wal_findings, now)
+}
+
+fn reconcile_verified_records_inner(
+    ledger: &AuditLedger,
+    verified: &VerifiedRecords,
+    wal_findings: Vec<Finding>,
     now: UnixMillis,
 ) -> LedgerReconciliationReport {
     let mut intents_by_op: BTreeMap<&OperationId, Vec<_>> = BTreeMap::new();
@@ -123,41 +299,15 @@ pub fn reconcile_verified_records(
     > = BTreeMap::new();
     let mut receipts_by_jti: BTreeMap<&Jti, Vec<(&crate::chain::NodeInstanceId, &ReceiptBody)>> =
         BTreeMap::new();
-    let mut valid_execution_ops: BTreeSet<OperationId> = BTreeSet::new();
 
     for (inst, r) in &receipts {
         if let Some(op_id) = &r.operation_id {
             receipts_by_op.entry(op_id).or_default().push((*inst, *r));
-            let intent_ok = intents_by_op.get(op_id).is_some_and(|intents| {
-                intents.iter().any(|attested| {
-                    let i = attested.statement();
-                    inst.node_id == i.node
-                        && r.node_id == i.node
-                        && r.txn == i.txn
-                        && r.sub == i.sub
-                        && r.actor == i.actor
-                })
-            });
-            if is_valid_execution_receipt(r) && intent_ok {
-                valid_execution_ops.insert(op_id.clone());
-            }
         }
         if let Some(jti) = &r.minted_jti {
             receipts_by_jti.entry(jti).or_default().push((*inst, *r));
         }
     }
-
-    let summary = ReceiptSummary::new(valid_execution_ops.iter().cloned());
-
-    let wal_findings = reconcile(
-        &verified.intents,
-        &verified.outcomes,
-        &verified.mints,
-        &verified.approval_uses,
-        &summary,
-        unverified,
-        now,
-    );
 
     let mut alerts = Vec::new();
     for finding in &wal_findings {

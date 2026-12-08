@@ -2,8 +2,10 @@
 //! primary. The caller supplies its SPIFFE identity source and the database's
 //! expected SPIFFE ID. All database traffic uses direct, authenticated TLS 1.3.
 
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tatarus_core::limits::deadline::POSTGRES;
 use tatarus_core::{Jti, SpiffeId, UnixMillis};
@@ -12,8 +14,17 @@ use tatarus_net::{ExpectedServer, IdentitySource, PeerIdentity, WorkloadIdentity
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
-use tokio_postgres::{Client, Config, NoTls, Statement, config::SslMode};
+use tokio::time::{Instant, timeout};
+use tokio_postgres::{AsyncMessage, Client, Config, NoTls, Statement, config::SslMode};
+
+/// Server-side session options (`CCA-007`).
+///
+/// `statement_timeout` is intentionally set far above the 50 ms client
+/// [`POSTGRES`] deadline (`5000ms`) so PostgreSQL never cancels a
+/// `synchronous_commit=remote_apply` wait on its own timer and returns a
+/// locally-committed `COMMIT` OK accompanied only by a WARNING notice.
+const SESSION_OPTIONS: &str =
+    "-c search_path=pg_catalog -c statement_timeout=5000ms -c synchronous_commit=remote_apply";
 
 const CONSUME: &str = "SELECT CASE WHEN current_setting('synchronous_standby_names') <> ''
     AND current_setting('synchronous_commit') = 'remote_apply'
@@ -35,6 +46,18 @@ const WRITER: &str = "SELECT ssl AND version = 'TLSv1.3' AND client_dn IS NOT NU
     FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles r ON r.rolname = current_user
     WHERE pid = pg_catalog.pg_backend_pid()";
 
+/// Returns `true` when a PostgreSQL `NoticeResponse` indicates that a
+/// synchronous-replication wait was cancelled or degraded (`CCA-007`), meaning
+/// the transaction may have committed locally without standby durability.
+fn is_sync_rep_wait_cancelled_notice(message: &str, detail: Option<&str>) -> bool {
+    let msg = message.to_ascii_lowercase();
+    let det = detail.unwrap_or("").to_ascii_lowercase();
+    msg.contains("synchronous replication")
+        || msg.contains("canceling wait")
+        || det.contains("might not have been replicated")
+        || det.contains("synchronous replication")
+}
+
 /// One authenticated, reusable database session. Calls on a session serialize
 /// complete transactions; waiting for a busy session counts against the
 /// primary's deadline. Independent sessions coordinate through PostgreSQL.
@@ -50,6 +73,7 @@ pub struct PostgresReplay {
 struct Session {
     client: Client,
     driver: JoinHandle<()>,
+    sync_rep_compromised: Arc<AtomicBool>,
 }
 
 impl Drop for Session {
@@ -96,16 +120,35 @@ impl PostgresReplay {
                 .user(user)
                 .dbname(database)
                 .ssl_mode(SslMode::Disable)
-                .options("-c search_path=pg_catalog -c statement_timeout=50ms -c synchronous_commit=remote_apply");
-            let (client, connection) = config
+                .options(SESSION_OPTIONS);
+            let (client, mut connection) = config
                 .connect_raw(encrypted, NoTls)
                 .await
                 .map_err(|_| ReplayError::Unavailable)?;
+            let sync_rep_compromised = Arc::new(AtomicBool::new(false));
+            let notice_flag = Arc::clone(&sync_rep_compromised);
             let driver = tokio::spawn(async move {
-                // Driver errors also close the client and fail every waiter.
-                let _closed = connection.await;
+                // Capture async NoticeResponse warnings so a server-cancelled
+                // synchronous-replication wait can NEVER be mistaken for
+                // quorum-durable COMMIT (`CCA-007`).
+                while let Some(msg) = poll_fn(|cx| connection.poll_message(cx)).await {
+                    match msg {
+                        Ok(AsyncMessage::Notice(notice)) => {
+                            if is_sync_rep_wait_cancelled_notice(notice.message(), notice.detail())
+                            {
+                                notice_flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
             });
-            let session = Session { client, driver };
+            let session = Session {
+                client,
+                driver,
+                sync_rep_compromised,
+            };
             let allowed: bool = session
                 .client
                 .query_one(WRITER, &[])
@@ -158,6 +201,7 @@ impl AsyncReplayStore for PostgresReplay {
         nonce: &Jti,
         expires_at: UnixMillis,
     ) -> Result<(), ReplayError> {
+        let started = Instant::now();
         let admission = async {
             let mut slot = self.session.lock().await;
             let before = self.valid_session()?;
@@ -168,6 +212,9 @@ impl AsyncReplayStore for PostgresReplay {
             // timeout or ambiguous commit drops the driver and retires the
             // connection. A cancelled waiter has never taken the session.
             let mut session = slot.take().ok_or(ReplayError::Unavailable)?;
+            if session.sync_rep_compromised.load(Ordering::SeqCst) {
+                return Err(ReplayError::Unavailable);
+            }
             let txn = session
                 .client
                 .transaction()
@@ -182,8 +229,15 @@ impl AsyncReplayStore for PostgresReplay {
                 .and_then(|row| row.try_get(0))
                 .map_err(|_| ReplayError::Unavailable)?;
             // A successful SELECT may arrive before the WAL is durable. Only
-            // an acknowledged COMMIT can admit the exchange.
+            // an acknowledged COMMIT with no sync-rep cancellation warning and
+            // elapsed time still inside `POSTGRES` can admit the exchange (`CCA-007`).
             txn.commit().await.map_err(|_| ReplayError::Unavailable)?;
+            // Yield once so any NoticeResponse queued right ahead of ReadyForQuery
+            // in the driver task is processed before inspecting the flag.
+            tokio::task::yield_now().await;
+            if session.sync_rep_compromised.load(Ordering::SeqCst) || started.elapsed() > POSTGRES {
+                return Err(ReplayError::Unavailable);
+            }
             let after = self.valid_session()?;
             if after < before || after >= expires_at {
                 return Err(ReplayError::Unavailable);
@@ -198,5 +252,39 @@ impl AsyncReplayStore for PostgresReplay {
         timeout(POSTGRES, admission)
             .await
             .map_err(|_| ReplayError::Unavailable)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_options_avoid_matching_50ms_client_deadline_race() {
+        assert!(!SESSION_OPTIONS.contains("statement_timeout=50ms"));
+        assert!(SESSION_OPTIONS.contains("synchronous_commit=remote_apply"));
+        assert!(SESSION_OPTIONS.contains("search_path=pg_catalog"));
+    }
+
+    #[test]
+    fn sync_rep_wait_cancellation_notices_are_detected() {
+        assert!(is_sync_rep_wait_cancelled_notice(
+            "canceling wait for synchronous replication due to user request",
+            Some(
+                "The transaction has already committed locally, but might not have been replicated to the standby."
+            )
+        ));
+        assert!(is_sync_rep_wait_cancelled_notice(
+            "WARNING: canceling wait for synchronous replication",
+            None
+        ));
+        assert!(is_sync_rep_wait_cancelled_notice(
+            "commit warning",
+            Some("might not have been replicated")
+        ));
+        assert!(!is_sync_rep_wait_cancelled_notice(
+            "relation already exists, skipping",
+            None
+        ));
     }
 }

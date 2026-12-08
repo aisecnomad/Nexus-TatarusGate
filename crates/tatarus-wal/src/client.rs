@@ -239,14 +239,45 @@ impl fmt::Display for ReplicationMode {
 // ---- Transport -----------------------------------------------------------
 
 /// An acknowledgement from one replica, as the transport vouches for it.
+///
+/// The fields are private (`CC-SWARM-043`); transports construct one through
+/// [`ReplicaAck::new`], and [`WalClient::append`] counts only acknowledgements
+/// matching the expected replica identities and record digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaAck {
+    replica: SpiffeId,
+    digest: Sha256Digest,
+    position: u64,
+}
+
+impl ReplicaAck {
+    /// Constructs a replica acknowledgement vouched for by a [`Transport`].
+    #[must_use]
+    pub const fn new(replica: SpiffeId, digest: Sha256Digest, position: u64) -> Self {
+        Self {
+            replica,
+            digest,
+            position,
+        }
+    }
+
     /// The replica that answered, by the identity the transport proved.
-    pub replica: SpiffeId,
+    #[must_use]
+    pub const fn replica(&self) -> &SpiffeId {
+        &self.replica
+    }
+
     /// The digest of the record the replica says it holds.
-    pub digest: Sha256Digest,
+    #[must_use]
+    pub const fn digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
     /// The position of the record on that replica's log.
-    pub position: u64,
+    #[must_use]
+    pub const fn position(&self) -> u64 {
+        self.position
+    }
 }
 
 /// Why one replica did not acknowledge.
@@ -415,15 +446,36 @@ impl QuorumTally {
 // ---- The client ----------------------------------------------------------
 
 /// A record that is durable on a quorum.
+///
+/// The fields are private with no public constructor (`CC-SWARM-043`): a
+/// `Durable` proof can be constructed only inside [`WalClient::append`] after
+/// the required quorum of distinct expected replicas acknowledges `digest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Durable {
-    /// The digest of the record.
-    pub digest: Sha256Digest,
-    /// The replication the record was written under.
-    pub mode: ReplicationMode,
+    digest: Sha256Digest,
+    mode: ReplicationMode,
+    acks: Vec<ReplicaAck>,
+}
+
+impl Durable {
+    /// The digest of the durable record.
+    #[must_use]
+    pub const fn digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
+    /// The replication mode the record was written under.
+    #[must_use]
+    pub const fn mode(&self) -> ReplicationMode {
+        self.mode
+    }
+
     /// The acknowledgements that were counted: one per replica, each for
-    /// `digest`.
-    pub acks: Vec<ReplicaAck>,
+    /// [`Self::digest`].
+    #[must_use]
+    pub fn acks(&self) -> &[ReplicaAck] {
+        &self.acks
+    }
 }
 
 /// Why the writer cannot say a record is durable.

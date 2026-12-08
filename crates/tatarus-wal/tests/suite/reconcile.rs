@@ -522,12 +522,26 @@ fn a_mint_for_another_request_is_not_the_intents_call() {
 }
 
 #[test]
-fn a_mint_that_omits_the_request_digest_does_not_disagree() {
+fn a_mint_that_omits_the_request_digest_disagrees_with_its_intent_cca_049() {
     let w = world();
+    let intent = w.intent(7);
     let mut minted = crate::common::mint(&token_service(), 1, Some(7), NOW);
     minted.request_digest = None;
     let minted = w.pki.verified(&w.tokens, &Statement::Mint(minted));
-    assert!(run(vec![w.intent(7), minted], &no_receipts(), &[], NOW).is_empty());
+    let findings = run(
+        vec![intent.clone(), minted.clone()],
+        &no_receipts(),
+        &[],
+        NOW,
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::RequestDigestDisagreement,
+            operation_id: Some(op(7)),
+            records: digests(&[&intent, &minted]),
+        }]
+    );
 }
 
 #[test]
@@ -659,13 +673,23 @@ fn a_committed_outcome_with_a_receipt_is_not_reported() {
 #[test]
 fn only_a_committed_outcome_needs_a_receipt() {
     let w = world();
-    for result in [Outcome::Rejected, Outcome::NotSent, Outcome::Unknown] {
+    for result in [Outcome::Rejected, Outcome::NotSent] {
         let records = vec![w.intent(7), w.outcome(7, result, NOW)];
         assert!(
             run(records, &no_receipts(), &[], overdue()).is_empty(),
             "{result:?}"
         );
     }
+    let unknown_findings = run(
+        vec![w.intent(7), w.outcome(7, Outcome::Unknown, NOW)],
+        &no_receipts(),
+        &[],
+        overdue(),
+    );
+    assert_eq!(
+        kinds(&unknown_findings),
+        vec![FindingKind::UnresolvedOutcome]
+    );
 }
 
 #[test]
@@ -867,4 +891,194 @@ fn subject_and_outcome_node_disagreements_are_reported() {
     );
     assert!(kinds(&findings).contains(&FindingKind::SubjectDisagreement));
     assert!(kinds(&findings).contains(&FindingKind::OutcomeNodeDisagreement));
+}
+
+#[test]
+fn policy_enforced_reconcile_rejects_engine_forged_mint_and_approval_use_cc_swarm_025() {
+    use tatarus_wal::{StatementKind, WalAccess, reconcile_with_policy};
+
+    let w = world();
+    let access = WalAccess::new()
+        .allow_writer(
+            engine(),
+            [
+                StatementKind::DispatchIntent,
+                StatementKind::DispatchOutcome,
+            ],
+        )
+        .allow_writer(
+            token_service(),
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        );
+
+    let hi_intent = w.high_impact_intent(20);
+    let committed = w.outcome(20, Outcome::Committed, NOW);
+
+    // Compromised Engine key signs a MintRecord naming itself + an ApprovalUse for op 20.
+    let forged_mint = w.pki.verified(
+        &w.engine,
+        &Statement::Mint(crate::common::approved_mint(&engine(), 20, 20, NOW)),
+    );
+    let forged_approval = w.pki.verified(
+        &w.engine,
+        &Statement::ApprovalUse(approval_use(20, NOW, key_id())),
+    );
+
+    // Direct verify_with_policy rejects forged statements with UnauthorizedKind.
+    let engine_cert = tatarus_trust::verify_node_chain(&w.engine.chain, &w.pki.roots, NOW).unwrap();
+    assert_eq!(
+        forged_mint
+            .record()
+            .verify_with_policy(&engine_cert, &access)
+            .unwrap_err(),
+        tatarus_wal::RecordError::UnauthorizedKind
+    );
+    assert_eq!(
+        forged_approval
+            .record()
+            .verify_with_policy(&engine_cert, &access)
+            .unwrap_err(),
+        tatarus_wal::RecordError::UnauthorizedKind
+    );
+
+    // Reconcile with policy excludes forged records and surfaces HighImpactWithoutMint,
+    // ApprovedWithoutApprovalUse, AND UnverifiedRecord!
+    let all = sorted(vec![hi_intent, committed, forged_mint, forged_approval]);
+    let findings = reconcile_with_policy(
+        &all.intents,
+        &all.outcomes,
+        &all.mints,
+        &all.approval_uses,
+        &receipts(&[20]),
+        &[],
+        &access,
+        NOW,
+    );
+    let k = kinds(&findings);
+    assert!(k.contains(&FindingKind::HighImpactWithoutMint), "{k:?}");
+    assert!(
+        k.contains(&FindingKind::ApprovedWithoutApprovalUse),
+        "{k:?}"
+    );
+    assert!(k.contains(&FindingKind::UnverifiedRecord), "{k:?}");
+}
+
+#[test]
+fn same_deployment_different_pod_key_and_unanchored_resolution_are_flagged_cc_swarm_039_cca_051() {
+    use tatarus_wal::statement::{DispatchOutcome, Resolution};
+
+    let w = world();
+    let pod_a = w.pki.node_with(
+        &engine(),
+        Some(crate::common::pod(1)),
+        NOW.minus(Duration::from_secs(3600)),
+        NOW.plus(Duration::from_secs(3600)),
+    );
+    let pod_b = w.pki.node_with(
+        &engine(),
+        Some(crate::common::pod(2)),
+        NOW.minus(Duration::from_secs(3600)),
+        NOW.plus(Duration::from_secs(3600)),
+    );
+
+    // CC-SWARM-039: Pod A writes intent(21); Pod B (same SPIFFE ID, different key) writes outcome.
+    let intent_a = w
+        .pki
+        .verified(&pod_a, &Statement::Intent(intent(&engine(), 21, NOW)));
+    let outcome_b = w.pki.verified(
+        &pod_b,
+        &Statement::Outcome(outcome(&engine(), 21, NOW, Outcome::NotSent)),
+    );
+    let findings_039 = run(vec![intent_a, outcome_b], &no_receipts(), &[], overdue());
+    let k039 = kinds(&findings_039);
+    assert!(
+        k039.contains(&FindingKind::OutcomeNodeDisagreement),
+        "{k039:?}"
+    );
+    assert!(
+        k039.contains(&FindingKind::IntentWithoutOutcome),
+        "{k039:?}"
+    );
+
+    // CCA-051: Pod A writes intent(22); another node writes outcome{NotSent, resolved_by: Some}
+    // without a prior Outcome::Unknown -> flagged AND does NOT suppress IntentWithoutOutcome!
+    let intent_a2 = w
+        .pki
+        .verified(&pod_a, &Statement::Intent(intent(&engine(), 22, NOW)));
+    let rogue_res = w.pki.verified(
+        &pod_b,
+        &Statement::Outcome(DispatchOutcome {
+            resolved_by: Some(Resolution::Person),
+            ..outcome(&engine(), 22, NOW, Outcome::NotSent)
+        }),
+    );
+    let findings_051 = run(vec![intent_a2, rogue_res], &no_receipts(), &[], overdue());
+    let k051 = kinds(&findings_051);
+    assert!(
+        k051.contains(&FindingKind::OutcomeNodeDisagreement),
+        "{k051:?}"
+    );
+    assert!(
+        k051.contains(&FindingKind::IntentWithoutOutcome),
+        "{k051:?}"
+    );
+}
+
+#[test]
+fn unresolved_unknown_outcome_is_flagged_until_resolved_cc_swarm_043() {
+    use tatarus_wal::UNRESOLVED_OUTCOME_AFTER;
+    use tatarus_wal::statement::{DispatchOutcome, Resolution};
+
+    let w = world();
+    let intent_rec = w.intent(23);
+    let unknown_rec = w.outcome(23, Outcome::Unknown, NOW);
+
+    // Just before UNRESOLVED_OUTCOME_AFTER -> clean.
+    let before = NOW
+        .plus(UNRESOLVED_OUTCOME_AFTER)
+        .minus(Duration::from_millis(1));
+    assert!(
+        run(
+            vec![intent_rec.clone(), unknown_rec.clone()],
+            &no_receipts(),
+            &[],
+            before,
+        )
+        .is_empty()
+    );
+
+    // At UNRESOLVED_OUTCOME_AFTER -> UnresolvedOutcome emitted.
+    let at_due = NOW.plus(UNRESOLVED_OUTCOME_AFTER);
+    let findings = run(
+        vec![intent_rec.clone(), unknown_rec.clone()],
+        &no_receipts(),
+        &[],
+        at_due,
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::UnresolvedOutcome,
+            operation_id: Some(op(23)),
+            records: vec![unknown_rec.digest()],
+        }]
+    );
+
+    // Once resolved with a definitive outcome, UnresolvedOutcome clears.
+    let resolved = w.pki.verified(
+        &w.engine,
+        &Statement::Outcome(DispatchOutcome {
+            resolved_by: Some(Resolution::StatusLookup),
+            ..outcome(&engine(), 23, at_due, Outcome::Rejected)
+        }),
+    );
+    assert!(
+        run(
+            vec![intent_rec, unknown_rec, resolved],
+            &no_receipts(),
+            &[],
+            at_due.plus(Duration::from_secs(600)),
+        )
+        .is_empty()
+    );
 }

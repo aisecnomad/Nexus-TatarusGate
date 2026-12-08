@@ -10,13 +10,14 @@
 use std::sync::Arc;
 
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{Clock, KeyCustody, KeyId, Reason, Sha256Digest, SpiffeId, UnixMillis};
+use tatarus_core::{Clock, KeyCustody, KeyId, PodUid, Reason, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_crypto::dsse::{self, DsseError, Envelope};
 use tatarus_crypto::{PublicKey, SignatureAlgorithm, Signer, sha256};
 use tatarus_trust::{
     CertificateError, CertifiedKey, NodeChain, TrustRoots, WorkingKeyClass, verify_node_chain,
 };
 
+use crate::server::WalAccess;
 use crate::statement::{MAX_PAYLOAD_BYTES, Statement, StatementError, StatementKind};
 
 /// The largest envelope a record may have, in bytes of canonical JSON. The
@@ -75,6 +76,10 @@ pub enum RecordError {
     /// A high-impact statement signed under evaluation custody.
     #[error("a high-impact statement was signed under evaluation custody")]
     EvaluationCustody,
+    /// The certified signing workload is not authorised to write this kind of
+    /// statement under the deployment's [`WalAccess`] policy (`CC-SWARM-025`).
+    #[error("the signing workload is not authorised to write this statement kind")]
+    UnauthorizedKind,
 }
 
 impl RecordError {
@@ -90,6 +95,7 @@ impl RecordError {
             Self::SignatureCount | Self::Malformed | Self::Statement(_) => Reason::MalformedRequest,
             Self::Encode => Reason::MalformedRequest,
             Self::EvaluationCustody => Reason::EvaluationKeyCustody,
+            Self::UnauthorizedKind => Reason::RouteForbidden,
             Self::Chain(_)
             | Self::WrongKeyClass
             | Self::WrongAlgorithm
@@ -285,8 +291,26 @@ impl WalRecord {
             statement,
             signer: key_id,
             subject: key.subject().clone(),
+            pod_uid: key.pod_uid().cloned(),
             custody: key.custody(),
         })
+    }
+
+    /// Checks the record against `key` AND verifies that `key.subject()` is
+    /// authorised by `access` to write this kind of statement (`CC-SWARM-025`).
+    ///
+    /// # Errors
+    /// Returns [`RecordError::UnauthorizedKind`] when `access` does not grant
+    /// `key.subject()` write permission for [`Self::kind`], and every error of
+    /// [`WalRecord::verify`].
+    pub fn verify_with_policy(
+        &self,
+        key: &CertifiedKey,
+        access: &WalAccess,
+    ) -> Result<VerifiedRecord, RecordError> {
+        let verified = self.verify(key)?;
+        verified.check_access(access)?;
+        Ok(verified)
     }
 
     /// Verifies the writer's certificate chain at `as_of` and then the
@@ -304,6 +328,25 @@ impl WalRecord {
     ) -> Result<VerifiedRecord, RecordError> {
         let key = verify_node_chain(chain, roots, as_of)?;
         self.verify(&key)
+    }
+
+    /// Verifies the writer's certificate chain at `as_of`, checks the record,
+    /// and enforces [`WalAccess`] statement-kind authority end-to-end
+    /// (`CC-SWARM-025`).
+    ///
+    /// # Errors
+    /// Returns [`RecordError::UnauthorizedKind`] if the certified workload may
+    /// not write this statement kind, and every error of
+    /// [`WalRecord::verify_with_chain`].
+    pub fn verify_with_chain_and_policy(
+        &self,
+        chain: &NodeChain,
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+        access: &WalAccess,
+    ) -> Result<VerifiedRecord, RecordError> {
+        let key = verify_node_chain(chain, roots, as_of)?;
+        self.verify_with_policy(&key, access)
     }
 }
 
@@ -336,6 +379,7 @@ pub struct VerifiedRecord {
     statement: Statement,
     signer: KeyId,
     subject: SpiffeId,
+    pod_uid: Option<PodUid>,
     custody: KeyCustody,
 }
 
@@ -376,10 +420,29 @@ impl VerifiedRecord {
         &self.subject
     }
 
+    /// The attested pod UID bound to the signing certificate, if present.
+    #[must_use]
+    pub fn pod_uid(&self) -> Option<&PodUid> {
+        self.pod_uid.as_ref()
+    }
+
     /// The custody of the signing key's chain of trust.
     #[must_use]
     pub fn custody(&self) -> KeyCustody {
         self.custody
+    }
+
+    /// Checks whether the signing workload is authorised by `access` to write
+    /// this record's statement kind (`CC-SWARM-025`).
+    ///
+    /// # Errors
+    /// Returns [`RecordError::UnauthorizedKind`] if `access` does not permit
+    /// [`Self::subject`] to write this statement kind.
+    pub fn check_access(&self, access: &WalAccess) -> Result<(), RecordError> {
+        if !access.may_write(&self.subject, self.statement.kind()) {
+            return Err(RecordError::UnauthorizedKind);
+        }
+        Ok(())
     }
 }
 

@@ -22,9 +22,13 @@ const STATE_LIMITS: Limits = Limits::new(MAX_STATE_BYTES, 8, 256);
 /// state, matching the 8-hour maximum delegation tree lifetime (`TG-AUD-068`).
 pub const MAX_NODE_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(8 * 60 * 60);
 
-/// Maximum active tree high-water marks retained by [`NodeStateVerifier`] before
-/// evicting expired entries (`TG-AUD-068`).
+/// Maximum active tree high-water marks retained by [`NodeStateVerifier`] across
+/// all nodes before evicting expired entries (`TG-AUD-068`, `CCA-008`).
 pub const MAX_TRACKED_TREE_WATERMARKS: usize = 65_536;
+
+/// Default maximum active tree high-water marks retained per individual node identity
+/// so one compromised or noisy node cannot exhaust global capacity (`CCA-008`).
+pub const MAX_WATERMARKS_PER_NODE: usize = 4_096;
 
 #[derive(Serialize)]
 struct CanonicalStateDigestInput<'a> {
@@ -165,6 +169,9 @@ pub enum NodeStateError {
     /// Compromise re-signing drill inputs are empty, inconsistent, or reuse the revoked key.
     #[error("compromise re-sign drill preconditions violated: {0}")]
     DrillPrecondition(&'static str),
+    /// Per-node or global watermark table capacity was exhausted (`CCA-008`).
+    #[error("node state watermark capacity exceeded")]
+    CapacityExceeded,
 }
 
 /// Per-node revocation list of compromised node audit keys (`RMP-046`).
@@ -317,15 +324,14 @@ pub fn verify_node_state(
     if certified.public_key().algorithm() != SignatureAlgorithm::Ed25519 {
         return Err(NodeStateError::KeyMismatch);
     }
-    let enrolment_certified = tatarus_trust::verify_key_certificate(
-        &signed.chain.enrolment_certificate,
-        roots,
-        tatarus_trust::WorkingKeyClass::EnrolmentSigning,
-        certified.issued_at(),
-    )?;
-    if revocations.is_revoked(&enrolment_certified.key_id(), enrolment_certified.serial()) {
+    let (Some(enrol_kid), Some(enrol_serial)) =
+        (certified.enrolment_key_id(), certified.enrolment_serial())
+    else {
+        return Err(NodeStateError::Signature);
+    };
+    if revocations.is_revoked(enrol_kid, enrol_serial) {
         return Err(NodeStateError::KeyRevoked {
-            key_id: enrolment_certified.key_id(),
+            key_id: enrol_kid.clone(),
         });
     }
     let key_id = certified.key_id();
@@ -388,6 +394,13 @@ pub fn verify_node_state(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WatermarkKey {
+    txn: Txn,
+    node_id: SpiffeId,
+    pod_uid: Option<PodUid>,
+}
+
 #[derive(Debug, Clone)]
 struct TreeWatermark {
     sub: Subject,
@@ -398,38 +411,116 @@ struct TreeWatermark {
     tainted: bool,
 }
 
-/// Stateful node-state verifier enforcing per-tree monotonic high-water marks on
-/// `(key_epoch, revocation_seq, signed_at)`, irreversible taint (`tainted: true`
-/// can never regress to `false`), and cryptographic `state_digest` verification
-/// (`TG-AUD-068`).
-#[derive(Debug, Default, Clone)]
+/// Stateful node-state verifier enforcing per-`(Txn, node_id, pod_uid)` monotonic
+/// high-water marks on `(key_epoch, revocation_seq, signed_at)`, irreversible taint
+/// (`tainted: true` can never regress to `false`), per-node capacity isolation, and
+/// cryptographic `state_digest` verification (`TG-AUD-068`, `CCA-008`).
+#[derive(Debug, Clone)]
 pub struct NodeStateVerifier {
-    trees: std::collections::BTreeMap<Txn, TreeWatermark>,
+    trees: std::collections::BTreeMap<WatermarkKey, TreeWatermark>,
+    per_node_counts: std::collections::BTreeMap<SpiffeId, usize>,
+    max_global_watermarks: usize,
+    max_watermarks_per_node: usize,
+}
+
+impl Default for NodeStateVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NodeStateVerifier {
-    /// Creates a fresh stateful verifier.
+    /// Creates a fresh stateful verifier with default global ([`MAX_TRACKED_TREE_WATERMARKS`])
+    /// and per-node ([`MAX_WATERMARKS_PER_NODE`]) watermark quotas.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(MAX_TRACKED_TREE_WATERMARKS, MAX_WATERMARKS_PER_NODE)
     }
 
-    /// Number of active delegation tree watermarks currently tracked.
+    /// Creates a stateful verifier with explicit global and per-node watermark limits
+    /// (`CCA-008`).
+    ///
+    /// Both limits are clamped to at least `1`, and `max_per_node` is clamped to
+    /// `<= max_global`.
+    #[must_use]
+    pub fn with_limits(max_global: usize, max_per_node: usize) -> Self {
+        let global = max_global.max(1);
+        let per_node = max_per_node.max(1).min(global);
+        Self {
+            trees: std::collections::BTreeMap::new(),
+            per_node_counts: std::collections::BTreeMap::new(),
+            max_global_watermarks: global,
+            max_watermarks_per_node: per_node,
+        }
+    }
+
+    /// Number of active `(Txn, node_id, pod_uid)` watermarks currently tracked.
     #[must_use]
     pub fn tracked_trees(&self) -> usize {
         self.trees.len()
     }
 
+    /// Number of active watermarks currently tracked for `node_id`.
+    #[must_use]
+    pub fn tracked_trees_for_node(&self, node_id: &SpiffeId) -> usize {
+        self.per_node_counts.get(node_id).copied().unwrap_or(0)
+    }
+
+    fn evict_expired_for_node(&mut self, node_id: &SpiffeId, now: UnixMillis) {
+        let mut removed: usize = 0;
+        self.trees.retain(|k, wm| {
+            if &k.node_id == node_id && wm.expires_at <= now {
+                removed = removed.saturating_add(1);
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0
+            && let Some(count) = self.per_node_counts.get_mut(node_id)
+        {
+            *count = count.saturating_sub(removed);
+            if *count == 0 {
+                self.per_node_counts.remove(node_id);
+            }
+        }
+    }
+
+    fn evict_all_expired(&mut self, now: UnixMillis) {
+        let mut removed_by_node: std::collections::BTreeMap<SpiffeId, usize> =
+            std::collections::BTreeMap::new();
+        self.trees.retain(|k, wm| {
+            if wm.expires_at <= now {
+                let entry = removed_by_node.entry(k.node_id.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                false
+            } else {
+                true
+            }
+        });
+        for (node_id, removed) in removed_by_node {
+            if let Some(count) = self.per_node_counts.get_mut(&node_id) {
+                *count = count.saturating_sub(removed);
+                if *count == 0 {
+                    self.per_node_counts.remove(&node_id);
+                }
+            }
+        }
+    }
+
     /// Verifies `signed` cryptographically via [`verify_node_state`], recomputes
     /// and compares `state_digest` (against `expected_payload` when provided, or
     /// [`TreeSecurityState::compute_binding_digest`] otherwise), and enforces
-    /// monotonic per-tree `(key_epoch, revocation_seq, signed_at)` and sticky
-    /// taint (`TG-AUD-068`).
+    /// per-`(Txn, node_id, pod_uid)` monotonic `(key_epoch, revocation_seq, signed_at)`,
+    /// sticky taint, and per-node capacity quotas (`TG-AUD-068`, `CCA-008`).
+    ///
+    /// When verifying against an authoritative Token Service `Txn -> Subject` record,
+    /// prefer [`Self::verify_and_advance_with_subject`].
     ///
     /// # Errors
     /// Fails closed on any [`verify_node_state`] failure, digest mismatch,
-    /// subject mismatch across states for the same `Txn`, epoch/sequence/time
-    /// rollback, taint clearing, or watermark capacity exhaustion.
+    /// subject mismatch within the node's watermark, epoch/sequence/time
+    /// rollback, taint clearing, or per-node/global watermark capacity exhaustion.
     pub fn verify_and_advance(
         &mut self,
         signed: &SignedNodeState,
@@ -439,7 +530,41 @@ impl NodeStateVerifier {
         revocations: &NodeKeyRevocationList,
         now: UnixMillis,
     ) -> Result<VerifiedNodeState, NodeStateError> {
+        self.verify_and_advance_with_subject(
+            signed,
+            expected_node,
+            None,
+            expected_payload,
+            roots,
+            revocations,
+            now,
+        )
+    }
+
+    /// Variant of [`Self::verify_and_advance`] that also enforces `verified.state.sub`
+    /// against an authoritative Token Service `expected_sub` (`CCA-008`), preventing
+    /// a compromised node from claiming another principal for an active `Txn`.
+    ///
+    /// # Errors
+    /// As [`Self::verify_and_advance`], plus [`NodeStateError::IdentityMismatch`] if
+    /// `expected_sub` is `Some` and differs from `verified.state.sub`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_advance_with_subject(
+        &mut self,
+        signed: &SignedNodeState,
+        expected_node: Option<&SpiffeId>,
+        expected_sub: Option<&Subject>,
+        expected_payload: Option<&[u8]>,
+        roots: &TrustRoots,
+        revocations: &NodeKeyRevocationList,
+        now: UnixMillis,
+    ) -> Result<VerifiedNodeState, NodeStateError> {
         let verified = verify_node_state(signed, expected_node, roots, revocations, now)?;
+        if let Some(auth_sub) = expected_sub
+            && &verified.state.sub != auth_sub
+        {
+            return Err(NodeStateError::IdentityMismatch);
+        }
         let expected_digest = match expected_payload {
             Some(bytes) => tatarus_crypto::sha256(bytes),
             None => verified.state.compute_binding_digest()?,
@@ -448,7 +573,13 @@ impl NodeStateVerifier {
             return Err(NodeStateError::DigestMismatch);
         }
 
-        if let Some(prev) = self.trees.get(&verified.state.txn) {
+        let key = WatermarkKey {
+            txn: verified.state.txn.clone(),
+            node_id: verified.state.node_id.clone(),
+            pod_uid: verified.state.pod_uid.clone(),
+        };
+
+        let merged_expires_at = if let Some(prev) = self.trees.get(&key) {
             if verified.state.sub != prev.sub
                 || verified.state.key_epoch < prev.key_epoch
                 || verified.state.revocation_seq < prev.revocation_seq
@@ -457,21 +588,41 @@ impl NodeStateVerifier {
             {
                 return Err(NodeStateError::StateRollback);
             }
-        } else if self.trees.len() >= MAX_TRACKED_TREE_WATERMARKS {
-            self.trees.retain(|_, wm| wm.expires_at > now);
-            if self.trees.len() >= MAX_TRACKED_TREE_WATERMARKS {
-                return Err(NodeStateError::StateRollback);
+            // Never shrink an existing watermark's expiry so a node cannot prematurely
+            // evict its own high-water mark to clear taint or reset key_epoch.
+            prev.expires_at.max(verified.state.expires_at)
+        } else {
+            let node_count = self.tracked_trees_for_node(&verified.state.node_id);
+            if node_count >= self.max_watermarks_per_node {
+                self.evict_expired_for_node(&verified.state.node_id, now);
+                if self.tracked_trees_for_node(&verified.state.node_id)
+                    >= self.max_watermarks_per_node
+                {
+                    return Err(NodeStateError::CapacityExceeded);
+                }
             }
-        }
+            if self.trees.len() >= self.max_global_watermarks {
+                self.evict_all_expired(now);
+                if self.trees.len() >= self.max_global_watermarks {
+                    return Err(NodeStateError::CapacityExceeded);
+                }
+            }
+            let entry = self
+                .per_node_counts
+                .entry(verified.state.node_id.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            verified.state.expires_at
+        };
 
         self.trees.insert(
-            verified.state.txn.clone(),
+            key,
             TreeWatermark {
                 sub: verified.state.sub.clone(),
                 key_epoch: verified.state.key_epoch,
                 revocation_seq: verified.state.revocation_seq,
                 signed_at: verified.state.signed_at,
-                expires_at: verified.state.expires_at,
+                expires_at: merged_expires_at,
                 tainted: verified.state.tainted,
             },
         );

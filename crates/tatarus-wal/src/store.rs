@@ -21,14 +21,14 @@
 //! store is opened. They are a convenience for reading: a lookup that
 //! misses means "not on this replica", and the log is the truth.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{Jti, OperationId, Reason, Sha256Digest};
+use tatarus_core::{Jti, KeyId, OperationId, Outcome, Reason, Sha256Digest, SpiffeId};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_trust::NodeChain;
 use tokio::sync::OnceCell;
@@ -72,8 +72,9 @@ pub enum StoreError {
     #[error("the entry cannot be written as canonical JSON")]
     Encode,
     /// The store holds a different statement for the same subject: another
-    /// intent for the operation, another mint for the token, and so on. The
-    /// replica refuses the second (record 0010).
+    /// intent for the operation, another mint for the token, an outcome signed
+    /// by another key than the intent, or an unauthorised/unanchored resolution.
+    /// The replica refuses the second (record 0010, `CC-SWARM-039`, `CCA-051`).
     #[error("the store holds a different {kind} for the same subject")]
     Conflict {
         /// The kind of statement that was refused.
@@ -172,18 +173,46 @@ impl Page {
 struct Index {
     slots: HashMap<Sha256Digest, Arc<OnceCell<u64>>>,
     claims: HashMap<StatementKey, Sha256Digest>,
-    intent_nodes: HashMap<OperationId, tatarus_core::SpiffeId>,
+    /// Certified signing key ID of each operation's dispatch intent (`CC-SWARM-039`).
+    intent_signers: HashMap<OperationId, KeyId>,
+    /// Certified signing key ID of each operation's non-resolution outcome (`CC-SWARM-039`).
+    outcome_signers: HashMap<OperationId, KeyId>,
+    /// Operations that have recorded a non-resolution `Outcome::Unknown` eligible for
+    /// a subsequent resolution statement (`CCA-051`).
+    unknown_outcomes: HashSet<OperationId>,
     by_operation: HashMap<OperationId, Vec<u64>>,
     by_jti: HashMap<Jti, Vec<u64>>,
 }
 
 impl Index {
-    fn note(&mut self, position: u64, statement: &Statement) {
-        if let Statement::Intent(intent) = statement {
-            self.intent_nodes
-                .entry(intent.operation_id.clone())
-                .or_insert_with(|| intent.node.clone());
+    fn note_signer_metadata(&mut self, signer: Option<&KeyId>, statement: &Statement) {
+        match statement {
+            Statement::Intent(intent) => {
+                if let Some(kid) = signer {
+                    self.intent_signers
+                        .entry(intent.operation_id.clone())
+                        .or_insert_with(|| kid.clone());
+                }
+            }
+            Statement::Outcome(outcome) if outcome.resolved_by.is_none() => {
+                if let Some(kid) = signer {
+                    self.outcome_signers
+                        .entry(outcome.operation_id.clone())
+                        .or_insert_with(|| kid.clone());
+                }
+                if outcome.outcome == Outcome::Unknown {
+                    self.unknown_outcomes.insert(outcome.operation_id.clone());
+                }
+            }
+            Statement::Outcome(_)
+            | Statement::Mint(_)
+            | Statement::ApprovalUse(_)
+            | Statement::RevocationAccepted(_) => {}
         }
+    }
+
+    fn note(&mut self, position: u64, signer: Option<&KeyId>, statement: &Statement) {
+        self.note_signer_metadata(signer, statement);
         if let Some(operation_id) = statement.operation_id() {
             self.by_operation
                 .entry(operation_id.clone())
@@ -203,6 +232,7 @@ pub struct WalStore {
     log: FramedLog,
     index: Arc<Mutex<Index>>,
     conflicts_refused: Arc<AtomicU64>,
+    authorized_resolvers: Arc<BTreeSet<SpiffeId>>,
 }
 
 impl std::fmt::Debug for WalStore {
@@ -287,7 +317,7 @@ impl WalStore {
                     let digest = record.digest();
                     let cell = index.slots.entry(digest).or_default().clone();
                     if cell.set(position).is_ok() {
-                        index.note(position, &statement);
+                        index.note(position, record.claimed_key_id(), &statement);
                         let first = *index.claims.entry(statement.key()).or_insert(digest);
                         if first != digest {
                             conflicting = conflicting.saturating_add(1);
@@ -307,6 +337,7 @@ impl WalStore {
                 log,
                 index: Arc::new(Mutex::new(index)),
                 conflicts_refused: Arc::new(AtomicU64::new(0)),
+                authorized_resolvers: Arc::new(BTreeSet::new()),
             },
             StoreOpenReport {
                 log: report,
@@ -314,6 +345,21 @@ impl WalStore {
                 conflicting_entries: conflicting,
             },
         ))
+    }
+
+    /// Configures workloads explicitly authorised to write resolution outcomes
+    /// (`resolved_by.is_some()`) for another node's `Outcome::Unknown` (`CCA-051`).
+    ///
+    /// Without an explicit resolver allowlist, only the certified signing key that
+    /// opened the operation (or wrote its `Outcome::Unknown`) may write a resolution,
+    /// and a prior `Outcome::Unknown` is always required.
+    #[must_use]
+    pub fn with_authorized_resolvers(
+        mut self,
+        resolvers: impl IntoIterator<Item = SpiffeId>,
+    ) -> Self {
+        self.authorized_resolvers = Arc::new(resolvers.into_iter().collect());
+        self
     }
 
     /// Stores a verified record and returns its position once it is on disk.
@@ -346,6 +392,11 @@ impl WalStore {
     async fn write_once(&self, record: &VerifiedRecord) -> Result<Appended, StoreError> {
         let digest = record.digest();
         let key = record.statement().key();
+        let signer_kid = record.signer_key_id();
+        let mut claimed_intent_signer: Option<OperationId> = None;
+        let mut claimed_outcome_signer: Option<OperationId> = None;
+        let mut claimed_unknown_outcome: Option<OperationId> = None;
+
         let cell = {
             let mut index = lock(&self.index);
             // The claim is made before the write so that two different
@@ -360,15 +411,77 @@ impl WalStore {
                 }
                 Some(_) => {}
                 None => {
-                    if let Statement::Outcome(outcome) = record.statement()
-                        && outcome.resolved_by.is_none()
-                        && let Some(intent_node) = index.intent_nodes.get(&outcome.operation_id)
-                        && intent_node != &outcome.node
-                    {
-                        self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
-                        return Err(StoreError::Conflict {
-                            kind: StatementKind::DispatchOutcome,
-                        });
+                    match record.statement() {
+                        Statement::Intent(intent) => {
+                            // CC-SWARM-039 (reverse order): refuse an intent if a non-resolution
+                            // outcome signed by a different certified key already holds the op.
+                            if let Some(outcome_kid) =
+                                index.outcome_signers.get(&intent.operation_id)
+                                && outcome_kid != signer_kid
+                            {
+                                self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
+                                return Err(StoreError::Conflict {
+                                    kind: StatementKind::DispatchIntent,
+                                });
+                            }
+                            if !index.intent_signers.contains_key(&intent.operation_id) {
+                                index
+                                    .intent_signers
+                                    .insert(intent.operation_id.clone(), signer_kid.clone());
+                                claimed_intent_signer = Some(intent.operation_id.clone());
+                            }
+                        }
+                        Statement::Outcome(outcome) if outcome.resolved_by.is_none() => {
+                            // CC-SWARM-039 (forward order): bind non-resolution outcomes to the
+                            // exact certified signing KeyId (not shared deployment SpiffeId).
+                            if let Some(intent_kid) =
+                                index.intent_signers.get(&outcome.operation_id)
+                                && intent_kid != signer_kid
+                            {
+                                self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
+                                return Err(StoreError::Conflict {
+                                    kind: StatementKind::DispatchOutcome,
+                                });
+                            }
+                            if !index.outcome_signers.contains_key(&outcome.operation_id) {
+                                index
+                                    .outcome_signers
+                                    .insert(outcome.operation_id.clone(), signer_kid.clone());
+                                claimed_outcome_signer = Some(outcome.operation_id.clone());
+                            }
+                            if outcome.outcome == Outcome::Unknown
+                                && index.unknown_outcomes.insert(outcome.operation_id.clone())
+                            {
+                                claimed_unknown_outcome = Some(outcome.operation_id.clone());
+                            }
+                        }
+                        Statement::Outcome(outcome) => {
+                            // CCA-051: a resolution outcome requires a prior `Outcome::Unknown`
+                            // AND must be signed either by an authorised resolver workload or
+                            // by the exact certified key that owns the operation.
+                            if !index.unknown_outcomes.contains(&outcome.operation_id) {
+                                self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
+                                return Err(StoreError::Conflict {
+                                    kind: StatementKind::DispatchOutcome,
+                                });
+                            }
+                            let is_authorized_resolver =
+                                self.authorized_resolvers.contains(record.subject());
+                            let owner_kid = index
+                                .intent_signers
+                                .get(&outcome.operation_id)
+                                .or_else(|| index.outcome_signers.get(&outcome.operation_id));
+                            let is_owner_key = owner_kid.is_some_and(|kid| kid == signer_kid);
+                            if !is_authorized_resolver && !is_owner_key {
+                                self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
+                                return Err(StoreError::Conflict {
+                                    kind: StatementKind::DispatchOutcome,
+                                });
+                            }
+                        }
+                        Statement::Mint(_)
+                        | Statement::ApprovalUse(_)
+                        | Statement::RevocationAccepted(_) => {}
                     }
                     index.claims.insert(key.clone(), digest);
                 }
@@ -381,7 +494,7 @@ impl WalStore {
                 let chain = record.record().chain().ok_or(StoreError::NoChain)?;
                 let bytes = encode_entry(record.record().envelope(), chain)?;
                 let position = self.log.append(bytes).await?;
-                lock(&self.index).note(position, record.statement());
+                lock(&self.index).note(position, Some(record.signer_key_id()), record.statement());
                 wrote.store(true, Ordering::SeqCst);
                 Ok::<u64, StoreError>(position)
             })
@@ -393,13 +506,22 @@ impl WalStore {
             }),
             Err(error) => {
                 let mut index = lock(&self.index);
-                // Release the slot and the claim unless another caller is
-                // waiting on the slot. This function and the map each hold
+                // Release the slot, claim, and claim-time signer metadata unless another
+                // caller is waiting on the slot. This function and the map each hold
                 // one reference.
                 if Arc::strong_count(&cell) == 2 && !cell.initialized() {
                     index.slots.remove(&digest);
                     if index.claims.get(&key) == Some(&digest) {
                         index.claims.remove(&key);
+                        if let Some(op_id) = claimed_intent_signer {
+                            index.intent_signers.remove(&op_id);
+                        }
+                        if let Some(op_id) = claimed_outcome_signer {
+                            index.outcome_signers.remove(&op_id);
+                        }
+                        if let Some(op_id) = claimed_unknown_outcome {
+                            index.unknown_outcomes.remove(&op_id);
+                        }
                     }
                 }
                 Err(error)

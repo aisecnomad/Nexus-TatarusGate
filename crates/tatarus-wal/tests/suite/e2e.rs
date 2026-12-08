@@ -427,17 +427,17 @@ async fn a_write_is_durable_on_a_quorum_and_reaches_every_replica() {
 
     let durable = writer.append(&record).await.unwrap();
 
-    assert_eq!(durable.digest, record.digest());
-    assert_eq!(durable.mode.to_string(), "quorum 2 of 3");
-    assert!(durable.acks.len() >= 2);
-    let answered: BTreeSet<SpiffeId> = durable.acks.iter().map(|a| a.replica.clone()).collect();
+    assert_eq!(durable.digest(), record.digest());
+    assert_eq!(durable.mode().to_string(), "quorum 2 of 3");
+    assert!(durable.acks().len() >= 2);
+    let answered: BTreeSet<SpiffeId> = durable.acks().iter().map(|a| a.replica().clone()).collect();
     assert_eq!(
         answered.len(),
-        durable.acks.len(),
+        durable.acks().len(),
         "one acknowledgement per replica"
     );
     assert!(answered.is_subset(&cluster.identities()));
-    assert!(durable.acks.iter().all(|a| a.digest == record.digest()));
+    assert!(durable.acks().iter().all(|a| a.digest() == record.digest()));
 
     cluster.wait_until_all_hold(&record).await;
     for n in 0..3 {
@@ -458,7 +458,7 @@ async fn a_single_replica_is_a_mode_that_must_be_chosen() {
     let durable = writer.append(&record).await.unwrap();
 
     assert_eq!(writer.mode().to_string(), "single");
-    assert_eq!(durable.acks.len(), 1);
+    assert_eq!(durable.acks().len(), 1);
     assert_eq!(cluster.held(0).await, vec![record.digest()]);
 }
 
@@ -497,8 +497,8 @@ async fn a_write_still_succeeds_with_one_replica_stopped() {
 
     let durable = writer.append(&record).await.unwrap();
 
-    assert_eq!(durable.acks.len(), 2);
-    assert!(durable.acks.iter().all(|a| a.replica != stopped));
+    assert_eq!(durable.acks().len(), 2);
+    assert!(durable.acks().iter().all(|a| a.replica() != &stopped));
     cluster.wait_until_all_hold(&record).await;
     assert_eq!(cluster.held(0).await, vec![record.digest()]);
     assert_eq!(cluster.held(1).await, vec![record.digest()]);
@@ -577,7 +577,7 @@ async fn a_retry_after_a_failed_write_stores_the_record_once() {
     cluster.replicas[1].restart().await;
     let durable = writer.append(&record).await.unwrap();
 
-    assert_eq!(durable.digest, record.digest());
+    assert_eq!(durable.digest(), record.digest());
     cluster.wait_until_all_hold(&record).await;
     assert_eq!(cluster.held(0).await, vec![record.digest()], "held once");
     assert_eq!(cluster.held(1).await, vec![record.digest()]);
@@ -605,9 +605,9 @@ async fn a_replica_that_restarts_keeps_what_it_acknowledged() {
     assert_eq!(health.dropped_bytes_at_open, 0);
     // A retry is acknowledged at the position it already holds.
     let again = writer.append(&record).await.unwrap();
-    assert_eq!(again.digest, first.digest);
-    for ack in &again.acks {
-        assert_eq!(ack.position, 1);
+    assert_eq!(again.digest(), first.digest());
+    for ack in again.acks() {
+        assert_eq!(ack.position(), 1);
     }
     assert_eq!(cluster.held(0).await, vec![record.digest()]);
 }
@@ -722,7 +722,7 @@ async fn a_statement_signed_by_a_key_certified_for_another_workload_is_refused()
             .append(&spec, &approval_by_tokens, soon())
             .await
             .unwrap()
-            .digest,
+            .digest(),
         approval_by_tokens.digest()
     );
 
@@ -770,7 +770,7 @@ async fn a_key_certified_for_a_pod_is_accepted_only_over_that_pods_connection() 
         Reason::Unauthenticated
     );
     let ack = same_pod.append(&spec, &record, soon()).await.unwrap();
-    assert_eq!(ack.digest, record.digest());
+    assert_eq!(ack.digest(), record.digest());
 }
 
 #[tokio::test]
@@ -903,12 +903,12 @@ async fn an_acknowledgement_that_names_another_replica_is_not_counted() {
     let durable = writer.append(&record).await.unwrap();
     assert!(
         durable
-            .acks
+            .acks()
             .iter()
-            .all(|ack| ack.replica != cluster.replicas[0].id),
+            .all(|ack| ack.replica() != &cluster.replicas[0].id),
         "the replica that answered for another was counted"
     );
-    assert_eq!(durable.acks.len(), 2);
+    assert_eq!(durable.acks().len(), 2);
 }
 
 // ---- Custody, time and contradiction ---------------------------------------------------------
@@ -950,7 +950,7 @@ async fn a_key_under_evaluation_custody_cannot_write_a_high_impact_statement() {
             .append(&spec, &ordinary, soon())
             .await
             .unwrap()
-            .digest,
+            .digest(),
         ordinary.digest()
     );
     let plain_mint = cluster.mint(2, 2);
@@ -959,7 +959,7 @@ async fn a_key_under_evaluation_custody_cannot_write_a_high_impact_statement() {
             .append(&spec, &plain_mint, soon())
             .await
             .unwrap()
-            .digest,
+            .digest(),
         plain_mint.digest()
     );
 }
@@ -993,7 +993,7 @@ async fn a_statement_far_from_the_replicas_clock_is_refused() {
             .append(&spec, &on_the_edge, soon())
             .await
             .unwrap()
-            .digest,
+            .digest(),
         on_the_edge.digest()
     );
     assert_eq!(cluster.held(0).await, vec![on_the_edge.digest()]);
@@ -1026,7 +1026,7 @@ async fn a_statement_that_contradicts_a_stored_one_is_refused_and_a_repeat_is_no
 
     // The first statement, sent again, is acknowledged where it was stored.
     let again = writer.append(&first).await.unwrap();
-    assert_eq!(again.digest, stored.digest);
+    assert_eq!(again.digest(), stored.digest());
     for n in 0..3 {
         assert_eq!(cluster.held(n).await, vec![first.digest()], "replica {n}");
     }
