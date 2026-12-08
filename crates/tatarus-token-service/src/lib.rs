@@ -8,8 +8,10 @@
 //!   narrowing, and [`tatarus_token::mint`] CAS transactions.
 //! - **Minimal Signed Entry Catalog (`RMP-028`, `RMP-043`):** Two-reviewer DSSE stand-in catalog
 //!   enforcing one-agent-per-identity admission and single-byte tamper rejection.
-//! - **Mint & Renewal Revocation Set (`REV-012..023`, `RMP-033`, `V23`):** Synchronous checks across
-//!   all seven revocation selector classes plus authenticated IdP [`RevocationSelector::SessionCutoff`].
+//! - **Mint & Renewal Revocation Set (`REV-012..023`, `RMP-033`, `V23`):** Synchronous checks of
+//!   every [`RevocationSelector`] (tree, workload, pod, subject, backend, tool, tenant namespace
+//!   and advisory label, plus the authenticated IdP [`RevocationSelector::SessionCutoff`]) against
+//!   the edge initiator, the actor, the audience and every upstream actor in the token's chain.
 //! - **Service & Forwarding-Gateway Egress Binding (`ADR 0006`, `RMP-031`):** Supports direct actor
 //!   mTLS, endpoint-vouched gateway forwarding within the 15-minute renewal window, and
 //!   request-bound SVID proof exchange via [`tatarus_exchange_proof`].
