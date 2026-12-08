@@ -7,7 +7,7 @@ use std::time::Duration;
 use tatarus_core::{Namespace, UnixMillis, UserHandle};
 
 use crate::config::{Cause, IssuerName, ReceiverConfig};
-use crate::ports::{RevocationSink, SubjectResolver, UserRevocation};
+use crate::ports::{RevocationSink, ScimLookup, SubjectResolver, UserRevocation};
 use crate::rejection::{DeferReason, Deferral, Rejection};
 use crate::replay::{ReplayKey, ReplayStore, Seen};
 use crate::token::{Refusal, verify_event};
@@ -206,12 +206,19 @@ impl<R: SubjectResolver, S: RevocationSink, P: ReplayStore> Receiver<R, S, P> {
         let identity = match event.subject() {
             crate::EventSubject::Identity(identity) => identity,
             crate::EventSubject::Scim(resource) => {
-                let Ok(identity) =
-                    self.resolver
-                        .enrolled_scim_user(issuer.tenant(), issuer.issuer(), resource)
-                else {
-                    self.refund_write(issuer.issuer(), per_minute);
-                    return Delivery::Unavailable(Dependency::SubjectResolver);
+                let identity = match self.resolver.enrolled_scim_user(
+                    issuer.tenant(),
+                    issuer.issuer(),
+                    resource,
+                ) {
+                    Ok(ScimLookup::Enrolled(identity)) => identity,
+                    Ok(ScimLookup::NotEnrolled) => {
+                        return Delivery::Rejected(Rejection::SubjectNotEnrolled);
+                    }
+                    Err(_) => {
+                        self.refund_write(issuer.issuer(), per_minute);
+                        return Delivery::Unavailable(Dependency::SubjectResolver);
+                    }
                 };
                 if !issuer.speaks_for(identity.issuer()) {
                     self.refund_write(issuer.issuer(), per_minute);

@@ -208,6 +208,10 @@ pub struct TrustRoots {
     signer_index: BTreeMap<KeyId, usize>,
 }
 
+pub(crate) fn canonical_person_id(subject: &PersonId) -> String {
+    subject.as_str().to_ascii_lowercase()
+}
+
 impl TrustRoots {
     /// Loads the trust roots from the exact bytes of the file.
     ///
@@ -276,10 +280,10 @@ impl TrustRoots {
                 return Err(TrustRootsError::DuplicateSignerKey);
             }
             if signer.has_role(Role::KeyCustodian) {
-                custodians.insert(&signer.subject);
+                custodians.insert(canonical_person_id(&signer.subject));
             }
             if signer.has_role(Role::PlatformAdmin) {
-                administrators.insert(&signer.subject);
+                administrators.insert(canonical_person_id(&signer.subject));
             }
         }
         if !custodians.is_disjoint(&administrators) {
@@ -772,5 +776,25 @@ mod tests {
         let root = doc.roots[0].clone();
         doc.roots = vec![root; MAX_ROOTS + 1];
         assert_eq!(try_load(&doc).unwrap_err(), TrustRootsError::TooManyRoots);
+    }
+
+    #[test]
+    fn custody_and_administration_refuse_case_variants_of_same_person() {
+        let (store, people) = world();
+        let mut doc = good_document(&store, &people);
+        doc.signers[0].subject = PersonId::parse("person:Alice").unwrap();
+        doc.signers[0].roles = [Role::KeyCustodian].into();
+        doc.signers[1].subject = PersonId::parse("person:alice").unwrap();
+        doc.signers[1].roles = [Role::PlatformAdmin].into();
+        assert_eq!(
+            try_load(&doc).unwrap_err(),
+            TrustRootsError::CustodianIsPlatformAdmin
+        );
+
+        doc.signers[1].subject = PersonId::parse("PERSON:ALICE").unwrap();
+        assert_eq!(
+            try_load(&doc).unwrap_err(),
+            TrustRootsError::CustodianIsPlatformAdmin
+        );
     }
 }

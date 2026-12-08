@@ -115,6 +115,9 @@ pub enum Rejection {
     /// for.
     #[error("the transmitter may not name subjects of this issuer")]
     SubjectIssuerNotAllowed,
+    /// The SCIM resource path is not enrolled for this tenant and transmitter.
+    #[error("the SCIM subject is not enrolled for this transmitter")]
+    SubjectNotEnrolled,
 }
 
 impl Rejection {
@@ -138,7 +141,8 @@ impl Rejection {
             | Self::EventCount
             | Self::EventTypeNotAccepted
             | Self::AmbiguousSubject
-            | Self::SubjectFormatNotAccepted => ErrorCode::InvalidRequest,
+            | Self::SubjectFormatNotAccepted
+            | Self::SubjectNotEnrolled => ErrorCode::InvalidRequest,
         }
     }
 
@@ -149,7 +153,7 @@ impl Rejection {
     }
 
     /// Every refusal, for code and tests that must cover all of them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::NotCompact,
         Self::MalformedHeader,
         Self::MalformedClaims,
@@ -167,6 +171,7 @@ impl Rejection {
         Self::AmbiguousSubject,
         Self::SubjectFormatNotAccepted,
         Self::SubjectIssuerNotAllowed,
+        Self::SubjectNotEnrolled,
     ];
 }
 

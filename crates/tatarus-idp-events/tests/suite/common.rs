@@ -15,8 +15,8 @@ use tatarus_idp_events::event_types::{
 };
 use tatarus_idp_events::{
     Cause, Delivery, IdpSubject, IssuerKey, IssuerName, IssuerSpec, MemoryReplayStore, PinnedKey,
-    Receiver, ReceiverConfig, RevocationSink, ScimUserResource, SubjectResolver, Unavailable,
-    UserRevocation,
+    Receiver, ReceiverConfig, RevocationSink, ScimLookup, ScimUserResource, SubjectResolver,
+    Unavailable, UserRevocation,
 };
 
 /// The receiver's clock in every test: 2027-01-15T08:00:00Z.
@@ -245,14 +245,19 @@ impl SubjectResolver for Resolver {
         tenant: &Namespace,
         transmitter: &str,
         path: &ScimUserResource,
-    ) -> Result<IdpSubject, Unavailable> {
+    ) -> Result<ScimLookup, Unavailable> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(Unavailable);
+        }
         let pair = match (tenant.as_str(), transmitter, path.as_str()) {
             (OKTA_TENANT, OKTA, "/Users/directory-42") => (OKTA_USERS, "u-scim"),
             (ENTRA_TENANT, ENTRA, "/Users/directory-42") => (ENTRA, "distinct-enrolled-person"),
             (OKTA_TENANT, OKTA, "/Users/misconfigured") => (ENTRA, "user-of-another-issuer"),
-            _ => return Err(Unavailable),
+            _ => return Ok(ScimLookup::NotEnrolled),
         };
-        IdpSubject::from_enrollment(pair.0, pair.1).ok_or(Unavailable)
+        IdpSubject::from_enrollment(pair.0, pair.1)
+            .map(ScimLookup::Enrolled)
+            .ok_or(Unavailable)
     }
 
     fn resolve(&self, tenant: &Namespace, subject: &IdpSubject) -> Result<UserHandle, Unavailable> {

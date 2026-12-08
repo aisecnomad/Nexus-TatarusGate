@@ -2,26 +2,76 @@
 //! (`RMP-032`, `RMP-034`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tatarus_canon::{Limits, Value, from_value, parse};
-use tatarus_core::{Namespace, ResourceUri, ScopeName, UnixMillis};
-use tatarus_crypto::jws::{split_compact, verify_compact_pinned};
-use tatarus_crypto::sha256;
+use tatarus_core::{Namespace, ResourceUri, ScopeName, Sha256Digest, UnixMillis};
+use tatarus_crypto::jws::{
+    JwsError, split_compact, verify_compact_pinned, verify_compact_rs256_pinned,
+};
+use tatarus_crypto::{frame_fields, sha256};
 
 use crate::types::{
     AuthFlow, ExchangeBootstrap, FederatedIdentity, FederationError, MAX_CREDENTIAL_BYTES,
-    MAX_FEDERATED_LIFETIME_SECS, PinnedKeySet, ProviderKind,
+    MAX_FEDERATED_LIFETIME_SECS, MAX_REPLAY_ENTRIES, MAX_REPLAY_ENTRIES_PER_SUBJECT, PinnedKeySet,
+    ProviderKind,
 };
 
 const MAX_CLOCK_SKEW_SECS: i64 = 30;
 const MAX_IDENTIFIER_BYTES: usize = 512;
+const MAX_JTI_BYTES: usize = 256;
+const MAX_AUDIENCES: usize = 16;
 
 #[derive(Deserialize)]
 struct JwtHeader {
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     kid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     alg: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    typ: Option<String>,
+}
+
+fn deserialize_opt_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_audience<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    struct AudienceVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for AudienceVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string or an array of strings")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Vec<String>, E> {
+            Ok(vec![value.to_owned()])
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Vec<String>, A::Error> {
+            let mut audiences = Vec::new();
+            while let Some(audience) = seq.next_element::<String>()? {
+                if audiences.len() >= MAX_AUDIENCES {
+                    return Err(serde::de::Error::custom("too many audiences"));
+                }
+                audiences.push(audience);
+            }
+            Ok(audiences)
+        }
+    }
+
+    deserializer.deserialize_any(AudienceVisitor)
 }
 
 fn parse_strict_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FederationError> {
@@ -42,27 +92,143 @@ fn is_clean_segment(value: &str) -> bool {
     is_clean_identifier(value) && !value.contains(':')
 }
 
+fn normalize_typ(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 128 || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let stripped = lower.strip_prefix("application/").unwrap_or(&lower);
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.to_owned())
+}
+
+fn validate_typ(typ: Option<&str>, allowed_typs: &BTreeSet<String>) -> Result<(), FederationError> {
+    let Some(raw) = typ else {
+        return Err(FederationError::InvalidTokenType);
+    };
+    let Some(norm) = normalize_typ(raw) else {
+        return Err(FederationError::InvalidTokenType);
+    };
+    if matches!(
+        norm.as_str(),
+        "secevent+jwt" | "dpop+jwt" | "logout+jwt" | "refresh+jwt" | "id_token+jwt"
+    ) {
+        return Err(FederationError::InvalidTokenType);
+    }
+    let matches_allowed = allowed_typs
+        .iter()
+        .any(|allowed| normalize_typ(allowed).as_deref() == Some(norm.as_str()));
+    if matches_allowed {
+        Ok(())
+    } else {
+        Err(FederationError::InvalidTokenType)
+    }
+}
+
+fn check_audience(
+    auds: &[String],
+    primary: &str,
+    extra_allowed: &BTreeSet<String>,
+) -> Result<(), FederationError> {
+    if auds.is_empty() {
+        return Err(FederationError::AudienceMismatch);
+    }
+    let mut seen = BTreeSet::new();
+    for aud in auds {
+        if !is_clean_identifier(aud) || !seen.insert(aud.as_str()) {
+            return Err(FederationError::AudienceMismatch);
+        }
+    }
+    if extra_allowed.is_empty() {
+        if auds.len() == 1 && auds.first().map(String::as_str) == Some(primary) {
+            return Ok(());
+        }
+        return Err(FederationError::AudienceMismatch);
+    }
+    let has_primary = auds.iter().any(|aud| aud == primary);
+    let all_allowed = auds
+        .iter()
+        .all(|aud| aud == primary || extra_allowed.contains(aud));
+    if has_primary && all_allowed {
+        Ok(())
+    } else {
+        Err(FederationError::AudienceMismatch)
+    }
+}
+
+fn strip_gcp_scheme(value: &str) -> Option<(&'static str, &str)> {
+    if let Some(rest) = value.strip_prefix("principal://") {
+        Some(("principal://", rest))
+    } else if let Some(rest) = value.strip_prefix("principalSet://") {
+        Some(("principalSet://", rest))
+    } else {
+        None
+    }
+}
+
 fn gcp_prefix_matches(sub: &str, prefix: &str) -> bool {
-    let sub_path = sub.strip_prefix("principal://").unwrap_or(sub);
     if prefix.is_empty()
-        || sub.contains("..")
-        || sub.contains("/./")
-        || sub_path.contains("//")
+        || sub.is_empty()
         || sub.bytes().any(|b| matches!(b, b'%' | b'\\' | b'?' | b'#'))
     {
         return false;
     }
-    if let Some(rest) = sub.strip_prefix(prefix) {
-        prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/')
+    let sub_path = match strip_gcp_scheme(sub) {
+        Some((scheme, path)) => {
+            let Some((p_scheme, p_path)) = strip_gcp_scheme(prefix) else {
+                return false;
+            };
+            if scheme != p_scheme || p_path.is_empty() {
+                return false;
+            }
+            path
+        }
+        None => {
+            if sub.contains("://") || prefix.contains("://") {
+                return false;
+            }
+            sub
+        }
+    };
+    if sub_path.is_empty()
+        || sub_path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(".."))
+    {
+        return false;
+    }
+    let Some(rest) = sub.strip_prefix(prefix) else {
+        return false;
+    };
+    if prefix.ends_with('/') {
+        !rest.is_empty()
     } else {
-        false
+        rest.is_empty() || rest.starts_with('/')
+    }
+}
+
+fn map_jws_error(err: JwsError) -> FederationError {
+    match err {
+        JwsError::AlgMismatch => FederationError::UnsupportedAlgorithm,
+        JwsError::Signature(_) => FederationError::InvalidSignature,
+        JwsError::Header
+        | JwsError::Critical
+        | JwsError::TooLong
+        | JwsError::SegmentCount
+        | JwsError::EmptySegment
+        | JwsError::Encoding
+        | JwsError::Sign(_) => FederationError::MalformedCredential,
     }
 }
 
 fn verify_pinned_jws(
     compact: &str,
     keys: &PinnedKeySet,
-) -> Result<(Vec<u8>, tatarus_core::KeyId), FederationError> {
+    allowed_typs: &BTreeSet<String>,
+) -> Result<(Vec<u8>, tatarus_core::KeyId, Sha256Digest), FederationError> {
     if compact.is_empty() || compact.len() > MAX_CREDENTIAL_BYTES {
         return Err(FederationError::MalformedCredential);
     }
@@ -74,21 +240,49 @@ fn verify_pinned_jws(
         .as_deref()
         .filter(|k| !k.is_empty())
         .ok_or(FederationError::UnknownKey)?;
-    let key = keys.get(kid).ok_or(FederationError::UnknownKey)?;
-    let verified =
-        verify_compact_pinned(&parts, key).map_err(|_| FederationError::InvalidSignature)?;
-    let auth_header: JwtHeader = parse_strict_json(verified.header())?;
-    if auth_header.kid.as_deref() != Some(kid) {
-        return Err(FederationError::InvalidSignature);
-    }
-    let expected_alg = match key.algorithm() {
-        tatarus_crypto::sig::SignatureAlgorithm::Es256 => "ES256",
-        tatarus_crypto::sig::SignatureAlgorithm::Ed25519 => "EdDSA",
+    let (verified_header, verified_payload, key_id, alg_ok) = if let Some(key) = keys.get(kid) {
+        let verified = verify_compact_pinned(&parts, key).map_err(map_jws_error)?;
+        let auth_header: JwtHeader = parse_strict_json(verified.header())?;
+        if auth_header.kid.as_deref() != Some(kid) {
+            return Err(FederationError::InvalidSignature);
+        }
+        let alg_matches = match key.algorithm() {
+            tatarus_crypto::sig::SignatureAlgorithm::Es256 => {
+                auth_header.alg.as_deref() == Some("ES256")
+            }
+            tatarus_crypto::sig::SignatureAlgorithm::Ed25519 => {
+                matches!(auth_header.alg.as_deref(), Some("EdDSA" | "Ed25519"))
+            }
+        };
+        (
+            auth_header,
+            verified.payload().to_vec(),
+            key.key_id(),
+            alg_matches,
+        )
+    } else if let Some(rsa_key) = keys.get_rsa(kid) {
+        let verified = verify_compact_rs256_pinned(&parts, rsa_key).map_err(map_jws_error)?;
+        let auth_header: JwtHeader = parse_strict_json(verified.header())?;
+        if auth_header.kid.as_deref() != Some(kid) {
+            return Err(FederationError::InvalidSignature);
+        }
+        let alg_matches = auth_header.alg.as_deref() == Some("RS256");
+        (
+            auth_header,
+            verified.payload().to_vec(),
+            rsa_key.key_id(),
+            alg_matches,
+        )
+    } else {
+        return Err(FederationError::UnknownKey);
     };
-    if auth_header.alg.as_deref() != Some(expected_alg) {
+
+    if !alg_ok {
         return Err(FederationError::UnsupportedAlgorithm);
     }
-    Ok((verified.payload().to_vec(), key.key_id()))
+    validate_typ(verified_header.typ.as_deref(), allowed_typs)?;
+    let signing_digest = sha256(parts.signing_input());
+    Ok((verified_payload, key_id, signing_digest))
 }
 
 fn check_time_window(
@@ -139,6 +333,153 @@ fn parse_scope_list(raw: &[String]) -> Result<BTreeSet<ScopeName>, FederationErr
     Ok(set)
 }
 
+fn validate_optional_jti(jti: Option<&str>) -> Result<Option<&str>, FederationError> {
+    let Some(jti) = jti else {
+        return Ok(None);
+    };
+    if jti.is_empty()
+        || jti.len() > MAX_JTI_BYTES
+        || jti.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(FederationError::MissingClaim);
+    }
+    Ok(Some(jti))
+}
+
+#[derive(Debug)]
+struct JtiReplayInner {
+    entries: BTreeMap<Sha256Digest, (UnixMillis, u64, Sha256Digest)>,
+    order: BTreeMap<(UnixMillis, u64), Sha256Digest>,
+    subject_counts: BTreeMap<Sha256Digest, usize>,
+    next_seq: u64,
+}
+
+impl JtiReplayInner {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+            subject_counts: BTreeMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn decrement_subject(&mut self, subject_key: &Sha256Digest) {
+        if let Some(count) = self.subject_counts.get_mut(subject_key) {
+            if *count <= 1 {
+                let _ = self.subject_counts.remove(subject_key);
+            } else {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// The tokens an adapter has accepted, until each expires.
+///
+/// Clones share one memory: an adapter cloned for each worker must not
+/// accept, once per clone, a token another clone has already accepted. A
+/// fresh memory is made only by [`JtiReplayGuard::new`], which each
+/// adapter's constructor and `with_replay_capacity` call.
+///
+/// A per-subject cap ([`MAX_REPLAY_ENTRIES_PER_SUBJECT`], clamped to
+/// `max_entries`) prevents any single principal holding valid IdP tokens from
+/// exhausting the shared replay store for other principals.
+#[derive(Debug, Clone)]
+struct JtiReplayGuard {
+    inner: Arc<Mutex<JtiReplayInner>>,
+    max_entries: usize,
+    max_per_subject: usize,
+}
+
+impl JtiReplayGuard {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(JtiReplayInner::new())),
+            max_entries,
+            max_per_subject: MAX_REPLAY_ENTRIES_PER_SUBJECT.min(max_entries),
+        }
+    }
+
+    fn compute_subject_key(namespace: &Namespace, issuer: &str, principal: &str) -> Sha256Digest {
+        sha256(&frame_fields(&[
+            b"tatarusgate/federation/subject/v1",
+            namespace.as_str().as_bytes(),
+            issuer.as_bytes(),
+            principal.as_bytes(),
+        ]))
+    }
+
+    fn compute_key(
+        namespace: &Namespace,
+        issuer: &str,
+        jti: Option<&str>,
+        signing_digest: &Sha256Digest,
+        require_jti: bool,
+    ) -> Result<Sha256Digest, FederationError> {
+        if let Some(jti_val) = validate_optional_jti(jti)? {
+            return Ok(sha256(&frame_fields(&[
+                b"tatarusgate/federation/jti/v1",
+                namespace.as_str().as_bytes(),
+                issuer.as_bytes(),
+                jti_val.as_bytes(),
+            ])));
+        }
+        if require_jti {
+            return Err(FederationError::MissingClaim);
+        }
+        Ok(sha256(&frame_fields(&[
+            b"tatarusgate/federation/signing-input/v1",
+            namespace.as_str().as_bytes(),
+            issuer.as_bytes(),
+            signing_digest.as_bytes(),
+        ])))
+    }
+
+    fn check_and_record(
+        &self,
+        key: Sha256Digest,
+        subject_key: Sha256Digest,
+        expires_at: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), FederationError> {
+        if self.max_entries == 0 || self.max_per_subject == 0 {
+            return Err(FederationError::ReplayStoreFull);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some((&(exp, _), _)) = guard.order.first_key_value() {
+            if exp <= now {
+                if let Some((_, expired_key)) = guard.order.pop_first()
+                    && let Some((_, _, expired_subject)) = guard.entries.remove(&expired_key)
+                {
+                    guard.decrement_subject(&expired_subject);
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(&(existing_exp, old_seq, old_subject)) = guard.entries.get(&key) {
+            if existing_exp > now {
+                return Err(FederationError::ReplayDetected);
+            }
+            guard.order.remove(&(existing_exp, old_seq));
+            guard.entries.remove(&key);
+            guard.decrement_subject(&old_subject);
+        }
+        let subject_used = guard.subject_counts.get(&subject_key).copied().unwrap_or(0);
+        if subject_used >= self.max_per_subject || guard.entries.len() >= self.max_entries {
+            return Err(FederationError::ReplayStoreFull);
+        }
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        guard.entries.insert(key, (expires_at, seq, subject_key));
+        guard.order.insert((expires_at, seq), key);
+        let entry = guard.subject_counts.entry(subject_key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        Ok(())
+    }
+}
+
 // ---- 1. Microsoft Entra ID / Entra Agent ID & OBO ---------------------------
 
 /// Configuration for [`EntraAdapter`].
@@ -148,8 +489,12 @@ pub struct EntraConfig {
     pub tenant_id: String,
     /// Exact pinned issuer (`https://login.microsoftonline.com/<tenant_id>/v2.0`).
     pub issuer: String,
-    /// Expected `aud` claim.
+    /// Expected primary `aud` claim.
     pub audience: String,
+    /// Allowed Entra client application IDs (`azp` claim).
+    pub allowed_clients: BTreeSet<String>,
+    /// Allowed JWS `typ` header values (case-insensitive, e.g. `JWT`).
+    pub allowed_typs: BTreeSet<String>,
     /// TatarusGate tenant namespace mapped from this Entra tenant.
     pub namespace: Namespace,
     /// Pinned issuer public keys.
@@ -159,14 +504,22 @@ pub struct EntraConfig {
 #[derive(Deserialize)]
 struct EntraClaims {
     iss: String,
-    aud: String,
+    #[serde(deserialize_with = "deserialize_audience")]
+    aud: Vec<String>,
     tid: String,
     sub: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     oid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     azp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     idtyp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     sid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     scp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    jti: Option<String>,
     #[serde(default)]
     roles: Vec<String>,
     iat: i64,
@@ -178,42 +531,81 @@ struct EntraClaims {
 #[derive(Debug, Clone)]
 pub struct EntraAdapter {
     config: EntraConfig,
+    extra_audiences: BTreeSet<String>,
+    require_jti: bool,
+    replay: JtiReplayGuard,
 }
 
 impl EntraAdapter {
     /// Creates an Entra adapter from `config`.
     #[must_use]
-    pub const fn new(config: EntraConfig) -> Self {
-        Self { config }
+    pub fn new(config: EntraConfig) -> Self {
+        Self {
+            config,
+            extra_audiences: BTreeSet::new(),
+            require_jti: false,
+            replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+        }
+    }
+
+    /// Configures additional allowlisted companion audiences alongside `config.audience`.
+    #[must_use]
+    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
+        self.extra_audiences = audiences;
+        self
+    }
+
+    /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
+    #[must_use]
+    pub fn with_replay_capacity(mut self, max_entries: usize) -> Self {
+        self.replay = JtiReplayGuard::new(max_entries.min(MAX_REPLAY_ENTRIES));
+        self
+    }
+
+    /// Requires a valid `jti` claim on every credential when `require` is `true`.
+    #[must_use]
+    pub const fn with_require_jti(mut self, require: bool) -> Self {
+        self.require_jti = require;
+        self
     }
 
     /// Verifies an Entra token for `expected_flow` at `now`.
     ///
     /// # Errors
-    /// Fails closed on bad signature, issuer/audience/`tid` mismatch, wrong flow,
-    /// missing required claims, or expired/oversized lifetime.
+    /// Fails closed on bad signature, unexpected `typ`, issuer/audience/`tid`/`azp` mismatch,
+    /// wrong flow, missing/invalid required claims (including `sub` when `oid` is present),
+    /// expired/oversized lifetime, or replayed `jti`.
     pub fn verify(
         &self,
         compact: &str,
         expected_flow: AuthFlow,
         now: UnixMillis,
     ) -> Result<FederatedIdentity, FederationError> {
-        let (payload, verified_key_id) = verify_pinned_jws(compact, &self.config.keys)?;
+        let (payload, verified_key_id, signing_digest) =
+            verify_pinned_jws(compact, &self.config.keys, &self.config.allowed_typs)?;
         let claims: EntraClaims = parse_strict_json(&payload)?;
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        if claims.aud != self.config.audience {
-            return Err(FederationError::AudienceMismatch);
-        }
+        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
         if claims.tid != self.config.tenant_id {
+            return Err(FederationError::TenantMismatch);
+        }
+        if !is_clean_segment(&claims.sub) {
+            return Err(FederationError::MissingClaim);
+        }
+        let azp = claims
+            .azp
+            .filter(|client| is_clean_segment(client))
+            .ok_or(FederationError::MissingClaim)?;
+        if !self.config.allowed_clients.contains(&azp) {
             return Err(FederationError::TenantMismatch);
         }
         let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
         let is_app_token = claims.idtyp.as_deref() == Some("app");
         let (principal, scopes, session_id) = match expected_flow {
             AuthFlow::TwoLegged => {
-                if !is_app_token {
+                if !is_app_token || claims.sid.is_some() || claims.scp.is_some() {
                     return Err(FederationError::FlowMismatch);
                 }
                 let oid = claims
@@ -231,6 +623,11 @@ impl EntraAdapter {
                 if is_app_token {
                     return Err(FederationError::FlowMismatch);
                 }
+                if let Some(ref idtyp) = claims.idtyp
+                    && idtyp != "user"
+                {
+                    return Err(FederationError::FlowMismatch);
+                }
                 let sid = claims
                     .sid
                     .filter(|s| is_clean_identifier(s))
@@ -242,12 +639,7 @@ impl EntraAdapter {
                         }
                         oid
                     }
-                    None => {
-                        if !is_clean_segment(&claims.sub) {
-                            return Err(FederationError::MissingClaim);
-                        }
-                        claims.sub
-                    }
+                    None => claims.sub,
                 };
                 let scopes = parse_scope_str(claims.scp.as_deref())?;
                 (
@@ -257,13 +649,24 @@ impl EntraAdapter {
                 )
             }
         };
+        let replay_key = JtiReplayGuard::compute_key(
+            &self.config.namespace,
+            &claims.iss,
+            claims.jti.as_deref(),
+            &signing_digest,
+            self.require_jti,
+        )?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Entra,
             flow: expected_flow,
             issuer: claims.iss,
             tenant: self.config.namespace.clone(),
             principal,
-            client_id: claims.azp,
+            client_id: Some(azp),
             session_id,
             expires_at,
             scopes,
@@ -280,10 +683,12 @@ impl EntraAdapter {
 pub struct OktaConfig {
     /// Exact pinned issuer URL (`https://<org>/oauth2/<server>`).
     pub issuer: String,
-    /// Expected `aud` claim.
+    /// Expected primary `aud` claim.
     pub audience: String,
     /// Allowed OAuth client IDs (`cid`).
     pub allowed_clients: BTreeSet<String>,
+    /// Allowed JWS `typ` header values (case-insensitive, e.g. `JWT` or `at+jwt`).
+    pub allowed_typs: BTreeSet<String>,
     /// TatarusGate tenant namespace mapped from this Okta authorization server.
     pub namespace: Namespace,
     /// Pinned issuer public keys.
@@ -293,11 +698,16 @@ pub struct OktaConfig {
 #[derive(Deserialize)]
 struct OktaClaims {
     iss: String,
-    aud: String,
+    #[serde(deserialize_with = "deserialize_audience")]
+    aud: Vec<String>,
     sub: String,
     cid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     uid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     sid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    jti: Option<String>,
     #[serde(default)]
     scp: Vec<String>,
     iat: i64,
@@ -309,39 +719,72 @@ struct OktaClaims {
 #[derive(Debug, Clone)]
 pub struct OktaAdapter {
     config: OktaConfig,
+    extra_audiences: BTreeSet<String>,
+    require_jti: bool,
+    replay: JtiReplayGuard,
 }
 
 impl OktaAdapter {
     /// Creates an Okta adapter from `config`.
     #[must_use]
-    pub const fn new(config: OktaConfig) -> Self {
-        Self { config }
+    pub fn new(config: OktaConfig) -> Self {
+        Self {
+            config,
+            extra_audiences: BTreeSet::new(),
+            require_jti: false,
+            replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+        }
+    }
+
+    /// Configures additional allowlisted companion audiences alongside `config.audience`.
+    #[must_use]
+    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
+        self.extra_audiences = audiences;
+        self
+    }
+
+    /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
+    #[must_use]
+    pub fn with_replay_capacity(mut self, max_entries: usize) -> Self {
+        self.replay = JtiReplayGuard::new(max_entries.min(MAX_REPLAY_ENTRIES));
+        self
+    }
+
+    /// Requires a valid `jti` claim on every credential when `require` is `true`.
+    #[must_use]
+    pub const fn with_require_jti(mut self, require: bool) -> Self {
+        self.require_jti = require;
+        self
     }
 
     /// Verifies an Okta token for `expected_flow` at `now`.
     ///
     /// # Errors
-    /// Fails closed on bad signature, issuer/audience/client mismatch, flow mismatch, or expiry.
+    /// Fails closed on bad signature, unexpected `typ`, issuer/audience/client mismatch,
+    /// flow mismatch, expiry, or replayed `jti`.
     pub fn verify(
         &self,
         compact: &str,
         expected_flow: AuthFlow,
         now: UnixMillis,
     ) -> Result<FederatedIdentity, FederationError> {
-        let (payload, verified_key_id) = verify_pinned_jws(compact, &self.config.keys)?;
+        let (payload, verified_key_id, signing_digest) =
+            verify_pinned_jws(compact, &self.config.keys, &self.config.allowed_typs)?;
         let claims: OktaClaims = parse_strict_json(&payload)?;
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        if claims.aud != self.config.audience {
-            return Err(FederationError::AudienceMismatch);
-        }
+        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
         if !is_clean_segment(&claims.cid) || !self.config.allowed_clients.contains(&claims.cid) {
             return Err(FederationError::TenantMismatch);
         }
+        if !is_clean_segment(&claims.sub) {
+            return Err(FederationError::MissingClaim);
+        }
         let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_list(&claims.scp)?;
-        let is_client_creds = claims.uid.is_none() && claims.sub == claims.cid;
+        let is_client_creds =
+            claims.uid.is_none() && claims.sub == claims.cid && claims.sid.is_none();
         let (principal, session_id) = match expected_flow {
             AuthFlow::TwoLegged => {
                 if !is_client_creds {
@@ -364,6 +807,17 @@ impl OktaAdapter {
                 (format!("okta:user:{uid}"), Some(sid))
             }
         };
+        let replay_key = JtiReplayGuard::compute_key(
+            &self.config.namespace,
+            &claims.iss,
+            claims.jti.as_deref(),
+            &signing_digest,
+            self.require_jti,
+        )?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Okta,
             flow: expected_flow,
@@ -387,10 +841,14 @@ impl OktaAdapter {
 pub struct KeycloakConfig {
     /// Exact pinned realm issuer URL.
     pub issuer: String,
-    /// Expected `aud` claim.
+    /// Expected primary `aud` claim.
     pub audience: String,
-    /// Allowed authorized party (`azp`) client IDs.
-    pub allowed_clients: BTreeSet<String>,
+    /// Allowed authorized party (`azp`) client IDs for two-legged `client_credentials` flows.
+    pub two_legged_clients: BTreeSet<String>,
+    /// Allowed authorized party (`azp`) client IDs for three-legged user flows.
+    pub three_legged_clients: BTreeSet<String>,
+    /// Allowed JWS `typ` header values (case-insensitive, e.g. `at+jwt` or `JWT`).
+    pub allowed_typs: BTreeSet<String>,
     /// TatarusGate tenant namespace mapped from this realm.
     pub namespace: Namespace,
     /// Pinned realm public keys.
@@ -400,12 +858,35 @@ pub struct KeycloakConfig {
 #[derive(Deserialize)]
 struct KeycloakClaims {
     iss: String,
-    aud: String,
+    #[serde(deserialize_with = "deserialize_audience")]
+    aud: Vec<String>,
     sub: String,
     azp: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     client_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     sid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    session_state: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    preferred_username: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    email: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    given_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    family_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    gty: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    grant_type: Option<String>,
+    auth_time: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     scope: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    jti: Option<String>,
     iat: i64,
     nbf: Option<i64>,
     exp: i64,
@@ -415,61 +896,132 @@ struct KeycloakClaims {
 #[derive(Debug, Clone)]
 pub struct KeycloakAdapter {
     config: KeycloakConfig,
+    extra_audiences: BTreeSet<String>,
+    require_jti: bool,
+    replay: JtiReplayGuard,
 }
 
 impl KeycloakAdapter {
     /// Creates a Keycloak adapter from `config`.
     #[must_use]
-    pub const fn new(config: KeycloakConfig) -> Self {
-        Self { config }
+    pub fn new(config: KeycloakConfig) -> Self {
+        Self {
+            config,
+            extra_audiences: BTreeSet::new(),
+            require_jti: false,
+            replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+        }
+    }
+
+    /// Configures additional allowlisted companion audiences alongside `config.audience`.
+    #[must_use]
+    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
+        self.extra_audiences = audiences;
+        self
+    }
+
+    /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
+    #[must_use]
+    pub fn with_replay_capacity(mut self, max_entries: usize) -> Self {
+        self.replay = JtiReplayGuard::new(max_entries.min(MAX_REPLAY_ENTRIES));
+        self
+    }
+
+    /// Requires a valid `jti` claim on every credential when `require` is `true`.
+    #[must_use]
+    pub const fn with_require_jti(mut self, require: bool) -> Self {
+        self.require_jti = require;
+        self
     }
 
     /// Verifies a Keycloak token for `expected_flow` at `now`.
     ///
     /// # Errors
-    /// Fails closed on bad signature, issuer/audience/client mismatch, flow mismatch, or expiry.
+    /// Fails closed on bad signature, unexpected `typ`, issuer/audience/client mismatch,
+    /// flow mismatch, missing/invalid claims, expiry, or replayed `jti`.
     pub fn verify(
         &self,
         compact: &str,
         expected_flow: AuthFlow,
         now: UnixMillis,
     ) -> Result<FederatedIdentity, FederationError> {
-        let (payload, verified_key_id) = verify_pinned_jws(compact, &self.config.keys)?;
+        let (payload, verified_key_id, signing_digest) =
+            verify_pinned_jws(compact, &self.config.keys, &self.config.allowed_typs)?;
         let claims: KeycloakClaims = parse_strict_json(&payload)?;
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        if claims.aud != self.config.audience {
-            return Err(FederationError::AudienceMismatch);
+        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
+        if !is_clean_segment(&claims.azp) {
+            return Err(FederationError::TenantMismatch);
         }
-        if !is_clean_segment(&claims.azp) || !self.config.allowed_clients.contains(&claims.azp) {
+        let in_two_legged = self.config.two_legged_clients.contains(&claims.azp);
+        let in_three_legged = self.config.three_legged_clients.contains(&claims.azp);
+        if !in_two_legged && !in_three_legged {
             return Err(FederationError::TenantMismatch);
         }
         if !is_clean_segment(&claims.sub) {
             return Err(FederationError::MissingClaim);
         }
+        if let Some(ref client_id) = claims.client_id
+            && (!is_clean_segment(client_id) || client_id != &claims.azp)
+        {
+            return Err(FederationError::FlowMismatch);
+        }
         let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_str(claims.scope.as_deref())?;
-        let is_service_account =
-            claims.client_id.as_deref() == Some(claims.azp.as_str()) && claims.sid.is_none();
+
+        let grant = claims.gty.as_deref().or(claims.grant_type.as_deref());
+        let expected_sa_username = format!("service-account-{}", claims.azp);
+        let has_sa_marker = grant == Some("client_credentials")
+            || claims.preferred_username.as_deref() == Some(expected_sa_username.as_str());
+        let has_user_claims = claims.sid.is_some()
+            || claims.session_state.is_some()
+            || claims.auth_time.is_some()
+            || claims.email.is_some()
+            || claims.given_name.is_some()
+            || claims.family_name.is_some()
+            || claims.name.is_some()
+            || claims
+                .preferred_username
+                .as_deref()
+                .is_some_and(|u| u != expected_sa_username)
+            || grant.is_some_and(|g| g != "client_credentials");
+
         let (principal, session_id) = match expected_flow {
             AuthFlow::TwoLegged => {
-                if !is_service_account {
+                if !in_two_legged || has_user_claims {
+                    return Err(FederationError::FlowMismatch);
+                }
+                if in_three_legged && !has_sa_marker {
                     return Err(FederationError::FlowMismatch);
                 }
                 (format!("keycloak:sa:{}:{}", claims.azp, claims.sub), None)
             }
             AuthFlow::ThreeLegged => {
-                if is_service_account {
+                if !in_three_legged || has_sa_marker {
                     return Err(FederationError::FlowMismatch);
                 }
-                let sid = claims
-                    .sid
-                    .filter(|s| is_clean_identifier(s))
-                    .ok_or(FederationError::MissingClaim)?;
+                let Some(sid) = claims.sid else {
+                    return Err(FederationError::FlowMismatch);
+                };
+                if !is_clean_identifier(&sid) {
+                    return Err(FederationError::MissingClaim);
+                }
                 (format!("keycloak:user:{}", claims.sub), Some(sid))
             }
         };
+        let replay_key = JtiReplayGuard::compute_key(
+            &self.config.namespace,
+            &claims.iss,
+            claims.jti.as_deref(),
+            &signing_digest,
+            self.require_jti,
+        )?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Keycloak,
             flow: expected_flow,
@@ -493,12 +1045,12 @@ impl KeycloakAdapter {
 pub struct AwsStsConfig {
     /// Expected pinned attestation issuer (e.g. `https://sts.us-east-1.amazonaws.com`).
     pub issuer: String,
-    /// Expected audience.
+    /// Expected primary audience.
     pub audience: String,
-    /// Allowed 12-digit AWS account IDs.
-    pub allowed_accounts: BTreeSet<String>,
-    /// Allowed IAM role names.
-    pub allowed_roles: BTreeSet<String>,
+    /// Allowed `(12-digit AWS account_id, IAM role_name)` pairs (prevents cross-account substitution).
+    pub allowed_account_roles: BTreeSet<(String, String)>,
+    /// Allowed JWS `typ` header values (case-insensitive, e.g. `JWT`).
+    pub allowed_typs: BTreeSet<String>,
     /// TatarusGate tenant namespace mapped from this AWS trust boundary.
     pub namespace: Namespace,
     /// Pinned public keys of the verified STS identity bridge / OIDC verifier.
@@ -508,9 +1060,12 @@ pub struct AwsStsConfig {
 #[derive(Deserialize)]
 struct AwsStsClaims {
     iss: String,
-    aud: String,
+    #[serde(deserialize_with = "deserialize_audience")]
+    aud: Vec<String>,
     account: String,
     arn: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    jti: Option<String>,
     #[serde(default)]
     scopes: Vec<String>,
     iat: i64,
@@ -522,20 +1077,49 @@ struct AwsStsClaims {
 #[derive(Debug, Clone)]
 pub struct AwsStsAdapter {
     config: AwsStsConfig,
+    extra_audiences: BTreeSet<String>,
+    require_jti: bool,
+    replay: JtiReplayGuard,
 }
 
 impl AwsStsAdapter {
     /// Creates an AWS STS adapter from `config`.
     #[must_use]
-    pub const fn new(config: AwsStsConfig) -> Self {
-        Self { config }
+    pub fn new(config: AwsStsConfig) -> Self {
+        Self {
+            config,
+            extra_audiences: BTreeSet::new(),
+            require_jti: false,
+            replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+        }
+    }
+
+    /// Configures additional allowlisted companion audiences alongside `config.audience`.
+    #[must_use]
+    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
+        self.extra_audiences = audiences;
+        self
+    }
+
+    /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
+    #[must_use]
+    pub fn with_replay_capacity(mut self, max_entries: usize) -> Self {
+        self.replay = JtiReplayGuard::new(max_entries.min(MAX_REPLAY_ENTRIES));
+        self
+    }
+
+    /// Requires a valid `jti` claim on every credential when `require` is `true`.
+    #[must_use]
+    pub const fn with_require_jti(mut self, require: bool) -> Self {
+        self.require_jti = require;
+        self
     }
 
     /// Verifies a signed AWS STS caller-identity attestation at `now` (always [`AuthFlow::TwoLegged`]).
     ///
     /// # Errors
-    /// Fails closed on bad signature, account/role not allowlisted, malformed assumed-role ARN,
-    /// wrong flow, or expired assertion.
+    /// Fails closed on bad signature, unexpected `typ`, `(account, role)` not paired in allowlist,
+    /// malformed assumed-role ARN, wrong flow, expired assertion, or replayed `jti`.
     pub fn verify(
         &self,
         compact: &str,
@@ -545,18 +1129,14 @@ impl AwsStsAdapter {
         if expected_flow != AuthFlow::TwoLegged {
             return Err(FederationError::FlowMismatch);
         }
-        let (payload, verified_key_id) = verify_pinned_jws(compact, &self.config.keys)?;
+        let (payload, verified_key_id, signing_digest) =
+            verify_pinned_jws(compact, &self.config.keys, &self.config.allowed_typs)?;
         let claims: AwsStsClaims = parse_strict_json(&payload)?;
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        if claims.aud != self.config.audience {
-            return Err(FederationError::AudienceMismatch);
-        }
-        if claims.account.len() != 12
-            || !claims.account.bytes().all(|b| b.is_ascii_digit())
-            || !self.config.allowed_accounts.contains(&claims.account)
-        {
+        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
+        if claims.account.len() != 12 || !claims.account.bytes().all(|b| b.is_ascii_digit()) {
             return Err(FederationError::TenantMismatch);
         }
         // Strict ARN syntax: arn:aws:sts::<12-digit-account>:assumed-role/<role>/<session>
@@ -566,15 +1146,38 @@ impl AwsStsAdapter {
             .strip_prefix(&prefix)
             .ok_or(FederationError::TenantMismatch)?;
         let (role, session) = rest.split_once('/').ok_or(FederationError::MissingClaim)?;
-        if !is_clean_identifier(role) || !is_clean_identifier(session) || session.contains('/') {
+        if !is_clean_segment(role)
+            || role == "."
+            || role.contains("..")
+            || !is_clean_identifier(session)
+            || session.contains('/')
+            || session == "."
+            || session.contains("..")
+        {
             return Err(FederationError::MissingClaim);
         }
-        if !self.config.allowed_roles.contains(role) {
+        let pair_allowed = self
+            .config
+            .allowed_account_roles
+            .iter()
+            .any(|(acct, r)| acct == &claims.account && r == role);
+        if !pair_allowed {
             return Err(FederationError::TenantMismatch);
         }
         let role_owned = role.to_owned();
         let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_list(&claims.scopes)?;
+        let replay_key = JtiReplayGuard::compute_key(
+            &self.config.namespace,
+            &claims.iss,
+            claims.jti.as_deref(),
+            &signing_digest,
+            self.require_jti,
+        )?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &claims.arn);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::AwsSts,
             flow: AuthFlow::TwoLegged,
@@ -598,10 +1201,13 @@ impl AwsStsAdapter {
 pub struct GcpStsConfig {
     /// Pinned Google issuer (`https://accounts.google.com` or `https://sts.googleapis.com`).
     pub issuer: String,
-    /// Expected audience.
+    /// Expected primary audience.
     pub audience: String,
-    /// Allowed Google Cloud project numbers or Workload Identity Pool prefixes.
+    /// Allowed Google Cloud project numbers or Workload Identity Pool prefixes
+    /// (`principal://` or `principalSet://`).
     pub allowed_principal_prefixes: BTreeSet<String>,
+    /// Allowed JWS `typ` header values (case-insensitive, e.g. `JWT`).
+    pub allowed_typs: BTreeSet<String>,
     /// TatarusGate tenant namespace.
     pub namespace: Namespace,
     /// Pinned issuer public keys.
@@ -611,9 +1217,13 @@ pub struct GcpStsConfig {
 #[derive(Deserialize)]
 struct GcpStsClaims {
     iss: String,
-    aud: String,
+    #[serde(deserialize_with = "deserialize_audience")]
+    aud: Vec<String>,
     sub: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     email: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    jti: Option<String>,
     #[serde(default)]
     scopes: Vec<String>,
     iat: i64,
@@ -625,19 +1235,49 @@ struct GcpStsClaims {
 #[derive(Debug, Clone)]
 pub struct GcpStsAdapter {
     config: GcpStsConfig,
+    extra_audiences: BTreeSet<String>,
+    require_jti: bool,
+    replay: JtiReplayGuard,
 }
 
 impl GcpStsAdapter {
     /// Creates a Google Cloud STS adapter from `config`.
     #[must_use]
-    pub const fn new(config: GcpStsConfig) -> Self {
-        Self { config }
+    pub fn new(config: GcpStsConfig) -> Self {
+        Self {
+            config,
+            extra_audiences: BTreeSet::new(),
+            require_jti: false,
+            replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+        }
+    }
+
+    /// Configures additional allowlisted companion audiences alongside `config.audience`.
+    #[must_use]
+    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
+        self.extra_audiences = audiences;
+        self
+    }
+
+    /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
+    #[must_use]
+    pub fn with_replay_capacity(mut self, max_entries: usize) -> Self {
+        self.replay = JtiReplayGuard::new(max_entries.min(MAX_REPLAY_ENTRIES));
+        self
+    }
+
+    /// Requires a valid `jti` claim on every credential when `require` is `true`.
+    #[must_use]
+    pub const fn with_require_jti(mut self, require: bool) -> Self {
+        self.require_jti = require;
+        self
     }
 
     /// Verifies a Google Cloud STS / Workload Identity token at `now` (always [`AuthFlow::TwoLegged`]).
     ///
     /// # Errors
-    /// Fails closed on bad signature, issuer/audience/pool-prefix mismatch, wrong flow, or expiry.
+    /// Fails closed on bad signature, unexpected `typ`, issuer/audience/pool-prefix mismatch,
+    /// wrong flow, expiry, or replayed `jti`.
     pub fn verify(
         &self,
         compact: &str,
@@ -647,14 +1287,13 @@ impl GcpStsAdapter {
         if expected_flow != AuthFlow::TwoLegged {
             return Err(FederationError::FlowMismatch);
         }
-        let (payload, verified_key_id) = verify_pinned_jws(compact, &self.config.keys)?;
+        let (payload, verified_key_id, signing_digest) =
+            verify_pinned_jws(compact, &self.config.keys, &self.config.allowed_typs)?;
         let claims: GcpStsClaims = parse_strict_json(&payload)?;
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        if claims.aud != self.config.audience {
-            return Err(FederationError::AudienceMismatch);
-        }
+        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
         if !is_clean_identifier(&claims.sub)
             || !self
                 .config
@@ -664,8 +1303,24 @@ impl GcpStsAdapter {
         {
             return Err(FederationError::TenantMismatch);
         }
+        if let Some(ref email) = claims.email
+            && !is_clean_identifier(email)
+        {
+            return Err(FederationError::MissingClaim);
+        }
         let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_list(&claims.scopes)?;
+        let replay_key = JtiReplayGuard::compute_key(
+            &self.config.namespace,
+            &claims.iss,
+            claims.jti.as_deref(),
+            &signing_digest,
+            self.require_jti,
+        )?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &claims.sub);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::GcpSts,
             flow: AuthFlow::TwoLegged,
@@ -693,12 +1348,12 @@ enum RegisteredAdapter {
     GcpSts(GcpStsAdapter),
 }
 
-/// Routes federation requests by explicit [`ProviderKind`] (never guessing from
-/// unverified claims) and produces an [`ExchangeBootstrap`] bound to the target
-/// audience and tenant namespace.
+/// Routes federation requests by explicit `(Namespace, ProviderKind)` (never guessing from
+/// unverified claims and refusing silent overwrites) and produces an [`ExchangeBootstrap`]
+/// bound to the target audience and tenant namespace.
 #[derive(Debug, Default, Clone)]
 pub struct FederationRouter {
-    adapters: BTreeMap<ProviderKind, RegisteredAdapter>,
+    adapters: BTreeMap<(Namespace, ProviderKind), RegisteredAdapter>,
 }
 
 impl FederationRouter {
@@ -708,42 +1363,80 @@ impl FederationRouter {
         Self::default()
     }
 
-    /// Registers an [`EntraAdapter`].
-    pub fn register_entra(&mut self, adapter: EntraAdapter) {
-        self.adapters
-            .insert(ProviderKind::Entra, RegisteredAdapter::Entra(adapter));
+    fn insert_unique(
+        &mut self,
+        namespace: Namespace,
+        provider: ProviderKind,
+        adapter: RegisteredAdapter,
+    ) -> Result<(), FederationError> {
+        let key = (namespace, provider);
+        if self.adapters.contains_key(&key) {
+            return Err(FederationError::DuplicateRegistration);
+        }
+        self.adapters.insert(key, adapter);
+        Ok(())
     }
 
-    /// Registers an [`OktaAdapter`].
-    pub fn register_okta(&mut self, adapter: OktaAdapter) {
-        self.adapters
-            .insert(ProviderKind::Okta, RegisteredAdapter::Okta(adapter));
-    }
-
-    /// Registers a [`KeycloakAdapter`].
-    pub fn register_keycloak(&mut self, adapter: KeycloakAdapter) {
-        self.adapters
-            .insert(ProviderKind::Keycloak, RegisteredAdapter::Keycloak(adapter));
-    }
-
-    /// Registers an [`AwsStsAdapter`].
-    pub fn register_aws_sts(&mut self, adapter: AwsStsAdapter) {
-        self.adapters
-            .insert(ProviderKind::AwsSts, RegisteredAdapter::AwsSts(adapter));
-    }
-
-    /// Registers a [`GcpStsAdapter`].
-    pub fn register_gcp_sts(&mut self, adapter: GcpStsAdapter) {
-        self.adapters
-            .insert(ProviderKind::GcpSts, RegisteredAdapter::GcpSts(adapter));
-    }
-
-    /// Verifies `compact` through the adapter configured for `provider`, checks
-    /// tenant isolation against `expected_tenant`, and produces an [`ExchangeBootstrap`].
+    /// Registers an [`EntraAdapter`] for its configured tenant namespace.
     ///
     /// # Errors
-    /// Fails closed if `provider` is unconfigured, credential verification fails,
-    /// or the verified identity belongs to another tenant.
+    /// Returns [`FederationError::DuplicateRegistration`] if an Entra adapter is
+    /// already registered for the same tenant namespace.
+    pub fn register_entra(&mut self, adapter: EntraAdapter) -> Result<(), FederationError> {
+        let ns = adapter.config.namespace.clone();
+        self.insert_unique(ns, ProviderKind::Entra, RegisteredAdapter::Entra(adapter))
+    }
+
+    /// Registers an [`OktaAdapter`] for its configured tenant namespace.
+    ///
+    /// # Errors
+    /// Returns [`FederationError::DuplicateRegistration`] if an Okta adapter is
+    /// already registered for the same tenant namespace.
+    pub fn register_okta(&mut self, adapter: OktaAdapter) -> Result<(), FederationError> {
+        let ns = adapter.config.namespace.clone();
+        self.insert_unique(ns, ProviderKind::Okta, RegisteredAdapter::Okta(adapter))
+    }
+
+    /// Registers a [`KeycloakAdapter`] for its configured tenant namespace.
+    ///
+    /// # Errors
+    /// Returns [`FederationError::DuplicateRegistration`] if a Keycloak adapter is
+    /// already registered for the same tenant namespace.
+    pub fn register_keycloak(&mut self, adapter: KeycloakAdapter) -> Result<(), FederationError> {
+        let ns = adapter.config.namespace.clone();
+        self.insert_unique(
+            ns,
+            ProviderKind::Keycloak,
+            RegisteredAdapter::Keycloak(adapter),
+        )
+    }
+
+    /// Registers an [`AwsStsAdapter`] for its configured tenant namespace.
+    ///
+    /// # Errors
+    /// Returns [`FederationError::DuplicateRegistration`] if an AWS STS adapter is
+    /// already registered for the same tenant namespace.
+    pub fn register_aws_sts(&mut self, adapter: AwsStsAdapter) -> Result<(), FederationError> {
+        let ns = adapter.config.namespace.clone();
+        self.insert_unique(ns, ProviderKind::AwsSts, RegisteredAdapter::AwsSts(adapter))
+    }
+
+    /// Registers a [`GcpStsAdapter`] for its configured tenant namespace.
+    ///
+    /// # Errors
+    /// Returns [`FederationError::DuplicateRegistration`] if a GCP STS adapter is
+    /// already registered for the same tenant namespace.
+    pub fn register_gcp_sts(&mut self, adapter: GcpStsAdapter) -> Result<(), FederationError> {
+        let ns = adapter.config.namespace.clone();
+        self.insert_unique(ns, ProviderKind::GcpSts, RegisteredAdapter::GcpSts(adapter))
+    }
+
+    /// Verifies `compact` through the adapter configured for `(expected_tenant, provider)`,
+    /// checks tenant isolation against `expected_tenant`, and produces an [`ExchangeBootstrap`].
+    ///
+    /// # Errors
+    /// Fails closed if `provider` is unconfigured, no adapter matches `expected_tenant`,
+    /// or credential verification fails.
     pub fn bootstrap_exchange(
         &self,
         provider: ProviderKind,
@@ -753,10 +1446,16 @@ impl FederationRouter {
         compact: &str,
         now: UnixMillis,
     ) -> Result<ExchangeBootstrap, FederationError> {
-        let adapter = self
-            .adapters
-            .get(&provider)
-            .ok_or(FederationError::ProviderNotConfigured)?;
+        let key = (expected_tenant.clone(), provider);
+        let adapter = match self.adapters.get(&key) {
+            Some(adapter) => adapter,
+            None => {
+                if self.adapters.keys().any(|(_, p)| *p == provider) {
+                    return Err(FederationError::TenantMismatch);
+                }
+                return Err(FederationError::ProviderNotConfigured);
+            }
+        };
         let identity = match adapter {
             RegisteredAdapter::Entra(a) => a.verify(compact, expected_flow, now)?,
             RegisteredAdapter::Okta(a) => a.verify(compact, expected_flow, now)?,

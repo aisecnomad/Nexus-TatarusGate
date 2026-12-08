@@ -29,7 +29,9 @@ use crate::config::{EdgeConfig, Route};
 use crate::credentials::{Presented, Scheme, presented, proof_text};
 use crate::dpop::{ProofRefusal, ProofRequest, verify_proof};
 use crate::refusal::{Reason, Refusal};
-use crate::state::{DpopSessions, ProofReplayStore, ProofUse, SeenProof, SessionId};
+use crate::state::{
+    DpopSessions, ProofReplayStore, ProofUse, SeenProof, SessionHoldError, SessionId,
+};
 
 /// The parts of a request the gate reads.
 #[derive(Clone, Copy)]
@@ -269,27 +271,39 @@ impl<P: ProofReplayStore, S: DpopSessions> Gate<P, S> {
                 let seen = SeenProof {
                     key: &thumbprint,
                     jti: verified.jti(),
+                    principal: Some((access.issuer().issuer(), access.subject())),
                     accepted_from: verified.issued_at().minus(MAX_PROOF_AHEAD),
                     until: verified.issued_at().plus(PROOF_MAX_AGE),
                 };
-                match self.proofs.use_proof(&seen, now) {
-                    Ok(ProofUse::First) => {}
-                    Ok(ProofUse::Replayed) => {
-                        return Err(refuse(Reason::ProofReplayed, Some(scheme)));
-                    }
+                let map_proof = |outcome: Result<ProofUse, _>| match outcome {
+                    Ok(ProofUse::First) => Ok(()),
+                    Ok(ProofUse::Replayed) => Err(refuse(Reason::ProofReplayed, Some(scheme))),
                     Ok(ProofUse::PredatesMemory) => {
-                        return Err(refuse(Reason::ProofPredatesMemory, Some(scheme)));
+                        Err(refuse(Reason::ProofPredatesMemory, Some(scheme)))
                     }
                     Ok(ProofUse::OverQuota) => {
-                        return Err(refuse(Reason::ProofQuotaExceeded, Some(scheme)));
+                        Err(refuse(Reason::ProofQuotaExceeded, Some(scheme)))
                     }
-                    Err(_) => return Err(refuse(Reason::StoreUnavailable, Some(scheme))),
-                }
+                    Err(_) => Err(refuse(Reason::StoreUnavailable, Some(scheme))),
+                };
+                let map_hold = |err: SessionHoldError| match err {
+                    SessionHoldError::OverQuota => {
+                        refuse(Reason::SessionQuotaExceeded, Some(scheme))
+                    }
+                    SessionHoldError::Unavailable => refuse(Reason::StoreUnavailable, Some(scheme)),
+                };
+                map_proof(self.proofs.check_proof(&seen, now))?;
+                self.sessions
+                    .validate_sessions_hold(&thumbprint, &sessions, now)
+                    .map_err(map_hold)?;
+                map_proof(self.proofs.use_proof(&seen, now))?;
                 let until = now.plus(self.config.session_hold());
-                for session in &sessions {
-                    self.sessions
-                        .hold(session, until, now)
-                        .map_err(|_| refuse(Reason::StoreUnavailable, Some(scheme)))?;
+                if let Err(err) = self
+                    .sessions
+                    .hold_sessions(&thumbprint, &sessions, until, now)
+                {
+                    self.proofs.release_proof(&seen, now);
+                    return Err(map_hold(err));
                 }
                 Binding::Dpop { key: thumbprint }
             }

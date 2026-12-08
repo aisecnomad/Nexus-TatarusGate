@@ -214,3 +214,45 @@ fn each_provider_kind_gets_its_rule() {
         })
     );
 }
+
+#[test]
+fn check_session_passes_generation_and_enforces_jti_correlation() {
+    use std::sync::Mutex;
+    use tatarus_idp_session::{IntrospectionReply, Introspector, SessionKey};
+
+    struct GenProvider(Mutex<Vec<u64>>);
+
+    impl Introspector for GenProvider {
+        fn introspect(&self, _: &SessionKey) -> Result<IntrospectionReply, NoAnswer> {
+            Err(NoAnswer)
+        }
+
+        fn introspect_generation(
+            &self,
+            _: &SessionKey,
+            generation: u64,
+        ) -> Result<IntrospectionReply, NoAnswer> {
+            self.0.lock().unwrap().push(generation);
+            let jti = format!("jti-{generation}");
+            let exp = at(120).as_secs();
+            Ok(reply(
+                200,
+                &format!(
+                    r#"{{"active":true,"sub":"{SUBJECT}","iss":"{IDP}","client_id":"{CLIENT}","sid":"sid-1","jti":"{jti}","exp":{exp}}}"#
+                ),
+            ))
+        }
+    }
+
+    let policy = SessionPolicy::with_defaults(Signals::IntrospectionOnly);
+    let provider = GenProvider(Mutex::new(Vec::new()));
+    let ends = Ends::default();
+    let mut s = session(Duration::from_secs(30));
+    s.present_edge_token_claims(at(30), Some("sid-1"), Some("jti-2"))
+        .unwrap();
+    s.start_tree(txn(1), T0, &policy).unwrap();
+
+    let report = check_session(&mut s, &provider, &ends, at(1));
+    assert_eq!(report.answer, Answer::Active { exp: Some(at(120)) });
+    assert_eq!(*provider.0.lock().unwrap(), vec![2]);
+}
