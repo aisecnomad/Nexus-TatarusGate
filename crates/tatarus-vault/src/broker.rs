@@ -12,7 +12,9 @@ use tatarus_core::{BackendName, Reason, Sha256Digest, UnixMillis};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-use crate::auth::{CallerRole, ReleaseProof, VaultSecretRef, compute_call_approval_digest};
+use crate::auth::{
+    CallerRole, ReleaseProof, VaultSecretRef, VerifiedReleaseProof, compute_call_approval_digest,
+};
 use crate::credential::{
     CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,
     MAX_SHORT_LIVED_CREDENTIAL_TTL,
@@ -62,6 +64,27 @@ pub struct CredentialReleaseRequest<'a> {
     pub secret_ref: Option<&'a VaultSecretRef>,
     /// Delegation token or call handle authorizing release (`ARCH-176`).
     pub proof: Option<&'a ReleaseProof>,
+    /// When the route requires human approval, the expected verified approval
+    /// digest `H` that the delegation token or call handle must carry.
+    pub required_approval_digest: Option<Sha256Digest>,
+}
+
+/// Cryptographically sealed release request accepting ONLY a [`VerifiedReleaseProof`]
+/// (`F101-3`, `TG-AUD-019`) so production egress paths cannot pass unverified structs.
+#[derive(Debug, Clone)]
+pub struct VerifiedCredentialReleaseRequest<'a> {
+    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
+    pub caller_role: CallerRole,
+    /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
+    pub route_kind: RouteKind,
+    /// Target backend receiving the outbound call.
+    pub target_backend: &'a BackendName,
+    /// Whether this target needs a brokered third-party credential (`ARCH-179`).
+    pub requires_brokered_credential: bool,
+    /// External vault secret reference (present when `requires_brokered_credential`).
+    pub secret_ref: Option<&'a VaultSecretRef>,
+    /// Cryptographically authenticated proof produced by [`VerifiedReleaseProof::verify`].
+    pub proof: Option<&'a VerifiedReleaseProof>,
     /// When the route requires human approval, the expected verified approval
     /// digest `H` that the delegation token or call handle must carry.
     pub required_approval_digest: Option<Sha256Digest>,
@@ -118,6 +141,10 @@ pub enum VaultError {
     /// External vault returned a forbidden, malformed, expired or over-long credential (`ARCH-177`).
     #[error("external vault returned non-compliant credential: {0}")]
     NonCompliantCredential(#[from] CredentialError),
+    /// Single-use call-handle replay cache is full with unexpired entries (`NTG-SWARM-002`);
+    /// failing closed with 503 rather than evicting live replay protection.
+    #[error("call-handle replay cache at capacity")]
+    ReplayCacheFull,
 }
 
 /// Pluggable port for external vault adapters (HashiCorp Vault, AWS Secrets
@@ -393,18 +420,32 @@ impl VaultBroker {
             };
         }
         self.evict_expired_call_handles(now);
-        if let ReleaseProof::CallHandle(handle) = proof
-            && (handle.already_consumed
+        if let ReleaseProof::CallHandle(handle) = proof {
+            let key = (handle.tenant_id.clone(), handle.handle_id.clone());
+            if handle.already_consumed
                 || self
                     .consumed_call_handles
-                    .get(&(handle.tenant_id.clone(), handle.handle_id.clone()))
-                    .is_some_and(|exp| exp.0 > now.0))
-        {
-            return ReleaseOutcome::Denied {
-                http_status: 401,
-                reason: Reason::InvalidToken,
-                detail: VaultDenyReason::ConsumedCallHandle,
-            };
+                    .get(&key)
+                    .is_some_and(|exp| exp.0 > now.0)
+            {
+                return ReleaseOutcome::Denied {
+                    http_status: 401,
+                    reason: Reason::InvalidToken,
+                    detail: VaultDenyReason::ConsumedCallHandle,
+                };
+            }
+            // Fail closed (503) rather than evicting an unexpired consumed handle and
+            // reopening single-use replay protection (`NTG-SWARM-002`).
+            if self.consumed_call_handles.len() >= MAX_TRACKED_CALL_HANDLES
+                && !self.consumed_call_handles.contains_key(&key)
+            {
+                return ReleaseOutcome::Outage(VaultOutage {
+                    http_status: 503,
+                    retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
+                    reason: Reason::DependencyUnavailable,
+                    detail: VaultError::ReplayCacheFull,
+                });
+            }
         }
         if proof.target_backend() != request.target_backend {
             return ReleaseOutcome::Denied {
@@ -591,6 +632,26 @@ impl VaultBroker {
         }
     }
 
+    /// Releases a credential ONLY when presented with a cryptographically sealed
+    /// [`VerifiedReleaseProof`] (`F101-3`, `TG-AUD-019`).
+    pub fn release_for_egress_verified(
+        &mut self,
+        request: &VerifiedCredentialReleaseRequest<'_>,
+        vault: &mut dyn ExternalVaultPort,
+        now: UnixMillis,
+    ) -> ReleaseOutcome {
+        let raw_req = CredentialReleaseRequest {
+            caller_role: request.caller_role,
+            route_kind: request.route_kind,
+            target_backend: request.target_backend,
+            requires_brokered_credential: request.requires_brokered_credential,
+            secret_ref: request.secret_ref,
+            proof: request.proof.map(VerifiedReleaseProof::as_proof),
+            required_approval_digest: request.required_approval_digest,
+        };
+        self.release_for_egress(&raw_req, vault, now)
+    }
+
     fn evict_expired_call_handles(&mut self, now: UnixMillis) {
         self.consumed_call_handles.retain(|_, exp| exp.0 > now.0);
     }
@@ -602,16 +663,8 @@ impl VaultBroker {
     ) {
         self.evict_expired_call_handles(now);
         let key = (handle.tenant_id.clone(), handle.handle_id.clone());
-        if self.consumed_call_handles.len() >= MAX_TRACKED_CALL_HANDLES
-            && !self.consumed_call_handles.contains_key(&key)
-            && let Some(oldest) = self
-                .consumed_call_handles
-                .iter()
-                .min_by_key(|(_, exp)| **exp)
-                .map(|(k, _)| k.clone())
-        {
-            self.consumed_call_handles.remove(&oldest);
-        }
+        // Capacity was already enforced fail-closed before contacting the vault;
+        // never evict an unexpired consumed handle.
         self.consumed_call_handles.insert(key, handle.expires_at);
     }
 

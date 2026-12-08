@@ -25,16 +25,16 @@ pub mod credential;
 
 pub use auth::{
     CallHandleProof, CallerRole, DelegationTokenProof, ExternalVaultKind, MAX_REF_LEN,
-    ReleaseProof, SecretRefError, VaultSecretRef, compute_call_approval_digest,
-    encode_call_approval_transcript,
+    ReleaseProof, ReleaseProofVerifier, SecretRefError, VaultSecretRef, VerifiedReleaseProof,
+    compute_call_approval_digest, encode_call_approval_transcript,
 };
 pub use broker::{
     CredentialReleaseRequest, DEFAULT_VAULT_RETRY_AFTER_SECS, ExternalVaultPort,
     InMemoryExternalVault, MAX_MODEL_LEASES, MAX_TRACKED_CALL_HANDLES, MODEL_ROUTE_OUTAGE_LEASE,
     RawVaultReply, ReleaseOutcome, RouteKind, StoredVaultSecret, VAULT_DEADLINE, VaultBroker,
-    VaultDenyReason, VaultError, VaultOutage,
+    VaultDenyReason, VaultError, VaultOutage, VerifiedCredentialReleaseRequest,
 };
 pub use credential::{
     CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,
-    MAX_SHORT_LIVED_CREDENTIAL_TTL,
+    MAX_SHORT_LIVED_CREDENTIAL_TTL, MIN_SECRET_LEN,
 };

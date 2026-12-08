@@ -18,7 +18,9 @@ use thiserror::Error;
 pub const STRIPPED_UNTRUSTED_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
+    "cookie",
     "baggage",
+    "tracestate",
     "forwarded",
     "x-forwarded",
     "x-forwarded-client-cert",
@@ -70,11 +72,15 @@ pub const STRIPPED_UNTRUSTED_PREFIXES: &[&str] = &[
 
 fn is_authorization_alias(lower: &str) -> bool {
     let collapsed = lower.replace(['_', '-'], "");
-    collapsed == "authorization" || collapsed == "proxyauthorization"
+    collapsed == "authorization" || collapsed == "proxyauthorization" || collapsed == "cookie"
 }
 
 fn is_untrusted_inbound_header(lower: &str) -> bool {
     if is_authorization_alias(lower) {
+        return true;
+    }
+    let collapsed = lower.replace(['_', '-'], "");
+    if matches!(collapsed.as_str(), "tracestate" | "baggage" | "forwarded") {
         return true;
     }
     let folded = lower.replace('_', "-");
@@ -329,5 +335,19 @@ mod tests {
         let dbg = format!("{hm:?}");
         assert!(!dbg.contains("tok-secret-999"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn cookie_and_tracestate_and_underscore_aliases_are_stripped() {
+        let mut hm = HeaderMutation::strip_untrusted();
+        assert!(hm.remove_headers.contains(&"cookie".to_owned()));
+        assert!(hm.remove_headers.contains(&"tracestate".to_owned()));
+        assert!(!hm.set_header("Cookie", "sid=attacker"));
+        assert!(!hm.set_header("Coo_kie", "sid=attacker"));
+
+        hm.strip_untrusted_prefixes(&["Coo_kie", "Trace_State", "X_Real_Ip"]);
+        assert!(hm.remove_headers.contains(&"coo_kie".to_owned()));
+        assert!(hm.remove_headers.contains(&"trace_state".to_owned()));
+        assert!(hm.remove_headers.contains(&"x_real_ip".to_owned()));
     }
 }

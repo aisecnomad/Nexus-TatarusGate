@@ -97,7 +97,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     let expected_base = format!(
         concat!(
             "\"@method\": POST\n",
-            "\"@target-uri\": https://partner.example.com:443/v1/partner/events?tenant=a\n",
+            "\"@target-uri\": https://partner.example.com/v1/partner/events?tenant=a\n",
             "\"content-digest\": sha-256=:{digest}:\n",
             "\"@signature-params\": (\"@method\" \"@target-uri\" \"content-digest\");",
             "created=1800000000;expires=1800000060;nonce=\"{nonce}\";keyid=\"partner-acme/{key}\"",
@@ -324,7 +324,7 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
             .filter(|(k, _)| k == "host")
             .map(|(_, v)| v.as_str())
             .collect::<Vec<_>>(),
-        ["api.saas-a.example:443"]
+        ["api.saas-a.example"]
     );
     let auth_headers: Vec<&str> = approved
         .headers
@@ -373,13 +373,17 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
     // Zero extra receipts written on refusal.
     assert_eq!(gw.injection_receipts().len(), 1);
 
-    // 3. Cross-origin redirect with an injected credential is refused (`SUP-056`).
+    // 3. Any redirect (cross-origin OR same-origin) with an injected credential is refused (`SUP-056`, `TG-AUD-090`).
     assert_eq!(
         gw.validate_redirect_target(&saas_a, "https://api.saas-b.example", true),
         Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
+    assert_eq!(
+        gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", true),
+        Err(EgressDenyReason::CrossOriginRedirectForbidden)
+    );
     assert!(
-        gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", true)
+        gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", false)
             .is_ok()
     );
 }
@@ -844,7 +848,7 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
         approved
             .headers
             .iter()
-            .any(|(k, v)| k == "host" && v == "api.public-tool.example:443")
+            .any(|(k, v)| k == "host" && v == "api.public-tool.example")
     );
 
     let rebind_ip = [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))];
@@ -1046,4 +1050,157 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
     )
     .unwrap();
     assert!(verifier.verify(&msg, Some(&s_honest), &keyring, T0).is_ok());
+}
+
+#[test]
+fn egress_hardens_default_port_tracestate_internal_headers_and_encoded_scrubbing() {
+    let port443 = PinnedOrigin::parse("https://api.example.com").unwrap();
+    let port8443 = PinnedOrigin::parse("https://api.example.com:8443").unwrap();
+    assert_eq!(port443.host_header(), "api.example.com");
+    assert_eq!(port443.target_uri_origin(), "https://api.example.com");
+    assert_eq!(port8443.host_header(), "api.example.com:8443");
+    assert_eq!(port8443.target_uri_origin(), "https://api.example.com:8443");
+
+    // Short (< 8 char) secrets are rejected.
+    assert!(
+        PinnedEgressCredential::new(
+            port443.clone(),
+            "authorization",
+            "Bearer",
+            "x".to_owned(),
+            T0.plus(Duration::from_secs(60)),
+            T0,
+        )
+        .is_err()
+    );
+
+    // Encoded secret echoes (JSON, URL, HTML, Base64, partial unicode) are scrubbed.
+    let secret = r#"egress/tok&42"z"#;
+    let cred = PinnedEgressCredential::new(
+        port443.clone(),
+        "authorization",
+        "Bearer",
+        secret.to_owned(),
+        T0.plus(Duration::from_secs(60)),
+        T0,
+    )
+    .unwrap();
+    for sample in [
+        format!("raw {secret}"),
+        r#"json egress\/tok&42\"z"#.to_owned(),
+        "url egress%2Ftok%2642%22z".to_owned(),
+        "html egress/tok&amp;42&quot;z".to_owned(),
+        format!("b64 {}", tatarus_crypto::b64_encode(secret.as_bytes())),
+        r#"unicode \u0065gress/tok&42"z"#.to_owned(),
+    ] {
+        let out = cred.scrub_response_text(&sample);
+        assert!(
+            out.contains("[REDACTED_EGRESS_CREDENTIAL]"),
+            "{sample} -> {out}"
+        );
+        assert!(!out.contains(secret));
+    }
+
+    // External routes strip `tracestate`, `baggage`, `cookie`, `x-real-ip`, and `mcp-*`;
+    // internal routes also strip untrusted `cookie`, `authorization`, `mcp-*`, and `x-real-ip`.
+    let internal = PinnedOrigin::parse("https://ledger.corp.example:8443").unwrap();
+    let mut gw = EgressGateway::new();
+    gw.register_route(EgressRoutePolicy {
+        origin: port443.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        partner_id: None,
+    });
+    gw.register_route(EgressRoutePolicy {
+        origin: internal.clone(),
+        class: DestinationClass::InternalBackend,
+        partner_id: None,
+    });
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/caller");
+    let tree = txn("del-00000000-0000-4000-8000-000000000099");
+    let inbound = vec![
+        ("tracestate".to_owned(), "vendor=leak".to_owned()),
+        ("baggage".to_owned(), "tenant=secret".to_owned()),
+        ("cookie".to_owned(), "sid=stolen".to_owned()),
+        ("authorization".to_owned(), "Bearer spoof".to_owned()),
+        ("mcp-param-amount".to_owned(), "1".to_owned()),
+        ("x-real-ip".to_owned(), "127.0.0.1".to_owned()),
+        ("accept".to_owned(), "application/json".to_owned()),
+    ];
+
+    let EgressOutcome::Allow(ext_req) = gw.prepare_outbound(
+        &EgressRequest {
+            tenant_id: "tenant-a",
+            workload: &workload,
+            txn: &tree,
+            pool: EgressPool::from_trust_tier(TrustTier::new(1).unwrap()),
+            traffic_kind: EgressTrafficKind::ToolCall,
+            destination: &port443,
+            method: "POST",
+            path_and_query: "/v1/call",
+            body: b"{}",
+            resolved_ips: &public_ip(),
+            inbound_headers: &inbound,
+            credential: None,
+            partner_nonce: None,
+            break_glass_bypass: false,
+        },
+        None,
+        T0,
+    ) else {
+        panic!("expected Allow for external route");
+    };
+    for banned in [
+        "tracestate",
+        "baggage",
+        "cookie",
+        "authorization",
+        "mcp-param-amount",
+        "x-real-ip",
+    ] {
+        assert!(
+            !ext_req.headers.iter().any(|(k, _)| k == banned),
+            "leaked {banned}"
+        );
+    }
+    assert!(
+        ext_req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "host" && v == "api.example.com")
+    );
+
+    let EgressOutcome::Allow(int_req) = gw.prepare_outbound(
+        &EgressRequest {
+            tenant_id: "tenant-a",
+            workload: &workload,
+            txn: &tree,
+            pool: EgressPool::from_trust_tier(TrustTier::new(1).unwrap()),
+            traffic_kind: EgressTrafficKind::ToolCall,
+            destination: &internal,
+            method: "POST",
+            path_and_query: "/v1/call",
+            body: b"{}",
+            resolved_ips: &[],
+            inbound_headers: &inbound,
+            credential: None,
+            partner_nonce: None,
+            break_glass_bypass: false,
+        },
+        None,
+        T0,
+    ) else {
+        panic!("expected Allow for internal route");
+    };
+    for banned in ["cookie", "authorization", "mcp-param-amount", "x-real-ip"] {
+        assert!(
+            !int_req.headers.iter().any(|(k, _)| k == banned),
+            "internal leaked {banned}"
+        );
+    }
+    assert!(
+        int_req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "host" && v == "ledger.corp.example:8443")
+    );
 }

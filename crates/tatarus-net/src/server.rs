@@ -607,8 +607,8 @@ impl ConnState {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
         self.0.touch();
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
         self.0.wake.notify_one();
     }
 }

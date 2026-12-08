@@ -311,3 +311,29 @@ async fn workload_api_peer_policy_refuses_unexpected_socket_owner_before_handsha
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn peer_cred_policy_current_process_matches_own_uid_and_rejects_other_uid() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let expected_uid = std::fs::metadata(dir.path()).unwrap().uid();
+    let policy = PeerCredPolicy::current_process().unwrap();
+    assert_eq!(policy.uid, expected_uid);
+    assert_eq!(policy.gid, None);
+
+    // Connecting with default `WorkloadApi::connect` enforces `PeerCredPolicy::current_process()`
+    // before HTTP/2 handshake; connecting to a same-UID listener proceeds past peer-cred verification.
+    let sock_path = dir.path().join("same-uid.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = tokio::spawn(async move {
+        let (_conn, _) = listener.accept().await.unwrap();
+        // Close immediately so HTTP/2 fails after peer-cred check passes.
+    });
+    let result = WorkloadApi::connect(&sock_path).await;
+    assert!(
+        !matches!(result, Err(WorkloadApiError::PeerCredentials)),
+        "same-UID peer must pass default PeerCredPolicy::current_process check"
+    );
+    server.await.unwrap();
+}

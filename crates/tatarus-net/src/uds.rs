@@ -106,6 +106,21 @@ pub struct PeerCredPolicy {
 }
 
 impl PeerCredPolicy {
+    /// Policy matching the current process's effective UID (without restricting
+    /// GID), derived via kernel `SO_PEERCRED` on an anonymous socketpair with
+    /// zero `unsafe` code (`AG-AUD-052`).
+    ///
+    /// # Errors
+    /// Returns an I/O error if the kernel refuses socketpair creation or `SO_PEERCRED`.
+    pub fn current_process() -> io::Result<Self> {
+        let (a, _b) = UnixStream::pair()?;
+        let peer = UdsPeer::of(&a)?;
+        Ok(Self {
+            uid: peer.uid,
+            gid: None,
+        })
+    }
+
     /// Whether a peer with these credentials is accepted.
     #[must_use]
     pub fn permits(&self, peer: &UdsPeer) -> bool {

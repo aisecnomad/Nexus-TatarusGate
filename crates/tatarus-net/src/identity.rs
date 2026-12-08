@@ -654,21 +654,30 @@ impl IdentitySource {
         }))
     }
 
-    /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving.
-    /// The source selects the exact expected SPIFFE ID, keeps key material in
-    /// memory and tracks rotations and withdrawal on the Workload API stream.
-    /// A transport loss leaves the held SVID usable through its validity period.
+    /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving,
+    /// enforcing a default `SO_PEERCRED` policy matching the current process's
+    /// UID (`AG-AUD-052`). When `spire-agent` runs under a separate UID, call
+    /// [`Self::from_workload_api_with_peer_policy`] with that explicit policy.
+    ///
     /// # Errors
-    /// Fails if the agent cannot supply a currently valid credential with the
-    /// requested SPIFFE identity by the startup timeout.
+    /// Fails if the peer violates `SO_PEERCRED` or cannot supply a currently
+    /// valid credential with the requested SPIFFE identity by the startup timeout.
     pub async fn from_workload_api(
         socket: PathBuf,
         expected: SpiffeId,
         clock: Arc<dyn Clock>,
         startup_timeout: Duration,
     ) -> Result<Arc<Self>, WorkloadApiError> {
-        Self::from_workload_api_with_peer_policy(socket, expected, clock, startup_timeout, None)
-            .await
+        let policy =
+            PeerCredPolicy::current_process().map_err(|_| WorkloadApiError::PeerCredentials)?;
+        Self::from_workload_api_with_peer_policy(
+            socket,
+            expected,
+            clock,
+            startup_timeout,
+            Some(policy),
+        )
+        .await
     }
 
     /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving,

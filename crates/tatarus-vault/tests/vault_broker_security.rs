@@ -1026,7 +1026,9 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     };
     assert_eq!(credential.expires_at(), T0.plus(Duration::from_secs(25)));
 
-    // Second attempt with the exact same `CallHandleProof` (`already_consumed: false`) is blocked!
+    // Second attempt with the exact same `CallHandleProof` (`already_consumed: false`) is blocked
+    // with ZERO additional vault calls (`NTG-SWARM-047`)!
+    let calls_before_replay = vault.fetch_count;
     assert!(matches!(
         broker.release_for_egress(
             &CredentialReleaseRequest {
@@ -1047,6 +1049,43 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             ..
         }
     ));
+    assert_eq!(
+        vault.fetch_count, calls_before_replay,
+        "replayed CallHandle must trigger zero external vault calls"
+    );
+
+    // 3b. Pre-marked `already_consumed: true` CallHandle is ALSO refused with zero vault calls (`NTG-SWARM-047`).
+    let pre_consumed_handle = ReleaseProof::CallHandle(CallHandleProof {
+        handle_id: "ch_pre_consumed".to_owned(),
+        subject: subject(),
+        tenant_id: "tenant-a".to_owned(),
+        target_backend: stripe_backend.clone(),
+        expires_at: T0.plus(Duration::from_secs(25)),
+        revoked: false,
+        already_consumed: true,
+        approval_digest: Some(expected_h),
+    });
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&pre_consumed_handle),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 401,
+            detail: VaultDenyReason::ConsumedCallHandle,
+            ..
+        }
+    ));
+    assert_eq!(vault.fetch_count, calls_before_replay);
 
     // 4. `TG-AUD-057`: Monotonic `Instant` catches a slow adapter even if `raw.elapsed` lies!
     struct LyingSlowVault;
@@ -1087,4 +1126,107 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         ),
         ReleaseOutcome::Outage(ref o) if o.detail == VaultError::Timeout
     ));
+}
+
+#[test]
+fn sealed_verified_release_proof_min_secret_len_and_encoded_echo_scrubbing_hold() {
+    use tatarus_vault::{
+        DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential, ReleaseProofVerifier,
+        VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
+    };
+
+    // 1. Short (< 8 char) secrets are refused (`MIN_SECRET_LEN`).
+    for short in ["a", "1234567"] {
+        assert!(matches!(
+            EgressCredential::new(
+                "authorization",
+                "Bearer",
+                short.to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+                T0.plus(Duration::from_secs(60)),
+                T0,
+                DEFAULT_MAX_CREDENTIAL_TTL,
+            ),
+            Err(CredentialError::InvalidSecretValue)
+        ));
+    }
+
+    // 2. Multi-encoding echo scrubbing catches verbatim, JSON-escaped, URL-encoded,
+    //    HTML-escaped, Base64, and partial `\u00XX` echoes.
+    let secret = r#"sk/live&99"a"#;
+    let cred = EgressCredential::new(
+        "authorization",
+        "Bearer",
+        secret.to_owned(),
+        CredentialKind::ShortLivedAccessToken,
+        T0.plus(Duration::from_secs(60)),
+        T0,
+        DEFAULT_MAX_CREDENTIAL_TTL,
+    )
+    .unwrap();
+    let encoded_samples = [
+        format!("verbatim: {secret}"),
+        r#"json: sk\/live&99\"a"#.to_owned(),
+        "url-upper: sk%2Flive%2699%22a".to_owned(),
+        "url-lower: sk%2flive%2699%22a".to_owned(),
+        "html: sk/live&amp;99&quot;a".to_owned(),
+        "b64: c2svbGl2ZSY5OSJh".to_owned(),
+        r#"partial-unicode: \u0073k/live&99"a"#.to_owned(),
+    ];
+    for sample in &encoded_samples {
+        let scrubbed = cred.scrub_agent_visible_text(sample);
+        assert!(
+            scrubbed.contains("[REDACTED_BROKERED_CREDENTIAL]"),
+            "failed to scrub encoded echo: {sample} -> {scrubbed}"
+        );
+        assert!(!scrubbed.contains(secret));
+    }
+
+    // 3. `VerifiedReleaseProof` + `release_for_egress_verified` (`F101-3`).
+    struct StaticVerifier {
+        expected_raw: &'static str,
+        proof: ReleaseProof,
+    }
+    impl ReleaseProofVerifier for StaticVerifier {
+        fn verify_proof(&self, raw_proof: &str, _now: UnixMillis) -> Option<ReleaseProof> {
+            (raw_proof == self.expected_raw).then(|| self.proof.clone())
+        }
+    }
+
+    let backend = backend("billing");
+    let secret_ref =
+        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "tenant-a", "billing/tok").unwrap();
+    let verifier = StaticVerifier {
+        expected_raw: "signed-jws-token",
+        proof: valid_token("tenant-a", "billing", T0.plus(Duration::from_secs(60))),
+    };
+    assert!(VerifiedReleaseProof::verify(&verifier, "forged-token", T0).is_none());
+    let verified = VerifiedReleaseProof::verify(&verifier, "signed-jws-token", T0).unwrap();
+
+    let mut vault = InMemoryExternalVault::default();
+    vault.insert(
+        secret_ref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "billing_ephemeral_token_01".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(60)),
+        },
+    );
+    let mut broker = VaultBroker::default();
+    let out = broker.release_for_egress_verified(
+        &VerifiedCredentialReleaseRequest {
+            caller_role: CallerRole::EgressGateway,
+            route_kind: RouteKind::ToolBackend,
+            target_backend: &backend,
+            requires_brokered_credential: true,
+            secret_ref: Some(&secret_ref),
+            proof: Some(&verified),
+            required_approval_digest: None,
+        },
+        &mut vault,
+        T0,
+    );
+    assert!(matches!(out, ReleaseOutcome::Released { .. }));
 }

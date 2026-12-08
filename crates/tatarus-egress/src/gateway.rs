@@ -145,7 +145,7 @@ impl PinnedEgressCredential {
         {
             return Err(PinnedCredentialError::InvalidHeader);
         }
-        if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+        if secret.len() < 8 || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(PinnedCredentialError::InvalidSecret);
         }
         if expires_at.0 <= now.0 {
@@ -189,13 +189,11 @@ impl PinnedEgressCredential {
     }
 
     /// Defense-in-depth scrubber ensuring an upstream echoing the injected secret
-    /// never delivers it back to an agent.
+    /// verbatim or in JSON-escaped, URL-percent-encoded, HTML-entity, or Base64
+    /// form never delivers it back to an agent.
     #[must_use]
     pub fn scrub_response_text(&self, text: &str) -> String {
-        if self.secret.is_empty() || !text.contains(&self.secret) {
-            return text.to_owned();
-        }
-        text.replace(&self.secret, "[REDACTED_EGRESS_CREDENTIAL]")
+        scrub_egress_secret(text, &self.secret, "[REDACTED_EGRESS_CREDENTIAL]")
     }
 }
 
@@ -502,8 +500,11 @@ impl EgressGateway {
         &self,
         original_origin: &PinnedOrigin,
         redirect_raw_origin: &str,
-        _credential_was_injected: bool,
+        credential_was_injected: bool,
     ) -> Result<(), EgressDenyReason> {
+        if credential_was_injected {
+            return Err(EgressDenyReason::CrossOriginRedirectForbidden);
+        }
         let Ok(target) = PinnedOrigin::parse(redirect_raw_origin) else {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
         };
@@ -663,7 +664,7 @@ impl EgressGateway {
         let mut headers = Vec::with_capacity(req.inbound_headers.len().saturating_add(2));
         let mut stripped_baggage_count: usize = 0;
         let injected_header_name = req.credential.map(|c| c.header_name.as_str());
-        let authority = format!("{}:{}", req.destination.host(), req.destination.port());
+        let authority = req.destination.host_header();
         headers.push(("host".to_owned(), authority));
 
         for (k, v) in req.inbound_headers {
@@ -678,29 +679,30 @@ impl EgressGateway {
                 };
             }
             let folded = lower.replace('_', "-");
-            let collapsed = lower.replace('_', "");
+            let collapsed = lower.replace(['_', '-'], "");
             if is_external && (folded == "baggage" || collapsed == "baggage") {
                 stripped_baggage_count = stripped_baggage_count.saturating_add(1);
                 continue;
             }
-            if reserved_header(&folded) || (is_external && folded.starts_with("mcp-")) {
+            if is_external && (folded == "tracestate" || collapsed == "tracestate") {
+                continue;
+            }
+            if reserved_header(&folded) || folded.starts_with("mcp-") {
                 continue;
             }
             if let Some(target_hdr) = injected_header_name
                 && (folded == target_hdr.replace('_', "-")
-                    || collapsed == target_hdr.replace('_', ""))
+                    || collapsed == target_hdr.replace(['_', '-'], ""))
             {
                 continue;
             }
-            if is_external
-                && (matches!(
-                    folded.as_str(),
-                    "authorization" | "proxy-authorization" | "cookie"
-                ) || matches!(
-                    collapsed.as_str(),
-                    "authorization" | "proxyauthorization" | "cookie"
-                ))
-            {
+            if matches!(
+                folded.as_str(),
+                "authorization" | "proxy-authorization" | "cookie"
+            ) || matches!(
+                collapsed.as_str(),
+                "authorization" | "proxyauthorization" | "cookie"
+            ) {
                 continue;
             }
             headers.push((lower, v.clone()));
@@ -811,6 +813,10 @@ fn reserved_header(name: &str) -> bool {
             | "signature-input"
             | "content-digest"
             | "forwarded"
+            | "x-forwarded"
+            | "x-real-ip"
+            | "x-client-ip"
+            | "x-client-cert"
             | "content-length"
             | "transfer-encoding"
             | "te"
@@ -822,6 +828,165 @@ fn reserved_header(name: &str) -> bool {
     ) || name.starts_with("x-tatarus-")
         || name.starts_with("x-forwarded-")
         || name.starts_with("x-envoy-")
+}
+
+fn scrub_egress_secret(text: &str, secret: &str, replacement: &str) -> String {
+    if secret.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    let json_escaped = {
+        let mut s = String::with_capacity(secret.len());
+        for ch in secret.chars() {
+            match ch {
+                '"' => s.push_str("\\\""),
+                '\\' => s.push_str("\\\\"),
+                '/' => s.push_str("\\/"),
+                _ => s.push(ch),
+            }
+        }
+        s
+    };
+    let pct_part = |upper: bool| {
+        let hex = if upper {
+            b"0123456789ABCDEF"
+        } else {
+            b"0123456789abcdef"
+        };
+        let mut s = String::with_capacity(secret.len());
+        for b in secret.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                s.push(char::from(b));
+            } else {
+                s.push('%');
+                if let Some(&hi) = hex.get(usize::from(b >> 4)) {
+                    s.push(char::from(hi));
+                }
+                if let Some(&lo) = hex.get(usize::from(b & 0x0f)) {
+                    s.push(char::from(lo));
+                }
+            }
+        }
+        s
+    };
+    let pct_all = |upper: bool| {
+        let hex = if upper {
+            b"0123456789ABCDEF"
+        } else {
+            b"0123456789abcdef"
+        };
+        let mut s = String::with_capacity(secret.len().saturating_mul(3));
+        for b in secret.bytes() {
+            s.push('%');
+            if let Some(&hi) = hex.get(usize::from(b >> 4)) {
+                s.push(char::from(hi));
+            }
+            if let Some(&lo) = hex.get(usize::from(b & 0x0f)) {
+                s.push(char::from(lo));
+            }
+        }
+        s
+    };
+    let html_escaped = {
+        let mut s = String::with_capacity(secret.len());
+        for ch in secret.chars() {
+            match ch {
+                '&' => s.push_str("&amp;"),
+                '<' => s.push_str("&lt;"),
+                '>' => s.push_str("&gt;"),
+                '"' => s.push_str("&quot;"),
+                '\'' => s.push_str("&#39;"),
+                _ => s.push(ch),
+            }
+        }
+        s
+    };
+    let b64_std = tatarus_crypto::b64_encode(secret.as_bytes());
+    let b64_std_nopad = b64_std.trim_end_matches('=').to_owned();
+    let b64_url_nopad = tatarus_crypto::b64url_encode(secret.as_bytes());
+    let b64_url = b64_std.replace('+', "-").replace('/', "_");
+
+    for needle in [
+        secret,
+        &json_escaped,
+        &pct_part(true),
+        &pct_part(false),
+        &pct_all(true),
+        &pct_all(false),
+        &html_escaped,
+        &b64_std,
+        &b64_std_nopad,
+        &b64_url,
+        &b64_url_nopad,
+    ] {
+        if !needle.is_empty() && out.contains(needle) {
+            out = out.replace(needle, replacement);
+        }
+    }
+
+    let decoded = decode_egress_escapes(&out);
+    if decoded.contains(secret) {
+        return replacement.to_owned();
+    }
+    out
+}
+
+fn decode_egress_escapes(text: &str) -> String {
+    let stage1 = text
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#X27;", "'");
+    let bytes = stage1.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b == b'\\' {
+            if let Some(&next) = bytes.get(i.saturating_add(1)) {
+                match next {
+                    b'"' | b'\\' | b'/' => {
+                        out.push(char::from(next));
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    b'u' => {
+                        if let Some(hex_slice) = bytes.get(i.saturating_add(2)..i.saturating_add(6))
+                            && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+                            && let Ok(code) = u32::from_str_radix(hex_str, 16)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            out.push(ch);
+                            i = i.saturating_add(6);
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if b == b'%'
+            && let Some(hex_slice) = bytes.get(i.saturating_add(1)..i.saturating_add(3))
+            && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+            && val.is_ascii_graphic()
+        {
+            out.push(char::from(val));
+            i = i.saturating_add(3);
+            continue;
+        }
+        if let Some(ch) = stage1.get(i..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn format_sig_err(err: &PartnerSignatureError) -> String {
