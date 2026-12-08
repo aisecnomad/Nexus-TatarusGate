@@ -4,6 +4,15 @@
 //! native agentgateway fork, guaranteeing identical decisions, reason codes,
 //! HTTP statuses, `Retry-After` headers and forwarded bytes across both data
 //! planes (`MODE-093`, `MODE-097`).
+//!
+//! Forwarded bytes are identical because the fork sends the Engine-authorised
+//! payload byte for byte, and on Envoy the only way to release an allowed call
+//! is [`EnvoyForward::dispatch`], which hands that same payload over as the
+//! [`EnvoyUpstreamRequest::body_replacement`] for the `ext_proc` reply. Stock
+//! Envoy forwards the client's original body unless `ext_proc` replaces it, so
+//! a transport adapter MUST send that replacement (see
+//! [`EnvoyUpstreamRequest`]); a header-only reply would forward fields the
+//! canonical rebuild drops, such as `_meta.tatarus` and `inputResponses`.
 
 use std::fmt;
 
@@ -12,8 +21,8 @@ use tatarus_core::{
     OperationId, Outcome, Reason, Refusal, ResourceUri, Sha256Digest, Stage, TraceId,
 };
 use tatarus_pep::{
-    Admitted, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan, Paused, Port,
-    PortFailure, Ports, PresentedToken, Refused, ResponseReply, Ruling, Target, TokenFacts,
+    Admitted, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan, OrphanSink, Paused,
+    Port, PortFailure, Ports, PresentedToken, Refused, ResponseReply, Ruling, Target, TokenFacts,
 };
 
 use crate::config::{ConfigViolation, StreamSettings, audit_stream_settings};
@@ -289,14 +298,134 @@ where
 }
 
 /// Cleared Envoy upstream dispatch carrying both the [`Forward`] proof token
-/// from `tatarus-pep` and the Gate 7 [`HeaderMutation`] containing the
-/// exchanged credential (`MODE-086`, `MODE-088`).
+/// from `tatarus-pep`, which holds the Engine-authorised payload, and the
+/// Gate 7 [`HeaderMutation`] containing the exchanged credential (`MODE-086`,
+/// `MODE-088`).
+///
+/// The payload can leave only through [`EnvoyForward::dispatch`], as the body
+/// that replaces the client's (`MODE-097`):
+///
+/// ```
+/// fn release(
+///     forward: tatarus_envoy::EnvoyForward<Vec<u8>>,
+/// ) -> (Vec<u8>, tatarus_pep::Dispatched) {
+///     let (reply, dispatched) = forward.dispatch();
+///     (reply.body_replacement, dispatched)
+/// }
+/// ```
+///
+/// An adapter cannot take the dispatch duty while leaving the body behind:
+///
+/// ```compile_fail
+/// fn header_only(
+///     forward: tatarus_envoy::EnvoyForward<Vec<u8>>,
+/// ) -> (Vec<u8>, tatarus_pep::Dispatched) {
+///     forward.forward.dispatch()
+/// }
+/// ```
 pub struct EnvoyForward<P> {
     /// `tatarus-pep` forward handle (unforgeable outside `tatarus-pep`).
-    pub forward: Forward<P>,
+    forward: Forward<P>,
     /// Header mutations setting the Gate 7 exchanged `Authorization` header
     /// and stripping untrusted headers.
     pub header_mutation: HeaderMutation,
+}
+
+impl<P> EnvoyForward<P> {
+    /// The operation this call is recorded under.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        self.forward.operation()
+    }
+
+    /// What the call is addressed to, as the Engine resolved it.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        self.forward.target()
+    }
+
+    /// Names who is told if this call is dropped before it has ended
+    /// (see [`Forward::watched`]).
+    #[must_use = "a forward must be dispatched and then ended"]
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        Self {
+            forward: self.forward.watched(sink),
+            header_mutation: self.header_mutation,
+        }
+    }
+}
+
+impl<P: AsRef<[u8]>> EnvoyForward<P> {
+    /// Hands over the `ext_proc` reply that releases the call upstream: the
+    /// Engine-authorised payload as the body replacement, and the header
+    /// mutation with `content-length` set to the payload's length
+    /// (`MODE-086`, `MODE-097`; CC-SWARM-020).
+    ///
+    /// Like [`Forward::dispatch`], the [`Dispatched`] value must be ended by
+    /// exactly one of [`Dispatched::not_sent`] (the reply never reached
+    /// Envoy), [`Dispatched::no_answer`] and [`Dispatched::answered`]
+    /// (through [`process_ext_proc_response`]).
+    #[must_use = "the dispatched call must be ended"]
+    pub fn dispatch(self) -> (EnvoyUpstreamRequest<P>, Dispatched) {
+        let Self {
+            forward,
+            mut header_mutation,
+        } = self;
+        let (payload, dispatched) = forward.dispatch();
+        // Envoy keeps the client's `content-length` on a buffered body unless
+        // the reply sets one; it rejects a body replacement whose length does
+        // not match. The name and a decimal length are always accepted.
+        let _ = header_mutation.set_header("content-length", &payload.as_ref().len().to_string());
+        (
+            EnvoyUpstreamRequest {
+                body_replacement: payload,
+                header_mutation,
+            },
+            dispatched,
+        )
+    }
+}
+
+/// The `ext_proc` reply that releases an allowed call upstream on stock Envoy
+/// (`MODE-076`, `MODE-086`, `MODE-097`).
+///
+/// Stock Envoy forwards the client's original request body unless the
+/// processing server replaces it. The transport adapter MUST therefore answer
+/// Envoy's request-body message with BOTH parts of this value:
+///
+/// - **Buffered body** (`request_body_mode: BUFFERED`): a `BodyResponse` whose
+///   `CommonResponse` carries `header_mutation` and
+///   `body_mutation.body = body_replacement` (status `CONTINUE`, or
+///   `CONTINUE_AND_REPLACE` semantics). `header_mutation` already sets
+///   `content-length` to the replacement's length, which Envoy requires when
+///   it forwards a mutated buffered body.
+/// - **Full-duplex streamed body, held until checked**: stream
+///   `body_replacement` back as the `StreamedBodyResponse` chunks, ending
+///   with `end_of_stream`, in place of the client's chunks. Envoy removes
+///   `content-length` in this mode.
+///
+/// A reply that carries only the header mutation lets Envoy forward the
+/// client's own body, including fields the canonical rebuild drops, so the
+/// two data planes would send different bytes.
+///
+/// `Debug` redacts `body_replacement`.
+pub struct EnvoyUpstreamRequest<P> {
+    /// The Engine-authorised payload (for MCP, the canonical rebuild) that
+    /// replaces the client's request body.
+    pub body_replacement: P,
+    /// Header mutations: untrusted-header removals, the Gate 7
+    /// `authorization` credential, `x-tatarus-operation-id` and the
+    /// replacement's `content-length`.
+    pub header_mutation: HeaderMutation,
+}
+
+impl<P> fmt::Debug for EnvoyUpstreamRequest<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvoyUpstreamRequest")
+            .field("body_replacement", &"<redacted>")
+            .field("header_mutation", &self.header_mutation)
+            .finish()
+    }
 }
 
 impl<P> fmt::Debug for EnvoyForward<P> {
@@ -312,8 +441,10 @@ impl<P> fmt::Debug for EnvoyForward<P> {
 /// `MODE-084`, `MODE-086..088`).
 #[derive(Debug)]
 pub enum ExtProcRequestOutcome<P> {
-    /// Every gate and stream check passed; forward `forward` with
-    /// `header_mutation` applied.
+    /// Every gate and stream check passed. Release the call with
+    /// [`EnvoyForward::dispatch`] and answer Envoy with the
+    /// [`EnvoyUpstreamRequest`] it returns: the authorised body replacement
+    /// plus `header_mutation`.
     Forward(EnvoyForward<P>),
     /// Held for human approval (`Paused` carries the ticket and debt).
     Pause {

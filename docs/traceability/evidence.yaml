@@ -464,10 +464,13 @@ evidence:
   covers: partial
   tests:
   - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+  - tatarus-envoy::differential_replay::envoy_forward_replaces_client_body_with_engine_authorised_payload
   shows: 'A 13-scenario differential replay harness runs identical `Call` inputs and `ScriptedPorts` through
     both native `tatarus_pep::decide` and `tatarus_envoy::run_envoy_request_path`, asserting byte-identical
-    forwarded payloads, identical verdict/reason/stage/HTTP-status/ `Retry-After`/ticket outputs, and
-    identical receipt-debt emission on every scenario.
+    upstream bytes (the fork''s dispatched payload against the body replacement and matching `content-length`
+    of Envoy''s `ext_proc` reply, which differ from the client''s original body), identical verdict/reason/stage/HTTP-status/
+    `Retry-After`/ticket outputs, and identical receipt-debt emission on every scenario. On Envoy the
+    authorised payload leaves only as that body replacement (`EnvoyForward::dispatch`).
 
     '
   not_shown: 'Replaying recorded network traffic through both a running forked gateway and a running unmodified

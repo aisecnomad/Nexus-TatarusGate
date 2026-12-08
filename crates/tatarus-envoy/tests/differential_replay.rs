@@ -10,6 +10,7 @@ use tatarus_core::{
     RouteId, Sha256Digest, SpiffeId, Stage, Subject, TicketId, TraceId, Txn,
 };
 use tatarus_envoy::config::{ExtProcHeaderMode, ProcessingMode};
+use tatarus_envoy::server::EnvoyUpstreamRequest;
 use tatarus_envoy::{
     ConfigViolation, EnvoyRuntimeConfig, EnvoyVersion, ExchangeBinding, ExchangedCredential,
     ExtAuthzConfig, ExtProcBodyMode, ExtProcConfig, ExtProcRequestOutcome, ExtProcResponseOutcome,
@@ -226,7 +227,7 @@ fn base_ports(high_impact: bool) -> ScriptedPorts {
         engine: Ok(EngineOutcome::Allow {
             operation: OperationId::from_random([0x33; 16]),
             target: sample_target(high_impact),
-            payload: b"{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1}".to_vec(),
+            payload: CANONICAL_BODY.to_vec(),
             wrong_tag: false,
         }),
         rev_dispatch: Ok(RevocationView {
@@ -235,6 +236,32 @@ fn base_ports(high_impact: bool) -> ScriptedPorts {
             tree_predates_heartbeat: true,
         }),
     }
+}
+
+/// The Engine-authorised canonical request (tatarus-mcp's rebuild).
+const CANONICAL_BODY: &[u8] = br#"{"jsonrpc":"2.0","method":"tools/call","id":1}"#;
+
+/// What the caller actually sent: the same call plus fields the canonical
+/// rebuild drops (`_meta.tatarus`, `inputResponses`). On stock Envoy this is
+/// the body `ext_proc` receives and the body Envoy forwards unless the reply
+/// replaces it.
+const CLIENT_BODY: &[u8] = br#"{"jsonrpc":"2.0","method":"tools/call","id":1,"_meta":{"tatarus":{"approved":true}},"inputResponses":[{"id":"elicit-1","approve":true}]}"#;
+
+/// What stock Envoy sends upstream for a `BUFFERED` request body when
+/// `ext_proc` answers the body message with `reply`: the body mutation
+/// replaces the client's buffered body ([`CLIENT_BODY`]).
+fn stock_envoy_upstream_body(reply: &EnvoyUpstreamRequest<Vec<u8>>) -> Vec<u8> {
+    reply.body_replacement.clone()
+}
+
+/// The `content-length` the reply sets on the upstream request, if any.
+fn upstream_content_length(reply: &EnvoyUpstreamRequest<Vec<u8>>) -> Option<&str> {
+    reply
+        .header_mutation
+        .set_headers()
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .map(|(_, value)| value.as_str())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -295,6 +322,9 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
     let mut envoy_ports = ports;
     let mut exchange = CountingExchange::ok("short-lived-backend-jwt-001");
     let binding = sample_binding();
+    // The upstream `content-length` Envoy would send, when it disagrees with
+    // the body Envoy would send.
+    let mut envoy_framing_mismatch = None;
     let (envoy_summary, envoy_has_debt) = match run_envoy_request_path(
         call,
         &valid_stream_settings(),
@@ -320,7 +350,14 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
                     .iter()
                     .any(|h| h == "baggage")
             );
-            let (payload, dispatched) = ef.forward.dispatch();
+            // CC-SWARM-020: compare what Envoy would send upstream, i.e. the
+            // body the ext_proc reply puts in place of the client's body.
+            let (reply, dispatched) = ef.dispatch();
+            let payload = stock_envoy_upstream_body(&reply);
+            let length = payload.len().to_string();
+            if upstream_content_length(&reply) != Some(length.as_str()) {
+                envoy_framing_mismatch = Some(upstream_content_length(&reply).map(str::to_owned));
+            }
             let mut r = dispatched.not_sent();
             let has_debt = r.take_debt().is_some();
             (Summary::Forward { payload }, has_debt)
@@ -374,6 +411,10 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
         fork_summary, envoy_summary,
         "data-plane divergence detected between native tatarus-pep and tatarus-envoy"
     );
+    assert_eq!(
+        envoy_framing_mismatch, None,
+        "Envoy's upstream content-length must match the body it sends"
+    );
     envoy_summary
 }
 
@@ -381,10 +422,17 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
 fn differential_conformance_matrix_matches_native_pep_across_all_scenarios() {
     let before_abandoned = tatarus_pep::abandoned();
 
-    // 1. Allowed high-impact call: identical canonical bytes forwarded.
+    // 1. Allowed high-impact call: identical canonical bytes sent upstream
+    //    (the fork's dispatched payload, Envoy's body replacement), and not
+    //    the client's original body.
     let call_ok = sample_call(Some("valid-delegation-token"), true, true);
     let s1 = run_both_and_assert_identical(&call_ok, base_ports(true));
-    assert!(matches!(s1, Summary::Forward { .. }));
+    assert_eq!(
+        s1,
+        Summary::Forward {
+            payload: CANONICAL_BODY.to_vec()
+        }
+    );
 
     // 2. Unauthenticated caller -> 401 Unauthenticated.
     let call_unauth = sample_call(None, false, false);
@@ -658,6 +706,67 @@ fn stream_that_skips_the_response_is_refused_before_any_credential_is_minted() {
     }
 }
 
+/// CC-SWARM-020: on stock Envoy the request body continues unchanged unless
+/// the `ext_proc` reply replaces it. The Forward outcome must therefore hand
+/// the adapter the Engine-authorised canonical payload as the body
+/// replacement, with a matching `content-length`, so the client's original
+/// body (with `_meta.tatarus` and `inputResponses`) never reaches the tool
+/// server (`MODE-076`, `MODE-097`).
+#[test]
+fn envoy_forward_replaces_client_body_with_engine_authorised_payload() {
+    let call = sample_call(Some("tok"), true, true);
+    let binding = sample_binding();
+    let empty: &[u8] = b"";
+    for canonical in [CANONICAL_BODY, empty] {
+        let mut ports = base_ports(true);
+        ports.engine = Ok(EngineOutcome::Allow {
+            operation: OperationId::from_random([0x66; 16]),
+            target: sample_target(true),
+            payload: canonical.to_vec(),
+            wrong_tag: false,
+        });
+        let mut exchange = CountingExchange::ok("backend-jwt-body");
+        let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path(
+            &call,
+            &valid_stream_settings(),
+            &binding,
+            &mut ports,
+            &mut exchange,
+        ) else {
+            panic!("expected Forward");
+        };
+        let operation = fwd.operation().clone();
+        let (reply, dispatched) = fwd.dispatch();
+        assert_eq!(dispatched.operation(), &operation);
+
+        let upstream = stock_envoy_upstream_body(&reply);
+        assert_eq!(upstream, canonical, "Envoy must send the canonical payload");
+        assert_ne!(upstream, CLIENT_BODY);
+        let length = canonical.len().to_string();
+        assert_eq!(upstream_content_length(&reply), Some(length.as_str()));
+        assert!(
+            !reply
+                .header_mutation
+                .remove_headers
+                .iter()
+                .any(|h| h == "content-length"),
+            "content-length is set, not removed"
+        );
+        assert_eq!(
+            reply.header_mutation.authorization(),
+            Some("Bearer backend-jwt-body")
+        );
+
+        // The payload never reaches a log line through Debug.
+        let shown = format!("{reply:?}");
+        assert!(shown.contains("<redacted>"));
+        assert!(!shown.contains("tools/call"));
+
+        let mut closed = dispatched.not_sent();
+        assert!(closed.take_debt().is_some());
+    }
+}
+
 #[test]
 fn gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent() {
     let call = sample_call(Some("tok"), true, true);
@@ -781,8 +890,8 @@ fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() 
     ) else {
         panic!("expected Forward");
     };
-    let op = ef.forward.operation().clone();
-    let (_payload, dispatched) = ef.forward.dispatch();
+    let op = ef.operation().clone();
+    let (_reply, dispatched) = ef.dispatch();
 
     // Engine down at Gate 8 on a high-impact call -> 504 OutcomeUnknown.
     let ExtProcResponseOutcome::Withhold {
@@ -810,8 +919,8 @@ fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() 
     ) else {
         panic!("expected Forward");
     };
-    let op_ro = ef_ro.forward.operation().clone();
-    let (_payload, dispatched_ro) = ef_ro.forward.dispatch();
+    let op_ro = ef_ro.operation().clone();
+    let (_reply, dispatched_ro) = ef_ro.dispatch();
     let answered_tag = dispatched_ro.operation().clone();
     assert_eq!(answered_tag, op_ro);
     // Test withhold via malformed reply on read-only call -> 403 ResponseWithheld.
@@ -922,7 +1031,7 @@ fn gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failu
         panic!("expected Forward");
     };
     assert_eq!(log.borrow().as_slice(), &["wal_intent", "token_exchange"]);
-    let (_payload, dispatched) = fwd.forward.dispatch();
+    let (_reply, dispatched) = fwd.dispatch();
     let mut closed = dispatched.not_sent();
     assert!(closed.take_debt().is_some());
 
@@ -1045,7 +1154,7 @@ fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
         fwd.header_mutation.authorization(),
         Some("Bearer minted-gate7-jwt")
     );
-    let (_payload, dispatched) = fwd.forward.dispatch();
+    let (_reply, dispatched) = fwd.dispatch();
     let mut closed = dispatched.not_sent();
     assert!(closed.take_debt().is_some());
 }
