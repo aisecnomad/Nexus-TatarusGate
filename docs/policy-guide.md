@@ -80,12 +80,12 @@ when {
 };
 ```
 
-Three rules follow from the specification:
+Four rules follow from the specification:
 
 - **A missing value restricts.** The `else` branch of a restricting rule is `true`. A rule that reads a value it cannot find must hold or deny, not pass.
-- **No `&&` or `||` guards in a restricting rule.** `context.input has x && <condition on x>` passes strict validation, and it does not match a call that leaves `x` out. The loader refuses a `forbid` or an approval rule written that way, and the validator rejects `!(context.input has x) || <condition on x>`. Use `if … then … else true`.
+- **Guard with `if … then … else true`.** `context.input has x && <condition on x>` in a `when` clause passes strict validation, and it does not match a call that leaves `x` out. Neither does `(context.input has x && <condition on x>) || <other>`, nor `if context.input has x then <condition on x> else <other>`: a call without `x` is stopped only when `<other>` holds. Write the guard as `if … then … else true`, and as `if … then … else false` in an `unless` clause. The loader accepts a `has` test only in a form where leaving the argument out cannot stop the rule from matching, whatever else the call holds, and it refuses a `forbid` or an approval rule that tests an argument in any other form. The forms it accepts are that `if` joined to other conditions with `&&` or `||` (which may themselves use `!`), `!` over the same `if` with `else false`, `!(context.input has x)` in a `when` clause, and `context.input has x && <condition on x>` in an `unless` clause. `!` over the `if … else true` form is refused: it is false for a call that leaves `x` out. The loader also refuses some correct rules, such as `(context.input has x && <condition on x>) || !(context.input has x)`, which means what the `if` means: telling that it is correct takes a solver. The validator rejects `!(context.input has x) || <condition on x>`.
 - **Guards cover absence, not type.** A value of the wrong type never reaches a condition. The request is checked against the schema before any policy runs, and a mismatch is a deny with the reason `policy_error`.
-- **Check the spelling of a guarded name.** `has` on a name the schema does not declare is not an error: the test is false. A restricting rule written `if context.input has amuont_usd then … else true` loads, and it applies to every call. It fails closed, and nothing reports the mistake until the rule stops calls it was not written for.
+- **Check the spelling of a guarded name.** The loader refuses a rule that tests a name the schema does not declare with `has`, and the finding names the path, such as `context.input.amuont_usd`. (A plain read of such a name is a validation error already.) Cedar's validator accepts the `has` test and reads it as false for every call, so a restricting rule written `if context.input has amuont_usd then … else true` would apply to every call, and a rule that holds a call for approval would ask an approver about each one. Fix the spelling, or declare the argument in the schema.
 
 A `permit` is the other way round: a missing value must not grant. Write a limit in a permit as `when { if context.input has x then <the allowed case> else false }`.
 
@@ -148,7 +148,7 @@ context.scope                   // Set<String>: scopes of the token presented fo
 context.tree.untrusted_content  // Bool: the tree has touched Zone 3
 context.tree.sensitive_data     // Bool: the tree carries sensitive data
 context.input                   // record: the typed tool arguments, each optional
-context.arg_zones               // record: the data zone (1, 2 or 3) of each argument, each optional
+context.arg_zones               // record: the data zone (1, 2 or 3) of each argument the call carries, each optional
 context.record_in_task_scope    // Bool: result of the Engine's relationship check
 context.mode                    // String: gateway | boundary_sidecar | cooperative_sidecar | middleware | tool_hook
 context.boundary                // Bool: the agent cannot route around the enforcement point
@@ -245,7 +245,7 @@ permit (
 when { resource.effect == "read_only" };
 ```
 
-The effect is the one the Registry records, and a tool with no recorded effect is read as destructive. The loader refuses a team permit that constrains neither principal, action nor resource and has no condition that restricts it.
+The effect is the one the Registry records, and a tool with no recorded effect is read as destructive. The loader refuses a team permit that constrains neither principal, action nor resource and has no condition, or only conditions that fold to the constant `true`. It does not see through a tautology such as `context.boundary || !context.boundary`: the check catches a condition that was forgotten, and it is not a boundary.
 
 ### Require Approval for Every Financial Tool Call
 
@@ -269,7 +269,7 @@ A tool that the Registry gives no class is in every high-impact class, so this r
 
 ### Deny an External Sink When the Tree Carries Sensitive Data
 
-The floor holds an external-sink call for approval when the tree holds Zone 3 content **and** sensitive data. A team may go further and deny outright on sensitive data alone:
+From Phase 3a the platform floor holds an external-sink call for approval when the tree holds Zone 3 content **and** sensitive data (requirement POL-102). Until then nothing holds such a call unless your team writes a rule, such as the Zone 3 hold below. A team may also deny outright on sensitive data alone:
 
 ```cedar
 // Team bundle, namespace support.
@@ -367,7 +367,7 @@ Policy compares values, so their types must be exact. Gate 4 validates the argum
 A policy reads two facts about each argument:
 
 - **Value**: `context.input.<name>`, typed as the schema declares it
-- **Zone**: `context.arg_zones.<name>`, the data zone the value came from, as the number 1, 2 or 3
+- **Zone**: `context.arg_zones.<name>`, the data zone the value came from, as the number 1, 2 or 3. An argument that arrives with no recorded zone reads as 3, the zone of content whose origin is not known. A zone that is not 1, 2 or 3, or a zone for an argument the call does not carry, is a deny with the reason `policy_error`.
 
 ### Argument-Level Conditions
 

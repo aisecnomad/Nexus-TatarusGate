@@ -469,6 +469,26 @@ fn financial_calls_are_held_and_so_is_a_tool_with_no_class() {
             classes(&[ActionClass::ExternalSink, ActionClass::FinancialTransaction]);
         assert_eq!(decide(&store, &two_classes), hold(&rule), "{team}");
 
+        // The page says who approves: the finance leads on duty, never the
+        // user the tree acts for.
+        match evaluate(&store, &pay) {
+            Decision::RequireApproval(holds) => {
+                let hold = holds.first();
+                assert!(
+                    matches!(hold.approvers(), Approvers::Group { group, rota }
+                        if group.as_str() == "finance-leads" && rota.as_str() == "finance-oncall"),
+                    "{team}: {:?}",
+                    hold.approvers()
+                );
+            }
+            other @ (Decision::Allow(_) | Decision::Deny(_)) => panic!("{team}: {other:?}"),
+        }
+
+        // Another high-impact class is not this rule's business.
+        let mut sink = pay.clone();
+        sink.resource.classes = classes(&[ActionClass::ExternalSink]);
+        assert_eq!(decide(&store, &sink), Got::Allow, "{team}");
+
         let note = call(
             team,
             "erp",
@@ -618,6 +638,13 @@ fn zone_3_content_to_an_external_sink_is_held() {
             // One approver, not financial and not destructive: compare mode.
             assert_eq!(holds.first().approver_count(), ApproverCount::One);
             assert_eq!(holds.first().code_mode(), CodeMode::Compare);
+            // The support leads on duty, never the user the tree acts for.
+            assert!(
+                matches!(holds.first().approvers(), Approvers::Group { group, rota }
+                    if group.as_str() == "support-leads" && rota.as_str() == "support-oncall"),
+                "{:?}",
+                holds.first().approvers()
+            );
         }
         other @ (Decision::Allow(_) | Decision::Deny(_)) => panic!("{other:?}"),
     }
@@ -755,6 +782,25 @@ fn the_patterns_the_guide_rules_out_are_refused() {
     );
     assert_eq!(and_guard, [FindingKind::FailsOpenOnMissingValue]);
 
+    // The same guard joined to something else by `||`, and an `if` whose
+    // `else` is a condition. Neither matches a call that leaves out the
+    // amount unless `context.boundary` is true, so in a mode that is not a
+    // boundary the largest refund is let through. The guide's sentence once
+    // said the loader refused only the form above, and both of these loaded.
+    for shape in [
+        r#"(context.input has amount_usd &&
+            context.input.amount_usd.greaterThan(decimal("500.0000"))) ||
+           context.boundary"#,
+        r#"if context.input has amount_usd
+           then context.input.amount_usd.greaterThan(decimal("500.0000"))
+           else context.boundary"#,
+    ] {
+        let found = findings(&format!(
+            r#"@id("x") forbid (principal, action, resource) when {{ {shape} }};"#
+        ));
+        assert_eq!(found, [FindingKind::FailsOpenOnMissingValue], "{shape}");
+    }
+
     // `!(has x) || <condition on x>`.
     let or_guard = findings(
         r#"@id("x") forbid (principal, action, resource)
@@ -839,39 +885,36 @@ fn the_patterns_the_guide_rules_out_are_refused() {
 }
 
 /// "Check the spelling of a guarded name." A `has` test on a name the schema
-/// does not declare is not a finding: the test is false, and a restricting
-/// rule written with `else true` then applies to every call.
+/// does not declare is false for every request, so a restricting rule written
+/// with `else true` would apply to every call, and a hold would ask an
+/// approver about each one. The validator accepts it, so the loader does not:
+/// the finding names the path, and the bundle is refused.
 #[test]
-fn a_guard_on_a_name_the_schema_does_not_declare_loads_and_restricts_every_call() {
-    for rule in [
-        r#"@id("x") forbid (principal, action, resource)
-           when { if context.input has amuont_usd
-                  then context.input.amuont_usd.greaterThan(decimal("500.0000"))
-                  else true };"#,
+fn a_guard_on_a_name_the_schema_does_not_declare_is_refused_at_load() {
+    for (rule, path) in [
+        (
+            r#"@id("x") forbid (principal, action, resource)
+               when { if context.input has amuont_usd
+                      then context.input.amuont_usd.greaterThan(decimal("500.0000"))
+                      else true };"#,
+            "context.input.amuont_usd",
+        ),
         // The shape the Engine sent before the schema.
-        r#"@id("x") forbid (principal, action, resource)
-           when { if context has action_classes
-                  then context.action_classes.contains("financial_transaction")
-                  else true };"#,
+        (
+            r#"@id("x") forbid (principal, action, resource)
+               when { if context has action_classes
+                      then context.action_classes.contains("financial_transaction")
+                      else true };"#,
+            "context.action_classes",
+        ),
     ] {
-        assert_eq!(findings(rule), [], "{rule}");
-        let found = Example {
-            page: "this test",
-            line: 0,
-            owner: BundleOwner::Team(namespace("payments")),
-            text: rule.to_owned(),
-        };
-        let store = store_of(&found, true);
-        let small = with_amount(
-            call(
-                "payments",
-                "erp",
-                "add_note",
-                ActionClass::InternalRecord,
-                Effect::Additive,
-            ),
-            "1.0000",
+        assert_eq!(
+            findings(rule),
+            [FindingKind::UndeclaredAttribute(path.to_owned())],
+            "{rule}"
         );
-        assert_eq!(decide(&store, &small), deny("payments::x"), "{rule}");
+        let schema = schema();
+        let refused = TeamPolicy::load(namespace("payments"), &source(&schema, rule, 1));
+        assert!(refused.is_err(), "{rule}");
     }
 }

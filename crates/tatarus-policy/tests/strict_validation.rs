@@ -12,7 +12,9 @@ use common::{
 };
 use serde_json::json;
 use tatarus_core::EnforcementMode;
-use tatarus_policy::{DecisionInput, DenialDetail, FindingKind, TeamPolicy, evaluate};
+use tatarus_policy::{
+    BundleOwner, DecisionInput, DenialDetail, FindingKind, TeamPolicy, evaluate, lint,
+};
 
 /// Whether the team bundle is refused for failing open on a missing value.
 fn refused_as_fail_open(policies: &str) -> bool {
@@ -24,6 +26,21 @@ fn refused_as_fail_open(policies: &str) -> bool {
             .iter()
             .any(|finding| finding.kind == FindingKind::FailsOpenOnMissingValue),
     }
+}
+
+/// Whether the team bundle loads.
+fn loads(policies: &str) -> bool {
+    let schema = schema();
+    TeamPolicy::load(namespace("finance"), &source(&schema, policies, 2)).is_ok()
+}
+
+/// A forbid with this `when` condition.
+fn forbid_when(condition: &str) -> String {
+    format!(
+        r#"@id("x")
+           forbid (principal, action == Tatarus::Action::"tools/call", resource)
+           when {{ {condition} }};"#
+    )
 }
 
 /// A refund call with the given arguments, in the given mode.
@@ -106,30 +123,28 @@ fn the_fail_closed_form_of_the_same_rule_loads_and_stops_each_request() {
 // ---- Limits, pinned -------------------------------------------------------------
 
 #[test]
-fn known_limit_a_forbid_with_an_unrelated_alternative_does_not_stop_a_request_without_the_argument()
-{
+fn a_forbid_with_an_unrelated_alternative_is_refused_so_the_argument_cannot_be_left_out() {
     // `(has a && a > 500) || context.boundary` is true whenever `boundary` is,
-    // so it is not guaranteed to be inert and it loads. In a mode that is not
-    // a boundary, a request that leaves out the amount is not stopped by it.
-    // The analysis cannot know that `boundary` is false for the requests that
-    // matter, and it does not prove a rule fails closed. If this rule starts
-    // to be refused, this test fails, and the documentation of
-    // `FindingKind::FailsOpenOnMissingValue` must change with it.
-    let rule = r#"
-        @id("over-500-or-boundary")
-        forbid (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-          (context.input has amount_usd &&
-           context.input.amount_usd.greaterThan(decimal("500.0000"))) ||
-          context.boundary
-        };
-    "#;
-    assert!(!refused_as_fail_open(rule));
-    let store = store("", &[("finance", &format!("{PERMIT_REFUNDS}{rule}"))]);
-    let middleware = EnforcementMode::Middleware;
-    let over = json!({ "amount_usd": decimal("900.0000") });
-    expect_deny(evaluate(&store, &call(over, middleware)));
-    expect_allow(evaluate(&store, &call(json!({}), middleware)));
+    // so it is not certainly inert. Until the loader also checked the shape of
+    // a rule, it loaded, and in a mode that is not a boundary a request that
+    // left out the amount was not stopped by it: this test recorded that as a
+    // limit. The shape check refuses it, and so it refuses the
+    // `if ... then ... else context.boundary` spelling of the same rule.
+    for when in [
+        r#"(context.input has amount_usd &&
+            context.input.amount_usd.greaterThan(decimal("500.0000"))) ||
+           context.boundary"#,
+        r#"if context.input has amount_usd
+           then context.input.amount_usd.greaterThan(decimal("500.0000"))
+           else context.boundary"#,
+    ] {
+        let rule = format!(
+            r#"@id("over-500-or-boundary")
+               forbid (principal, action == Tatarus::Action::"tools/call", resource)
+               when {{ {when} }};"#
+        );
+        assert!(refused_as_fail_open(&rule), "{when}");
+    }
 }
 
 #[test]
@@ -176,4 +191,114 @@ fn known_limit_a_permit_limited_by_an_unless_clause_grants_a_request_without_the
         &call(json!({ "amount_usd": decimal("50.0000") }), gateway),
     ));
     expect_deny(evaluate(&store, &call(json!({}), gateway)));
+}
+
+// ---- Names the schema does not declare ----------------------------------------
+
+/// The paths that the loader reports as not declared, for a team bundle of one
+/// forbid with this condition.
+fn undeclared(condition: &str) -> Vec<String> {
+    let schema = schema();
+    let text = format!(
+        r#"@id("x") forbid (principal, action == Tatarus::Action::"tools/call", resource)
+           when {{ {condition} }};"#
+    );
+    lint(
+        &BundleOwner::Team(namespace("finance")),
+        &source(&schema, &text, 2),
+    )
+    .into_iter()
+    .filter_map(|finding| {
+        if let FindingKind::UndeclaredAttribute(path) = finding.kind {
+            Some(path)
+        } else {
+            None
+        }
+    })
+    .collect()
+}
+
+#[test]
+fn a_has_test_of_a_name_the_schema_does_not_declare_is_reported_with_its_path() {
+    // Each is the fail-closed form with one name misspelt. The validator accepts
+    // every one, and each would match every call.
+    for (condition, path) in [
+        (
+            r#"if context.input has amout_usd
+               then context.input.amout_usd.greaterThan(decimal("500.0000")) else true"#,
+            "context.input.amout_usd",
+        ),
+        (
+            "if context.arg_zones has amout_usd then context.arg_zones.amout_usd >= 3 else true",
+            "context.arg_zones.amout_usd",
+        ),
+        (
+            "if context has hops_lft then context.hops_lft < 1 else true",
+            "context.hops_lft",
+        ),
+        (
+            "if context.tree has sensitive_dat then context.tree.sensitive_dat else true",
+            "context.tree.sensitive_dat",
+        ),
+        (
+            "if principal has trust_tir then principal.trust_tir > 1 else true",
+            "principal.trust_tir",
+        ),
+        (
+            "if resource has high_impct then resource.high_impct else true",
+            "resource.high_impct",
+        ),
+        // The extended form `x has a.b` tests `x.a` and `x.a.b`. Only the first
+        // name that is not declared is reported, not every step after it.
+        (
+            "context has tree.sensitive_dat",
+            "context.tree.sensitive_dat",
+        ),
+        ("context has tre.sensitive_data", "context.tre"),
+    ] {
+        assert_eq!(undeclared(condition), [path], "{condition}");
+    }
+}
+
+#[test]
+fn a_has_test_of_a_declared_name_is_not_reported() {
+    for condition in [
+        "context.input has amount_usd",
+        "context.input has note",
+        "context.arg_zones has amount_usd",
+        "context has hops_left",
+        "context.tree has sensitive_data",
+        "principal has trust_tier",
+        "resource has high_impact",
+        "context has tree.sensitive_data",
+    ] {
+        assert_eq!(undeclared(condition), Vec::<String>::new(), "{condition}");
+    }
+}
+
+#[test]
+fn the_message_names_the_path_and_what_to_check() {
+    let message =
+        FindingKind::UndeclaredAttribute("context.input.amout_usd".to_owned()).to_string();
+    assert!(message.contains("context.input.amout_usd"), "{message}");
+    assert!(message.contains("does not declare"), "{message}");
+}
+
+#[test]
+fn a_negation_loads_over_the_guard_that_stops_a_missing_argument_and_not_over_the_one_that_lets_it_pass()
+ {
+    // The guide says which uses of `!` the loader accepts. `!` over a guard
+    // whose `else` is `true` is false for a call that leaves the argument out,
+    // so the rule does not stop it. `!` over a guard whose `else` is `false`
+    // is true for that call. A `!` in a condition that is joined to the guard
+    // does not change what the guard does.
+    let over = r#"context.input.amount_usd.greaterThan(decimal("500.0000"))"#;
+    let guard =
+        |otherwise: &str| format!("if context.input has amount_usd then {over} else {otherwise}");
+    let negated_open = forbid_when(&format!("!({})", guard("true")));
+    assert!(refused_as_fail_open(&negated_open));
+    let negated_closed = forbid_when(&format!("!({})", guard("false")));
+    assert!(loads(&negated_closed));
+    let joined = forbid_when(&format!("({}) && !context.boundary", guard("true")));
+    assert!(loads(&joined));
 }
