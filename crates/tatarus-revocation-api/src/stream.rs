@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -7,7 +8,7 @@ use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Response, StatusCode};
 use http_body_util::{Either, channel};
 use tatarus_canon::canonical_bytes_of;
-use tatarus_core::{Reason, Stage};
+use tatarus_core::{Reason, SpiffeId, Stage};
 use tatarus_net::json_response;
 use tatarus_revocation_state::revocation::{Authority, Head, StreamEvent};
 use tokio::sync::{Semaphore, watch};
@@ -16,13 +17,38 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout, timeout_at};
 use crate::{DistributionBody, REQUEST_LIMITS, STREAM_CONTENT_TYPE, refuse};
 
 const MAX_SUBSCRIPTIONS: usize = 64;
+const MAX_SUBSCRIPTIONS_PER_READER: usize = 8;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct ReaderPermit {
+    reader: SpiffeId,
+    per_reader: Arc<Mutex<BTreeMap<SpiffeId, usize>>>,
+}
+
+impl Drop for ReaderPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .per_reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let should_remove = if let Some(active) = counts.get_mut(&self.reader) {
+            *active = active.saturating_sub(1);
+            *active == 0
+        } else {
+            false
+        };
+        if should_remove {
+            counts.remove(&self.reader);
+        }
+    }
+}
 
 pub(super) struct Subscriptions {
     updates: watch::Receiver<()>,
     closed: watch::Receiver<()>,
     slots: Arc<Semaphore>,
+    per_reader: Arc<Mutex<BTreeMap<SpiffeId, usize>>>,
 }
 
 impl Subscriptions {
@@ -31,7 +57,24 @@ impl Subscriptions {
             updates,
             closed,
             slots: Arc::new(Semaphore::new(MAX_SUBSCRIPTIONS)),
+            per_reader: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    fn try_acquire_reader(&self, reader: &SpiffeId) -> Option<ReaderPermit> {
+        let mut counts = self
+            .per_reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = counts.get(reader).copied().unwrap_or(0);
+        if current >= MAX_SUBSCRIPTIONS_PER_READER {
+            return None;
+        }
+        counts.insert(reader.clone(), current.saturating_add(1));
+        Some(ReaderPermit {
+            reader: reader.clone(),
+            per_reader: self.per_reader.clone(),
+        })
     }
 
     fn watch_new_commits(&self) -> watch::Receiver<()> {
@@ -42,10 +85,14 @@ impl Subscriptions {
 
     pub(super) async fn open(
         &self,
+        reader: &SpiffeId,
         authority: &Arc<Mutex<Authority>>,
         head: Head,
         deadline: Instant,
     ) -> Response<DistributionBody> {
+        let Some(reader_permit) = self.try_acquire_reader(reader) else {
+            return refuse(Reason::Overloaded, Stage::Admit);
+        };
         let Ok(permit) = self.slots.clone().try_acquire_owned() else {
             return refuse(Reason::Overloaded, Stage::Admit);
         };
@@ -57,12 +104,14 @@ impl Subscriptions {
             let authority = authority.clone();
             tokio::task::spawn_blocking(move || {
                 let valid = crate::lock_authority(&authority).can_resume(&head);
-                Ok::<_, ()>((valid, permit))
+                Ok::<_, ()>((valid, permit, reader_permit))
             })
         };
-        let permit = match timeout_at(deadline, check).await {
-            Ok(Ok(Ok((true, permit)))) => permit,
-            Ok(Ok(Ok((false, _)))) => return refuse(Reason::StaleFreshness, Stage::VerifyTokens),
+        let (permit, reader_permit) = match timeout_at(deadline, check).await {
+            Ok(Ok(Ok((true, permit, reader_permit)))) => (permit, reader_permit),
+            Ok(Ok(Ok((false, _, _)))) => {
+                return refuse(Reason::StaleFreshness, Stage::VerifyTokens);
+            }
             _ => return refuse(Reason::DependencyUnavailable, Stage::VerifyTokens),
         };
 
@@ -71,6 +120,7 @@ impl Subscriptions {
         let authority = authority.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let _reader_permit = reader_permit;
             tokio::select! {
                 biased;
                 _ = closed.changed() => {}
@@ -167,5 +217,25 @@ mod tests {
         assert!(matches!(second.has_changed(), Ok(false)));
         changes.send_replace(());
         assert!(matches!(second.has_changed(), Ok(true)));
+    }
+
+    #[test]
+    fn per_reader_subscription_cap_isolates_other_readers() {
+        let (_changes, updates) = watch::channel(());
+        let (_shutdown, closed) = watch::channel(());
+        let subscriptions = Subscriptions::new(updates, closed);
+
+        let noisy = SpiffeId::parse("spiffe://trust.test/ns/gateway/sa/reader-a").unwrap();
+        let honest = SpiffeId::parse("spiffe://trust.test/ns/gateway/sa/reader-b").unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_SUBSCRIPTIONS_PER_READER {
+            held.push(subscriptions.try_acquire_reader(&noisy).unwrap());
+        }
+        assert!(subscriptions.try_acquire_reader(&noisy).is_none());
+        assert!(subscriptions.try_acquire_reader(&honest).is_some());
+
+        held.pop();
+        assert!(subscriptions.try_acquire_reader(&noisy).is_some());
     }
 }

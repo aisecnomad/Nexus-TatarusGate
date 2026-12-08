@@ -159,7 +159,11 @@ async fn handle(
                 return refuse(Reason::UnsupportedOperation, Stage::Validate);
             };
             match read_json::<Head>(request, deadline).await {
-                Ok(head) => subscriptions.open(&state.authority, head, deadline).await,
+                Ok(head) => {
+                    subscriptions
+                        .open(peer.spiffe_id(), &state.authority, head, deadline)
+                        .await
+                }
                 Err((reason, stage)) => refuse(reason, stage),
             }
         }

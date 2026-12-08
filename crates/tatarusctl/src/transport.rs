@@ -285,12 +285,26 @@ fn lock_authority(state: &Mutex<Authority>) -> MutexGuard<'_, Authority> {
     }
 }
 
+fn verify_operator_peer_cred(stream: &UnixStream, expected_uid: u32) -> Result<()> {
+    let cred = stream
+        .peer_cred()
+        .context("inspect operator socket peer credentials")?;
+    ensure!(
+        cred.uid() == expected_uid,
+        "operator socket peer uid {} does not match authority uid {}",
+        cred.uid(),
+        expected_uid
+    );
+    Ok(())
+}
+
 async fn submit(
     stream: UnixStream,
     state: Arc<Mutex<Authority>>,
     updates: watch::Sender<()>,
     drill_timing: bool,
 ) -> Result<()> {
+    verify_operator_peer_cred(&stream, geteuid().as_raw())?;
     let mut io = BufReader::new(stream);
     let request: KillRequest = read(&mut io).await?;
     let result = tokio::task::spawn_blocking(move || {
@@ -505,6 +519,15 @@ mod tests {
                 "txn-after-panic"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn operator_socket_verifies_peer_uid_matches_authority_uid() -> Result<()> {
+        let (_client, server) = UnixStream::pair()?;
+        let own_uid = geteuid().as_raw();
+        verify_operator_peer_cred(&server, own_uid)?;
+        assert!(verify_operator_peer_cred(&server, own_uid.wrapping_add(1)).is_err());
         Ok(())
     }
 }
