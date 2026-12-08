@@ -349,7 +349,8 @@ fn tatarusctl_policy_verify_validates_cedar_without_version_state_and_supports_r
         "verify without --version-state must reject broken Cedar"
     );
 
-    // 2. `--read-only-version-state` checks anti-rollback without creating/mutating the state file (`AG-AUD-029`).
+    // 2. `--read-only-version-state` never creates the state file (`AG-AUD-029`), and refuses a
+    // state path that does not exist (`CCA-041`).
     let finance = Namespace::parse("finance").unwrap();
     let (env_v2, _, _) = sign_platform_bundle(SignPlatformRequest {
         trust_domain,
@@ -391,8 +392,14 @@ fn tatarusctl_policy_verify_validates_cedar_without_version_state_and_supports_r
         ])
         .output()
         .unwrap();
+    // A state file that is not there is not a checked pass (`CCA-041`).
     assert!(
-        out_ro.status.success(),
+        !out_ro.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&out_ro.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_ro.stderr).contains("the version guard was not checked"),
         "stderr: {}",
         String::from_utf8_lossy(&out_ro.stderr)
     );

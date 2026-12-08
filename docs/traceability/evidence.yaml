@@ -555,12 +555,23 @@ evidence:
   covers: partial
   tests:
   - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  - tatarus-pap::engine_floor_record::a_rollback_reports_whether_floor_exceptions_were_computed
+  - tatarus-pap::engine_floor_record::an_engine_that_skipped_a_bad_bundle_loads_its_rollback
   shows: '`rollback_platform_bundle` and `tatarusctl policy rollback` re-sign the exact policy content
     of `v4` on top of bad `v5` under higher version `v6`, which `EngineBundleLoader` and `tatarusctl policy
-    verify` accept while continuing to refuse `v4`.
+    verify` accept while continuing to refuse `v4`. `sign_rollback_platform_bundle` reports whether
+    it computed `floor_exceptions` against the current bundle: it did with a current bundle whose floor
+    loads, and the result loads on an Engine running that bundle; it did not without one, or with one
+    whose floor does not load, and that result is refused by an Engine running the stricter floor (`CCA-040`).
+    A rollback of `v5` on top of a bad `v6` that added `block-over-500` carries an exception for that
+    rule. It loads on an Engine that ran `v6`, and on one that skipped it and still runs `v5`, which
+    leaves out an exception for a rule its own floor never had. Such an exception does not excuse a rule
+    dropped from the Engine''s floor.
 
     '
   not_shown: 'Fleet-wide control-plane broadcast after `tatarusctl policy rollback` writes the new envelope.
+    The `tatarusctl` side of `CCA-040` (no rollback without `--current` or `--no-current`, and `exceptions_computed`
+    in the summary) is tested in `tatarusctl`''s own tests, which this file cannot name.
 
     '
 - requirement: MODE-165
@@ -622,11 +633,19 @@ evidence:
   covers: partial
   tests:
   - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
-  shows: 'A candidate marked `is_rollback = true` publishes immediately from `Staged` without a canary
-    stage.
+  - tatarus-pap::rollout_rollback_binding::a_rollback_of_published_content_publishes_after_lint_and_proofs_without_a_canary
+  - tatarus-pap::rollout_rollback_binding::a_rollback_bundle_whose_content_was_never_published_is_not_staged
+  shows: 'A signed bundle marked `is_rollback = true` whose policy content the pipeline published before
+    publishes without a canary stage, once lint and proofs are recorded on it; from `Staged` or `Linted`
+    it is refused. A signed bundle marked `is_rollback = true` whose content the pipeline never published
+    is not staged (`CCA-038`).
 
     '
-  not_shown: 'Live timestamp broadcast latency after rollback publication.
+  not_shown: 'Live timestamp broadcast latency after rollback publication. The record of published content
+    is held in memory: a pipeline started afresh refuses every rollback bundle until it has published
+    that content itself. Requiring lint and proofs to be recorded first is read as consistent with "as
+    soon as it has been signed", because `rollback_platform_bundle` runs the publish-time proofs before
+    it signs.
 
     '
 - requirement: MODE-172
@@ -2994,7 +3013,9 @@ evidence:
     when canary denial or `policy_error` basis-point rates jump above baseline + threshold.
 
     '
-  not_shown: 'Live Prometheus/OTLP metric scraping into `TrafficWindow`.
+  not_shown: 'Live Prometheus/OTLP metric scraping into `TrafficWindow`. The canary detects over-restriction
+    only: a candidate whose denial rate falls (one that denies too little) passes it and is not rolled
+    back (`CCA-042`; `rollout_rollback_binding::the_canary_does_not_flag_a_candidate_that_denies_less`).
 
     '
 - requirement: POL-136
@@ -3057,11 +3078,16 @@ evidence:
   covers: partial
   tests:
   - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  - tatarus-pap::rollout_rollback_binding::a_rollback_bundle_whose_content_was_never_published_is_not_staged
+  - tatarus-pap::rollout_rollback_binding::a_zero_minimum_does_not_let_a_canary_without_traffic_pass
   shows: '`RolloutPipeline::publish` fails with `StageOrderViolation` before canary passes and succeeds
-    once `evaluate_canary` returns `CanaryOutcome::Passed`.
+    once `evaluate_canary` returns `CanaryOutcome::Passed`. New content signed with `is_rollback = true`
+    is refused at staging, so it cannot skip the canary (`CCA-038`), and with `min_canary_requests =
+    0` a canary that saw no requests does not pass (`CCA-042`).
 
     '
-  not_shown: 'Deployed controller enforcement.
+  not_shown: 'Deployed controller enforcement. A passed canary shows that the candidate did not deny or
+    fail more than baseline, not that it denies what it should (`CCA-042`).
 
     '
 - requirement: POL-142
