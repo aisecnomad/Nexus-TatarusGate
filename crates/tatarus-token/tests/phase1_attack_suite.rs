@@ -25,10 +25,10 @@ use tatarus_core::{
     BackendName, Jti, PodUid, Reason, ResourceUri, Sha256Digest, SpiffeId, Stage, Subject,
     TaintFlags, TaintView, Txn, UnixMillis, UserHandle,
 };
-use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode};
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller, Confirmation, DelegationClaims, ExchangeContext,
-    ExchangeError, ExchangeRequest, IssuerKeys, Lineage, MAX_ACTOR_DEPTH, Scope, Target,
+    ExchangeError, ExchangeRequest, IssuerKeys, Lineage, MAX_ACTOR_DEPTH, Minted, Scope, Target,
     TokenError, TreeRecord, TreeSpec, VerifiedToken, WorkingKey, exchange, sign, verify,
 };
 
@@ -166,6 +166,49 @@ fn target(
         high_assurance,
         external_sink,
     }
+}
+
+/// The three segments of a compact JWS: header, payload and signature.
+fn segments(jws: &str) -> [&str; 3] {
+    let mut parts = jws.split('.');
+    let found = [parts.next(), parts.next(), parts.next()];
+    assert_eq!(parts.next(), None, "a compact JWS has three segments");
+    found.map(|part| part.expect("a compact JWS has three segments"))
+}
+
+/// The finops coordinator's exchange of `parent` for the ERP tool server, asking for `erp:read`
+/// for thirty seconds, `seconds` after `NOW`: the one request the cases that follow a mint repeat.
+fn exchange_erp(
+    parent: &VerifiedToken,
+    lineage: &Lineage,
+    tree: &TreeRecord,
+    caller: &Caller,
+    child_jti: &Jti,
+    seconds: u64,
+) -> Result<Minted, ExchangeError> {
+    let issuer = uri(ISSUER);
+    let audience = spiffe("agents", "finops-coordinator");
+    let erp = target(ERP_AUD, CalleeKind::ToolServer, "erp:read", false, false);
+    exchange(
+        parent,
+        &ExchangeRequest {
+            resources: vec![ERP_AUD.to_owned()],
+            scope: Some("erp:read".to_owned()),
+            lifetime: Some(Duration::from_secs(30)),
+        },
+        &ExchangeContext {
+            issuer: &issuer,
+            jti: child_jti,
+            caller,
+            audience_identity: Some(&audience),
+            target: Some(&erp),
+            tree,
+            lineage,
+            taint: clean_taint(),
+            revoked: false,
+        },
+        NOW.plus(Duration::from_secs(seconds)),
+    )
 }
 
 /// Phase 1 exit attack test 1 (`RMP-045`): confused-deputy attacks fail closed.
@@ -441,7 +484,10 @@ fn audience_replay() {
 /// - An unregistered workload (`entry: None`) cannot exchange any token (`invalid_client`).
 /// - Same service-account name in a different namespace (`ns/evil/sa/finops-coordinator`)
 ///   cannot spoof `ns/agents/sa/finops-coordinator`.
-/// - A token signed by an unpinned / spoofed key is rejected by `verify`.
+/// - A token the pinned key did not sign is rejected by `verify`, at each step a forger can aim it
+///   at: the key lookup when it names a key of its own (`UnknownKey`), and the signature check
+///   when it names the pinned key but carries another key's signature, or the pinned key's
+///   signature over claims that signature never covered (`Signature`).
 #[test]
 fn registration_spoofing() {
     let issuer = uri(ISSUER);
@@ -520,21 +566,67 @@ fn registration_spoofing() {
     .unwrap_err();
     assert_eq!(err, ExchangeError::NotAudience);
 
-    // 3c. Spoofed issuer signing key fails cryptographic verification.
+    // 3c. A token the pinned key did not sign is refused. `verify` picks the key from the header,
+    // which nothing has authenticated yet, so a forger chooses which key the token names; only
+    // the signature check can refuse a forgery that names the pinned one. Each forgery below is
+    // built to get past one step of `verify` and meet the next.
+    let pinned_keys = issuer_keys(&issuer);
+    let pinned_working = WorkingKey::uncertified(signing_key()).unwrap();
+    let genuine = sign(&parent_claims, &issuer, &pinned_working).unwrap();
+    // The control: the genuine token verifies under the same keys at the same time, so each
+    // refusal below is for what was done to the token and not for the fixture.
+    verify(&genuine, &pinned_keys, NOW).unwrap();
+    let [genuine_header, genuine_payload, genuine_signature] = segments(&genuine);
+
+    // 3c-i. The forger's own key, named by its own `kid`: refused at the key lookup, before any
+    // signature is read.
     let rogue_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
     let rogue_working = WorkingKey::uncertified(&rogue_key).unwrap();
-    let forged_jwt = sign(&parent_claims, &issuer, &rogue_working).unwrap();
-    let verify_err = verify(&forged_jwt, &issuer_keys(&issuer), NOW).unwrap_err();
-    assert!(matches!(verify_err, TokenError::UnknownKey));
+    let unpinned = sign(&parent_claims, &issuer, &rogue_working).unwrap();
+    assert_eq!(
+        verify(&unpinned, &pinned_keys, NOW).unwrap_err(),
+        TokenError::UnknownKey
+    );
+
+    // 3c-ii. The genuine header, which names the pinned `kid`, and the genuine claims, signed by
+    // the forger's key: the key lookup passes and the signature check is what refuses it.
+    let signing_input = format!("{genuine_header}.{genuine_payload}");
+    let rogue_signature = rogue_key.sign(signing_input.as_bytes()).unwrap();
+    let wrong_key = format!("{signing_input}.{}", b64url_encode(&rogue_signature));
+    assert_ne!(wrong_key, genuine);
+    assert_eq!(
+        verify(&wrong_key, &pinned_keys, NOW).unwrap_err(),
+        TokenError::Signature
+    );
+
+    // 3c-iii. The pinned key's signature carried onto claims it never covered: the forger widens
+    // the scope of a token it holds. The widened claims are acceptable ones, since the pinned
+    // key signs them without complaint, so it is the signature that refuses the splice.
+    let widened = DelegationClaims {
+        scope: scope("agent:invoke erp:read erp:write"),
+        ..parent_claims.clone()
+    };
+    let widened_jwt = sign(&widened, &issuer, &pinned_working).unwrap();
+    verify(&widened_jwt, &pinned_keys, NOW).unwrap();
+    let [_, widened_payload, _] = segments(&widened_jwt);
+    let spliced = format!("{genuine_header}.{widened_payload}.{genuine_signature}");
+    assert_eq!(
+        verify(&spliced, &pinned_keys, NOW).unwrap_err(),
+        TokenError::Signature
+    );
 }
 
 /// Phase 1 exit attack test 4 (`RMP-045`): identity-provider termination stops all further mints.
 ///
 /// Verifies:
-/// - An active revocation signal (`revoked: true`, e.g., IdP back-channel logout / CAEP)
-///   immediately refuses exchange even while the parent token has remaining lifetime.
-/// - Session/tree expiry terminates the tree (`TreeEnded`) and caps any child token `exp`
-///   strictly at `tree.ends_at()` so no token outlives the user's IdP session.
+/// - A revocation-list hit (`revoked: true`, the library's input for it) immediately refuses
+///   exchange even while the parent token has remaining lifetime.
+/// - A session whose end is known when the tree opens terminates the tree (`TreeEnded`) and caps
+///   any child token `exp` strictly at `tree.ends_at()`, so no token outlives the user's session.
+/// - The IdP's report that a live tree's session ended, applied with `TreeRecord::end_session`
+///   to the record the Token Service stored, cuts the next token to the report's time, refuses
+///   every mint from then on, and can only ever move that end earlier: a later or replayed
+///   report never reopens the session.
 /// - A suspended tree fails closed (`TreeSuspended`).
 #[test]
 fn idp_termination() {
@@ -556,7 +648,8 @@ fn idp_termination() {
     let erp = target(ERP_AUD, CalleeKind::ToolServer, "erp:read", false, false);
     let child_jti = jti("55555555-6666-4777-8888-999999999999");
 
-    // 4a. Immediate IdP revocation signal (`revoked = true`) blocks exchange before parent exp.
+    // 4a. A revocation-list hit (`revoked = true`) blocks exchange before the parent's `exp`. The
+    // list belongs to the Token Service, which hands this crate its answer as an input.
     let live_tree = base_tree(alice.clone(), tree_id.clone(), 2, 600);
     let err = exchange(
         &parent,
@@ -582,9 +675,10 @@ fn idp_termination() {
     assert_eq!(err, ExchangeError::Revoked);
     assert_eq!(err.reason(), Reason::Revoked);
 
-    // 4b. Child token `exp` is strictly capped at the IdP session's `tree.ends_at()`, and once
-    // `now >= tree.ends_at()`, exchange fails closed with `TreeEnded`.
-    let short_session_tree = base_tree(alice, tree_id, 2, 20);
+    // 4b. A session whose end is known when the tree opens: a child token's `exp` is strictly
+    // capped at `tree.ends_at()`, and once `now >= tree.ends_at()`, exchange fails closed with
+    // `TreeEnded`.
+    let short_session_tree = base_tree(alice.clone(), tree_id.clone(), 2, 20);
     let capped = exchange(
         &parent,
         &ExchangeRequest {
@@ -632,7 +726,76 @@ fn idp_termination() {
     assert_eq!(expired_err, ExchangeError::TreeEnded);
     assert_eq!(expired_err.reason(), Reason::TreeExpired);
 
-    // 4c. Suspended tree fails closed.
+    // 4c. The IdP reports that the user's session ended while the tree is live (back-channel
+    // logout). `TreeRecord::end_session` is how that report reaches the tree: the Token Service
+    // stores the record `exchange` returns and applies the report to the stored one.
+    let logout_at = NOW.plus(Duration::from_secs(20));
+    let mut stored = base_tree(alice, tree_id, 2, 600);
+
+    // Before the report the session is far off, and the token has the length that was asked for.
+    let first_jti = jti("77777777-1111-4222-8333-444444444444");
+    let before = exchange_erp(&parent, &lineage, &stored, &coord_caller, &first_jti, 5).unwrap();
+    assert_eq!(
+        before.claims.exp,
+        NOW.plus(Duration::from_secs(35)).as_secs()
+    );
+    stored = before.tree;
+
+    // The report is applied to the stored record. The next token, asked for at ten seconds for
+    // thirty, is cut to the report's time.
+    stored.end_session(logout_at);
+    assert_eq!(stored.ends_at(), logout_at);
+    let second_jti = jti("77777777-2222-4333-8444-555555555555");
+    let cut = exchange_erp(&parent, &lineage, &stored, &coord_caller, &second_jti, 10).unwrap();
+    assert_eq!(cut.claims.exp, logout_at.as_secs());
+    stored = cut.tree;
+
+    // From the report's time on, nothing more is minted.
+    for seconds in [20, 21] {
+        let err = exchange_erp(
+            &parent,
+            &lineage,
+            &stored,
+            &coord_caller,
+            &child_jti,
+            seconds,
+        )
+        .unwrap_err();
+        assert_eq!(err, ExchangeError::TreeEnded);
+        assert_eq!(err.reason(), Reason::TreeExpired);
+    }
+
+    // A later report never reopens the session, and neither does a replay of the first.
+    stored.end_session(NOW.plus(Duration::from_secs(3600)));
+    assert_eq!(stored.ends_at(), logout_at);
+    assert_eq!(
+        exchange_erp(&parent, &lineage, &stored, &coord_caller, &child_jti, 21).unwrap_err(),
+        ExchangeError::TreeEnded
+    );
+    stored.end_session(logout_at);
+    assert_eq!(stored.ends_at(), logout_at);
+
+    // An earlier report cuts it short: the same mint at thirteen seconds is live under the first
+    // report and refused under the earlier one.
+    let earlier = NOW.plus(Duration::from_secs(12));
+    let under_first_report = stored.clone();
+    stored.end_session(earlier);
+    assert_eq!(stored.ends_at(), earlier);
+    assert_eq!(
+        exchange_erp(&parent, &lineage, &stored, &coord_caller, &child_jti, 13).unwrap_err(),
+        ExchangeError::TreeEnded
+    );
+    exchange_erp(
+        &parent,
+        &lineage,
+        &under_first_report,
+        &coord_caller,
+        &child_jti,
+        13,
+    )
+    .unwrap();
+
+    // 4d. Suspended tree fails closed.
     let mut suspended_tree = live_tree;
     suspended_tree.suspend();
     let suspended_err = exchange(
@@ -667,7 +830,9 @@ fn idp_termination() {
 /// - A mismatched lineage record fails closed (`LineageMismatch`).
 /// - Unknown/unisolated taint (`TaintView::Unknown`) or exfiltration taint (`TaintFlags::ALL`)
 ///   blocks minting toward an external sink (`ApprovalRequired`).
-/// - Issued tokens bind exact `pod_uid` and `cnf` thumbprint (`RMP-029`), isolating pod instances.
+/// - Issued tokens bind the caller's own `pod_uid` and `cnf` thumbprint (`RMP-029`): two replicas
+///   of one workload get tokens bound differently, neither bound to the parent's pod or key, and
+///   a caller that proved no key gets no token (`NoKeyToBind`).
 #[test]
 fn state_isolation() {
     let issuer = uri(ISSUER);
@@ -779,30 +944,66 @@ fn state_isolation() {
         assert_eq!(err, ExchangeError::ApprovalRequired);
     }
 
-    // 5d. Pod-instance & key confirmation binding (`RMP-029`).
-    let minted = exchange(
+    // 5d. Pod-instance and key binding (`RMP-029`). Two replicas of one workload share a SPIFFE ID
+    // and a Registry entry, and differ in their pod and in the key each proved. Each gets a child
+    // bound to its own pod and key, never its sibling's and never the parent's, and a replica
+    // that proved no key gets no child.
+    let replica_a = coord_caller;
+    let replica_b = caller(
+        "agents",
+        "finops-coordinator",
+        Some("finops-coordinator"),
+        "coord-pod-isolated-43",
+        0x78,
+        ActorProof::AgentProven,
+    );
+    let jti_b = jti("77777777-9999-4aaa-8bbb-dddddddddddd");
+    let child_a = exchange_erp(
         &alice_parent,
-        &ExchangeRequest {
-            resources: vec![ERP_AUD.to_owned()],
-            scope: Some("erp:read".to_owned()),
-            lifetime: Some(Duration::from_secs(30)),
-        },
-        &ExchangeContext {
-            issuer: &issuer,
-            jti: &child_jti,
-            caller: &coord_caller,
-            audience_identity: Some(&coord_id),
-            target: Some(&erp),
-            tree: &alice_tree,
-            lineage: &alice_lineage,
-            taint: clean_taint(),
-            revoked: false,
-        },
-        NOW.plus(Duration::from_secs(5)),
+        &alice_lineage,
+        &alice_tree,
+        &replica_a,
+        &child_jti,
+        5,
     )
     .unwrap();
-    assert_eq!(minted.claims.pod_uid, coord_caller.pod_uid);
-    assert_eq!(minted.claims.cnf, coord_caller.key.unwrap());
+    let child_b = exchange_erp(
+        &alice_parent,
+        &alice_lineage,
+        &alice_tree,
+        &replica_b,
+        &jti_b,
+        5,
+    )
+    .unwrap();
+    assert_eq!(child_a.claims.pod_uid, replica_a.pod_uid);
+    assert_eq!(child_a.claims.cnf, replica_a.key.unwrap());
+    assert_eq!(child_b.claims.pod_uid, replica_b.pod_uid);
+    assert_eq!(child_b.claims.cnf, replica_b.key.unwrap());
+    // The two bindings differ from each other, and neither is the parent's.
+    assert_ne!(child_a.claims.pod_uid, child_b.claims.pod_uid);
+    assert_ne!(child_a.claims.cnf, child_b.claims.cnf);
+    for child in [&child_a, &child_b] {
+        assert_ne!(child.claims.pod_uid, alice_parent_claims.pod_uid);
+        assert_ne!(child.claims.cnf, alice_parent_claims.cnf);
+    }
+
+    // A replica that proved no key gets no token: an unbound token is never issued (rule 8).
+    let keyless = Caller {
+        key: None,
+        ..replica_a.clone()
+    };
+    let err = exchange_erp(
+        &alice_parent,
+        &alice_lineage,
+        &alice_tree,
+        &keyless,
+        &child_jti,
+        5,
+    )
+    .unwrap_err();
+    assert_eq!(err, ExchangeError::NoKeyToBind);
+    assert_eq!(err.reason(), Reason::ProofRequired);
 }
 
 /// Phase 1 exit attack test 6 (`RMP-045`): hop-budget enforcement across agent & tool hops.
