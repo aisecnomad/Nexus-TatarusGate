@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 344 of 3,889 requirements have an entry (305 of 2,757 security-critical): 5 full and 339 partial, over 495 named tests.
+Branch `main`. 344 of 3,889 requirements have an entry (305 of 2,757 security-critical): 5 full and 339 partial, over 505 named tests.
 
 ## By section
 
@@ -2538,28 +2538,38 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** With a test clock, a backend recorded as a temporary exception is not quarantined one millisecond before its review date and is quarantined at that date and after it. From then on `Registry::check_tools_list_at` hides every tool the backend serves, and the pin gate lists none of them (`DriftKind::BackendQuarantined`) and refuses a call to each (`Reason::ToolUnavailable` at `Stage::Validate`), although every definition still matches its pin. A definition that cannot be judged, or that is served twice, is still reported as such. The check has no form without a clock.
+**Shows.** With a test clock, a backend recorded as a temporary exception is not quarantined one millisecond before its review date and is quarantined at that date and after it. From then on `Registry::check_tools_list_at` answers `HiddenQuarantined` for every definition that still matches its pin, and the pin gate lists none of them and refuses a call to each (`Reason::ToolUnavailable` at `Stage::Validate`). The gate records one `DriftKind::BackendQuarantined` finding for the backend, even when the server's list is empty, and still reports a drifted, unregistered or unpinnable definition, a duplicate and an unnamed one as such: a quarantine hides what would have been visible and removes no evidence.
 
 **Does not show.** The controller, which the requirement names beside the Registry, does not read these verdicts, and no request reaches the gate through the Engine or the PEP: both are built to the level of primitives.
 
 Tests:
 - `tatarus-registry::suite::drift::a_matching_pin_does_not_outlive_the_review_of_a_temporary_exception`
+- `tatarus-registry::suite::drift::a_quarantined_backend_still_reports_a_change_as_a_change`
+- `tatarus-registry::suite::drift::a_quarantined_backend_still_reports_a_definition_it_cannot_judge_as_invalid`
+- `tatarus-registry::suite::drift::backend_quarantined_at_follows_the_review_schedule_and_knows_no_stranger`
 - `tatarus-dataplane-diff::pin_gate_quarantine::a_temporary_exception_serves_and_runs_nothing_from_its_review_date`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_still_reports_a_drifted_definition_as_drifted`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_still_reports_an_unregistered_tool_and_an_unpinnable_one`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_that_serves_nothing_is_still_reported_once`
 
 ### MED-027: A trust tier 3 entry is quarantined immediately when its review date expires
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** With a test clock, a trust tier 3 backend is served and callable one millisecond before its review date and hidden and refused from that date, in the Registry and at the pin gate. A tier 3 backend that records no review is hidden and refused at every time. An ordinary tier 1 backend stays served and callable at its review date, eight days later and a year later: its gradual expiry blocks deployments and asks for approval of writes elsewhere and does not quarantine it.
+**Shows.** With a test clock, a trust tier 3 backend is served and callable one millisecond before its review date and hidden and refused from that date, in the Registry and at the pin gate, for an internal backend and for a `remote_saas_mcp` server alike. A tier 3 backend, or a `remote_saas_mcp` server, that records no review is hidden and refused at every time. An ordinary tier 1 backend stays served and callable at its review date, eight days later and a year later: its gradual expiry blocks deployments and asks for approval of writes elsewhere and does not quarantine it.
 
 **Does not show.** An entry of trust tier 2 is not exercised; the tier 1 entry stands for the ordinary tiers. The controller and the two Engine-side components are as for `MED-026`.
 
 Tests:
+- `tatarus-registry::suite::drift::a_tier_3_entry_is_quarantined_from_its_review_date`
+- `tatarus-registry::suite::drift::a_tier_3_entry_without_a_review_is_quarantined_at_every_time`
+- `tatarus-registry::suite::drift::gradual_review_expiry_of_an_ordinary_entry_is_not_a_quarantine`
 - `tatarus-dataplane-diff::pin_gate_quarantine::a_trust_tier_3_backend_serves_and_runs_nothing_from_its_review_date`
 - `tatarus-dataplane-diff::pin_gate_quarantine::a_trust_tier_3_backend_that_records_no_review_serves_and_runs_nothing_at_any_time`
 - `tatarus-dataplane-diff::pin_gate_quarantine::gradual_expiry_of_an_ordinary_entry_does_not_hide_its_tools`
-- `tatarus-registry::suite::drift::a_tier_3_entry_without_a_review_is_quarantined_at_every_time`
-- `tatarus-registry::suite::drift::gradual_review_expiry_of_an_ordinary_entry_is_not_a_quarantine`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_remote_saas_mcp_server_serves_and_runs_nothing_from_its_review_date`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_remote_saas_mcp_server_that_records_no_review_serves_and_runs_nothing_at_any_time`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_remote_saas_mcp_server_in_good_standing_serves_and_runs_its_pinned_tool`
 
 ### MED-052: A request with duplicate keys is rejected
 

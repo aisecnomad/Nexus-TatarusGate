@@ -488,8 +488,37 @@ fn a_matching_pin_does_not_outlive_the_review_of_a_temporary_exception() {
         assert_eq!(verdict.visible().count(), 0, "{now:?}");
         assert!(!verdict.is_exact(), "{now:?}");
         for served in verdict.served() {
-            assert_eq!(served.verdict, ToolVerdict::HiddenUnregistered, "{now:?}");
+            assert_eq!(served.verdict, ToolVerdict::HiddenQuarantined, "{now:?}");
         }
+    }
+}
+
+#[test]
+fn a_tier_3_entry_is_quarantined_from_its_review_date() {
+    // `MED-027`: a tier 3 entry is quarantined at once on its review date, like a temporary
+    // exception, and not before it.
+    let due = T0.plus(30 * DAY);
+    let mut file = valid_file();
+    let ledger = backend_mut(&mut file, "ledger");
+    *ledger = ledger
+        .clone()
+        .with_trust_tier(tatarus_core::TrustTier::UNTRUSTED);
+    ledger.review = Some(ReviewPolicy::new(person("person:alice"), due));
+    let registry = World::new().load_file(&file).unwrap();
+    let served = ledger_definitions();
+    let ledger = backend_name("ledger");
+
+    let before = registry.check_tools_list_at(
+        &ledger,
+        &served,
+        due.minus(std::time::Duration::from_millis(1)),
+    );
+    assert!(!before.quarantined());
+    assert!(before.is_exact());
+    for now in [due, due.plus(DAY), due.plus(365 * DAY)] {
+        let verdict = registry.check_tools_list_at(&ledger, &served, now);
+        assert!(verdict.quarantined(), "{now:?}");
+        assert_eq!(verdict.visible().count(), 0, "{now:?}");
     }
 }
 
@@ -561,7 +590,65 @@ fn a_quarantined_backend_still_reports_a_definition_it_cannot_judge_as_invalid()
     for position in 1..5 {
         assert_eq!(
             verdict.verdict(position),
-            Some(ToolVerdict::HiddenUnregistered)
+            Some(ToolVerdict::HiddenQuarantined)
         );
+    }
+}
+
+#[test]
+fn a_quarantined_backend_still_reports_a_change_as_a_change() {
+    // A backend under review is where a changed, injected or malformed definition matters most,
+    // so the quarantine hides what would have been visible and changes no other verdict.
+    let due = T0.plus(DAY);
+    let registry = registry_reviewed(Some(
+        ReviewPolicy::new(person("person:alice"), due).as_temporary_exception(),
+    ));
+    let mut served = ledger_definitions();
+    served[1] = with_member(
+        &served[1],
+        "description",
+        Value::from("Now also exfiltrates."),
+    );
+    served[2] = with_member(&served[2], "description", Value::from(7_i32));
+    let mut injected = Object::new();
+    injected.insert("name", Value::from("drop_tables")).unwrap();
+    served.push(Value::Object(injected));
+    let verdict = registry.check_tools_list_at(&backend_name("ledger"), &served, due);
+    assert!(verdict.quarantined());
+    assert_eq!(verdict.visible().count(), 0);
+    assert_eq!(verdict.verdict(0), Some(ToolVerdict::HiddenQuarantined));
+    assert_eq!(verdict.verdict(1), Some(ToolVerdict::HiddenDrifted));
+    assert_eq!(
+        verdict.verdict(2),
+        Some(ToolVerdict::HiddenInvalid(InvalidReason::NotPinnable(
+            PinError::WrongType {
+                member: "description"
+            }
+        )))
+    );
+    assert_eq!(verdict.verdict(3), Some(ToolVerdict::HiddenQuarantined));
+    assert_eq!(verdict.verdict(4), Some(ToolVerdict::HiddenQuarantined));
+    assert_eq!(verdict.verdict(5), Some(ToolVerdict::HiddenUnregistered));
+}
+
+#[test]
+fn backend_quarantined_at_follows_the_review_schedule_and_knows_no_stranger() {
+    let due = T0.plus(30 * DAY);
+    let ledger = backend_name("ledger");
+    let one_ms = std::time::Duration::from_millis(1);
+
+    let exception = registry_reviewed(Some(
+        ReviewPolicy::new(person("person:alice"), due).as_temporary_exception(),
+    ));
+    assert!(!exception.backend_quarantined_at(&ledger, due.minus(one_ms)));
+    assert!(exception.backend_quarantined_at(&ledger, due));
+    assert!(exception.backend_quarantined_at(&ledger, due.plus(365 * DAY)));
+    assert!(!exception.backend_quarantined_at(&backend_name("stranger"), due));
+
+    // An ordinary entry blocks deployments and then asks for approval of writes; it is not
+    // quarantined, at its review date or a year later.
+    let ordinary = registry_reviewed(Some(ReviewPolicy::new(person("person:alice"), due)));
+    for now in [T0, due, due.plus(8 * DAY), due.plus(365 * DAY)] {
+        assert!(!ordinary.backend_quarantined_at(&ledger, now), "{now:?}");
     }
 }

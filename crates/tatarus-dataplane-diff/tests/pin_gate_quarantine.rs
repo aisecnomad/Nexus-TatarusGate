@@ -18,15 +18,19 @@ use std::time::Duration;
 
 use tatarus_canon::{Limits, Value, canonical_bytes_of, parse_as};
 use tatarus_core::{
-    ActionClass, BackendName, Effect, KeyCustody, Namespace, PersonId, Reason, ResourceUri,
-    ScopeName, SpiffeId, Stage, ToolName, TraceId, TrustDomain, TrustTier, UnixMillis,
+    ActionClass, BackendName, DataZone, Effect, KeyCustody, Namespace, PersonId, Reason,
+    ResourceUri, ScopeName, Sha256Digest, SpiffeId, Stage, ToolName, TraceId, TrustDomain,
+    TrustTier, UnixMillis,
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
-use tatarus_dataplane_diff::{DriftKind, PinGateError, mediate_tool_call, mediate_tools_list};
+use tatarus_dataplane_diff::{
+    DriftFinding, DriftKind, PinGateError, mediate_tool_call, mediate_tools_list,
+};
 use tatarus_mcp::Era;
 use tatarus_registry::pin::pin_tool_definition;
 use tatarus_registry::{
-    BackendEntry, Registry, RegistryFile, ReviewPolicy, ToolEntry, sign_registry,
+    BackendEntry, Registry, RegistryFile, RemoteSaasMcpEntry, ReviewPolicy, SourceLabels,
+    ToolEntry, sign_registry,
 };
 use tatarus_trust::{
     Role, TRUST_ROOTS_SCHEMA, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard,
@@ -97,9 +101,63 @@ fn list_of(definitions: &[Value]) -> Value {
     Value::Object(object)
 }
 
-/// A two-reviewer-signed Registry with one backend `erp` of trust tier `tier`, holding the
+/// The approved tool, as the reviewers pinned it.
+fn approved_tool() -> ToolEntry {
+    let approved = definition();
+    ToolEntry::new(
+        tool_name(),
+        approved.clone(),
+        pin_tool_definition(&approved).unwrap(),
+        ScopeName::parse("payments:read").unwrap(),
+    )
+    .with_action_classes(vec![ActionClass::InternalRecord])
+    .with_effect(Effect::ReadOnly)
+}
+
+/// A Registry file with one internal backend `erp` of trust tier `tier`, holding the approved
+/// tool, with `review` as its review schedule.
+fn internal_file(tier: u8, review: Option<ReviewPolicy>) -> RegistryFile {
+    let mut backend = BackendEntry::new(
+        backend_name(),
+        Namespace::parse("finance").unwrap(),
+        SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/finance/sa/erp")).unwrap(),
+        "erp.finance.svc.cluster.local:8443",
+        ResourceUri::parse("https://erp.internal/mcp").unwrap(),
+    )
+    .with_agentic(false)
+    .with_trust_tier(TrustTier::new(tier).unwrap());
+    if let Some(review) = review {
+        backend = backend.with_review(review);
+    }
+    backend.tools = vec![approved_tool()];
+    RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0).with_backend(backend)
+}
+
+/// A Registry file with one `remote_saas_mcp` server `erp` of trust tier `tier`, holding the
 /// approved tool, with `review` as its review schedule.
-fn registry_with(tier: u8, review: Option<ReviewPolicy>) -> (TempDir, Registry) {
+fn remote_file(tier: u8, review: Option<ReviewPolicy>) -> RegistryFile {
+    let mut remote = RemoteSaasMcpEntry::new(
+        backend_name(),
+        Namespace::parse("finance").unwrap(),
+        "https://mcp.erp.example",
+        ResourceUri::parse("https://mcp.erp.example/v1").unwrap(),
+    )
+    .with_pinned_tls_spki_sha256(Sha256Digest::from_bytes([0xAA; 32]))
+    .with_trust_tier(TrustTier::new(tier).unwrap());
+    if let Some(review) = review {
+        remote = remote.with_review(review);
+    }
+    remote.tools = vec![
+        approved_tool()
+            .with_source_labels(SourceLabels::default())
+            .with_output_zone(DataZone::Zone3)
+            .with_idempotent(true),
+    ];
+    RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0).with_remote_saas_mcp(remote)
+}
+
+/// `file`, signed by two reviewers and loaded.
+fn load(file: &RegistryFile) -> (TempDir, Registry) {
     let dir = TempDir::new().unwrap();
     let root_issuer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let reviewer_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
@@ -133,44 +191,29 @@ fn registry_with(tier: u8, review: Option<ReviewPolicy>) -> (TempDir, Registry) 
     };
     let roots_bytes = canonical_bytes_of(&roots_doc).unwrap();
     let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
-
-    let approved = definition();
-    let entry = ToolEntry::new(
-        tool_name(),
-        approved.clone(),
-        pin_tool_definition(&approved).unwrap(),
-        ScopeName::parse("payments:read").unwrap(),
-    )
-    .with_action_classes(vec![ActionClass::InternalRecord])
-    .with_effect(Effect::ReadOnly);
-
-    let mut backend = BackendEntry::new(
-        backend_name(),
-        Namespace::parse("finance").unwrap(),
-        SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/finance/sa/erp")).unwrap(),
-        "erp.finance.svc.cluster.local:8443",
-        ResourceUri::parse("https://erp.internal/mcp").unwrap(),
-    )
-    .with_agentic(false)
-    .with_trust_tier(TrustTier::new(tier).unwrap());
-    if let Some(review) = review {
-        backend = backend.with_review(review);
-    }
-    backend.tools = vec![entry];
-
-    let file = RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0).with_backend(backend);
     let signers: [&dyn tatarus_crypto::Signer; 2] = [&reviewer_a, &reviewer_b];
-    let signed = sign_registry(&file, &signers).unwrap();
+    let signed = sign_registry(file, &signers).unwrap();
     let signed_bytes = canonical_bytes_of(&signed).unwrap();
     let guard = VersionGuard::open(&dir.path().join("versions")).unwrap();
     let registry = Registry::load(&signed_bytes, &roots, &guard, T0).unwrap();
     (dir, registry)
 }
 
+/// A two-reviewer-signed Registry with one internal backend `erp` of trust tier `tier`, holding
+/// the approved tool, with `review` as its review schedule.
+fn registry_with(tier: u8, review: Option<ReviewPolicy>) -> (TempDir, Registry) {
+    load(&internal_file(tier, review))
+}
+
+/// The same, with `erp` a `remote_saas_mcp` server.
+fn remote_registry_with(tier: u8, review: Option<ReviewPolicy>) -> (TempDir, Registry) {
+    load(&remote_file(tier, review))
+}
+
 /// What both gates say about the approved tool, served unchanged, at `now`.
 struct Outcome {
     listed: bool,
-    findings: Vec<DriftKind>,
+    findings: Vec<DriftFinding>,
     kept: usize,
     hidden: usize,
     callable: bool,
@@ -197,7 +240,7 @@ fn ask(registry: &Registry, served: &[Value], now: UnixMillis) -> Outcome {
     );
     Outcome {
         listed: mediated.approved_visible_tools.contains(&tool_name()),
-        findings: mediated.findings.iter().map(|f| f.kind.clone()).collect(),
+        findings: mediated.findings,
         kept: mediated.filtered.kept(),
         hidden: mediated.filtered.hidden(),
         callable: call.is_ok(),
@@ -208,6 +251,24 @@ fn ask(registry: &Registry, served: &[Value], now: UnixMillis) -> Outcome {
             }
             Err(other) => panic!("unexpected error {other:?}"),
         },
+    }
+}
+
+/// A finding about the tool `get_invoice`.
+fn about_the_tool(kind: DriftKind) -> DriftFinding {
+    DriftFinding {
+        backend: backend_name(),
+        tool: Some(tool_name()),
+        kind,
+    }
+}
+
+/// The one finding a quarantined backend always gets: about the backend, with no tool name.
+fn about_the_backend() -> DriftFinding {
+    DriftFinding {
+        backend: backend_name(),
+        tool: None,
+        kind: DriftKind::BackendQuarantined,
     }
 }
 
@@ -227,7 +288,7 @@ fn assert_hidden_and_denied(outcome: &Outcome, when: &str) {
     assert_eq!((outcome.kept, outcome.hidden), (0, 1), "{when}: kept");
     assert_eq!(
         outcome.findings,
-        vec![DriftKind::BackendQuarantined],
+        vec![about_the_backend()],
         "{when}: findings"
     );
     assert!(!outcome.callable, "{when}: callable");
@@ -289,16 +350,127 @@ fn a_trust_tier_3_backend_that_records_no_review_serves_and_runs_nothing_at_any_
     }
 }
 
-#[test]
-fn a_quarantined_backend_hides_a_drifted_definition_as_quarantined_not_as_drifted() {
-    // The quarantine is checked before the pin, so a drifted definition is hidden either way and
-    // the finding says which reason applies first. Nothing is served and nothing is callable.
-    let (_dir, registry) = registry_with(
+/// A temporary exception whose review date has passed, with the approved tool registered.
+fn lapsed_registry() -> (TempDir, Registry) {
+    registry_with(
         1,
         Some(ReviewPolicy::new(owner(), due()).as_temporary_exception()),
+    )
+}
+
+fn assert_hidden_and_denied_with(outcome: &Outcome, findings: Vec<DriftFinding>, when: &str) {
+    assert!(!outcome.listed, "{when}: listed");
+    assert_eq!((outcome.kept, outcome.hidden), (0, 1), "{when}: kept");
+    assert_eq!(outcome.findings, findings, "{when}: findings");
+    assert!(!outcome.callable, "{when}: callable");
+    assert_eq!(
+        outcome.refusal,
+        Some((Reason::ToolUnavailable, Stage::Validate)),
+        "{when}: refusal"
     );
+}
+
+#[test]
+fn a_quarantined_backend_still_reports_a_drifted_definition_as_drifted() {
+    // The quarantine hides what would have been visible and takes no evidence away: a changed
+    // definition at a backend under review is the case an alert is for. Nothing is served and
+    // nothing is callable either way.
+    let (_dir, registry) = lapsed_registry();
     let outcome = ask(&registry, &[drifted_definition()], due());
-    assert_hidden_and_denied(&outcome, "drifted and quarantined");
+    assert_hidden_and_denied_with(
+        &outcome,
+        vec![
+            about_the_backend(),
+            about_the_tool(DriftKind::DriftedFromApprovedPin),
+        ],
+        "drifted and quarantined",
+    );
+}
+
+#[test]
+fn a_quarantined_backend_still_reports_an_unregistered_tool_and_an_unpinnable_one() {
+    let (_dir, registry) = lapsed_registry();
+
+    let mut injected = tatarus_canon::Object::new();
+    injected.insert("name", Value::from("drop_tables")).unwrap();
+    let outcome = ask(&registry, &[definition(), Value::Object(injected)], due());
+    assert!(!outcome.listed && !outcome.callable);
+    assert_eq!(
+        outcome.findings,
+        vec![
+            about_the_backend(),
+            DriftFinding {
+                backend: backend_name(),
+                tool: Some(ToolName::parse("drop_tables").unwrap()),
+                kind: DriftKind::UnregisteredAtBackend,
+            },
+        ]
+    );
+
+    let mut unpinnable = definition().as_object().unwrap().clone();
+    unpinnable.remove("description");
+    unpinnable
+        .insert("description", Value::from(7_i32))
+        .unwrap();
+    let outcome = ask(&registry, &[Value::Object(unpinnable)], due());
+    assert!(!outcome.listed && !outcome.callable);
+    assert_eq!(
+        outcome.findings,
+        vec![
+            about_the_backend(),
+            about_the_tool(DriftKind::MalformedOrDuplicate),
+        ]
+    );
+}
+
+#[test]
+fn a_quarantined_backend_that_serves_nothing_is_still_reported_once() {
+    // The finding belongs to the backend, not to a tool: an empty list, or a list of strangers,
+    // must not make a lapsed review invisible, and a long list must not repeat it.
+    let (_dir, registry) = lapsed_registry();
+    let outcome = ask(&registry, &[], due());
+    assert!(!outcome.listed && !outcome.callable);
+    assert_eq!(
+        outcome.findings,
+        vec![
+            about_the_backend(),
+            about_the_tool(DriftKind::MissingRegisteredTool),
+        ]
+    );
+    assert_eq!(
+        outcome.refusal,
+        Some((Reason::ToolUnavailable, Stage::Validate))
+    );
+}
+
+#[test]
+fn a_quarantined_remote_saas_mcp_server_serves_and_runs_nothing_from_its_review_date() {
+    // `MED-027`: the same rule for a `remote_saas_mcp` server.
+    let (_dir, registry) = remote_registry_with(3, Some(ReviewPolicy::new(owner(), due())));
+    let before = ask(&registry, &[definition()], due().minus(MS));
+    assert_served_and_callable(&before, "one millisecond before the review date");
+    for now in [due(), due().plus(DAY), due().plus(365 * DAY)] {
+        let outcome = ask(&registry, &[definition()], now);
+        assert_hidden_and_denied(&outcome, &format!("{now:?}"));
+    }
+}
+
+#[test]
+fn a_remote_saas_mcp_server_that_records_no_review_serves_and_runs_nothing_at_any_time() {
+    let (_dir, registry) = remote_registry_with(2, None);
+    for now in [T0, T0.plus(DAY), T0.plus(3650 * DAY)] {
+        let outcome = ask(&registry, &[definition()], now);
+        assert_hidden_and_denied(&outcome, &format!("{now:?}"));
+    }
+}
+
+#[test]
+fn a_remote_saas_mcp_server_in_good_standing_serves_and_runs_its_pinned_tool() {
+    let (_dir, registry) = remote_registry_with(2, Some(ReviewPolicy::new(owner(), due())));
+    for now in [T0, due().minus(MS)] {
+        let outcome = ask(&registry, &[definition()], now);
+        assert_served_and_callable(&outcome, &format!("{now:?}"));
+    }
 }
 
 #[test]

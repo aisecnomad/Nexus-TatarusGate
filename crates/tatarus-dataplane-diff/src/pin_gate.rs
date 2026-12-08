@@ -31,8 +31,10 @@ pub enum DriftKind {
     MalformedOrDuplicate,
     /// Registered tool was omitted from the server's `tools/list` response.
     MissingRegisteredTool,
-    /// The backend's review schedule has quarantined it (`MED-026`, `MED-027`), so this tool
-    /// is hidden and denied whatever its definition says.
+    /// The backend's review schedule has quarantined it (`MED-026`, `MED-027`): every tool it
+    /// serves is hidden and denied whatever its definition says. One finding per list, with no
+    /// tool name; a drifted, unregistered or malformed definition at the same backend is
+    /// reported separately, as it would be at any other backend.
     BackendQuarantined,
 }
 
@@ -87,8 +89,11 @@ pub enum PinGateError {
 /// served to the caller.
 ///
 /// A backend that the review schedule has quarantined at `now` (`MED-026`, `MED-027`) serves
-/// nothing: every tool it offered is recorded as [`DriftKind::BackendQuarantined`] and the
-/// filtered list is empty, however well the definitions match their pins.
+/// nothing, however well the definitions match their pins: the filtered list is empty and one
+/// [`DriftKind::BackendQuarantined`] finding without a tool name is recorded, even when the
+/// server's list is empty. A definition that has drifted, is not registered or cannot be pinned
+/// is still recorded as such, because a change at a backend under review is the case an alert is
+/// for.
 ///
 /// # Errors
 /// Returns [`PinGateError::InvalidToolsList`] if `served_result` is not an object with a `tools` array.
@@ -108,21 +113,25 @@ pub fn mediate_tools_list(
     };
 
     let list_verdict = registry.check_tools_list_at(backend, raw_tools, now);
-    let quarantined = list_verdict.quarantined();
     let mut approved_visible = BTreeSet::new();
     let mut findings = Vec::new();
 
+    if list_verdict.quarantined() {
+        findings.push(DriftFinding {
+            backend: backend.clone(),
+            tool: None,
+            kind: DriftKind::BackendQuarantined,
+        });
+    }
+
     for entry in list_verdict.served() {
         match entry.verdict {
-            ToolVerdict::Visible if quarantined => {
-                // Not reachable while `check_tools_list_at` hides every tool of a quarantined
-                // backend. If that ever changed, the gate still serves nothing.
-                findings.push(DriftFinding {
-                    backend: backend.clone(),
-                    tool: entry.name.clone(),
-                    kind: DriftKind::BackendQuarantined,
-                });
-            }
+            // A definition that matches its pin at a quarantined backend: hidden, and the
+            // finding for the backend is recorded above.
+            ToolVerdict::HiddenQuarantined => {}
+            // Not reachable while `check_tools_list_at` answers `HiddenQuarantined` for every
+            // such definition. If that ever changed, a quarantined backend still serves nothing.
+            ToolVerdict::Visible if list_verdict.quarantined() => {}
             ToolVerdict::Visible => {
                 if let Some(name) = &entry.name {
                     let invalid_modern_header_binding = era == Era::Modern
@@ -160,11 +169,7 @@ pub fn mediate_tools_list(
                 findings.push(DriftFinding {
                     backend: backend.clone(),
                     tool: entry.name.clone(),
-                    kind: if quarantined {
-                        DriftKind::BackendQuarantined
-                    } else {
-                        DriftKind::UnregisteredAtBackend
-                    },
+                    kind: DriftKind::UnregisteredAtBackend,
                 });
             }
             ToolVerdict::HiddenInvalid(_) => {
@@ -222,6 +227,12 @@ pub fn mediate_tool_call<'a>(
             .with_trace(trace_id.clone()),
     };
 
+    // The review decides first: a quarantined backend runs nothing, whatever the live
+    // definitions say (`MED-026`, `MED-027`).
+    if registry.backend_quarantined_at(backend, now) {
+        return Err(deny());
+    }
+
     let Some(registered) = registry.tool(backend, tool) else {
         return Err(deny());
     };
@@ -237,9 +248,6 @@ pub fn mediate_tool_call<'a>(
     }
 
     let verdict = registry.check_tools_list_at(backend, live_served_tools, now);
-    if verdict.quarantined() {
-        return Err(deny());
-    }
     let is_live_and_unmodified = verdict
         .served()
         .iter()

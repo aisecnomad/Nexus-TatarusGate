@@ -40,6 +40,12 @@ pub enum ToolVerdict {
     HiddenUnregistered,
     /// The definition cannot be judged. See [`InvalidReason`].
     HiddenInvalid(InvalidReason),
+    /// The name is registered and the pin of the definition equals the registered pin, but the
+    /// review schedule of the backend has quarantined it (`MED-026`, `MED-027`): the reviewers'
+    /// approval no longer stands, so none of its tools may be shown or called. A definition that
+    /// would have been judged otherwise keeps that verdict, so a change at a quarantined backend
+    /// is still reported as a change.
+    HiddenQuarantined,
 }
 
 impl ToolVerdict {
@@ -107,8 +113,9 @@ impl ToolsListVerdict {
 
     /// Whether the backend's review schedule had quarantined it at the time of the check
     /// (`MED-026`, `MED-027`). No definition of a quarantined backend is visible, whatever
-    /// its pin: the verdicts say [`ToolVerdict::HiddenUnregistered`] for a name that would
-    /// otherwise have been judged, so a caller that wants to tell the two apart asks here.
+    /// its pin: one that matches its pin says [`ToolVerdict::HiddenQuarantined`], and every
+    /// other definition keeps the verdict it would have had, so a drifted, unregistered or
+    /// unpinnable definition is still reported as such.
     #[must_use]
     pub const fn quarantined(&self) -> bool {
         self.quarantined
@@ -122,6 +129,22 @@ fn served_name(definition: &Value) -> Option<ToolName> {
 }
 
 impl Registry {
+    /// Whether the review schedule of `backend` has quarantined it at `now` (`MED-026`,
+    /// `MED-027`): a temporary exception or a trust tier 3 entry whose review date has passed,
+    /// or one that records no review at all. `backend` is an internal `BackendEntry` or a
+    /// `remote_saas_mcp` server. A backend the Registry does not know is not quarantined; it
+    /// has no registered tools, so nothing it serves is visible anyway.
+    ///
+    /// The gradual expiry of an ordinary entry (`MED-023`, `MED-024`) is not a quarantine.
+    #[must_use]
+    pub fn backend_quarantined_at(&self, backend: &BackendName, now: UnixMillis) -> bool {
+        self.backend_by_name(backend)
+            .is_some_and(|entry| entry.review_status(now).tools_hidden())
+            || self
+                .remote_saas_mcp_by_name(backend)
+                .is_some_and(|entry| entry.review_status(now).tools_hidden())
+    }
+
     /// Checks the definitions that `backend` served in one `tools/list` answer at `now`.
     ///
     /// `backend` is an internal `BackendEntry` or a `remote_saas_mcp` server. Each served
@@ -130,18 +153,20 @@ impl Registry {
     /// 1. No usable name: [`InvalidReason::NoUsableName`].
     /// 2. Its name is on the list more than once: [`InvalidReason::DuplicateName`], for every
     ///    occurrence.
-    /// 3. The review schedule of the backend has quarantined it at `now` (`MED-026`,
-    ///    `MED-027`, `AG-AUD-007`, `AG-AUD-008`: a temporary exception or a trust tier 3
-    ///    entry whose review date has passed, or one that records no review at all), or the
-    ///    name is not registered at `backend`: [`ToolVerdict::HiddenUnregistered`].
-    ///    [`ToolsListVerdict::quarantined`] tells the two apart.
+    /// 3. The name is not registered at `backend`: [`ToolVerdict::HiddenUnregistered`].
     /// 4. It cannot be pinned: [`InvalidReason::NotPinnable`].
     /// 5. Its pin differs from the registered pin: [`ToolVerdict::HiddenDrifted`].
-    /// 6. Otherwise [`ToolVerdict::Visible`].
+    /// 6. Its pin equals the registered pin: [`ToolVerdict::Visible`], unless the review
+    ///    schedule of the backend has quarantined it at `now` (see
+    ///    [`Registry::backend_quarantined_at`]; `MED-026`, `MED-027`, `AG-AUD-007`,
+    ///    `AG-AUD-008`), in which case [`ToolVerdict::HiddenQuarantined`].
     ///
-    /// A backend the Registry does not know has no registered tools, so nothing it serves is
-    /// visible. The caller bounds the list: the size of a response is limited where it is
-    /// read, and the work here is one pin per definition.
+    /// A quarantine hides a definition that would have been visible and changes no other
+    /// verdict, so a drifted definition at a quarantined backend is still reported as drifted;
+    /// [`ToolsListVerdict::quarantined`] says the backend as a whole is quarantined. A backend
+    /// the Registry does not know has no registered tools, so nothing it serves is visible.
+    /// The caller bounds the list: the size of a response is limited where it is read, and the
+    /// work here is one pin per definition.
     ///
     /// The check never fails open. A definition that could not be examined is hidden, and a
     /// caller that cannot match a position to a verdict must hide the definition. There is
@@ -154,12 +179,7 @@ impl Registry {
         served: &[Value],
         now: UnixMillis,
     ) -> ToolsListVerdict {
-        let quarantined = self
-            .backend_by_name(backend)
-            .is_some_and(|entry| entry.review_status(now).tools_hidden())
-            || self
-                .remote_saas_mcp_by_name(backend)
-                .is_some_and(|entry| entry.review_status(now).tools_hidden());
+        let quarantined = self.backend_quarantined_at(backend, now);
         self.check_tools_list_inner(backend, served, quarantined)
     }
 
@@ -185,12 +205,14 @@ impl Registry {
                     Some(name) if occurrences.get(name).copied().unwrap_or(0) > 1 => {
                         ToolVerdict::HiddenInvalid(InvalidReason::DuplicateName)
                     }
-                    Some(_) if quarantined => ToolVerdict::HiddenUnregistered,
                     Some(name) => match self.tool(backend, name) {
                         None => ToolVerdict::HiddenUnregistered,
                         Some(registered) => match pin_tool_definition(definition) {
                             Err(error) => {
                                 ToolVerdict::HiddenInvalid(InvalidReason::NotPinnable(error))
+                            }
+                            Ok(pin) if pin == registered.pin && quarantined => {
+                                ToolVerdict::HiddenQuarantined
                             }
                             Ok(pin) if pin == registered.pin => ToolVerdict::Visible,
                             Ok(_) => ToolVerdict::HiddenDrifted,
