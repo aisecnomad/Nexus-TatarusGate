@@ -16,14 +16,15 @@ use support::{
     Phase1World, T0, catalog_with_self_grant, cnf_for, edge_peer, name, pod, scopes, service_root,
     spiffe, tls_peer,
 };
-use tatarus_core::{OperationId, Subject, UnixMillis};
+use tatarus_core::{OperationId, Subject, ToolName, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_registry::StateIsolation;
-use tatarus_token::MAX_TARGETS;
+use tatarus_token::{MAX_PINNED_KEYS, MAX_TARGETS};
 use tatarus_token_service::{
-    Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry, MintError, RenewalRequest,
-    ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest, TokenService,
+    CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry, MintError,
+    RenewalRequest, ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest,
+    SUPERSEDED_KEY_GRACE, TokenService,
 };
 
 fn thumbprint(peer: &PeerIdentity) -> Confirmation {
@@ -537,4 +538,190 @@ fn an_entry_agent_reaching_too_many_targets_is_refused_by_name() {
         &["ledger:read"],
     );
     support::mint_root(&mut svc, &world, within, &rev, T0).unwrap();
+}
+
+/// `CC-SWARM-011`: a token names a backend, not a tool, so while one tool of a backend is
+/// revoked a request that names no tool is refused. Naming another tool, or another backend,
+/// still succeeds.
+#[test]
+fn a_revoked_tool_is_not_reached_by_naming_no_tool() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let tool = |text: &str| ToolName::parse(text).unwrap();
+    let mut rev = RevocationSet::new();
+    rev.insert(RevocationSelector::Tool {
+        backend: name("ledger-mcp"),
+        tool: tool("export_ledger"),
+    });
+    let ledger_root = |pod_number: u32, target_tool: Option<ToolName>| RootMintRequest {
+        target_tool,
+        ..service_root(
+            &world,
+            "sub-specialist",
+            &pod(pod_number),
+            cnf_for(b"tool-root"),
+            "ledger-mcp",
+            &["ledger:read"],
+        )
+    };
+    let refused = MintError::Revoked {
+        kind: "tool",
+        advisory: false,
+    };
+
+    let named = ledger_root(60, Some(tool("export_ledger")));
+    assert_eq!(
+        support::mint_root(&mut svc, &world, named, &rev, T0).unwrap_err(),
+        refused
+    );
+    let unnamed = ledger_root(60, None);
+    assert_eq!(
+        support::mint_root(&mut svc, &world, unnamed, &rev, T0).unwrap_err(),
+        refused
+    );
+
+    let other_tool = ledger_root(60, Some(tool("read_balance")));
+    support::mint_root(&mut svc, &world, other_tool, &rev, T0).unwrap();
+    let other_backend = service_root(
+        &world,
+        "specialist-agent",
+        &pod(61),
+        cnf_for(b"pod-61"),
+        "payments-mcp",
+        &["payments:refund"],
+    );
+    support::mint_root(&mut svc, &world, other_backend, &rev, T0).unwrap();
+}
+
+/// `CC-SWARM-012`: a superseded working key verifies only until the tokens it signed have
+/// expired, and can be retired at once when it is suspect.
+#[test]
+fn a_superseded_working_key_is_retired() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+    let root = |svc: &mut TokenService, pod_number: u32, now| {
+        let request = service_root(
+            &world,
+            "sub-specialist",
+            &pod(pod_number),
+            cnf_for(b"key-root"),
+            "ledger-mcp",
+            &["ledger:read"],
+        );
+        support::mint_root(svc, &world, request, &rev, now).unwrap()
+    };
+    let renew_at = |svc: &mut TokenService, token: &str, now| {
+        svc.renew(
+            renewal(token, "ledger-mcp", &edge_peer(&world)),
+            &world.roots,
+            &rev,
+            now,
+        )
+    };
+    let rotated_at = T0.plus(Duration::from_secs(1));
+
+    // In its grace, a superseded key still verifies the tokens it signed.
+    let in_flight = root(&mut svc, 70, T0);
+    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, rotated_at)
+        .unwrap();
+    assert_eq!(svc.published_working_certificates().len(), 2);
+    renew_at(&mut svc, &in_flight.compact_jws, rotated_at).unwrap();
+
+    // Retired, it verifies nothing.
+    let suspect = root(&mut svc, 71, rotated_at);
+    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, rotated_at)
+        .unwrap();
+    svc.retire_superseded_working_keys();
+    assert_eq!(
+        svc.published_working_certificates(),
+        std::slice::from_ref(svc.active_working_certificate())
+    );
+    assert!(matches!(
+        renew_at(&mut svc, &suspect.compact_jws, rotated_at),
+        Err(MintError::InvalidSubjectToken(_))
+    ));
+
+    // Left alone, a superseded certificate stops being published when its grace ends.
+    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, rotated_at)
+        .unwrap();
+    assert_eq!(svc.published_working_certificates().len(), 2);
+    svc.prune_working_certificates(rotated_at.plus(SUPERSEDED_KEY_GRACE));
+    assert_eq!(svc.published_working_certificates().len(), 1);
+}
+
+/// `CC-SWARM-012`: rotating faster than superseded keys retire is refused at the rotation.
+/// Verification is never handed more keys than it pins, so it keeps working.
+#[test]
+fn rapid_rotation_is_refused_before_it_stops_verification() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+    let mut rotations = 0_usize;
+    while svc
+        .rotate_working_key(SignatureAlgorithm::Es256, &world.km, T0)
+        .is_ok()
+    {
+        rotations = rotations.checked_add(1).unwrap();
+        assert!(rotations < 1_000, "rotation is never refused");
+    }
+    assert_eq!(svc.published_working_certificates().len(), MAX_PINNED_KEYS);
+
+    let request = service_root(
+        &world,
+        "sub-specialist",
+        &pod(72),
+        cnf_for(b"pod-72"),
+        "ledger-mcp",
+        &["ledger:read"],
+    );
+    let root = support::mint_root(&mut svc, &world, request, &rev, T0).unwrap();
+    svc.renew(
+        renewal(&root.compact_jws, "ledger-mcp", &edge_peer(&world)),
+        &world.roots,
+        &rev,
+        T0.plus(Duration::from_secs(1)),
+    )
+    .unwrap();
+
+    // Once the grace has passed, rotation is possible again.
+    svc.rotate_working_key(
+        SignatureAlgorithm::Es256,
+        &world.km,
+        T0.plus(SUPERSEDED_KEY_GRACE),
+    )
+    .unwrap();
+    assert_eq!(svc.published_working_certificates().len(), 2);
+}
+
+/// `CC-SWARM-029`: an entry that declares a namespace other than its workload identity's is not
+/// admitted, so a tenant revocation cannot miss a workload through a mislabelled entry.
+#[test]
+fn an_entry_declaring_another_namespace_is_not_admitted() {
+    let world = Phase1World::new();
+    let billing = tatarus_core::Namespace::parse("billing").unwrap();
+
+    let mut mislabelled_backend = world.default_catalog_doc();
+    let backend = mislabelled_backend
+        .backends
+        .iter_mut()
+        .find(|entry| entry.name == name("payments-mcp"))
+        .unwrap();
+    backend.namespace = billing.clone();
+    assert!(matches!(
+        world.try_load_catalog(&mislabelled_backend),
+        Err(CatalogError::NamespaceMismatch(entry)) if entry == name("payments-mcp")
+    ));
+
+    let mut mislabelled_agent = world.default_catalog_doc();
+    let agent = mislabelled_agent
+        .agents
+        .iter_mut()
+        .find(|entry| entry.name == name("specialist-agent"))
+        .unwrap();
+    agent.namespace = billing;
+    assert!(matches!(
+        world.try_load_catalog(&mislabelled_agent),
+        Err(CatalogError::NamespaceMismatch(entry)) if entry == name("specialist-agent")
+    ));
 }

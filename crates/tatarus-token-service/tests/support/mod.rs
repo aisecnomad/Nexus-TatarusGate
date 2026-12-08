@@ -280,6 +280,17 @@ impl Phase1World {
         (bytes, loaded)
     }
 
+    /// Signs `doc` with both reviewers, or says why it is not admitted.
+    pub(crate) fn try_load_catalog(
+        &self,
+        doc: &MinimalEntryCatalogDoc,
+    ) -> Result<SignedEntryCatalog, tatarus_token_service::CatalogError> {
+        let signers: [&dyn tatarus_crypto::Signer; 2] =
+            [&self.reviewer_a_key, &self.reviewer_b_key];
+        let bytes = sign_minimal_entry_catalog(doc, &self.roots, &signers, 2, T0)?;
+        SignedEntryCatalog::load_from_bytes(&bytes, &self.roots, 2, T0)
+    }
+
     pub(crate) fn new_service(&self) -> TokenService {
         let (_, catalog) = self.sign_and_load_catalog(&self.default_catalog_doc());
         TokenService::new(

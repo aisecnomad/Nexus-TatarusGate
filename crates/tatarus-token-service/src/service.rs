@@ -43,14 +43,14 @@ use tatarus_registry::StateIsolation;
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, Limit,
-    Lineage, MAX_TARGETS, MintEntry, MintError as CoreMintError, MintInputs, MintPorts,
-    Reservation, Scope, Snapshot, Spend, Standing, Stored, Target as CoreTarget, Total, TotalKey,
-    TotalsRead, TreeError, TreeRecord, TreeSpec, Unavailable, Version, WorkingKey,
-    mint as core_mint, sign as core_sign,
+    Lineage, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TARGETS, MintEntry, MintError as CoreMintError,
+    MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend, Standing, Stored,
+    Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError, TreeRecord, TreeSpec,
+    Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
 };
 use tatarus_trust::{
-    CertificateError, CertificateRequest, KeyCertificate, TrustRoots, WorkingKeyClass,
-    issue_key_certificate, verify_key_certificate,
+    CertificateError, CertificateRequest, TrustRoots, WorkingKeyClass, issue_key_certificate,
+    verify_key_certificate,
 };
 use tatarus_wal::statement::{MintKind, MintRecord, Scopes};
 
@@ -58,6 +58,14 @@ use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
 use crate::entry_file::{MinimalAgentEntry, SignedEntryCatalog};
 
 const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
+
+/// How long a superseded working key's certificate stays published: the longest life of a token
+/// it signed, and the clock skew verifiers allow.
+pub const SUPERSEDED_KEY_GRACE: Duration = Duration::from_secs(
+    TOKEN_MAX_TTL
+        .as_secs()
+        .saturating_add(MAX_CLOCK_SKEW.as_secs()),
+);
 
 /// The revocation selectors checked at mint and renewal (`REV-012..023`), and the authenticated
 /// IdP session cutoff (`RMP-033`, `V23`).
@@ -248,11 +256,19 @@ impl RevocationSet {
                 advisory: false,
             });
         }
-        if let Some(tool) = q.target_tool
-            && self
+        // A token names its backend and scope, not a tool, so one minted without a tool is good
+        // for every tool of the backend. While any tool of the backend is revoked, a request
+        // that names no tool is refused with the revoked one (`REV-019`).
+        let tool_revoked = match q.target_tool {
+            Some(tool) => self
                 .tools
-                .contains(&(q.target_backend.clone(), tool.clone()))
-        {
+                .contains(&(q.target_backend.clone(), tool.clone())),
+            None => self
+                .tools
+                .iter()
+                .any(|(backend, _)| backend == q.target_backend),
+        };
+        if tool_revoked {
             return Err(MintError::Revoked {
                 kind: "tool",
                 advisory: false,
@@ -722,7 +738,10 @@ pub struct TokenService {
     issuer_uri: ResourceUri,
     working_key: SigningKey,
     working_cert: Envelope,
+    /// Certificates verifiers accept: the superseded ones still in their grace, then the active.
     published_certs: Vec<Envelope>,
+    /// When each superseded certificate in `published_certs` stops being published, in order.
+    superseded_until: Vec<UnixMillis>,
     catalog: SignedEntryCatalog,
     store: TransactionalStore,
     pod_isolation: BTreeMap<(SpiffeId, PodUid), PodBindingState>,
@@ -773,6 +792,7 @@ impl TokenService {
             issuer_uri,
             working_key,
             published_certs: vec![working_cert.clone()],
+            superseded_until: Vec::new(),
             working_cert,
             catalog,
             store: TransactionalStore::default(),
@@ -780,11 +800,17 @@ impl TokenService {
         })
     }
 
-    /// Rotates the active ES256 `TokenSigning` working key via `key_manager`, retaining non-expired
-    /// previous certificates in `published_working_certificates` so in-flight 60s tokens continue to verify.
+    /// Rotates the active ES256 `TokenSigning` working key via `key_manager`.
+    ///
+    /// The superseded certificate stays published for [`SUPERSEDED_KEY_GRACE`], long enough for
+    /// the tokens it signed to expire, and no longer: a rotation is also how a suspect key is
+    /// replaced, and a key that verifies for the rest of its certificate's lifetime has not been
+    /// replaced. [`TokenService::retire_superseded_working_keys`] ends the grace at once.
     ///
     /// # Errors
-    /// Returns [`MintError`] if `alg != Es256`, key generation, or Key-Manager certification fails.
+    /// Returns [`MintError`] if `alg != Es256`, if key generation or Key-Manager certification
+    /// fails, or if verifiers would be handed more certificates than they pin
+    /// ([`MAX_PINNED_KEYS`]). A refused rotation changes nothing.
     pub fn rotate_working_key(
         &mut self,
         alg: SignatureAlgorithm,
@@ -794,6 +820,12 @@ impl TokenService {
         if alg != SignatureAlgorithm::Es256 {
             return Err(MintError::KeyManagement(
                 "tatarus-token pins ES256 for WorkingKeyClass::TokenSigning".to_owned(),
+            ));
+        }
+        self.prune_working_certificates(now);
+        if self.published_certs.len() >= MAX_PINNED_KEYS {
+            return Err(MintError::KeyManagement(
+                "too many superseded working keys are still in their grace".to_owned(),
             ));
         }
         let next_key =
@@ -815,12 +847,32 @@ impl TokenService {
         .map_err(|e| MintError::KeyManagement(e.to_string()))?;
         self.working_key = next_key;
         self.working_cert = next_cert.clone();
-        self.published_certs.retain(|env| {
-            serde_json::from_slice::<KeyCertificate>(&env.payload)
-                .is_ok_and(|kc| kc.not_after > now)
-        });
+        self.superseded_until.push(now.plus(SUPERSEDED_KEY_GRACE));
         self.published_certs.push(next_cert.clone());
         Ok(next_cert)
+    }
+
+    /// Stops publishing superseded certificates whose grace has ended at `now`. Every exchange
+    /// and renewal does this first, so a superseded key verifies nothing here after its grace.
+    pub fn prune_working_certificates(&mut self, now: UnixMillis) {
+        let ended = self
+            .superseded_until
+            .iter()
+            .take_while(|until| **until <= now)
+            .count();
+        self.superseded_until.drain(..ended);
+        self.published_certs.drain(..ended);
+    }
+
+    /// Stops publishing every superseded certificate at once, leaving only the active one.
+    ///
+    /// For a working key that is known or suspected to have leaked: rotate, then call this.
+    /// Tokens the superseded keys signed stop verifying immediately; their holders exchange or
+    /// renew again.
+    pub fn retire_superseded_working_keys(&mut self) {
+        let superseded = self.superseded_until.len();
+        self.superseded_until.clear();
+        self.published_certs.drain(..superseded);
     }
 
     /// Returns the currently active `WorkingKeyClass::TokenSigning` certificate envelope.
@@ -829,7 +881,8 @@ impl TokenService {
         &self.working_cert
     }
 
-    /// Returns all published active working-key certificate envelopes for verifiers.
+    /// Returns the working-key certificates verifiers accept: superseded ones still in their
+    /// grace as of the last [`TokenService::prune_working_certificates`], then the active one.
     #[must_use]
     pub fn published_working_certificates(&self) -> &[Envelope] {
         &self.published_certs
@@ -1313,6 +1366,7 @@ impl TokenService {
                 "requested_scopes must be non-empty",
             ));
         }
+        self.prune_working_certificates(now);
         let requested_scope = scope_from_set(&req.requested_scopes)?;
 
         let verified_parent = verify_token_cryptography_and_profile(
@@ -1631,6 +1685,7 @@ impl TokenService {
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
+        self.prune_working_certificates(now);
         let verified = verify_token_cryptography_and_profile(
             Some(&req.current_token),
             &self.issuer_uri,
