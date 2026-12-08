@@ -861,7 +861,7 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
     let rebind_ip = [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))];
     assert!(matches!(
         gw.validate_redirect_target_with_ips(
-            &origin,
+            &request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips),
             "https://api.public-tool.example",
             &rebind_ip,
             false
@@ -870,7 +870,7 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
     ));
     assert_eq!(
         gw.validate_redirect_target_with_ips(
-            &origin,
+            &request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips),
             "https://api.public-tool.example",
             &ips,
             false
@@ -1627,10 +1627,20 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
     .unwrap();
     let first: IpAddr = "93.184.216.34".parse().unwrap();
     let fresh: Vec<IpAddr> = vec!["93.184.216.35".parse().unwrap()];
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/redirect-agent");
+    let tree = txn("del-00000000-0000-4000-8000-000000000300");
+    let first_lookup = vec![first];
+    let original = request(
+        &workload,
+        &tree,
+        EgressTrafficKind::ToolCall,
+        &saas,
+        &first_lookup,
+    );
 
     let permit = gw
         .validate_redirect_target_with_ips(
-            &saas,
+            &original,
             "https://API.saas-dial.example:8443",
             &fresh,
             true,
@@ -1657,7 +1667,7 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
     for bad in [&[][..], rebound.as_slice(), mixed.as_slice()] {
         assert_eq!(
             gw.validate_redirect_target_with_ips(
-                &saas,
+                &original,
                 "https://api.saas-dial.example:8443",
                 bad,
                 true
@@ -1669,16 +1679,28 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
         );
     }
     assert_eq!(
-        gw.validate_redirect_target_with_ips(&saas, "https://api.saas-dial.example", &fresh, true),
+        gw.validate_redirect_target_with_ips(
+            &original,
+            "https://api.saas-dial.example",
+            &fresh,
+            true
+        ),
         Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
 
     // An internal-backend redirect binds the supplied addresses unchecked, as
     // `prepare_outbound` does.
     let private: Vec<IpAddr> = vec!["10.20.30.40".parse().unwrap()];
+    let original_internal = request(
+        &workload,
+        &tree,
+        EgressTrafficKind::ToolCall,
+        &internal,
+        &private,
+    );
     let permit = gw
         .validate_redirect_target_with_ips(
-            &internal,
+            &original_internal,
             "https://ledger.corp.example",
             &private,
             false,
@@ -1686,6 +1708,88 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
         .unwrap();
     assert_eq!(permit.vetted_ips(), private.as_slice());
     assert_eq!(permit.check_dial(SocketAddr::new(private[0], 443)), Ok(()));
+
+    // The redirect is a new hop: an untrusted-tier gateway gives no permit to
+    // an internal backend, even for a redirect.
+    let mut untrusted = EgressGateway::new(EgressPool::UntrustedTier);
+    untrusted
+        .register_route(EgressRoutePolicy {
+            origin: internal.clone(),
+            class: DestinationClass::InternalBackend,
+            kind: EgressTrafficKind::ToolCall,
+            partner_id: None,
+        })
+        .unwrap();
+    let rebound: Vec<IpAddr> = vec!["169.254.169.254".parse().unwrap()];
+    assert_eq!(
+        untrusted.validate_redirect_target_with_ips(
+            &original_internal,
+            "https://ledger.corp.example",
+            &rebound,
+            false,
+        ),
+        Err(EgressDenyReason::UntrustedPoolInternalBackendForbidden)
+    );
+
+    // A model route needs an agentic caller on the redirect hop too.
+    let model = PinnedOrigin::parse("https://api.models.example").unwrap();
+    gw.register_route(EgressRoutePolicy {
+        origin: model.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        kind: EgressTrafficKind::ModelRoute,
+        partner_id: None,
+    })
+    .unwrap();
+    let to_model = request(
+        &workload,
+        &tree,
+        EgressTrafficKind::ToolCall,
+        &model,
+        &fresh,
+    );
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&to_model, "https://api.models.example", &fresh, true),
+        Err(EgressDenyReason::ServerNotRegisteredAsAgentic)
+    );
+
+    // A tree or workload killed between the hops gets no permit.
+    gw.kill_tree(&tree);
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &original,
+            "https://api.saas-dial.example:8443",
+            &fresh,
+            true
+        ),
+        Err(EgressDenyReason::TreeKilled)
+    );
+    let other_tree = txn("del-00000000-0000-4000-8000-000000000301");
+    let on_other_tree = request(
+        &workload,
+        &other_tree,
+        EgressTrafficKind::ToolCall,
+        &saas,
+        &first_lookup,
+    );
+    assert!(
+        gw.validate_redirect_target_with_ips(
+            &on_other_tree,
+            "https://api.saas-dial.example:8443",
+            &fresh,
+            true
+        )
+        .is_ok()
+    );
+    gw.kill_workload(&workload);
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &on_other_tree,
+            "https://api.saas-dial.example:8443",
+            &fresh,
+            true
+        ),
+        Err(EgressDenyReason::WorkloadKilled)
+    );
 }
 
 /// `CCA-016`, `F104-2`: `register_route` returns its refusal to the caller.

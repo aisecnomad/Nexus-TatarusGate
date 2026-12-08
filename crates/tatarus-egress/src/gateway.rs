@@ -323,10 +323,12 @@ pub enum EgressDialError {
 /// The addresses a transport may connect to for one approved hop to a pinned
 /// origin (`SUP-056`, SSRF defense).
 ///
-/// Only [`EgressGateway`] builds one: [`EgressGateway::prepare_outbound`] puts
-/// one in every [`ApprovedEgressRequest`], and
+/// Only [`EgressGateway`] builds one, and only after the hop has passed the
+/// kill, allowlist, pool and agentic checks:
+/// [`EgressGateway::prepare_outbound`] puts one in every
+/// [`ApprovedEgressRequest`], and
 /// [`EgressGateway::validate_redirect_target_with_ips`] returns one for a
-/// redirect hop. The addresses are the ones the gateway was shown, in the
+/// redirect hop of an approved request. The addresses are the ones the gateway was shown, in the
 /// order it was shown them:
 ///
 /// - On an external route (`ExternalRemoteSaas`, `ExternalPartner`) they are
@@ -699,10 +701,12 @@ impl EgressGateway {
     /// Redirects may only reuse the original allowlisted origin. A different
     /// origin requires a new request through the complete egress policy.
     ///
-    /// This vets no addresses. A transport that follows the redirect after this
-    /// check dials only the original approval's
-    /// [`ApprovedEgressRequest::vetted_ips`]. One that resolves the host again
-    /// uses [`validate_redirect_target_with_ips`](Self::validate_redirect_target_with_ips)
+    /// This checks the origin only: it vets no addresses and runs no kill,
+    /// pool or agentic check. A transport that follows the redirect after it
+    /// dials only the original approval's
+    /// [`ApprovedEgressRequest::vetted_ips`]. One that resolves the host again,
+    /// or that must see a kill issued since the first hop, uses
+    /// [`validate_redirect_target_with_ips`](Self::validate_redirect_target_with_ips)
     /// instead.
     ///
     /// # Errors
@@ -726,35 +730,90 @@ impl EgressGateway {
         Ok(())
     }
 
-    /// Evaluates an HTTP redirect target against the original pinned origin and
-    /// re-validates the redirect target's freshly resolved IP addresses against
-    /// DNS-rebinding / SSRF when the route is external (`SUP-056`, `OPS-030`).
+    /// Evaluates an HTTP redirect of `original`, the request the first hop
+    /// was approved for, and re-validates the redirect target's freshly
+    /// resolved IP addresses against DNS-rebinding / SSRF when the route is
+    /// external (`SUP-056`, `OPS-030`).
     ///
-    /// The same rule as [`prepare_outbound`](Self::prepare_outbound) applies:
+    /// The redirect is a new hop. It must stay on `original`'s pinned origin,
+    /// and steps 1 to 5 of [`prepare_outbound`](Self::prepare_outbound) run
+    /// again on `original` as the gateway stands now: workload and tree kills,
+    /// the allowlist, the pool and the agentic registration. A tree killed
+    /// between the hops gets no permit. Then the same address rule applies:
     /// the returned [`DialPermit`] holds the addresses that passed, and the
     /// transport MUST dial only those for the redirect hop.
     ///
     /// # Errors
-    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin mismatch
-    /// and [`EgressDenyReason::SsrfBlocked`] if an external route resolves to a
+    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin
+    /// mismatch, the refusal of the first of steps 1 to 5 that fails, and
+    /// [`EgressDenyReason::SsrfBlocked`] if an external route resolves to a
     /// non-globally-routable IP set.
     pub fn validate_redirect_target_with_ips(
         &self,
-        original_origin: &PinnedOrigin,
+        original: &EgressRequest<'_>,
         redirect_raw_origin: &str,
         resolved_ips: &[IpAddr],
         credential_was_injected: bool,
     ) -> Result<DialPermit, EgressDenyReason> {
         self.validate_redirect_target(
-            original_origin,
+            original.destination,
             redirect_raw_origin,
             credential_was_injected,
         )?;
-        let Some(route) = self.routes.get(original_origin) else {
-            return Err(EgressDenyReason::CrossOriginRedirectForbidden);
-        };
-        DialPermit::vet(original_origin, route.class, resolved_ips)
+        let route = self.admit_hop(original).map_err(|(_, detail)| detail)?;
+        DialPermit::vet(original.destination, route.class, resolved_ips)
             .map_err(EgressDenyReason::SsrfBlocked)
+    }
+
+    /// Steps 1 to 5 of [`Self::prepare_outbound`] for one hop of `req`, as the
+    /// gateway's state stands now. Every hop runs them, a redirect hop included
+    /// ([`Self::validate_redirect_target_with_ips`]), so a kill or a change of
+    /// registration between hops applies to the next one.
+    fn admit_hop(
+        &self,
+        req: &EgressRequest<'_>,
+    ) -> Result<&EgressRoutePolicy, (Reason, EgressDenyReason)> {
+        // 1. Workload kill blocks at egress immediately, even with no token (`REV-032`).
+        if self.killed_workloads.contains(req.workload.as_str()) {
+            return Err((Reason::Revoked, EgressDenyReason::WorkloadKilled));
+        }
+
+        // 2. Tree kill stops brokered credential use immediately (`IDN-140`).
+        if self.killed_trees.contains(req.txn.as_str()) {
+            return Err((Reason::Revoked, EgressDenyReason::TreeKilled));
+        }
+
+        // 3. Default-deny destination allowlist (`REL-074`).
+        let Some(route) = self.routes.get(req.destination) else {
+            return Err((
+                Reason::PolicyDenied,
+                EgressDenyReason::DestinationNotAllowlisted,
+            ));
+        };
+
+        // 4. Untrusted-tier pool cannot reach an internal backend (`DEP-035`). The
+        //    pool is the gateway's own, fixed at construction; the request has none.
+        if self.pool == EgressPool::UntrustedTier
+            && route.class == DestinationClass::InternalBackend
+        {
+            return Err((
+                Reason::PolicyDenied,
+                EgressDenyReason::UntrustedPoolInternalBackendForbidden,
+            ));
+        }
+
+        // 5. Model and agent routes require a server registered as agentic (`DEL-080`).
+        //    The kind the Registry recorded for the route decides; the data plane's
+        //    classification of the call can add the check but never lift it.
+        if (route.kind.needs_agentic_caller() || req.traffic_kind.needs_agentic_caller())
+            && !self.agentic_callers.contains(req.workload)
+        {
+            return Err((
+                Reason::PolicyDenied,
+                EgressDenyReason::ServerNotRegisteredAsAgentic,
+            ));
+        }
+        Ok(route)
     }
 
     /// Enforces all egress invariants and prepares an outbound request.
@@ -780,57 +839,17 @@ impl EgressGateway {
         partner_signer: Option<&dyn Signer>,
         now: UnixMillis,
     ) -> EgressOutcome {
-        // 1. Workload kill blocks at egress immediately, even with no token (`REV-032`).
-        if self.killed_workloads.contains(req.workload.as_str()) {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::Revoked,
-                detail: EgressDenyReason::WorkloadKilled,
-            };
-        }
-
-        // 2. Tree kill stops brokered credential use immediately (`IDN-140`).
-        if self.killed_trees.contains(req.txn.as_str()) {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::Revoked,
-                detail: EgressDenyReason::TreeKilled,
-            };
-        }
-
-        // 3. Default-deny destination allowlist (`REL-074`).
-        let Some(route) = self.routes.get(req.destination) else {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::DestinationNotAllowlisted,
-            };
+        // Steps 1 to 5: kills, allowlist, pool and agentic registration.
+        let route = match self.admit_hop(req) {
+            Ok(route) => route,
+            Err((reason, detail)) => {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason,
+                    detail,
+                };
+            }
         };
-
-        // 4. Untrusted-tier pool cannot reach an internal backend (`DEP-035`). The
-        //    pool is the gateway's own, fixed at construction; the request has none.
-        if self.pool == EgressPool::UntrustedTier
-            && route.class == DestinationClass::InternalBackend
-        {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::UntrustedPoolInternalBackendForbidden,
-            };
-        }
-
-        // 5. Model and agent routes require a server registered as agentic (`DEL-080`).
-        //    The kind the Registry recorded for the route decides; the data plane's
-        //    classification of the call can add the check but never lift it.
-        if (route.kind.needs_agentic_caller() || req.traffic_kind.needs_agentic_caller())
-            && !self.agentic_callers.contains(req.workload)
-        {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::ServerNotRegisteredAsAgentic,
-            };
-        }
 
         if !valid_request_target(req.method, req.path_and_query) {
             return EgressOutcome::Deny {
