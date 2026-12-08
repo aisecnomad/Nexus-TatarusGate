@@ -1045,7 +1045,8 @@ impl Replica {
         observed_at: Instant,
         pull_challenge: Option<PullChallenge>,
     ) -> Result<()> {
-        self.accepted = None;
+        // Nothing is changed until the signature is verified: a heartbeat anyone can forge or
+        // replay must not be able to discard the proof this replica already holds.
         ensure!(
             self.pending_checkpoint.is_none(),
             "replay has not reached the retained revocation checkpoint"
@@ -1056,18 +1057,20 @@ impl Replica {
             "wrong heartbeat scope"
         );
         ensure!(
-            body.head == self.head,
-            "heartbeat head does not match verified replay"
-        );
-        ensure!(
-            body.pull_challenge == pull_challenge,
-            "heartbeat does not match the transport or pull challenge"
-        );
-        ensure!(
             body.issued_unix_ms <= MAX_SAFE_INTEGER && body.issued_unix_ms > self.last_signed_time,
             "non-increasing or invalid heartbeat timestamp"
         );
         verify_signature(&self.freshness_key, &canonical(body)?, &heartbeat.signature)?;
+        if body.head != self.head {
+            // The authority has signed a newer head than this replica replayed, so the held
+            // proof no longer shows that the local revocation set is current.
+            self.accepted = None;
+            bail!("heartbeat head does not match verified replay");
+        }
+        ensure!(
+            body.pull_challenge == pull_challenge,
+            "heartbeat does not match the transport or pull challenge"
+        );
         ensure!(
             local_unix_ms.abs_diff(body.issued_unix_ms) <= MAX_CLOCK_SKEW_MS,
             "heartbeat clock skew"
