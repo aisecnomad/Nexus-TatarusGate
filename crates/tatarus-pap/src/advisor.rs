@@ -591,9 +591,11 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
         };
     };
 
-    // Step 3: Consult the external advisor under its strict deadline (`POL-029`, `POL-033`, `POL-034`).
-    let verdict = match consult_and_parse(config, port, input) {
-        Ok(verdict) => verdict,
+    // Step 3: Consult the external advisor under its strict monotonic wall-clock deadline
+    // (`POL-029`, `POL-033`, `POL-034`, `F105-5`, `AG-AUD-027`).
+    let total_budget_ms = config.deadline_ms();
+    let (verdict, step3_ms) = match consult_and_parse(total_budget_ms, port, input) {
+        Ok(res) => res,
         Err(AdvisorCallFailure::Unavailable) => {
             return ComposedOutcome::DependencyUnavailable {
                 http_status: 503,
@@ -609,11 +611,16 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
         }
     };
 
-    match verdict {
-        AdvisorVerdict::Deny { rule } => ComposedOutcome::Decision(ComposedDecision::Deny {
-            reason: Reason::PolicyDenied,
-            deciding_rule: rule,
-        }),
+    let (union_by_rule, pass1_advisor_specs): (
+        BTreeMap<RuleId, HeldCall>,
+        BTreeMap<RuleId, HeldCall>,
+    ) = match verdict {
+        AdvisorVerdict::Deny { rule } => {
+            return ComposedOutcome::Decision(ComposedDecision::Deny {
+                reason: Reason::PolicyDenied,
+                deciding_rule: rule,
+            });
+        }
         AdvisorVerdict::NoObjection => match cedar_permit {
             Some(permit) => {
                 if !permit.covers(input) {
@@ -622,22 +629,33 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
                         deciding_rule: None,
                     });
                 }
-                ComposedOutcome::Decision(ComposedDecision::Allow(permit))
+                return ComposedOutcome::Decision(ComposedDecision::Allow(permit));
             }
             // Advisor `allow` means only "no objection" — it NEVER lifts Cedar holds!
-            None => ComposedOutcome::Decision(ComposedDecision::RequireApproval(cedar_holds)),
+            // Still proceed through Step 5 (`POL-047`) so an advisor that would deny once
+            // those Cedar holds are satisfied denies immediately rather than asking in vain.
+            None => {
+                let mut map = BTreeMap::new();
+                for ch in cedar_holds {
+                    map.insert(ch.rule.clone(), ch);
+                }
+                (map, BTreeMap::new())
+            }
         },
         AdvisorVerdict::RequireApproval(advisor_specs) => {
             let sub_is_user = input.context.sub.as_user().is_some();
-            let mut union_by_rule: BTreeMap<RuleId, HeldCall> = BTreeMap::new();
+            let mut union_map: BTreeMap<RuleId, HeldCall> = BTreeMap::new();
+            let mut cedar_rules: BTreeSet<RuleId> = BTreeSet::new();
             for ch in cedar_holds {
-                union_by_rule.insert(ch.rule.clone(), ch);
+                cedar_rules.insert(ch.rule.clone());
+                union_map.insert(ch.rule.clone(), ch);
             }
 
+            let mut seen_advisor: BTreeMap<RuleId, HeldCall> = BTreeMap::new();
             for spec in advisor_specs {
-                // Reject rule-ID collision with any Cedar hold so an advisor can never overwrite
-                // a Cedar hold's approver group/count with a weaker spec!
-                if union_by_rule.contains_key(&spec.rule) {
+                // Reject rule-ID collision with any Cedar hold or duplicate advisor rule ID
+                // even when pre-approved in `approved_rules` (`AG-AUD-027`).
+                if cedar_rules.contains(&spec.rule) || seen_advisor.contains_key(&spec.rule) {
                     return ComposedOutcome::Decision(ComposedDecision::Deny {
                         reason: Reason::PolicyError,
                         deciding_rule: None,
@@ -649,16 +667,17 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
                         deciding_rule: Some(spec.rule),
                     });
                 }
-                // POL-049: If a verified approval for `spec.rule` is ALREADY in context,
-                // that advisor hold is satisfied!
-                if input.context.approved_rules.contains(&spec.rule) {
-                    continue;
-                }
+                let already_approved = input.context.approved_rules.contains(&spec.rule);
                 let held = HeldCall::from_advisor(spec, input);
-                union_by_rule.insert(held.rule.clone(), held);
+                seen_advisor.insert(held.rule.clone(), held.clone());
+                // POL-049: If a verified approval for `held.rule` is ALREADY in context,
+                // that advisor hold is satisfied!
+                if !already_approved {
+                    union_map.insert(held.rule.clone(), held);
+                }
             }
 
-            if union_by_rule.is_empty() {
+            if union_map.is_empty() {
                 return match cedar_permit {
                     Some(permit) if permit.covers(input) => {
                         ComposedOutcome::Decision(ComposedDecision::Allow(permit))
@@ -669,74 +688,89 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
                     }),
                 };
             }
+            (union_map, seen_advisor)
+        }
+    };
 
-            // Step 5 (`POL-047`): "Before opening an approval the Engine re-evaluates as if every
-            // hold in R were satisfied. If the answer would still be a deny, deny at once."
-            let mut simulated_set: BTreeSet<RuleId> =
-                input.context.approved_rules.iter().cloned().collect();
-            simulated_set.extend(union_by_rule.keys().cloned());
+    // Step 5 (`POL-047`): "Before opening an approval the Engine re-evaluates as if every
+    // hold in R were satisfied. If the answer would still be a deny, deny at once."
+    let mut simulated_set: BTreeSet<RuleId> =
+        input.context.approved_rules.iter().cloned().collect();
+    simulated_set.extend(union_by_rule.keys().cloned());
 
-            let mut simulated_input = input.clone();
-            simulated_input.context.approved_rules =
-                VerifiedApprovals::from_verified_assertions(simulated_set);
+    let mut simulated_input = input.clone();
+    simulated_input.context.approved_rules =
+        VerifiedApprovals::from_verified_assertions(simulated_set);
 
-            match evaluate(store, &simulated_input) {
-                Decision::Allow(_) => {}
-                Decision::Deny(denial) => {
-                    return ComposedOutcome::Decision(ComposedDecision::Deny {
-                        reason: denial.reason(),
-                        deciding_rule: denial.deciding_rule().cloned(),
-                    });
-                }
-                Decision::RequireApproval(_) => {
-                    return ComposedOutcome::Decision(ComposedDecision::Deny {
-                        reason: Reason::PolicyError,
-                        deciding_rule: None,
-                    });
-                }
+    match evaluate(store, &simulated_input) {
+        Decision::Allow(_) => {}
+        Decision::Deny(denial) => {
+            return ComposedOutcome::Decision(ComposedDecision::Deny {
+                reason: denial.reason(),
+                deciding_rule: denial.deciding_rule().cloned(),
+            });
+        }
+        Decision::RequireApproval(_) => {
+            return ComposedOutcome::Decision(ComposedDecision::Deny {
+                reason: Reason::PolicyError,
+                deciding_rule: None,
+            });
+        }
+    }
+
+    if !pass1_advisor_specs.is_empty() {
+        let remaining_budget_ms = match total_budget_ms.checked_sub(step3_ms) {
+            Some(rem) if rem > 0 => rem,
+            Some(_) | None => {
+                return ComposedOutcome::DependencyUnavailable {
+                    http_status: 503,
+                    retry_after_secs: config.retry_after_secs(),
+                    reason: Reason::DependencyUnavailable,
+                };
             }
+        };
 
-            match consult_and_parse(config, port, &simulated_input) {
-                Ok(AdvisorVerdict::NoObjection) => {}
-                Ok(AdvisorVerdict::RequireApproval(rem)) => {
-                    // Acceptable ONLY if every remaining advisor hold was already in `simulated_set`
-                    // (for stateless advisors that don't inspect `approved_rules` themselves).
-                    // If the advisor introduces a BRAND NEW hold not in `union_by_rule`, refuse!
-                    if rem
-                        .iter()
-                        .any(|spec| !union_by_rule.contains_key(&spec.rule))
-                    {
+        match consult_and_parse(remaining_budget_ms, port, &simulated_input) {
+            Ok((AdvisorVerdict::NoObjection, _)) => {}
+            Ok((AdvisorVerdict::RequireApproval(rem), _)) => {
+                // Acceptable ONLY if every remaining advisor hold was already returned on pass 1
+                // with the EXACT same effective `HeldCall` spec (supporting stateless advisors that
+                // don't inspect `approved_rules` themselves, while rejecting brand-new or strengthened
+                // holds introduced on pass 2, `AG-AUD-027`).
+                for spec in rem {
+                    let candidate_held = HeldCall::from_advisor(spec, input);
+                    if pass1_advisor_specs.get(&candidate_held.rule) != Some(&candidate_held) {
                         return ComposedOutcome::Decision(ComposedDecision::Deny {
                             reason: Reason::PolicyError,
                             deciding_rule: None,
                         });
                     }
                 }
-                Ok(AdvisorVerdict::Deny { rule }) => {
-                    return ComposedOutcome::Decision(ComposedDecision::Deny {
-                        reason: Reason::PolicyDenied,
-                        deciding_rule: rule,
-                    });
-                }
-                Err(AdvisorCallFailure::Unavailable) => {
-                    return ComposedOutcome::DependencyUnavailable {
-                        http_status: 503,
-                        retry_after_secs: config.retry_after_secs(),
-                        reason: Reason::DependencyUnavailable,
-                    };
-                }
-                Err(AdvisorCallFailure::PolicyError) => {
-                    return ComposedOutcome::Decision(ComposedDecision::Deny {
-                        reason: Reason::PolicyError,
-                        deciding_rule: None,
-                    });
-                }
             }
-
-            let union_holds: Vec<HeldCall> = union_by_rule.into_values().collect();
-            ComposedOutcome::Decision(ComposedDecision::RequireApproval(union_holds))
+            Ok((AdvisorVerdict::Deny { rule }, _)) => {
+                return ComposedOutcome::Decision(ComposedDecision::Deny {
+                    reason: Reason::PolicyDenied,
+                    deciding_rule: rule,
+                });
+            }
+            Err(AdvisorCallFailure::Unavailable) => {
+                return ComposedOutcome::DependencyUnavailable {
+                    http_status: 503,
+                    retry_after_secs: config.retry_after_secs(),
+                    reason: Reason::DependencyUnavailable,
+                };
+            }
+            Err(AdvisorCallFailure::PolicyError) => {
+                return ComposedOutcome::Decision(ComposedDecision::Deny {
+                    reason: Reason::PolicyError,
+                    deciding_rule: None,
+                });
+            }
         }
     }
+
+    let union_holds: Vec<HeldCall> = union_by_rule.into_values().collect();
+    ComposedOutcome::Decision(ComposedDecision::RequireApproval(union_holds))
 }
 
 enum AdvisorCallFailure {
@@ -745,17 +779,21 @@ enum AdvisorCallFailure {
 }
 
 fn consult_and_parse<P: AdvisorPort>(
-    config: &AdvisorConfig,
+    budget_ms: u64,
     port: &P,
     input: &DecisionInput,
-) -> Result<AdvisorVerdict, AdvisorCallFailure> {
+) -> Result<(AdvisorVerdict, u64), AdvisorCallFailure> {
     let request = AdvisorRequest::from_input(input).map_err(|_| AdvisorCallFailure::PolicyError)?;
-    let deadline_ms = config.deadline_ms();
+    let started = std::time::Instant::now();
     let reply = port
-        .consult(&request, deadline_ms)
+        .consult(&request, budget_ms)
         .map_err(|_| AdvisorCallFailure::Unavailable)?;
-    if reply.elapsed_ms > deadline_ms {
+    let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let observed_ms = reply.elapsed_ms.max(wall_ms);
+    if observed_ms > budget_ms {
         return Err(AdvisorCallFailure::Unavailable);
     }
-    parse_advisor_response(&reply.raw_body).map_err(|_| AdvisorCallFailure::PolicyError)
+    let verdict =
+        parse_advisor_response(&reply.raw_body).map_err(|_| AdvisorCallFailure::PolicyError)?;
+    Ok((verdict, observed_ms))
 }

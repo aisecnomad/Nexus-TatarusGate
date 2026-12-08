@@ -1,9 +1,12 @@
 package jcs
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +16,17 @@ type vectorFile struct {
 
 type vector struct {
 	Input     string `json:"input"`
+	Accepted  bool   `json:"accepted"`
+	Canonical string `json:"canonical"`
+	Note      string `json:"note"`
+}
+
+type strictVectorFile struct {
+	Vectors []strictVector `json:"vectors"`
+}
+
+type strictVector struct {
+	InputHex  string `json:"input_hex"`
 	Accepted  bool   `json:"accepted"`
 	Canonical string `json:"canonical"`
 	Note      string `json:"note"`
@@ -49,6 +63,109 @@ func TestVectors(t *testing.T) {
 		if err == nil {
 			t.Fatalf("input %s (%s) was accepted as %s", item.Input, item.Note, got)
 		}
+	}
+}
+
+func TestTatarusCanonStrictAndNumberVectors(t *testing.T) {
+	strictPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-canon", "strict-json-vectors.json")
+	strictRaw, err := os.ReadFile(strictPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var strict strictVectorFile
+	if err := json.Unmarshal(strictRaw, &strict); err != nil {
+		t.Fatal(err)
+	}
+	if len(strict.Vectors) < 30 {
+		t.Fatalf("expected strict-json vectors, got %d", len(strict.Vectors))
+	}
+	for _, item := range strict.Vectors {
+		raw, err := hex.DecodeString(item.InputHex)
+		if err != nil {
+			t.Fatalf("hex %q (%s): %v", item.InputHex, item.Note, err)
+		}
+		got, err := Canonicalize(raw)
+		if item.Accepted {
+			if err != nil {
+				t.Fatalf("strict hex %s (%s): %v", item.InputHex, item.Note, err)
+			}
+			if string(got) != item.Canonical {
+				t.Fatalf("strict hex %s (%s): got %s want %s", item.InputHex, item.Note, got, item.Canonical)
+			}
+			again, err := Canonicalize(got)
+			if err != nil || string(again) != string(got) {
+				t.Fatalf("strict hex not fixed point: %s (%v)", got, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Fatalf("strict hex %s (%s) accepted as %s", item.InputHex, item.Note, got)
+		}
+	}
+
+	numPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "tatarus-canon", "number-rule-vectors.json")
+	numRaw, err := os.ReadFile(numPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var numbers vectorFile
+	if err := json.Unmarshal(numRaw, &numbers); err != nil {
+		t.Fatal(err)
+	}
+	if len(numbers.Vectors) < 40 {
+		t.Fatalf("expected number-rule vectors, got %d", len(numbers.Vectors))
+	}
+	for _, item := range numbers.Vectors {
+		got, err := Canonicalize([]byte(item.Input))
+		if item.Accepted {
+			if err != nil {
+				t.Fatalf("number %s (%s): %v", item.Input, item.Note, err)
+			}
+			if string(got) != item.Canonical {
+				t.Fatalf("number %s (%s): got %s want %s", item.Input, item.Note, got, item.Canonical)
+			}
+			again, err := Canonicalize(got)
+			if err != nil || string(again) != string(got) {
+				t.Fatalf("number not fixed point: %s (%v)", got, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Fatalf("number %s (%s) accepted as %s", item.Input, item.Note, got)
+		}
+	}
+}
+
+func TestSizeAndNodeLimitsMatchRustCanon(t *testing.T) {
+	at1MiBMinus := append(append([]byte{'"'}, bytes.Repeat([]byte{'a'}, 1_000_006)...), '"')
+	got, err := Canonicalize(at1MiBMinus)
+	if err != nil || !bytes.Equal(got, at1MiBMinus) {
+		t.Fatalf("1_000_008-byte string failed: err=%v len=%d", err, len(got))
+	}
+
+	over1MiB := append(append([]byte{'"'}, bytes.Repeat([]byte{'a'}, 1_048_575)...), '"')
+	if _, err := Canonicalize(over1MiB); err == nil {
+		t.Fatalf("accepted %d-byte document above 1 MiB", len(over1MiB))
+	}
+
+	array200k := "[" + strings.Repeat("0,", 199_998) + "0]"
+	if got, err := Canonicalize([]byte(array200k)); err != nil || string(got) != array200k {
+		t.Fatalf("200,000-node array failed: err=%v len=%d", err, len(got))
+	}
+
+	array200kPlusOne := "[" + strings.Repeat("0,", 199_999) + "0]"
+	if _, err := Canonicalize([]byte(array200kPlusOne)); err == nil {
+		t.Fatalf("accepted 200,001-node array")
+	}
+
+	objectUnderCap := "[" + strings.Repeat(`{"a":0},`, 66_665) + `{"a":0}]`
+	if got, err := Canonicalize([]byte(objectUnderCap)); err != nil || string(got) != objectUnderCap {
+		t.Fatalf("199,999-node object array failed: err=%v", err)
+	}
+
+	objectOverCap := "[" + strings.Repeat(`{"a":0},`, 66_666) + `{"a":0}]`
+	if _, err := Canonicalize([]byte(objectOverCap)); err == nil {
+		t.Fatalf("accepted 200,002-node object array")
 	}
 }
 

@@ -813,3 +813,188 @@ fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() 
         answer: ResponseAnswer::Release(b"ok".to_vec()),
     };
 }
+
+#[test]
+fn gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failure() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use tatarus_envoy::{
+        DispatchIntentPort, DispatchIntentRequest, run_envoy_request_path_with_intent,
+    };
+
+    struct OrderedIntent<'a> {
+        log: &'a Rc<RefCell<Vec<&'static str>>>,
+        result: Port<()>,
+    }
+
+    impl DispatchIntentPort for OrderedIntent<'_> {
+        fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
+            self.log.borrow_mut().push("wal_intent");
+            self.result
+        }
+    }
+
+    struct OrderedExchange<'a> {
+        log: &'a Rc<RefCell<Vec<&'static str>>>,
+        inner: CountingExchange,
+    }
+
+    impl TokenExchangePort for OrderedExchange<'_> {
+        fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
+            self.log.borrow_mut().push("token_exchange");
+            self.inner.exchange(request)
+        }
+    }
+
+    let binding = sample_binding();
+    let call = sample_call(Some("tok"), true, true);
+
+    // 1. Happy path: WAL intent is durably recorded strictly BEFORE token exchange.
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut ports = base_ports(true);
+    let mut intent = OrderedIntent {
+        log: &log,
+        result: Ok(()),
+    };
+    let mut exchange = OrderedExchange {
+        log: &log,
+        inner: CountingExchange::ok("backend-jwt-ordered"),
+    };
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path_with_intent(
+        &call,
+        &valid_stream_settings(),
+        &binding,
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    ) else {
+        panic!("expected Forward");
+    };
+    assert_eq!(log.borrow().as_slice(), &["wal_intent", "token_exchange"]);
+    let (_payload, dispatched) = fwd.forward.dispatch();
+    let mut closed = dispatched.not_sent();
+    assert!(closed.take_debt().is_some());
+
+    // 2. WAL outage: Token Service is NEVER called (`0` mints), returns 503
+    //    `RecordUnavailable`, and exposes `OperationId` for Engine cleanup.
+    let log_fail = Rc::new(RefCell::new(Vec::new()));
+    let mut ports_fail = base_ports(true);
+    let mut intent_fail = OrderedIntent {
+        log: &log_fail,
+        result: Err(PortFailure::Unavailable),
+    };
+    let mut exchange_fail = OrderedExchange {
+        log: &log_fail,
+        inner: CountingExchange::ok("must-never-mint"),
+    };
+    let ExtProcRequestOutcome::TokenExchangeFailed {
+        response,
+        mut exchange_refusal,
+    } = run_envoy_request_path_with_intent(
+        &call,
+        &valid_stream_settings(),
+        &binding,
+        &mut ports_fail,
+        &mut intent_fail,
+        &mut exchange_fail,
+    )
+    else {
+        panic!("expected TokenExchangeFailed on WAL outage");
+    };
+    assert_eq!(log_fail.borrow().as_slice(), &["wal_intent"]);
+    assert_eq!(exchange_fail.inner.calls, 0);
+    assert_eq!(response.http_status, 503);
+    assert_eq!(response.refusal.reason, Reason::RecordUnavailable);
+    assert_eq!(
+        *exchange_refusal.operation(),
+        OperationId::from_random([0x33; 16])
+    );
+    assert_eq!(exchange_refusal.outcome(), Outcome::NotSent);
+    assert!(exchange_refusal.take_debt().is_some());
+}
+
+#[test]
+fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
+    use tatarus_envoy::{
+        DispatchIntentPort, DispatchIntentRequest, run_envoy_request_path_with_headers,
+    };
+
+    struct NoopIntent;
+    impl DispatchIntentPort for NoopIntent {
+        fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
+            Ok(())
+        }
+    }
+
+    let call = sample_call(Some("tok-valid"), true, false);
+    let mut ports = base_ports(false);
+    let binding = sample_binding();
+    let mut intent = NoopIntent;
+    let mut exchange = CountingExchange::ok("minted-gate7-jwt");
+    let inbound_headers = [
+        "X_Tatarus_Subject",
+        "X-Tatarus-Spiffe-Id",
+        "X-Tatarus-Approval-Ticket",
+        "Mcp-Param-Amount",
+        "Mcp_Method",
+        "X-Envoy-Original-Path",
+        "X_Forwarded_For",
+        "X-Client-Cert",
+        "Forwarded",
+        "Authoriza_tion",
+        "Proxy_Authorization",
+        "Content-Type",
+    ];
+
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path_with_headers(
+        &call,
+        &inbound_headers,
+        &valid_stream_settings(),
+        &binding,
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    ) else {
+        panic!("expected Forward");
+    };
+
+    for must_strip in [
+        "x_tatarus_subject",
+        "x-tatarus-spiffe-id",
+        "x-tatarus-approval-ticket",
+        "mcp-param-amount",
+        "mcp_method",
+        "x-envoy-original-path",
+        "x_forwarded_for",
+        "x-client-cert",
+        "forwarded",
+        "authoriza_tion",
+        "proxy_authorization",
+    ] {
+        assert!(
+            fwd.header_mutation
+                .remove_headers
+                .contains(&must_strip.to_owned()),
+            "missing `{must_strip}` in remove_headers: {:?}",
+            fwd.header_mutation.remove_headers
+        );
+    }
+    assert!(
+        !fwd.header_mutation
+            .remove_headers
+            .contains(&"content-type".to_owned())
+    );
+    assert!(
+        !fwd.header_mutation
+            .remove_headers
+            .contains(&"authorization".to_owned()),
+        "freshly injected Gate 7 authorization must not remain in remove_headers"
+    );
+    assert_eq!(
+        fwd.header_mutation.authorization(),
+        Some("Bearer minted-gate7-jwt")
+    );
+    let (_payload, dispatched) = fwd.forward.dispatch();
+    let mut closed = dispatched.not_sent();
+    assert!(closed.take_debt().is_some());
+}

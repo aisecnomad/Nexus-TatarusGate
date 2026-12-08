@@ -152,4 +152,46 @@ proptest! {
 
         prop_assert_eq!(audit_stream_settings(&settings).is_ok(), expected_ok);
     }
+
+    #[test]
+    fn untrusted_headers_prefixes_and_underscore_variants_are_always_stripped(
+        suffix in "[a-z0-9_-]{1,16}",
+        use_underscores in any::<bool>(),
+        upper_case in any::<bool>(),
+    ) {
+        let candidates = [
+            format!("x-tatarus-{suffix}"),
+            format!("x-forwarded-{suffix}"),
+            format!("x-envoy-{suffix}"),
+            format!("mcp-param-{suffix}"),
+            "authoriza_tion".to_owned(),
+            "proxy_authorization".to_owned(),
+            "x_client_cert".to_owned(),
+            "x_real_ip".to_owned(),
+        ];
+        let transformed: Vec<String> = candidates
+            .iter()
+            .map(|h| {
+                let sep = if use_underscores { h.replace('-', "_") } else { h.clone() };
+                if upper_case { sep.to_ascii_uppercase() } else { sep }
+            })
+            .collect();
+
+        let mut hm = HeaderMutation::strip_untrusted();
+        hm.strip_untrusted_prefixes(&transformed);
+        let cred = ExchangedCredential::bound("fresh-gate7-tok", sample_aud(), None, sample_cnf()).unwrap();
+        hm.set_authorization(&cred);
+
+        for raw in &transformed {
+            let lower = raw.to_ascii_lowercase();
+            if lower != "authorization" {
+                prop_assert!(
+                    hm.remove_headers.contains(&lower),
+                    "expected untrusted header `{lower}` to be stripped"
+                );
+            }
+        }
+        prop_assert!(!hm.set_header("Authoriza_tion", "Bearer smuggled"));
+        prop_assert!(!hm.set_header("Proxy_Authorization", "Basic smuggled"));
+    }
 }

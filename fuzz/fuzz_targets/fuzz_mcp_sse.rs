@@ -14,4 +14,15 @@ fuzz_target!(|data: &[u8]| {
     let mut parser = SseParser::new(1024, 1 << 20);
     let _ = parser.feed(data);
     let _ = parser.finish();
+
+    if let Some((&first, rest)) = data.split_first() {
+        let step = (usize::from(first) % 64) + 1;
+        let mut chunked = SseParser::new(1024, 1 << 20);
+        for chunk in rest.chunks(step) {
+            if chunked.feed(chunk).is_err() {
+                break;
+            }
+        }
+        let _ = chunked.finish();
+    }
 });

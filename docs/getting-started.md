@@ -135,8 +135,12 @@ unless { context.approved_rules.contains("demo::financial-needs-approval") };
 ### Deploy the policy **[future — `policy build`/`apply` planned; `policy verify` & `policy rollback` are implemented today]**
 
 ```bash
-# Validate locally
+# Validate Cedar syntax/types locally (note: stock `cedar validate` does NOT run
+# TatarusGate's fail-closed `tatarus-policy`/`tatarus-pap` checks such as unscoped
+# permit refusal, annotation semantics, DSSE signatures, or VersionGuard state;
+# verify signed bundles with `tatarusctl policy verify`)
 cedar validate --schema tatarusgate-schema.cedarschema --policies team-policy.cedar
+tatarusctl policy verify bundle.json --schema bundle.schema.json --public-key key1.pub.pem
 
 # Build and sign a bundle [future]
 tatarusctl policy build \

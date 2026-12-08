@@ -18,6 +18,29 @@ pub const NODE_STATE_PAYLOAD_TYPE: &str = "application/vnd.tatarusgate.node-stat
 const MAX_STATE_BYTES: usize = 16 * 1024;
 const STATE_LIMITS: Limits = Limits::new(MAX_STATE_BYTES, 8, 256);
 
+/// Maximum lifetime (`expires_at - signed_at`) permitted for a signed node security
+/// state, matching the 8-hour maximum delegation tree lifetime (`TG-AUD-068`).
+pub const MAX_NODE_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(8 * 60 * 60);
+
+/// Maximum active tree high-water marks retained by [`NodeStateVerifier`] before
+/// evicting expired entries (`TG-AUD-068`).
+pub const MAX_TRACKED_TREE_WATERMARKS: usize = 65_536;
+
+#[derive(Serialize)]
+struct CanonicalStateDigestInput<'a> {
+    schema: &'static str,
+    txn: &'a Txn,
+    sub: &'a Subject,
+    node_id: &'a SpiffeId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pod_uid: Option<&'a PodUid>,
+    key_epoch: u64,
+    revocation_seq: u64,
+    signed_at: UnixMillis,
+    expires_at: UnixMillis,
+    tainted: bool,
+}
+
 /// Security state for one active delegation tree produced and signed by a node (`RMP-039`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +66,39 @@ pub struct TreeSecurityState {
     pub tainted: bool,
     /// SHA-256 digest of the canonical tree security-state payload.
     pub state_digest: Sha256Digest,
+}
+
+impl TreeSecurityState {
+    /// Computes the canonical SHA-256 binding digest over all security-relevant
+    /// fields of this [`TreeSecurityState`] (`TG-AUD-068`).
+    ///
+    /// # Errors
+    /// Returns [`NodeStateError::Canonical`] if canonical JSON serialization fails.
+    pub fn compute_binding_digest(&self) -> Result<Sha256Digest, NodeStateError> {
+        let input = CanonicalStateDigestInput {
+            schema: "tatarusgate/node-tree-security-state/v1",
+            txn: &self.txn,
+            sub: &self.sub,
+            node_id: &self.node_id,
+            pod_uid: self.pod_uid.as_ref(),
+            key_epoch: self.key_epoch,
+            revocation_seq: self.revocation_seq,
+            signed_at: self.signed_at,
+            expires_at: self.expires_at,
+            tainted: self.tainted,
+        };
+        let bytes = canonical_bytes_of(&input).map_err(|_| NodeStateError::Canonical)?;
+        Ok(tatarus_crypto::sha256(&bytes))
+    }
+
+    /// Populates `self.state_digest` with [`Self::compute_binding_digest`].
+    ///
+    /// # Errors
+    /// Returns [`NodeStateError::Canonical`] if canonical JSON serialization fails.
+    pub fn with_computed_digest(mut self) -> Result<Self, NodeStateError> {
+        self.state_digest = self.compute_binding_digest()?;
+        Ok(self)
+    }
 }
 
 /// Wire representation of node-signed security state carrying its DSSE envelope and node chain.
@@ -94,9 +150,18 @@ pub enum NodeStateError {
     /// DSSE signature count, payload type, key ID, or cryptographic signature failed.
     #[error("node state DSSE signature verification failed")]
     Signature,
-    /// State timestamps are malformed, expired, or from the future.
+    /// State timestamps are malformed, expired, exceed [`MAX_NODE_STATE_TTL`], or are from the future.
     #[error("node state is outside its validity window")]
     TimeWindow,
+    /// `state_digest` did not match the recomputed canonical or expected payload digest (`TG-AUD-068`).
+    #[error("node state digest does not match recomputed canonical payload digest")]
+    DigestMismatch,
+    /// Replayed state attempted to roll back `key_epoch`, `revocation_seq`, `signed_at`, or clear `tainted` (`TG-AUD-068`).
+    #[error("node state replay or taint/epoch rollback refused")]
+    StateRollback,
+    /// State was signed inside the suspected compromise window (`TG-AUD-003`).
+    #[error("node state was signed during the suspected compromise window")]
+    CompromiseWindow,
     /// Compromise re-signing drill inputs are empty, inconsistent, or reuse the revoked key.
     #[error("compromise re-sign drill preconditions violated: {0}")]
     DrillPrecondition(&'static str),
@@ -191,11 +256,17 @@ impl NodeStateSigner {
         self.certified.serial()
     }
 
+    /// Underlying enrolment certificate chain carried on signed states.
+    #[must_use]
+    pub const fn chain(&self) -> &NodeChain {
+        &self.chain
+    }
+
     /// Signs `state` under this node's certified Ed25519 key at `now`.
     ///
     /// # Errors
     /// Fails closed if the key is not in force, `state` names another node or pod,
-    /// or timestamps are invalid.
+    /// or timestamps are invalid or exceed [`MAX_NODE_STATE_TTL`].
     pub fn sign_tree_state(
         &self,
         state: &TreeSecurityState,
@@ -209,7 +280,10 @@ impl NodeStateSigner {
         {
             return Err(NodeStateError::IdentityMismatch);
         }
-        if state.expires_at <= state.signed_at || state.signed_at > now {
+        if state.expires_at <= state.signed_at
+            || state.signed_at > now
+            || state.expires_at.since(state.signed_at) > MAX_NODE_STATE_TTL
+        {
             return Err(NodeStateError::TimeWindow);
         }
         let payload = canonical_bytes_of(state).map_err(|_| NodeStateError::Canonical)?;
@@ -225,10 +299,13 @@ impl NodeStateSigner {
 /// Verifies `signed` against pinned `roots` and `revocations` at `now` (`RMP-039`, `RMP-046`).
 ///
 /// If `expected_node` is `Some`, refuses state signed by any other node's key.
+/// Enforces [`MAX_NODE_STATE_TTL`] on `expires_at - signed_at`. For stateful
+/// per-tree replay, watermark, and `state_digest` enforcement (`TG-AUD-068`),
+/// use [`NodeStateVerifier`].
 ///
 /// # Errors
 /// Fails closed on untrusted chain, revoked key, invalid signature, non-canonical JSON,
-/// node/pod mismatch, or expired/future timestamps.
+/// node/pod mismatch, or expired/future/over-TTL timestamps.
 pub fn verify_node_state(
     signed: &SignedNodeState,
     expected_node: Option<&SpiffeId>,
@@ -239,6 +316,17 @@ pub fn verify_node_state(
     let certified = verify_node_chain(&signed.chain, roots, now)?;
     if certified.public_key().algorithm() != SignatureAlgorithm::Ed25519 {
         return Err(NodeStateError::KeyMismatch);
+    }
+    let enrolment_certified = tatarus_trust::verify_key_certificate(
+        &signed.chain.enrolment_certificate,
+        roots,
+        tatarus_trust::WorkingKeyClass::EnrolmentSigning,
+        certified.issued_at(),
+    )?;
+    if revocations.is_revoked(&enrolment_certified.key_id(), enrolment_certified.serial()) {
+        return Err(NodeStateError::KeyRevoked {
+            key_id: enrolment_certified.key_id(),
+        });
     }
     let key_id = certified.key_id();
     let serial = *certified.serial();
@@ -282,8 +370,15 @@ pub fn verify_node_state(
     {
         return Err(NodeStateError::IdentityMismatch);
     }
-    if state.expires_at <= state.signed_at || state.signed_at > now || now >= state.expires_at {
+    if state.expires_at <= state.signed_at
+        || state.signed_at > now
+        || now >= state.expires_at
+        || state.expires_at.since(state.signed_at) > MAX_NODE_STATE_TTL
+    {
         return Err(NodeStateError::TimeWindow);
+    }
+    if !certified.is_valid_at(state.signed_at) {
+        return Err(NodeStateError::KeyNotInForce);
     }
 
     Ok(VerifiedNodeState {
@@ -291,4 +386,95 @@ pub fn verify_node_state(
         key_id,
         serial,
     })
+}
+
+#[derive(Debug, Clone)]
+struct TreeWatermark {
+    sub: Subject,
+    key_epoch: u64,
+    revocation_seq: u64,
+    signed_at: UnixMillis,
+    expires_at: UnixMillis,
+    tainted: bool,
+}
+
+/// Stateful node-state verifier enforcing per-tree monotonic high-water marks on
+/// `(key_epoch, revocation_seq, signed_at)`, irreversible taint (`tainted: true`
+/// can never regress to `false`), and cryptographic `state_digest` verification
+/// (`TG-AUD-068`).
+#[derive(Debug, Default, Clone)]
+pub struct NodeStateVerifier {
+    trees: std::collections::BTreeMap<Txn, TreeWatermark>,
+}
+
+impl NodeStateVerifier {
+    /// Creates a fresh stateful verifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of active delegation tree watermarks currently tracked.
+    #[must_use]
+    pub fn tracked_trees(&self) -> usize {
+        self.trees.len()
+    }
+
+    /// Verifies `signed` cryptographically via [`verify_node_state`], recomputes
+    /// and compares `state_digest` (against `expected_payload` when provided, or
+    /// [`TreeSecurityState::compute_binding_digest`] otherwise), and enforces
+    /// monotonic per-tree `(key_epoch, revocation_seq, signed_at)` and sticky
+    /// taint (`TG-AUD-068`).
+    ///
+    /// # Errors
+    /// Fails closed on any [`verify_node_state`] failure, digest mismatch,
+    /// subject mismatch across states for the same `Txn`, epoch/sequence/time
+    /// rollback, taint clearing, or watermark capacity exhaustion.
+    pub fn verify_and_advance(
+        &mut self,
+        signed: &SignedNodeState,
+        expected_node: Option<&SpiffeId>,
+        expected_payload: Option<&[u8]>,
+        roots: &TrustRoots,
+        revocations: &NodeKeyRevocationList,
+        now: UnixMillis,
+    ) -> Result<VerifiedNodeState, NodeStateError> {
+        let verified = verify_node_state(signed, expected_node, roots, revocations, now)?;
+        let expected_digest = match expected_payload {
+            Some(bytes) => tatarus_crypto::sha256(bytes),
+            None => verified.state.compute_binding_digest()?,
+        };
+        if verified.state.state_digest != expected_digest {
+            return Err(NodeStateError::DigestMismatch);
+        }
+
+        if let Some(prev) = self.trees.get(&verified.state.txn) {
+            if verified.state.sub != prev.sub
+                || verified.state.key_epoch < prev.key_epoch
+                || verified.state.revocation_seq < prev.revocation_seq
+                || verified.state.signed_at < prev.signed_at
+                || (prev.tainted && !verified.state.tainted)
+            {
+                return Err(NodeStateError::StateRollback);
+            }
+        } else if self.trees.len() >= MAX_TRACKED_TREE_WATERMARKS {
+            self.trees.retain(|_, wm| wm.expires_at > now);
+            if self.trees.len() >= MAX_TRACKED_TREE_WATERMARKS {
+                return Err(NodeStateError::StateRollback);
+            }
+        }
+
+        self.trees.insert(
+            verified.state.txn.clone(),
+            TreeWatermark {
+                sub: verified.state.sub.clone(),
+                key_epoch: verified.state.key_epoch,
+                revocation_seq: verified.state.revocation_seq,
+                signed_at: verified.state.signed_at,
+                expires_at: verified.state.expires_at,
+                tainted: verified.state.tainted,
+            },
+        );
+        Ok(verified)
+    }
 }

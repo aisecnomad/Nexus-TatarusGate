@@ -187,7 +187,18 @@ pub fn filter_tools_list(
         if !seen.insert(name) {
             return Err(ToolsListError::DuplicateTool);
         }
-        kept.push(Value::Object(rebuild_tool(tool)?));
+        let rebuilt = rebuild_tool(tool)?;
+        if era == Era::Modern
+            && let Some(input_schema) = rebuilt.get("inputSchema")
+            && crate::header::HeaderBindings::from_input_schema(input_schema).is_err()
+        {
+            // MCP modern era: a tool whose `x-mcp-header` annotations are
+            // invalid cannot be called in the modern era and must be omitted
+            // from the served list (`header.rs`, `NTG-SWARM-017`).
+            hidden = hidden.saturating_add(1);
+            continue;
+        }
+        kept.push(Value::Object(rebuilt));
     }
 
     let mut result = Object::new();
@@ -560,5 +571,26 @@ mod tests {
             panic!()
         };
         assert_eq!(modern.get("cacheScope"), Some(&text("private")));
+    }
+
+    #[test]
+    fn modern_filter_hides_tools_with_invalid_x_mcp_header_bindings() {
+        let body = value(
+            r#"{"resultType":"complete","tools":[
+                {"name":"good_tool","inputSchema":{"type":"object","properties":{"tenant":{"type":"string","x-mcp-header":"tenant"}}}},
+                {"name":"bad_header_type","inputSchema":{"type":"object","properties":{"payload":{"type":"object","x-mcp-header":"payload"}}}},
+                {"name":"bad_header_name","inputSchema":{"type":"object","properties":{"id":{"type":"string","x-mcp-header":"bad header name"}}}}
+            ]}"#,
+        );
+        let vis = visible(&["good_tool", "bad_header_type", "bad_header_name"]);
+        let modern = filter_tools_list(&body, &vis, Era::Modern).unwrap();
+        assert_eq!(names(modern.result()), ["good_tool"]);
+        assert_eq!(modern.kept(), 1);
+        assert_eq!(modern.hidden(), 2);
+
+        // Legacy era ignores modern `x-mcp-header` annotations.
+        let legacy = filter_tools_list(&body, &vis, Era::Legacy).unwrap();
+        assert_eq!(legacy.kept(), 3);
+        assert_eq!(legacy.hidden(), 0);
     }
 }

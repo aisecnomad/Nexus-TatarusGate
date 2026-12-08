@@ -99,7 +99,7 @@ use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
 
-use crate::crc32::crc32;
+use crate::crc32::{Crc32Hasher, crc32};
 
 /// Bytes in the header of a frame: the length and the checksum.
 pub const FRAME_HEADER_LEN: usize = 8;
@@ -849,15 +849,46 @@ fn read_fully(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 enum Frame {
     /// The file ends cleanly before this frame.
     End,
-    /// The frame is incomplete, too long or fails its checksum.
+    /// The frame is incomplete or fails its checksum.
     Bad,
+    /// The frame is complete on disk and passes CRC-32, but exceeds `max_record`
+    /// (`TG-AUD-021`: must refuse reopen rather than truncate durable records).
+    ValidOverLimit,
     /// A good frame of this many bytes in total.
     Good(u64),
+}
+
+fn stream_verify_oversized_crc(
+    reader: &mut impl Read,
+    length_bytes: &[u8; 4],
+    expected_crc: u32,
+    mut remaining: usize,
+) -> io::Result<Frame> {
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(length_bytes);
+    let mut chunk = [0u8; 8 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        let Some(slice) = chunk.get_mut(..want) else {
+            return Ok(Frame::Bad);
+        };
+        if read_fully(reader, slice)? < want {
+            return Ok(Frame::Bad);
+        }
+        hasher.update(slice);
+        remaining = remaining.saturating_sub(want);
+    }
+    if hasher.finalize() == expected_crc {
+        Ok(Frame::ValidOverLimit)
+    } else {
+        Ok(Frame::Bad)
+    }
 }
 
 fn read_frame(
     reader: &mut impl Read,
     max_record: usize,
+    remaining_after_header: Option<u64>,
     buffer: &mut Vec<u8>,
 ) -> io::Result<Frame> {
     let mut header = [0u8; FRAME_HEADER_LEN];
@@ -873,18 +904,24 @@ fn read_frame(
     ) else {
         return Ok(Frame::Bad);
     };
-    let Ok(length) = usize::try_from(u32::from_le_bytes(length_bytes)) else {
+    let raw_len = u32::from_le_bytes(length_bytes);
+    let expected_crc = u32::from_le_bytes(crc_bytes);
+    let Ok(length) = usize::try_from(raw_len) else {
         return Ok(Frame::Bad);
     };
     if length > max_record {
-        return Ok(Frame::Bad);
+        let fits_in_file = remaining_after_header.is_some_and(|rem| u64::from(raw_len) <= rem);
+        if !fits_in_file {
+            return Ok(Frame::Bad);
+        }
+        return stream_verify_oversized_crc(reader, &length_bytes, expected_crc, length);
     }
     buffer.clear();
     buffer.resize(length, 0);
     if read_fully(reader, buffer)? < length {
         return Ok(Frame::Bad);
     }
-    if crc32(&[length_bytes.as_slice(), buffer.as_slice()]) != u32::from_le_bytes(crc_bytes) {
+    if crc32(&[length_bytes.as_slice(), buffer.as_slice()]) != expected_crc {
         return Ok(Frame::Bad);
     }
     let total = FramedLogOptions::frame_len(length).unwrap_or(u64::MAX);
@@ -905,11 +942,18 @@ fn scan_segment(
     let mut reader = BufReader::with_capacity(SCAN_BUFFER, file);
     let mut buffer = Vec::new();
     let mut info = SegmentInfo::empty(path.to_path_buf(), first_seq);
+    let header_len_u64 = u64::try_from(FRAME_HEADER_LEN).unwrap_or(8);
     loop {
-        match read_frame(&mut reader, max_record, &mut buffer)
+        let remaining_after_header = file_len
+            .checked_sub(info.len)
+            .and_then(|rem| rem.checked_sub(header_len_u64));
+        match read_frame(&mut reader, max_record, remaining_after_header, &mut buffer)
             .map_err(io_error("reading a segment"))?
         {
             Frame::End | Frame::Bad => break,
+            Frame::ValidOverLimit => {
+                return Err(LogError::RecordTooLarge { max: max_record });
+            }
             Frame::Good(total) => {
                 let seq = first_seq
                     .checked_add(info.count)
@@ -981,13 +1025,18 @@ fn read_entries(
         );
         let segment_end = segment.first_seq.saturating_add(segment.count);
         while seq < segment_end {
-            match read_frame(&mut reader, shared.options.max_record_bytes, &mut buffer)
-                .map_err(io_error("reading a segment"))?
+            match read_frame(
+                &mut reader,
+                shared.options.max_record_bytes,
+                None,
+                &mut buffer,
+            )
+            .map_err(io_error("reading a segment"))?
             {
                 Frame::Good(_) => {}
                 // Inside the durable range every frame was written and
                 // synchronised by this process, so a bad one is damage.
-                Frame::End | Frame::Bad => {
+                Frame::End | Frame::Bad | Frame::ValidOverLimit => {
                     return Err(LogError::Corrupt {
                         first_seq: segment.first_seq,
                         offset: start_offset,

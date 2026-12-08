@@ -260,18 +260,17 @@ pub enum FindingKind {
     WholeContextUse,
     /// A team permit constrains neither principal, action nor resource and
     /// has no condition that restricts it: no `when` clause, or only `when`
-    /// clauses that are the constant true.
+    /// and `unless` clauses guaranteed to hold for every request.
     ///
     /// "Unconstrained" includes a scope that the schema allows anyway
     /// (`principal is Tatarus::Agent`, `resource is Tatarus::Tool`, an action
-    /// list with both actions). "The constant true" means constant folding of
-    /// boolean operators and of comparisons between literals: `true`,
-    /// `!false`, `1 == 1`, `if true then true else false`. It does not
-    /// include a condition that is true for every request this library
-    /// builds without being a constant, such as `context.hops_left >= 0` or
-    /// `context.sub_is_user || !context.sub_is_user`. Deciding those takes the
-    /// value ranges of the schema and a solver, and a permit that rests on
-    /// one of them loads. A unit test pins this.
+    /// list or disjunction covering both actions). Guaranteed-true conditions
+    /// include constant folding of boolean operators and literal comparisons,
+    /// schema-required `has` checks, reflexive equality / `in` / `like "*"` /
+    /// `containsAll([])` on total pure expressions, excluded-middle
+    /// disjunctions (`P || !P`, `x == c || x != c`, `x < c || x >= c`), and
+    /// domain-guaranteed bounds (`context.hops_left >= 0`,
+    /// `principal.trust_tier >= 0`, `principal.autonomy_level >= 1`).
     #[error(
         "permit is unscoped: principal, action and resource are unconstrained and no condition restricts it"
     )]
@@ -2029,28 +2028,45 @@ mod tests {
 
     #[test]
     fn known_limit_a_condition_that_is_true_for_every_request_but_is_not_a_constant_is_accepted() {
-        // Pins what the analysis does not decide. `hops_left` is never
-        // negative and the disjunction is a tautology, so each of these
-        // permits every call, and each loads: telling them from a real
-        // condition takes the value ranges of the schema and a solver. If
-        // one of them starts to be refused, this test fails, and the claim in
-        // the documentation of `FindingKind::UnscopedPermit` must change with
-        // it.
+        // Grok-6, TG-AUD-005, AG-AUD-028: Domain-bounded comparisons, excluded-middle
+        // disjunctions, exhaustive action disjunctions, schema-required `has` checks,
+        // reflexive pure paths, wildcard `like "*"`, and `containsAll([])` are all
+        // detected and refused as `UnscopedPermit`.
         for condition in [
             "context.hops_left >= 0",
+            "0 <= context.hops_left",
+            "principal.trust_tier >= 0",
+            "principal.trust_tier <= 3",
+            "principal.autonomy_level >= 1",
             r#"context.mode == "gateway" || context.mode != "gateway""#,
             "context.sub_is_user || !context.sub_is_user",
+            r#"action == Tatarus::Action::"tools/call" || action == Tatarus::Action::"tools/list""#,
+            "principal has namespace",
+            "context has tree.untrusted_content",
+            "principal.namespace == principal.namespace",
+            r#"decimal("1.0000") == decimal("1.0000")"#,
+            "principal in principal",
+            r#"principal.namespace like "*""#,
         ] {
             let text = format!(
                 r#"@id("all") permit (principal, action, resource) when {{ {condition} }};"#
             );
             assert_eq!(
                 errors(&lint_team(&text)),
-                Vec::<&FindingKind>::new(),
+                [&FindingKind::UnscopedPermit],
                 "{condition}"
             );
-            assert!(load_team(&text).is_ok(), "{condition}");
+            assert!(load_team(&text).is_err(), "{condition}");
         }
+
+        // Cedar also rejects empty set literals `[]` during schema validation;
+        // verify our guard still flags `UnscopedPermit` in addition to Cedar's check.
+        let empty_set_text = r#"@id("all") permit (principal, action, resource) when { context.scope.containsAll([]) };"#;
+        assert!(
+            errors(&lint_team(empty_set_text)).contains(&&FindingKind::UnscopedPermit),
+            "containsAll([]) must still emit UnscopedPermit"
+        );
+        assert!(load_team(empty_set_text).is_err());
     }
 
     const FORBID_HEAD: &str =

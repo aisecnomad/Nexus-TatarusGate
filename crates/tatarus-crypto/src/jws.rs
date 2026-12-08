@@ -10,7 +10,7 @@
 //!
 //! The classic JWS attacks let the token choose how it is checked: an `alg`
 //! of `none`, or `HS256` with the public key as the MAC key. Here the header
-//! never chooses. [`verify_compact`] takes a [`PublicKey`], the key's own
+//! never chooses. [`verify_compact_pinned`] takes a [`PublicKey`], the key's own
 //! algorithm is the only one tried, and the module has no MAC and no
 //! unsigned mode. That function does not read the header at all, so a token
 //! whose header lies about its algorithm still verifies under it, and other
@@ -117,7 +117,7 @@ pub fn sign_compact(
 ///
 /// The accessors say `unverified` because that is what the bytes are: use
 /// them to choose the key (for example by a `kid` in the header) and for
-/// nothing else, then call [`verify_compact`] and read the header and the
+/// nothing else, then call [`verify_compact_pinned`] and read the header and the
 /// payload from the [`VerifiedCompact`] it returns.
 ///
 /// A token is a credential. `Debug` prints lengths only, and the bytes are
@@ -216,9 +216,9 @@ pub fn split_compact(token: &str, max_len: usize) -> Result<CompactParts, JwsErr
 
 /// The header and payload of a compact JWS whose signature has been checked.
 ///
-/// A value of this type exists only as the result of [`verify_compact`]. The
-/// bytes are authentic for the key that was used; what they *say* is still
-/// for the caller to parse and judge.
+/// A value of this type exists only as the result of [`verify_compact_pinned`]
+/// or [`verify_compact_rs256_pinned`]. The bytes are authentic for the key that
+/// was used; what they *say* is still for the caller to parse and judge.
 #[derive(Clone, Copy)]
 pub struct VerifiedCompact<'a> {
     parts: &'a CompactParts,
@@ -256,7 +256,7 @@ impl fmt::Debug for VerifiedCompact<'_> {
 /// # Errors
 /// Returns [`JwsError::Signature`] when the signature has the wrong length
 /// for the key's algorithm or does not verify.
-pub fn verify_compact<'a>(
+pub(crate) fn verify_compact<'a>(
     parts: &'a CompactParts,
     key: &PublicKey,
 ) -> Result<VerifiedCompact<'a>, JwsError> {
@@ -268,7 +268,7 @@ pub fn verify_compact<'a>(
 /// names that key's algorithm.
 ///
 /// This is the function to call unless the caller applies its own header
-/// policy. [`verify_compact`] does not read the header, so a token whose
+/// policy. `verify_compact` does not read the header, so a token whose
 /// header says `none`, `HS256` or another key's algorithm still verifies
 /// under it; other verifiers of the same token then disagree with this one.
 ///

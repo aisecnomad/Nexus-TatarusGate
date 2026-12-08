@@ -19,6 +19,7 @@
 | `deny` | when a root `Cargo.toml` exists | `deny.toml` is present, and cargo-deny 0.22.3, built from crates.io with `--locked`, passes advisories, bans, licences and sources with `--locked --all-features` |
 | `msrv` | when a root `Cargo.toml` exists | the workspace checks (`cargo check --workspace --all-targets --locked`) on the `rust-version` the root `Cargo.toml` declares, which must be present |
 | `traceability` | when `docs/traceability/requirements` or `tools/traceability` exists | the requirements register validates; `coverage.md` is current; the tools' own tests. PyYAML from `requirements-traceability.txt` (hash-locked). The evidence check, which asks cargo to list each named test, runs in the `rust` lane after the test build |
+| `fork` | when `tools/ci/agentgateway` exists | replays `tools/ci/agentgateway/compatibility.patch` cleanly onto the pinned `agentgateway` base (`rehearse.sh`) and verifies the patched workspace |
 | `verified-ci` | always | the three repository-wide jobs succeeded and no lane failed (a lane may only be skipped because its directory is absent) |
 
 The workflow also runs weekly (Monday 05:23 UTC) so that cargo-deny sees new advisories, and the pinned tools are fetched and checked, without waiting for a push.
