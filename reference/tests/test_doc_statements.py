@@ -56,6 +56,45 @@ class PublishedStatements(unittest.TestCase):
         self.assertNotIn("production_database` with a destructive verb", body)
         self.assertNotIn("The deep-path auditor flags it", body)
 
+    def test_mutation_rule_holds_every_state_changing_call(self):
+        body = read("docs/architecture.md")
+        self.assertNotIn("cannot perform a destructive action without approval", body)
+        self.assertIn("needs approval for every call that changes state", body)
+        self.assertIn("for code execution whatever effect", body)
+        self.assertIn("by an agent at autonomy L3 or above", body)
+
+    def test_route_policy_offers_no_default_zone_or_fast_path_switch(self):
+        body = read("docs/getting-started.md")
+        for gone in ("defaultInputZone", "dataZones", "fastPath:", "spec.inspection.fastPath`", "on_escalation"):
+            self.assertNotIn(gone, body)
+        self.assertIn("`spec.inspection.fastPathOnMiss`", body)
+        self.assertIn("cannot be set to `fast_only`", body)
+        self.assertIn("a source with no valid grant in the Registry is Zone 3", body)
+
+    def test_route_policy_names_are_proposed_and_state_isolation_is_not_a_route_setting(self):
+        body = read("docs/getting-started.md")
+        # The specification defines no RoutePolicy resource and none of these keys.
+        for key in ("routerMode", "deepPath", "maxHops"):
+            self.assertRegex(body, rf"`spec\.[a-z]+\.{key}` \(proposed\)", key)
+        self.assertIn("RoutePolicy and its field names are proposed", body)
+        # stateIsolation is declared and signed in each Registry entry.
+        start = body.index("kind: RoutePolicy")
+        example = body[start : body.index("```", start)]
+        self.assertNotIn("stateIsolation", example)
+        self.assertNotIn("`spec.delegation.stateIsolation`", body)
+        self.assertIn("| `stateIsolation` | Registry entry |", body)
+        # The fast-path miss is specified, not built.
+        self.assertIn("That handling is not built yet", body)
+
+    def test_pages_use_the_specifications_action_classes_and_fast_path_outage_list(self):
+        started = read("docs/getting-started.md")
+        # read_only and additive are a tool's effect, not action classes.
+        self.assertNotIn("read_only,additive_write", started)
+        self.assertIn("--action-classes internal_record", started)
+        architecture = read("docs/architecture.md")
+        self.assertNotIn("A fast-path outage on high-impact routes returns 503", architecture)
+        self.assertIn("unless it sets `inspection.fastPathOnMiss` to `pass_tainted`", architecture)
+
     def test_examples_do_not_claim_the_tatarusgate_dev_domain(self):
         for relative in ("README.md", "SECURITY.md", "docs/getting-started.md", "CONTRIBUTING.md"):
             body = read(relative)
