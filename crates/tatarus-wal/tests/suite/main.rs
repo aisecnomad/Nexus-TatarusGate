@@ -6,6 +6,8 @@
 //! as the test functions, as it does in the other crates' test suites.
 
 #[cfg(test)]
+mod attribution;
+#[cfg(test)]
 mod common;
 #[cfg(test)]
 mod e2e;
@@ -17,6 +19,8 @@ mod hardening;
 mod quorum;
 #[cfg(test)]
 mod reconcile;
+#[cfg(test)]
+mod resolution;
 #[cfg(test)]
 mod statements;
 #[cfg(test)]
