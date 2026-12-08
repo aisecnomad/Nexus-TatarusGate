@@ -12,20 +12,26 @@ mod support;
 
 use std::time::Duration;
 
+use support::wal::{attested_intent, engine, intent};
 use support::{
     Phase1World, T0, catalog_with_self_grant, cnf_for, edge_peer, name, pod, scopes, service_root,
     spiffe, tls_peer,
 };
-use tatarus_core::{OperationId, Subject, ToolName, UnixMillis};
-use tatarus_crypto::{SignatureAlgorithm, sha256};
+use tatarus_canon::canonical_bytes_of;
+use tatarus_core::{ResourceUri, Subject, ToolName, UnixMillis};
+use tatarus_crypto::{SignatureAlgorithm, Signer, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_registry::StateIsolation;
 use tatarus_token::{MAX_PINNED_KEYS, MAX_TARGETS};
+use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
-    CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry, MintError,
-    RenewalRequest, ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest,
-    SUPERSEDED_KEY_GRACE, TokenService,
+    CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry,
+    MinimalEntryCatalogDoc, MintError, RenewalRequest, ResourceVerifyError, RevocationSelector,
+    RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE, SignedEntryCatalog, TokenService,
+    sign_minimal_entry_catalog,
 };
+use tatarus_trust::{payload_type, sign_statement};
+use tatarus_wal::statement::DispatchIntent;
 
 fn thumbprint(peer: &PeerIdentity) -> Confirmation {
     Confirmation::SvidThumbprint(*peer.certificate_thumbprint())
@@ -175,28 +181,66 @@ fn a_token_is_renewed_at_most_once() {
 }
 
 /// `TG-AUD-018`: a token minted for one operation is not renewed, so one operation has one token.
+/// Such a token comes only from an exchange held to the call's dispatch intent.
 #[test]
 fn an_operation_bound_token_is_not_renewed() {
     let world = Phase1World::new();
     let mut svc = world.new_service();
     let rev = RevocationSet::new();
-    let mut request = service_root(
-        &world,
-        "planner-agent",
-        &pod(32),
-        cnf_for(b"pod-32"),
-        "ledger-mcp",
-        &["ledger:read"],
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(33),
     );
-    request.operation_binding = Some((
-        OperationId::from_random([7; 16]),
-        sha256(b"one refund request"),
-    ));
-    let root = support::mint_root(&mut svc, &world, request, &rev, T0).unwrap();
+    let root = support::mint_root(
+        &mut svc,
+        &world,
+        service_root(
+            &world,
+            "planner-agent",
+            &pod(32),
+            cnf_for(b"pod-32"),
+            "specialist-agent",
+            &["a2a:invoke"],
+        ),
+        &rev,
+        T0,
+    )
+    .unwrap();
+
+    let refund = DispatchIntent {
+        txn: root.claims.txn.clone(),
+        sub: root.claims.sub.clone(),
+        actor: specialist.spiffe_id().clone(),
+        target: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
+        request_digest: sha256(b"one refund request"),
+        ..intent(&engine(), 7, T0)
+    };
+    let operation = (refund.operation_id.clone(), refund.request_digest);
+    let tool = refund.tool.clone();
+    svc.register_durable_intent(&attested_intent(&world, refund), T0)
+        .unwrap();
+    let bound = svc
+        .exchange(
+            ExchangeRequest {
+                target_tool: Some(tool),
+                operation_binding: Some(operation),
+                ..exchange_to(
+                    &root.compact_jws,
+                    ExchangeCaller::Direct(specialist.clone()),
+                    "payments-mcp",
+                    &["payments:refund"],
+                )
+            },
+            &world.roots,
+            &rev,
+            T0,
+        )
+        .unwrap();
 
     assert_eq!(
         svc.renew(
-            renewal(&root.compact_jws, "ledger-mcp", &edge_peer(&world)),
+            renewal(&bound.compact_jws, "payments-mcp", &specialist),
             &world.roots,
             &rev,
             T0.plus(Duration::from_secs(5)),
@@ -204,7 +248,9 @@ fn an_operation_bound_token_is_not_renewed() {
         .unwrap_err(),
         MintError::OperationBoundTokenNotRenewable,
     );
-    assert_eq!(svc.txn_record(&root.claims.txn).unwrap().calls_minted, 1);
+    assert_eq!(svc.txn_record(&root.claims.txn).unwrap().calls_minted, 2);
+    // That it is the operation's one token is pinned where the intent is
+    // (`one_token_is_minted_for_an_operation`).
 }
 
 /// `AG-AUD-003`: a tree is opened with the targets its entry agent can reach, so a catalog with
@@ -724,4 +770,307 @@ fn an_entry_declaring_another_namespace_is_not_admitted() {
         world.try_load_catalog(&mislabelled_agent),
         Err(CatalogError::NamespaceMismatch(entry)) if entry == name("specialist-agent")
     ));
+}
+
+/// `CCA-026`: one workload is not both an edge initiator and a forwarding gateway. The first
+/// starts trees and the second vouches for the actor of an exchange; one identity with both
+/// could open a tree and then speak for any agent in it.
+#[test]
+fn a_workload_is_not_both_an_edge_initiator_and_a_forwarding_gateway() {
+    let world = Phase1World::new();
+    let mut doc = world.default_catalog_doc();
+    doc.forwarding_gateways.insert(world.edge_spiffe.clone());
+    assert!(matches!(
+        world.try_load_catalog(&doc),
+        Err(CatalogError::DuplicateWorkloadIdentity(id)) if id == world.edge_spiffe
+    ));
+}
+
+/// `CCA-026`: the entry file carries each agent's grants and its state isolation, which two
+/// reviewers sign (Architecture specification, "Roots and state isolation"). A caller cannot ask
+/// for fewer: one reviewer's signature does not load, whatever minimum is passed.
+#[test]
+fn an_entry_file_signed_by_one_reviewer_is_not_loaded() {
+    let world = Phase1World::new();
+    let doc = world.default_catalog_doc();
+    let payload = tatarus_canon::canonical_bytes_of(&doc).unwrap();
+    let one: [&dyn tatarus_crypto::Signer; 1] = [&world.reviewer_a_key];
+    let envelope =
+        tatarus_trust::sign_statement(tatarus_trust::payload_type::REGISTRY, &payload, &one)
+            .unwrap();
+    let bytes = tatarus_canon::canonical_bytes_of(&envelope).unwrap();
+
+    for asked in [0, 1, 2] {
+        assert!(
+            matches!(
+                SignedEntryCatalog::load_from_bytes(&bytes, &world.roots, asked, T0),
+                Err(CatalogError::SignatureVerification(
+                    tatarus_trust::StatementError::InsufficientSigners {
+                        required: 2,
+                        found: 1
+                    }
+                ))
+            ),
+            "a minimum of {asked} was asked for"
+        );
+    }
+    // The signing helper verifies what it signs, so it does not emit such a file either.
+    assert!(sign_minimal_entry_catalog(&doc, &world.roots, &one, 1, T0).is_err());
+
+    // Two reviewers load, and the catalog says how many signed. A caller may ask for more.
+    let (bytes, loaded) = world.sign_and_load_catalog(&doc);
+    assert_eq!(loaded.reviewers(), 2);
+    assert!(matches!(
+        SignedEntryCatalog::load_from_bytes(&bytes, &world.roots, 3, T0),
+        Err(CatalogError::SignatureVerification(
+            tatarus_trust::StatementError::InsufficientSigners {
+                required: 3,
+                found: 2
+            }
+        ))
+    ));
+}
+
+/// `F118-3`: a grant toward an agent names only scopes that agent accepts, as a grant toward a
+/// backend names only scopes the backend supports. Before, any scope name could be granted
+/// toward an agent, and it then set the ceiling of every tree that reached it.
+#[test]
+fn a_grant_toward_an_agent_names_only_scopes_the_agent_accepts() {
+    let world = Phase1World::new();
+
+    // The planner is granted a payment scope at the specialist, which accepts delegation only.
+    let mut widened = world.default_catalog_doc();
+    let planner = widened
+        .agents
+        .iter_mut()
+        .find(|entry| entry.name == name("planner-agent"))
+        .unwrap();
+    planner
+        .allowed_targets
+        .get_mut(&name("specialist-agent"))
+        .unwrap()
+        .extend(scopes(&["payments:refund"]));
+    assert!(matches!(
+        world.try_load_catalog(&widened),
+        Err(CatalogError::InvalidGrantTarget { agent, backend })
+            if agent == name("planner-agent") && backend == name("specialist-agent")
+    ));
+
+    // An agent that declares no scope accepts none.
+    let mut undeclared = world.default_catalog_doc();
+    undeclared
+        .agents
+        .iter_mut()
+        .find(|entry| entry.name == name("specialist-agent"))
+        .unwrap()
+        .supported_scopes
+        .clear();
+    assert!(matches!(
+        world.try_load_catalog(&undeclared),
+        Err(CatalogError::InvalidGrantTarget { agent, backend })
+            if agent == name("planner-agent") && backend == name("specialist-agent")
+    ));
+
+    // The file as shipped declares what each called agent accepts, and loads.
+    assert!(world.try_load_catalog(&world.default_catalog_doc()).is_ok());
+}
+
+/// `F118-3`: a candidate agent is held to the rules the file's own entries are: its namespace
+/// is its identity's, and its grants name registered targets and scopes they accept.
+#[test]
+fn a_candidate_agent_is_held_to_the_rules_of_the_file() {
+    let world = Phase1World::new();
+    let (_, catalog) = world.sign_and_load_catalog(&world.default_catalog_doc());
+    let candidate = || tatarus_token_service::MinimalAgentEntry {
+        name: name("reporting-agent"),
+        namespace: tatarus_core::Namespace::parse("finance").unwrap(),
+        spiffe_id: spiffe("finance", "reporting-agent"),
+        resource_uri: None,
+        image_digest: sha256(b"reporting-image-v1"),
+        state_isolation: Some(StateIsolation::PerTxnPod),
+        max_hops: Some(1),
+        supported_scopes: scopes(&[]),
+        allowed_targets: [(name("ledger-mcp"), scopes(&["ledger:read"]))].into(),
+    };
+    assert_eq!(catalog.check_agent_admission(&candidate()), Ok(()));
+
+    let mut mislabelled = candidate();
+    mislabelled.namespace = tatarus_core::Namespace::parse("billing").unwrap();
+    assert_eq!(
+        catalog.check_agent_admission(&mislabelled),
+        Err(CatalogError::NamespaceMismatch(name("reporting-agent")))
+    );
+
+    let grant_refused = |target: &str, scope: &str| {
+        let mut entry = candidate();
+        entry.allowed_targets = [(name(target), scopes(&[scope]))].into();
+        assert_eq!(
+            catalog.check_agent_admission(&entry),
+            Err(CatalogError::InvalidGrantTarget {
+                agent: name("reporting-agent"),
+                backend: name(target),
+            }),
+            "{scope} at {target}"
+        );
+    };
+    // A backend that is not registered, a scope a backend does not support, a scope an agent
+    // does not accept, and the candidate itself, which has no audience and accepts no scope.
+    grant_refused("unknown-mcp", "ledger:read");
+    grant_refused("ledger-mcp", "payments:refund");
+    grant_refused("specialist-agent", "payments:refund");
+    grant_refused("reporting-agent", "a2a:invoke");
+
+    // A candidate that can be called may grant toward itself the scopes it accepts, as the
+    // same entry may in a signed file, and no others.
+    let callable = |granted: &str| {
+        let mut entry = candidate();
+        entry.resource_uri = Some(ResourceUri::parse("https://reporting.internal/a2a").unwrap());
+        entry.supported_scopes = scopes(&["a2a:invoke"]);
+        entry.allowed_targets = [(name("reporting-agent"), scopes(&[granted]))].into();
+        entry
+    };
+    assert_eq!(
+        catalog.check_agent_admission(&callable("a2a:invoke")),
+        Ok(())
+    );
+    let mut in_a_file = world.default_catalog_doc();
+    in_a_file.agents.push(callable("a2a:invoke"));
+    assert!(world.try_load_catalog(&in_a_file).is_ok());
+    let refused_at_itself = Err(CatalogError::InvalidGrantTarget {
+        agent: name("reporting-agent"),
+        backend: name("reporting-agent"),
+    });
+    assert_eq!(
+        catalog.check_agent_admission(&callable("ledger:read")),
+        refused_at_itself
+    );
+    // Accepting the scope is not enough: with no audience the candidate cannot be called.
+    let mut no_audience = callable("a2a:invoke");
+    no_audience.resource_uri = None;
+    assert_eq!(
+        catalog.check_agent_admission(&no_audience),
+        refused_at_itself
+    );
+}
+
+/// `F118-3`: the file's schema changed when agents began to declare the scopes they accept. A
+/// file of the schema before it is not loaded: its grants toward agents were never held to a
+/// declared scope.
+#[test]
+fn an_entry_file_of_the_schema_before_declared_agent_scopes_is_not_loaded() {
+    let world = Phase1World::new();
+    let mut earlier = world.default_catalog_doc();
+    earlier.schema = "tatarusgate/minimal-entry-catalog/v1".to_owned();
+    // This crate does not sign one.
+    assert_eq!(
+        world.try_load_catalog(&earlier).err(),
+        Some(CatalogError::InvalidHeader)
+    );
+
+    // One that two reviewers signed before the schema changed is not loaded either. The
+    // envelope is made as theirs was, without this crate's check of what it signs. The same
+    // file under today's schema is loaded, so the refusal is for the schema.
+    let signed = |doc: &MinimalEntryCatalogDoc| {
+        let signers: [&dyn Signer; 2] = [&world.reviewer_a_key, &world.reviewer_b_key];
+        let payload = canonical_bytes_of(doc).unwrap();
+        let envelope = sign_statement(payload_type::REGISTRY, &payload, &signers).unwrap();
+        canonical_bytes_of(&envelope).unwrap()
+    };
+    let load = |bytes: &[u8]| SignedEntryCatalog::load_from_bytes(bytes, &world.roots, 2, T0);
+    assert_eq!(
+        load(&signed(&earlier)).err(),
+        Some(CatalogError::InvalidHeader)
+    );
+    assert!(load(&signed(&world.default_catalog_doc())).is_ok());
+    assert_eq!(MINIMAL_ENTRY_SCHEMA, "tatarusgate/minimal-entry-catalog/v2");
+}
+
+/// `F118-6`: the store holds the trees that are live, not every tree there has been. A tree that
+/// has ended goes with the lineage records of its tokens when the next tree is opened, and a
+/// token of a tree that was dropped mints nothing.
+#[test]
+fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+    let edge = edge_peer(&world);
+    let open = |svc: &mut TokenService, n: u32, tag: &[u8], now: UnixMillis| {
+        support::mint_root(
+            svc,
+            &world,
+            service_root(
+                &world,
+                "planner-agent",
+                &pod(n),
+                cnf_for(tag),
+                "ledger-mcp",
+                &["ledger:read"],
+            ),
+            &rev,
+            now,
+        )
+        .unwrap()
+    };
+
+    // One tree with a root and a renewal: two lineage records.
+    let first = open(&mut svc, 61, b"pod-61", T0);
+    let renewed = svc
+        .renew(
+            renewal(&first.compact_jws, "ledger-mcp", &edge),
+            &world.roots,
+            &rev,
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap();
+    let ends_at = svc.txn_record(&first.claims.txn).unwrap().expires_at;
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (1, 2));
+
+    // A second tree, opened a millisecond before the first ends, drops nothing.
+    let just_before = ends_at.minus(Duration::from_millis(1));
+    let second = open(&mut svc, 62, b"pod-62", just_before);
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (2, 3));
+
+    // The first tree has ended. Nothing is dropped behind a caller's back, and a scheduler may
+    // ask; the tree that is live stays, with its record.
+    assert_eq!(svc.drop_ended_trees(just_before), 0);
+    assert_eq!(svc.drop_ended_trees(ends_at), 1);
+    assert_eq!(svc.drop_ended_trees(ends_at), 0);
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (1, 1));
+    assert!(svc.txn_record(&first.claims.txn).is_none());
+    assert!(svc.txn_record(&second.claims.txn).is_some());
+
+    // No token outlives its tree, so a token of a dropped tree is refused for its expiry
+    // before the store is asked. Under a clock that ran back the token verifies again, and
+    // then it is the store that refuses it: its tree is gone, and nothing is minted.
+    let ran_back = T0.plus(Duration::from_secs(10));
+    assert_eq!(
+        svc.renew(
+            renewal(&renewed.compact_jws, "ledger-mcp", &edge),
+            &world.roots,
+            &rev,
+            ran_back,
+        )
+        .unwrap_err(),
+        MintError::TreeExpiredOrExhausted
+    );
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (1, 1));
+
+    // Opening a tree makes the room itself.
+    let after_second = svc
+        .txn_record(&second.claims.txn)
+        .unwrap()
+        .expires_at
+        .plus(Duration::from_secs(1));
+    let third = open(&mut svc, 63, b"pod-63", after_second);
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (1, 1));
+    assert!(svc.txn_record(&third.claims.txn).is_some());
+
+    // A pod's binding is not dropped with its tree: a pod that held one tree's state does not
+    // serve another.
+    assert_eq!(held.pod_bindings, 3);
 }
