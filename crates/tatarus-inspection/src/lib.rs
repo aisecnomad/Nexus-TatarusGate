@@ -131,8 +131,9 @@ pub use spotlight::{
 };
 pub use streaming::{
     DEFAULT_HOLD_BACK_BYTES, DEFAULT_MAX_BUFFERED_RESPONSE_BYTES, DEFAULT_MAX_TOOL_CALL_BYTES,
-    DEFAULT_POLICY_NOTICE, StreamAction, StreamFilter, StreamFilterConfig, StreamFindingKind,
-    ToolCallDeltaBuffer, ToolDeltaError, scan_whole_tool_result,
+    DEFAULT_POLICY_NOTICE, STREAM_SCAN_BATCH_BYTES, STREAM_SCAN_CREDIT_INITIAL_BYTES,
+    STREAM_SCAN_WORK_PER_INPUT_BYTE, StreamAction, StreamFilter, StreamFilterConfig,
+    StreamFindingKind, ToolCallDeltaBuffer, ToolDeltaError, scan_whole_tool_result,
 };
 pub use zones::{
     ArgZoneIndex, ArgZoneResolution, BlockAttribution, BlockOrigin, BlockProvenanceTracker,
