@@ -60,6 +60,7 @@ class SessionTrees:
                 expires INTEGER NOT NULL, closed INTEGER NOT NULL CHECK(closed IN (0,1)))""")
             db.execute("""CREATE TABLE IF NOT EXISTS idp_superseded(
                 handle TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                issued INTEGER NOT NULL, expires INTEGER NOT NULL,
                 PRIMARY KEY(handle, fingerprint))""")
             db.execute("""CREATE TABLE IF NOT EXISTS idp_tree(
                 txn TEXT PRIMARY KEY, handle TEXT NOT NULL, expires INTEGER NOT NULL)""")
@@ -74,7 +75,7 @@ class SessionTrees:
                 raise ValueError("edge credential is outside its lifetime")
             if db.execute("SELECT 1 FROM revoked WHERE txn=?", (txn,)).fetchone() is not None:
                 raise ValueError("delegation tree is revoked")
-            row = db.execute("SELECT fingerprint,issued,closed FROM idp_session WHERE handle=?",
+            row = db.execute("SELECT fingerprint,issued,expires,closed FROM idp_session WHERE handle=?",
                              (grant.handle,)).fetchone()
             if row:
                 superseded = (
@@ -87,10 +88,19 @@ class SessionTrees:
                         ).fetchone() is not None
                     )
                 )
-                if row[2] or superseded:
+                if row[3] or superseded:
                     raise ValueError("closed session or superseded edge credential")
-                if row[0] != grant.fingerprint:
-                    db.execute("INSERT OR IGNORE INTO idp_superseded VALUES (?,?)", (grant.handle, row[0]))
+                # Bounded retention: only same-second supersessions need idp_superseded entries;
+                # any credential from an earlier second is already rejected by row[1] > grant.issued.
+                db.execute(
+                    "DELETE FROM idp_superseded WHERE handle=? AND (issued<? OR expires<=?)",
+                    (grant.handle, grant.issued, now),
+                )
+                if row[0] != grant.fingerprint and row[1] == grant.issued:
+                    db.execute(
+                        "INSERT OR IGNORE INTO idp_superseded VALUES (?,?,?,?)",
+                        (grant.handle, row[0], row[1], row[2]),
+                    )
             db.execute("""INSERT INTO idp_session VALUES (?,?,?,?,0) ON CONFLICT(handle) DO UPDATE SET
                           fingerprint=excluded.fingerprint, issued=excluded.issued, expires=excluded.expires""",
                        (grant.handle, grant.fingerprint, grant.issued, grant.expires))
@@ -137,6 +147,7 @@ class SessionTrees:
             if answer["active"]:
                 return "active"
             db.execute("UPDATE idp_session SET closed=1 WHERE handle=?", (grant.handle,))
+            db.execute("DELETE FROM idp_superseded WHERE handle=?", (grant.handle,))
             db.execute("""INSERT OR IGNORE INTO revoked(txn)
                           SELECT txn FROM idp_tree WHERE handle=? AND expires>?""", (grant.handle, self.now()))
             return "inactive"

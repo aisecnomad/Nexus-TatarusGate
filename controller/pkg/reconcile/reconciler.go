@@ -901,18 +901,18 @@ func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]ed2
 	if len(snap.DSSEEnvelopeJSON) == 0 || len(snap.DSSEEnvelopeJSON) > maxRegistryEnvelopeBytes {
 		return 0, ErrInvalidSnapshotSignature
 	}
-	var env registryDSSEEnvelope
-	dec := json.NewDecoder(bytes.NewReader(snap.DSSEEnvelopeJSON))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&env); err != nil || dec.More() {
-		return 0, fmt.Errorf("%w: %v", ErrInvalidSnapshotSignature, err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err == nil {
-		return 0, ErrInvalidSnapshotSignature
+	env, err := parseStrictDSSEEnvelope(snap.DSSEEnvelopeJSON)
+	if err != nil {
+		return 0, err
 	}
 	if env.PayloadType != RegistryBundlePayloadType || len(env.Signatures) < MinRegistryReviewers || len(env.Signatures) > maxRegistrySignatures {
 		return 0, ErrInvalidSnapshotSignature
+	}
+	if !isCanonicalSHA256Hex(snap.PayloadDigestHex) {
+		return 0, fmt.Errorf("%w: non-canonical payload digest", ErrInvalidSnapshotSignature)
+	}
+	if snap.ParentDigestHex != "" && !isCanonicalSHA256Hex(snap.ParentDigestHex) {
+		return 0, fmt.Errorf("%w: non-canonical parent digest", ErrInvalidSnapshotSignature)
 	}
 	payloadBytes, err := base64.StdEncoding.Strict().DecodeString(env.Payload)
 	if err != nil {
@@ -920,7 +920,7 @@ func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]ed2
 	}
 	sum := sha256.Sum256(payloadBytes)
 	computedDigest := hex.EncodeToString(sum[:])
-	if subtle.ConstantTimeCompare([]byte(computedDigest), []byte(strings.ToLower(snap.PayloadDigestHex))) != 1 {
+	if subtle.ConstantTimeCompare([]byte(computedDigest), []byte(snap.PayloadDigestHex)) != 1 {
 		return 0, fmt.Errorf("%w: payload digest mismatch", ErrInvalidSnapshotSignature)
 	}
 
@@ -943,15 +943,9 @@ func verifyRegistrySnapshotDSSE(snap *RegistrySnapshot, reviewers map[string]ed2
 		return len(verifiedKeyIDs), ErrInsufficientReviewers
 	}
 
-	var signed signedRegistryPayload
-	pdec := json.NewDecoder(bytes.NewReader(payloadBytes))
-	pdec.DisallowUnknownFields()
-	if err := pdec.Decode(&signed); err != nil || pdec.More() {
-		return 0, fmt.Errorf("%w: %v", ErrInvalidSnapshotSignature, err)
-	}
-	var extraPayload any
-	if err := pdec.Decode(&extraPayload); err == nil {
-		return 0, ErrInvalidSnapshotSignature
+	signed, err := parseStrictRegistryPayload(payloadBytes)
+	if err != nil {
+		return 0, err
 	}
 	if signed.Version != snap.Version || signed.ParentDigest != snap.ParentDigestHex || len(signed.Backends) != len(snap.Backends) {
 		return 0, fmt.Errorf("%w: snapshot fields disagree with signed DSSE payload", ErrInvalidSnapshotSignature)

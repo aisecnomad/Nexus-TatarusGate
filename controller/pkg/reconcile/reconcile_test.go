@@ -795,3 +795,126 @@ func buildSignedRegistrySnapshot(
 		DSSEEnvelopeJSON:  envBytes,
 	}
 }
+
+func TestControlPlaneReconciler_StrictDSSEEnvelopeAndCanonicalHex(t *testing.T) {
+	pub1, priv1 := deterministicEd25519Key(t, 0x31)
+	pub2, priv2 := deterministicEd25519Key(t, 0x32)
+	rec := NewControlPlaneReconciler(60 * time.Second)
+	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PublicKey: pub1},
+		{KeyID: "rev-2", PublicKey: pub2},
+	}); err != nil {
+		t.Fatalf("ConfigureRegistryTrust: %v", err)
+	}
+
+	signers := map[string][]byte{"rev-1": priv1, "rev-2": priv2}
+	makeEnvelope := func(payloadBytes []byte, wrapKeyID func(string) string) []byte {
+		pae := dssePAE(RegistryBundlePayloadType, payloadBytes)
+		var sigs []string
+		for _, id := range []string{"rev-1", "rev-2"} {
+			sig := ed25519.Sign(ed25519.PrivateKey(signers[id]), pae)
+			kid := id
+			if wrapKeyID != nil {
+				kid = wrapKeyID(id)
+			}
+			sigs = append(sigs, `{"keyid":`+kid+`,"sig":"`+base64.StdEncoding.EncodeToString(sig)+`"}`)
+		}
+		return []byte(`{"payloadType":"` + RegistryBundlePayloadType + `","payload":"` +
+			base64.StdEncoding.EncodeToString(payloadBytes) +
+			`","signatures":[` + sigs[0] + `,` + sigs[1] + `]}`)
+	}
+
+	// 1. Duplicate keys inside signed payload are strictly refused.
+	dupPayload := []byte(`{"version":1,"backends":["alpha"],"backends":["evil"]}`)
+	dupSum := sha256.Sum256(dupPayload)
+	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:          1,
+		PayloadDigestHex: hex.EncodeToString(dupSum[:]),
+		Backends:         []string{"evil"},
+		DSSEEnvelopeJSON: makeEnvelope(dupPayload, func(id string) string { return `"` + id + `"` }),
+	})
+	if !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected duplicate payload key rejection, got %v", err)
+	}
+
+	// 2. Case-folded envelope keys (PAYLOADTYPE/PAYLOAD/SIGNATURES) are refused.
+	goodPayload := []byte(`{"version":1,"backends":["alpha"]}`)
+	goodSum := sha256.Sum256(goodPayload)
+	goodDigest := hex.EncodeToString(goodSum[:])
+	goodPAE := dssePAE(RegistryBundlePayloadType, goodPayload)
+	sig1 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv1, goodPAE))
+	sig2 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv2, goodPAE))
+	foldedEnv := []byte(`{"PAYLOADTYPE":"` + RegistryBundlePayloadType + `","PAYLOAD":"` +
+		base64.StdEncoding.EncodeToString(goodPayload) +
+		`","SIGNATURES":[{"KEYID":"rev-1","SIG":"` + sig1 + `"},{"KEYID":"rev-2","SIG":"` + sig2 + `"}]}`)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:          1,
+		PayloadDigestHex: goodDigest,
+		Backends:         []string{"alpha"},
+		DSSEEnvelopeJSON: foldedEnv,
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected case-folded envelope key rejection, got %v", err)
+	}
+
+	// 3. Lone UTF-16 surrogate in JSON string, UTF-8 BOM, and invalid UTF-8 bytes are refused.
+	loneEnv := makeEnvelope(goodPayload, func(id string) string { return `"` + id + `\udc00"` })
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:          1,
+		PayloadDigestHex: goodDigest,
+		Backends:         []string{"alpha"},
+		DSSEEnvelopeJSON: loneEnv,
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected lone surrogate escape rejection, got %v", err)
+	}
+
+	validEnv := makeEnvelope(goodPayload, func(id string) string { return `"` + id + `"` })
+	bomEnv := append([]byte{0xEF, 0xBB, 0xBF}, validEnv...)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:          1,
+		PayloadDigestHex: goodDigest,
+		Backends:         []string{"alpha"},
+		DSSEEnvelopeJSON: bomEnv,
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected UTF-8 BOM rejection, got %v", err)
+	}
+
+	badUTF8Payload := []byte("{\"version\":1,\"backends\":[\"alpha\xff\"]}")
+	badUTF8Sum := sha256.Sum256(badUTF8Payload)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:          1,
+		PayloadDigestHex: hex.EncodeToString(badUTF8Sum[:]),
+		Backends:         []string{"alpha\xff"},
+		DSSEEnvelopeJSON: makeEnvelope(badUTF8Payload, func(id string) string { return `"` + id + `"` }),
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected invalid UTF-8 signed payload rejection, got %v", err)
+	}
+
+	// 4. Uppercase PayloadDigestHex is refused at the boundary rather than wedging subsequent parent_digest.
+	upperDigest := ""
+	for i := 0; i < len(goodDigest); i++ {
+		c := goodDigest[i]
+		if c >= 'a' && c <= 'f' {
+			upperDigest += string(c - 'a' + 'A')
+		} else {
+			upperDigest += string(c)
+		}
+	}
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:          1,
+		PayloadDigestHex: upperDigest,
+		Backends:         []string{"alpha"},
+		DSSEEnvelopeJSON: validEnv,
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected uppercase PayloadDigestHex rejection, got %v", err)
+	}
+
+	// 5. Canonical lowercase v1 followed by v2 chains cleanly.
+	v1 := buildSignedRegistrySnapshot(t, 1, "", []string{"alpha"}, map[string]string{"alpha": "billing"}, signers)
+	if err := rec.ApplyRegistrySnapshot(v1); err != nil {
+		t.Fatalf("v1 ApplyRegistrySnapshot: %v", err)
+	}
+	v2 := buildSignedRegistrySnapshot(t, 2, v1.PayloadDigestHex, []string{"alpha"}, map[string]string{"alpha": "billing"}, signers)
+	if err := rec.ApplyRegistrySnapshot(v2); err != nil {
+		t.Fatalf("v2 ApplyRegistrySnapshot: %v", err)
+	}
+}

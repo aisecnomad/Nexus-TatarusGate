@@ -162,3 +162,36 @@ class SessionChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "revoked"):
             self.registry.attach(refreshed_same_sec, revoked_txn)
 
+        # Bounded retention: same-second entry is kept while issued == self.now, pruned once issued advances,
+        # and cleared completely on session close.
+        with evidence.transaction(self.db) as conn:
+            same_sec_rows = conn.execute(
+                "SELECT count(*) FROM idp_superseded WHERE handle=?", (self.grant.handle,)
+            ).fetchone()[0]
+        self.assertEqual(same_sec_rows, 1)
+
+        self.now += 1
+        next_sec = self.new_grant(jti="next-second-refresh", iat=self.now, exp=self.now + 1600)
+        self.registry.attach(next_sec, self.txn)
+        with evidence.transaction(self.db) as conn:
+            after_advance_rows = conn.execute(
+                "SELECT count(*) FROM idp_superseded WHERE handle=?", (self.grant.handle,)
+            ).fetchone()[0]
+        self.assertEqual(after_advance_rows, 0)
+
+        same_next_sec = self.new_grant(jti="same-next-second-refresh", iat=self.now, exp=self.now + 1600)
+        self.registry.attach(same_next_sec, self.txn)
+        with evidence.transaction(self.db) as conn:
+            same_next_rows = conn.execute(
+                "SELECT count(*) FROM idp_superseded WHERE handle=?", (self.grant.handle,)
+            ).fetchone()[0]
+        self.assertEqual(same_next_rows, 1)
+
+        self.assertEqual(self.registry.poll(same_next_sec, lambda _: {"active": False}), "inactive")
+        with evidence.transaction(self.db) as conn:
+            after_close_rows = conn.execute(
+                "SELECT count(*) FROM idp_superseded WHERE handle=?", (self.grant.handle,)
+            ).fetchone()[0]
+        self.assertEqual(after_close_rows, 0)
+
+

@@ -190,21 +190,24 @@ function argumentsJson(args: Record<string, unknown>): ApprovalSubject["argument
   return out;
 }
 
-function valueHasLoneSurrogate(value: unknown, seen = new Set<object>()): boolean {
+const MAX_SURROGATE_SCAN_DEPTH = 64;
+
+function valueHasLoneSurrogate(value: unknown, seen = new Set<object>(), depth = 0): boolean {
   if (typeof value === "string") return !value.isWellFormed();
   if (value === null || typeof value !== "object") return false;
+  if (depth >= MAX_SURROGATE_SCAN_DEPTH) return true;
   if (seen.has(value)) return false;
   seen.add(value);
   if (Array.isArray(value)) {
     for (const item of value) {
-      if (valueHasLoneSurrogate(item, seen)) return true;
+      if (valueHasLoneSurrogate(item, seen, depth + 1)) return true;
     }
     return false;
   }
   for (const key of Object.keys(value)) {
     if (!key.isWellFormed()) return true;
     const prop = Object.getOwnPropertyDescriptor(value, key)?.value;
-    if (valueHasLoneSurrogate(prop, seen)) return true;
+    if (valueHasLoneSurrogate(prop, seen, depth + 1)) return true;
   }
   return false;
 }
@@ -217,18 +220,22 @@ function actorChainsEqual(
   left: ApprovalSubject["actorChain"] | undefined,
   right: ApprovalSubject["actorChain"] | undefined,
 ): boolean {
-  let a = left;
-  let b = right;
+  let a: unknown = left;
+  let b: unknown = right;
   const seenA = new Set<object>();
   const seenB = new Set<object>();
   while (a !== undefined || b !== undefined) {
-    if (a === undefined || b === undefined) return false;
+    if (a === undefined || b === undefined || a === null || b === null) return false;
+    if (typeof a !== "object" || typeof b !== "object") return false;
     if (seenA.has(a) || seenB.has(b)) return false;
     seenA.add(a);
     seenB.add(b);
-    if (a.sub !== b.sub) return false;
-    a = a.act;
-    b = b.act;
+    const nodeA = a as { sub?: unknown; act?: unknown };
+    const nodeB = b as { sub?: unknown; act?: unknown };
+    if (typeof nodeA.sub !== "string" || typeof nodeB.sub !== "string") return false;
+    if (nodeA.sub !== nodeB.sub) return false;
+    a = nodeA.act;
+    b = nodeB.act;
   }
   return true;
 }

@@ -632,5 +632,28 @@ test("decide refuses top-level and deep lone surrogates without crashing receipt
   });
   assert.equal(badAncestorRes.decision, "deny");
   assert.equal(badAncestorRes.reason, "approval_mismatch");
+
+  // 5. Runtime JSON-null `act` does not crash actorChainsEqual and deeply nested (>64) objects fail closed.
+  const nullActRes = decide({
+    ...paidCall,
+    newDelegation: true,
+    exchange: exchangeInput({
+      parent: parentToken({ act: null as never }),
+      presenterSpiffeId: SIBLING,
+      approvalDigest: paidCall.approval!.presentedDigest,
+    }),
+  });
+  assert.equal(nullActRes.decision, "deny");
+  assert.equal(nullActRes.reason, "approval_mismatch");
+
+  let deeplyNested: Record<string, unknown> = { ok: 1 };
+  for (let i = 0; i < 70; i++) {
+    deeplyNested = { nested: deeplyNested };
+  }
+  const depthRes = decide(base({ arguments: { deep: deeplyNested } }));
+  assert.equal(depthRes.decision, "deny");
+  assert.equal(depthRes.reason, "malformed");
+  assert.equal(depthRes.http, 400);
 });
+
 
