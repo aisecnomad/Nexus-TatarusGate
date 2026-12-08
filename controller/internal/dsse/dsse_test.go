@@ -4,7 +4,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -84,7 +86,14 @@ func TestVerifyRefusals(t *testing.T) {
 		"duplicate counts once":  {&Envelope{PayloadType: pt, Payload: enc, Signatures: []Signature{good, good}}, 2},
 		"malformed base64":       {&Envelope{PayloadType: pt, Payload: "!!!", Signatures: []Signature{good}}, 1},
 		"non-canonical base64":   {&Envelope{PayloadType: pt, Payload: "Ym9keR==", Signatures: []Signature{good}}, 1},
+		"payload newline":        {&Envelope{PayloadType: pt, Payload: "Ym9k\neQ==", Signatures: []Signature{good}}, 1},
+		"payload cr":             {&Envelope{PayloadType: pt, Payload: "Ym9k\ryQ==", Signatures: []Signature{good}}, 1},
+		"payload crlf":           {&Envelope{PayloadType: pt, Payload: "Ym9k\r\nyQ==", Signatures: []Signature{good}}, 1},
+		"payloadtype over 256":   {&Envelope{PayloadType: strings.Repeat("t", MaxPayloadTypeLen+1), Payload: enc, Signatures: []Signature{good}}, 1},
+		"payloadtype bad utf8":   {&Envelope{PayloadType: "application/\xff", Payload: enc, Signatures: []Signature{good}}, 1},
 		"bad signature encoding": {&Envelope{PayloadType: pt, Payload: enc, Signatures: []Signature{{KeyID: "a", Sig: "%%%"}}}, 1},
+		"signature newline":      {&Envelope{PayloadType: pt, Payload: enc, Signatures: []Signature{{KeyID: "a", Sig: good.Sig[:10] + "\n" + good.Sig[11:]}}}, 1},
+		"signature cr":           {&Envelope{PayloadType: pt, Payload: enc, Signatures: []Signature{{KeyID: "a", Sig: good.Sig[:10] + "\r" + good.Sig[11:]}}}, 1},
 		"short signature":        {&Envelope{PayloadType: pt, Payload: enc, Signatures: []Signature{{KeyID: "a", Sig: base64.StdEncoding.EncodeToString([]byte("short"))}}}, 1},
 		"too many signatures":    {&Envelope{PayloadType: pt, Payload: enc, Signatures: many}, 1},
 	}
@@ -143,5 +152,152 @@ func TestVerifyRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
 				t.Fatalf("small-order point %d (sign=%#x) was accepted: %v", i, signBit, err)
 			}
 		}
+	}
+}
+
+func TestVerifyRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
+	payload := []byte(`{"forged":true}`)
+	const pt = "application/vnd.test+json"
+	enc := base64.StdEncoding.EncodeToString(payload)
+
+	var forgedSig [ed25519.SignatureSize]byte
+	forgedSig[0] = 0x01
+	encodedSig := base64.StdEncoding.EncodeToString(forgedSig[:])
+
+	// Test y = p, y = p + 1, y = p + 2, and y = 2^255 - 1 with both sign bits.
+	offsets := []byte{0xed, 0xee, 0xef, 0xff}
+	for _, low := range offsets {
+		for _, signBit := range []byte{0x00, 0x80} {
+			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
+			copy(pub, ed25519FieldPrime[:])
+			pub[0] = low
+			pub[31] |= signBit
+
+			if _, ok := canonicalEd25519Key(pub); ok {
+				t.Fatalf("canonicalEd25519Key accepted non-canonical y (low=%#x, sign=%#x)", low, signBit)
+			}
+
+			env := &Envelope{
+				PayloadType: pt,
+				Payload:     enc,
+				Signatures:  []Signature{{KeyID: "noncanon", Sig: encodedSig}},
+			}
+			ring := map[string]ed25519.PublicKey{"noncanon": pub}
+			if _, _, err := Verify(env, ring, 1); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("non-canonical key (low=%#x, sign=%#x) was accepted: %v", low, signBit, err)
+			}
+		}
+	}
+
+	// Verify p - 2 is canonical when not small-order.
+	var below [ed25519.PublicKeySize]byte
+	copy(below[:], ed25519FieldPrime[:])
+	below[0] = 0xeb
+	if !isCanonicalEd25519(below) {
+		t.Fatal("p - 2 should satisfy isCanonicalEd25519")
+	}
+
+	// Ensure a valid canonical key works across Verify and VerifyWithPayloadType.
+	pa, sa := newKey(t)
+	validEnv := &Envelope{
+		PayloadType: pt,
+		Payload:     enc,
+		Signatures:  []Signature{sign(t, pt, payload, "good", sa)},
+	}
+	if _, _, err := Verify(validEnv, map[string]ed25519.PublicKey{"good": pa}, 1); err != nil {
+		t.Fatalf("valid canonical key failed: %v", err)
+	}
+}
+
+func TestVerifyWithPayloadType(t *testing.T) {
+	pa, sa := newKey(t)
+	keys := map[string]ed25519.PublicKey{"a": pa}
+	payload := []byte(`{"grant":true}`)
+	const expectedPT = "application/vnd.tatarus.grant+json"
+	env := &Envelope{
+		PayloadType: expectedPT,
+		Payload:     base64.StdEncoding.EncodeToString(payload),
+		Signatures:  []Signature{sign(t, expectedPT, payload, "a", sa)},
+	}
+
+	got, ids, err := VerifyWithPayloadType(env, expectedPT, keys, 1)
+	if err != nil || string(got) != string(payload) || len(ids) != 1 || ids[0] != "a" {
+		t.Fatalf("VerifyWithPayloadType failed: got=%q ids=%v err=%v", got, ids, err)
+	}
+
+	// Exactly 256-byte payloadType succeeds; 257 fails.
+	pt256 := strings.Repeat("a", MaxPayloadTypeLen)
+	env256 := &Envelope{
+		PayloadType: pt256,
+		Payload:     base64.StdEncoding.EncodeToString(payload),
+		Signatures:  []Signature{sign(t, pt256, payload, "a", sa)},
+	}
+	if _, _, err := VerifyWithPayloadType(env256, pt256, keys, 1); err != nil {
+		t.Fatalf("256-byte payloadType rejected: %v", err)
+	}
+
+	for name, badPT := range map[string]string{
+		"wrong type":     "application/vnd.tatarus.revocation+json",
+		"empty expected": "",
+		"over 256 bytes": strings.Repeat("a", MaxPayloadTypeLen+1),
+		"invalid utf-8":  "application/\xff",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, _, err := VerifyWithPayloadType(env, badPT, keys, 1)
+			if !errors.Is(err, ErrInvalid) || out != nil {
+				t.Fatalf("%s: expected ErrInvalid without payload, got out=%q err=%v", name, out, err)
+			}
+		})
+	}
+}
+
+func TestParseEnvelopeStrictJSON(t *testing.T) {
+	pa, sa := newKey(t)
+	payload := []byte(`{"ok":true}`)
+	const pt = "application/vnd.tatarus.test+json"
+	sig := sign(t, pt, payload, "a", sa)
+	enc := base64.StdEncoding.EncodeToString(payload)
+
+	validJSON := `{"payloadType":"` + pt + `","payload":"` + enc + `","signatures":[{"keyid":"a","sig":"` + sig.Sig + `"}]}`
+	env, err := ParseEnvelope([]byte(validJSON))
+	if err != nil {
+		t.Fatalf("ParseEnvelope valid JSON failed: %v", err)
+	}
+	if _, _, err := VerifyWithPayloadType(env, pt, map[string]ed25519.PublicKey{"a": pa}, 1); err != nil {
+		t.Fatalf("VerifyWithPayloadType after ParseEnvelope failed: %v", err)
+	}
+
+	invalidCases := map[string]struct {
+		raw        []byte
+		wantErrInv bool // encoding/json rejects syntax/trailing tokens before calling UnmarshalJSON
+	}{
+		"array shaped":              {[]byte(`["` + pt + `","` + enc + `",[]]`), true},
+		"unknown top-level key":     {[]byte(`{"payloadType":"` + pt + `","payload":"` + enc + `","signatures":[],"extra":1}`), true},
+		"unknown signature key":     {[]byte(`{"payloadType":"` + pt + `","payload":"` + enc + `","signatures":[{"keyid":"a","sig":"` + sig.Sig + `","alg":"ed25519"}]}`), true},
+		"duplicate payloadType key": {[]byte(`{"payloadType":"other","payloadType":"` + pt + `","payload":"` + enc + `","signatures":[]}`), true},
+		"duplicate sig key":         {[]byte(`{"payloadType":"` + pt + `","payload":"` + enc + `","signatures":[{"keyid":"a","sig":"bad","sig":"` + sig.Sig + `"}]}`), true},
+		"case-folded field":         {[]byte(`{"payloadtype":"` + pt + `","payload":"` + enc + `","signatures":[]}`), true},
+		"missing signatures":        {[]byte(`{"payloadType":"` + pt + `","payload":"` + enc + `"}`), true},
+		"null signatures":           {[]byte(`{"payloadType":"` + pt + `","payload":"` + enc + `","signatures":null}`), true},
+		"trailing token":            {[]byte(validJSON + `{}`), false},
+		"lone surrogate":            {[]byte(`{"payloadType":"` + pt + `","payload":"` + enc + `","signatures":[{"keyid":"\ud800","sig":"` + sig.Sig + `"}]}`), true},
+		"invalid utf8 byte":         {[]byte("{\"payloadType\":\"app\xff\",\"payload\":\"" + enc + "\",\"signatures\":[]}"), true},
+		"payloadType over 256":      {[]byte(`{"payloadType":"` + strings.Repeat("x", MaxPayloadTypeLen+1) + `","payload":"` + enc + `","signatures":[]}`), true},
+		"too many signatures":       {[]byte(`{"payloadType":"` + pt + `","payload":"` + enc + `","signatures":[` + strings.Repeat(`{"keyid":"a","sig":"`+sig.Sig+`"},`, MaxSignatures) + `{"keyid":"a","sig":"` + sig.Sig + `"}]}`), true},
+	}
+	for name, tc := range invalidCases {
+		t.Run(name, func(t *testing.T) {
+			if got, err := ParseEnvelope(tc.raw); !errors.Is(err, ErrInvalid) || got != nil {
+				t.Fatalf("ParseEnvelope(%s): expected ErrInvalid, got %+v err=%v", name, got, err)
+			}
+			var unmarshaled Envelope
+			err := json.Unmarshal(tc.raw, &unmarshaled)
+			if err == nil {
+				t.Fatalf("json.Unmarshal(%s): expected error, got nil", name)
+			}
+			if tc.wantErrInv && !errors.Is(err, ErrInvalid) {
+				t.Fatalf("json.Unmarshal(%s): expected ErrInvalid, got %v", name, err)
+			}
+		})
 	}
 }
