@@ -969,3 +969,87 @@ async fn federated_trust_bundles_block_cross_domain_ca_impersonation() {
         Err(HandshakeError::Certificate(_))
     ));
 }
+
+#[test]
+fn a_forwarded_svid_is_verified_against_the_own_domains_anchors_only() {
+    // `CC-SWARM-003`: the Token Service's bundle holds the local root and a
+    // partner root, given by domain. A leaf the partner authority signs with
+    // a local SPIFFE ID and the victim's pod is refused as a forwarded SVID;
+    // the same leaf from the local authority is accepted.
+    let now = NOW;
+    let local_td = trust_domain();
+    let partner_td = tatarus_core::TrustDomain::parse("partner.example").unwrap();
+    let local_ca = DevCa::generate(&local_td).unwrap();
+    let partner_ca = DevCa::generate(&partner_td).unwrap();
+
+    let service_id = spiffe("token-service");
+    let service_cert = local_ca
+        .issue_workload(&service_id, None, HOUR, now)
+        .unwrap();
+    let mut federated = std::collections::BTreeMap::new();
+    federated.insert(local_td, local_ca.bundle_pem().as_bytes().to_vec());
+    federated.insert(partner_td, partner_ca.bundle_pem().as_bytes().to_vec());
+    let service = tatarus_net::WorkloadIdentity::from_federated_pem(
+        service_cert.cert_chain_pem().as_bytes(),
+        service_cert.private_key_pem().as_bytes(),
+        &federated,
+    )
+    .unwrap();
+
+    let victim = spiffe("payments");
+    let victim_pod = pod(7);
+    let forged = partner_ca
+        .issue_unchecked(&tatarus_devpki::LeafTemplate::workload(
+            &victim,
+            Some(&victim_pod),
+            HOUR,
+            now,
+        ))
+        .unwrap();
+    let forged_chain = [rustls::pki_types::CertificateDer::from(
+        forged.certificate_der().to_vec(),
+    )];
+    assert!(
+        service
+            .verify_forwarded_svid(&forged_chain, &victim, &victim_pod, now)
+            .is_err(),
+        "a partner authority vouched for a local actor"
+    );
+
+    let honest = local_ca
+        .issue_workload(&victim, Some(&victim_pod), HOUR, now)
+        .unwrap();
+    let honest_chain = [rustls::pki_types::CertificateDer::from(
+        honest.certificate_der().to_vec(),
+    )];
+    let proven = service
+        .verify_forwarded_svid(&honest_chain, &victim, &victim_pod, now)
+        .unwrap();
+    assert_eq!(
+        proven.thumbprint(),
+        &tatarus_crypto::sha256(honest.certificate_der())
+    );
+
+    // An unpartitioned bundle that holds both roots cannot tell them apart,
+    // and the own domain's SPIFFE ID in the leaf does not make the partner
+    // root vouch for it either: the flat bundle is the own domain's anchors.
+    // Both authorities' roots are in it, so the forged leaf validates by
+    // issuer; what refuses it is nothing here, which is why federated roots
+    // must be given by domain. The own authority alone still works.
+    let local_only = tatarus_net::WorkloadIdentity::from_pem(
+        service_cert.cert_chain_pem().as_bytes(),
+        service_cert.private_key_pem().as_bytes(),
+        local_ca.bundle_pem().as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        local_only
+            .verify_forwarded_svid(&forged_chain, &victim, &victim_pod, now)
+            .is_err()
+    );
+    assert!(
+        local_only
+            .verify_forwarded_svid(&honest_chain, &victim, &victim_pod, now)
+            .is_ok()
+    );
+}
