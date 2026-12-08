@@ -36,6 +36,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history so off-main tags are refused before archiving or minting SLSA provenance.
+          fetch-depth: 0
+      - name: Preflight — refuse a tag off main before signing provenance
+        env:
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --quiet origin main
+          tools/ci/release_on_main.sh "$GITHUB_SHA" "$IS_TAG"
       - name: Archive the source
         run: git archive --format=tar.gz --output "$RUNNER_TEMP/source.tar.gz" HEAD
       - name: Hash the archive
@@ -124,12 +133,12 @@ jobs:
           tools/ci/release_on_main.sh "$fake" false | tee "$RUNNER_TEMP/condition.out"
           grep -q "would be refused" "$RUNNER_TEMP/condition.out"
       - name: Fetch the archive the attestation is about
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: source.tar.gz
           path: ${{ runner.temp }}/subject
       - name: Fetch the signed attestation
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.provenance.outputs.provenance-name }}
           path: ${{ runner.temp }}/attestation

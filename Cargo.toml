@@ -52,7 +52,7 @@ thiserror = { version = "=2.0.21", default-features = false, features = ["std"] 
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 # No `tls12` feature: TLS 1.2 is not compiled in.
-rustls = { version = "=0.23.47", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 tokio-rustls = { version = "=0.26.6", default-features = false }
 rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
 rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }
@@ -79,7 +79,7 @@ cedar-policy = { version = "=4.15.0", default-features = false, features = ["dec
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 hex = { version = "=0.4.3", default-features = false, features = ["std"] }
 tempfile = { version = "=3.27.0", default-features = false }
-rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
 x509-parser = { version = "=0.18.1", default-features = false }
 
 [workspace.lints.rust]
