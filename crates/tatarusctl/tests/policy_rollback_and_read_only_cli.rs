@@ -120,6 +120,10 @@ impl Cli {
         write_private(&roots_path, &roots_bytes);
         let tmp = dir.path().join("tmp");
         std::fs::create_dir(&tmp).unwrap();
+        // Private whatever the umask: the read-only verify refuses a temporary
+        // directory that other accounts can rename entries in.
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         std::fs::create_dir(dir.path().join("state")).unwrap();
         Self {
             dir,
