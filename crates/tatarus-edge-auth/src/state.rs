@@ -395,6 +395,30 @@ impl ReplayState {
         per_key.retain(|_, count| *count > 0);
         per_principal.retain(|_, count| *count > 0);
     }
+
+    /// Forgets the proof `id` together with its share of its key's and its
+    /// principal's quotas, in one step, so that no count is left naming a
+    /// proof the store no longer holds.
+    fn forget(&mut self, id: &Sha256Digest) {
+        let Some(entry) = self.seen.remove(id) else {
+            return;
+        };
+        release_one(&mut self.per_key, &entry.key);
+        if let Some(principal) = &entry.principal {
+            release_one(&mut self.per_principal, principal);
+        }
+    }
+}
+
+/// Takes one proof off `owner`'s count, and the count away when it reaches
+/// zero.
+fn release_one(counts: &mut HashMap<Sha256Digest, usize>, owner: &Sha256Digest) {
+    if let Some(count) = counts.get_mut(owner) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(owner);
+        }
+    }
 }
 
 impl MemoryProofReplay {
@@ -488,9 +512,12 @@ impl ProofReplayStore for MemoryProofReplay {
         }
         let (key, id, principal) = proof_digests(proof);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.seen.get(&id) {
+        match state.seen.get(&id).copied() {
             Some(existing) if existing.until >= now => return Ok(ProofUse::Replayed),
-            Some(_) => return Ok(ProofUse::First),
+            // Its window has closed, so it refuses nothing: it is dropped, as
+            // a sweep would drop it, and the proof is weighed below as new,
+            // against the quotas of whoever presents it now.
+            Some(_) => state.forget(&id),
             None => {}
         }
         if self.per_key == 0 || (principal.is_some() && self.per_principal == 0) {
@@ -531,41 +558,15 @@ impl ProofReplayStore for MemoryProofReplay {
             if existing.until >= now {
                 return Ok(ProofUse::Replayed);
             }
-            if existing.principal != principal {
-                if let Some(old_p) = existing.principal
-                    && let Some(c) = state.per_principal.get_mut(&old_p)
-                {
-                    *c = c.saturating_sub(1);
-                    if *c == 0 {
-                        state.per_principal.remove(&old_p);
-                    }
-                }
-                if let Some(new_p) = principal {
-                    if self.per_principal == 0
-                        || state.per_principal.get(&new_p).copied().unwrap_or(0)
-                            >= self.per_principal
-                    {
-                        state.sweep(now);
-                    }
-                    if self.per_principal == 0
-                        || state.per_principal.get(&new_p).copied().unwrap_or(0)
-                            >= self.per_principal
-                    {
-                        return Ok(ProofUse::OverQuota);
-                    }
-                    let c = state.per_principal.entry(new_p).or_insert(0);
-                    *c = c.saturating_add(1);
-                }
-            }
-            state.seen.insert(
-                id,
-                SeenProofEntry {
-                    until: proof.until,
-                    key,
-                    principal,
-                },
-            );
-            return Ok(ProofUse::First);
+            // Its window has closed, so it refuses nothing. It is forgotten,
+            // with its share of its key's and its principal's quotas, before
+            // the proof is weighed below as new against whoever presents it
+            // now. Replacing it in place under another principal, and then
+            // refusing that principal, would leave the entry naming the
+            // first principal after its count had been taken down once: the
+            // next sweep would take it down again, and that principal could
+            // then hold more live proofs than its share.
+            state.forget(&id);
         }
         if self.per_key == 0 || (principal.is_some() && self.per_principal == 0) {
             return Ok(ProofUse::OverQuota);
@@ -609,23 +610,10 @@ impl ProofReplayStore for MemoryProofReplay {
 
     fn release_proof(&self, proof: &SeenProof<'_>, _now: UnixMillis) {
         let (_key, id, _principal) = proof_digests(proof);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = state.seen.remove(&id) {
-            if let Some(count) = state.per_key.get_mut(&entry.key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.per_key.remove(&entry.key);
-                }
-            }
-            if let Some(principal) = entry.principal
-                && let Some(count) = state.per_principal.get_mut(&principal)
-            {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.per_principal.remove(&principal);
-                }
-            }
-        }
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget(&id);
     }
 }
 
@@ -1093,6 +1081,109 @@ mod tests {
         assert_eq!(
             store.use_proof(&mk(&k_bob, "1", "bob"), at(0)),
             Ok(ProofUse::First)
+        );
+    }
+
+    #[test]
+    fn an_expired_proof_refused_to_another_principal_leaves_every_count_exact() {
+        // Review of PR 166: an expired entry presented again under a second
+        // principal who is at its share was refused, but kept naming the
+        // first principal after that principal's count had been taken down;
+        // the next sweep took it down again.
+        let store = MemoryProofReplay::new(100, UnixMillis(-100_000))
+            .with_per_key_limit(10)
+            .with_per_principal_limit(2);
+        let (k1, k2, k3, k4) = (key(31), key(32), key(33), key(34));
+        let mk = |key, jti, user, until| SeenProof {
+            key,
+            jti,
+            principal: Some(("https://idp.example", user)),
+            accepted_from: UnixMillis(0),
+            until: UnixMillis(until),
+        };
+        let ms = UnixMillis;
+        // Alice holds a proof that closes at 1.5 s and one that stays live.
+        assert_eq!(
+            store.use_proof(&mk(&k1, "short", "alice", 1_500), ms(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k2, "live", "alice", 60_000), ms(0)),
+            Ok(ProofUse::First)
+        );
+        // Bob takes his share; his third proof at 1.0 s sweeps, and nothing
+        // has expired yet.
+        assert_eq!(
+            store.use_proof(&mk(&k3, "1", "bob", 60_000), ms(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k3, "2", "bob", 60_000), ms(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k3, "3", "bob", 60_000), ms(1_000)),
+            Ok(ProofUse::OverQuota)
+        );
+        // At 1.6 s Alice's short proof has closed and comes back under Bob,
+        // inside the second in which no sweep runs. Bob is at his share.
+        let again = mk(&k1, "short", "bob", 60_000);
+        assert_eq!(
+            store.check_proof(&again, ms(1_600)),
+            Ok(ProofUse::OverQuota)
+        );
+        assert_eq!(store.use_proof(&again, ms(1_600)), Ok(ProofUse::OverQuota));
+        assert_eq!(store.len(), 3);
+        // Alice now holds one live proof, so she may hold exactly one more,
+        // and the sweep her refused proof runs finds nothing to take down.
+        assert_eq!(
+            store.use_proof(&mk(&k4, "a", "alice", 60_000), ms(2_000)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k4, "b", "alice", 60_000), ms(2_000)),
+            Ok(ProofUse::OverQuota)
+        );
+    }
+
+    #[test]
+    fn an_expired_proof_presented_again_is_counted_once_against_its_new_holder() {
+        let store = MemoryProofReplay::new(100, UnixMillis(-100_000))
+            .with_per_key_limit(10)
+            .with_per_principal_limit(1);
+        let k = key(41);
+        let mk = |user, until| SeenProof {
+            key: &k,
+            jti: "j",
+            principal: Some(("https://idp.example", user)),
+            accepted_from: UnixMillis(0),
+            until: UnixMillis(until),
+        };
+        assert_eq!(
+            store.use_proof(&mk("alice", 1_000), UnixMillis(0)),
+            Ok(ProofUse::First)
+        );
+        // Closed at 1 s; at 2 s it comes back under Bob, who holds nothing.
+        assert_eq!(
+            store.use_proof(&mk("bob", 60_000), UnixMillis(2_000)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(store.len(), 1);
+        // Alice's share is free again; Bob's is taken.
+        let other = |jti, user| SeenProof {
+            key: &k,
+            jti,
+            principal: Some(("https://idp.example", user)),
+            accepted_from: UnixMillis(0),
+            until: UnixMillis(60_000),
+        };
+        assert_eq!(
+            store.use_proof(&other("x", "alice"), UnixMillis(2_000)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&other("y", "bob"), UnixMillis(2_000)),
+            Ok(ProofUse::OverQuota)
         );
     }
 

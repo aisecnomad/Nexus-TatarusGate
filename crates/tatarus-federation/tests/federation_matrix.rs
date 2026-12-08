@@ -1474,7 +1474,14 @@ fn jti_replay_guard_blocks_replay_is_bounded_and_expires() {
         FederationError::ReplayDetected
     );
 
+    // A clone (one per worker, say) shares the memory: it does not accept
+    // again what the original accepts after the clone was made.
+    let twin = adapter.clone();
     assert!(adapter.verify(&tok_2, AuthFlow::TwoLegged, NOW).is_ok());
+    assert_eq!(
+        twin.verify(&tok_2, AuthFlow::TwoLegged, NOW).unwrap_err(),
+        FederationError::ReplayDetected
+    );
     // Capacity is 2 and neither entry has expired -> 3rd token fails closed (`ReplayStoreFull`).
     assert_eq!(
         adapter

@@ -2,7 +2,7 @@
 //! (`RMP-032`, `RMP-034`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -345,7 +345,7 @@ fn validate_optional_jti(jti: Option<&str>) -> Result<Option<&str>, FederationEr
     Ok(Some(jti))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct JtiReplayInner {
     entries: BTreeMap<Sha256Digest, (UnixMillis, u64)>,
     order: BTreeMap<(UnixMillis, u64), Sha256Digest>,
@@ -362,30 +362,22 @@ impl JtiReplayInner {
     }
 }
 
-#[derive(Debug)]
+/// The tokens an adapter has accepted, until each expires.
+///
+/// Clones share one memory: an adapter cloned for each worker must not
+/// accept, once per clone, a token another clone has already accepted. A
+/// fresh memory is made only by [`JtiReplayGuard::new`], which each
+/// adapter's constructor and `with_replay_capacity` call.
+#[derive(Debug, Clone)]
 struct JtiReplayGuard {
-    inner: Mutex<JtiReplayInner>,
+    inner: Arc<Mutex<JtiReplayInner>>,
     max_entries: usize,
 }
 
-impl Clone for JtiReplayGuard {
-    fn clone(&self) -> Self {
-        let cloned = self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        Self {
-            inner: Mutex::new(cloned),
-            max_entries: self.max_entries,
-        }
-    }
-}
-
 impl JtiReplayGuard {
-    const fn new(max_entries: usize) -> Self {
+    fn new(max_entries: usize) -> Self {
         Self {
-            inner: Mutex::new(JtiReplayInner::new()),
+            inner: Arc::new(Mutex::new(JtiReplayInner::new())),
             max_entries,
         }
     }
@@ -512,7 +504,7 @@ pub struct EntraAdapter {
 impl EntraAdapter {
     /// Creates an Entra adapter from `config`.
     #[must_use]
-    pub const fn new(config: EntraConfig) -> Self {
+    pub fn new(config: EntraConfig) -> Self {
         Self {
             config,
             extra_audiences: BTreeSet::new(),
@@ -697,7 +689,7 @@ pub struct OktaAdapter {
 impl OktaAdapter {
     /// Creates an Okta adapter from `config`.
     #[must_use]
-    pub const fn new(config: OktaConfig) -> Self {
+    pub fn new(config: OktaConfig) -> Self {
         Self {
             config,
             extra_audiences: BTreeSet::new(),
@@ -871,7 +863,7 @@ pub struct KeycloakAdapter {
 impl KeycloakAdapter {
     /// Creates a Keycloak adapter from `config`.
     #[must_use]
-    pub const fn new(config: KeycloakConfig) -> Self {
+    pub fn new(config: KeycloakConfig) -> Self {
         Self {
             config,
             extra_audiences: BTreeSet::new(),
@@ -1049,7 +1041,7 @@ pub struct AwsStsAdapter {
 impl AwsStsAdapter {
     /// Creates an AWS STS adapter from `config`.
     #[must_use]
-    pub const fn new(config: AwsStsConfig) -> Self {
+    pub fn new(config: AwsStsConfig) -> Self {
         Self {
             config,
             extra_audiences: BTreeSet::new(),
@@ -1204,7 +1196,7 @@ pub struct GcpStsAdapter {
 impl GcpStsAdapter {
     /// Creates a Google Cloud STS adapter from `config`.
     #[must_use]
-    pub const fn new(config: GcpStsConfig) -> Self {
+    pub fn new(config: GcpStsConfig) -> Self {
         Self {
             config,
             extra_audiences: BTreeSet::new(),

@@ -207,21 +207,30 @@ impl Session {
         matches!(self.liveness, Liveness::Ended { .. })
     }
 
-    /// The session presented another access token at the edge. The expiry
-    /// rule uses the last token presented, as the specification words it,
-    /// not the latest-expiring one. Advances [`Session::token_generation`]
-    /// so older tokens and in-flight introspection replies for them are
-    /// invalidated. Nothing revives an ended session.
+    /// The session presented an access token at the edge. The expiry rule
+    /// uses the last token presented, as the specification words it, not the
+    /// latest-expiring one. Nothing revives an ended session.
+    ///
+    /// A token that expires at another moment than the last one is a new
+    /// token: it advances [`Session::token_generation`], so that an answer
+    /// still in flight about the older token is set aside. The same token
+    /// presented again (the same expiry) changes nothing, so that a client
+    /// that keeps presenting its token while a check is in flight cannot set
+    /// aside, one check after another, the answer that would end the
+    /// session.
     pub fn present_edge_token(&mut self, expires: UnixMillis) {
-        if !self.is_ended() {
-            self.edge_token_expires = expires;
-            self.token_generation = self.token_generation.saturating_add(1);
-            self.identity.expect.clear_jti();
+        if self.is_ended() || expires == self.edge_token_expires {
+            return;
         }
+        self.edge_token_expires = expires;
+        self.token_generation = self.token_generation.saturating_add(1);
+        self.identity.expect.clear_jti();
     }
 
     /// Like [`Session::present_edge_token`], additionally updating the
-    /// expected `sid` and `jti` for introspection correlation.
+    /// expected `sid` and `jti` for introspection correlation. A token with
+    /// the same expiry and the same `jti` as the last one is the same token
+    /// and does not advance [`Session::token_generation`].
     ///
     /// # Errors
     /// [`ExpectationError`] if `sid` or `jti` is invalid, or if `sid` differs
@@ -237,9 +246,12 @@ impl Session {
             probe.update_token_claims(sid, jti)?;
             return Ok(());
         }
+        let same_token = expires == self.edge_token_expires && self.identity.expect.jti() == jti;
         self.identity.expect.update_token_claims(sid, jti)?;
-        self.edge_token_expires = expires;
-        self.token_generation = self.token_generation.saturating_add(1);
+        if !same_token {
+            self.edge_token_expires = expires;
+            self.token_generation = self.token_generation.saturating_add(1);
+        }
         Ok(())
     }
 

@@ -404,6 +404,41 @@ fn ntg_swarm_007_facts_exp_clamps_ceiling_on_long_lived_session() {
 }
 
 #[test]
+fn the_same_token_presented_again_does_not_set_aside_the_answer_about_it() {
+    // Review of PR 166: every presentation advanced the generation, so a
+    // client presenting its token while each check was in flight had every
+    // `inactive` answer set aside and kept its session until the token
+    // expired.
+    let policy = polled();
+    let mut s = session(Duration::from_secs(300));
+    s.present_edge_token_claims(at(600), Some("sid-1"), Some("jti-1"))
+        .unwrap();
+    s.start_tree(txn(1), T0, &policy).unwrap();
+    let generation = s.token_generation();
+    // A check about this token is in flight; the client presents it again,
+    // with its claims and without.
+    s.present_edge_token_claims(at(600), Some("sid-1"), Some("jti-1"))
+        .unwrap();
+    s.present_edge_token(at(600));
+    assert_eq!(s.token_generation(), generation);
+    assert_eq!(s.identity().expect.jti(), Some("jti-1"));
+    assert_eq!(
+        s.record_for_generation(generation, Answer::Inactive, at(20)),
+        Effect::EndTrees(vec![txn(1)])
+    );
+    assert!(s.is_ended());
+
+    // A new `jti` with the same expiry is a new token.
+    let mut s2 = session(Duration::from_secs(300));
+    s2.present_edge_token_claims(at(300), Some("sid-1"), Some("jti-1"))
+        .unwrap();
+    let first = s2.token_generation();
+    s2.present_edge_token_claims(at(300), Some("sid-1"), Some("jti-2"))
+        .unwrap();
+    assert_eq!(s2.token_generation(), first + 1);
+}
+
+#[test]
 fn ntg_swarm_007_token_generation_invalidates_stale_introspection_replies() {
     let policy = polled();
     let mut s = session(Duration::from_secs(30));
