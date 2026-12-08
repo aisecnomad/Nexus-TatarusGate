@@ -233,10 +233,13 @@ func decodeBase64Strict(encoded string) ([]byte, bool) {
 }
 
 // Verify checks env against trustedKeys and returns the decoded payload and the
-// sorted key IDs that verified. A public key counts once across all of its trusted aliases,
-// and minSigners must be at least 1: a verifier that accepts zero signers
-// accepts unsigned payloads. Callers expecting a specific payload type should
-// use VerifyWithPayloadType.
+// sorted key IDs that verified. Signatures are checked in envelope order until
+// minSigners distinct public keys have verified; the entries after that are not
+// examined, so the returned list is the signers that met the threshold, not
+// every valid signature in the envelope. A public key counts once across all of
+// its trusted aliases, and minSigners must be at least 1: a verifier that
+// accepts zero signers accepts unsigned payloads. Callers expecting a specific
+// payload type should use VerifyWithPayloadType.
 func Verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners int) ([]byte, []string, error) {
 	if minSigners < 1 {
 		return nil, nil, fmt.Errorf("%w: minSigners must be at least 1", ErrInvalid)
