@@ -121,24 +121,38 @@ pub const fn is_invisible_format(ch: char) -> bool {
         ch,
         '\u{00AD}'
             | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{115F}'
             | '\u{1160}'
             | '\u{17B4}'
             | '\u{17B5}'
             | '\u{180B}'..='\u{180F}'
-            | '\u{206A}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{E0100}'..='\u{E01EF}'
             | '\u{200B}'..='\u{200D}'
-            | '\u{2060}'..='\u{2064}'
+            | '\u{2060}'..='\u{2065}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
             | '\u{FFA0}'
-            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
-/// Maps common Cyrillic, Greek, fullwidth and mathematical confusable letters
-/// and digits to their ASCII counterparts.
+/// Maps Cyrillic, Greek, Cherokee, Armenian, Latin small-capital, fullwidth, and
+/// typographic colon/punctuation confusables to their ASCII counterparts.
+/// Compatibility-styled mathematical letters are folded via
+/// `decompose_compatible` in `detection_view` and spotlighting normalization.
 #[must_use]
 pub const fn fold_confusable(ch: char) -> Option<char> {
     // Fullwidth ASCII printable range U+FF01..=U+FF5E -> U+0021..=U+007E.
@@ -179,7 +193,14 @@ pub const fn fold_confusable(ch: char) -> Option<char> {
         '\u{03A4}' => Some('t'),
         '\u{03A5}' | '\u{03C5}' => Some('y'),
         '\u{03A7}' | '\u{03C7}' => Some('x'),
-        // Typographic punctuation often substituted in delimiter spoofing
+        // Cherokee, Armenian, and Latin small-capital lookalikes
+        '\u{13AA}' => Some('a'),
+        '\u{13C0}' | '\u{0262}' => Some('g'),
+        '\u{054F}' => Some('s'),
+        '\u{13A2}' | '\u{1D1B}' => Some('t'),
+        '\u{054D}' => Some('u'),
+        // Typographic punctuation and colon lookalikes often substituted in delimiter spoofing
+        '\u{2236}' | '\u{02D0}' | '\u{02F8}' | '\u{FE13}' | '\u{FE55}' | '\u{A789}' => Some(':'),
         '\u{2018}' | '\u{2019}' | '\u{2032}' => Some('\''),
         '\u{201C}' | '\u{201D}' | '\u{2033}' => Some('"'),
         '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => Some('-'),
