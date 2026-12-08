@@ -4,6 +4,7 @@
 //! crate, so that every hash in the product goes through one audited module.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ pub struct DigestParseError;
 ///
 /// Uppercase hexadecimal is rejected, so a digest has one spelling and can be
 /// compared as text wherever it has been serialised.
-#[derive(Clone, Copy, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Sha256Digest([u8; 32]);
 
@@ -32,6 +33,12 @@ impl PartialEq for Sha256Digest {
 }
 
 impl Eq for Sha256Digest {}
+
+impl Hash for Sha256Digest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl Sha256Digest {
     /// The algorithm prefix used where a digest must name its algorithm.
