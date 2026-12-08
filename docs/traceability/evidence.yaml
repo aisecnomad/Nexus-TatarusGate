@@ -4664,6 +4664,8 @@ evidence:
   - tatarus-node-state::authenticated_clock::a_wall_clock_held_still_does_not_keep_the_node_fresh
   - tatarus-node-state::authenticated_clock::a_heartbeat_that_refutes_the_local_clock_marks_the_node_stale
   - tatarus-node-state::authenticated_clock::a_replayed_older_statement_does_not_mark_the_node_stale
+  - tatarus-node-state::authenticated_clock::a_replayed_newest_statement_does_not_restart_the_age
+  - tatarus-node-state::authenticated_clock::a_replayed_newest_statement_does_not_clear_a_refuted_clock
   shows: AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 500 ms, verifies
     DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback,
     and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained)
@@ -4675,8 +4677,10 @@ evidence:
     cannot be written (CC-SWARM-019). The ladder ages by the longer of the wall-clock age and the monotonic
     time since the last accepted statement, so a host clock held still steps down to Contained. A heartbeat
     or registered NTS sample newer than any accepted that refutes the local clock by more than 500 ms marks
-    the node stale (no better than Restricted) until a statement is accepted; a replayed older statement
-    does not (CCA-020, CCA-021).
+    the node stale (no better than Restricted) until a newer statement is accepted; a replayed older statement
+    does not mark it. Only a statement newer than every time the node holds restarts the monotonic age or
+    clears the mark, so re-presenting the newest accepted statement, for example a captured copy replayed
+    under a held host clock, moves nothing (CCA-020, CCA-021).
   not_shown: A live RFC 8915 NTS daemon on cluster hosts or continuous multi-node freshness measurement
     in production. No node service constructs the guard yet, so nothing yet shows a deployed node using the
     durable watermark or a monotonic clock. A statement's revocation_seq is not compared with the node's

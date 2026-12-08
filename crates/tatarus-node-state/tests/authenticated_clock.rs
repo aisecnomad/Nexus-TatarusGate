@@ -211,3 +211,73 @@ fn each_accepted_heartbeat_restarts_the_monotonic_age() {
         .unwrap();
     assert_eq!(guard.freshness_at(seconds_after_now(4)), Freshness::Fresh);
 }
+
+/// Re-presents the statement `fresh_guard` accepted, every 2 s of monotonic
+/// time for 20 minutes, with the host clock held at `held`.
+fn replay_newest_for_twenty_minutes(
+    guard: &mut AuthenticatedTimeGuard,
+    monotonic: &ManualClock,
+    authority: &Authority,
+    held: tatarus_core::UnixMillis,
+) {
+    let replayed = authority.statement(t_now(), 500, 7);
+    for _ in 0..600 {
+        monotonic.advance(millis(2_000));
+        guard
+            .accept_freshness_statement(&replayed, &authority.roots, held)
+            .unwrap();
+    }
+}
+
+/// A heartbeat carries no nonce, so a captured copy of the newest accepted
+/// statement replays freely. Re-presenting it proves no new contact with the
+/// authority: it must not restart the monotonic age, or a host clock held
+/// still stays `Fresh` for as long as the copy is replayed (`CCA-020`).
+#[test]
+fn a_replayed_newest_statement_does_not_restart_the_age() {
+    let authority = Authority::new();
+    let (mut guard, monotonic) = fresh_guard(&authority);
+    let held = t_now();
+    replay_newest_for_twenty_minutes(&mut guard, &monotonic, &authority, held);
+    assert_eq!(guard.freshness_at(held), Freshness::Contained);
+}
+
+/// Once a newer heartbeat has refuted the host clock, replaying the statement
+/// the node already holds must not clear the mark (`CCA-020`). Only a
+/// statement newer than every time the node holds clears it.
+#[test]
+fn a_replayed_newest_statement_does_not_clear_a_refuted_clock() {
+    let authority = Authority::new();
+    let (mut guard, monotonic) = fresh_guard(&authority);
+    let held = t_now();
+    let newer = authority.statement(seconds_after_now(10), 501, 7);
+    assert!(matches!(
+        guard.accept_freshness_statement(&newer, &authority.roots, held),
+        Err(TimeError::ExcessiveSkew { .. })
+    ));
+    assert!(guard.clock_stale());
+
+    replay_newest_for_twenty_minutes(&mut guard, &monotonic, &authority, held);
+    assert!(guard.clock_stale(), "a replay cleared the refuted clock");
+    assert_eq!(guard.freshness_at(held), Freshness::Contained);
+
+    // A statement that is newer, and agrees with the host clock, is real
+    // contact: it restarts the age and clears the mark.
+    let next = authority.statement(t_now().plus(millis(400)), 502, 7);
+    guard
+        .accept_freshness_statement(&next, &authority.roots, held)
+        .unwrap();
+    assert!(!guard.clock_stale());
+    assert_eq!(guard.freshness_at(held), Freshness::Fresh);
+
+    // That statement was accepted while the host clock lagged it by 400 ms,
+    // so the verified time is the host's, not the statement's. Replaying it
+    // still proves nothing new.
+    for _ in 0..600 {
+        monotonic.advance(millis(2_000));
+        guard
+            .accept_freshness_statement(&next, &authority.roots, held)
+            .unwrap();
+    }
+    assert_eq!(guard.freshness_at(held), Freshness::Contained);
+}

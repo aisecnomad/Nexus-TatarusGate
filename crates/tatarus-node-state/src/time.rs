@@ -398,6 +398,12 @@ impl AuthenticatedTimeGuard {
     /// Verifies a signed [`FreshnessStatement`] under pinned [`RootKeyClass::Freshness`] roots
     /// and advances the node's authenticated time watermark (`RMP-040`).
     ///
+    /// Only a statement newer than every authenticated time the node already
+    /// holds restarts the monotonic age and clears a refuted clock. Presenting
+    /// that same newest statement again returns it unchanged and moves
+    /// nothing, because a heartbeat carries no nonce and can be replayed
+    /// (`CCA-020`).
+    ///
     /// # Errors
     /// Fails closed on bad signature, wrong cluster, unauthenticated `time_source`,
     /// excessive skew, or sequence/bundle/time rollback (`TG-AUD-074`). With a
@@ -469,8 +475,20 @@ impl AuthenticatedTimeGuard {
             local_now,
         )
         .inspect_err(|error| self.note_refuted_clock(error, true, statement.authenticated_at))?;
+        // A statement is fresh contact with the authority only if it is newer
+        // than every time the node already holds. A heartbeat carries no
+        // nonce, so the newest one accepted can be captured and replayed at
+        // will. Re-presenting it is a reload: it must not restart the
+        // monotonic age or clear a refuted clock (`CCA-020`).
+        let advances = [self.last_authority_at, self.last_verified_at]
+            .into_iter()
+            .flatten()
+            .all(|held| statement.authenticated_at > held);
         if let Some(versions) = &self.versions {
             self.record(versions, &statement, &envelope.payload)?;
+        }
+        if !advances {
+            return Ok(statement);
         }
         self.last_authority_at = Some(statement.authenticated_at);
         let floor = statement.authenticated_at.min(local_now);
