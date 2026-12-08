@@ -1305,6 +1305,21 @@ evidence:
     and header values an HTTP server would pass, and no request crosses a network.
 
     '
+- requirement: IDN-128
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  - tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses
+  shows: 'A request into which the egress gateway injected a brokered credential follows no redirect, not
+    even one back to its own pinned origin: `validate_redirect_target` refuses it as `RedirectAfterCredentialInjection`
+    once the origin checks pass, and a cross-origin target is still refused as `CrossOriginRedirectForbidden`.
+    The approval records the injection itself, so `validate_redirect_target_with_ips` refuses a redirect
+    of a credentialed approval even when the transport reports no credential; the flag can only add the
+    refusal. An approval with no credential may still be redirected to its own origin, and is refused
+    when the transport reports a credential.'
+  not_shown: 'A transport that follows redirects. The gateway decides whether a redirect hop may be dialled;
+    the HTTP client that would issue the second request, and the 302 fixture the requirement names, are
+    not built here.'
 - requirement: IDN-139
   covers: partial
   tests:

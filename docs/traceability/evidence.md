@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 496 named tests.
+Branch `main`. 343 of 3,889 requirements have an entry (304 of 2,757 security-critical): 5 full and 338 partial, over 496 named tests.
 
 ## By section
 
@@ -20,7 +20,7 @@ Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-cr
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
 | Enforcement modes | MODE | 182 | 0 | 27 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
-| Identity and trust | IDN | 152 | 0 | 20 |
+| Identity and trust | IDN | 152 | 0 | 21 |
 | Delegation | DEL | 124 | 4 | 44 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
@@ -1012,6 +1012,18 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-edge-auth::suite::register::idn_101_the_token_must_name_this_resource`
 - `tatarus-edge-auth::suite::access::the_audience_is_this_resource_alone`
+
+### IDN-128: Credential injection runs with redirects disabled
+
+Partial; security-critical; components at level library.
+
+**Shows.** A request into which the egress gateway injected a brokered credential follows no redirect, not even one back to its own pinned origin: `validate_redirect_target` refuses it as `RedirectAfterCredentialInjection` once the origin checks pass, and a cross-origin target is still refused as `CrossOriginRedirectForbidden`. The approval records the injection itself, so `validate_redirect_target_with_ips` refuses a redirect of a credentialed approval even when the transport reports no credential; the flag can only add the refusal. An approval with no credential may still be redirected to its own origin, and is refused when the transport reports a credential.
+
+**Does not show.** A transport that follows redirects. The gateway decides whether a redirect hop may be dialled; the HTTP client that would issue the second request, and the 302 fixture the requirement names, are not built here.
+
+Tests:
+- `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+- `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
 
 ### IDN-139: The receipt records how long the provider will honour a brokered credential
 

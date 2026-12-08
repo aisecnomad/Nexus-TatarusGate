@@ -267,6 +267,10 @@ pub enum EgressDenyReason {
     PartnerSigningFailed(String),
     /// Upstream returned a redirect to a different origin (`SUP-056`).
     CrossOriginRedirectForbidden,
+    /// Upstream answered a request that carried a brokered credential with a
+    /// redirect. A credentialed request follows no redirect, not even one to
+    /// its own pinned origin (`IDN-128`, `TG-AUD-090`).
+    RedirectAfterCredentialInjection,
     /// Method or request target is not a valid origin-form request.
     InvalidRequestTarget,
     /// An inbound header name or value was invalid.
@@ -517,6 +521,11 @@ pub struct ApprovedEgressRequest {
     /// The only addresses a transport may dial for this request, and the
     /// origin they are for.
     dial: DialPermit,
+    /// Whether the gateway injected a brokered credential into this request.
+    /// Kept apart from the public `injection_receipt`, which a caller may take
+    /// to persist, so that a redirect of this request is refused whatever the
+    /// caller reports (`IDN-128`).
+    credential_injected: bool,
 }
 
 impl ApprovedEgressRequest {
@@ -553,6 +562,13 @@ impl ApprovedEgressRequest {
         self.dial.vetted_ips()
     }
 
+    /// Whether the gateway injected a brokered credential into this request.
+    /// A redirect of such a request is refused (`IDN-128`).
+    #[must_use]
+    pub const fn credential_injected(&self) -> bool {
+        self.credential_injected
+    }
+
     /// Refuses a dial address outside [`vetted_ips`](Self::vetted_ips) or on
     /// another port than the pinned origin's (see [`DialPermit::check_dial`]).
     ///
@@ -572,6 +588,7 @@ impl fmt::Debug for ApprovedEgressRequest {
             .field("injection_receipt", &self.injection_receipt)
             .field("stripped_baggage_count", &self.stripped_baggage_count)
             .field("vetted_ips", &self.dial.vetted_ips())
+            .field("credential_injected", &self.credential_injected)
             .finish()
     }
 }
@@ -822,7 +839,10 @@ impl EgressGateway {
     /// Evaluates an HTTP redirect target against the original pinned origin (`SUP-056`, `OPS-030`).
     ///
     /// Redirects may only reuse the original allowlisted origin. A different
-    /// origin requires a new request through the complete egress policy.
+    /// origin requires a new request through the complete egress policy. A
+    /// request that carried a brokered credential follows no redirect at all,
+    /// to its own origin included: the credential is injected with redirects
+    /// disabled (`IDN-128`, `TG-AUD-090`).
     ///
     /// This checks the origin only: it vets no addresses and runs no kill,
     /// pool or agentic check. A transport that follows the redirect after it
@@ -834,12 +854,14 @@ impl EgressGateway {
     ///
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on any origin change
-    /// or malformed redirect origin.
+    /// or malformed redirect origin, and
+    /// [`EgressDenyReason::RedirectAfterCredentialInjection`] for a same-origin
+    /// redirect when `credential_was_injected` is set.
     pub fn validate_redirect_target(
         &self,
         original_origin: &PinnedOrigin,
         redirect_raw_origin: &str,
-        _credential_was_injected: bool,
+        credential_was_injected: bool,
     ) -> Result<(), EgressDenyReason> {
         let Ok(target) = PinnedOrigin::parse(redirect_raw_origin) else {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
@@ -849,6 +871,9 @@ impl EgressGateway {
         };
         if !self.routes.contains_key(&target) {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
+        }
+        if credential_was_injected {
+            return Err(EgressDenyReason::RedirectAfterCredentialInjection);
         }
         Ok(())
     }
@@ -870,9 +895,15 @@ impl EgressGateway {
     /// that passed and the same identity, and the transport MUST dial only
     /// those addresses for the redirect hop.
     ///
+    /// A redirect of a request into which the gateway injected a brokered
+    /// credential is refused whatever `credential_was_injected` says: the
+    /// approval records the injection, and the flag can only add the refusal
+    /// (`IDN-128`).
+    ///
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin
-    /// mismatch, the refusal of the first of steps 1 to 5 that fails, and
+    /// mismatch, [`EgressDenyReason::RedirectAfterCredentialInjection`] for a
+    /// redirect of a credentialed request, the refusal of the first of steps 1 to 5 that fails, and
     /// [`EgressDenyReason::SsrfBlocked`] if the IP set is empty, or holds a
     /// non-globally-routable address on an external route or a loopback,
     /// unspecified, link-local, multicast or cloud-metadata address on an
@@ -885,7 +916,11 @@ impl EgressGateway {
         credential_was_injected: bool,
     ) -> Result<DialPermit, EgressDenyReason> {
         let hop = &approved.dial.hop;
-        self.validate_redirect_target(&hop.origin, redirect_raw_origin, credential_was_injected)?;
+        self.validate_redirect_target(
+            &hop.origin,
+            redirect_raw_origin,
+            credential_was_injected || approved.credential_injected,
+        )?;
         let route = self.admit_hop(hop).map_err(|(_, detail)| detail)?;
         DialPermit::vet(hop.clone(), route.class, resolved_ips)
             .map_err(EgressDenyReason::SsrfBlocked)
@@ -1169,6 +1204,7 @@ impl EgressGateway {
         EgressOutcome::Allow(Box::new(ApprovedEgressRequest {
             headers,
             partner_signature,
+            credential_injected: injection_receipt.is_some(),
             injection_receipt,
             stripped_baggage_count,
             dial,

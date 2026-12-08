@@ -386,9 +386,28 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
         gw.validate_redirect_target(&saas_a, "https://api.saas-b.example", true),
         Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
+    // A credentialed request follows no redirect, not even to its own pinned
+    // origin (`IDN-128`, `TG-AUD-090`). An uncredentialed one may stay on it.
+    assert_eq!(
+        gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", true),
+        Err(EgressDenyReason::RedirectAfterCredentialInjection)
+    );
     assert!(
-        gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", true)
+        gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", false)
             .is_ok()
+    );
+    // The approval records the injection, so a transport that reports no
+    // credential cannot have the redirect followed with it.
+    assert!(approved.credential_injected());
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&approved, "https://api.saas-a.example", &ips, false)
+            .map(|permit| permit.vetted_ips().to_vec()),
+        Err(EgressDenyReason::RedirectAfterCredentialInjection)
+    );
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&approved, "https://api.saas-b.example", &ips, false)
+            .map(|permit| permit.vetted_ips().to_vec()),
+        Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
 }
 
@@ -1724,10 +1743,23 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
             &original,
             "https://API.saas-dial.example:8443",
             &fresh,
-            true,
+            false,
         )
         .unwrap();
     assert_eq!(permit.pinned_origin(), &saas);
+    // No credential went into the first hop, so the redirect may stay on its
+    // origin. A transport that reports one gets no permit (`IDN-128`).
+    assert!(!original.credential_injected());
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &original,
+            "https://api.saas-dial.example:8443",
+            &fresh,
+            true,
+        )
+        .map(|permit| permit.vetted_ips().to_vec()),
+        Err(EgressDenyReason::RedirectAfterCredentialInjection)
+    );
     assert_eq!(permit.vetted_ips(), fresh.as_slice());
     assert_eq!(permit.check_dial(SocketAddr::new(fresh[0], 8443)), Ok(()));
     assert_eq!(
@@ -1751,7 +1783,7 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
                 &original,
                 "https://api.saas-dial.example:8443",
                 bad,
-                true
+                false
             ),
             Err(EgressDenyReason::SsrfBlocked(
                 OriginError::NonGlobalResolvedIp
@@ -1764,7 +1796,7 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
             &original,
             "https://api.saas-dial.example",
             &fresh,
-            true
+            false
         ),
         Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
@@ -1838,7 +1870,12 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
     );
     gw.set_agentic_caller(workload.clone(), false);
     assert_eq!(
-        gw.validate_redirect_target_with_ips(&to_model, "https://api.models.example", &fresh, true),
+        gw.validate_redirect_target_with_ips(
+            &to_model,
+            "https://api.models.example",
+            &fresh,
+            false
+        ),
         Err(EgressDenyReason::ServerNotRegisteredAsAgentic)
     );
 
@@ -1860,7 +1897,7 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
             &original,
             "https://api.saas-dial.example:8443",
             &fresh,
-            true
+            false
         ),
         Err(EgressDenyReason::TreeKilled)
     );
@@ -1869,7 +1906,7 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
             &on_other_tree,
             "https://api.saas-dial.example:8443",
             &fresh,
-            true
+            false
         )
         .is_ok()
     );
@@ -1879,7 +1916,7 @@ fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
             &on_other_tree,
             "https://api.saas-dial.example:8443",
             &fresh,
-            true
+            false
         ),
         Err(EgressDenyReason::WorkloadKilled)
     );
