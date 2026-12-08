@@ -3,12 +3,14 @@
 //! (`POL-134..135`, `POL-138`, `POL-141..142`, `MODE-162`, `MODE-165..170`,
 //! `MODE-181..182`, `RMP-052`).
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::UnixMillis;
+use tatarus_core::{Sha256Digest, TrustDomain, UnixMillis};
 use tatarus_policy::{BundleVersion, DecisionInput, PolicyStore, evaluate};
 
+use crate::bundle::{PolicyBundleDocument, PolicyBundleKind, TeamBundleEntry};
 use crate::proofs::OutcomeSummary;
 
 /// Proposed fleet rollout window (`15 minutes = 900_000 ms`, `MODE-166`).
@@ -114,9 +116,17 @@ fn rate_bps(numerator: u64, denominator: u64) -> u64 {
 }
 
 /// Thresholds governing automatic canary qualification vs automatic rollback (`POL-135`).
+///
+/// The canary detects over-restriction only: it rolls back when the denial or
+/// `policy_error` rate rises above baseline. A candidate that is too permissive
+/// lowers the denial rate and passes; the publish-time proofs and the shadow
+/// diff are what catch a weakened policy (`CCA-042`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanaryThresholds {
     /// Minimum requests that must be observed on the canary before it can pass.
+    ///
+    /// [`RolloutPipeline::evaluate_canary`] treats `0` as `1`: a canary that saw
+    /// no traffic never passes (`CCA-042`).
     pub min_canary_requests: u64,
     /// Maximum allowed increase in denial rate (basis points) over baseline before auto-rollback.
     pub max_denial_jump_bps: u64,
@@ -138,6 +148,10 @@ impl Default for CanaryThresholds {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanaryOutcome {
     /// Canary passed and the candidate may now be published (`POL-141`).
+    ///
+    /// It means that at least one, and at least `min_canary_requests`, canary
+    /// requests showed no rise in denials or `policy_error`s. It does not mean
+    /// the candidate denies everything it should (`CCA-042`).
     Passed,
     /// Canary has not yet observed `min_canary_requests` (and has not tripped rollback).
     InsufficientTraffic {
@@ -264,6 +278,15 @@ pub enum RolloutError {
     /// `F105-4` / `AG-AUD-006`: DSSE policy bundle verification failed when staging a signed bundle.
     #[error("signed bundle verification failed: {0}")]
     BundleVerification(String),
+    /// `CCA-038`: A signed bundle marked `is_rollback` carries policy content that
+    /// this pipeline never published, so it is new content and may not skip the canary.
+    #[error(
+        "rollback bundle version {version} carries policy content this pipeline never published"
+    )]
+    RollbackContentNotPublished {
+        /// Version of the refused rollback bundle.
+        version: BundleVersion,
+    },
 }
 
 /// Staged policy rollout state machine (`POL-134..135`, `POL-141`, `MODE-168..170`, `MODE-181`).
@@ -271,16 +294,63 @@ pub enum RolloutError {
 /// Guarantees that:
 /// 1. Normal candidates traverse `Staged -> Linted -> Proved -> ScenariosPassed -> ShadowEvaluated -> CanaryRunning -> CanaryPassed -> Published` in exact order (`POL-134`).
 /// 2. No un-canaried or failed-canary candidate is ever named in [`Self::freshness_bundle_fields`] (`POL-141`, `MODE-168`).
-/// 3. Verified rollback bundles (`is_rollback = true`) publish immediately without waiting for a canary (`MODE-170`).
+/// 3. Verified rollback bundles (`is_rollback = true`) publish without waiting for a canary (`MODE-170`),
+///    once lint and proofs are recorded, and only when their policy content is content this
+///    pipeline published before (`CCA-038`).
 /// 4. While administration is idle or down, [`Self::freshness_bundle_fields`] continues naming `last_published` (`MODE-181`).
+///
+/// Candidates enter only through [`Self::stage_verified_bundle`]. The record of
+/// published content lives in memory: a pipeline built with [`Self::new`] knows no
+/// content, so it refuses every rollback bundle until it has published that content
+/// itself.
+///
+/// ```compile_fail,E0624
+/// # use tatarus_core::UnixMillis;
+/// # use tatarus_pap::RolloutPipeline;
+/// # use tatarus_policy::BundleVersion;
+/// let mut pipeline = RolloutPipeline::new(BundleVersion(1), UnixMillis(0));
+/// // The unchecked path that trusts a bare `is_rollback` is private (`CCA-038`).
+/// assert!(pipeline.stage_candidate(BundleVersion(2), 1, true, tatarus_crypto::sha256(b"")).is_ok());
+/// ```
 #[derive(Debug, Clone)]
 pub struct RolloutPipeline {
     last_published: PublishedBundleRecord,
+    published_contents: BTreeSet<Sha256Digest>,
     candidate_version: Option<BundleVersion>,
     candidate_semantics: u32,
     candidate_is_rollback: bool,
+    candidate_content: Option<Sha256Digest>,
     stage: Option<RolloutStage>,
     stage_log: Vec<&'static str>,
+}
+
+/// The policy content of a platform bundle that a rollback re-signs: everything
+/// but the version, the `is_rollback` flag and the `floor_exceptions`, which
+/// `rollback_platform_bundle` sets afresh (`CCA-038`).
+#[derive(Serialize)]
+struct PlatformContent<'a> {
+    trust_domain: &'a TrustDomain,
+    annotation_semantics: u32,
+    policy_schema: &'a str,
+    floor_cedar: &'a str,
+    teams: &'a [TeamBundleEntry],
+}
+
+/// SHA-256 over the canonical JSON of a platform bundle's [`PlatformContent`].
+fn platform_content_digest(
+    doc: &PolicyBundleDocument,
+    floor_cedar: &str,
+    teams: &[TeamBundleEntry],
+) -> Result<Sha256Digest, RolloutError> {
+    let bytes = tatarus_canon::canonical_bytes_of(&PlatformContent {
+        trust_domain: &doc.trust_domain,
+        annotation_semantics: doc.annotation_semantics,
+        policy_schema: &doc.policy_schema,
+        floor_cedar,
+        teams,
+    })
+    .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
+    Ok(tatarus_crypto::sha256(&bytes))
 }
 
 impl RolloutPipeline {
@@ -293,9 +363,11 @@ impl RolloutPipeline {
                 published_at: initial_published_at,
                 is_rollback: false,
             },
+            published_contents: BTreeSet::new(),
             candidate_version: None,
             candidate_semantics: 1,
             candidate_is_rollback: false,
+            candidate_content: None,
             stage: None,
             stage_log: Vec::new(),
         }
@@ -340,43 +412,53 @@ impl RolloutPipeline {
     /// ships inside the platform bundle. A standalone team bundle is refused, so it
     /// can neither advance the rollout's version nor claim a rollback (`CC-SWARM-022`).
     ///
+    /// A signature says who wrote a bundle, not that its content was ever published.
+    /// A bundle marked `is_rollback` is staged only when its policy content (trust
+    /// domain, `annotation_semantics`, policy schema, floor and teams) is content
+    /// this pipeline published before; anything else would skip the canary with
+    /// new content (`CCA-038`).
+    ///
     /// # Errors
     /// Returns [`RolloutError::BundleVerification`] on DSSE/signer/schema failure or a
-    /// standalone team bundle, or [`RolloutError::CandidateVersionNotHigher`] if
-    /// `doc.version <= last_published.version`.
+    /// standalone team bundle, [`RolloutError::RollbackContentNotPublished`] for a
+    /// rollback bundle whose content this pipeline never published, or
+    /// [`RolloutError::CandidateVersionNotHigher`] if `doc.version <= last_published.version`.
     pub fn stage_verified_bundle(
         &mut self,
         envelope: &tatarus_crypto::dsse::Envelope,
         roots: &tatarus_trust::TrustRoots,
         as_of: UnixMillis,
-    ) -> Result<crate::bundle::PolicyBundleDocument, RolloutError> {
+    ) -> Result<PolicyBundleDocument, RolloutError> {
         let (doc, _) = crate::bundle::verify_policy_bundle_envelope(envelope, roots, as_of)
             .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
-        if !matches!(doc.kind, crate::bundle::PolicyBundleKind::Platform { .. }) {
+        let PolicyBundleKind::Platform {
+            floor_cedar, teams, ..
+        } = &doc.kind
+        else {
             return Err(RolloutError::BundleVerification(
                 crate::bundle::BundleLoadError::ExpectedPlatformBundle.to_string(),
             ));
+        };
+        let content = platform_content_digest(&doc, floor_cedar, teams)?;
+        let version = BundleVersion(doc.version);
+        if doc.is_rollback && !self.published_contents.contains(&content) {
+            return Err(RolloutError::RollbackContentNotPublished { version });
         }
-        self.stage_candidate(
-            BundleVersion(doc.version),
-            doc.annotation_semantics,
-            doc.is_rollback,
-        )?;
+        self.stage_candidate(version, doc.annotation_semantics, doc.is_rollback, content)?;
         Ok(doc)
     }
 
     /// Registers a new candidate bundle version for staged rollout (`POL-134`).
     ///
-    /// Prefer [`Self::stage_verified_bundle`] whenever a DSSE envelope is available so
-    /// `is_rollback` is derived directly from the signed document (`MODE-170`).
-    ///
-    /// # Errors
-    /// Returns [`RolloutError::CandidateVersionNotHigher`] if `version <= last_published.version`.
-    pub fn stage_candidate(
+    /// Private: it trusts `is_rollback` and `content` as given, so only
+    /// [`Self::stage_verified_bundle`] calls it, with values taken from the
+    /// verified document (`CCA-038`, `AG-AUD-006`).
+    fn stage_candidate(
         &mut self,
         version: BundleVersion,
         annotation_semantics: u32,
         is_rollback: bool,
+        content: Sha256Digest,
     ) -> Result<(), RolloutError> {
         if version <= self.last_published.version {
             return Err(RolloutError::CandidateVersionNotHigher {
@@ -387,6 +469,7 @@ impl RolloutPipeline {
         self.candidate_version = Some(version);
         self.candidate_semantics = annotation_semantics;
         self.candidate_is_rollback = is_rollback;
+        self.candidate_content = Some(content);
         self.stage = Some(RolloutStage::Staged);
         self.stage_log.clear();
         Ok(())
@@ -468,6 +551,11 @@ impl RolloutPipeline {
     /// - Denial-rate jumps trigger early automatic rollback once a minimum statistical
     ///   floor (`min(min_canary_requests, 10).max(1)`) has been observed so a single
     ///   legitimate denial on request #1 (`1/1 = 10_000 bps`) cannot DoS rollouts (`NTG-SWARM-026`).
+    /// - The canary passes only after `max(min_canary_requests, 1)` requests: a
+    ///   minimum of `0` does not let a canary with no traffic pass (`CCA-042`).
+    ///
+    /// Only rises in the denial or `policy_error` rate count, so the canary detects
+    /// over-restriction only. A too-permissive candidate passes it (`CCA-042`).
     ///
     /// # Errors
     /// Returns [`RolloutError::StageOrderViolation`] unless [`RolloutStage::CanaryRunning`].
@@ -522,10 +610,11 @@ impl RolloutPipeline {
             }
         }
 
-        if canary.total_requests < thresholds.min_canary_requests {
+        let required = thresholds.min_canary_requests.max(1);
+        if canary.total_requests < required {
             return Ok(CanaryOutcome::InsufficientTraffic {
                 observed: canary.total_requests,
-                required: thresholds.min_canary_requests,
+                required,
             });
         }
 
@@ -545,8 +634,11 @@ impl RolloutPipeline {
     /// Publishes the candidate bundle (`POL-141`, `MODE-168`, `MODE-169`, `MODE-170`).
     ///
     /// - For normal bundles (`is_rollback == false`), refuses unless [`RolloutStage::CanaryPassed`].
-    /// - For signed rollback bundles (`is_rollback == true`), publishes immediately from
-    ///   [`RolloutStage::Staged`] (or [`RolloutStage::Proved`]) without waiting for a canary (`MODE-170`).
+    /// - For signed rollback bundles (`is_rollback == true`), whose content
+    ///   [`Self::stage_verified_bundle`] matched to content published before, publishes from
+    ///   [`RolloutStage::Proved`] without waiting for a canary (`MODE-170`): lint and the
+    ///   publish-time proofs must have been recorded on the rollback content (`CCA-038`).
+    /// - Records the published content, so a later rollback may name it (`CCA-038`).
     /// - Always verifies `fleet` is non-empty and that EVERY fleet Engine supports
     ///   `candidate_semantics` (`MODE-169`, `NTG-SWARM-026`).
     ///
@@ -566,15 +658,7 @@ impl RolloutPipeline {
         };
 
         if self.candidate_is_rollback {
-            match &self.stage {
-                Some(RolloutStage::Staged | RolloutStage::Linted | RolloutStage::Proved) => {}
-                other => {
-                    return Err(RolloutError::StageOrderViolation {
-                        attempted: "publish_rollback",
-                        current: other.clone().unwrap_or(RolloutStage::Staged),
-                    });
-                }
-            }
+            self.expect_stage(&RolloutStage::Proved, "publish_rollback")?;
         } else {
             self.expect_stage(&RolloutStage::CanaryPassed, "publish")?;
         }
@@ -603,6 +687,9 @@ impl RolloutPipeline {
             is_rollback: self.candidate_is_rollback,
         };
         self.last_published = record.clone();
+        if let Some(content) = self.candidate_content {
+            self.published_contents.insert(content);
+        }
         self.stage = Some(RolloutStage::Published { published_at });
         self.stage_log.push(if self.candidate_is_rollback {
             "published_rollback"
