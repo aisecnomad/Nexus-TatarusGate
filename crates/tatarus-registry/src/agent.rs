@@ -120,11 +120,18 @@ impl AgentEntry {
     }
 
     /// Evaluates this agent's gradual review expiry stage at `now`.
+    ///
+    /// An entry that omits `review` fails closed (`Unknown means dangerous`):
+    /// Trust Tier 3 (`UNTRUSTED`) entries are [`ReviewStatus::Quarantined`], and
+    /// Tier 0–2 entries have new deployments/upgrades blocked
+    /// ([`ReviewStatus::DeploymentsBlocked`]).
     #[must_use]
     pub fn review_status(&self, now: UnixMillis) -> ReviewStatus {
+        let tier = self.trust_tier();
         match &self.review {
-            Some(policy) => policy.evaluate(self.trust_tier(), now),
-            None => ReviewStatus::Approved,
+            Some(policy) => policy.evaluate(tier, now),
+            None if tier == TrustTier::UNTRUSTED => ReviewStatus::Quarantined,
+            None => ReviewStatus::DeploymentsBlocked,
         }
     }
 

@@ -27,6 +27,11 @@ use tatarus_trust::{
 /// Domain-separation prefix for dual proof-of-possession over a node audit key enrolment request.
 pub const ENROLMENT_POP_DOMAIN: &[u8] = b"tatarusgate/node-audit-enrolment-pop/v1\0";
 
+/// Maximum age (`as_of - requested_at`) permitted on a node audit key enrolment request
+/// so an attacker cannot enrol a freshly generated key with a backdated `not_before`
+/// covering historical rotation windows (`TG-AUD-063`).
+pub const MAX_ENROLMENT_REQUEST_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Verified X.509-SVID peer identity extracted from the mTLS connection at the Enrolment endpoint (`OBS-070`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSvidAttestation {
@@ -239,7 +244,9 @@ pub fn enrol_node_audit_key(
         return Err(EnrolmentError::SvidKeyReusedAsAuditKey);
     }
     if request.requested_at > as_of
+        || as_of.since(request.requested_at) > MAX_ENROLMENT_REQUEST_AGE
         || request.requested_at >= request.not_after
+        || as_of >= request.not_after
         || request.not_after.since(request.requested_at) > NODE_AUDIT_KEY_MAX_LIFE
     {
         return Err(EnrolmentError::InvalidAuditLifetime);
@@ -262,6 +269,8 @@ pub fn enrol_node_audit_key(
         .verify(&pop_bytes, &request.audit_key_pop_signature)
         .map_err(|_| EnrolmentError::InvalidAuditKeyProofOfPossession)?;
 
+    // TG-AUD-063: clamp `not_before` to `as_of` so a newly enrolled audit key is
+    // never certified valid prior to the authoritative enrolment timestamp.
     let chain = issue_node_certificate(
         enrolment_signer,
         enrolment_cert,
@@ -270,7 +279,7 @@ pub fn enrol_node_audit_key(
             subject: request.node_id.clone(),
             pod_uid: request.pod_uid.clone(),
             issued_at: as_of,
-            not_before: request.requested_at,
+            not_before: as_of,
             not_after: request.not_after,
         },
     )?;

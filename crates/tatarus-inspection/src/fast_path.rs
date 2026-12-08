@@ -694,6 +694,100 @@ pub fn screen_fast_path(
         result.findings.extend(verdict.findings);
     }
 
+    // Cross-window boundary defence (`TG-AUD-076`, `AG-AUD-011`):
+    // 1. `normalized.text` collapses arbitrary whitespace/stealth runs across the
+    //    whole message, catching padded prompt-injection phrases (`> 256` spaces)
+    //    that split across raw 2,048-byte windows.
+    if matches!(input.zone, DataZone::Zone2 | DataZone::Zone3)
+        && let Some((detector_id, score)) = detect_prompt_injection(&normalized.text)
+    {
+        let already_recorded = result.findings.iter().any(|f| {
+            f.category == FindingCategory::InjectedInstruction
+                && f.detector_id == detector_id
+                && f.score_bps >= score
+        });
+        if !already_recorded {
+            let act = if detector_pin.is_blocking(score) {
+                InspectionAction::Block
+            } else if detector_pin.is_uncertain(score) {
+                result.has_uncertain_score = true;
+                InspectionAction::TaintOnly
+            } else {
+                InspectionAction::Pass
+            };
+            result.action = result.action.restrict(act);
+            result.max_score_bps = result.max_score_bps.max(score);
+            if act != InspectionAction::Pass {
+                result.taint_delta = result.taint_delta.join(TaintFlags {
+                    untrusted_content: true,
+                    sensitive_data: false,
+                });
+                result.findings.push(Finding {
+                    category: FindingCategory::InjectedInstruction,
+                    detector_id: detector_id.to_owned(),
+                    score_bps: score,
+                    action: act,
+                    span: None,
+                });
+            }
+        }
+    }
+
+    // 2. When a message spans multiple raw windows, tokens > 256 bytes (e.g. a
+    //    600–2,000 byte compact JWT or PEM block straddling a window seam) are
+    //    caught by a linear whole-message pass.
+    if raw_windows.len() > 1 {
+        for (detector_id, span) in detect_secrets(input.content) {
+            let already = result
+                .findings
+                .iter()
+                .any(|f| f.category == FindingCategory::Secret && f.detector_id == detector_id);
+            if !already {
+                result.action = result.action.restrict(InspectionAction::Block);
+                result.max_score_bps = MAX_SCORE_BPS;
+                result.taint_delta = result.taint_delta.join(TaintFlags {
+                    untrusted_content: false,
+                    sensitive_data: true,
+                });
+                result.detected_classes.insert(DataClass::Secret);
+                result.findings.push(Finding {
+                    category: FindingCategory::Secret,
+                    detector_id: detector_id.to_owned(),
+                    score_bps: MAX_SCORE_BPS,
+                    action: InspectionAction::Block,
+                    span,
+                });
+            }
+        }
+        for (detector_id, span) in detect_pii(input.content) {
+            let already = result.findings.iter().any(|f| {
+                f.category == FindingCategory::PersonalData && f.detector_id == detector_id
+            });
+            if !already {
+                let score: u16 = 8_500;
+                let act = if detector_pin.is_blocking(score) {
+                    InspectionAction::RequireApproval
+                } else {
+                    InspectionAction::TaintOnly
+                };
+                result.action = result.action.restrict(act);
+                result.max_score_bps = result.max_score_bps.max(score);
+                result.taint_delta = result.taint_delta.join(TaintFlags {
+                    untrusted_content: false,
+                    sensitive_data: true,
+                });
+                result.detected_classes.insert(DataClass::PersonalData);
+                result.findings.push(Finding {
+                    category: FindingCategory::PersonalData,
+                    detector_id: detector_id.to_owned(),
+                    score_bps: score,
+                    action: act,
+                    span,
+                });
+            }
+        }
+    }
+
     Ok(result)
 }
 
@@ -801,11 +895,11 @@ type DetectorHit = (&'static str, Option<(usize, usize)>);
 type DetectorSpan = (&'static str, (usize, usize));
 
 fn scan_detection_view(text: &str, scan: fn(&str) -> Vec<DetectorSpan>) -> Vec<DetectorHit> {
-    let view = crate::normalize::detection_view(text, &mut Default::default());
     let mut hits: Vec<_> = scan(text)
         .into_iter()
         .map(|(id, span)| (id, Some(span)))
         .collect();
+    let view = crate::normalize::detection_view(text, &mut Default::default());
     if view != text {
         for (id, _) in scan(&view) {
             if !hits.iter().any(|(known, _)| *known == id) {
@@ -813,7 +907,98 @@ fn scan_detection_view(text: &str, scan: fn(&str) -> Vec<DetectorSpan>) -> Vec<D
             }
         }
     }
+    if let Some(unescaped) = unescape_json_and_url_delimiters(&view) {
+        for (id, _) in scan(&unescaped) {
+            if !hits.iter().any(|(known, _)| *known == id) {
+                hits.push((id, None));
+            }
+        }
+    }
     hits
+}
+
+/// Converts JSON string escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\u00XX`) and
+/// URL percent-encoded ASCII delimiters (`%3D`, `%26`, `%20`, `%0A`, etc.) into
+/// space delimiters so secrets/PII inside serialized JSON or query strings
+/// cannot glue escape letters onto token tails (`TG-AUD-027`).
+fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
+    if !text.contains('\\') && !text.contains('%') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        if b == b'\\' {
+            if let Some(&next) = bytes.get(i.saturating_add(1)) {
+                if matches!(
+                    next,
+                    b'n' | b'r' | b't' | b'b' | b'f' | b'"' | b'\'' | b'\\' | b'/'
+                ) {
+                    out.push(' ');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if next == b'u'
+                    && let (Some(&h0), Some(&h1), Some(&h2), Some(&h3)) = (
+                        bytes.get(i.saturating_add(2)),
+                        bytes.get(i.saturating_add(3)),
+                        bytes.get(i.saturating_add(4)),
+                        bytes.get(i.saturating_add(5)),
+                    )
+                    && h0 == b'0'
+                    && h1 == b'0'
+                    && let (Some(hi), Some(lo)) = (hex_val(h2), hex_val(h3))
+                {
+                    let ch = char::from((hi << 4) | lo);
+                    out.push(if ch.is_ascii_alphanumeric() { ch } else { ' ' });
+                    i = i.saturating_add(6);
+                    continue;
+                }
+            }
+            out.push(' ');
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'%'
+            && let (Some(&h0), Some(&h1)) = (
+                bytes.get(i.saturating_add(1)),
+                bytes.get(i.saturating_add(2)),
+            )
+            && let (Some(hi), Some(lo)) = (hex_val(h0), hex_val(h1))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x80 {
+                let ch = char::from(decoded);
+                out.push(
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '@') {
+                        ch
+                    } else {
+                        ' '
+                    },
+                );
+                i = i.saturating_add(3);
+                continue;
+            }
+        }
+        let tail = text.get(i..).unwrap_or("");
+        let Some(ch) = tail.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i = i.saturating_add(ch.len_utf8());
+    }
+    Some(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
 }
 
 fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
@@ -828,69 +1013,140 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
         hits.push(("local:secret-pem-private-key", (pos, end)));
     }
 
-    // Token-prefix scanners on whitespace/delimiter-separated tokens.
-    for (start, token) in split_tokens_with_offsets(text) {
-        let trimmed = token.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | ',' | ';' | '.' | ')' | '(' | '<' | '>')
-        });
-        let end = start.saturating_add(token.len());
+    // Prefix-anchored linear scanners for high-specificity credential formats so
+    // underscore/hyphen/punctuation prefixes (`key_AKIA...`, `token|ghp_...`,
+    // `AKIA...!`) cannot hide a secret (`TG-AUD-027`, `AG-AUD-011`).
+    for prefix in ["AKIA", "ASIA"] {
+        for (pos, _) in text.match_indices(prefix) {
+            let left_ok = pos == 0
+                || !text
+                    .as_bytes()
+                    .get(pos.saturating_sub(1))
+                    .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            let end = pos.saturating_add(20);
+            let right_ok = !text
+                .as_bytes()
+                .get(end)
+                .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            if left_ok
+                && right_ok
+                && let Some(cand) = text.get(pos..end)
+                && cand
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                push_unique_span(&mut hits, "local:secret-aws-access-key", (pos, end));
+            }
+        }
+    }
 
-        // AWS access key IDs: AKIA / ASIA + 16 uppercase alphanumeric characters.
-        if (trimmed.starts_with("AKIA") || trimmed.starts_with("ASIA"))
-            && trimmed.len() == 20
-            && trimmed
+    for prefix in ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_"] {
+        for (pos, _) in text.match_indices(prefix) {
+            let left_ok = pos == 0
+                || !text
+                    .as_bytes()
+                    .get(pos.saturating_sub(1))
+                    .is_some_and(u8::is_ascii_alphanumeric);
+            if !left_ok {
+                continue;
+            }
+            let tail = text.get(pos..).unwrap_or("");
+            let len = tail
                 .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            hits.push(("local:secret-aws-access-key", (start, end)));
-            continue;
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if len >= 24 {
+                push_unique_span(
+                    &mut hits,
+                    "local:secret-github-token",
+                    (pos, pos.saturating_add(len)),
+                );
+            }
         }
+    }
 
-        // GitHub tokens (`ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`).
-        if (trimmed.starts_with("ghp_")
-            || trimmed.starts_with("gho_")
-            || trimmed.starts_with("ghs_")
-            || trimmed.starts_with("ghu_")
-            || trimmed.starts_with("github_pat_"))
-            && trimmed.len() >= 24
-            && trimmed
+    for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
+        for (pos, _) in text.match_indices(prefix) {
+            let left_ok = pos == 0
+                || !text
+                    .as_bytes()
+                    .get(pos.saturating_sub(1))
+                    .is_some_and(u8::is_ascii_alphanumeric);
+            if !left_ok {
+                continue;
+            }
+            let tail = text.get(pos..).unwrap_or("");
+            let len = tail
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            hits.push(("local:secret-github-token", (start, end)));
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+                .count();
+            if len >= 24 {
+                push_unique_span(
+                    &mut hits,
+                    "local:secret-slack-token",
+                    (pos, pos.saturating_add(len)),
+                );
+            }
+        }
+    }
+
+    for (pos, _) in text.match_indices("sk-") {
+        let left_ok = pos == 0
+            || !text
+                .as_bytes()
+                .get(pos.saturating_sub(1))
+                .is_some_and(u8::is_ascii_alphanumeric);
+        if !left_ok {
             continue;
         }
+        let tail = text.get(pos..).unwrap_or("");
+        let len = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+            .count();
+        if len >= 23 {
+            push_unique_span(
+                &mut hits,
+                "local:secret-api-key",
+                (pos, pos.saturating_add(len)),
+            );
+        }
+    }
 
-        // Slack tokens (`xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`).
-        if (trimmed.starts_with("xoxb-")
-            || trimmed.starts_with("xoxp-")
-            || trimmed.starts_with("xoxa-")
-            || trimmed.starts_with("xoxr-")
-            || trimmed.starts_with("xoxs-"))
-            && trimmed.len() >= 24
-        {
-            hits.push(("local:secret-slack-token", (start, end)));
+    for (pos, _) in text.match_indices("eyJ") {
+        let left_ok = pos == 0
+            || !text
+                .as_bytes()
+                .get(pos.saturating_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'));
+        if !left_ok {
             continue;
         }
-
-        // OpenAI / Anthropic style API keys (`sk-` or `sk-ant-` followed by >= 20 key chars).
-        if trimmed.starts_with("sk-")
-            && trimmed.len() >= 23
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            hits.push(("local:secret-api-key", (start, end)));
-            continue;
-        }
-
-        // Compact JWS / JWT bearer token (`eyJ<header>.eyJ<payload>.<sig>`).
-        if trimmed.starts_with("eyJ") && is_compact_jwt(trimmed) {
-            hits.push(("local:secret-jwt", (start, end)));
+        let tail = text.get(pos..).unwrap_or("");
+        let len = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
+            .count();
+        let cand = tail.get(..len).unwrap_or("").trim_end_matches('.');
+        if is_compact_jwt(cand) {
+            push_unique_span(
+                &mut hits,
+                "local:secret-jwt",
+                (pos, pos.saturating_add(cand.len())),
+            );
         }
     }
 
     hits
+}
+
+fn push_unique_span(hits: &mut Vec<DetectorSpan>, id: &'static str, span: (usize, usize)) {
+    if !hits
+        .iter()
+        .any(|&(existing_id, s)| existing_id == id && s == span)
+    {
+        hits.push((id, span));
+    }
 }
 
 fn is_compact_jwt(s: &str) -> bool {
@@ -909,6 +1165,86 @@ fn is_compact_jwt(s: &str) -> bool {
         })
 }
 
+/// Returns `true` when `digits` (`0..=9`) matches a major payment-card network
+/// IIN/BIN prefix and length profile (Visa, Mastercard, Amex, Discover, Diners,
+/// JCB, UnionPay, Maestro). Used to distinguish embedded/glued PANs from long
+/// non-card numeric identifiers (`Grok-1`, `M-148-1`).
+fn is_known_card_iin_and_len(digits: &[u8]) -> bool {
+    let len = digits.len();
+    if !(13..=19).contains(&len) {
+        return false;
+    }
+    let d0 = digits.first().copied().unwrap_or(0);
+    let p2 = u16::from(d0)
+        .saturating_mul(10)
+        .saturating_add(u16::from(digits.get(1).copied().unwrap_or(0)));
+    let p3 = p2
+        .saturating_mul(10)
+        .saturating_add(u16::from(digits.get(2).copied().unwrap_or(0)));
+    let p4 = p3
+        .saturating_mul(10)
+        .saturating_add(u16::from(digits.get(3).copied().unwrap_or(0)));
+
+    // Visa: 4*, lengths 13, 16, 19
+    if d0 == 4 && matches!(len, 13 | 16 | 19) {
+        return true;
+    }
+    // Mastercard: 51..=55 or 2221..=2720, length 16
+    if ((51..=55).contains(&p2) || (2221..=2720).contains(&p4)) && len == 16 {
+        return true;
+    }
+    // American Express: 34, 37, length 15
+    if matches!(p2, 34 | 37) && len == 15 {
+        return true;
+    }
+    // Diners Club: 300..=305, 3095, 36, 38, 39, lengths 14..=19
+    if ((300..=305).contains(&p3) || p4 == 3095 || matches!(p2, 36 | 38 | 39))
+        && (14..=19).contains(&len)
+    {
+        return true;
+    }
+    // Discover: 6011, 644..=649, 65, lengths 16..=19
+    if (p4 == 6011 || (644..=649).contains(&p3) || p2 == 65) && (16..=19).contains(&len) {
+        return true;
+    }
+    // JCB: 3528..=3589, lengths 16..=19
+    if (3528..=3589).contains(&p4) && (16..=19).contains(&len) {
+        return true;
+    }
+    // UnionPay / Maestro: 62, 50, 56..=58, 63, 67, lengths 13..=19
+    if matches!(p2, 50 | 56..=58 | 62 | 63 | 67) && (13..=19).contains(&len) {
+        return true;
+    }
+    false
+}
+
+/// Consumes a valid intra-card separator run (`' '`, `'\t'`, `'  '`, `' - '`,
+/// `'-'`, `'.'`, `'/'`) at `bytes[idx..]` iff immediately followed by an ASCII
+/// digit, returning `(next_digit_idx, primary_sep_byte)`.
+fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
+    let mut k = idx;
+    let mut punct: Option<u8> = None;
+    let mut count = 0usize;
+    while k < bytes.len() && count < 3 {
+        let b = bytes.get(k).copied().unwrap_or(0);
+        if matches!(b, b' ' | b'\t') {
+            k = k.saturating_add(1);
+            count = count.saturating_add(1);
+        } else if matches!(b, b'-' | b'.' | b'/') && punct.is_none() {
+            punct = Some(b);
+            k = k.saturating_add(1);
+            count = count.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if count > 0 && bytes.get(k).is_some_and(u8::is_ascii_digit) {
+        Some((k, punct.unwrap_or(b' ')))
+    } else {
+        None
+    }
+}
+
 /// Linear-time local PII detector (Luhn payment cards, ISO 13616 MOD-97 IBANs,
 /// US SSNs, email addresses) (`DAT-002..004`).
 pub(crate) fn detect_pii(text: &str) -> Vec<DetectorHit> {
@@ -918,93 +1254,163 @@ pub(crate) fn detect_pii(text: &str) -> Vec<DetectorHit> {
 fn scan_pii(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
 
-    // 1. Luhn-verified payment card sequences (13 to 19 digits, allowing space or hyphen separators).
+    // 1. Luhn-verified payment card sequences (13 to 19 digits, supporting
+    //    space/tab/hyphen/dot/slash group separators, suffixed tokens, and
+    //    contiguous digit runs containing an IIN-valid Luhn PAN).
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes.get(i).copied().unwrap_or(0);
-        if b.is_ascii_digit() {
+        let prev_is_digit = i > 0
+            && bytes
+                .get(i.saturating_sub(1))
+                .is_some_and(u8::is_ascii_digit);
+        if b.is_ascii_digit() && !prev_is_digit {
             let start = i;
-            let mut digits = Vec::with_capacity(21);
-            let mut j = i;
-            let mut last_digit_end = i;
-            let mut first_sep: Option<u8> = None;
-            let mut best_ws_match: Option<usize> = None;
-            let left_boundary = start == 0
+            let left_non_alnum = start == 0
                 || !bytes
                     .get(start.saturating_sub(1))
                     .copied()
                     .unwrap_or(0)
                     .is_ascii_alphanumeric();
+
+            let mut digits = Vec::with_capacity(21);
+            let mut j = i;
+            let mut last_digit_end = i;
+            let mut first_sep: Option<u8> = None;
+            let mut best_prefix_match: Option<usize> = None;
+
             while j < bytes.len() && digits.len() <= 20 {
                 let c = bytes.get(j).copied().unwrap_or(0);
                 if c.is_ascii_digit() {
                     digits.push(c.saturating_sub(b'0'));
                     last_digit_end = j.saturating_add(1);
                     j = j.saturating_add(1);
-                } else if matches!(c, b' ' | b'-')
-                    && bytes
-                        .get(j.saturating_add(1))
-                        .is_some_and(u8::is_ascii_digit)
-                {
-                    let sep_switched = first_sep.is_some_and(|prev| prev != c);
+                } else if let Some((next_digit, sep_kind)) = consume_card_separator(bytes, j) {
+                    let sep_switched = first_sep.is_some_and(|prev| prev != sep_kind);
                     if first_sep.is_none() {
-                        first_sep = Some(c);
+                        first_sep = Some(sep_kind);
                     }
-                    if left_boundary
-                        && (c == b' ' || sep_switched)
-                        && (13..=19).contains(&digits.len())
+                    // Record a Luhn-valid prefix before a trailing group (`4111-1111-1111-1111 2026`
+                    // or `4111-1111-1111-1111-2026`). For uniform punctuation separators, require
+                    // a valid payment-card IIN+length so non-card 20-digit tracking IDs never match.
+                    if (13..=19).contains(&digits.len())
                         && luhn_valid(&digits)
+                        && ((left_non_alnum && (sep_kind == b' ' || sep_switched))
+                            || is_known_card_iin_and_len(&digits))
                     {
-                        best_ws_match = Some(last_digit_end);
+                        best_prefix_match = Some(last_digit_end);
                     }
-                    j = j.saturating_add(1);
+                    j = next_digit;
                 } else {
                     break;
                 }
             }
-            let right_boundary = last_digit_end >= bytes.len()
+
+            let right_non_alnum = last_digit_end >= bytes.len()
                 || !bytes
                     .get(last_digit_end)
                     .copied()
                     .unwrap_or(0)
                     .is_ascii_alphanumeric();
+
             let mut first_run_end = start;
             while bytes.get(first_run_end).is_some_and(u8::is_ascii_digit) {
                 first_run_end = first_run_end.saturating_add(1);
             }
-            if left_boundary
-                && right_boundary
+
+            if right_non_alnum
                 && (13..=19).contains(&digits.len())
                 && luhn_valid(&digits)
+                && (left_non_alnum || is_known_card_iin_and_len(&digits))
             {
                 hits.push(("local:pii-payment-card-luhn", (start, last_digit_end)));
                 i = last_digit_end.max(i.saturating_add(1));
-            } else if let Some(ws_end) = best_ws_match {
-                hits.push(("local:pii-payment-card-luhn", (start, ws_end)));
-                i = ws_end.max(i.saturating_add(1));
-            } else {
-                i = first_run_end.max(i.saturating_add(1));
+                continue;
             }
+
+            if let Some(prefix_end) = best_prefix_match {
+                hits.push(("local:pii-payment-card-luhn", (start, prefix_end)));
+                i = prefix_end.max(i.saturating_add(1));
+                continue;
+            }
+
+            // Contiguous digit run (`Grok-1` / `#87-M2`): test interior 13..=19
+            // windows in O(run_len) linear time so extra leading/trailing digits
+            // (`94111111111111111`, `41111111111111119`) cannot mask a valid PAN.
+            let run_len = first_run_end.saturating_sub(start);
+            if run_len >= 13
+                && let Some(run_bytes) = bytes.get(start..first_run_end)
+            {
+                let run_digits: Vec<u8> =
+                    run_bytes.iter().map(|d| d.saturating_sub(b'0')).collect();
+                let mut found_inner: Option<(usize, usize)> = None;
+                let mut w_start = 0usize;
+                while w_start.saturating_add(13) <= run_digits.len() && found_inner.is_none() {
+                    // Prefer longer valid card lengths first (19 down to 13).
+                    for w_len in (13..=19).rev() {
+                        let w_end = w_start.saturating_add(w_len);
+                        if let Some(win) = run_digits.get(w_start..w_end)
+                            && is_known_card_iin_and_len(win)
+                            && luhn_valid(win)
+                        {
+                            found_inner =
+                                Some((start.saturating_add(w_start), start.saturating_add(w_end)));
+                            break;
+                        }
+                    }
+                    w_start = w_start.saturating_add(1);
+                }
+                if let Some((m_start, m_end)) = found_inner {
+                    hits.push(("local:pii-payment-card-luhn", (m_start, m_end)));
+                    i = m_end.max(i.saturating_add(1));
+                    continue;
+                }
+            }
+
+            i = first_run_end.max(i.saturating_add(1));
         } else {
             i = i.saturating_add(1);
         }
     }
 
-    // 2. MOD-97-verified IBANs (allowing spaces/hyphens inside the IBAN).
+    // 2. MOD-97-verified IBANs (allowing spaces/tabs/hyphens inside the IBAN).
     for (start, end) in detect_ibans(text) {
         hits.push(("local:pii-iban-mod97", (start, end)));
     }
 
-    // 3. Token-level SSNs and email addresses.
+    // 3. Direct linear scan for US SSNs (`DDD-DD-DDDD`, even when preceded by
+    //    punctuation or `ssn-123-45-6789`) and token-level email addresses.
+    let mut k = 0usize;
+    while k.saturating_add(11) <= bytes.len() {
+        let left_not_digit = k == 0
+            || !bytes
+                .get(k.saturating_sub(1))
+                .is_some_and(u8::is_ascii_digit);
+        let right_not_digit = !bytes
+            .get(k.saturating_add(11))
+            .is_some_and(u8::is_ascii_digit);
+        if left_not_digit
+            && right_not_digit
+            && let Some(cand) = text.get(k..k.saturating_add(11))
+            && is_us_ssn(cand)
+        {
+            hits.push(("local:pii-us-ssn", (k, k.saturating_add(11))));
+            k = k.saturating_add(11);
+        } else {
+            k = k.saturating_add(1);
+        }
+    }
+
     for (start, token) in split_tokens_with_offsets(text) {
         let trimmed = token.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | ',' | ';' | '.' | ')' | '(' | '<' | '>')
+            matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '.' | ')' | '(' | '<' | '>' | '!' | '|' | '*' | '~' | '^'
+            )
         });
         let end = start.saturating_add(token.len());
-        if is_us_ssn(trimmed) {
-            hits.push(("local:pii-us-ssn", (start, end)));
-        } else if is_email(trimmed) {
+        if is_email(trimmed) {
             hits.push(("local:pii-email", (start, end)));
         }
     }
@@ -1040,12 +1446,39 @@ pub fn luhn_valid(digits: &[u8]) -> bool {
     sum.is_multiple_of(10)
 }
 
-/// Validates an IBAN (after stripping spaces/hyphens) using ISO 13616 MOD-97.
+/// Returns the ISO 13616 / SWIFT IBAN Registry exact character length for a
+/// two-letter uppercase country code, if registered.
+const fn iban_country_length(c0: u8, c1: u8) -> Option<usize> {
+    match &[c0, c1] {
+        b"NO" => Some(15),
+        b"BE" => Some(16),
+        b"DK" | b"FI" | b"FO" | b"GL" | b"NL" | b"SD" => Some(18),
+        b"MK" | b"SI" => Some(19),
+        b"AT" | b"BA" | b"EE" | b"KZ" | b"LT" | b"LU" | b"XK" => Some(20),
+        b"CH" | b"HR" | b"LI" | b"LV" => Some(21),
+        b"BG" | b"BH" | b"CR" | b"DE" | b"GB" | b"GE" | b"IE" | b"ME" | b"RS" | b"VA" => Some(22),
+        b"AE" | b"GI" | b"IL" | b"IQ" | b"TL" => Some(23),
+        b"AD" | b"CZ" | b"ES" | b"MD" | b"PK" | b"RO" | b"SA" | b"SE" | b"SK" | b"TN" | b"VG" => {
+            Some(24)
+        }
+        b"LY" | b"PT" | b"ST" => Some(25),
+        b"IS" | b"TR" => Some(26),
+        b"FR" | b"GR" | b"IT" | b"MC" | b"MR" | b"SM" => Some(27),
+        b"AL" | b"AZ" | b"BY" | b"CY" | b"DO" | b"GT" | b"HU" | b"LB" | b"PL" | b"SV" => Some(28),
+        b"BR" | b"EG" | b"PS" | b"QA" | b"UA" => Some(29),
+        b"JO" | b"KW" | b"MU" => Some(30),
+        b"MT" | b"SC" => Some(31),
+        b"LC" => Some(32),
+        _ => None,
+    }
+}
+
+/// Validates an IBAN (after stripping spaces/tabs/hyphens) using ISO 13616 MOD-97.
 #[must_use]
 pub fn iban_mod97_valid(candidate: &str) -> bool {
     let cleaned: String = candidate
         .chars()
-        .filter(|c| !matches!(c, ' ' | '-'))
+        .filter(|c| !matches!(c, ' ' | '-' | '\t'))
         .map(|c| c.to_ascii_uppercase())
         .collect();
     let bytes = cleaned.as_bytes();
@@ -1061,6 +1494,11 @@ pub fn iban_mod97_valid(candidate: &str) -> bool {
         || !c1.is_ascii_uppercase()
         || !d0.is_ascii_digit()
         || !d1.is_ascii_digit()
+    {
+        return false;
+    }
+    if let Some(expected_len) = iban_country_length(c0, c1)
+        && bytes.len() != expected_len
     {
         return false;
     }
@@ -1097,37 +1535,45 @@ fn detect_ibans(text: &str) -> Vec<(usize, usize)> {
         ) else {
             break;
         };
-        let left_ok = i == 0
-            || !bytes
-                .get(i.saturating_sub(1))
-                .copied()
-                .unwrap_or(0)
-                .is_ascii_alphanumeric();
-        if left_ok
-            && b0.is_ascii_alphabetic()
+        if b0.is_ascii_alphabetic()
             && b1.is_ascii_alphabetic()
             && b2.is_ascii_digit()
             && b3.is_ascii_digit()
         {
+            let left_ok = i == 0
+                || !bytes
+                    .get(i.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(0)
+                    .is_ascii_alphanumeric();
+            let country_len = iban_country_length(b0.to_ascii_uppercase(), b1.to_ascii_uppercase());
+
             let mut j = i.saturating_add(4);
             let mut alnum = 4usize;
+            let mut digit_count = 2usize;
             let mut matched_end: Option<usize> = None;
+
             while j < bytes.len() && alnum <= 34 {
                 let c = bytes.get(j).copied().unwrap_or(0);
                 if c.is_ascii_alphanumeric() {
                     alnum = alnum.saturating_add(1);
+                    if c.is_ascii_digit() {
+                        digit_count = digit_count.saturating_add(1);
+                    }
                     let cand_end = j.saturating_add(1);
                     j = cand_end;
                     if alnum >= 15 {
                         let next_is_alnum = bytes.get(j).is_some_and(u8::is_ascii_alphanumeric);
-                        if !next_is_alnum
+                        let boundary_or_known_country = (left_ok && !next_is_alnum)
+                            || (country_len == Some(alnum) && digit_count >= 8);
+                        if boundary_or_known_country
                             && let Some(slice) = text.get(i..cand_end)
                             && iban_mod97_valid(slice)
                         {
                             matched_end = Some(cand_end);
                         }
                     }
-                } else if matches!(c, b' ' | b'-') {
+                } else if matches!(c, b' ' | b'-' | b'\t') {
                     j = j.saturating_add(1);
                 } else {
                     break;
@@ -1172,7 +1618,7 @@ fn is_email(s: &str) -> bool {
     };
     if local.is_empty() || domain.len() < 4 || domain.contains('@') {
         return false;
-    }
+    };
     let local_ok = local
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
@@ -1250,6 +1696,13 @@ fn is_token_separator(ch: char) -> bool {
                 | '?'
                 | '#'
                 | '/'
+                | '\\'
+                | '|'
+                | '!'
+                | '*'
+                | '~'
+                | '^'
+                | '%'
         )
 }
 
@@ -1507,6 +1960,16 @@ mod tests {
             "4111-1111-1111-1111 2026",
             "4111-1111-1111-1111 - 2026",
             "4111 1111 1111 1111-2026",
+            "4111-1111-1111-1111-2026",
+            "4111-1111-1111-1111-7",
+            "4111  1111  1111  1111",
+            "4111.1111.1111.1111",
+            "4111/1111/1111/1111",
+            "4111\t1111\t1111\t1111",
+            "94111111111111111",
+            "41111111111111119",
+            "54111111111111111",
+            "card4111111111111111",
         ] {
             let hits = detect_pii(sample);
             assert!(
@@ -1526,9 +1989,9 @@ mod tests {
             2
         );
 
-        // Long non-card hyphenated tracking IDs (>19 digits total) must not match.
+        // Long non-card hyphenated tracking IDs (>19 digits total, non-PAN prefix) must not match.
         assert!(
-            !detect_pii("tracking 4111-1111-1111-1111-9998")
+            !detect_pii("tracking 1234-5678-9012-3456-9998")
                 .iter()
                 .any(|(id, _)| *id == "local:pii-payment-card-luhn")
         );

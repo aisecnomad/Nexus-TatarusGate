@@ -45,6 +45,8 @@ pub struct VaultSecretRef {
     vault_kind: ExternalVaultKind,
     tenant_id: String,
     secret_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_backend: Option<BackendName>,
 }
 
 #[derive(Deserialize)]
@@ -53,13 +55,17 @@ struct RawVaultSecretRef {
     vault_kind: ExternalVaultKind,
     tenant_id: String,
     secret_path: String,
+    #[serde(default)]
+    bound_backend: Option<BackendName>,
 }
 
 impl TryFrom<RawVaultSecretRef> for VaultSecretRef {
     type Error = SecretRefError;
 
     fn try_from(raw: RawVaultSecretRef) -> Result<Self, Self::Error> {
-        Self::new(raw.vault_kind, &raw.tenant_id, &raw.secret_path)
+        let mut sref = Self::new(raw.vault_kind, &raw.tenant_id, &raw.secret_path)?;
+        sref.bound_backend = raw.bound_backend;
+        Ok(sref)
     }
 }
 
@@ -80,6 +86,20 @@ impl VaultSecretRef {
     #[must_use]
     pub fn secret_path(&self) -> &str {
         &self.secret_path
+    }
+
+    /// Optional backend pinned directly on this secret reference (`TG-AUD-017`).
+    #[must_use]
+    pub const fn bound_backend(&self) -> Option<&BackendName> {
+        self.bound_backend.as_ref()
+    }
+
+    /// Returns a copy of this [`VaultSecretRef`] cryptographically/logically
+    /// pinned to `backend` so no other backend's proof can release it (`TG-AUD-017`).
+    #[must_use]
+    pub fn with_bound_backend(mut self, backend: BackendName) -> Self {
+        self.bound_backend = Some(backend);
+        self
     }
 
     /// Constructs a validated [`VaultSecretRef`], rejecting path traversal,
@@ -123,8 +143,62 @@ impl VaultSecretRef {
             vault_kind,
             tenant_id: tenant_id.to_owned(),
             secret_path: secret_path.to_owned(),
+            bound_backend: None,
         })
     }
+}
+
+/// Encodes the canonical domain-separated transcript for deriving an approval
+/// binding digest `H` over `(tenant_id, target_backend, secret_ref, action_digest)`
+/// (`NTG-SWARM-002`).
+#[must_use]
+pub fn encode_call_approval_transcript(
+    tenant_id: &str,
+    target_backend: &BackendName,
+    secret_ref: &VaultSecretRef,
+    action_digest: &Sha256Digest,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"tatarusgate.vault.approval.v1\0");
+    let push_len_prefixed = |out: &mut Vec<u8>, bytes: &[u8]| {
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(bytes);
+    };
+    push_len_prefixed(&mut buf, tenant_id.as_bytes());
+    push_len_prefixed(&mut buf, target_backend.as_str().as_bytes());
+    let kind_tag: &[u8] = match secret_ref.vault_kind() {
+        ExternalVaultKind::HashiCorpVault => b"hashicorp_vault",
+        ExternalVaultKind::AwsSecretsManager => b"aws_secrets_manager",
+        ExternalVaultKind::GcpSecretManager => b"gcp_secret_manager",
+        ExternalVaultKind::AzureKeyVault => b"azure_key_vault",
+        ExternalVaultKind::CustomExternal => b"custom_external",
+    };
+    push_len_prefixed(&mut buf, kind_tag);
+    push_len_prefixed(&mut buf, secret_ref.tenant_id().as_bytes());
+    push_len_prefixed(&mut buf, secret_ref.secret_path().as_bytes());
+    push_len_prefixed(&mut buf, action_digest.as_bytes());
+    buf
+}
+
+/// Computes a domain-separated SHA-256 approval binding digest `H` over
+/// `(tenant_id, target_backend, secret_ref, action_digest)` using the caller's
+/// vetted cryptographic SHA-256 provider (e.g. `tatarus_crypto::sha256`) so
+/// [`crate::VaultBroker`] enforces server-derived approval digests (`NTG-SWARM-002`).
+#[must_use]
+pub fn compute_call_approval_digest<F>(
+    tenant_id: &str,
+    target_backend: &BackendName,
+    secret_ref: &VaultSecretRef,
+    action_digest: &Sha256Digest,
+    sha256_fn: F,
+) -> Sha256Digest
+where
+    F: FnOnce(&[u8]) -> Sha256Digest,
+{
+    let transcript =
+        encode_call_approval_transcript(tenant_id, target_backend, secret_ref, action_digest);
+    sha256_fn(&transcript)
 }
 
 /// Who is requesting the credential release (`PRIN-133`, `ARCH-072`, `ARCH-178`).
@@ -173,6 +247,8 @@ pub struct CallHandleProof {
     pub revoked: bool,
     /// Whether this single-use call handle has already been redeemed.
     pub already_consumed: bool,
+    /// Optional verified approval digest `H` when the sandboxed call required approval (`NTG-SWARM-002`).
+    pub approval_digest: Option<Sha256Digest>,
 }
 
 /// Proof authorizing a credential release at egress (`ARCH-176`).
@@ -227,6 +303,15 @@ impl ReleaseProof {
         match self {
             Self::DelegationToken(t) => t.revoked,
             Self::CallHandle(h) => h.revoked,
+        }
+    }
+
+    /// Verified approval digest `H` bound to this proof, if present (`NTG-SWARM-002`).
+    #[must_use]
+    pub const fn approval_digest(&self) -> Option<Sha256Digest> {
+        match self {
+            Self::DelegationToken(t) => t.approval_digest,
+            Self::CallHandle(h) => h.approval_digest,
         }
     }
 }

@@ -356,6 +356,7 @@ fn the_public_functions_are_exactly_these() {
         "pipeline::authenticate",
         "pipeline::decide",
         "ports::TokenFacts::new",
+        "ports::TokenFacts::with_session_started_at",
         "verdict::Answered::operation",
         "verdict::Answered::record",
         "verdict::Answered::tag",

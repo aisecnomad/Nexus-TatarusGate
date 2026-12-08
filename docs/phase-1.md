@@ -35,7 +35,7 @@ flowchart LR
 
 ## 2. Phase 1 Requirement Status Ledger (`RMP-027` – `RMP-047`)
 
-| Requirement | Scope | Merged Code & Verified Evidence (`main@fd556a2e`) | Remaining Operational Exit Gate Work |
+| Requirement | Scope | Merged Code & Verified Evidence (`main`) | Remaining Operational Exit Gate Work |
 | :--- | :--- | :--- | :--- |
 | `RMP-002` | Ship off → 2-week audit → enforce with auto-rollback | **Merged:** Rollout lifecycle & Phase 0 no-audit-mode guards (`#140` at `e5c1ba6`), shadow replay & canary rollback (`#67`, `#75`, `#89`), Go stdlib reconciler (`#102`), K8s canary rehearsal (`#121` at `66d9900`) | Live 2-week production soak per tunable control |
 | `RMP-027` | SPIFFE mTLS 1.3 with pinned backends | **Merged:** `tatarus-net` SPIFFE Workload API & rotation (`#129` at `05f38a3`), native SPIRE revocation (`#132` at `57c59fa`), `tatarus-pep`, `tatarus-egress` (`#104` at `4e47fe72`) | Live production SPIRE agent socket rollout across target clusters |

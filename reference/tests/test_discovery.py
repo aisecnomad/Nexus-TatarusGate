@@ -171,3 +171,18 @@ class Discovery(unittest.TestCase):
                     self.assertEqual(urlsplit(params["resource_metadata"]).netloc, urlsplit(LEAF_AUDIENCE).netloc)
                 else:
                     self.assertNotIn("WWW-Authenticate", headers)
+
+    def test_metadata_uri_normalizes_root_slash(self):
+        from tatarusgate.oauth import ProtectedResourceHandler
+
+        class Probe(ProtectedResourceHandler):
+            pass
+
+        for resource, expected in (
+            ("https://gateway.tatarusgate.test", "https://gateway.tatarusgate.test/.well-known/oauth-protected-resource"),
+            ("https://gateway.tatarusgate.test/", "https://gateway.tatarusgate.test/.well-known/oauth-protected-resource"),
+            (AUDIENCE, f"https://{urlsplit(AUDIENCE).netloc}/.well-known/oauth-protected-resource/mcp/catalog"),
+        ):
+            Probe.resource = resource
+            handler = Probe.__new__(Probe)
+            self.assertEqual(handler.metadata_uri.geturl(), expected)

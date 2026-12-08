@@ -33,7 +33,7 @@ that supersedes the old one and link the two.
 | [0020](0020-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted; numbered 0001 before the branches met |
 | [0023](0023-identity-provider-events.md) | Identity-provider events are signed security event tokens, checked against pinned issuers | Accepted (merged in PR #143 at `953f604`; 0021 and 0022 reserved from pre-merge branch history) |
 | [0024](0024-session-check-and-expiry-rule.md) | The session check and the expiry rule | Accepted (merged in PR #143 at `953f604`) |
-| [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server: pinned RFC 9068 tokens, DPoP when offered, sessions held to DPoP | Accepted (merged in PR #143 at `953f604`; decision 5 reading of identity rule 3 noted for confirmation, IDN-Q13 open) |
+| [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server: pinned RFC 9068 tokens, DPoP when offered, sessions held to DPoP | Accepted, pending confirmation of decision 5 (merged in PR #143 at `953f604`; IDN-Q13 open) |
 | [0026](0026-phase2-fork-retention.md) | Phase 2 decision on thin fork retention vs unmodified upstream (`RMP-060`) | Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 PR #150 at `0fdda1d`) |
 
 ## ADR-M001 — Language follows the plane

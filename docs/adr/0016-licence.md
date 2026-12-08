@@ -14,8 +14,9 @@ file.
 The Rust workspace is licensed MIT, matching the repository's `LICENSE`
 file. Every crate inherits `license = "MIT"` from the workspace manifest.
 
-Third-party crates are accepted only under MIT, Apache-2.0, BSD-2-Clause,
-BSD-3-Clause, ISC, Unicode-3.0 or Zlib. Test vectors copied from other
+Third-party crates are accepted only under the permissive allowlist enforced in
+`deny.toml`: Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CC0-1.0,
+ISC, MIT, MIT-0, Unicode-3.0, Unlicense, or Zlib. Test vectors copied from other
 projects keep their own licence files next to them.
 
 ## Consequences

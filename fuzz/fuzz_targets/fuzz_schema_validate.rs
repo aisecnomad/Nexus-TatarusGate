@@ -64,6 +64,21 @@ fn compiled() -> &'static CompiledSchema {
 }
 
 fuzz_target!(|data: &[u8]| {
+    if let Some(rest) = data.strip_prefix(&[0xFF]) {
+        if let Some(sep) = rest.iter().position(|&b| b == 0) {
+            let (raw_schema, after) = rest.split_at(sep);
+            let raw_instance = &after[1..];
+            if let (Ok(schema_val), Ok(instance_val)) = (
+                parse(raw_schema, &Limits::DEFAULT),
+                parse(raw_instance, &Limits::DEFAULT),
+            ) {
+                if let Ok(dynamic) = compile(&schema_val, &SchemaLimits::DEFAULT) {
+                    let _ = validate(&dynamic, &instance_val);
+                }
+            }
+        }
+        return;
+    }
     let Ok(instance) = parse(data, &Limits::DEFAULT) else {
         return;
     };

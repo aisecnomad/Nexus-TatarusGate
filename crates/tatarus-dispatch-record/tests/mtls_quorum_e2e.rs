@@ -172,7 +172,10 @@ async fn real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_o
                 StatementKind::DispatchOutcome,
             ],
         )
-        .allow_writer(token_service(), [StatementKind::MintRecord])
+        .allow_writer(
+            token_service(),
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        )
         .allow_reader(auditor());
 
     let mut replicas = Vec::new();
@@ -211,7 +214,7 @@ async fn real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_o
     let intent_durable = open.intent().expect("durable intent");
     assert!(intent_durable.acks.len() >= 2);
 
-    // Token Service writes its matching mint record to the same real mTLS WAL.
+    // Token Service writes its matching mint record and approval use to the same real mTLS WAL.
     let ts_transport = Arc::new(MtlsTransport::new(Client::new(id_source(
         &ca,
         &token_service(),
@@ -223,8 +226,8 @@ async fn real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_o
         DEADLINE,
     );
     let ts_node = pki.node(&token_service());
-    let mint_rec = pki
-        .signer(&ts_node)
+    let ts_signer = pki.signer(&ts_node);
+    let mint_rec = ts_signer
         .sign(
             &Statement::Mint(MintRecord {
                 operation_id: Some(operation()),
@@ -248,6 +251,34 @@ async fn real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_o
         )
         .unwrap();
     ts_wal.append(&mint_rec).await.unwrap();
+    let approver_key =
+        tatarus_crypto::SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .key_id();
+    let approval_rec = ts_signer
+        .sign(
+            &Statement::ApprovalUse(tatarus_wal::statement::ApprovalUse {
+                ticket_id: tatarus_core::TicketId::parse(
+                    "apr-7d4f9c40-83a0-4f31-8e4d-9a5b3c7d0001",
+                )
+                .unwrap(),
+                h: digest(200),
+                txn: txn(),
+                approvers: tatarus_wal::statement::Approvers::new(vec![
+                    tatarus_wal::statement::Approver {
+                        person: tatarus_core::PersonId::parse("person:alice").unwrap(),
+                        key_id: approver_key,
+                    },
+                ])
+                .unwrap(),
+                time: NOW,
+                operation_id: operation(),
+            }),
+            clock.as_ref(),
+        )
+        .unwrap();
+    ts_wal.append(&approval_rec).await.unwrap();
 
     // Backend answers; outcome is written durably over mTLS before delivery is returned.
     let answered = open.answered();

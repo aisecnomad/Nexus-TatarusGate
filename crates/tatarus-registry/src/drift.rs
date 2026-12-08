@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use tatarus_canon::Value;
-use tatarus_core::{BackendName, ToolName};
+use tatarus_core::{BackendName, ToolName, UnixMillis};
 
 use crate::pin::{PinError, pin_tool_definition};
 use crate::registry::Registry;
@@ -132,6 +132,35 @@ impl Registry {
     /// caller that cannot match a position to a verdict must hide the definition.
     #[must_use]
     pub fn check_tools_list(&self, backend: &BackendName, served: &[Value]) -> ToolsListVerdict {
+        self.check_tools_list_inner(backend, served, false)
+    }
+
+    /// Checks the definitions that `backend` (internal `BackendEntry` or
+    /// `remote_saas_mcp` server) served at `now`, hiding every served tool when
+    /// the entry's review schedule has quarantined it (`MED-026`, `MED-027`,
+    /// `AG-AUD-007`, `AG-AUD-008`).
+    #[must_use]
+    pub fn check_tools_list_at(
+        &self,
+        backend: &BackendName,
+        served: &[Value],
+        now: UnixMillis,
+    ) -> ToolsListVerdict {
+        let quarantined = self
+            .backend_by_name(backend)
+            .is_some_and(|entry| entry.review_status(now).tools_hidden())
+            || self
+                .remote_saas_mcp_by_name(backend)
+                .is_some_and(|entry| entry.review_status(now).tools_hidden());
+        self.check_tools_list_inner(backend, served, quarantined)
+    }
+
+    fn check_tools_list_inner(
+        &self,
+        backend: &BackendName,
+        served: &[Value],
+        quarantined: bool,
+    ) -> ToolsListVerdict {
         let names: Vec<Option<ToolName>> = served.iter().map(served_name).collect();
         let mut occurrences: BTreeMap<&ToolName, usize> = BTreeMap::new();
         for name in names.iter().flatten() {
@@ -148,6 +177,7 @@ impl Registry {
                     Some(name) if occurrences.get(name).copied().unwrap_or(0) > 1 => {
                         ToolVerdict::HiddenInvalid(InvalidReason::DuplicateName)
                     }
+                    Some(_) if quarantined => ToolVerdict::HiddenUnregistered,
                     Some(name) => match self.tool(backend, name) {
                         None => ToolVerdict::HiddenUnregistered,
                         Some(registered) => match pin_tool_definition(definition) {
@@ -172,6 +202,11 @@ impl Registry {
             .backend_by_name(backend)
             .into_iter()
             .flat_map(|entry| &entry.tools)
+            .chain(
+                self.remote_saas_mcp_by_name(backend)
+                    .into_iter()
+                    .flat_map(|entry| &entry.tools),
+            )
             .map(|tool| &tool.name)
             .filter(|name| !occurrences.contains_key(name))
             .cloned()

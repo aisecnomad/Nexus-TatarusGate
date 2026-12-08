@@ -15,6 +15,7 @@ workspace = true
 tatarus-core.workspace = true
 tatarus-canon.workspace = true
 tatarus-crypto.workspace = true
+tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
 tatarus-schema = { path = "../tatarus-schema", version = "0.1.0" }
 tatarus-policy = { path = "../tatarus-policy", version = "0.1.0" }
 tatarus-pep = { path = "../tatarus-pep", version = "0.1.0" }

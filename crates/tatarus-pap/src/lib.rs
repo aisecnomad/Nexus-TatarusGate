@@ -61,8 +61,8 @@ pub use bundle::{
     ActiveBundle, BundleLoadError, BundleSignError, EngineBundleLoader, MIN_PLATFORM_SIGNERS,
     MIN_TEAM_SIGNERS, PLATFORM_VERSION_SCOPE, POLICY_BUNDLE_SCHEMA, POLICY_VERSION_KIND,
     PolicyBundleDocument, PolicyBundleKind, TeamBundleEntry, compile_team_json_rules,
-    rollback_platform_bundle, sign_platform_bundle, sign_team_bundle, team_version_scope,
-    verify_policy_bundle_envelope,
+    rollback_platform_bundle, rollback_platform_bundle_with_inventory, sign_platform_bundle,
+    sign_team_bundle, team_version_scope, verify_policy_bundle_envelope,
 };
 pub use proofs::{
     ConfinementAxis, ConfinementCounterexample, FloorCounterexample, OutcomeSummary,
