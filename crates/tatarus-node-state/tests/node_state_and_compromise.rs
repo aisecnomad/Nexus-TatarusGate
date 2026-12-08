@@ -453,7 +453,9 @@ fn handles_positive_skew_untrusted_nts_keys_enrolment_revocation_and_atomic_dril
     )
     .unwrap();
     let mut enrol_revoked = NodeKeyRevocationList::new();
-    enrol_revoked.revoke(enrol_cert.key_id(), *enrol_cert.serial());
+    enrol_revoked
+        .revoke(enrol_cert.key_id(), *enrol_cert.serial())
+        .unwrap();
     assert!(matches!(
         verify_node_state(
             &valid_signed,
@@ -689,7 +691,9 @@ fn revocation_list_persists_atomically_across_restart_and_refuses_symlinks_or_ta
     let rev_path = dir.path().join("node-revocations.json");
 
     let mut revocations = NodeKeyRevocationList::new();
-    revocations.revoke(compromised_signer.key_id(), *compromised_signer.serial());
+    revocations
+        .revoke(compromised_signer.key_id(), *compromised_signer.serial())
+        .unwrap();
     revocations.save_to_path(&rev_path).unwrap();
 
     #[cfg(unix)]
@@ -912,4 +916,184 @@ fn per_node_watermark_scoping_quotas_and_compromise_epoch_bounds_defeat_cross_no
     .unwrap();
     assert_eq!(verified_rebuilt.state.key_epoch, 5);
     assert!(verified_rebuilt.state.key_epoch < MAX_KEY_EPOCH);
+}
+
+#[test]
+fn a_revocation_list_never_grows_past_what_loads_again() {
+    use tatarus_core::KeyId;
+    use tatarus_node_state::MAX_REVOCATION_LIST_BYTES;
+    use tatarus_trust::CertificateSerial;
+
+    // Review of PR 162: `revoke` had no bound and `save_to_path` wrote any
+    // size, so a list past 256 KiB saved and then never loaded again.
+    let entry = |n: u32| {
+        (
+            KeyId::parse(&format!("{n:0>128}")).unwrap(),
+            CertificateSerial::from_hex(&format!("{n:032x}")).unwrap(),
+        )
+    };
+    let mut list = NodeKeyRevocationList::new();
+    let mut held: u32 = 0;
+    let refused = loop {
+        let (key, serial) = entry(held);
+        match list.revoke(key, serial) {
+            Ok(()) => held += 1,
+            Err(error) => break error,
+        }
+        assert!(held < 10_000, "the list never filled");
+    };
+    assert!(matches!(refused, NodeStateError::RevocationListFull));
+    assert_eq!(list.revoked_count(), usize::try_from(held).unwrap());
+    // Revoking a key already on the list grows nothing and is accepted.
+    let (key, serial) = entry(0);
+    list.revoke(key, serial).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full.json");
+    list.save_to_path(&path).unwrap();
+    assert!(
+        std::fs::metadata(&path).unwrap().len()
+            <= u64::try_from(MAX_REVOCATION_LIST_BYTES).unwrap()
+    );
+    assert_eq!(NodeKeyRevocationList::load_from_path(&path).unwrap(), list);
+}
+
+#[test]
+fn subject_and_taint_hold_for_a_tree_across_nodes_and_pods_without_a_binding() {
+    use tatarus_node_state::NodeStateVerifier;
+
+    // Review of PR 162: with watermarks per (Txn, node, pod), another node,
+    // or another pod of the same node, could name another subject for the
+    // tree, or clear its taint, unless an authoritative binding was
+    // registered.
+    let pki = TestPki::new();
+    let node_a = spiffe("gateway", "node-a-taint");
+    let node_b = spiffe("gateway", "node-b-taint");
+    let signer_a = pki.enroll_node(&node_a, Some(pod(1)));
+    let signer_a_new_pod = pki.enroll_node(&node_a, Some(pod(3)));
+    let signer_b = pki.enroll_node(&node_b, Some(pod(2)));
+    let revocations = NodeKeyRevocationList::new();
+    let mut verifier = NodeStateVerifier::new();
+    let state = |node: &SpiffeId, pod_uid: u8, sub: Subject, tainted: bool| {
+        let mut st = tree_state(node, Some(pod(pod_uid)), 9);
+        st.sub = sub;
+        st.tainted = tainted;
+        st.with_computed_digest().unwrap()
+    };
+    let mut verify = |signer: &NodeStateSigner, st: &TreeSecurityState| {
+        let signed = signer.sign_tree_state(st, NOW).unwrap();
+        verifier.verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW)
+    };
+    let other = Subject::User(UserHandle::from_bytes([0xEE; 8]));
+
+    verify(&signer_a, &state(&node_a, 1, subject(), true)).unwrap();
+    // Another node names another subject for the tree.
+    assert!(matches!(
+        verify(&signer_b, &state(&node_b, 2, other, true)),
+        Err(NodeStateError::IdentityMismatch)
+    ));
+    // Another node, and another pod of the same node, clear the taint.
+    assert!(matches!(
+        verify(&signer_b, &state(&node_b, 2, subject(), false)),
+        Err(NodeStateError::StateRollback)
+    ));
+    assert!(matches!(
+        verify(&signer_a_new_pod, &state(&node_a, 3, subject(), false)),
+        Err(NodeStateError::StateRollback)
+    ));
+    // The same subject, still tainted, verifies from any node.
+    verify(&signer_b, &state(&node_b, 2, subject(), true)).unwrap();
+}
+
+#[test]
+fn an_epoch_at_the_bound_never_becomes_a_watermark() {
+    use tatarus_node_state::{MAX_KEY_EPOCH, NodeStateVerifier};
+
+    // Review of PR 162 (CCA-055 residual): a compromised key's state at
+    // epoch 2^53 - 1, accepted before the compromise was found, pinned the
+    // watermark above the authoritative replacement at epoch 2.
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-epoch-bound");
+    let signer = pki.enroll_node(&node, Some(pod(5)));
+    let revocations = NodeKeyRevocationList::new();
+    let mut verifier = NodeStateVerifier::new();
+    for epoch in [MAX_KEY_EPOCH, (1_u64 << 53) - 1] {
+        let mut inflated = tree_state(&node, Some(pod(5)), 31);
+        inflated.key_epoch = epoch;
+        let inflated = inflated.with_computed_digest().unwrap();
+        let signed = signer.sign_tree_state(&inflated, NOW).unwrap();
+        assert!(matches!(
+            verifier.verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW),
+            Err(NodeStateError::EpochOutOfRange)
+        ));
+    }
+    assert_eq!(verifier.tracked_trees(), 0);
+    let mut replacement = tree_state(&node, Some(pod(5)), 31);
+    replacement.key_epoch = 2;
+    let replacement = replacement.with_computed_digest().unwrap();
+    let signed = signer.sign_tree_state(&replacement, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW)
+        .unwrap();
+}
+
+#[test]
+fn a_watermark_set_by_a_revoked_key_does_not_refuse_its_replacement() {
+    use tatarus_node_state::NodeStateVerifier;
+
+    // Review of PR 162 (CCA-055 residual): the compromised key raised the
+    // tree's epoch, the authoritative re-sign derives its epoch from the
+    // ledger (lower), and the stateful verifier refused the replacement as
+    // a rollback for as long as the watermark lived.
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-rebased");
+    let compromised = pki.enroll_node(&node, Some(pod(6)));
+    let replacement = pki.enroll_node(&node, Some(pod(6)));
+    let mut revocations = NodeKeyRevocationList::new();
+    let mut verifier = NodeStateVerifier::new();
+
+    let mut raised = tree_state(&node, Some(pod(6)), 61);
+    raised.key_epoch = 999_999;
+    raised.revocation_seq = 9_999;
+    raised.tainted = true;
+    let raised = raised.with_computed_digest().unwrap();
+    let signed = compromised.sign_tree_state(&raised, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW)
+        .unwrap();
+
+    let mut rebuilt = tree_state(&node, Some(pod(6)), 61);
+    rebuilt.key_epoch = 5;
+    rebuilt.tainted = true;
+    let rebuilt = rebuilt.with_computed_digest().unwrap();
+    let signed_rebuilt = replacement.sign_tree_state(&rebuilt, NOW).unwrap();
+    // While the compromised key stands, its watermark binds.
+    assert!(matches!(
+        verifier.verify_and_advance(&signed_rebuilt, None, None, &pki.roots, &revocations, NOW),
+        Err(NodeStateError::StateRollback)
+    ));
+    revocations
+        .revoke(compromised.key_id(), *compromised.serial())
+        .unwrap();
+    verifier
+        .verify_and_advance(&signed_rebuilt, None, None, &pki.roots, &revocations, NOW)
+        .unwrap();
+    // The re-based watermark binds again, and the taint stays.
+    let mut older = tree_state(&node, Some(pod(6)), 61);
+    older.key_epoch = 4;
+    older.tainted = true;
+    let older = older.with_computed_digest().unwrap();
+    let signed_older = replacement.sign_tree_state(&older, NOW).unwrap();
+    assert!(matches!(
+        verifier.verify_and_advance(&signed_older, None, None, &pki.roots, &revocations, NOW),
+        Err(NodeStateError::StateRollback)
+    ));
+    let mut cleared = tree_state(&node, Some(pod(6)), 61);
+    cleared.key_epoch = 6;
+    let cleared = cleared.with_computed_digest().unwrap();
+    let signed_cleared = replacement.sign_tree_state(&cleared, NOW).unwrap();
+    assert!(matches!(
+        verifier.verify_and_advance(&signed_cleared, None, None, &pki.roots, &revocations, NOW),
+        Err(NodeStateError::StateRollback)
+    ));
 }

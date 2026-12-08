@@ -321,7 +321,7 @@ fn resign_compromised_internal(
     }
 
     // 2. Revoke the compromised node key only after all preconditions and authoritative rebuilds pass.
-    revocations.revoke(revoked_key_id.clone(), revoked_serial);
+    revocations.revoke(revoked_key_id.clone(), revoked_serial)?;
 
     // 3. Prove every pre-revocation state is immediately rejected after revocation.
     let mut verified_old_rejected: usize = 0;
