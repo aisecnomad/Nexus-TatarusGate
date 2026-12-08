@@ -1163,7 +1163,8 @@ fn jwt_candidate_len(bytes: &[u8]) -> Option<usize> {
 
 /// Pushes `span` unless it repeats the most recent hit. Candidates are visited in
 /// increasing position per prefix and distinct prefixes cannot start at the same
-/// offset, so a repeat can only be the immediately preceding hit.
+/// offset, so a repeat can only be the immediately preceding hit. Since the
+/// `covered_until` skip a repeat should not occur at all; this guard is defensive.
 fn push_unique_span(hits: &mut Vec<DetectorSpan>, id: &'static str, span: (usize, usize)) {
     if hits.last() != Some(&(id, span)) {
         hits.push((id, span));
@@ -1248,7 +1249,7 @@ const MAX_CARD_SEPARATOR_WITH_BREAK: usize = 4;
 /// breaks, and at most one punctuation byte from `-`, `.`, `/`, `,`, `:`, `_`,
 /// `|`) at `bytes[idx..]` iff immediately followed by an ASCII digit, returning
 /// `(next_digit_idx, primary_sep_byte)`. The run is at most three bytes, or four
-/// when it holds a line break (so `-\r\n` still bridges). The primary byte is
+/// when it holds a line break (so runs such as `-\r\n ` or `\r\n\t\t` still bridge). The primary byte is
 /// `b'\n'` when the run holds a line break (a weak separator whatever
 /// punctuation accompanies it), else the punctuation byte when present, else
 /// `b' '`.

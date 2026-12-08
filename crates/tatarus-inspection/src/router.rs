@@ -43,6 +43,14 @@ pub const DEFAULT_MAX_PENDING_TICKETS: usize = 4_096;
 /// tombstones, one delegation transaction may hold in a
 /// [`PendingAuditTicketStore`]. The store knows no identity beyond [`Txn`], so
 /// this bounds what a single transaction can take from the shared capacity.
+///
+/// Tombstones count until they expire, so a transaction that opens more than this
+/// many audit-lane tickets within one ticket lifetime is refused with
+/// `TicketTxnQuotaExceeded` even if every earlier ticket is spent; a delegation
+/// tree may make many more calls than this (`callsPerTxn` defaults to 200), so a
+/// deployment whose trees open audit-lane tickets at that rate must raise the limit
+/// with `PendingAuditTicketStore::with_limits`. No production caller constructs the
+/// store yet.
 pub const DEFAULT_MAX_PENDING_TICKETS_PER_TXN: usize = 16;
 
 /// Default total request-byte capacity a [`PendingAuditTicketStore`] may retain
@@ -1009,9 +1017,11 @@ impl PendingAuditTicket {
                 max: MAX_TICKET_REQUEST_BYTES,
             });
         }
-        // The store charges the buffer's capacity, so drop any slack a reused
-        // caller buffer carries; the retained-bytes budget then equals the
-        // length bound that `MAX_TICKET_REQUEST_BYTES` advertises.
+        // The store charges the buffer's capacity, the memory actually held, which
+        // is never less than its length. Drop any slack a reused caller buffer
+        // carries so that, with the standard allocator, the charge equals the
+        // length bound that `MAX_TICKET_REQUEST_BYTES` advertises; an allocator
+        // that keeps slack is charged for it, so the budget still bounds memory.
         request_bytes.shrink_to_fit();
         let request_digest = sha256(&request_bytes);
         Ok(Self {
