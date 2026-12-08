@@ -39,6 +39,7 @@ class PolicyShadow(unittest.TestCase):
         self.baseline = Snapshot(self.node)
         self.baseline.activate(self.db)
         self.signer = serialization.load_pem_private_key((self.node / "audit.key").read_bytes(), None)
+        evidence.sync_anchor(self.db, self.signer, anchor_path=self.node / evidence.ANCHOR_FILENAME)
         self.proposed = dict(self.payload, generation=2, team=scoped("new"))
         self.command = [sys.executable, "-m", "tatarusgate", "--state", str(self.root)]
 

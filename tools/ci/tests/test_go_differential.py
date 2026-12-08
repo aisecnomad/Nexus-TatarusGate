@@ -51,3 +51,14 @@ class GoDependencyGraphTests(unittest.TestCase):
             denied = subprocess.run(invocation, env=env, capture_output=True, text=True)
             self.assertNotEqual(denied.returncode, 0)
             self.assertIn(f"{module}/cmd/probe imports {module}/internal/oracle", denied.stderr.splitlines())
+
+    def test_zero_tracked_manifests_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = root / "tools" / "ci" / "check_go_differential.py"
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            denied = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("no tracked go.mod manifests found", denied.stderr)

@@ -1,8 +1,15 @@
 """Single-node, transactional evidence and revocation store for the reference rig."""
 
+import base64
+import fcntl
+import os
+import re
 import sqlite3
+import tempfile
+import threading
 import time
 from contextlib import closing, contextmanager
+from pathlib import Path
 
 import rfc8785
 
@@ -10,6 +17,10 @@ from .protocol import digest, parse
 from .symbiote import envelope
 
 GENESIS = "0" * 64
+ANCHOR_FILENAME = "head.anchor.json"
+ANCHOR_DOMAIN = b"nexus-tatarusgate/evidence-anchor/v1\x00"
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_ANCHOR_LOCK = threading.Lock()
 
 
 def initialize(path):
@@ -36,6 +47,94 @@ def transaction(path, write=False):
             yield conn
 
 
+def _state_seal_payload(conn, count, head):
+    active_row = conn.execute("SELECT generation,id FROM active WHERE singleton=1").fetchone()
+    active = None if active_row is None else [active_row[0], active_row[1]]
+    revoked = [row[0] for row in conn.execute("SELECT txn FROM revoked ORDER BY txn")]
+    return {
+        "seq": count,
+        "head": head,
+        "active": active,
+        "revoked_digest": digest(revoked),
+    }
+
+
+def write_anchor(anchor_path, key, payload):
+    """Atomically persist a signed external evidence and state anchor outside SQLite (TG-AUD-014)."""
+    anchor_path = Path(anchor_path)
+    canonical = rfc8785.dumps(payload)
+    sig = base64.b64encode(key.sign(ANCHOR_DOMAIN + canonical)).decode("ascii")
+    doc = rfc8785.dumps({"payload": payload, "signature": sig})
+    fd, tmp_name = tempfile.mkstemp(dir=anchor_path.parent, prefix=".anchor-", suffix=".tmp")
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(doc)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, anchor_path)
+        dir_fd = os.open(anchor_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_anchor(anchor_path, public_key):
+    """Verify and return the signed external evidence and state anchor payload (TG-AUD-014)."""
+    doc = parse(Path(anchor_path).read_bytes())
+    if not isinstance(doc, dict) or set(doc) != {"payload", "signature"}:
+        raise ValueError("invalid evidence anchor format")
+    payload = doc["payload"]
+    sig_b64 = doc["signature"]
+    if not isinstance(payload, dict) or set(payload) != {"seq", "head", "active", "revoked_digest"}:
+        raise ValueError("invalid evidence anchor payload")
+    seq = payload["seq"]
+    head = payload["head"]
+    active = payload["active"]
+    revoked_digest = payload["revoked_digest"]
+    if (type(seq) is not int or seq < 0
+            or not isinstance(head, str) or _HEX64.fullmatch(head) is None
+            or not isinstance(revoked_digest, str) or _HEX64.fullmatch(revoked_digest) is None):
+        raise ValueError("invalid evidence anchor fields")
+    if active is not None and (
+        not isinstance(active, list) or len(active) != 2
+        or type(active[0]) is not int or active[0] < 1
+        or not isinstance(active[1], str) or not active[1]
+    ):
+        raise ValueError("invalid evidence anchor active snapshot")
+    if not isinstance(sig_b64, str):
+        raise ValueError("invalid evidence anchor signature")
+    sig = base64.b64decode(sig_b64, validate=True)
+    public_key.verify(sig, ANCHOR_DOMAIN + rfc8785.dumps(payload))
+    return payload
+
+
+def sync_anchor(db_path, key, anchor_path=None):
+    """Snapshot the committed receipt head, active route, and revocation set into the signed anchor."""
+    target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
+    lock_path = target.with_suffix(".lock")
+    with _ANCHOR_LOCK:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with transaction(Path(db_path)) as conn:
+                tail = conn.execute("SELECT seq,body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
+                count, head = (0, GENESIS) if tail is None else (tail[0], digest(parse(tail[1])))
+                payload = _state_seal_payload(conn, count, head)
+            write_anchor(target, key, payload)
+            return payload
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
 def append(conn, key, event):
     tail = conn.execute("SELECT seq,body,wire FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
     seq, previous = (1, GENESIS) if tail is None else (tail[0] + 1, digest(parse(tail[1])))
@@ -59,26 +158,46 @@ def verified_record(row, public_key, expected_seq, previous):
     return record, projected
 
 
-def verify_snapshot(conn, public_key):
-    """Verify all receipts in the caller's existing read transaction."""
+def verify_snapshot(conn, public_key, *, anchor_payload=None):
+    """Verify all receipts and, when anchored, state-table seals in the caller's read transaction."""
     previous = GENESIS
     count = 0
+    signed_revocations = set()
     for row in conn.execute("SELECT seq,body,signature,wire FROM receipt ORDER BY seq"):
         count += 1
         record, _ = verified_record(row, public_key, count, previous)
+        if record.get("reason") == "local_revocation" and isinstance(record.get("txn"), str):
+            signed_revocations.add(record["txn"])
         previous = digest(record)
+
+    # Every signed local_revocation receipt MUST still be enforced in `revoked` (TG-AUD-014).
+    if signed_revocations:
+        present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
+        if not signed_revocations.issubset(present):
+            raise ValueError("revoked table missing signed local_revocation entries")
+
+    if anchor_payload is not None:
+        current_seal = _state_seal_payload(conn, count, previous)
+        if current_seal != anchor_payload:
+            raise ValueError("evidence database differs from signed external anchor")
     return count, previous
 
 
-def verify(path, public_key):
+def verify(path, public_key, *, anchor_path=None):
+    anchor_payload = None
+    if anchor_path is not None:
+        anchor_payload = read_anchor(anchor_path, public_key)
     with transaction(path) as conn:
-        return verify_snapshot(conn, public_key)
+        return verify_snapshot(conn, public_key, anchor_payload=anchor_payload)
 
 
-def export_verified(path, public_key, output, *, expected_head=None):
+def export_verified(path, public_key, output, *, expected_head=None, anchor_path=None):
     """Authenticate the entire SQLite snapshot before writing its wire receipts."""
+    anchor_payload = None
+    if anchor_path is not None:
+        anchor_payload = read_anchor(anchor_path, public_key)
     with transaction(path) as conn:
-        count, head = verify_snapshot(conn, public_key)
+        count, head = verify_snapshot(conn, public_key, anchor_payload=anchor_payload)
         if expected_head is not None and head != expected_head:
             raise ValueError("receipt head differs from the expected head")
         # The read transaction keeps both scans on the same WAL snapshot.

@@ -91,20 +91,31 @@ def main():
         with evidence.transaction(node / "evidence.db", write=True) as conn:
             conn.execute("INSERT OR IGNORE INTO revoked VALUES (?)", (args.txn,))
             receipt = evidence.append(conn, key, {"reason": "local_revocation", "txn": args.txn})
+        anchor = node / evidence.ANCHOR_FILENAME
+        if anchor.exists():
+            evidence.sync_anchor(node / "evidence.db", key, anchor_path=anchor)
         print(receipt)
     elif args.command in ("export", "verify", "policy-shadow"):
         try:
             key = serialization.load_pem_public_key((args.public_key or root / "audit.pub").read_bytes())
             if not isinstance(key, Ed25519PublicKey):
                 raise ValueError("expected an Ed25519 audit key")
+            anchor = node / evidence.ANCHOR_FILENAME
+            anchor_arg = anchor if anchor.exists() else None
             if args.command == "export":
-                evidence.export_verified(node / "evidence.db", key, sys.stdout.buffer, expected_head=args.head)
+                evidence.export_verified(
+                    node / "evidence.db",
+                    key,
+                    sys.stdout.buffer,
+                    expected_head=args.head,
+                    anchor_path=anchor_arg,
+                )
                 return 0
             if args.command == "policy-shadow":
                 with args.candidate.open("rb") as source:
                     shadow.write_report(root, source.read(MAX_BODY + 1), key, args.head, sys.stdout)
                 return 0
-            count, head = evidence.verify(node / "evidence.db", key)
+            count, head = evidence.verify(node / "evidence.db", key, anchor_path=anchor_arg)
         except shadow.ShadowError as error:
             print(f"Policy shadow failed. {error}.", file=sys.stderr)
             return 1

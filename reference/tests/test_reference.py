@@ -477,6 +477,75 @@ class Gateway(unittest.TestCase):
         with self.assertRaises(InvalidSignature):
             evidence.verify(db, self.server.node.signer.public_key())
 
+    def test_signed_anchor_detects_truncation_unrevocation_active_tampering_and_missing_anchor(self):
+        """TG-AUD-014: External signed head.anchor.json catches receipt truncation, deleted revocations, rewritten active routes, and anchor deletion."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "anchored"
+            lab.init(root)
+            node_dir = root / "node"
+            key = serialization.load_pem_private_key((node_dir / "audit.key").read_bytes(), None)
+            txn = lab.new_txn()
+            with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
+                conn.execute("INSERT INTO revoked VALUES (?)", (txn,))
+                evidence.append(conn, key, {"reason": "local_revocation", "txn": txn})
+                evidence.append(conn, key, {"reason": "allow", "txn": txn})
+            evidence.sync_anchor(node_dir / "evidence.db", key)
+            # Startup succeeds when intact.
+            Node(node_dir)
+
+            # 1. Deleting a revoked row breaks both local_revocation consistency and signed anchor.
+            with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
+                conn.execute("DELETE FROM revoked WHERE txn=?", (txn,))
+            with self.assertRaises(ValueError):
+                Node(node_dir)
+            with self.assertRaises(ValueError):
+                evidence.verify(node_dir / "evidence.db", key.public_key())
+            with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
+                conn.execute("INSERT INTO revoked VALUES (?)", (txn,))
+
+            # 2. Truncating the tail receipt breaks the external signed anchor at startup.
+            with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
+                conn.execute("DELETE FROM receipt WHERE seq=2")
+            with self.assertRaises(ValueError):
+                Node(node_dir)
+
+            # 3. Rewriting active route table without updating the signed anchor is detected.
+            evidence.sync_anchor(node_dir / "evidence.db", key)
+            with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
+                conn.execute("INSERT OR REPLACE INTO active VALUES (1, 99, 'forged')")
+            with self.assertRaises(ValueError):
+                Node(node_dir)
+
+            # 4. Deleting the external anchor file fails closed at startup.
+            (node_dir / evidence.ANCHOR_FILENAME).unlink()
+            with self.assertRaises(FileNotFoundError):
+                Node(node_dir)
+
+    def test_cedar_floor_runs_before_insufficient_scope_mapping(self):
+        """M-33-2: Missing catalog scope must still traverse Cedar FLOOR evaluation rather than short-circuiting."""
+        token = lab.issue(self.client, self.txn, scope="other")
+        with patch("tatarusgate.policy.is_authorized", side_effect=RuntimeError("floor engine fault")):
+            status, reply, _ = self.post(token=token)
+        self.assertEqual((status, reply), (403, {"error": "policy_error"}))
+
+    def test_non_v4_uuids_are_rejected_in_jti_and_txn(self):
+        """AG-AUD-069: Only canonical RFC 4122 UUIDv4 identifiers are accepted for jti and txn."""
+        original = lab.issue(self.client, self.txn)
+        claims = jwt.decode(original, options={"verify_signature": False})
+        non_v4_cases = (
+            {"jti": "00000000-0000-0000-0000-000000000000"},
+            {"jti": "11111111-1111-1111-8111-111111111111"},
+            {"jti": "11111111-1111-4111-0111-111111111111"},
+            {"txn": "del-00000000-0000-0000-0000-000000000000"},
+            {"txn": "del-11111111-1111-5111-8111-111111111111"},
+            {"txn": "del-11111111-1111-4111-c111-111111111111"},
+        )
+        for change in non_v4_cases:
+            with self.subTest(change=change):
+                token = jwt.encode({**claims, **change}, (self.client / "issuer.key").read_bytes(),
+                                   algorithm="ES256", headers=jwt.get_unverified_header(original))
+                self.assertEqual(self.post(token=token)[0], 401)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,11 +16,13 @@ cargo-fuzz = true
 [dependencies]
 # The libFuzzer runtime and the `fuzz_target!` macro, exact-pinned like every
 # other dependency in this repository (see docs/how-to/add-a-dependency.md).
+http = "=1.6.0"
 libfuzzer-sys = "=0.4.13"
 
 # The crates under test, from this checkout. `cargo fuzz` compiles them with
 # `--cfg fuzzing` and sanitizer coverage; their own limits bound every input.
 tatarus-canon = { path = "../crates/tatarus-canon" }
+tatarus-core = { path = "../crates/tatarus-core" }
 tatarus-schema = { path = "../crates/tatarus-schema" }
 tatarus-mcp = { path = "../crates/tatarus-mcp" }
 
@@ -50,6 +52,13 @@ bench = false
 [[bin]]
 name = "fuzz_mcp_sse"
 path = "fuzz_targets/fuzz_mcp_sse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mcp_request"
+path = "fuzz_targets/fuzz_mcp_request.rs"
 test = false
 doc = false
 bench = false

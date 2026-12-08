@@ -17,12 +17,22 @@ Standard library only.
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import subprocess
 import sys
 
+ROOT = Path(__file__).resolve().parents[2]
 ROOT_TARGET = re.compile(r"^target/")
-CARGO_MARKERS = re.compile(r"(^|/)target/(CACHEDIR\.TAG$|\.rustc_info\.json$|debug/|release/)")
+CARGO_MARKERS = re.compile(
+    r"(^|/)target/("
+    r"CACHEDIR\.TAG$|"
+    r"\.rustc_info\.json$|"
+    r"\.cargo-lock$|"
+    r"([^/]+/)?(debug|release)/|"
+    r"(doc|package|tmp|llvm-cov-target|flycheck[^/]*)/"
+    r")"
+)
 
 
 def offenders(paths: list[str]) -> list[str]:
@@ -32,18 +42,28 @@ def offenders(paths: list[str]) -> list[str]:
     )
 
 
-def tracked_paths() -> list[str]:
+def tracked_paths(repo_root: Path = ROOT) -> list[str]:
     listing = subprocess.run(
-        ["git", "ls-files", "-z"], capture_output=True, check=True
+        ["git", "-C", str(repo_root), "ls-files", "-z"], capture_output=True, check=True
     ).stdout.decode("utf-8", errors="surrogateescape")
     return [path for path in listing.split("\0") if path]
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) > 1 and argv[1] == "-":
-        paths = [p for p in sys.stdin.buffer.read().decode("utf-8", errors="surrogateescape").split("\0") if p]
-    else:
+    if len(argv) == 2 and argv[1] == "-":
+        paths = [
+            p
+            for p in sys.stdin.buffer.read().decode("utf-8", errors="surrogateescape").split("\0")
+            if p
+        ]
+    elif len(argv) == 1:
         paths = tracked_paths()
+        if not paths:
+            print("error: git ls-files returned no tracked paths", file=sys.stderr)
+            return 1
+    else:
+        print(f"usage: {argv[0]} [-]", file=sys.stderr)
+        return 2
     found = offenders(paths)
     if found:
         print("Cargo build output is tracked. Remove it from the Git index and keep target/ ignored:")

@@ -11,10 +11,11 @@ ALL_DEPS = '{{.ImportPath}} {{join .Deps " "}}'
 def main():
     manifests = subprocess.check_output(
         ["git", "ls-files", "-z", "--", "go.mod", ":(glob)**/go.mod"], cwd=ROOT)
+    manifest_paths = [m for m in manifests.decode().split("\0") if m]
+    if not manifest_paths:
+        raise SystemExit("no tracked go.mod manifests found")
     violations = []
-    for manifest in manifests.decode().split("\0"):
-        if not manifest:
-            continue
+    for manifest in manifest_paths:
         graph = subprocess.check_output(
             ["go", "list", "-buildvcs=false", "-mod=readonly", "-f", ALL_DEPS, "./..."],
             cwd=(ROOT / manifest).parent, text=True)
@@ -28,7 +29,7 @@ def main():
                         violations.append(f"{package} imports {dep}")
     if violations:
         raise SystemExit("\n".join(violations))
-    print("Go production package dependency graphs exclude the differential packages.")
+    print(f"Go production package dependency graphs ({len(manifest_paths)} module(s)) exclude the differential packages.")
 
 
 if __name__ == "__main__":
