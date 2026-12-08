@@ -10,7 +10,10 @@
 -- `expires_ms` lies far in the future. They are harmless to `collect()` but
 -- cannot be collected; the owner repairs them offline, for example with
 --   DELETE FROM tatarus_proof.nonce WHERE expires_ms >= 4102444800000;
--- and may then add the table's expiry CHECK constraint.
+-- and may then add the table's expiry CHECK constraint. Such an installation
+-- also still holds the earlier `consume` and `collect` bodies; the owner
+-- re-creates both functions below with `CREATE OR REPLACE FUNCTION` in one
+-- transaction.
 BEGIN;
 CREATE SCHEMA tatarus_proof;
 REVOKE ALL ON SCHEMA tatarus_proof FROM PUBLIC;
