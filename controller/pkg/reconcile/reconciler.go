@@ -288,6 +288,20 @@ func NewControlPlaneReconcilerWithClock(rolloutWindow time.Duration, clock func(
 	}
 }
 
+// NewSignedControlPlaneReconciler creates a production reconciler with pinned
+// Registry reviewer trust roots enforced from construction so unsigned
+// Registry snapshots are never accepted.
+func NewSignedControlPlaneReconciler(
+	rolloutWindow time.Duration,
+	reviewers []RegistryReviewerKey,
+) (*ControlPlaneReconciler, error) {
+	r := NewControlPlaneReconciler(rolloutWindow)
+	if err := r.ConfigureRegistryTrust(reviewers); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 func (r *ControlPlaneReconciler) currentTime() time.Time {
 	if r.clock != nil {
 		return r.clock()
@@ -298,8 +312,9 @@ func (r *ControlPlaneReconciler) currentTime() time.Time {
 // ConfigureRegistryTrust pins at least MinRegistryReviewers distinct non-weak
 // Ed25519 reviewer keys (across distinct persons) and requires every subsequent
 // ApplyRegistrySnapshot call to carry a cryptographically verified DSSE envelope
-// and parent-digest chain (F102-1..2). It refuses to enable trust if unsigned
-// snapshots have already been applied to this reconciler instance.
+// and parent-digest chain (F102-1..2). Trust pinning is once-only and refuses
+// to enable trust after unsigned snapshots were applied or to silently replace
+// already-pinned trust roots.
 func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryReviewerKey) error {
 	if len(reviewers) < MinRegistryReviewers {
 		return ErrInsufficientReviewers
@@ -334,7 +349,10 @@ func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryRevi
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.registryVersion > 0 && !r.requireSignedSnapshots {
+	if r.requireSignedSnapshots {
+		return fmt.Errorf("%w: registry trust roots are already pinned", ErrInvalidTransition)
+	}
+	if r.registryVersion > 0 {
 		return fmt.Errorf("%w: cannot enable signed Registry verification after unsigned snapshots were applied", ErrInvalidTransition)
 	}
 	r.trustedReviewers = pinned
@@ -633,7 +651,9 @@ func (r *ControlPlaneReconciler) namespaceAllowedForBackendLocked(routeNS, backe
 	if ownerNS, hasOwner := r.registryBackendOwner[backend]; hasOwner {
 		return ownerNS == routeNS
 	}
-	return true
+	// In signed Registry mode every backend must carry an authenticated owner or
+	// explicit ReferenceGrant; unowned backends fail closed.
+	return !r.requireSignedSnapshots
 }
 
 // ReconcileRoute validates a RouteSpec against all Envoy fail-closed rules

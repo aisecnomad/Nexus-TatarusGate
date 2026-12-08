@@ -1323,3 +1323,112 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 		t.Fatalf("expected remote_saas_mcp route admission from Rust v2 fixture, got %v", v)
 	}
 }
+
+func TestSignedReconcilerTrustImmutabilityAndDSSEAttackCases(t *testing.T) {
+	pub1, priv1 := deterministicEd25519Key(t, 0x61)
+	pub2, priv2 := deterministicEd25519Key(t, 0x62)
+	pub3, _ := deterministicEd25519Key(t, 0x63)
+
+	reviewers := []RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+	}
+	rec, err := NewSignedControlPlaneReconciler(60*time.Second, reviewers)
+	if err != nil {
+		t.Fatalf("NewSignedControlPlaneReconciler: %v", err)
+	}
+
+	// Re-calling ConfigureRegistryTrust to swap pinned trust roots must fail closed.
+	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+		{KeyID: "rev-3", PersonID: "carol", PublicKey: pub3},
+	}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition on second ConfigureRegistryTrust, got %v", err)
+	}
+
+	payload := buildRegistryFilePayloadBytes(t, 1, []string{"alpha"}, map[string]string{"alpha": "billing"})
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+
+	// Unsigned snapshot is refused from birth.
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      digest,
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"alpha"},
+		BackendNamespaces:     map[string]string{"alpha": "billing"},
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected unsigned snapshot refusal, got %v", err)
+	}
+
+	pae := dssePAE(RegistryBundlePayloadType, payload)
+	sig1 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv1, pae))
+	sig2 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv2, pae))
+	payloadB64 := base64.StdEncoding.EncodeToString(payload)
+
+	// KeyID substitution: rev-1's signature labelled as rev-2 must fail.
+	keySwapEnv := []byte(`{"payloadType":"` + RegistryBundlePayloadType + `","payload":"` + payloadB64 + `","signatures":[{"keyid":"rev-1","sig":"` + sig1 + `"},{"keyid":"rev-2","sig":"` + sig1 + `"}]}`)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  digest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  keySwapEnv,
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) && !errors.Is(err, ErrInsufficientReviewers) {
+		t.Fatalf("expected keyid substitution refusal, got %v", err)
+	}
+
+	// Duplicate keyid inflating quorum (rev-1 twice) must fail.
+	dupKeyEnv := []byte(`{"payloadType":"` + RegistryBundlePayloadType + `","payload":"` + payloadB64 + `","signatures":[{"keyid":"rev-1","sig":"` + sig1 + `"},{"keyid":"rev-1","sig":"` + sig1 + `"}]}`)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  digest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  dupKeyEnv,
+	}); !errors.Is(err, ErrInsufficientReviewers) && !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected duplicate keyid quorum refusal, got %v", err)
+	}
+
+	// Valid signatures over a *different* payload than the envelope carries must fail.
+	otherPayload := buildRegistryFilePayloadBytes(t, 1, []string{"beta"}, map[string]string{"beta": "billing"})
+	otherPAE := dssePAE(RegistryBundlePayloadType, otherPayload)
+	otherSig1 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv1, otherPAE))
+	otherSig2 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv2, otherPAE))
+	wrongPayloadSigEnv := []byte(`{"payloadType":"` + RegistryBundlePayloadType + `","payload":"` + payloadB64 + `","signatures":[{"keyid":"rev-1","sig":"` + otherSig1 + `"},{"keyid":"rev-2","sig":"` + otherSig2 + `"}]}`)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  digest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  wrongPayloadSigEnv,
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) && !errors.Is(err, ErrInsufficientReviewers) {
+		t.Fatalf("expected signature-over-different-payload refusal, got %v", err)
+	}
+
+	// Positive control: genuine v1 envelope succeeds.
+	validEnv := []byte(`{"payloadType":"` + RegistryBundlePayloadType + `","payload":"` + payloadB64 + `","signatures":[{"keyid":"rev-1","sig":"` + sig1 + `"},{"keyid":"rev-2","sig":"` + sig2 + `"}]}`)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  digest,
+		Backends:          []string{"alpha"},
+		BackendNamespaces: map[string]string{"alpha": "billing"},
+		DSSEEnvelopeJSON:  validEnv,
+	}); err != nil {
+		t.Fatalf("expected valid v1 snapshot to succeed, got %v", err)
+	}
+
+	// Same version (1) with a different validly-signed payload & digest must fail closed.
+	otherSum := sha256.Sum256(otherPayload)
+	otherDigest := hex.EncodeToString(otherSum[:])
+	otherValidEnv := []byte(`{"payloadType":"` + RegistryBundlePayloadType + `","payload":"` + base64.StdEncoding.EncodeToString(otherPayload) + `","signatures":[{"keyid":"rev-1","sig":"` + otherSig1 + `"},{"keyid":"rev-2","sig":"` + otherSig2 + `"}]}`)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:           1,
+		PayloadDigestHex:  otherDigest,
+		Backends:          []string{"beta"},
+		BackendNamespaces: map[string]string{"beta": "billing"},
+		DSSEEnvelopeJSON:  otherValidEnv,
+	}); !errors.Is(err, ErrRollbackRefused) {
+		t.Fatalf("expected ErrRollbackRefused on same-version conflicting digest, got %v", err)
+	}
+}
