@@ -131,18 +131,15 @@ fn three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_
     };
 
     // 1. `OBS-076`, `OBS-077`: Complete set of WAL records + matching AuditLedger receipt -> CLEAN!
-    let (r1, _link1) = SignedReceipt::sign(
-        sample_receipt_body(
-            &gw_node,
-            1,
-            T0.plus(Duration::from_secs(2)),
-            Some(op1.clone()),
-            Some(jti1),
-        ),
-        None,
-        &gw_key,
-    )
-    .unwrap();
+    let mut r1_body = sample_receipt_body(
+        &gw_node,
+        1,
+        T0.plus(Duration::from_secs(2)),
+        Some(op1.clone()),
+        Some(jti1),
+    );
+    r1_body.txn = Txn::from_random([0x22; 16]);
+    let (r1, _link1) = SignedReceipt::sign(r1_body, None, &gw_key).unwrap();
     ledger
         .append_receipt(&r1, &world.roots, T0.plus(Duration::from_secs(2)))
         .unwrap();
@@ -257,4 +254,235 @@ fn three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_
         a.kind == AuditAlertKind::InvalidRecordSignature
             && a.operation_id.as_ref() == Some(&op_forged)
     }));
+}
+
+#[test]
+fn reconciliation_catches_field_mismatches_denied_receipts_and_phantom_jtis() {
+    use tatarus_audit_ledger::ReceiptDecision;
+
+    let world = AuditTestWorld::new();
+    let (gw_node, gw_key, gw_enrolled) = world.enrol_node("gateway-mismatch", T0);
+    let (ts_node, ts_key, ts_enrolled) = world.enrol_node("token-svc-mismatch", T0);
+    let gw_chain = Arc::new(gw_enrolled.chain);
+    let ts_chain = Arc::new(ts_enrolled.chain);
+
+    let op1 = OperationId::from_random([0x31; 16]);
+    let jti1 = Jti::from_random([0xb1; 16]);
+    let phantom_jti = Jti::from_random([0xfe; 16]);
+
+    let intent1 = WalRecord::sign(&Statement::Intent(make_intent(&gw_node, &op1, T0)), &gw_key)
+        .unwrap()
+        .with_chain(Arc::clone(&gw_chain));
+    let mint1 = WalRecord::sign(
+        &Statement::Mint(make_mint(&ts_node, Some(op1.clone()), jti1.clone(), T0)),
+        &ts_key,
+    )
+    .unwrap()
+    .with_chain(Arc::clone(&ts_chain));
+    let outcome1 = WalRecord::sign(
+        &Statement::Outcome(DispatchOutcome {
+            operation_id: op1.clone(),
+            node: gw_node.clone(),
+            time: T0.plus(Duration::from_secs(1)),
+            outcome: Outcome::Committed,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        }),
+        &gw_key,
+    )
+    .unwrap()
+    .with_chain(Arc::clone(&gw_chain));
+
+    let verify_fn = |rec: &WalRecord, as_of: UnixMillis| {
+        let chain = rec.chain().ok_or(tatarus_wal::RecordError::UnknownKey)?;
+        let cert = verify_node_chain(chain, &world.roots, as_of)?;
+        rec.verify(&cert)
+    };
+    let check_time = T0.plus(Duration::from_secs(10 * 60));
+
+    // Case A: Receipt with `Deny` / `NotSent` cannot mask a WAL-committed operation.
+    let mut denied_ledger = AuditLedger::new(world.ledger_id.clone());
+    denied_ledger
+        .register_node_chain((*gw_chain).clone(), &world.roots, T0)
+        .unwrap();
+    let mut deny_body = sample_receipt_body(
+        &gw_node,
+        1,
+        T0.plus(Duration::from_secs(2)),
+        Some(op1.clone()),
+        Some(jti1),
+    );
+    deny_body.txn = Txn::from_random([0x22; 16]);
+    deny_body.decision = ReceiptDecision::Deny;
+    deny_body.dispatch_outcome = Some(Outcome::NotSent);
+    let (deny_r, _) = SignedReceipt::sign(deny_body, None, &gw_key).unwrap();
+    denied_ledger
+        .append_receipt(&deny_r, &world.roots, T0.plus(Duration::from_secs(2)))
+        .unwrap();
+    let deny_rep = reconcile_ledger_and_wal(
+        &denied_ledger,
+        &[intent1.clone(), mint1.clone(), outcome1.clone()],
+        |r| verify_fn(r, check_time),
+        check_time,
+    );
+    assert!(deny_rep.alerts.iter().any(|a| {
+        a.kind == AuditAlertKind::RequestWithoutReceipt && a.operation_id.as_ref() == Some(&op1)
+    }));
+    assert!(deny_rep.alerts.iter().any(|a| {
+        a.kind == AuditAlertKind::StructuralDiscrepancy && a.operation_id.as_ref() == Some(&op1)
+    }));
+
+    // Case B: Receipt with mismatched `txn` and phantom `minted_jti` is caught.
+    let mut mismatch_ledger = AuditLedger::new(world.ledger_id);
+    mismatch_ledger
+        .register_node_chain((*gw_chain).clone(), &world.roots, T0)
+        .unwrap();
+    let mut bad_body = sample_receipt_body(
+        &gw_node,
+        1,
+        T0.plus(Duration::from_secs(2)),
+        Some(op1.clone()),
+        Some(phantom_jti.clone()),
+    );
+    bad_body.txn = Txn::from_random([0x99; 16]); // disagrees with intent1/mint1 txn ([0x22; 16])
+    let (bad_r, _) = SignedReceipt::sign(bad_body, None, &gw_key).unwrap();
+    mismatch_ledger
+        .append_receipt(&bad_r, &world.roots, T0.plus(Duration::from_secs(2)))
+        .unwrap();
+    let mismatch_rep = reconcile_ledger_and_wal(
+        &mismatch_ledger,
+        &[intent1, mint1, outcome1],
+        |r| verify_fn(r, check_time),
+        check_time,
+    );
+    assert!(mismatch_rep.alerts.iter().any(|a| {
+        a.kind == AuditAlertKind::RequestWithoutReceipt && a.operation_id.as_ref() == Some(&op1)
+    }));
+    assert!(mismatch_rep.alerts.iter().any(|a| {
+        a.kind == AuditAlertKind::StructuralDiscrepancy && a.jti.as_ref() == Some(&phantom_jti)
+    }));
+}
+
+#[test]
+fn cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts() {
+    let world = AuditTestWorld::new();
+    let (honest_node, honest_key, honest_enrolled) = world.enrol_node("gateway-honest", T0);
+    let (rogue_node, rogue_key, rogue_enrolled) = world.enrol_node("gateway-rogue", T0);
+    let (ts_node, ts_key, ts_enrolled) = world.enrol_node("token-svc-attrib", T0);
+
+    let honest_chain = Arc::new(honest_enrolled.chain);
+    let rogue_chain = Arc::new(rogue_enrolled.chain);
+    let ts_chain = Arc::new(ts_enrolled.chain);
+
+    let mut ledger = AuditLedger::new(world.ledger_id);
+    ledger
+        .register_node_chain((*honest_chain).clone(), &world.roots, T0)
+        .unwrap();
+    ledger
+        .register_node_chain((*rogue_chain).clone(), &world.roots, T0)
+        .unwrap();
+    ledger
+        .register_node_chain((*ts_chain).clone(), &world.roots, T0)
+        .unwrap();
+
+    let op_id = OperationId::from_random([0x77; 16]);
+    let jti_op = Jti::from_random([0xc1; 16]);
+    let jti_non_dispatch = Jti::from_random([0xc2; 16]);
+
+    let intent = WalRecord::sign(
+        &Statement::Intent(make_intent(&honest_node, &op_id, T0)),
+        &honest_key,
+    )
+    .unwrap()
+    .with_chain(Arc::clone(&honest_chain));
+    let mint = WalRecord::sign(
+        &Statement::Mint(make_mint(&ts_node, Some(op_id.clone()), jti_op.clone(), T0)),
+        &ts_key,
+    )
+    .unwrap()
+    .with_chain(Arc::clone(&ts_chain));
+    let outcome = WalRecord::sign(
+        &Statement::Outcome(DispatchOutcome {
+            operation_id: op_id.clone(),
+            node: honest_node,
+            time: T0.plus(Duration::from_secs(1)),
+            outcome: Outcome::Committed,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        }),
+        &honest_key,
+    )
+    .unwrap()
+    .with_chain(Arc::clone(&honest_chain));
+    let non_dispatch_mint = WalRecord::sign(
+        &Statement::Mint(make_mint(&ts_node, None, jti_non_dispatch.clone(), T0)),
+        &ts_key,
+    )
+    .unwrap()
+    .with_chain(Arc::clone(&ts_chain));
+
+    // `gateway-rogue` emits valid receipts on its own chain claiming `gateway-honest`'s `op_id`
+    // and `token-svc-attrib`'s `jti_non_dispatch` (`TG-AUD-064`).
+    let mut launder_op_body = sample_receipt_body(
+        &rogue_node,
+        1,
+        T0.plus(Duration::from_secs(2)),
+        Some(op_id.clone()),
+        Some(jti_op),
+    );
+    launder_op_body.txn = Txn::from_random([0x22; 16]);
+    let (launder_r1, link1) = SignedReceipt::sign(launder_op_body, None, &rogue_key).unwrap();
+    ledger
+        .append_receipt(&launder_r1, &world.roots, T0.plus(Duration::from_secs(2)))
+        .unwrap();
+
+    let mut launder_mint_body = sample_receipt_body(
+        &rogue_node,
+        2,
+        T0.plus(Duration::from_secs(3)),
+        None,
+        Some(jti_non_dispatch.clone()),
+    );
+    launder_mint_body.txn = Txn::from_random([0x22; 16]);
+    let (launder_r2, _) = SignedReceipt::sign(launder_mint_body, Some(link1), &rogue_key).unwrap();
+    ledger
+        .append_receipt(&launder_r2, &world.roots, T0.plus(Duration::from_secs(3)))
+        .unwrap();
+
+    let verify_fn = |rec: &WalRecord, as_of: UnixMillis| {
+        let chain = rec.chain().ok_or(tatarus_wal::RecordError::UnknownKey)?;
+        let cert = verify_node_chain(chain, &world.roots, as_of)?;
+        rec.verify(&cert)
+    };
+    let check_time = T0.plus(Duration::from_secs(10 * 60));
+    let report = reconcile_ledger_and_wal(
+        &ledger,
+        &[intent, mint, outcome, non_dispatch_mint],
+        |r| verify_fn(r, check_time),
+        check_time,
+    );
+
+    assert!(
+        report.alerts.iter().any(|a| {
+            a.kind == AuditAlertKind::RequestWithoutReceipt
+                && a.operation_id.as_ref() == Some(&op_id)
+        }),
+        "rogue node receipt must not suppress RequestWithoutReceipt for honest node: {report:?}"
+    );
+    assert!(
+        report.alerts.iter().any(|a| {
+            a.kind == AuditAlertKind::TokenWithoutMatchingRequest
+                && a.jti.as_ref() == Some(&jti_non_dispatch)
+        }),
+        "rogue node receipt must not suppress TokenWithoutMatchingRequest for Token Service mint: {report:?}"
+    );
+    assert!(
+        report.alerts.iter().any(|a| {
+            a.kind == AuditAlertKind::StructuralDiscrepancy
+                && a.operation_id.as_ref() == Some(&op_id)
+        }),
+        "rogue node cross-instance receipt must raise StructuralDiscrepancy"
+    );
 }

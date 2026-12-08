@@ -74,7 +74,10 @@ impl CrossClusterKillDrill {
     /// Records a drill sample and evicts entries older than 30 days (`OPS-086`).
     pub fn record_sample(&mut self, sample: KillDrillSample, now: UnixMillis) {
         self.samples.push_back(sample);
-        self.last_drill_at = Some(sample.issued_at);
+        self.last_drill_at = Some(
+            self.last_drill_at
+                .map_or(sample.issued_at, |prev| prev.max(sample.issued_at)),
+        );
         self.evict_outside_window(now);
     }
 

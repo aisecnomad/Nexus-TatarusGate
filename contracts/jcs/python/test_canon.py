@@ -6,14 +6,10 @@ from pathlib import Path
 
 from canon import CanonError, canonicalize
 
-VECTORS = (
-    Path(__file__).resolve().parents[3]
-    / "tests"
-    / "fixtures"
-    / "contracts"
-    / "jcs"
-    / "vectors.json"
-)
+FIXTURES = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "contracts"
+VECTORS = FIXTURES / "jcs" / "vectors.json"
+STRICT_VECTORS = FIXTURES / "tatarus-canon" / "strict-json-vectors.json"
+NUMBER_RULE_VECTORS = FIXTURES / "tatarus-canon" / "number-rule-vectors.json"
 
 
 class RuleR(unittest.TestCase):
@@ -35,6 +31,56 @@ class RuleR(unittest.TestCase):
             else:
                 with self.assertRaises(CanonError, msg=vector["input"]):
                     canonicalize(raw)
+
+    def test_tatarus_canon_strict_vectors(self):
+        vectors = json.loads(STRICT_VECTORS.read_text())["vectors"]
+        self.assertGreaterEqual(len(vectors), 30)
+        for vector in vectors:
+            raw = bytes.fromhex(vector["input_hex"])
+            if vector["accepted"]:
+                got = canonicalize(raw)
+                self.assertEqual(got.decode("utf-8"), vector["canonical"], vector.get("note", ""))
+                self.assertEqual(canonicalize(got), got, vector.get("note", ""))
+            else:
+                with self.assertRaises(CanonError, msg=vector.get("note", vector["input_hex"])):
+                    canonicalize(raw)
+
+    def test_tatarus_canon_number_rule_vectors(self):
+        vectors = json.loads(NUMBER_RULE_VECTORS.read_text())["vectors"]
+        self.assertGreaterEqual(len(vectors), 40)
+        for vector in vectors:
+            raw = vector["input"]
+            if vector["accepted"]:
+                got = canonicalize(raw)
+                self.assertEqual(got.decode("utf-8"), vector["canonical"], raw)
+                self.assertEqual(canonicalize(got), got, raw)
+            else:
+                with self.assertRaises(CanonError, msg=raw):
+                    canonicalize(raw)
+
+    def test_size_and_node_limits_match_rust_canon(self):
+        at_1_mib_minus = b'"' + b"a" * 1_000_006 + b'"'
+        self.assertEqual(len(at_1_mib_minus), 1_000_008)
+        self.assertEqual(canonicalize(at_1_mib_minus), at_1_mib_minus)
+
+        over_1_mib = b'"' + b"a" * 1_048_575 + b'"'
+        self.assertEqual(len(over_1_mib), 1_048_577)
+        with self.assertRaises(CanonError):
+            canonicalize(over_1_mib)
+
+        array_200k_nodes = "[" + ",".join(["0"] * 199_999) + "]"
+        self.assertEqual(canonicalize(array_200k_nodes), array_200k_nodes.encode("utf-8"))
+
+        array_200k_plus_one = "[" + ",".join(["0"] * 200_000) + "]"
+        with self.assertRaises(CanonError):
+            canonicalize(array_200k_plus_one)
+
+        object_members_under_cap = "[" + ",".join(['{"a":0}'] * 66_666) + "]"
+        self.assertEqual(canonicalize(object_members_under_cap), object_members_under_cap.encode("utf-8"))
+
+        object_members_over_cap = "[" + ",".join(['{"a":0}'] * 66_667) + "]"
+        with self.assertRaises(CanonError):
+            canonicalize(object_members_over_cap)
 
     def test_invalid_utf8_is_refused(self):
         # The shared JSON file cannot carry these inputs. They are raw bytes.

@@ -327,19 +327,20 @@ pub fn exchange(
         None => ActorChain::new(caller.spiffe_id.clone()),
     };
 
-    // Rule 5, short tokens in a bounded tree.
+    // Rule 5 & TG-AUD-011, short tokens attenuated by parent.exp and tree end.
     let lifetime = request.lifetime.unwrap_or(TOKEN_MAX_TTL);
     if lifetime < MIN_REQUESTED_LIFETIME {
         return Err(ExchangeError::MalformedLifetime);
     }
     let iat = now.as_secs();
-    let exp = now
+    let tree_capped_exp = now
         .plus(lifetime.min(TOKEN_MAX_TTL))
         .min(tree.ends_at())
         .as_secs();
-    if UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME {
+    if UnixMillis::from_secs(tree_capped_exp).since(now) < MIN_TOKEN_LIFETIME {
         return Err(ExchangeError::TreeEnded);
     }
+    let exp = tree_capped_exp.min(parent.exp);
 
     let claims = DelegationClaims {
         iss: ctx.issuer.clone(),

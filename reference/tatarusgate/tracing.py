@@ -35,6 +35,11 @@ def remote_parent(headers):
     return Context()
 
 
+def remote_trace_id(headers):
+    parent = trace.get_current_span(remote_parent(headers)).get_span_context()
+    return trace.format_trace_id(parent.trace_id) if parent.is_valid else None
+
+
 def traceparent():
     carrier = {}
     W3C.inject(carrier)

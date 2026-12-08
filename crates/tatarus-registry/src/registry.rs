@@ -313,14 +313,18 @@ impl Registry {
     /// Emits SPIRE workload registrations carrying each workload entry's OCI image digest
     /// (`SUP-047`, `SUP-048`, `RMP-051`).
     ///
-    /// Every agent and backend (workload track) MUST carry an `image_digest`; a workload
-    /// entry lacking one causes this call to fail closed with
-    /// [`SpireRegistrationError::MissingImageDigest`]. `remote_saas_mcp` entries hold no
-    /// workload identity (`SUP-048`) and are never emitted.
+    /// Every agent and backend (workload track) MUST carry an `image_digest` and a
+    /// canonical `/ns/<ns>/sa/<sa>` SPIFFE ID; a workload entry lacking either causes
+    /// this call to fail closed. `remote_saas_mcp` entries hold no workload identity
+    /// (`SUP-048`) and are never emitted.
+    ///
+    /// For deployment/upgrade reconciliation gated on active review status at a specific
+    /// instant (`MED-023`, `MED-026`, `MED-027`, `TG-AUD-031`), prefer
+    /// [`Registry::spire_registrations_at`].
     ///
     /// # Errors
-    /// Returns [`SpireRegistrationError::MissingImageDigest`] if any workload-track entry
-    /// omits its OCI image digest.
+    /// Returns [`SpireRegistrationError`] if any workload-track entry omits its OCI image
+    /// digest or lacks a canonical `/ns/<ns>/sa/<sa>` workload SPIFFE path.
     pub fn spire_registrations(&self) -> Result<Vec<SpireRegistration>, SpireRegistrationError> {
         let mut out = Vec::with_capacity(
             self.file
@@ -340,7 +344,7 @@ impl Registry {
                 agent.name.clone(),
                 agent.spiffe_id.clone(),
                 digest,
-            ));
+            )?);
         }
         for backend in &self.file.backends {
             let Some(digest) = backend.image_digest else {
@@ -354,7 +358,58 @@ impl Registry {
                 backend.name.clone(),
                 backend.spiffe_id.clone(),
                 digest,
-            ));
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Emits SPIRE workload registrations for deployment/upgrade reconciliation at `now`,
+    /// including only workload entries whose review status permits deployments
+    /// (`review_status(now).deployments_allowed()`, `MED-023`, `MED-026`, `MED-027`,
+    /// `TG-AUD-031`) and failing closed if any eligible entry omits its OCI image digest
+    /// or canonical `/ns/<ns>/sa/<sa>` SPIFFE path.
+    ///
+    /// # Errors
+    /// Returns [`SpireRegistrationError`] if any deployment-eligible workload entry lacks
+    /// an OCI image digest or canonical `/ns/<ns>/sa/<sa>` SPIFFE path.
+    pub fn spire_registrations_at(
+        &self,
+        now: UnixMillis,
+    ) -> Result<Vec<SpireRegistration>, SpireRegistrationError> {
+        let mut out = Vec::new();
+        for agent in &self.file.agents {
+            if !agent.review_status(now).deployments_allowed() {
+                continue;
+            }
+            let Some(digest) = agent.image_digest else {
+                return Err(SpireRegistrationError::MissingImageDigest {
+                    kind: EntryKind::Agent,
+                    name: agent.name.as_str().to_owned(),
+                });
+            };
+            out.push(SpireRegistration::for_workload(
+                EntryKind::Agent,
+                agent.name.clone(),
+                agent.spiffe_id.clone(),
+                digest,
+            )?);
+        }
+        for backend in &self.file.backends {
+            if !backend.review_status(now).deployments_allowed() {
+                continue;
+            }
+            let Some(digest) = backend.image_digest else {
+                return Err(SpireRegistrationError::MissingImageDigest {
+                    kind: EntryKind::Backend,
+                    name: backend.name.as_str().to_owned(),
+                });
+            };
+            out.push(SpireRegistration::for_workload(
+                EntryKind::Backend,
+                backend.name.clone(),
+                backend.spiffe_id.clone(),
+                digest,
+            )?);
         }
         Ok(out)
     }
@@ -384,12 +439,12 @@ impl Registry {
                     name: agent.name.as_str().to_owned(),
                 });
             };
-            return Ok(SpireRegistration::for_workload(
+            return SpireRegistration::for_workload(
                 EntryKind::Agent,
                 agent.name.clone(),
                 agent.spiffe_id.clone(),
                 digest,
-            ));
+            );
         }
         if let Some(backend) = self
             .file
@@ -409,12 +464,12 @@ impl Registry {
                     name: backend.name.as_str().to_owned(),
                 });
             };
-            return Ok(SpireRegistration::for_workload(
+            return SpireRegistration::for_workload(
                 EntryKind::Backend,
                 backend.name.clone(),
                 backend.spiffe_id.clone(),
                 digest,
-            ));
+            );
         }
         Err(SpireRegistrationError::UnknownWorkload {
             spiffe_id: spiffe_id.as_str().to_owned(),
@@ -450,12 +505,15 @@ impl Registry {
         alerts
     }
 
-    /// The tool `tool` of `backend`, as the reviewers approved it.
+    /// The tool `tool` of `backend` (either an internal `BackendEntry` or a
+    /// `remote_saas_mcp` server), as the reviewers approved it (`AG-AUD-008`).
     #[must_use]
     pub fn tool(&self, backend: &BackendName, tool: &ToolName) -> Option<&ToolEntry> {
-        let position = *self.index.backends_by_name.get(backend)?;
-        let tool_position = *self.index.tools.get(position)?.get(tool)?;
-        self.file.backends.get(position)?.tools.get(tool_position)
+        if let Some(position) = self.index.backends_by_name.get(backend) {
+            let tool_position = *self.index.tools.get(*position)?.get(tool)?;
+            return self.file.backends.get(*position)?.tools.get(tool_position);
+        }
+        self.remote_tool(backend, tool)
     }
 
     /// The definition that a model may see for a tool: the approved definition reduced to
@@ -467,24 +525,34 @@ impl Registry {
         pinned_members(&self.tool(backend, tool)?.definition).ok()
     }
 
-    /// The tools of `backend` that `scope` covers, ordered by name. Empty for a scope that
-    /// no tool has and for an unknown backend.
+    /// The tools of `backend` (internal `BackendEntry` or `remote_saas_mcp` server) that
+    /// `scope` covers, ordered by name. Empty for a scope that no tool has and for an
+    /// unknown backend (`AG-AUD-008`).
     #[must_use]
     pub fn tools_in_scope(&self, backend: &BackendName, scope: &ScopeName) -> Vec<&ToolEntry> {
-        let Some(position) = self.index.backends_by_name.get(backend) else {
-            return Vec::new();
-        };
-        let Some(entry) = self.file.backends.get(*position) else {
-            return Vec::new();
-        };
-        let mut tools: Vec<&ToolEntry> = self
-            .index
-            .scopes
-            .get(*position)
+        let (tools_slice, scopes_map) =
+            if let Some(position) = self.index.backends_by_name.get(backend) {
+                let Some(entry) = self.file.backends.get(*position) else {
+                    return Vec::new();
+                };
+                (entry.tools.as_slice(), self.index.scopes.get(*position))
+            } else if let Some(position) = self.index.remote_by_name.get(backend) {
+                let Some(entry) = self.file.remote_saas_mcp.get(*position) else {
+                    return Vec::new();
+                };
+                (
+                    entry.tools.as_slice(),
+                    self.index.remote_scopes.get(*position),
+                )
+            } else {
+                return Vec::new();
+            };
+
+        let mut tools: Vec<&ToolEntry> = scopes_map
             .and_then(|scopes| scopes.get(scope))
             .into_iter()
             .flatten()
-            .filter_map(|tool_position| entry.tools.get(*tool_position))
+            .filter_map(|tool_position| tools_slice.get(*tool_position))
             .collect();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         tools

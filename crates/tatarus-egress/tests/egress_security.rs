@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
@@ -336,6 +336,7 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
 
     let receipt = approved
         .injection_receipt
+        .as_ref()
         .expect("credential injection must emit a receipt");
     assert_eq!(receipt.pinned_origin, "https://api.saas-a.example:443");
     assert_eq!(receipt.provider_ttl_secs, 180);
@@ -767,4 +768,282 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
             1
         );
     }
+}
+
+#[test]
+fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks_rebound_redirect()
+{
+    let origin = PinnedOrigin::parse("https://api.public-tool.example").unwrap();
+    let mut gw = EgressGateway::new();
+    gw.register_route(EgressRoutePolicy {
+        origin: origin.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        partner_id: None,
+    });
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/uncred-caller");
+    let tree = txn("del-00000000-0000-4000-8000-000000000099");
+    let ips = public_ip();
+
+    let EgressOutcome::Allow(approved) = gw.prepare_outbound(
+        &EgressRequest {
+            tenant_id: "tenant-a",
+            workload: &workload,
+            txn: &tree,
+            pool: EgressPool::UntrustedTier,
+            traffic_kind: EgressTrafficKind::ToolCall,
+            method: "GET",
+            destination: &origin,
+            path_and_query: "/v1/public/status",
+            resolved_ips: &ips,
+            inbound_headers: &[
+                ("authorization".to_owned(), "Bearer leaked".to_owned()),
+                ("authoriza_tion".to_owned(), "Bearer smuggled".to_owned()),
+                (
+                    "proxy-authorization".to_owned(),
+                    "Basic c2VjcmV0".to_owned(),
+                ),
+                ("cookie".to_owned(), "session=secret-cookie".to_owned()),
+                (
+                    "x-tatarus-internal-actor".to_owned(),
+                    "forged-admin".to_owned(),
+                ),
+                ("x-forwarded-for".to_owned(), "127.0.0.1".to_owned()),
+                ("accept".to_owned(), "application/json".to_owned()),
+            ],
+            body: b"",
+            credential: None,
+            partner_nonce: None,
+            break_glass_bypass: false,
+        },
+        None,
+        T0,
+    ) else {
+        panic!("expected Allow with sanitized headers");
+    };
+
+    for forbidden in [
+        "authorization",
+        "authoriza_tion",
+        "proxy-authorization",
+        "cookie",
+        "x-tatarus-internal-actor",
+        "x-forwarded-for",
+    ] {
+        assert!(
+            !approved.headers.iter().any(|(k, _)| k == forbidden),
+            "forbidden inbound header {forbidden} leaked to external destination"
+        );
+    }
+    assert!(
+        approved
+            .headers
+            .iter()
+            .any(|(k, v)| k == "accept" && v == "application/json")
+    );
+    assert!(
+        approved
+            .headers
+            .iter()
+            .any(|(k, v)| k == "host" && v == "api.public-tool.example:443")
+    );
+
+    let rebind_ip = [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))];
+    assert!(matches!(
+        gw.validate_redirect_target_with_ips(
+            &origin,
+            "https://api.public-tool.example",
+            &rebind_ip,
+            false
+        ),
+        Err(EgressDenyReason::SsrfBlocked(_))
+    ));
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &origin,
+            "https://api.public-tool.example",
+            &ips,
+            false
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_partner_replay_quota()
+ {
+    use tatarus_egress::{RouteRegistrationError, sign_partner_message};
+
+    let partner_origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
+    let saas_origin = PinnedOrigin::parse("https://api.saas-bounded.example").unwrap();
+    let mut gw = EgressGateway::new().with_max_in_memory_receipts(3);
+
+    // 1. `F104-2`: `ExternalPartner` without `partner_id` is refused, and attempting to downgrade
+    //    an established `ExternalPartner` route to unsigned `ExternalRemoteSaas` fails closed!
+    assert_eq!(
+        gw.try_register_route(EgressRoutePolicy {
+            origin: partner_origin.clone(),
+            class: DestinationClass::ExternalPartner,
+            partner_id: None,
+        }),
+        Err(RouteRegistrationError::MissingPartnerId)
+    );
+    assert_eq!(
+        gw.try_register_route(EgressRoutePolicy {
+            origin: partner_origin.clone(),
+            class: DestinationClass::ExternalPartner,
+            partner_id: Some("partner-acme".to_owned()),
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        gw.try_register_route(EgressRoutePolicy {
+            origin: partner_origin.clone(),
+            class: DestinationClass::ExternalRemoteSaas,
+            partner_id: None,
+        }),
+        Err(RouteRegistrationError::SecurityClassDowngrade {
+            existing: DestinationClass::ExternalPartner,
+            attempted: DestinationClass::ExternalRemoteSaas,
+        })
+    );
+
+    // 2. `TG-AUD-058` + `NTG-SWARM-006`: Bounded receipt ring evicts oldest entries beyond cap
+    //    while preserving `total_injection_receipts_emitted`, and strips `mcp-*`, `x-envoy-*`,
+    //    and `forwarded` headers on external routes.
+    gw.register_route(EgressRoutePolicy {
+        origin: saas_origin.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        partner_id: None,
+    });
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/egress-ring");
+    let ips = public_ip();
+    let cred = PinnedEgressCredential::new(
+        saas_origin.clone(),
+        "authorization",
+        "Bearer",
+        "short_lived_saas_tok".to_owned(),
+        T0.plus(Duration::from_secs(60)),
+        T0,
+    )
+    .unwrap();
+    assert!(
+        PinnedEgressCredential::new(
+            saas_origin.clone(),
+            "Mcp-Param-Secret",
+            "",
+            "bad".to_owned(),
+            T0.plus(Duration::from_secs(60)),
+            T0,
+        )
+        .is_err()
+    );
+
+    for idx in 1..=5_u8 {
+        let tree = txn(&format!("del-00000000-0000-4000-8000-00000000000{idx}"));
+        let EgressOutcome::Allow(approved) = gw.prepare_outbound(
+            &EgressRequest {
+                tenant_id: "tenant-a",
+                workload: &workload,
+                txn: &tree,
+                pool: EgressPool::Trusted,
+                traffic_kind: EgressTrafficKind::ToolCall,
+                method: "POST",
+                destination: &saas_origin,
+                path_and_query: "/v1/invoke",
+                resolved_ips: &ips,
+                inbound_headers: &[
+                    ("mcp-param-tenant".to_owned(), "smuggled".to_owned()),
+                    ("mcp_method".to_owned(), "tools/call".to_owned()),
+                    ("x-envoy-internal".to_owned(), "true".to_owned()),
+                    ("forwarded".to_owned(), "for=10.0.0.1".to_owned()),
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                ],
+                body: b"{}",
+                credential: Some(&cred),
+                partner_nonce: None,
+                break_glass_bypass: false,
+            },
+            None,
+            T0.plus(Duration::from_secs(u64::from(idx))),
+        ) else {
+            panic!("expected Allow");
+        };
+        for stripped in [
+            "mcp-param-tenant",
+            "mcp_method",
+            "x-envoy-internal",
+            "forwarded",
+        ] {
+            assert!(
+                !approved.headers.iter().any(|(k, _)| k == stripped),
+                "header `{stripped}` must not leak to external destination"
+            );
+        }
+    }
+    assert_eq!(gw.total_injection_receipts_emitted(), 5);
+    assert_eq!(gw.injection_receipts().len(), 3);
+    assert_eq!(
+        gw.injection_receipts()[0].txn.as_str(),
+        "del-00000000-0000-4000-8000-000000000003"
+    );
+    let drained = gw.drain_injection_receipts();
+    assert_eq!(drained.len(), 3);
+    assert!(gw.injection_receipts().is_empty());
+
+    // 3. `F104-6`: Per-partner replay quota prevents noisy `partner-noisy` from starving `partner-honest`!
+    let noisy_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let honest_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut keyring = PartnerKeyRing::new();
+    keyring.insert("partner-noisy", noisy_key.public_key().clone());
+    keyring.insert("partner-honest", honest_key.public_key().clone());
+
+    let mut verifier =
+        PartnerMessageVerifier::new(Duration::from_secs(60), Duration::from_secs(30), 4)
+            .with_max_entries_per_partner(2);
+
+    let msg = PartnerMessage {
+        method: "POST",
+        origin: &partner_origin,
+        path_and_query: "/v1/events",
+        body: b"{}",
+    };
+    for _ in 0..2 {
+        let s = sign_partner_message(
+            &noisy_key,
+            "partner-noisy",
+            &msg,
+            &fresh_nonce(),
+            T0,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(verifier.verify(&msg, Some(&s), &keyring, T0).is_ok());
+    }
+    // 3rd request from `partner-noisy` hits its per-partner quota (`PartnerReplayQuotaExceeded`),
+    // NOT `ReplayCacheFull`, leaving capacity open for `partner-honest`!
+    let s_over = sign_partner_message(
+        &noisy_key,
+        "partner-noisy",
+        &msg,
+        &fresh_nonce(),
+        T0,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(
+        verifier.verify(&msg, Some(&s_over), &keyring, T0),
+        Err(PartnerSignatureError::PartnerReplayQuotaExceeded)
+    );
+
+    // `partner-honest` still verifies cleanly without starvation!
+    let s_honest = sign_partner_message(
+        &honest_key,
+        "partner-honest",
+        &msg,
+        &fresh_nonce(),
+        T0,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert!(verifier.verify(&msg, Some(&s_honest), &keyring, T0).is_ok());
 }

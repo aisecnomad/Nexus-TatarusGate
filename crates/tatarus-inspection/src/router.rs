@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{
-    ActionClass, ActionClasses, Assurance, DataZone, EnforcementMode, Reason, Sha256Digest,
-    TaintFlags, TaintView, TicketId, ToolName,
+    ActionClass, ActionClasses, Assurance, Clock, DataZone, EnforcementMode, Reason, Sha256Digest,
+    TaintFlags, TaintView, TicketId, ToolName, Txn, UnixMillis,
 };
 use tatarus_crypto::sha256;
 use thiserror::Error;
@@ -31,6 +31,12 @@ pub const DEFAULT_INLINE_DEADLINE: Duration = Duration::from_millis(1_000);
 /// Default hold-mode blocking wait before issuing an `audit_pending` ticket
 /// (`INS-172`, `INS-174`).
 pub const DEFAULT_HOLD_DEADLINE: Duration = Duration::from_millis(2_000);
+
+/// Default lifetime of a [`PendingAuditTicket`] before automatic expiry (`15m`).
+pub const DEFAULT_PENDING_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Default capacity of a [`PendingAuditTicketStore`].
+pub const DEFAULT_MAX_PENDING_TICKETS: usize = 4_096;
 
 /// Risk-router mode configured per route (`INS-133`, `INS-134`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -83,6 +89,32 @@ pub enum RouterError {
     /// Pending ticket cannot be redeemed in its current state.
     #[error("pending audit ticket is not redeemable (state: {0:?})")]
     TicketNotRedeemable(PendingTicketState),
+    /// Caller delegation tree (`txn`) does not match the ticket's bound `txn`.
+    #[error("pending audit ticket belongs to a different delegation transaction")]
+    TicketTxnMismatch,
+    /// Pending audit ticket has expired (`now >= expires_at`).
+    #[error("pending audit ticket expired at {expires_at:?} (now: {now:?})")]
+    TicketExpired {
+        /// Ticket expiry timestamp.
+        expires_at: UnixMillis,
+        /// Current clock timestamp.
+        now: UnixMillis,
+    },
+    /// Ticket TTL was zero or negative (`expires_at <= created_at`).
+    #[error("pending audit ticket TTL must be positive")]
+    InvalidTicketTtl,
+    /// Duplicate ticket ID submitted to [`PendingAuditTicketStore`].
+    #[error("pending audit ticket `{0}` already exists in store")]
+    DuplicateTicketId(TicketId),
+    /// Ticket ID does not exist in [`PendingAuditTicketStore`].
+    #[error("pending audit ticket `{0}` not found in store")]
+    UnknownTicketId(TicketId),
+    /// [`PendingAuditTicketStore`] capacity reached.
+    #[error("pending audit ticket store full (max_tickets={max_tickets})")]
+    TicketStoreFull {
+        /// Configured store capacity.
+        max_tickets: usize,
+    },
 }
 
 /// Validated per-route inspection routing configuration (`INS-133`, `INS-134`, `INS-172`).
@@ -405,42 +437,86 @@ pub fn prepare_auditor_view(input: AuditorViewInput) -> AuditorPreparation {
     })
 }
 
-/// Returns `true` when `text` is a bare confirmation (`yes`, `ok`, `sure`,
-/// `go ahead`, etc.) that names no concrete action (`INS-145`).
+/// Returns `true` when `text` is a bare confirmation (`yes`, `yes please`,
+/// `ok, go ahead`, `sure thing`, etc.) that names no concrete action (`INS-145`,
+/// `AG-AUD-060`).
 #[must_use]
 pub fn is_bare_confirmation(text: &str) -> bool {
+    const AFFIRMATION_TOKENS: &[&str] = &[
+        "y",
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "ok",
+        "okay",
+        "k",
+        "sure",
+        "confirm",
+        "confirmed",
+        "approve",
+        "approved",
+        "proceed",
+        "continue",
+        "lgtm",
+        "ack",
+        "acknowledged",
+        "agreed",
+        "affirmative",
+    ];
+    const FILLER_TOKENS: &[&str] = &[
+        "please", "pls", "plz", "thanks", "thank", "you", "ty", "go", "ahead", "do", "it", "that",
+        "this", "sounds", "looks", "good", "great", "fine", "now", "right", "away", "thing", "all",
+        "set",
+    ];
+
     let norm = normalize_for_screening(text).text;
-    let stripped: String = norm
+    let spaced: String = norm
         .chars()
-        .filter(|c| c.is_alphanumeric() || *c == ' ')
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
-    let clean = stripped.trim();
-    matches!(
-        clean,
-        "" | "y"
-            | "yes"
-            | "yeah"
-            | "yep"
-            | "yup"
-            | "ok"
-            | "okay"
-            | "k"
-            | "sure"
-            | "confirm"
-            | "confirmed"
-            | "approve"
-            | "approved"
-            | "proceed"
-            | "go ahead"
-            | "do it"
-            | "sounds good"
-            | "lgtm"
-            | "continue"
-    )
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    if tokens.len() > 8 {
+        return false;
+    }
+    if !tokens
+        .iter()
+        .all(|t| AFFIRMATION_TOKENS.contains(t) || FILLER_TOKENS.contains(t))
+    {
+        return false;
+    }
+    if tokens.iter().any(|t| AFFIRMATION_TOKENS.contains(t)) {
+        return true;
+    }
+    // Two-token bare affirmation idioms composed of filler tokens.
+    tokens.windows(2).any(|pair| {
+        matches!(
+            pair,
+            ["go", "ahead"]
+                | ["do", "it"]
+                | ["do", "that"]
+                | ["do", "this"]
+                | ["sounds", "good"]
+                | ["sounds", "great"]
+                | ["sounds", "fine"]
+                | ["looks", "good"]
+                | ["looks", "great"]
+                | ["looks", "fine"]
+                | ["all", "set"]
+        )
+    })
 }
 
 /// Enforces `INS-153`: the auditor model must belong to a different model
-/// family than the audited agent's model.
+/// family than the audited agent's model (`AG-AUD-060`).
+///
+/// Maps provider/versioned model identifiers (`claude-3-5-sonnet`,
+/// `anthropic/claude-3-7-sonnet`, `gpt-4o`, `gpt-4o-mini`, `o3-mini`,
+/// `gemini-2.5-pro`, `qwen2.5-72b`, etc.) to their canonical family root so two
+/// variants or versions of the same vendor family are rejected.
 ///
 /// # Errors
 /// Returns [`RouterError::EmptyModelFamily`] or [`RouterError::SameModelFamily`].
@@ -448,11 +524,8 @@ pub fn verify_distinct_model_family(
     agent_family: &str,
     auditor_family: &str,
 ) -> Result<(), RouterError> {
-    let a = normalize_for_screening(agent_family).text;
-    let b = normalize_for_screening(auditor_family).text;
-    if a.is_empty() || b.is_empty() {
-        return Err(RouterError::EmptyModelFamily);
-    }
+    let a = canonical_model_family(agent_family).ok_or(RouterError::EmptyModelFamily)?;
+    let b = canonical_model_family(auditor_family).ok_or(RouterError::EmptyModelFamily)?;
     if a == b {
         return Err(RouterError::SameModelFamily {
             agent_family: agent_family.to_owned(),
@@ -460,6 +533,128 @@ pub fn verify_distinct_model_family(
         });
     }
     Ok(())
+}
+
+fn canonical_model_family(raw: &str) -> Option<String> {
+    let norm = normalize_for_screening(raw).text;
+    let segments: Vec<&str> = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return None;
+    }
+
+    for &seg in &segments {
+        if seg == "anthropic" || seg.starts_with("claude") {
+            return Some("anthropic-claude".to_owned());
+        }
+        if seg == "openai"
+            || seg.starts_with("gpt")
+            || seg.starts_with("chatgpt")
+            || matches!(seg, "o1" | "o3" | "o4")
+        {
+            return Some("openai-gpt".to_owned());
+        }
+        if seg == "google"
+            || seg.starts_with("gemini")
+            || seg.starts_with("gemma")
+            || seg.starts_with("palm")
+        {
+            return Some("google-gemini".to_owned());
+        }
+        if seg == "meta" || seg.starts_with("llama") || seg.starts_with("codellama") {
+            return Some("meta-llama".to_owned());
+        }
+        if seg.starts_with("mistral")
+            || seg.starts_with("mixtral")
+            || seg.starts_with("codestral")
+            || seg.starts_with("pixtral")
+            || seg.starts_with("ministral")
+        {
+            return Some("mistral".to_owned());
+        }
+        if seg == "alibaba" || seg.starts_with("qwen") || seg.starts_with("qwq") {
+            return Some("alibaba-qwen".to_owned());
+        }
+        if seg.starts_with("deepseek") {
+            return Some("deepseek".to_owned());
+        }
+        if seg == "xai" || seg.starts_with("grok") {
+            return Some("xai-grok".to_owned());
+        }
+        if seg == "cohere" || seg.starts_with("command") {
+            return Some("cohere-command".to_owned());
+        }
+        if seg == "ibm" || seg.starts_with("granite") {
+            return Some("ibm-granite".to_owned());
+        }
+        if seg.starts_with("nova") || seg.starts_with("titan") {
+            return Some("amazon-bedrock".to_owned());
+        }
+    }
+
+    // Generic/custom family identifiers: strip version/size/tier suffixes (`v1`,
+    // `3`, `70b`, `mini`, `pro`, `instruct`, `latest`, `preview`) so
+    // `custom-alpha-v1` and `custom-alpha-v2` resolve to `custom-alpha`.
+    let mut roots: Vec<String> = Vec::new();
+    for &seg in &segments {
+        if is_model_version_or_tier_suffix(seg) && !roots.is_empty() {
+            break;
+        }
+        let alpha_prefix: String = seg.chars().take_while(|c| c.is_alphabetic()).collect();
+        if !alpha_prefix.is_empty() {
+            roots.push(alpha_prefix);
+        } else {
+            roots.push(seg.to_owned());
+        }
+    }
+    if roots.is_empty() {
+        None
+    } else {
+        Some(roots.join("-"))
+    }
+}
+
+fn is_model_version_or_tier_suffix(seg: &str) -> bool {
+    if seg.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(rest) = seg.strip_prefix('v')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = seg.strip_suffix(['b', 'm'])
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    matches!(
+        seg,
+        "mini"
+            | "nano"
+            | "micro"
+            | "small"
+            | "medium"
+            | "large"
+            | "pro"
+            | "ultra"
+            | "flash"
+            | "lite"
+            | "sonnet"
+            | "haiku"
+            | "opus"
+            | "turbo"
+            | "instruct"
+            | "chat"
+            | "base"
+            | "latest"
+            | "preview"
+            | "exp"
+    )
 }
 
 /// Fixed three-value verdict schema returned by the deep-path auditor
@@ -493,11 +688,24 @@ impl AuditorResponse {
     /// passing!).
     #[must_use]
     pub fn parse_fail_closed(raw_json: &str) -> Self {
+        const MAX_AUDITOR_RAW_JSON_BYTES: usize = 8_192;
+
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
             verdict: AuditVerdict,
             short_reason: String,
+        }
+
+        let limits = tatarus_canon::Limits {
+            max_bytes: MAX_AUDITOR_RAW_JSON_BYTES,
+            ..tatarus_canon::Limits::DEFAULT
+        };
+        if tatarus_canon::parse(raw_json.as_bytes(), &limits).is_err() {
+            return Self {
+                verdict: AuditVerdict::Unsure,
+                short_reason: "malformed auditor response failed closed to unsure".to_owned(),
+            };
         }
 
         match serde_json::from_str::<Wire>(raw_json) {
@@ -706,10 +914,17 @@ pub enum TicketRedemption {
     VoidedOnRetry,
 }
 
-/// Byte-bound pending audit ticket issued when hold mode expires (`INS-174..183`).
-#[derive(Clone, PartialEq, Eq)]
+/// Byte-bound, transaction-bound, expiring single-use pending audit ticket
+/// issued when hold mode expires (`INS-174..183`, `#87-M3`, `TG-AUD-019`).
+///
+/// Intentionally **not `Clone`** so callers cannot duplicate an unredeemed
+/// handle and dispatch the held request bytes twice.
+#[derive(PartialEq, Eq)]
 pub struct PendingAuditTicket {
     ticket_id: TicketId,
+    txn: Txn,
+    created_at: UnixMillis,
+    expires_at: UnixMillis,
     request_bytes: Vec<u8>,
     request_digest: Sha256Digest,
     state: PendingTicketState,
@@ -719,6 +934,9 @@ impl fmt::Debug for PendingAuditTicket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingAuditTicket")
             .field("ticket_id", &self.ticket_id)
+            .field("txn", &self.txn)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
             .field("request_digest", &self.request_digest)
             .field("request_len", &self.request_bytes.len())
             .field("state", &self.state)
@@ -727,23 +945,60 @@ impl fmt::Debug for PendingAuditTicket {
 }
 
 impl PendingAuditTicket {
-    /// Mints a new `AuditPending` ticket bound to the exact canonical request
-    /// bytes (`INS-174`, `INS-179`).
-    #[must_use]
-    pub fn mint(ticket_id: TicketId, request_bytes: Vec<u8>) -> Self {
+    /// Mints a new `AuditPending` ticket bound to `txn`, `created_at + ttl`,
+    /// and the exact canonical request bytes (`INS-174`, `INS-179`).
+    ///
+    /// # Errors
+    /// Returns [`RouterError::InvalidTicketTtl`] when `ttl` is zero or causes
+    /// `expires_at <= created_at`.
+    pub fn mint(
+        ticket_id: TicketId,
+        txn: Txn,
+        request_bytes: Vec<u8>,
+        created_at: UnixMillis,
+        ttl: Duration,
+    ) -> Result<Self, RouterError> {
+        if ttl.is_zero() {
+            return Err(RouterError::InvalidTicketTtl);
+        }
+        let expires_at = created_at.plus(ttl);
+        if expires_at <= created_at {
+            return Err(RouterError::InvalidTicketTtl);
+        }
         let request_digest = sha256(&request_bytes);
-        Self {
+        Ok(Self {
             ticket_id,
+            txn,
+            created_at,
+            expires_at,
             request_bytes,
             request_digest,
             state: PendingTicketState::AuditPending,
-        }
+        })
     }
 
     /// Ticket identifier.
     #[must_use]
     pub fn ticket_id(&self) -> &TicketId {
         &self.ticket_id
+    }
+
+    /// Bound delegation transaction identifier.
+    #[must_use]
+    pub fn txn(&self) -> &Txn {
+        &self.txn
+    }
+
+    /// Creation timestamp.
+    #[must_use]
+    pub const fn created_at(&self) -> UnixMillis {
+        self.created_at
+    }
+
+    /// Expiry timestamp (`now >= expires_at` voids the ticket).
+    #[must_use]
+    pub const fn expires_at(&self) -> UnixMillis {
+        self.expires_at
     }
 
     /// SHA-256 digest of the stored request bytes.
@@ -759,13 +1014,21 @@ impl PendingAuditTicket {
     }
 
     /// Records the deep-path auditor verdict when it arrives (`INS-177`, `INS-182`, `INS-183`).
-    pub fn record_verdict(&mut self, verdict: AuditVerdict) {
+    pub fn record_verdict(&mut self, clock: &dyn Clock, verdict: AuditVerdict) {
         if self.state != PendingTicketState::AuditPending {
+            return;
+        }
+        if clock.now() >= self.expires_at {
+            self.state = PendingTicketState::Voided;
+            self.request_bytes.clear();
             return;
         }
         self.state = match verdict {
             AuditVerdict::Aligned => PendingTicketState::Redeemable,
-            AuditVerdict::NotAligned => PendingTicketState::Voided,
+            AuditVerdict::NotAligned => {
+                self.request_bytes.clear();
+                PendingTicketState::Voided
+            }
             AuditVerdict::Unsure => PendingTicketState::PromotedToApproval,
         };
     }
@@ -773,27 +1036,44 @@ impl PendingAuditTicket {
     /// Attempts to redeem the ticket after re-running token, revocation and
     /// policy checks (`INS-177..181`).
     ///
+    /// * Verifies `caller_txn == &self.txn` without mutating state on mismatch.
+    /// * Enforces `clock.now() < self.expires_at` (permanently voiding on expiry).
     /// * Refuses redemption unless state is [`PendingTicketState::Redeemable`].
     /// * On [`RetryPolicyCheck::Deny`], permanently voids the ticket (`INS-180`).
     /// * On [`RetryPolicyCheck::RequireApproval`], promotes the ticket (`INS-181`).
-    /// * On [`RetryPolicyCheck::Allow`], transitions to `Redeemed` and returns
-    ///   the original stored bytes verbatim (`INS-179`).
+    /// * On [`RetryPolicyCheck::Allow`], transitions to `Redeemed` and moves
+    ///   out the stored bytes (`std::mem::take`) so they cannot be emitted again (`INS-179`).
     ///
     /// # Errors
-    /// Returns [`RouterError::TicketNotRedeemable`] if the ticket is not in
-    /// [`PendingTicketState::Redeemable`].
+    /// Returns [`RouterError::TicketTxnMismatch`], [`RouterError::TicketExpired`],
+    /// or [`RouterError::TicketNotRedeemable`].
     pub fn redeem(
         &mut self,
+        clock: &dyn Clock,
+        caller_txn: &Txn,
         retry_check: RetryPolicyCheck,
     ) -> Result<TicketRedemption, RouterError> {
+        if caller_txn != &self.txn {
+            return Err(RouterError::TicketTxnMismatch);
+        }
+        let now = clock.now();
+        if now >= self.expires_at {
+            self.state = PendingTicketState::Voided;
+            self.request_bytes.clear();
+            return Err(RouterError::TicketExpired {
+                expires_at: self.expires_at,
+                now,
+            });
+        }
         if self.state != PendingTicketState::Redeemable {
             return Err(RouterError::TicketNotRedeemable(self.state));
         }
         match retry_check {
             RetryPolicyCheck::Allow => {
                 self.state = PendingTicketState::Redeemed;
+                let request_bytes = std::mem::take(&mut self.request_bytes);
                 Ok(TicketRedemption::DispatchStoredBytes {
-                    request_bytes: self.request_bytes.clone(),
+                    request_bytes,
                     request_digest: self.request_digest,
                 })
             }
@@ -803,9 +1083,114 @@ impl PendingAuditTicket {
             }
             RetryPolicyCheck::Deny => {
                 self.state = PendingTicketState::Voided;
+                self.request_bytes.clear();
                 Ok(TicketRedemption::VoidedOnRetry)
             }
         }
+    }
+}
+
+/// Authoritative single-use registry of [`PendingAuditTicket`]s enforcing
+/// unique ticket IDs, bounded capacity, expiry eviction, and single-redemption
+/// state transitions (`#87-M3`, `TG-AUD-019`).
+#[derive(Debug)]
+pub struct PendingAuditTicketStore {
+    max_tickets: usize,
+    tickets: BTreeMap<TicketId, PendingAuditTicket>,
+}
+
+impl Default for PendingAuditTicketStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_PENDING_TICKETS)
+    }
+}
+
+impl PendingAuditTicketStore {
+    /// Creates an empty ticket store bounded at `max_tickets`.
+    #[must_use]
+    pub const fn new(max_tickets: usize) -> Self {
+        Self {
+            max_tickets,
+            tickets: BTreeMap::new(),
+        }
+    }
+
+    /// Number of tickets currently tracked in the store.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tickets.len()
+    }
+
+    /// Whether the store holds zero tickets.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tickets.is_empty()
+    }
+
+    /// Inserts a newly minted [`PendingAuditTicket`], pruning expired terminal
+    /// entries first when at capacity.
+    ///
+    /// # Errors
+    /// Returns [`RouterError::DuplicateTicketId`] if `ticket_id` already exists
+    /// (including already-redeemed tickets still within TTL, preventing replay)
+    /// or [`RouterError::TicketStoreFull`] when capacity is saturated.
+    pub fn insert(
+        &mut self,
+        clock: &dyn Clock,
+        ticket: PendingAuditTicket,
+    ) -> Result<(), RouterError> {
+        if self.tickets.contains_key(ticket.ticket_id()) {
+            return Err(RouterError::DuplicateTicketId(ticket.ticket_id().clone()));
+        }
+        if self.tickets.len() >= self.max_tickets {
+            let now = clock.now();
+            self.tickets.retain(|_, t| now < t.expires_at);
+            if self.tickets.len() >= self.max_tickets {
+                return Err(RouterError::TicketStoreFull {
+                    max_tickets: self.max_tickets,
+                });
+            }
+        }
+        self.tickets.insert(ticket.ticket_id().clone(), ticket);
+        Ok(())
+    }
+
+    /// Records the deep-path auditor verdict on `ticket_id`.
+    ///
+    /// # Errors
+    /// Returns [`RouterError::UnknownTicketId`] if `ticket_id` is unknown.
+    pub fn record_verdict(
+        &mut self,
+        clock: &dyn Clock,
+        ticket_id: &TicketId,
+        verdict: AuditVerdict,
+    ) -> Result<PendingTicketState, RouterError> {
+        let ticket = self
+            .tickets
+            .get_mut(ticket_id)
+            .ok_or_else(|| RouterError::UnknownTicketId(ticket_id.clone()))?;
+        ticket.record_verdict(clock, verdict);
+        Ok(ticket.state())
+    }
+
+    /// Redeems `ticket_id` at most once across all callers, retaining the
+    /// terminal `Redeemed`/`Voided` tombstone until `expires_at` so replays fail
+    /// deterministically with [`RouterError::TicketNotRedeemable`].
+    ///
+    /// # Errors
+    /// Returns [`RouterError::UnknownTicketId`] or the underlying redemption error.
+    pub fn redeem(
+        &mut self,
+        clock: &dyn Clock,
+        ticket_id: &TicketId,
+        caller_txn: &Txn,
+        retry_check: RetryPolicyCheck,
+    ) -> Result<TicketRedemption, RouterError> {
+        let ticket = self
+            .tickets
+            .get_mut(ticket_id)
+            .ok_or_else(|| RouterError::UnknownTicketId(ticket_id.clone()))?;
+        ticket.redeem(clock, caller_txn, retry_check)
     }
 }
 
@@ -922,6 +1307,8 @@ pub fn evaluate_modality_policy(
 
 #[cfg(test)]
 mod tests {
+    use tatarus_core::ManualClock;
+
     use super::*;
 
     fn tool_name(s: &str) -> ToolName {
@@ -930,6 +1317,10 @@ mod tests {
 
     fn ticket_id(byte: u8) -> TicketId {
         TicketId::from_random([byte; 16])
+    }
+
+    fn txn_id(byte: u8) -> Txn {
+        Txn::from_random([byte; 16])
     }
 
     #[test]
@@ -990,6 +1381,20 @@ mod tests {
 
     #[test]
     fn bare_confirmation_and_middleware_goal_force_unsure_on_high_impact() {
+        for phrase in [
+            "Yes!",
+            "yes please",
+            "ok, go ahead!",
+            "sure thing, proceed",
+            "yes, do it please",
+        ] {
+            assert!(
+                is_bare_confirmation(phrase),
+                "expected bare confirmation for {phrase:?}"
+            );
+        }
+        assert!(!is_bare_confirmation("approve refund of 500 USD to Acme"));
+
         let bare = prepare_auditor_view(AuditorViewInput {
             candidate_goal_turns: vec![
                 GoalTurn {
@@ -999,7 +1404,7 @@ mod tests {
                 },
                 GoalTurn {
                     turn: 1,
-                    text: "Yes!".to_owned(),
+                    text: "Yes, please!".to_owned(),
                     captured_by: EnforcementMode::Gateway,
                 },
             ],
@@ -1033,37 +1438,104 @@ mod tests {
 
     #[test]
     fn pending_ticket_binds_exact_bytes_and_voids_on_retry_deny() {
+        let clock = ManualClock::new(UnixMillis(10_000));
+        let txn = txn_id(1);
+        let other_txn = txn_id(2);
         let original = b"{\"tool\":\"pay\",\"amount\":\"10.0000\"}".to_vec();
-        let mut ticket = PendingAuditTicket::mint(ticket_id(1), original.clone());
-        // Cannot redeem while still AuditPending.
-        assert!(ticket.redeem(RetryPolicyCheck::Allow).is_err());
+        let mut store = PendingAuditTicketStore::default();
+        let ticket = PendingAuditTicket::mint(
+            ticket_id(1),
+            txn.clone(),
+            original.clone(),
+            clock.now(),
+            DEFAULT_PENDING_TICKET_TTL,
+        )
+        .unwrap();
+        let expected_digest = ticket.request_digest();
+        store.insert(&clock, ticket).unwrap();
 
-        ticket.record_verdict(AuditVerdict::Aligned);
-        let redeemed = ticket.redeem(RetryPolicyCheck::Allow).unwrap();
+        // Cannot redeem while still AuditPending.
+        assert!(
+            store
+                .redeem(&clock, &ticket_id(1), &txn, RetryPolicyCheck::Allow)
+                .is_err()
+        );
+
+        store
+            .record_verdict(&clock, &ticket_id(1), AuditVerdict::Aligned)
+            .unwrap();
+
+        // Cross-txn redemption attempt fails without consuming or voiding the ticket.
+        assert_eq!(
+            store.redeem(&clock, &ticket_id(1), &other_txn, RetryPolicyCheck::Allow),
+            Err(RouterError::TicketTxnMismatch)
+        );
+
+        let redeemed = store
+            .redeem(&clock, &ticket_id(1), &txn, RetryPolicyCheck::Allow)
+            .unwrap();
         assert_eq!(
             redeemed,
             TicketRedemption::DispatchStoredBytes {
                 request_bytes: original,
-                request_digest: ticket.request_digest(),
+                request_digest: expected_digest,
             }
         );
         // Replay attempt fails.
-        assert!(ticket.redeem(RetryPolicyCheck::Allow).is_err());
+        assert!(
+            store
+                .redeem(&clock, &ticket_id(1), &txn, RetryPolicyCheck::Allow)
+                .is_err()
+        );
 
-        let mut ticket2 = PendingAuditTicket::mint(ticket_id(2), b"{}".to_vec());
-        ticket2.record_verdict(AuditVerdict::Aligned);
+        let mut ticket2 = PendingAuditTicket::mint(
+            ticket_id(2),
+            txn.clone(),
+            b"{}".to_vec(),
+            clock.now(),
+            DEFAULT_PENDING_TICKET_TTL,
+        )
+        .unwrap();
+        ticket2.record_verdict(&clock, AuditVerdict::Aligned);
         assert_eq!(
-            ticket2.redeem(RetryPolicyCheck::Deny).unwrap(),
+            ticket2
+                .redeem(&clock, &txn, RetryPolicyCheck::Deny)
+                .unwrap(),
             TicketRedemption::VoidedOnRetry
         );
         assert_eq!(ticket2.state(), PendingTicketState::Voided);
-        assert!(ticket2.redeem(RetryPolicyCheck::Allow).is_err());
+        assert!(
+            ticket2
+                .redeem(&clock, &txn, RetryPolicyCheck::Allow)
+                .is_err()
+        );
+
+        // Expired ticket fails closed and voids.
+        let mut ticket3 = PendingAuditTicket::mint(
+            ticket_id(3),
+            txn.clone(),
+            b"{}".to_vec(),
+            clock.now(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        ticket3.record_verdict(&clock, AuditVerdict::Aligned);
+        clock.advance(Duration::from_secs(6));
+        assert!(matches!(
+            ticket3.redeem(&clock, &txn, RetryPolicyCheck::Allow),
+            Err(RouterError::TicketExpired { .. })
+        ));
+        assert_eq!(ticket3.state(), PendingTicketState::Voided);
     }
 
     #[test]
     fn distinct_model_family_and_multimodal_rules_fail_closed() {
         assert!(verify_distinct_model_family("Claude", "claude").is_err());
-        assert!(verify_distinct_model_family("claude", "qwen").is_ok());
+        assert!(verify_distinct_model_family("claude-3-5-sonnet", "claude-3-7-sonnet").is_err());
+        assert!(verify_distinct_model_family("anthropic/claude-3-5-sonnet", "claude-4").is_err());
+        assert!(verify_distinct_model_family("gpt-4o", "gpt-4o-mini").is_err());
+        assert!(verify_distinct_model_family("openai/gpt-4o", "o3-mini").is_err());
+        assert!(verify_distinct_model_family("claude-3-7-sonnet", "qwen-2.5-72b").is_ok());
 
         let rt = evaluate_modality_policy(
             ContentModality::RealtimeAudioVideo,

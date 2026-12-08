@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::provider;
+use crate::uds::PeerCredPolicy;
 use crate::workload::{WorkloadApiError, connect_and_read, follow};
 
 /// The largest identity file that is read, in bytes. A certificate chain or a
@@ -191,6 +192,11 @@ pub struct IdentityPaths {
     pub trust_bundle: PathBuf,
 }
 
+struct DomainTrust {
+    roots: Arc<RootCertStore>,
+    client_verifier: Arc<dyn ClientCertVerifier>,
+}
+
 /// One generation of this workload's identity.
 ///
 /// A value exists only when the certificate chain parsed, the private key
@@ -200,6 +206,7 @@ pub struct WorkloadIdentity {
     certified_key: Arc<CertifiedKey>,
     roots: Arc<RootCertStore>,
     client_chain_verifier: Arc<dyn ClientCertVerifier>,
+    domain_verifiers: Option<std::collections::BTreeMap<String, DomainTrust>>,
     bundle: Vec<CertificateDer<'static>>,
     bundle_digest: Sha256Digest,
     own: PeerIdentity,
@@ -224,7 +231,47 @@ impl WorkloadIdentity {
         )?;
         let bundle = certificates(bundle, IdentityPart::TrustBundle, MAX_BUNDLE_CERTIFICATES)?;
         let signing_key = signing_key(key)?;
-        Self::from_parts(chain, signing_key, bundle)
+        Self::from_parts(chain, signing_key, bundle, None)
+    }
+
+    /// Parses an identity whose trust anchors are strictly partitioned by
+    /// [`tatarus_core::TrustDomain`] (`TG-AUD-007`), preventing a federated CA
+    /// for one trust domain from minting accepted SVIDs claiming another trust
+    /// domain.
+    ///
+    /// # Errors
+    /// Returns [`IdentityError`] when any PEM document is malformed, empty, or
+    /// exceeds limits, the private key mismatches the leaf, or any domain
+    /// bundle has no usable trust anchor.
+    pub fn from_federated_pem(
+        cert_chain: &[u8],
+        key: &[u8],
+        domain_bundles: &std::collections::BTreeMap<tatarus_core::TrustDomain, Vec<u8>>,
+    ) -> Result<Self, IdentityError> {
+        if domain_bundles.is_empty() {
+            return Err(IdentityError::Empty {
+                part: IdentityPart::TrustBundle,
+            });
+        }
+        let chain = certificates(
+            cert_chain,
+            IdentityPart::CertificateChain,
+            MAX_CHAIN_CERTIFICATES,
+        )?;
+        let signing_key = signing_key(key)?;
+        let mut all_anchors = Vec::new();
+        let mut partitioned = std::collections::BTreeMap::new();
+        for (domain, pem) in domain_bundles {
+            let anchors = certificates(pem, IdentityPart::TrustBundle, MAX_BUNDLE_CERTIFICATES)?;
+            if all_anchors.len().saturating_add(anchors.len()) > MAX_BUNDLE_CERTIFICATES {
+                return Err(IdentityError::TooMany {
+                    part: IdentityPart::TrustBundle,
+                });
+            }
+            all_anchors.extend(anchors.iter().cloned());
+            partitioned.insert(domain.as_str().to_owned(), anchors);
+        }
+        Self::from_parts(chain, signing_key, all_anchors, Some(partitioned))
     }
 
     pub(crate) fn from_spiffe_der(
@@ -245,13 +292,14 @@ impl WorkloadIdentity {
         let key = PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(pkcs8));
         let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
             .map_err(|_| IdentityError::UnsupportedKey)?;
-        Self::from_parts(chain, signing_key, bundle)
+        Self::from_parts(chain, signing_key, bundle, None)
     }
 
     fn from_parts(
         chain: Vec<CertificateDer<'static>>,
         signing_key: Arc<dyn rustls::sign::SigningKey>,
         bundle: Vec<CertificateDer<'static>>,
+        explicit_domains: Option<std::collections::BTreeMap<String, Vec<CertificateDer<'static>>>>,
     ) -> Result<Self, IdentityError> {
         let certified_key = CertifiedKey::new(chain, signing_key);
         // `keys_match` compares the public key of the leaf with the public
@@ -288,11 +336,45 @@ impl WorkloadIdentity {
                     part: IdentityPart::TrustBundle,
                 })?;
 
-        let bundle_digest = digest_of_bundle(&bundle);
+        let partitioned_map = match explicit_domains {
+            Some(map) => Some(map),
+            None => infer_spiffe_uri_anchor_domains(&bundle),
+        };
+
+        let (domain_verifiers, bundle_digest) = if let Some(ref map) = partitioned_map {
+            let mut built = std::collections::BTreeMap::new();
+            for (domain, anchors) in map {
+                let mut dom_roots = RootCertStore::empty();
+                for (index, anchor) in anchors.iter().enumerate() {
+                    dom_roots
+                        .add(anchor.clone())
+                        .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+                }
+                let dom_roots = Arc::new(dom_roots);
+                let dom_verifier =
+                    WebPkiClientVerifier::builder_with_provider(dom_roots.clone(), provider())
+                        .build()
+                        .map_err(|_| IdentityError::Empty {
+                            part: IdentityPart::TrustBundle,
+                        })?;
+                built.insert(
+                    domain.clone(),
+                    DomainTrust {
+                        roots: dom_roots,
+                        client_verifier: dom_verifier,
+                    },
+                );
+            }
+            (Some(built), digest_of_partitioned_bundle(map))
+        } else {
+            (None, digest_of_bundle(&bundle))
+        };
+
         Ok(Self {
             certified_key: Arc::new(certified_key),
             roots,
             client_chain_verifier,
+            domain_verifiers,
             bundle,
             bundle_digest,
             own,
@@ -359,8 +441,38 @@ impl WorkloadIdentity {
         &self.roots
     }
 
+    pub(crate) fn roots_for_domain(&self, trust_domain: &str) -> Option<&RootCertStore> {
+        match &self.domain_verifiers {
+            Some(map) => map.get(trust_domain).map(|dt| dt.roots.as_ref()),
+            None => Some(self.roots.as_ref()),
+        }
+    }
+
     pub(crate) fn client_chain_verifier(&self) -> &dyn ClientCertVerifier {
         self.client_chain_verifier.as_ref()
+    }
+
+    pub(crate) fn verify_client_for_domain(
+        &self,
+        trust_domain: &str,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        match &self.domain_verifiers {
+            Some(map) => {
+                let dt = map
+                    .get(trust_domain)
+                    .ok_or(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::UnknownIssuer,
+                    ))?;
+                dt.client_verifier
+                    .verify_client_cert(end_entity, intermediates, now)
+            }
+            None => self
+                .client_chain_verifier
+                .verify_client_cert(end_entity, intermediates, now),
+        }
     }
 
     /// Whether the public parts are the same as `other`'s: the certificate
@@ -372,6 +484,50 @@ impl WorkloadIdentity {
     ) -> bool {
         self.certified_key.cert.as_slice() == chain && self.bundle.as_slice() == bundle
     }
+}
+
+/// Automatically partitions a flat CA bundle by trust domain whenever every
+/// anchor in the bundle carries an explicit `spiffe://<trust_domain>` URI SAN
+/// (per SPIFFE X.509-SVID §4.2 root CA profile, `TG-AUD-007`).
+fn infer_spiffe_uri_anchor_domains(
+    bundle: &[CertificateDer<'static>],
+) -> Option<std::collections::BTreeMap<String, Vec<CertificateDer<'static>>>> {
+    let mut by_domain: std::collections::BTreeMap<String, Vec<CertificateDer<'static>>> =
+        std::collections::BTreeMap::new();
+    for anchor in bundle {
+        let facts = crate::x509::leaf_facts(anchor.as_ref()).ok()?;
+        let [raw_uri] = facts.uri_names.as_slice() else {
+            return None;
+        };
+        let uri = std::str::from_utf8(raw_uri).ok()?;
+        let rest = uri.strip_prefix("spiffe://")?;
+        let raw_domain = rest.split('/').next()?;
+        let td = tatarus_core::TrustDomain::parse(raw_domain).ok()?;
+        by_domain
+            .entry(td.as_str().to_owned())
+            .or_default()
+            .push(anchor.clone());
+    }
+    if by_domain.is_empty() {
+        None
+    } else {
+        Some(by_domain)
+    }
+}
+
+fn digest_of_partitioned_bundle(
+    map: &std::collections::BTreeMap<String, Vec<CertificateDer<'static>>>,
+) -> Sha256Digest {
+    let mut framing = Vec::new();
+    framing.extend_from_slice(b"tatarusgate.partitioned-bundle.v1\0");
+    for (domain, anchors) in map {
+        let dom_len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+        framing.extend_from_slice(&dom_len.to_be_bytes());
+        framing.extend_from_slice(domain.as_bytes());
+        let sub_digest = digest_of_bundle(anchors);
+        framing.extend_from_slice(sub_digest.as_bytes());
+    }
+    tatarus_crypto::sha256(&framing)
 }
 
 fn der_certificates(
@@ -511,10 +667,35 @@ impl IdentitySource {
         clock: Arc<dyn Clock>,
         startup_timeout: Duration,
     ) -> Result<Arc<Self>, WorkloadApiError> {
-        let (stream, identity) = connect_and_read(&socket, &expected, startup_timeout).await?;
+        Self::from_workload_api_with_peer_policy(socket, expected, clock, startup_timeout, None)
+            .await
+    }
+
+    /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving,
+    /// enforcing an optional Unix `SO_PEERCRED` peer-credential policy.
+    ///
+    /// # Errors
+    /// Fails if the agent violates `peer_policy` or cannot supply a currently
+    /// valid credential with the requested SPIFFE identity by the startup
+    /// timeout.
+    pub async fn from_workload_api_with_peer_policy(
+        socket: PathBuf,
+        expected: SpiffeId,
+        clock: Arc<dyn Clock>,
+        startup_timeout: Duration,
+        peer_policy: Option<PeerCredPolicy>,
+    ) -> Result<Arc<Self>, WorkloadApiError> {
+        let (stream, identity) =
+            connect_and_read(&socket, &expected, startup_timeout, peer_policy).await?;
         validate_workload_time(&identity, clock.as_ref())?;
         let source = Self::fixed(identity, clock);
-        let task = tokio::spawn(follow(Arc::downgrade(&source), socket, expected, stream));
+        let task = tokio::spawn(follow(
+            Arc::downgrade(&source),
+            socket,
+            expected,
+            stream,
+            peer_policy,
+        ));
         if let Err(handle) = source.workload_task.set(task.abort_handle()) {
             handle.abort();
             return Err(WorkloadApiError::Unavailable);
@@ -708,10 +889,7 @@ fn validate_workload_time(
     clock: &dyn Clock,
 ) -> Result<(), IdentityError> {
     ensure_not_expired(identity, clock)?;
-    if identity.not_before() > clock.now() {
-        return Err(IdentityError::NotYetValid);
-    }
-    Ok(())
+    ensure_started(identity, clock)
 }
 
 impl fmt::Debug for IdentitySource {
@@ -733,9 +911,7 @@ fn ensure_not_expired(identity: &WorkloadIdentity, clock: &dyn Clock) -> Result<
     }
 }
 
-/// Refuses a replacement that starts later than the skew allowance. Not
-/// applied at start-up: with no previous identity there is nothing to protect,
-/// and the same certificate becomes valid by itself a moment later.
+/// Refuses a certificate that starts later than [`MAX_NOT_BEFORE_SKEW`] allows.
 fn ensure_started(identity: &WorkloadIdentity, clock: &dyn Clock) -> Result<(), IdentityError> {
     if identity.not_before() > clock.now().plus(MAX_NOT_BEFORE_SKEW) {
         Err(IdentityError::NotYetValid)
@@ -849,4 +1025,80 @@ fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, I
         return Err(IdentityError::TooLarge { part });
     }
     Ok(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_core::{ManualClock, TrustDomain};
+    use tatarus_devpki::{DevCa, LeafTemplate};
+
+    #[test]
+    fn workload_api_replacement_honors_not_before_skew_and_keeps_valid_identity_on_refusal() {
+        let now = UnixMillis(1_800_000_000_000);
+        let clock = Arc::new(ManualClock::new(now));
+        let domain = TrustDomain::parse("dev.example").unwrap();
+        let id = SpiffeId::parse("spiffe://dev.example/ns/agents/sa/worker").unwrap();
+        let ca = DevCa::generate(&domain).unwrap();
+
+        let initial_issued = ca
+            .issue_unchecked(&LeafTemplate::workload(
+                &id,
+                None,
+                Duration::from_secs(3600),
+                now,
+            ))
+            .unwrap();
+        let initial = WorkloadIdentity::from_pem(
+            initial_issued.cert_chain_pem().as_bytes(),
+            initial_issued.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let initial_thumbprint = *initial.certificate_thumbprint();
+        let source = IdentitySource::fixed(initial, clock);
+
+        // Replacement starting within MAX_NOT_BEFORE_SKEW (+30s <= 60s) is accepted.
+        let mut within_skew_template =
+            LeafTemplate::workload(&id, None, Duration::from_secs(3600), now);
+        within_skew_template.not_before = now.plus(Duration::from_secs(30));
+        within_skew_template.not_after = now.plus(Duration::from_secs(3600));
+        let within_skew_issued = ca.issue_unchecked(&within_skew_template).unwrap();
+        let within_skew = WorkloadIdentity::from_pem(
+            within_skew_issued.cert_chain_pem().as_bytes(),
+            within_skew_issued.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let accepted_thumbprint = *within_skew.certificate_thumbprint();
+        assert!(source.replace_workload(within_skew).is_ok());
+        assert_eq!(
+            source.current().certificate_thumbprint(),
+            &accepted_thumbprint
+        );
+        assert_ne!(accepted_thumbprint, initial_thumbprint);
+
+        // Replacement beyond MAX_NOT_BEFORE_SKEW (+120s > 60s) is rejected while keeping
+        // the current unexpired presentable identity intact.
+        let mut over_skew_template =
+            LeafTemplate::workload(&id, None, Duration::from_secs(3600), now);
+        over_skew_template.not_before = now.plus(Duration::from_secs(120));
+        over_skew_template.not_after = now.plus(Duration::from_secs(3600));
+        let over_skew_issued = ca.issue_unchecked(&over_skew_template).unwrap();
+        let over_skew = WorkloadIdentity::from_pem(
+            over_skew_issued.cert_chain_pem().as_bytes(),
+            over_skew_issued.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            source.replace_workload(over_skew),
+            Err(IdentityError::NotYetValid)
+        ));
+        assert!(source.presentable().is_some());
+        assert_eq!(
+            source.current().certificate_thumbprint(),
+            &accepted_thumbprint
+        );
+    }
 }

@@ -411,6 +411,106 @@ pub fn sliding_windows<'a>(
     Ok(windows)
 }
 
+/// Returns `true` when `input` contains any stealth character (Unicode tag
+/// `U+E0000..=U+E007F`, bidi control, invisible format/variation selector, or
+/// non-whitespace control character).
+#[must_use]
+pub fn has_stealth_chars(input: &str) -> bool {
+    input.chars().any(|ch| {
+        is_unicode_tag(ch)
+            || is_bidi_control(ch)
+            || is_invisible_format(ch)
+            || (ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+    })
+}
+
+/// Strict canonicaliser for cross-turn block provenance (`INS-039..043`).
+///
+/// Rejects oversized inputs and any block carrying stealth/tag/bidi/invisible
+/// characters, applies Unicode NFC, collapses ASCII whitespace runs, and
+/// ASCII-lowercases without homoglyph folding or compatibility decomposition.
+pub(crate) fn normalize_for_block_provenance(input: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+
+    if input.len() > MAX_NORMALIZE_BYTES || has_stealth_chars(input) {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut prev_space = true;
+    for ch in input.nfc() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    Some(out)
+}
+
+/// Strict exact-case, exact-script canonicaliser for [`crate::zones::ValueKind::Generic`]
+/// trust inheritance (`TG-AUD-001`).
+pub(crate) fn normalize_generic_strict(raw: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+
+    if raw.len() > MAX_NORMALIZE_BYTES || has_stealth_chars(raw) {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.nfc() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    Some(out)
+}
+
+/// Strict ASCII-separator-only canonicaliser for [`crate::zones::ValueKind::Identifier`]
+/// trust inheritance (`INS-090`, `TG-AUD-001`). Never folds non-ASCII confusables
+/// or strips stealth characters.
+pub(crate) fn normalize_identifier_strict(raw: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+
+    if raw.len() > MAX_NORMALIZE_BYTES || has_stealth_chars(raw) {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.nfc() {
+        if matches!(
+            ch,
+            ' ' | '-' | '_' | '.' | '(' | ')' | '/' | '\t' | '\r' | '\n'
+        ) {
+            continue;
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    Some(out)
+}
+
+/// Strict lexical filesystem path canonicaliser for trust inheritance (`INS-091`).
+pub(crate) fn normalize_path_strict(raw: &str) -> Option<String> {
+    if raw.len() > MAX_NORMALIZE_BYTES || has_stealth_chars(raw) {
+        return None;
+    }
+    Some(normalize_path(raw))
+}
+
 /// Normalises an identifier value (IBAN, payment card number, phone number,
 /// account number) by stripping formatting separators and ASCII-lowercasing
 /// (`INS-090`).
@@ -438,15 +538,18 @@ pub fn normalize_identifier(raw: &str) -> String {
 /// Canonicalises a filesystem path lexically (without touching the host
 /// filesystem) so `./a/../b//c` and `a\b\c` map to the same canonical key
 /// (`INS-091`).
+///
+/// Stealth characters are preserved rather than silently stripped so distinct
+/// POSIX filenames containing zero-width or tag characters cannot collide with
+/// clean paths.
 #[must_use]
 pub fn normalize_path(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
     if trimmed.is_empty() {
         return String::new();
     }
     let unified: String = trimmed
         .chars()
-        .filter(|c| !is_unicode_tag(*c) && !is_bidi_control(*c) && !is_invisible_format(*c))
         .map(|c| if c == '\\' { '/' } else { c })
         .collect();
     let is_abs = unified.starts_with('/');
@@ -478,24 +581,26 @@ pub fn normalize_path(raw: &str) -> String {
     }
 }
 
-/// Canonicalises an HTTP/HTTPS/file URL: lowercase scheme & host, strips
-/// default ports (`:80` for `http`, `:443` for `https`), lexically normalises
-/// the path, and rejects embedded control characters or userinfo (`INS-091`).
+/// Canonicalises an HTTP/HTTPS/file URL: lowercase scheme & ASCII host, strips
+/// default ports (`:80` for `http`, `:443` for `https`), decodes RFC 3986
+/// unreserved percent-encoded octets while normalising reserved `%HH` hex
+/// casing, lexically normalises the path, and rejects stealth/control
+/// characters, non-ASCII unencoded hosts, or userinfo credentials (`INS-091`).
 ///
 /// # Errors
 /// Returns [`NormalizeError::InvalidUrl`] if the URL lacks a scheme/host,
-/// contains control characters or embeds credentials in userinfo.
+/// contains control/stealth/non-ASCII-host characters, malformed percent
+/// escapes, or embeds credentials in userinfo.
 pub fn normalize_url(raw: &str) -> Result<String, NormalizeError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(NormalizeError::InvalidUrl("empty URL"));
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || is_bidi_control(c) || is_unicode_tag(c))
-    {
+    if trimmed.chars().any(|c| {
+        c.is_control() || is_bidi_control(c) || is_unicode_tag(c) || is_invisible_format(c)
+    }) {
         return Err(NormalizeError::InvalidUrl(
-            "URL contains control, bidi or tag characters",
+            "URL contains control, stealth, bidi or tag characters",
         ));
     }
     let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
@@ -503,6 +608,10 @@ pub fn normalize_url(raw: &str) -> Result<String, NormalizeError> {
     };
     let scheme = scheme_raw.to_ascii_lowercase();
     if scheme.is_empty()
+        || !scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
         || !scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
@@ -515,7 +624,7 @@ pub fn normalize_url(raw: &str) -> Result<String, NormalizeError> {
         None => (rest, ""),
     };
 
-    if authority.is_empty() {
+    if authority.is_empty() && scheme != "file" {
         return Err(NormalizeError::InvalidUrl("missing host"));
     }
     if authority.contains('@') {
@@ -524,13 +633,23 @@ pub fn normalize_url(raw: &str) -> Result<String, NormalizeError> {
         ));
     }
 
-    let (host_raw, port_raw) = split_host_port(authority)?;
-    let host = host_raw
+    let (host_raw, port_raw) = if authority.is_empty() {
+        ("", None)
+    } else {
+        split_host_port(authority)?
+    };
+    let host_decoded = normalize_percent_encoding(host_raw, true)?;
+    let host = host_decoded
         .to_ascii_lowercase()
         .trim_end_matches('.')
         .to_owned();
-    if host.is_empty() {
+    if host.is_empty() && scheme != "file" {
         return Err(NormalizeError::InvalidUrl("empty host"));
+    }
+    if !is_valid_ascii_url_host(&host, scheme == "file") {
+        return Err(NormalizeError::InvalidUrl(
+            "URL host contains invalid or non-ASCII characters (use IDNA A-labels)",
+        ));
     }
 
     let port_suffix = match port_raw {
@@ -560,10 +679,11 @@ pub fn normalize_url(raw: &str) -> Result<String, NormalizeError> {
         Some((p, q)) => (p, Some(q)),
         None => (path_and_query, None),
     };
-    let norm_path = if path_raw.is_empty() {
+    let decoded_path = normalize_percent_encoding(path_raw, false)?;
+    let norm_path = if decoded_path.is_empty() {
         "/".to_owned()
     } else {
-        let p = normalize_path(path_raw);
+        let p = normalize_path(&decoded_path);
         if p.starts_with('/') {
             p
         } else {
@@ -573,10 +693,92 @@ pub fn normalize_url(raw: &str) -> Result<String, NormalizeError> {
 
     let mut result = format!("{scheme}://{host}{port_suffix}{norm_path}");
     if let Some(q) = query_raw {
+        let norm_query = normalize_percent_encoding(q, false)?;
         result.push('?');
-        result.push_str(q);
+        result.push_str(&norm_query);
     }
     Ok(result)
+}
+
+fn is_rfc3986_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
+}
+
+/// Decodes RFC 3986 unreserved percent-encoded octets (`A-Z`, `a-z`, `0-9`,
+/// `-`, `.`, `_`, `~`) and uppercases hex digits on remaining `%HH` sequences.
+/// In host position (`for_host = true`), any remaining non-unreserved percent
+/// sequence (such as `%2F` or `%00` or non-ASCII `%C3%A0`) is rejected.
+fn normalize_percent_encoding(raw: &str, for_host: bool) -> Result<String, NormalizeError> {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        if b == b'%' {
+            let Some(hi_raw) = bytes.get(i.saturating_add(1)).copied() else {
+                return Err(NormalizeError::InvalidUrl("incomplete percent-encoding"));
+            };
+            let Some(lo_raw) = bytes.get(i.saturating_add(2)).copied() else {
+                return Err(NormalizeError::InvalidUrl("incomplete percent-encoding"));
+            };
+            let (Some(hi), Some(lo)) = (hex_nibble(hi_raw), hex_nibble(lo_raw)) else {
+                return Err(NormalizeError::InvalidUrl("invalid percent-encoding hex"));
+            };
+            let decoded = (hi << 4) | lo;
+            if is_rfc3986_unreserved(decoded) {
+                out.push(char::from(decoded));
+            } else if for_host || decoded < 0x20 || decoded == 0x7F {
+                return Err(NormalizeError::InvalidUrl(
+                    "disallowed percent-encoded octet in URL host or control range",
+                ));
+            } else {
+                out.push('%');
+                out.push(char::from(
+                    HEX_UPPER.get(usize::from(hi)).copied().unwrap_or(b'0'),
+                ));
+                out.push(char::from(
+                    HEX_UPPER.get(usize::from(lo)).copied().unwrap_or(b'0'),
+                ));
+            }
+            i = i.saturating_add(3);
+        } else {
+            let tail = raw.get(i..).unwrap_or("");
+            let Some(ch) = tail.chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        }
+    }
+    Ok(out)
+}
+
+fn is_valid_ascii_url_host(host: &str, allow_empty_for_file: bool) -> bool {
+    if host.is_empty() {
+        return allow_empty_for_file;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return !inner.is_empty()
+            && inner.contains(':')
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+    }
+    !host.starts_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
 fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), NormalizeError> {

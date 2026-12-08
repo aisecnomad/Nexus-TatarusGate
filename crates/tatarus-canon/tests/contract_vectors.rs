@@ -247,3 +247,53 @@ fn the_number_rule_copy_is_byte_identical_to_the_crates_own() {
         "number-rule-vectors.json differs from crates/tatarus-canon/tests/fixtures/numbers/vectors.json"
     );
 }
+
+#[test]
+fn the_shared_jcs_contract_vectors_and_number_spelling_bounds_hold() {
+    let jcs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/contracts/jcs/vectors.json");
+    let raw = fs::read_to_string(&jcs_path).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let vectors = doc["vectors"].as_array().unwrap();
+    assert!(!vectors.is_empty());
+
+    for (idx, vec_entry) in vectors.iter().enumerate() {
+        let input = vec_entry["input"].as_str().unwrap();
+        let accepted = vec_entry["accepted"].as_bool().unwrap();
+        let res = parse(input.as_bytes(), &Limits::DEFAULT);
+        assert_eq!(
+            res.is_ok(),
+            accepted,
+            "JCS vector #{idx} ({input:?}) disagreed: {res:?}"
+        );
+        if let Ok(value) = res {
+            let expected = vec_entry["canonical"].as_str().unwrap();
+            let canonical = to_canonical_string(&value);
+            assert_eq!(canonical, expected, "JCS vector #{idx} canonical mismatch");
+            let reread = parse(canonical.as_bytes(), &Limits::DEFAULT).unwrap();
+            assert_eq!(to_canonical_string(&reread), canonical);
+        }
+    }
+
+    // TG-AUD-050: 4,096-character small-magnitude number literal is accepted,
+    // 4,097-character literal is refused, matching the JCS contract oracles.
+    let ok_4096 = format!("[1.{}]", "0".repeat(4094));
+    let val = parse(ok_4096.as_bytes(), &Limits::DEFAULT).unwrap();
+    assert_eq!(to_canonical_string(&val), "[1]");
+
+    let bad_4097 = format!("[1.{}]", "0".repeat(4095));
+    assert!(matches!(
+        parse(bad_4097.as_bytes(), &Limits::DEFAULT),
+        Err(tatarus_canon::ParseError::NumberOutOfRange { .. })
+    ));
+
+    let bad_4097_second_pass = format!("[1e21,1.{}]", "0".repeat(4095));
+    assert!(matches!(
+        parse(bad_4097_second_pass.as_bytes(), &Limits::DEFAULT),
+        Err(tatarus_canon::ParseError::NumberOutOfRange { .. })
+    ));
+
+    // Strings longer than 4,096 numeric digits remain accepted.
+    let ok_string = format!("[\"{}\"]", "0".repeat(5000));
+    assert!(parse(ok_string.as_bytes(), &Limits::DEFAULT).is_ok());
+}

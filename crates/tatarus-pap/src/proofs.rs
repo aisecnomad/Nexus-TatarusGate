@@ -33,7 +33,7 @@ use tatarus_policy::{
     PlatformFloor, PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
     VerifiedApprovals, evaluate, lint,
 };
-use tatarus_registry::BackendEntry;
+use tatarus_registry::{BackendEntry, Registry, RemoteSaasMcpEntry, ToolEntry};
 
 /// Deepest Cedar JSON AST expression followed by PAP static checks.
 const MAX_AST_DEPTH: usize = 256;
@@ -45,14 +45,17 @@ const ISO_4217_CODES: [&str; 36] = [
     "PLN", "RON", "SAR", "SEK", "SGD", "THB", "TRY", "TWD", "USD", "ZAR",
 ];
 
-/// Optional Registry-backed ownership facts for a team's principals and backends.
+/// Optional Registry-backed ownership facts for a team's principals, backends, and
+/// `remote_saas_mcp` servers (`NTG-SWARM-009`).
 #[derive(Debug, Clone, Default)]
 pub struct TeamInventory {
-    /// Backends owned by each team namespace.
+    /// Backends (and `remote_saas_mcp` servers) owned by each team namespace.
     pub backends_by_team: BTreeMap<Namespace, BTreeSet<BackendName>>,
     /// Approved Registry backend entries used to check cumulative velocity limits (`POL-123`)
     /// and synthesize realistic probe requests.
     pub backends: Vec<BackendEntry>,
+    /// Approved Registry `remote_saas_mcp` entries (`NTG-SWARM-009`).
+    pub remote_saas_mcp: Vec<RemoteSaasMcpEntry>,
 }
 
 impl TeamInventory {
@@ -71,7 +74,53 @@ impl TeamInventory {
         Self {
             backends_by_team,
             backends,
+            remote_saas_mcp: Vec::new(),
         }
+    }
+
+    /// Builds a complete [`TeamInventory`] from a verified [`Registry`], covering both
+    /// internal `backends` and third-party `remote_saas_mcp` entries (`NTG-SWARM-009`).
+    #[must_use]
+    pub fn from_registry(registry: &Registry) -> Self {
+        let owned = registry
+            .backends()
+            .iter()
+            .map(|b| (b.namespace.clone(), b.clone()));
+        Self::from_owned_backends(owned)
+            .with_remote_saas_mcp(registry.remote_saas_mcp().iter().cloned())
+    }
+
+    /// Attaches approved `remote_saas_mcp` entries and indexes their team ownership (`NTG-SWARM-009`).
+    #[must_use]
+    pub fn with_remote_saas_mcp(
+        mut self,
+        entries: impl IntoIterator<Item = RemoteSaasMcpEntry>,
+    ) -> Self {
+        for entry in entries {
+            self.backends_by_team
+                .entry(entry.namespace.clone())
+                .or_default()
+                .insert(entry.name.clone());
+            self.remote_saas_mcp.push(entry);
+        }
+        self
+    }
+
+    /// Whether this inventory carries any tool-bearing backend or `remote_saas_mcp` entry.
+    #[must_use]
+    pub fn has_tool_inventory(&self) -> bool {
+        !self.backends.is_empty() || !self.remote_saas_mcp.is_empty()
+    }
+
+    fn iter_tool_owners(&self) -> impl Iterator<Item = (&Namespace, &BackendName, &[ToolEntry])> {
+        self.backends
+            .iter()
+            .map(|b| (&b.namespace, &b.name, b.tools.as_slice()))
+            .chain(
+                self.remote_saas_mcp
+                    .iter()
+                    .map(|r| (&r.namespace, &r.name, r.tools.as_slice())),
+            )
     }
 
     fn owns_backend(&self, team: &Namespace, backend: &str) -> bool {
@@ -418,7 +467,7 @@ pub fn prove_team_bundle(
         })?;
 
     let owner = BundleOwner::Team(namespace.clone());
-    prove_non_skippable_and_value_rules(&owner, team_cedar, inventory)?;
+    prove_non_skippable_and_value_rules(&owner, schema, team_cedar, inventory)?;
     prove_team_confinement_internal(
         trust_domain,
         namespace,
@@ -485,6 +534,7 @@ pub fn prove_platform_bundle(
 
     prove_non_skippable_and_value_rules(
         &BundleOwner::Platform,
+        input.schema,
         input.floor_cedar,
         input.inventory,
     )?;
@@ -548,14 +598,22 @@ fn qualify_id(owner: &BundleOwner, raw_id: &str) -> String {
     }
 }
 
-/// Proof 3 (`POL-056`, `POL-063`) + `POL-070` (currency pairing) + `POL-123` (velocity limit pairing).
+/// Proof 3 (`POL-056`, `POL-063`) + `POL-070` (polarity/branch-aware currency pairing)
+/// + `POL-123` (full candidate-tool velocity limit pairing).
 fn prove_non_skippable_and_value_rules(
     owner: &BundleOwner,
+    schema: &PolicySchema,
     cedar_text: &str,
     inventory: &TeamInventory,
 ) -> Result<(), ProofError> {
     let parsed = PolicySet::from_str_with_depth_limit(cedar_text, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    let schema_fields = parse_schema_input_fields(schema.text());
+    let schema_decimals: BTreeSet<String> = schema_fields
+        .into_iter()
+        .filter_map(|(k, (ty, _))| (ty == "decimal").then_some(k))
+        .collect();
 
     let mut rules: Vec<(RuleId, &Policy)> = Vec::new();
     for policy in parsed.policies() {
@@ -589,50 +647,69 @@ fn prove_non_skippable_and_value_rules(
             }
         }
 
-        // POL-070: Any comparison of an unqualified `context.input.amount` (without `_<iso4217>`)
-        // must also test `context.input.currency == "<ISO4217>"`.
+        // POL-070 (`Grok-2`, `AG-AUD-004`, `NTG-SWARM-010`): Polarity- and branch-aware ISO-4217
+        // currency check across BOTH `when` and `unless` clauses and nested `context.input.*` paths.
+        let mut rule_guarantees_currency = false;
         let mut compared_attrs = BTreeSet::new();
-        let mut has_valid_iso_currency_eq = false;
         for cond in conditions {
-            if cond.get("kind").and_then(Value::as_str) == Some("when")
-                && let Some(body) = cond.get("body")
-            {
-                collect_input_comparisons(
-                    body,
-                    &mut compared_attrs,
-                    &mut has_valid_iso_currency_eq,
-                    0,
-                )?;
+            let Some(body) = cond.get("body") else {
+                continue;
+            };
+            collect_all_compared_input_attrs(body, &mut compared_attrs, 0)?;
+            match cond.get("kind").and_then(Value::as_str) {
+                Some("when") => {
+                    rule_guarantees_currency |= currency_guarantees(body, policy.effect(), 0)?.0;
+                }
+                Some("unless") => {
+                    rule_guarantees_currency |= currency_guarantees(body, policy.effect(), 0)?.1;
+                }
+                _ => {}
             }
         }
-        for attr in &compared_attrs {
-            if is_unqualified_amount_attr(attr) && !has_valid_iso_currency_eq {
-                return Err(ProofError::UnqualifiedAmountWithoutCurrency {
-                    rule: rule_id,
-                    attribute: attr.clone(),
-                });
-            }
+        for cond in conditions {
+            let Some(body) = cond.get("body") else {
+                continue;
+            };
+            let polarity = match cond.get("kind").and_then(Value::as_str) {
+                Some("when") => true,
+                Some("unless") => false,
+                _ => continue,
+            };
+            verify_amount_comparisons_guarded(
+                body,
+                policy.effect(),
+                polarity,
+                rule_guarantees_currency,
+                &rule_id,
+                0,
+            )?;
         }
 
-        // POL-123: If Registry backends are supplied and a rule compares a numeric/decimal
-        // threshold on a specific financial tool, that tool must declare `cumulative_limit`.
-        if !compared_attrs.is_empty() && !inventory.backends.is_empty() {
-            let referenced_tools = extract_referenced_tool_names(&json_ast);
-            for backend in &inventory.backends {
-                for tool in &backend.tools {
-                    let matches_tool = referenced_tools.is_empty()
-                        || referenced_tools.contains(tool.name.as_str());
-                    if matches_tool
-                        && !referenced_tools.is_empty()
-                        && tool
-                            .action_classes()
-                            .contains(ActionClass::FinancialTransaction)
+        // POL-123 (`F105-2`, `F105-3`, `NTG-SWARM-011`): Resolve ALL candidate financial tools
+        // in `inventory` (`backends` + `remote_saas_mcp`) reachable under the policy head and
+        // condition predicates; any matched `FinancialTransaction` tool lacking `cumulative_limit`
+        // fails closed!
+        let has_monetary_cmp = compared_attrs
+            .iter()
+            .any(|a| is_monetary_attr(a) || schema_decimals.contains(a));
+        if has_monetary_cmp && inventory.has_tool_inventory() && policy_allows_tools_call(policy) {
+            let scope_filter = extract_resource_filter(owner, policy, conditions);
+            for (ns, backend_name, tools) in inventory.iter_tool_owners() {
+                if !scope_filter.matches_owner(inventory, ns, backend_name) {
+                    continue;
+                }
+                for tool in tools {
+                    if !scope_filter.matches_tool(backend_name, tool) {
+                        continue;
+                    }
+                    if tool
+                        .action_classes()
+                        .contains(ActionClass::FinancialTransaction)
                         && tool.cumulative_limit.is_none()
-                        && compared_attrs.iter().any(|a| is_monetary_attr(a))
                     {
                         return Err(ProofError::ThresholdWithoutVelocityLimit {
                             rule: rule_id,
-                            backend: backend.name.clone(),
+                            backend: backend_name.clone(),
                             tool: tool.name.clone(),
                         });
                     }
@@ -642,6 +719,168 @@ fn prove_non_skippable_and_value_rules(
     }
 
     Ok(())
+}
+
+fn policy_allows_tools_call(policy: &Policy) -> bool {
+    match policy.action_constraint() {
+        ActionConstraint::Any => true,
+        ActionConstraint::Eq(euid) => AsRef::<str>::as_ref(euid.id()) == "tools/call",
+        ActionConstraint::In(set) => set
+            .iter()
+            .any(|euid| AsRef::<str>::as_ref(euid.id()) == "tools/call"),
+    }
+}
+
+#[derive(Default)]
+struct ResourceFilter {
+    scoped_pair: Option<(String, String)>,
+    team_owner: Option<Namespace>,
+    namespaces: BTreeSet<String>,
+    backends: BTreeSet<String>,
+    tools: BTreeSet<String>,
+    effects: BTreeSet<String>,
+    classes: BTreeSet<String>,
+}
+
+impl ResourceFilter {
+    fn matches_owner(
+        &self,
+        inventory: &TeamInventory,
+        ns: &Namespace,
+        backend: &BackendName,
+    ) -> bool {
+        if let Some((sb, _)) = &self.scoped_pair
+            && sb != backend.as_str()
+        {
+            return false;
+        }
+        if !self.namespaces.is_empty() && !self.namespaces.contains(ns.as_str()) {
+            return false;
+        }
+        if !self.backends.is_empty() && !self.backends.contains(backend.as_str()) {
+            return false;
+        }
+        if let Some(team_ns) = &self.team_owner
+            && self.namespaces.is_empty()
+            && self.backends.is_empty()
+            && self.scoped_pair.is_none()
+            && ns != team_ns
+            && !inventory.owns_backend(team_ns, backend.as_str())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn matches_tool(&self, backend: &BackendName, tool: &ToolEntry) -> bool {
+        if let Some((sb, st)) = &self.scoped_pair
+            && (sb != backend.as_str() || st != tool.name.as_str())
+        {
+            return false;
+        }
+        if !self.tools.is_empty() && !self.tools.contains(tool.name.as_str()) {
+            return false;
+        }
+        if !self.effects.is_empty() && !self.effects.contains(tool.effect().as_str()) {
+            return false;
+        }
+        if !self.classes.is_empty() {
+            let tool_classes = tool.action_classes();
+            let has_all = self
+                .classes
+                .iter()
+                .all(|c| tool_classes.iter().any(|tc| tc.as_str() == c.as_str()));
+            if !has_all {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn extract_resource_filter(
+    owner: &BundleOwner,
+    policy: &Policy,
+    conditions: &[Value],
+) -> ResourceFilter {
+    let mut filter = ResourceFilter::default();
+    if let BundleOwner::Team(ns) = owner {
+        filter.team_owner = Some(ns.clone());
+    }
+    if let ResourceConstraint::Eq(euid)
+    | ResourceConstraint::In(euid)
+    | ResourceConstraint::IsIn(_, euid) = policy.resource_constraint()
+    {
+        let raw: &str = euid.id().as_ref();
+        if let Some((b, t)) = raw.split_once('/') {
+            filter.scoped_pair = Some((b.to_owned(), t.to_owned()));
+        }
+    }
+    for cond in conditions {
+        if cond.get("kind").and_then(Value::as_str) != Some("when") {
+            continue;
+        }
+        let Some(body) = cond.get("body") else {
+            continue;
+        };
+        let mut conjuncts = Vec::new();
+        flatten_and(body, &mut conjuncts);
+        for c in conjuncts {
+            let Some(obj) = c.as_object().filter(|o| o.len() == 1) else {
+                continue;
+            };
+            let Some((op, b)) = obj.iter().next() else {
+                continue;
+            };
+            let Some(m) = b.as_object() else {
+                continue;
+            };
+            match op.as_str() {
+                "==" => {
+                    record_resource_eq(m.get("left"), m.get("right"), &mut filter);
+                    record_resource_eq(m.get("right"), m.get("left"), &mut filter);
+                }
+                "contains" => {
+                    if m.get("left")
+                        .and_then(attr_path)
+                        .is_some_and(|p| p == ["resource", "classes"])
+                        && let Some(s) = scalar_string(m.get("right"))
+                    {
+                        filter.classes.insert(s.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    filter
+}
+
+fn record_resource_eq(
+    path_side: Option<&Value>,
+    lit_side: Option<&Value>,
+    filter: &mut ResourceFilter,
+) {
+    let (Some(path), Some(lit)) = (path_side.and_then(attr_path), scalar_string(lit_side)) else {
+        return;
+    };
+    if path.len() == 2 && path.first().map(String::as_str) == Some("resource") {
+        match path.get(1).map(String::as_str) {
+            Some("namespace") => {
+                filter.namespaces.insert(lit.to_owned());
+            }
+            Some("backend") => {
+                filter.backends.insert(lit.to_owned());
+            }
+            Some("name") => {
+                filter.tools.insert(lit.to_owned());
+            }
+            Some("effect") => {
+                filter.effects.insert(lit.to_owned());
+            }
+            _ => {}
+        }
+    }
 }
 
 fn contains_disjunctive_has_guard(expr: &Value, depth: usize) -> Result<bool, ProofError> {
@@ -699,10 +938,396 @@ fn subtree_contains_has(expr: &Value) -> bool {
     false
 }
 
-fn collect_input_comparisons(
+/// Returns `(guaranteed_when_true, guaranteed_when_false)` indicating whether an ISO-4217
+/// currency equality is guaranteed whenever `expr` evaluates to `true` or `false`.
+fn currency_guarantees(
+    expr: &Value,
+    effect: CedarEffect,
+    depth: usize,
+) -> Result<(bool, bool), ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
+    }
+    let Some(obj) = expr.as_object().filter(|o| o.len() == 1) else {
+        return Ok((false, false));
+    };
+    let Some((op, body)) = obj.iter().next() else {
+        return Ok((false, false));
+    };
+    let next = depth.saturating_add(1);
+    match op.as_str() {
+        "Value" => match body.as_bool() {
+            Some(false) => Ok((true, false)),
+            Some(true) => Ok((false, true)),
+            None => Ok((false, false)),
+        },
+        "!" => {
+            let Some(arg) = body.get("arg") else {
+                return Ok((false, false));
+            };
+            let (t, f) = currency_guarantees(arg, effect, next)?;
+            Ok((f, t))
+        }
+        "&&" => {
+            let (Some(l), Some(r)) = (body.get("left"), body.get("right")) else {
+                return Ok((false, false));
+            };
+            let (lt, lf) = currency_guarantees(l, effect, next)?;
+            let (rt, rf) = currency_guarantees(r, effect, next)?;
+            Ok((lt || rt, lf && rf))
+        }
+        "||" => {
+            let (Some(l), Some(r)) = (body.get("left"), body.get("right")) else {
+                return Ok((false, false));
+            };
+            let (lt, lf) = currency_guarantees(l, effect, next)?;
+            let (rt, rf) = currency_guarantees(r, effect, next)?;
+            Ok((lt && rt, lf || rf))
+        }
+        "if-then-else" => {
+            let (Some(c), Some(th), Some(el)) =
+                (body.get("if"), body.get("then"), body.get("else"))
+            else {
+                return Ok((false, false));
+            };
+            let (ct, cf) = currency_guarantees(c, effect, next)?;
+            let (th_t, th_f) = currency_guarantees(th, effect, next)?;
+            let (el_t, el_f) = currency_guarantees(el, effect, next)?;
+            // In a POL-063 non-skippable `forbid`, `if context.input has currency then
+            // context.input.currency == "EUR" else true` fails closed (`true`) when
+            // `currency` is omitted, whereas in a `permit` `else true` would bypass currency!
+            let forbid_fail_closed_guard = effect == CedarEffect::Forbid
+                && is_currency_has_test(c)
+                && is_constant_true(el)
+                && th_t;
+            let when_true = ((ct || th_t) && (cf || el_t)) || forbid_fail_closed_guard;
+            let when_false = (ct || th_f) && (cf || el_f);
+            Ok((when_true, when_false))
+        }
+        "==" => {
+            let Some(map) = body.as_object() else {
+                return Ok((false, false));
+            };
+            let ok = is_valid_iso_currency_eq(map.get("left"), map.get("right"))
+                || is_valid_iso_currency_eq(map.get("right"), map.get("left"));
+            Ok((ok, false))
+        }
+        "!=" => {
+            let Some(map) = body.as_object() else {
+                return Ok((false, false));
+            };
+            let ok = is_valid_iso_currency_eq(map.get("left"), map.get("right"))
+                || is_valid_iso_currency_eq(map.get("right"), map.get("left"));
+            Ok((false, ok))
+        }
+        "in" => {
+            let Some(map) = body.as_object() else {
+                return Ok((false, false));
+            };
+            let ok = is_valid_iso_currency_set_in(map.get("left"), map.get("right"));
+            Ok((ok, false))
+        }
+        _ => Ok((false, false)),
+    }
+}
+
+fn is_currency_has_test(expr: &Value) -> bool {
+    let Some(has_body) = expr
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("has"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    let Some(attr) = has_body.get("attr").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(attr, "currency" | "currency_code") {
+        return false;
+    }
+    has_body.get("left").and_then(attr_path).is_some_and(|p| {
+        p.len() >= 2
+            && p.first().map(String::as_str) == Some("context")
+            && p.get(1).map(String::as_str) == Some("input")
+    })
+}
+
+fn is_valid_iso_currency_eq(attr_side: Option<&Value>, lit_side: Option<&Value>) -> bool {
+    let (Some(path), Some(lit)) = (attr_side.and_then(attr_path), scalar_string(lit_side)) else {
+        return false;
+    };
+    path.len() >= 3
+        && path.first().map(String::as_str) == Some("context")
+        && path.get(1).map(String::as_str) == Some("input")
+        && matches!(
+            path.last().map(String::as_str),
+            Some("currency" | "currency_code")
+        )
+        && ISO_4217_CODES.contains(&lit)
+}
+
+fn is_valid_iso_currency_set_in(attr_side: Option<&Value>, set_side: Option<&Value>) -> bool {
+    let Some(path) = attr_side.and_then(attr_path) else {
+        return false;
+    };
+    if !(path.len() >= 3
+        && path.first().map(String::as_str) == Some("context")
+        && path.get(1).map(String::as_str) == Some("input")
+        && matches!(
+            path.last().map(String::as_str),
+            Some("currency" | "currency_code")
+        ))
+    {
+        return false;
+    }
+    let Some(items) = set_side
+        .and_then(Value::as_object)
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("Set"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|item| scalar_string(Some(item)).is_some_and(|s| ISO_4217_CODES.contains(&s)))
+}
+
+fn verify_amount_comparisons_guarded(
+    expr: &Value,
+    effect: CedarEffect,
+    polarity: bool,
+    assumed_currency: bool,
+    rule_id: &RuleId,
+    depth: usize,
+) -> Result<(), ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
+    }
+    let Some(obj) = expr.as_object() else {
+        return Ok(());
+    };
+    let next = depth.saturating_add(1);
+    if obj.len() == 1
+        && let Some((op, body)) = obj.iter().next()
+    {
+        match op.as_str() {
+            "!" => {
+                if let Some(arg) = body.get("arg") {
+                    return verify_amount_comparisons_guarded(
+                        arg,
+                        effect,
+                        !polarity,
+                        assumed_currency,
+                        rule_id,
+                        next,
+                    );
+                }
+            }
+            "&&" => {
+                if let (Some(l), Some(r)) = (body.get("left"), body.get("right")) {
+                    if polarity {
+                        let lg = currency_guarantees(l, effect, next)?.0;
+                        let rg = currency_guarantees(r, effect, next)?.0;
+                        verify_amount_comparisons_guarded(
+                            l,
+                            effect,
+                            true,
+                            assumed_currency || rg,
+                            rule_id,
+                            next,
+                        )?;
+                        verify_amount_comparisons_guarded(
+                            r,
+                            effect,
+                            true,
+                            assumed_currency || lg,
+                            rule_id,
+                            next,
+                        )?;
+                    } else {
+                        // De Morgan: `!(A && B)` is `(!A) || (!B)` — neither side guarantees the other!
+                        verify_amount_comparisons_guarded(
+                            l,
+                            effect,
+                            false,
+                            assumed_currency,
+                            rule_id,
+                            next,
+                        )?;
+                        verify_amount_comparisons_guarded(
+                            r,
+                            effect,
+                            false,
+                            assumed_currency,
+                            rule_id,
+                            next,
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+            "||" => {
+                if let (Some(l), Some(r)) = (body.get("left"), body.get("right")) {
+                    if polarity {
+                        // Disjunction: neither branch guarantees the other!
+                        verify_amount_comparisons_guarded(
+                            l,
+                            effect,
+                            true,
+                            assumed_currency,
+                            rule_id,
+                            next,
+                        )?;
+                        verify_amount_comparisons_guarded(
+                            r,
+                            effect,
+                            true,
+                            assumed_currency,
+                            rule_id,
+                            next,
+                        )?;
+                    } else {
+                        // De Morgan: `!(A || B)` is `(!A) && (!B)` — both must be false!
+                        let lg_false = currency_guarantees(l, effect, next)?.1;
+                        let rg_false = currency_guarantees(r, effect, next)?.1;
+                        verify_amount_comparisons_guarded(
+                            l,
+                            effect,
+                            false,
+                            assumed_currency || rg_false,
+                            rule_id,
+                            next,
+                        )?;
+                        verify_amount_comparisons_guarded(
+                            r,
+                            effect,
+                            false,
+                            assumed_currency || lg_false,
+                            rule_id,
+                            next,
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+            "if-then-else" => {
+                if let (Some(c), Some(th), Some(el)) =
+                    (body.get("if"), body.get("then"), body.get("else"))
+                {
+                    let (ct, cf) = currency_guarantees(c, effect, next)?;
+                    verify_amount_comparisons_guarded(
+                        c,
+                        effect,
+                        polarity,
+                        assumed_currency,
+                        rule_id,
+                        next,
+                    )?;
+                    verify_amount_comparisons_guarded(
+                        th,
+                        effect,
+                        polarity,
+                        assumed_currency || ct,
+                        rule_id,
+                        next,
+                    )?;
+                    verify_amount_comparisons_guarded(
+                        el,
+                        effect,
+                        polarity,
+                        assumed_currency || cf,
+                        rule_id,
+                        next,
+                    )?;
+                    return Ok(());
+                }
+            }
+            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                if let Some(map) = body.as_object() {
+                    let mut local_attrs = BTreeSet::new();
+                    record_input_attr(map.get("left"), &mut local_attrs);
+                    record_input_attr(map.get("right"), &mut local_attrs);
+                    for attr in local_attrs {
+                        if is_unqualified_amount_attr(&attr) && !assumed_currency {
+                            return Err(ProofError::UnqualifiedAmountWithoutCurrency {
+                                rule: rule_id.clone(),
+                                attribute: attr,
+                            });
+                        }
+                    }
+                }
+            }
+            "lessThan" | "lessThanOrEqual" | "greaterThan" | "greaterThanOrEqual" => {
+                let mut local_attrs = BTreeSet::new();
+                match body {
+                    Value::Array(args) => {
+                        for arg in args {
+                            record_input_attr(Some(arg), &mut local_attrs);
+                        }
+                    }
+                    Value::Object(map) => {
+                        record_input_attr(map.get("left"), &mut local_attrs);
+                        if let Some(Value::Array(args)) = map.get("args") {
+                            for arg in args {
+                                record_input_attr(Some(arg), &mut local_attrs);
+                            }
+                        }
+                    }
+                    Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+                }
+                for attr in local_attrs {
+                    if is_unqualified_amount_attr(&attr) && !assumed_currency {
+                        return Err(ProofError::UnqualifiedAmountWithoutCurrency {
+                            rule: rule_id.clone(),
+                            attribute: attr,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for val in obj.values() {
+        match val {
+            Value::Object(_) => {
+                verify_amount_comparisons_guarded(
+                    val,
+                    effect,
+                    polarity,
+                    assumed_currency,
+                    rule_id,
+                    next,
+                )?;
+            }
+            Value::Array(items) => {
+                for item in items {
+                    verify_amount_comparisons_guarded(
+                        item,
+                        effect,
+                        polarity,
+                        assumed_currency,
+                        rule_id,
+                        next,
+                    )?;
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn collect_all_compared_input_attrs(
     expr: &Value,
     compared_attrs: &mut BTreeSet<String>,
-    has_valid_iso_currency_eq: &mut bool,
     depth: usize,
 ) -> Result<(), ProofError> {
     if depth > MAX_AST_DEPTH {
@@ -717,23 +1342,7 @@ fn collect_input_comparisons(
         && let Some((op, body)) = obj.iter().next()
     {
         match op.as_str() {
-            "==" => {
-                if let Some(map) = body.as_object() {
-                    check_currency_equality(
-                        map.get("left"),
-                        map.get("right"),
-                        has_valid_iso_currency_eq,
-                    );
-                    check_currency_equality(
-                        map.get("right"),
-                        map.get("left"),
-                        has_valid_iso_currency_eq,
-                    );
-                    record_input_attr(map.get("left"), compared_attrs);
-                    record_input_attr(map.get("right"), compared_attrs);
-                }
-            }
-            "!=" | "<" | "<=" | ">" | ">=" => {
+            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
                 if let Some(map) = body.as_object() {
                     record_input_attr(map.get("left"), compared_attrs);
                     record_input_attr(map.get("right"), compared_attrs);
@@ -758,24 +1367,13 @@ fn collect_input_comparisons(
             _ => {}
         }
     }
+    let next = depth.saturating_add(1);
     for val in obj.values() {
         match val {
-            Value::Object(_) => {
-                collect_input_comparisons(
-                    val,
-                    compared_attrs,
-                    has_valid_iso_currency_eq,
-                    depth.saturating_add(1),
-                )?;
-            }
+            Value::Object(_) => collect_all_compared_input_attrs(val, compared_attrs, next)?,
             Value::Array(items) => {
                 for item in items {
-                    collect_input_comparisons(
-                        item,
-                        compared_attrs,
-                        has_valid_iso_currency_eq,
-                        depth.saturating_add(1),
-                    )?;
+                    collect_all_compared_input_attrs(item, compared_attrs, next)?;
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
@@ -784,52 +1382,64 @@ fn collect_input_comparisons(
     Ok(())
 }
 
-fn check_currency_equality(
-    attr_side: Option<&Value>,
-    lit_side: Option<&Value>,
-    has_valid_iso_currency_eq: &mut bool,
-) {
-    if let (Some(path), Some(lit)) = (attr_side.and_then(attr_path), scalar_string(lit_side))
-        && path.len() == 3
-        && path.first().map(String::as_str) == Some("context")
-        && path.get(1).map(String::as_str) == Some("input")
-        && matches!(
-            path.get(2).map(String::as_str),
-            Some("currency" | "currency_code")
-        )
-        && ISO_4217_CODES.contains(&lit)
-    {
-        *has_valid_iso_currency_eq = true;
-    }
-}
-
 fn record_input_attr(node: Option<&Value>, compared_attrs: &mut BTreeSet<String>) {
     if let Some(path) = node.and_then(attr_path)
         && path.len() >= 3
         && path.first().map(String::as_str) == Some("context")
         && path.get(1).map(String::as_str) == Some("input")
-        && let Some(leaf) = path.get(2)
+        && let Some(subpath) = path.get(2..)
     {
-        compared_attrs.insert(leaf.clone());
+        compared_attrs.insert(subpath.join("."));
     }
+}
+
+fn has_iso_currency_suffix(leaf: &str) -> Option<&str> {
+    let (prefix, suffix) = leaf.rsplit_once('_')?;
+    if prefix.is_empty() || suffix.len() != 3 {
+        return None;
+    }
+    let upper = suffix.to_ascii_uppercase();
+    ISO_4217_CODES.contains(&upper.as_str()).then_some(prefix)
+}
+
+fn is_monetary_stem(name: &str) -> bool {
+    matches!(
+        name,
+        "amount"
+            | "amount_minor"
+            | "minor_units"
+            | "price"
+            | "cost"
+            | "fee"
+            | "charge"
+            | "total"
+            | "spend"
+    ) || name.starts_with("amount_")
+        || name.ends_with("_amount")
+        || name.ends_with("_minor_units")
+        || name.ends_with("_price")
+        || name.ends_with("_cost")
+        || name.ends_with("_fee")
 }
 
 fn is_unqualified_amount_attr(attr: &str) -> bool {
-    matches!(
-        attr,
-        "amount" | "amount_minor" | "minor_units" | "total_amount" | "payment_amount"
-    )
+    let leaf = attr.rsplit('.').next().unwrap_or(attr);
+    if has_iso_currency_suffix(leaf).is_some() {
+        return false;
+    }
+    is_monetary_stem(leaf)
 }
 
 fn is_monetary_attr(attr: &str) -> bool {
-    if is_unqualified_amount_attr(attr) {
-        return true;
+    let leaf = attr.rsplit('.').next().unwrap_or(attr);
+    if let Some(prefix) = has_iso_currency_suffix(leaf) {
+        return is_monetary_stem(prefix)
+            || matches!(
+                prefix,
+                "limit" | "max" | "min" | "value" | "transfer" | "refund" | "payment"
+            );
     }
-    if let Some(suffix) = attr.strip_prefix("amount_") {
-        let upper = suffix.to_ascii_uppercase();
-        return ISO_4217_CODES.contains(&upper.as_str());
-    }
-    false
+    is_monetary_stem(leaf)
 }
 
 /// Proof 1 (`POL-061`): Proves every `permit` in `team_cedar` is confined to `team`'s own
@@ -1310,7 +1920,7 @@ fn confirm_team_match_with_engine(
     clippy::too_many_arguments,
     reason = "floor monotonicity proof compares previous and candidate floors across schemas, signers, and corpus"
 )]
-fn prove_floor_monotonicity(
+pub(crate) fn prove_floor_monotonicity(
     trust_domain: &TrustDomain,
     prev_floor_cedar: &str,
     prev_schema: &PolicySchema,
@@ -1517,6 +2127,49 @@ fn prove_floor_monotonicity(
     Ok(())
 }
 
+/// Computes the deterministic sorted list of platform floor `RuleId`s in `prev_floor_cedar`
+/// that are either absent from or structurally weakened in `candidate_floor_cedar`, so a
+/// two-signer rollback bundle can explicitly list every loosened rule in `floor_exceptions`
+/// (`Grok-4`, `TG-AUD-016`, `NTG-SWARM-018`).
+pub(crate) fn compute_weakened_or_removed_floor_rules(
+    prev_floor_cedar: &str,
+    prev_schema: &PolicySchema,
+    candidate_floor_cedar: &str,
+    _candidate_schema: &PolicySchema,
+) -> Result<Vec<RuleId>, ProofError> {
+    let prev_set = PolicySet::from_str_with_depth_limit(prev_floor_cedar, MAX_POLICY_DEPTH)
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+    let cand_set = PolicySet::from_str_with_depth_limit(candidate_floor_cedar, MAX_POLICY_DEPTH)
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    let mut cand_rules: Vec<(&Policy, Value)> = Vec::new();
+    for cp in cand_set.policies() {
+        let json_ast = cp
+            .to_json()
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        cand_rules.push((cp, json_ast));
+    }
+
+    let mut exceptions = BTreeSet::new();
+    for pp in prev_set.policies() {
+        let raw_id = pp
+            .annotation("id")
+            .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
+        let rid = RuleId::parse(&qualify_id(&BundleOwner::Platform, raw_id))
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        let old_json = pp
+            .to_json()
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        let covered = cand_rules.iter().any(|(cand_policy, cand_json)| {
+            floor_rule_at_least_as_strong(cand_policy, cand_json, pp, &old_json, prev_schema)
+        });
+        if !covered {
+            exceptions.insert(rid);
+        }
+    }
+    Ok(exceptions.into_iter().collect())
+}
+
 fn filter_floor_cedar_excluding(
     floor_cedar: &str,
     exceptions: &BTreeSet<RuleId>,
@@ -1684,7 +2337,14 @@ fn action_subsumes(broad: &ActionConstraint, narrow: &ActionConstraint) -> bool 
         ActionConstraint::In(b_set) => match narrow {
             ActionConstraint::Eq(n_act) => b_set.contains(n_act),
             ActionConstraint::In(n_set) => n_set.iter().all(|a| b_set.contains(a)),
-            ActionConstraint::Any => b_set.len() >= 2,
+            ActionConstraint::Any => {
+                b_set
+                    .iter()
+                    .any(|a| AsRef::<str>::as_ref(a.id()) == "tools/call")
+                    && b_set
+                        .iter()
+                        .any(|a| AsRef::<str>::as_ref(a.id()) == "tools/list")
+            }
         },
     }
 }
@@ -1771,10 +2431,12 @@ fn expr_implies(given: &Value, req: &Value) -> bool {
     {
         return expr_implies(g_then, r_then);
     }
-    // Numeric comparison tightening: e.g., `x > 500` implies `x > 100`.
-    if let (Some((g_path, g_op, g_val)), Some((r_path, r_op, r_val))) =
-        (as_int_cmp(given), as_int_cmp(req))
-        && g_path == r_path
+    // Numeric & decimal comparison tightening: e.g., `x > 500` implies `x > 100`,
+    // and `x.greaterThan(decimal("1000.0000"))` implies `x.greaterThan(decimal("100.0000"))`.
+    if let (Some((g_path, g_op, g_val)), Some((r_path, r_op, r_val))) = (
+        as_int_cmp(given).or_else(|| as_decimal_cmp(given)),
+        as_int_cmp(req).or_else(|| as_decimal_cmp(req)),
+    ) && g_path == r_path
     {
         return match (g_op, r_op) {
             (">", ">") | (">=", ">=") | (">", ">=") => g_val >= r_val,
@@ -1812,6 +2474,34 @@ fn as_int_cmp(expr: &Value) -> Option<(Vec<String>, &str, i64)> {
         }
         _ => None,
     }
+}
+
+fn as_decimal_cmp(expr: &Value) -> Option<(Vec<String>, &'static str, i64)> {
+    let obj = expr.as_object().filter(|o| o.len() == 1)?;
+    let (op, body) = obj.iter().next()?;
+    let canon_op = match op.as_str() {
+        "greaterThan" => ">",
+        "greaterThanOrEqual" => ">=",
+        "lessThan" => "<",
+        "lessThanOrEqual" => "<=",
+        "==" => "==",
+        _ => return None,
+    };
+    let (left_node, right_node) = match body {
+        Value::Array(items) => (items.first()?, items.get(1)?),
+        Value::Object(map) => {
+            if canon_op == "==" {
+                (map.get("left")?, map.get("right")?)
+            } else {
+                (map.get("left")?, map.get("args")?.as_array()?.first()?)
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return None,
+    };
+    let path = attr_path(left_node)?;
+    let dec_str = extract_decimal_literal(right_node)?;
+    let val = parse_decimal_ten_thousandths(&dec_str)?;
+    Some((path, canon_op, val))
 }
 
 /// Checks if a policy's `when`/`unless` clauses contain a direct contradiction (`POL-136`).
@@ -2092,12 +2782,6 @@ fn parse_decimal_ten_thousandths(dec_str: &str) -> Option<i64> {
     if neg { mag.checked_neg() } else { Some(mag) }
 }
 
-fn extract_referenced_tool_names(json_ast: &Value) -> BTreeSet<String> {
-    let mut hints = LiteralHints::default();
-    collect_literal_hints(json_ast, &mut hints);
-    hints.tools
-}
-
 fn extract_scope_or_hint_tool(
     policy: &Policy,
     hints: &LiteralHints,
@@ -2171,7 +2855,11 @@ fn build_probe_decision_input(
         ActionClasses::from_recorded(Some(&classes_vec))
     };
 
-    let input_obj = synthesize_schema_conforming_input(schema, hints);
+    let input_obj = if action == PolicyAction::ToolsList {
+        Map::new()
+    } else {
+        synthesize_schema_conforming_input(schema, hints)
+    };
     let entry_backend = BackendName::parse("probe-backend")
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
     let tier_1 = TrustTier::new(1).map_err(|e| ProofError::UninspectablePolicy(e.to_owned()))?;
@@ -2242,6 +2930,7 @@ fn synthesize_schema_conforming_input(
                 "Bool" => Value::Bool(true),
                 "decimal" => json!({ "__extn": { "fn": "decimal", "arg": "1.0000" } }),
                 _ if cedar_ty.starts_with("Set<") => json!([]),
+                _ if cedar_ty.starts_with('{') => json!({}),
                 _ => continue,
             };
             map.insert(name, default_val);
@@ -2250,12 +2939,40 @@ fn synthesize_schema_conforming_input(
     map
 }
 
+fn split_top_level_commas(body: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut brace_depth: usize = 0;
+    let mut angle_depth: usize = 0;
+    let mut start: usize = 0;
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '{' => brace_depth = brace_depth.saturating_add(1),
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '<' => angle_depth = angle_depth.saturating_add(1),
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            ',' if brace_depth == 0 && angle_depth == 0 => {
+                parts.push(body.get(start..idx).unwrap_or(""));
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if start <= body.len() {
+        parts.push(body.get(start..).unwrap_or(""));
+    }
+    parts
+}
+
 fn parse_schema_input_fields(schema_text: &str) -> BTreeMap<String, (String, bool)> {
     let mut out = BTreeMap::new();
-    let Some(idx) = schema_text.find("input:") else {
+    let search_scope = schema_text
+        .find("type CallContext")
+        .and_then(|pos| schema_text.get(pos..))
+        .unwrap_or(schema_text);
+    let Some(idx) = search_scope.find("input:") else {
         return out;
     };
-    let after = schema_text.get(idx..).unwrap_or("");
+    let after = search_scope.get(idx..).unwrap_or("");
     let Some(open) = after.find('{') else {
         return out;
     };
@@ -2277,7 +2994,7 @@ fn parse_schema_input_fields(schema_text: &str) -> BTreeMap<String, (String, boo
     if body.is_empty() {
         return out;
     }
-    for part in body.split(',') {
+    for part in split_top_level_commas(body) {
         let trimmed = part.trim();
         let Some((raw_name, raw_ty)) = trimmed.split_once(':') else {
             continue;
@@ -2334,7 +3051,8 @@ fn synthesize_floor_probes(
                     probes.push(p);
                 }
             }
-            // Also probe with optional arguments omitted (empty `input` when all input fields are optional).
+            // Also probe with optional arguments omitted (empty `input` when all input fields are optional)
+            // and probe `Action::"tools/list"` (`AG-AUD-005`).
             let mut empty_hints = LiteralHints::default();
             empty_hints.backends.clone_from(&hints.backends);
             empty_hints.tools.clone_from(&hints.tools);
@@ -2342,6 +3060,15 @@ fn synthesize_floor_probes(
                 schema,
                 spiffe.clone(),
                 PolicyAction::ToolsCall,
+                probe_ns.clone(),
+                backend.clone(),
+                tool.clone(),
+                &empty_hints,
+            )?);
+            probes.push(build_probe_decision_input(
+                schema,
+                spiffe.clone(),
+                PolicyAction::ToolsList,
                 probe_ns.clone(),
                 backend,
                 tool,

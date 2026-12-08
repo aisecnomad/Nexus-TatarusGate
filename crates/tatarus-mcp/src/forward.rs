@@ -85,6 +85,7 @@ pub struct Upstream<'a> {
     revision: Revision,
     session: Option<&'a SessionId>,
     gateway: &'a Implementation,
+    external_destination: bool,
 }
 
 impl<'a> Upstream<'a> {
@@ -101,7 +102,23 @@ impl<'a> Upstream<'a> {
             revision,
             session,
             gateway,
+            external_destination: false,
         }
+    }
+
+    /// Marks the tool server as an external or third-party SaaS MCP server
+    /// (`OBS-126`, `remote_saas_mcp`). Outbound requests to external
+    /// destinations strip W3C `baggage` from `_meta`.
+    #[must_use]
+    pub const fn with_external_destination(mut self) -> Self {
+        self.external_destination = true;
+        self
+    }
+
+    /// Whether this upstream crosses the cluster trust boundary (`OBS-126`).
+    #[must_use]
+    pub const fn is_external_destination(&self) -> bool {
+        self.external_destination
     }
 
     fn check(&self, revision: Revision) -> Result<(), ForwardError> {
@@ -204,6 +221,7 @@ fn modern_meta(
     revision: Revision,
     gateway: &Implementation,
     trace: Option<&crate::meta::TraceContext>,
+    include_baggage: bool,
 ) -> Object {
     let mut meta = object([
         (KEY_PROTOCOL_VERSION, text(revision.as_str())),
@@ -211,7 +229,7 @@ fn modern_meta(
         (KEY_CLIENT_INFO, gateway.to_value()),
     ]);
     if let Some(trace) = trace {
-        trace.write_into(&mut meta);
+        trace.write_into(&mut meta, include_baggage);
     }
     meta
 }
@@ -306,7 +324,12 @@ pub fn forward_tools_list(
         put(
             &mut params,
             "_meta",
-            Value::Object(modern_meta(request.revision(), upstream.gateway, trace)),
+            Value::Object(modern_meta(
+                request.revision(),
+                upstream.gateway,
+                trace,
+                !upstream.external_destination,
+            )),
         );
         add_modern_headers(&mut headers, Method::ToolsList, None)?;
     }
@@ -338,7 +361,12 @@ pub fn forward_tools_call(
         put(
             &mut params,
             "_meta",
-            Value::Object(modern_meta(call.revision(), upstream.gateway, trace)),
+            Value::Object(modern_meta(
+                call.revision(),
+                upstream.gateway,
+                trace,
+                !upstream.external_destination,
+            )),
         );
         add_modern_headers(&mut headers, Method::ToolsCall, Some(call.name().as_str()))?;
         for (name, value) in &verified.mirrored {
@@ -349,4 +377,85 @@ pub fn forward_tools_call(
         headers,
         &request_message(call.id(), Method::ToolsCall, params),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use http::{HeaderMap, HeaderValue};
+    use tatarus_canon::{Limits, parse};
+
+    use super::*;
+    use crate::header::HeaderBindings;
+    use crate::request::{Request, classify};
+
+    #[test]
+    fn external_upstream_strips_w3c_baggage_from_outbound_meta() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            PROTOCOL_VERSION_HEADER,
+            HeaderValue::from_static("2026-07-28"),
+        );
+        headers.insert(METHOD_HEADER, HeaderValue::from_static("tools/call"));
+        headers.insert(NAME_HEADER, HeaderValue::from_static("lookup"));
+        let body = br#"{
+            "jsonrpc":"2.0",
+            "id":1,
+            "method":"tools/call",
+            "params":{
+                "name":"lookup",
+                "arguments":{},
+                "_meta":{
+                    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities":{},
+                    "traceparent":"00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01",
+                    "tracestate":"vendor=ok",
+                    "baggage":"tenant=finance,clearance=high"
+                }
+            }
+        }"#;
+        let classified = classify(&headers, body).expect("valid modern tools/call");
+        let Request::ToolsCall(call) = classified.request() else {
+            return;
+        };
+        let schema = parse(br#"{"type":"object"}"#, &Limits::DEFAULT).expect("schema");
+        let bindings = HeaderBindings::from_input_schema(&schema).expect("bindings");
+        let verified = call
+            .clone()
+            .verify_headers(&headers, &bindings)
+            .expect("verified");
+        let gw = Implementation::new("tatarus-gate", "0.1.0").expect("gw");
+
+        // Internal upstream retains validated baggage.
+        let internal = Upstream::new(Revision::V2026_07_28, None, &gw);
+        assert!(!internal.is_external_destination());
+        let fwd_in = forward_tools_call(&verified, &internal).expect("forward internal");
+        let parsed_in = parse(fwd_in.body(), &Limits::DEFAULT).expect("json");
+        assert_eq!(
+            parsed_in
+                .get("params")
+                .and_then(|p| p.get("_meta"))
+                .and_then(|m| m.get("baggage"))
+                .and_then(Value::as_str),
+            Some("tenant=finance,clearance=high")
+        );
+
+        // External / third-party SaaS upstream strips W3C baggage while keeping traceparent/tracestate.
+        let external = Upstream::new(Revision::V2026_07_28, None, &gw).with_external_destination();
+        assert!(external.is_external_destination());
+        let fwd_ext = forward_tools_call(&verified, &external).expect("forward external");
+        let parsed_ext = parse(fwd_ext.body(), &Limits::DEFAULT).expect("json");
+        let ext_meta = parsed_ext
+            .get("params")
+            .and_then(|p| p.get("_meta"))
+            .expect("_meta");
+        assert!(ext_meta.get("baggage").is_none());
+        assert_eq!(
+            ext_meta.get("traceparent").and_then(Value::as_str),
+            Some("00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01")
+        );
+        assert_eq!(
+            ext_meta.get("tracestate").and_then(Value::as_str),
+            Some("vendor=ok")
+        );
+    }
 }

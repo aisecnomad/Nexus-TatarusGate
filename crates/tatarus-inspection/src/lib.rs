@@ -111,13 +111,15 @@ pub use fast_path::{
 pub use normalize::{
     DEFAULT_MAX_WINDOWS, DEFAULT_OVERLAP_BYTES, DEFAULT_WINDOW_BYTES, MAX_NORMALIZE_BYTES,
     NormalizationSignals, NormalizeError, NormalizedText, TextWindow, WindowConfig,
-    normalize_for_screening, normalize_identifier, normalize_path, normalize_url, sliding_windows,
+    has_stealth_chars, normalize_for_screening, normalize_identifier, normalize_path,
+    normalize_url, sliding_windows,
 };
 pub use router::{
     AuditVerdict, AuditorPreparation, AuditorResponse, AuditorView, AuditorViewInput,
     ContentClassifierVerdict, ContentModality, DEFAULT_HOLD_DEADLINE, DEFAULT_INLINE_DEADLINE,
-    DeepPathMode, DeepPathOutcome, EscalationTrigger, GoalTurn, MAX_AUDITOR_REASON_BYTES,
-    ModalityDecision, PendingAuditTicket, PendingTicketState, ReadSourceSummary, RetryPolicyCheck,
+    DEFAULT_MAX_PENDING_TICKETS, DEFAULT_PENDING_TICKET_TTL, DeepPathMode, DeepPathOutcome,
+    EscalationTrigger, GoalTurn, MAX_AUDITOR_REASON_BYTES, ModalityDecision, PendingAuditTicket,
+    PendingAuditTicketStore, PendingTicketState, ReadSourceSummary, RetryPolicyCheck,
     RouteInspectionConfig, RouterError, RouterMode, RoutingDecision, RoutingInput,
     TicketRedemption, apply_audit_verdict, apply_content_classifier_verdict,
     evaluate_modality_policy, handle_deep_path_outage, handle_inline_timeout_or_shed,

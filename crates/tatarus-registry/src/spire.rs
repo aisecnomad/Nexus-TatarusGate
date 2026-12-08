@@ -12,6 +12,9 @@ use tatarus_core::{BackendName, Sha256Digest, SpiffeId};
 
 use crate::error::EntryKind;
 
+/// SPIRE selector prefix binding a workload registration to its Kubernetes ServiceAccount (`TG-AUD-069`).
+pub const SERVICE_ACCOUNT_SELECTOR_PREFIX: &str = "k8s:sa:";
+
 /// SPIRE selector prefix binding a workload registration to its OCI image digest (`SUP-047`).
 pub const IMAGE_DIGEST_SELECTOR_PREFIX: &str = "k8s:pod-image-digest:";
 
@@ -27,35 +30,45 @@ pub struct SpireRegistration {
     pub spiffe_id: SpiffeId,
     /// Pinned OCI image SHA-256 digest (`SUP-047`).
     pub image_digest: Sha256Digest,
-    /// SPIRE workload attestation selectors, guaranteed to contain the image
-    /// digest selector (`k8s:pod-image-digest:sha256:<hex>`).
+    /// SPIRE workload attestation selectors, guaranteed to contain `k8s:ns:<ns>`,
+    /// `k8s:sa:<sa>`, and `k8s:pod-image-digest:sha256:<hex>`.
     pub selectors: Vec<String>,
 }
 
 impl SpireRegistration {
     /// Builds a SPIRE registration for a workload entry with an approved image digest.
-    #[must_use]
+    ///
+    /// Fails closed if `spiffe_id` does not have the canonical Kubernetes
+    /// `/ns/<namespace>/sa/<service-account>` path shape, preventing cross-ServiceAccount
+    /// SVID impersonation by pods sharing a base image in the same namespace (`TG-AUD-069`).
     pub(crate) fn for_workload(
         entry_kind: EntryKind,
         entry_name: BackendName,
         spiffe_id: SpiffeId,
         image_digest: Sha256Digest,
-    ) -> Self {
-        let mut selectors = Vec::with_capacity(2);
-        if let Some(ns) = spiffe_id.namespace() {
-            selectors.push(format!("k8s:ns:{}", ns.as_str()));
-        }
-        selectors.push(format!(
-            "{IMAGE_DIGEST_SELECTOR_PREFIX}{}",
-            image_digest.to_prefixed()
-        ));
-        Self {
+    ) -> Result<Self, SpireRegistrationError> {
+        let (Some(ns), Some(sa)) = (spiffe_id.namespace(), spiffe_id.service_account()) else {
+            return Err(SpireRegistrationError::InvalidWorkloadSpiffePath {
+                kind: entry_kind,
+                name: entry_name.as_str().to_owned(),
+                spiffe_id: spiffe_id.as_str().to_owned(),
+            });
+        };
+        let selectors = vec![
+            format!("k8s:ns:{}", ns.as_str()),
+            format!("{SERVICE_ACCOUNT_SELECTOR_PREFIX}{sa}"),
+            format!(
+                "{IMAGE_DIGEST_SELECTOR_PREFIX}{}",
+                image_digest.to_prefixed()
+            ),
+        ];
+        Ok(Self {
             entry_kind,
             entry_name,
             spiffe_id,
             image_digest,
             selectors,
-        }
+        })
     }
 
     /// Returns the exact image-digest selector string for this registration.
@@ -79,6 +92,16 @@ pub enum SpireRegistrationError {
         /// Workload entry name.
         name: String,
     },
+    /// The workload entry's SPIFFE ID does not carry `/ns/<ns>/sa/<sa>` (`TG-AUD-069`).
+    #[error("{kind} {name} SPIFFE ID {spiffe_id} lacks /ns/<namespace>/sa/<service-account>")]
+    InvalidWorkloadSpiffePath {
+        /// Workload entry kind.
+        kind: EntryKind,
+        /// Workload entry name.
+        name: String,
+        /// Rejected SPIFFE ID.
+        spiffe_id: String,
+    },
     /// No workload-track entry exists for the requested SPIFFE ID (including
     /// `remote_saas_mcp` servers, which never have SPIFFE identities).
     #[error("no workload entry registered for SPIFFE ID {spiffe_id}")]
@@ -86,8 +109,9 @@ pub enum SpireRegistrationError {
         /// Requested SPIFFE ID.
         spiffe_id: String,
     },
-    /// The entry's review date has elapsed so new deployments and upgrades are
-    /// blocked or the entry is quarantined (`MED-023`, `MED-026`, `MED-027`).
+    /// The entry's review date has elapsed (or no review schedule is recorded)
+    /// so new deployments and upgrades are blocked or the entry is quarantined
+    /// (`MED-023`, `MED-026`, `MED-027`).
     #[error("{kind} {name} review has lapsed; deployments and upgrades are blocked")]
     DeploymentBlockedByReview {
         /// Workload entry kind.

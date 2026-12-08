@@ -247,9 +247,13 @@ pub const fn tool_hook_session_context(mode: SpotlightingMode) -> &'static str {
     system_prompt_instruction(mode)
 }
 
-/// Strips every marker-shaped sequence (`«TG:...»`, `<<TG:...>>`, `^TG:...^`)
-/// iteratively until a fixed point is reached, preventing nested or split
-/// marker-forgery attacks (`INS-107`).
+/// Maximum stealth characters skipped inside a single marker delimiter token.
+const MAX_MARKER_STEALTH_GAP: usize = 64;
+
+/// Strips every marker-shaped sequence (`«TG:...»`, `<<TG:...>>`, `^TG:...^`),
+/// including stealth-padded, fullwidth, confusable, and case-varied variants,
+/// iteratively until a fixed point is reached, followed by an unconditional
+/// linear sweep destroying any surviving `TG:` sentinel (`INS-107`, `Grok-7`).
 ///
 /// Returns `(cleaned_text, total_sequences_stripped)`.
 #[must_use]
@@ -259,86 +263,172 @@ pub fn strip_marker_shapes(input: &str) -> (String, usize) {
 
     for _ in 0..MAX_STRIP_PASSES {
         let (next, stripped_this_pass) = strip_marker_shapes_once(&current);
+        current = next;
         if stripped_this_pass == 0 {
-            return (next, total_stripped);
+            break;
         }
         total_stripped = total_stripped.saturating_add(stripped_this_pass);
-        current = next;
     }
 
-    // Defensive final sweep: if an adversarial payload nested more than
-    // MAX_STRIP_PASSES deep, strip bare sentinel prefixes so no marker can
-    // survive.
-    if current.contains("TG:") {
-        let extra = current.matches("TG:").count();
-        // A space prevents the surviving fragments from forming another sentinel.
-        current = current.replace("TG:", " ");
-        total_stripped = total_stripped.saturating_add(extra);
-    }
+    // Mandatory post-loop sentinel sweep: neutralises any surviving `TG:`
+    // sequence (including case-folded, confusable, or arbitrarily stealth-split
+    // `T\u{200B}G:` variants) regardless of how many passes ran above.
+    let (swept, extra) = sweep_bare_sentinels(&current);
+    current = swept;
+    total_stripped = total_stripped.saturating_add(extra);
 
     (current, total_stripped)
 }
 
-fn strip_marker_shapes_once(input: &str) -> (String, usize) {
-    const GUILLEMET_OPEN: &str = "«TG:";
-    const ASCII_ANGLE_OPEN: &str = "<<TG:";
-    const CARET_OPEN: &str = "^TG:";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerKind {
+    Guillemet,
+    AsciiAngle,
+    Caret,
+}
 
+fn is_ignorable_in_marker(ch: char) -> bool {
+    crate::normalize::is_unicode_tag(ch)
+        || crate::normalize::is_bidi_control(ch)
+        || crate::normalize::is_invisible_format(ch)
+        || (ch.is_control() && !ch.is_ascii_whitespace())
+}
+
+fn fold_marker_char(ch: char) -> char {
+    match ch {
+        '\u{2039}' | '\u{300A}' => '«',
+        '\u{203A}' | '\u{300B}' => '»',
+        _ => crate::normalize::fold_confusable(ch)
+            .unwrap_or(ch)
+            .to_ascii_uppercase(),
+    }
+}
+
+/// Consumes `expected` from `s` after skipping up to `MAX_MARKER_STEALTH_GAP`
+/// ignorable stealth characters, returning the remaining slice and byte length
+/// consumed.
+fn consume_folded_char(
+    s: &str,
+    expected: char,
+    allow_leading_stealth: bool,
+) -> Option<(&str, usize)> {
+    let mut consumed = 0usize;
+    let mut skipped = 0usize;
+    for ch in s.chars() {
+        let len = ch.len_utf8();
+        if is_ignorable_in_marker(ch) {
+            if !allow_leading_stealth || skipped >= MAX_MARKER_STEALTH_GAP {
+                return None;
+            }
+            skipped = skipped.saturating_add(1);
+            consumed = consumed.saturating_add(len);
+            continue;
+        }
+        if fold_marker_char(ch) == expected {
+            consumed = consumed.saturating_add(len);
+            return Some((s.get(consumed..).unwrap_or(""), consumed));
+        }
+        return None;
+    }
+    None
+}
+
+fn match_opener(s: &str) -> Option<(MarkerKind, usize)> {
+    let first = s.chars().next()?;
+    let first_folded = fold_marker_char(first);
+    let (kind, after_delim, mut total) = match first_folded {
+        '«' => {
+            let n = first.len_utf8();
+            (MarkerKind::Guillemet, s.get(n..).unwrap_or(""), n)
+        }
+        '<' => {
+            let n1 = first.len_utf8();
+            let rest1 = s.get(n1..).unwrap_or("");
+            let (rest2, n2) = consume_folded_char(rest1, '<', true)?;
+            (MarkerKind::AsciiAngle, rest2, n1.saturating_add(n2))
+        }
+        '^' => {
+            let n = first.len_utf8();
+            (MarkerKind::Caret, s.get(n..).unwrap_or(""), n)
+        }
+        _ => return None,
+    };
+
+    let (after_t, nt) = consume_folded_char(after_delim, 'T', true)?;
+    total = total.saturating_add(nt);
+    let (after_g, ng) = consume_folded_char(after_t, 'G', true)?;
+    total = total.saturating_add(ng);
+    let (_, nc) = consume_folded_char(after_g, ':', true)?;
+    total = total.saturating_add(nc);
+    Some((kind, total))
+}
+
+fn match_closer(s: &str, kind: MarkerKind) -> Option<usize> {
+    let first = s.chars().next()?;
+    let first_folded = fold_marker_char(first);
+    match kind {
+        MarkerKind::Guillemet if first_folded == '»' => Some(first.len_utf8()),
+        MarkerKind::Caret if first_folded == '^' => Some(first.len_utf8()),
+        MarkerKind::AsciiAngle if first_folded == '>' => {
+            let n1 = first.len_utf8();
+            let rest1 = s.get(n1..).unwrap_or("");
+            let (_, n2) = consume_folded_char(rest1, '>', true)?;
+            Some(n1.saturating_add(n2))
+        }
+        MarkerKind::Guillemet | MarkerKind::AsciiAngle | MarkerKind::Caret => None,
+    }
+}
+
+fn strip_marker_shapes_once(input: &str) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
-    let mut guillemet_stack: Vec<usize> = Vec::new();
-    let mut ascii_angle_stack: Vec<usize> = Vec::new();
-    let mut caret_stack: Vec<usize> = Vec::new();
+    let mut guillemet_stack: Vec<(usize, usize)> = Vec::new();
+    let mut ascii_angle_stack: Vec<(usize, usize)> = Vec::new();
+    let mut caret_stack: Vec<(usize, usize)> = Vec::new();
     let mut rest = input;
     let mut count = 0usize;
 
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix(GUILLEMET_OPEN) {
-            guillemet_stack.push(out.len());
-            out.push_str(GUILLEMET_OPEN);
-            rest = after;
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix(ASCII_ANGLE_OPEN) {
-            ascii_angle_stack.push(out.len());
-            out.push_str(ASCII_ANGLE_OPEN);
-            rest = after;
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix(CARET_OPEN) {
-            caret_stack.push(out.len());
-            out.push_str(CARET_OPEN);
-            rest = after;
+        if let Some((kind, len)) = match_opener(rest) {
+            let matched = rest.get(..len).unwrap_or("");
+            let open_pos = out.len();
+            match kind {
+                MarkerKind::Guillemet => guillemet_stack.push((open_pos, matched.len())),
+                MarkerKind::AsciiAngle => ascii_angle_stack.push((open_pos, matched.len())),
+                MarkerKind::Caret => caret_stack.push((open_pos, matched.len())),
+            }
+            out.push_str(matched);
+            rest = rest.get(len..).unwrap_or("");
             continue;
         }
 
-        if let Some(after) = rest.strip_prefix('»')
-            && let Some(open_pos) = guillemet_stack.pop()
+        if let Some(close_len) = match_closer(rest, MarkerKind::Guillemet)
+            && let Some((open_pos, _)) = guillemet_stack.pop()
         {
             out.truncate(open_pos);
             drop_frames_at_or_after(&mut ascii_angle_stack, open_pos);
             drop_frames_at_or_after(&mut caret_stack, open_pos);
             count = count.saturating_add(1);
-            rest = after;
+            rest = rest.get(close_len..).unwrap_or("");
             continue;
         }
-        if let Some(after) = rest.strip_prefix(">>")
-            && let Some(open_pos) = ascii_angle_stack.pop()
+        if let Some(close_len) = match_closer(rest, MarkerKind::AsciiAngle)
+            && let Some((open_pos, _)) = ascii_angle_stack.pop()
         {
             out.truncate(open_pos);
             drop_frames_at_or_after(&mut guillemet_stack, open_pos);
             drop_frames_at_or_after(&mut caret_stack, open_pos);
             count = count.saturating_add(1);
-            rest = after;
+            rest = rest.get(close_len..).unwrap_or("");
             continue;
         }
-        if let Some(after) = rest.strip_prefix('^')
-            && let Some(open_pos) = caret_stack.pop()
+        if let Some(close_len) = match_closer(rest, MarkerKind::Caret)
+            && let Some((open_pos, _)) = caret_stack.pop()
         {
             out.truncate(open_pos);
             drop_frames_at_or_after(&mut guillemet_stack, open_pos);
             drop_frames_at_or_after(&mut ascii_angle_stack, open_pos);
             count = count.saturating_add(1);
-            rest = after;
+            rest = rest.get(close_len..).unwrap_or("");
             continue;
         }
 
@@ -358,14 +448,9 @@ fn strip_marker_shapes_once(input: &str) -> (String, usize) {
         let mut rebuilt = String::with_capacity(out.len());
         let mut cursor = 0usize;
 
-        while let Some((open_pos, opener_len)) = pop_earliest_opener(
-            &mut g_slice,
-            GUILLEMET_OPEN.len(),
-            &mut a_slice,
-            ASCII_ANGLE_OPEN.len(),
-            &mut c_slice,
-            CARET_OPEN.len(),
-        ) {
+        while let Some((open_pos, opener_len)) =
+            pop_earliest_opener(&mut g_slice, &mut a_slice, &mut c_slice)
+        {
             if let Some(prefix) = out.get(cursor..open_pos) {
                 rebuilt.push_str(prefix);
             }
@@ -381,35 +466,98 @@ fn strip_marker_shapes_once(input: &str) -> (String, usize) {
     (out, count)
 }
 
-fn drop_frames_at_or_after(stack: &mut Vec<usize>, pos: usize) {
-    while stack.last().is_some_and(|&open_pos| open_pos >= pos) {
+/// Single-pass O(N) sweep that neutralises any surviving `[Tt][Gg]:` sentinel
+/// (including confusable lookalikes and arbitrary runs of stealth characters
+/// interleaved between `T`, `G`, and `:`) by replacing each matched span with
+/// `" "`. Because `' '` is not an ignorable stealth character, no adjacent
+/// fragments can re-combine across the inserted space, preserving idempotency.
+fn sweep_bare_sentinels(input: &str) -> (String, usize) {
+    #[derive(Clone, Copy)]
+    enum State {
+        Idle,
+        SawT { start: usize },
+        SawTG { start: usize },
+    }
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut state = State::Idle;
+
+    for (idx, ch) in input.char_indices() {
+        if is_ignorable_in_marker(ch) {
+            continue;
+        }
+        let folded = fold_marker_char(ch);
+        state = match (state, folded) {
+            (_, 'T') => State::SawT { start: idx },
+            (State::SawT { start }, 'G') => State::SawTG { start },
+            (State::SawTG { start }, ':') => {
+                spans.push((start, idx.saturating_add(ch.len_utf8())));
+                State::Idle
+            }
+            _ => State::Idle,
+        };
+    }
+
+    if spans.is_empty() {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for &(start, end) in &spans {
+        if let Some(prefix) = input.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        out.push(' ');
+        cursor = end;
+    }
+    if let Some(tail) = input.get(cursor..) {
+        out.push_str(tail);
+    }
+    (out, spans.len())
+}
+
+fn drop_frames_at_or_after(stack: &mut Vec<(usize, usize)>, pos: usize) {
+    while stack.last().is_some_and(|&(open_pos, _)| open_pos >= pos) {
         let _ = stack.pop();
     }
 }
 
 fn pop_earliest_opener(
-    g: &mut &[usize],
-    g_len: usize,
-    a: &mut &[usize],
-    a_len: usize,
-    c: &mut &[usize],
-    c_len: usize,
+    g: &mut &[(usize, usize)],
+    a: &mut &[(usize, usize)],
+    c: &mut &[(usize, usize)],
 ) -> Option<(usize, usize)> {
     let g_head = g.first().copied();
     let a_head = a.first().copied();
     let c_head = c.first().copied();
 
-    let min_pos = [g_head, a_head, c_head].into_iter().flatten().min()?;
-    if g_head == Some(min_pos) {
+    let min_pos = [
+        g_head.map(|(p, _)| p),
+        a_head.map(|(p, _)| p),
+        c_head.map(|(p, _)| p),
+    ]
+    .into_iter()
+    .flatten()
+    .min()?;
+
+    if let Some((p, len)) = g_head
+        && p == min_pos
+    {
         *g = g.get(1..).unwrap_or(&[]);
-        return Some((min_pos, g_len));
+        return Some((p, len));
     }
-    if a_head == Some(min_pos) {
+    if let Some((p, len)) = a_head
+        && p == min_pos
+    {
         *a = a.get(1..).unwrap_or(&[]);
-        return Some((min_pos, a_len));
+        return Some((p, len));
     }
-    *c = c.get(1..).unwrap_or(&[]);
-    Some((min_pos, c_len))
+    if let Some((p, len)) = c_head {
+        *c = c.get(1..).unwrap_or(&[]);
+        return Some((p, len));
+    }
+    None
 }
 
 /// Counts marker-shaped sequences inside an already-marked block's inner body,

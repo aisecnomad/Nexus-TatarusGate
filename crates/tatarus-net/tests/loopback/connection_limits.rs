@@ -803,4 +803,59 @@ fn the_defaults_bound_what_one_peer_can_hold() {
     assert!(limits.first_request_timeout < limits.idle_timeout);
     // Workload certificates last an hour in the specification.
     assert!(limits.max_connection_age <= Duration::from_secs(60 * 60));
+    assert_eq!(limits.handshake_budget(), 256);
+}
+
+#[tokio::test]
+async fn stalled_handshakes_are_bounded_below_max_connections_and_do_not_starve_established_peers()
+{
+    let limits = ServerLimits {
+        max_connections: 12,
+        max_connections_per_peer: 8,
+        tls_handshake_timeout: Duration::from_millis(250),
+        ..ServerLimits::default()
+    };
+    assert_eq!(limits.handshake_budget(), 3);
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+    let agent = bench.client("agent");
+
+    // 1. Authenticated mTLS connections release their pre-handshake permits immediately, so 5
+    //    authenticated sessions (> handshake_budget = 3) are all established concurrently!
+    let mut active_h2 = H2::connect(addr, &agent).await;
+    assert_eq!(active_h2.get("/initial").await.unwrap().status(), 200);
+    let mut established = Vec::new();
+    for _ in 0..4 {
+        established.push(held_http1(addr, &agent).await);
+    }
+    assert_eq!(bench.server.calls(), 5);
+
+    // 2. Flood with 10 unauthenticated stalled TCP sockets (sending zero TLS bytes).
+    //    Only `handshake_budget = 3` are admitted to wait on TLS; sockets 4..=10 are closed
+    //    immediately before spawning tasks or consuming the remaining `max_connections` slots!
+    let mut stalled = Vec::new();
+    let mut immediately_closed = 0_usize;
+    for _ in 0..10 {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let mut probe = [0_u8; 1];
+        match tokio::time::timeout(Duration::from_millis(30), tcp.read(&mut probe)).await {
+            Ok(Ok(0) | Err(_)) => immediately_closed += 1,
+            Ok(Ok(_)) | Err(_) => stalled.push(tcp),
+        }
+    }
+    assert!(
+        immediately_closed >= 6,
+        "expected excess pre-handshake sockets beyond handshake_budget=3 to close immediately, closed={immediately_closed}"
+    );
+
+    // 3. Existing authenticated sessions remain 100% responsive during the pre-handshake flood,
+    //    and once the 250ms handshake timeout clears the 3 stalled sockets, new mTLS handshakes succeed!
+    assert_eq!(active_h2.get("/still-alive").await.unwrap().status(), 200);
+    assert_eq!(bench.server.calls(), 6);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let fresh = held_http1(addr, &bench.client("other-agent")).await;
+    assert_eq!(bench.server.calls(), 7);
+    drop((active_h2, established, stalled, fresh));
+    bench.server.stop().await;
 }

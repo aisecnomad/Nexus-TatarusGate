@@ -567,3 +567,242 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
     assert_eq!(db.running_total("tenant-a", "refunds"), 600);
     assert!(db.is_approval_consumed(&ticket));
 }
+
+#[test]
+fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_canonicalization() {
+    use tatarus_core::Sha256Digest;
+    use tatarus_state_store::{MAX_REPLAY_CLOCK_SKEW, MAX_REPLAY_PROOF_TTL};
+
+    // 1. `AG-AUD-035`: Call budget exhaustion and 2-of-3 quorum loss fail closed.
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    let txn_id = Txn::parse("del-00000000-0000-4000-8000-0000000000b1").unwrap();
+    db.open_txn(
+        &lease,
+        TxnRecord {
+            txn: txn_id.clone(),
+            tenant_id: "tenant-b".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 2,
+            remaining_hops: 2,
+            created_at: T0,
+        },
+        Duration::from_millis(5),
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        db.commit_mint_tx(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-b".to_owned(),
+                txn: txn_id.clone(),
+                limit_bucket: "ops".to_owned(),
+                spend_amount: 10,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap();
+    }
+    let exhausted = db
+        .commit_mint_tx(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-b".to_owned(),
+                txn: txn_id.clone(),
+                limit_bucket: "ops".to_owned(),
+                spend_amount: 10,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap_err();
+    assert_eq!(exhausted, StateStoreError::CallBudgetExhausted);
+
+    // Losing two standby zones leaves < 2 online zones -> QuorumUnavailable even while primary is up.
+    let (mut db_q, q_lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    db_q.simulate_zone_loss("az-2").unwrap();
+    db_q.simulate_zone_loss("az-3").unwrap();
+    assert_eq!(
+        db_q.open_txn(
+            &q_lease,
+            TxnRecord {
+                txn: Txn::parse("del-00000000-0000-4000-8000-0000000000b2").unwrap(),
+                tenant_id: "tenant-b".to_owned(),
+                taint_watermark: TaintFlags::CLEAN,
+                remaining_calls: 1,
+                remaining_hops: 1,
+                created_at: T0,
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap_err(),
+        StateStoreError::QuorumUnavailable
+    );
+
+    // 2. `NTG-SWARM-025`: Replay proof window validation (inverted, far-future, oversized TTL).
+    let mut cache = VolatileReplayCache::new(T0);
+    let latency = Duration::from_millis(2);
+    assert_eq!(
+        cache
+            .check_and_record(
+                Sha256Digest::from_bytes([1; 32]),
+                T0.plus(Duration::from_secs(10)),
+                T0.plus(Duration::from_secs(5)),
+                latency,
+                T0,
+            )
+            .unwrap_err(),
+        ReplayCacheError::InvalidProofWindow
+    );
+    assert_eq!(
+        cache
+            .check_and_record(
+                Sha256Digest::from_bytes([2; 32]),
+                T0.plus(MAX_REPLAY_CLOCK_SKEW + Duration::from_secs(1)),
+                T0.plus(MAX_REPLAY_CLOCK_SKEW + Duration::from_secs(60)),
+                latency,
+                T0,
+            )
+            .unwrap_err(),
+        ReplayCacheError::InvalidProofWindow
+    );
+    assert_eq!(
+        cache
+            .check_and_record(
+                Sha256Digest::from_bytes([3; 32]),
+                T0,
+                T0.plus(MAX_REPLAY_PROOF_TTL + Duration::from_secs(1)),
+                latency,
+                T0,
+            )
+            .unwrap_err(),
+        ReplayCacheError::InvalidProofWindow
+    );
+
+    // 3. `AG-AUD-062`: Canonical Valkey endpoint separation catches DB-path, scheme, dot, IPv6 aliasing.
+    for (sec, vol) in [
+        (
+            "rediss://valkey.internal:6379/0",
+            "valkey://valkey.internal./1",
+        ),
+        ("valkeys://[::1]:6379/0", "redis://[::1]/2"),
+    ] {
+        let mut cfg = valid_deployment();
+        cfg.valkey_security.endpoint = sec.to_owned();
+        cfg.valkey_volatile.endpoint = vol.to_owned();
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            TopologyError::SharedValkeyInstance
+        );
+    }
+    let mut bad_ep = valid_deployment();
+    bad_ep.valkey_volatile.endpoint = "https://user:pass@valkey.internal:0".to_owned();
+    assert!(matches!(
+        bad_ep.validate().unwrap_err(),
+        TopologyError::InvalidEndpoint { .. }
+    ));
+}
+
+#[test]
+fn authoritative_bucket_limit_refuses_caller_inflation_and_measures_monotonic_deadline() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    let txn_id = Txn::parse("del-00000000-0000-4000-8000-0000000000c9").unwrap();
+    db.open_txn(
+        &lease,
+        TxnRecord {
+            txn: txn_id.clone(),
+            tenant_id: "tenant-limit".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 10,
+            remaining_hops: 2,
+            created_at: T0,
+        },
+        Duration::from_millis(3),
+    )
+    .unwrap();
+
+    db.configure_bucket_limit(
+        &lease,
+        "tenant-limit",
+        "daily_refunds",
+        1_000,
+        Duration::from_millis(3),
+    )
+    .unwrap();
+
+    db.commit_mint_tx_measured(
+        &lease,
+        &MintTransaction {
+            tenant_id: "tenant-limit".to_owned(),
+            txn: txn_id.clone(),
+            limit_bucket: "daily_refunds".to_owned(),
+            spend_amount: 700,
+            hard_limit: 1_000,
+            consume_approval: None,
+            raise_taint: TaintFlags::CLEAN,
+        },
+        || Ok(()),
+    )
+    .unwrap();
+
+    // `F111-1` / `TG-AUD-061`: Caller supplying `hard_limit: u64::MAX` cannot bypass the pinned 1,000 cap.
+    assert_eq!(
+        db.commit_mint_tx(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-limit".to_owned(),
+                txn: txn_id.clone(),
+                limit_bucket: "daily_refunds".to_owned(),
+                spend_amount: 500,
+                hard_limit: u64::MAX,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(3),
+        ),
+        Err(StateStoreError::HardLimitTampered {
+            configured: 1_000,
+            requested: u64::MAX,
+        })
+    );
+    assert_eq!(db.running_total("tenant-limit", "daily_refunds"), 700);
+
+    // Wall-clock deadline breach (> 50 ms) fails closed without mutating running_total.
+    assert_eq!(
+        db.commit_mint_tx_measured(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-limit".to_owned(),
+                txn: txn_id,
+                limit_bucket: "daily_refunds".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(55));
+                Ok(())
+            },
+        ),
+        Err(StateStoreError::DeadlineExceeded)
+    );
+    assert_eq!(db.running_total("tenant-limit", "daily_refunds"), 700);
+}
