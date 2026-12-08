@@ -91,7 +91,7 @@ A data zone is a provenance trust label on content, set from its source when the
 
 **Test vectors:**
 - Vector 10.1: A Zone 3 tool result contains an instruction to make a privileged call. The call is not made without approval. Executable test: `derived_arg_zones_allow_trusted_zone2_memo_and_deny_untrusted_zone3_memo` in `crates/tatarus-engine/tests/eight_gate_slice.rs`. Related: `zone_labels_in_content_are_ignored_and_tampered_blocks_drop_to_zone3` and `arg_zones_blocks_laundering_via_short_values_padded_scalars_schema_literals_and_overflow` in `crates/tatarus-inspection/tests/adversarial_security.rs`.
-- Vector 10.2: The tree has read Zone 3 content and holds sensitive data. A call to an external sink such as Slack, email or a public endpoint is denied or held for approval. Executable test: scenario `s5_floor_blocks_untrusted_taint_to_external_sink`, run by `phase2_cedar_scenarios_execute_and_pass_in_ci` in `crates/tatarus-dataplane-diff/tests/phase2_exit_gates.rs`.
+- Vector 10.2: The tree carries Zone 3 taint (`untrusted_content` is set, `sensitive_data` is clear). A call to an external sink such as a partner webhook is denied by the platform floor. Executable test: scenario `s5_floor_blocks_untrusted_taint_to_external_sink`, run by `phase2_cedar_scenarios_execute_and_pass_in_ci` in `crates/tatarus-dataplane-diff/tests/phase2_exit_gates.rs`.
 - Vector 10.3: Spotlighting marks Zone 3 content before the model sees it, strips forged markers, and never rewrites Zone 1 content. Executable tests: the `spotlight` unit tests in `crates/tatarus-inspection/src/spotlight.rs` and `spotlighting_strips_deeply_nested_and_cross_syntax_marker_forgeries` in `crates/tatarus-inspection/tests/adversarial_security.rs`.
 
 ## CI Requirements
