@@ -600,8 +600,8 @@ fn registration_spoofing() {
     );
 
     // 3c-iii. The pinned key's signature carried onto claims it never covered: the forger widens
-    // the scope of a token it holds. The widened claims are acceptable ones, since the pinned
-    // key signs them without complaint, so it is the signature that refuses the splice.
+    // the scope of a token it holds. The widened claims are acceptable ones: `verify` accepts
+    // them when the pinned key signs them, so it is the signature that refuses the splice.
     let widened = DelegationClaims {
         scope: scope("agent:invoke erp:read erp:write"),
         ..parent_claims.clone()
