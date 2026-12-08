@@ -13,9 +13,13 @@ mod support;
 use std::time::Duration;
 
 use support::wal::{HOUR, MINUTE, ReceiptWal, attested_intent, engine, intent, op};
-use support::{Phase1World, T0, spiffe};
+use support::{Phase1World, T0, cnf_for, pod, service_root, spiffe};
 use tatarus_core::{ResourceUri, Sha256Digest, Subject, Txn, UserHandle};
-use tatarus_token_service::{IntentRegistration, MAX_INTENT_CALL_WINDOW, MintError, TokenService};
+use tatarus_token::MintError as CoreMintError;
+use tatarus_token_service::{
+    IntentRegistration, MAX_INTENT_CALL_WINDOW, MintError, RevocationSet, RootMintRequest,
+    TokenService,
+};
 use tatarus_wal::server::MAX_STATEMENT_SKEW;
 use tatarus_wal::statement::DispatchIntent;
 
@@ -283,4 +287,47 @@ fn an_intent_with_a_window_no_enforcement_point_writes_is_refused() {
         );
     }
     assert_eq!(held(&svc), 2);
+}
+
+/// A dispatch intent names its tree. A root mint is what opens the tree, so no intent can be
+/// on record for a call it would mint a token for, and it mints none: also not when an
+/// intent for the operation is held, since that one names another tree.
+#[test]
+fn a_root_mint_that_names_an_operation_is_refused_and_opens_no_tree() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let statement = intent(&engine(), 1, T0);
+    let named = (statement.operation_id.clone(), statement.request_digest);
+    let request = |operation_binding| RootMintRequest {
+        operation_binding,
+        ..service_root(
+            &world,
+            "planner-agent",
+            &pod(1),
+            cnf_for(b"planner"),
+            "specialist-agent",
+            &["a2a:invoke"],
+        )
+    };
+    let mint = |svc: &mut TokenService, binding| {
+        svc.mint_root(request(binding), &world.roots, &RevocationSet::new(), T0)
+    };
+
+    assert_eq!(
+        mint(&mut svc, Some(named.clone())).err(),
+        Some(MintError::CoreMint(CoreMintError::NoIntent))
+    );
+    assert_eq!(
+        svc.register_durable_intent(&attested_intent(&world, statement), T0),
+        Ok(IntentRegistration::Stored)
+    );
+    assert_eq!(
+        mint(&mut svc, Some(named)).err(),
+        Some(MintError::CoreMint(CoreMintError::NoIntent))
+    );
+    assert_eq!(svc.store_size().trees, 0);
+
+    // The same request with no operation is minted, so the refusal was for the operation.
+    assert!(mint(&mut svc, None).is_ok());
+    assert_eq!(svc.store_size().trees, 1);
 }

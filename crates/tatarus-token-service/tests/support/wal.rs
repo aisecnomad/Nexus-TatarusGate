@@ -1,5 +1,9 @@
 //! The Receipt WAL's side of a Token Service test: node audit keys, signed dispatch intents, and
 //! the reader that turns a verified record into the attested statement the service takes.
+//!
+//! The parent module supplies `DOMAIN`, `T0`, `spiffe` and a `Phase1World` with a `km` key
+//! store. Not every test binary uses every helper.
+#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

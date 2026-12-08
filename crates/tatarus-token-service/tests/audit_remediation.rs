@@ -12,11 +12,12 @@ mod support;
 
 use std::time::Duration;
 
+use support::wal::{attested_intent, engine, intent};
 use support::{
     Phase1World, T0, catalog_with_self_grant, cnf_for, edge_peer, name, pod, scopes, service_root,
     spiffe, tls_peer,
 };
-use tatarus_core::{OperationId, Subject, ToolName, UnixMillis};
+use tatarus_core::{ResourceUri, Subject, ToolName, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_registry::StateIsolation;
@@ -26,6 +27,7 @@ use tatarus_token_service::{
     RenewalRequest, ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest,
     SUPERSEDED_KEY_GRACE, SignedEntryCatalog, TokenService, sign_minimal_entry_catalog,
 };
+use tatarus_wal::statement::DispatchIntent;
 
 fn thumbprint(peer: &PeerIdentity) -> Confirmation {
     Confirmation::SvidThumbprint(*peer.certificate_thumbprint())
@@ -175,28 +177,64 @@ fn a_token_is_renewed_at_most_once() {
 }
 
 /// `TG-AUD-018`: a token minted for one operation is not renewed, so one operation has one token.
+/// Such a token comes only from an exchange held to the call's dispatch intent.
 #[test]
 fn an_operation_bound_token_is_not_renewed() {
     let world = Phase1World::new();
     let mut svc = world.new_service();
     let rev = RevocationSet::new();
-    let mut request = service_root(
-        &world,
-        "planner-agent",
-        &pod(32),
-        cnf_for(b"pod-32"),
-        "ledger-mcp",
-        &["ledger:read"],
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(33),
     );
-    request.operation_binding = Some((
-        OperationId::from_random([7; 16]),
-        sha256(b"one refund request"),
-    ));
-    let root = support::mint_root(&mut svc, &world, request, &rev, T0).unwrap();
+    let root = support::mint_root(
+        &mut svc,
+        &world,
+        service_root(
+            &world,
+            "planner-agent",
+            &pod(32),
+            cnf_for(b"pod-32"),
+            "specialist-agent",
+            &["a2a:invoke"],
+        ),
+        &rev,
+        T0,
+    )
+    .unwrap();
+
+    let refund = DispatchIntent {
+        txn: root.claims.txn.clone(),
+        sub: root.claims.sub.clone(),
+        actor: specialist.spiffe_id().clone(),
+        target: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
+        request_digest: sha256(b"one refund request"),
+        ..intent(&engine(), 7, T0)
+    };
+    let operation = (refund.operation_id.clone(), refund.request_digest);
+    svc.register_durable_intent(&attested_intent(&world, refund), T0)
+        .unwrap();
+    let bound = svc
+        .exchange(
+            ExchangeRequest {
+                operation_binding: Some(operation),
+                ..exchange_to(
+                    &root.compact_jws,
+                    ExchangeCaller::Direct(specialist.clone()),
+                    "payments-mcp",
+                    &["payments:refund"],
+                )
+            },
+            &world.roots,
+            &rev,
+            T0,
+        )
+        .unwrap();
 
     assert_eq!(
         svc.renew(
-            renewal(&root.compact_jws, "ledger-mcp", &edge_peer(&world)),
+            renewal(&bound.compact_jws, "payments-mcp", &specialist),
             &world.roots,
             &rev,
             T0.plus(Duration::from_secs(5)),
@@ -204,7 +242,7 @@ fn an_operation_bound_token_is_not_renewed() {
         .unwrap_err(),
         MintError::OperationBoundTokenNotRenewable,
     );
-    assert_eq!(svc.txn_record(&root.claims.txn).unwrap().calls_minted, 1);
+    assert_eq!(svc.txn_record(&root.claims.txn).unwrap().calls_minted, 2);
 }
 
 /// `AG-AUD-003`: a tree is opened with the targets its entry agent can reach, so a catalog with

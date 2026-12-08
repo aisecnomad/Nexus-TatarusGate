@@ -410,7 +410,11 @@ pub struct RootMintRequest {
     pub high_assurance: bool,
     /// Optional logical agent label (`REV-022`).
     pub advisory_label: Option<String>,
-    /// Optional `OperationId` + canonical request digest when minting for a high-impact call.
+    /// Leave `None`. A root mint that names the operation of a high-impact call is refused
+    /// with [`CoreMintError::NoIntent`]: a dispatch intent names its tree, and this mint is
+    /// what opens the tree, so no intent can be on record for the call. The token of a
+    /// high-impact call comes from [`TokenService::exchange`], which is held to the call's
+    /// intent.
     pub operation_binding: Option<(OperationId, Sha256Digest)>,
 }
 
@@ -1178,11 +1182,15 @@ impl TokenService {
     /// trusts both. Build the reader once, from the deployment's configuration, with the
     /// grants the Receipt WAL replicas hold.
     ///
-    /// **What reads the intent.** A mint through [`tatarus_token::mint`] reads it when the
-    /// call is under cumulative limits, and refuses the call when none is held or it is for
-    /// another call. No mint through [`TokenService`] is under cumulative limits yet: its
-    /// entry catalog carries none, so `exchange` and `renew` pass no limits and no spend, and
-    /// read no intent. Until they do, holding an intent here changes no mint.
+    /// **What reads the intent.** An exchange that names an operation
+    /// ([`ExchangeRequest::operation_binding`]) reads it before anything is minted. The
+    /// exchange is refused with [`CoreMintError::NoIntent`] when none is held, and with
+    /// [`CoreMintError::IntentMismatch`] when the one held is for another tree, user, caller,
+    /// target or request, was not written as high-impact, or is at or past its call
+    /// deadline (`F118-1`). An exchange that names no operation reads no intent, and neither
+    /// does `renew`, which refuses a token minted for an operation. No mint through
+    /// [`TokenService`] is under cumulative limits yet: its entry catalog carries none, so
+    /// no running total is reserved against the intent.
     ///
     /// **Which intent is held.** The first record read for an operation. The same record
     /// again changes nothing. Any other record for the operation is refused, also one that
@@ -1386,6 +1394,8 @@ impl TokenService {
     /// Returns [`MintError`] on unauthorized or revoked edge caller, unregistered agent/backend,
     /// ungranted scopes, invalid `client_id`/TTL/hops, a missing or ended session, a working
     /// certificate the roots do not vouch for, active revocation, or state-isolation conflict.
+    /// A request that names an operation is refused with [`CoreMintError::NoIntent`]: see
+    /// [`RootMintRequest::operation_binding`].
     pub fn mint_root(
         &mut self,
         req: RootMintRequest,
@@ -1401,6 +1411,12 @@ impl TokenService {
         self.store.drop_ended_trees(now);
         // A revoked edge workload, or one in a revoked tenant, starts no tree (`REV-016`, `REV-020`).
         revocations.check_workload(&req.edge_caller)?;
+        // A token for one operation is the token of a high-impact call, and is minted only
+        // against that call's dispatch intent. An intent names its tree, and this tree has no
+        // name until it is opened below, so none can be on record. The exchange checks one.
+        if req.operation_binding.is_some() {
+            return Err(MintError::CoreMint(CoreMintError::NoIntent));
+        }
         let client_id = BackendName::parse(&req.client_id)
             .map_err(|_| MintError::InvalidParameter("invalid client_id"))?;
         if req.requested_scopes.is_empty() {
@@ -1576,10 +1592,6 @@ impl TokenService {
 
         let scopes_wal = Scopes::new(req.requested_scopes)
             .map_err(|_| MintError::InvalidParameter("too many scopes"))?;
-        let (op_id, req_digest) = match &req.operation_binding {
-            Some((o, d)) => (Some(o.clone()), Some(*d)),
-            None => (None, None),
-        };
 
         let record = TxnRecord {
             txn: txn.clone(),
@@ -1602,13 +1614,13 @@ impl TokenService {
             target_backend: req.target_backend,
             target_tool: req.target_tool,
             forwarder: None,
-            operation_binding: req.operation_binding,
+            operation_binding: None,
             window_anchor: now,
             renewed: false,
         };
 
         let mint_record = MintRecord {
-            operation_id: op_id,
+            operation_id: None,
             jti: jti.clone(),
             txn: txn.clone(),
             node: self.service_spiffe.clone(),
@@ -1620,7 +1632,7 @@ impl TokenService {
             scope: scopes_wal,
             hops_left: token_hops_left,
             approval_h: None,
-            request_digest: req_digest,
+            request_digest: None,
         };
 
         if let Some((pod, state)) = pod_binding {
@@ -1913,23 +1925,17 @@ impl TokenService {
             high_assurance: effective_high_assurance,
             external_sink: false,
         };
-        // F118-1: an operation-bound exchange is for a high-impact call, so it
-        // must bind the durable dispatch intent registered via
-        // `register_durable_intent` — the same field checks `Plan::bind`
-        // (`tatarus-token/src/mint.rs`) performs for limit-bound mints.
-        // `MintInputs` below still carries no limits/spend: the exchange
-        // request carries no canonical request bytes to read a spend amount
-        // from, and the catalog carries no per-tool cumulative limit, so no
-        // reservation can be constructed on this path yet. Without this
-        // check `core_mint` never consulted the intent at all (`Plan::new`
-        // returns `None` for empty limits), and a token minted with no
-        // intent binding — `register_durable_intent` was write-only for the
-        // service path. Fail closed on a missing or mismatched intent.
+        // F118-1: an exchange that names an operation is for a high-impact call, so it is
+        // held to the dispatch intent on record for that operation, field by field as
+        // `Plan::bind` (`tatarus-token/src/mint.rs`) holds a mint under cumulative limits.
+        // The core mint below cannot do it: it reads an intent only for a call under limits,
+        // and `MintInputs` carries none, because the request carries no canonical bytes to
+        // read an amount from and the catalog carries no cumulative limit. An operation with
+        // no intent, with two, or with one for another call mints nothing.
         if let Some((operation, request_digest)) = &req.operation_binding {
             let intent = self
                 .store
-                .intents
-                .get(operation)
+                .intent_for(operation)
                 .cloned()
                 .ok_or(MintError::CoreMint(CoreMintError::NoIntent))?;
             if intent.operation != *operation {
