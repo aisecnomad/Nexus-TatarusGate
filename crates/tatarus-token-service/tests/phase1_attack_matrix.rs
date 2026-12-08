@@ -2584,7 +2584,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                 err,
                 MintError::CoreMint(CoreMintError::IntentMismatch(field)) if field == *expected_field
             ),
-            "case `{label}` expected IntentMismatch({expected_field:?}), got {err:?}",
+            "case `{label}` expected IntentMismatch({expected_field:?})",
         );
     }
 }
