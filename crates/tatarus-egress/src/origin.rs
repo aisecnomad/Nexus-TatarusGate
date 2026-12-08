@@ -182,26 +182,27 @@ fn is_valid_external_hostname(host: &str) -> bool {
             return false;
         }
     }
-    // Reject a final label the resolver library reads as a number, in decimal,
-    // octal or hexadecimal (`CCA-010`). `inet_aton` and the `getaddrinfo` built
-    // on it read `0x7f.0x1`, `127.0.0.0x1` and `0177.0.0.01` as 127.0.0.1, and no
-    // public suffix is a number, so such a host is an address in disguise.
-    let Some(tld) = labels.last() else {
-        return false;
-    };
-    !is_resolver_number(tld.as_bytes())
+    // The last label must start with a letter, as every IANA top-level domain
+    // does, `xn--` included (`CCA-010`). `inet_aton`, and the `getaddrinfo`
+    // built on it, read `0x7f.0x1`, `127.0.0.0x1`, `0177.0.0.01`, `127.1` and
+    // `2130706433.0` as 127.0.0.1 or the metadata address, so a numeric last
+    // label is an address in disguise. The rule also refuses spellings no
+    // resolver reads as an address but no registry issues either
+    // (`127.0.0.1a`, `1e3.1e3`). It is stricter than the predicate
+    // `tatarus_core` applies to a resource URI's host, which refuses the
+    // decimal and `0x` spellings alone: a pinned origin is where a disguised
+    // address would reach the network, so it takes the allowlist.
+    labels
+        .last()
+        .is_some_and(|tld| last_label_names_a_domain(tld.as_bytes()))
 }
 
-/// Whether a DNS label is a number as the resolver library reads one inside an
-/// IPv4 literal: decimal digits only (an octal part is a run of digits with a
-/// leading zero, so it is covered), or `0x` and hexadecimal digits. `0x` alone
-/// counts, because it reads as zero. The label is already known to be lowercase.
-/// This is the predicate `tatarus_core` applies to a resource URI's host.
-fn is_resolver_number(label: &[u8]) -> bool {
-    match label.strip_prefix(b"0x") {
-        Some(digits) => digits.iter().all(u8::is_ascii_hexdigit),
-        None => label.iter().all(u8::is_ascii_digit),
-    }
+/// Whether a lowercase DNS label can be a top-level domain: it starts with an
+/// ASCII letter. Every IANA top-level domain does, the `xn--` punycode labels
+/// included, and no spelling a resolver library reads as an IPv4 part does, so
+/// this one check covers decimal, octal, hexadecimal, short and 32-bit forms.
+const fn last_label_names_a_domain(label: &[u8]) -> bool {
+    matches!(label.first(), Some(b) if b.is_ascii_lowercase())
 }
 
 /// Returns `true` strictly if `ip` is a globally routable unicast address,
@@ -450,7 +451,7 @@ mod tests {
     /// is caught too. A numeric or hex-looking label anywhere but last stays
     /// legal, because the resolver reads such a name as a name.
     #[test]
-    fn refuses_hex_and_octal_ipv4_spellings_as_the_core_and_registry_checks_do() {
+    fn refuses_every_last_label_that_does_not_start_with_a_letter() {
         let disguised = [
             "0x7f.0x1",
             "127.0.0.0x1",
@@ -462,6 +463,17 @@ mod tests {
             "0xa9fea9fe.0x",
             "api.partner.0x",
             "api.partner.0177",
+            // Short and 32-bit forms `inet_aton` also reads as addresses.
+            "127.1",
+            "2130706433.0",
+            "0x.0x",
+            "08.08",
+            // No resolver reads these as addresses; no registry issues them either.
+            "127.0.0.1a",
+            "1e3.1e3",
+            "0b1.0b1",
+            "example.123abc",
+            "api.partner.1-example",
         ];
         for host in disguised {
             assert!(
@@ -479,24 +491,28 @@ mod tests {
             "0177.partner.example",
             "7f.example",
             "0xg.example",
+            "1password.example",
+            "example.xn--p1ai",
+            "api.partner.x1",
         ];
         for host in names {
             let origin = PinnedOrigin::parse(&format!("https://{host}")).unwrap();
             assert_eq!(
                 origin.host(),
                 host,
-                "a numeric label that is not last names a host"
+                "a label that is not last may be numeric; a last label starting with a letter names a domain"
             );
         }
 
-        assert!(is_resolver_number(b"0x"));
-        assert!(is_resolver_number(b"0x7f"));
-        assert!(is_resolver_number(b"0177"));
-        assert!(is_resolver_number(b"1"));
-        assert!(!is_resolver_number(b"7f"));
-        assert!(!is_resolver_number(b"0xg"));
-        assert!(!is_resolver_number(b"0x-1"));
-        assert!(!is_resolver_number(b"example"));
-        assert!(!is_resolver_number(b"x1"));
+        assert!(last_label_names_a_domain(b"example"));
+        assert!(last_label_names_a_domain(b"xn--p1ai"));
+        assert!(last_label_names_a_domain(b"x1"));
+        assert!(!last_label_names_a_domain(b"0x"));
+        assert!(!last_label_names_a_domain(b"0x7f"));
+        assert!(!last_label_names_a_domain(b"0177"));
+        assert!(!last_label_names_a_domain(b"1"));
+        assert!(!last_label_names_a_domain(b"7f"));
+        assert!(!last_label_names_a_domain(b"1e3"));
+        assert!(!last_label_names_a_domain(b""));
     }
 }
