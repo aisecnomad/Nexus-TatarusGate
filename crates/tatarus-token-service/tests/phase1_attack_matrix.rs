@@ -45,6 +45,8 @@ use tempfile::TempDir;
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const DOMAIN: &str = "prod.tatarus.internal";
+/// The end of the edge session every root in this file is minted under: later than any `now` used.
+const SESSION_END: UnixMillis = UnixMillis(1_800_000_000_000 + 7 * 24 * 3_600_000);
 
 fn test_b64url_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -352,6 +354,7 @@ fn confused_deputy() {
                 client_id: "portal-web".to_owned(),
                 sub: Subject::User(user_handle),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod_planner,
                 agent_cnf: cnf_planner,
@@ -364,6 +367,7 @@ fn confused_deputy() {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -439,6 +443,7 @@ fn audience_replay() {
                 client_id: "scheduler-cli".to_owned(),
                 sub: Subject::Service(spiffe("finance", "nightly-job")),
                 session_started_at: None,
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod_a.clone(),
                 agent_cnf: cnf_a,
@@ -451,6 +456,7 @@ fn audience_replay() {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -608,6 +614,7 @@ fn idp_termination() {
                 client_id: "web-app".to_owned(),
                 sub: user_sub.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod.clone(),
                 agent_cnf: cnf,
@@ -620,6 +627,7 @@ fn idp_termination() {
                 advisory_label: Some("assistant-v2".to_owned()),
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -685,6 +693,7 @@ fn idp_termination() {
                 client_id: "web-app".to_owned(),
                 sub: user_sub.clone(),
                 session_started_at: Some(T0.plus(Duration::from_secs(10))),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: fresh_pod,
                 agent_cnf: cnf,
@@ -697,6 +706,7 @@ fn idp_termination() {
                 advisory_label: Some("assistant-v2".to_owned()),
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0.plus(Duration::from_secs(10)),
         )
@@ -795,6 +805,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: alice.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000101").unwrap(),
                 agent_cnf: cnf_for(b"p101"),
@@ -805,11 +816,9 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 requested_tree_ttl: None,
                 high_assurance: false,
                 advisory_label: Some("label-alpha".to_owned()),
-                operation_binding: Some((
-                    tatarus_core::OperationId::from_random([23; 16]),
-                    sha256(b"operation request"),
-                )),
+                operation_binding: None,
             },
+            &world.roots,
             &empty_rev,
             T0,
         )
@@ -823,6 +832,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: alice.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000102").unwrap(),
                 agent_cnf: cnf_for(b"p102"),
@@ -835,6 +845,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: Some("label-beta".to_owned()),
                 operation_binding: None,
             },
+            &world.roots,
             &empty_rev,
             T0,
         )
@@ -854,18 +865,9 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         )
         .unwrap();
 
-    assert_eq!(
-        renewed_once.mint_record.operation_id,
-        tree_a1.mint_record.operation_id
-    );
-    assert_eq!(
-        renewed_once.mint_record.request_digest,
-        Some(sha256(b"operation request"))
-    );
-    assert_eq!(
-        renewed_once.mint_record.request_digest,
-        tree_a1.mint_record.request_digest
-    );
+    // An operation-bound token is not renewed at all; `audit_remediation.rs` covers that.
+    assert_eq!(renewed_once.mint_record.operation_id, None);
+    assert_eq!(renewed_once.mint_record.request_digest, None);
 
     // 1. `REV-015` + `REV-013`: Revoke `tree_a1` by `Txn` -> `tree_a1` exchange & second renewal refused; `tree_a2` continues!
     let mut rev_txn = RevocationSet::new();
@@ -887,8 +889,9 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             advisory: false,
         }
     );
-    assert!(
-        svc.renew(
+    // A token is renewed once, so the later probe of this tree renews the successor.
+    let tree_a2_successor = svc
+        .renew(
             RenewalRequest {
                 current_token: tree_a2.compact_jws.clone(),
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
@@ -898,8 +901,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             &rev_txn,
             T0.plus(Duration::from_secs(20)),
         )
-        .is_ok()
-    );
+        .unwrap();
 
     // 2. `REV-016`: Revoke `specialist-agent` by `SpiffeId` -> refused; `support-agent` unaffected!
     let mut rev_spiffe = RevocationSet::new();
@@ -938,6 +940,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("support-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000104").unwrap(),
                 agent_cnf: cnf_for(b"p104"),
@@ -950,6 +953,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev_spiffe,
             T0,
         )
@@ -968,6 +972,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("support-agent").unwrap(),
                 agent_pod_uid: pod_r1,
                 agent_cnf: cnf_for(b"r1"),
@@ -980,6 +985,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev_pod,
             T0,
         )
@@ -996,6 +1002,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("support-agent").unwrap(),
                 agent_pod_uid: pod_r2,
                 agent_cnf: cnf_for(b"r2"),
@@ -1008,6 +1015,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev_pod,
             T0,
         )
@@ -1068,6 +1076,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000107").unwrap(),
                 agent_cnf: cnf_for(b"p107"),
@@ -1080,6 +1089,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev_tool_and_backend,
             T0,
         )
@@ -1096,6 +1106,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000108").unwrap(),
                 agent_cnf: cnf_for(b"p108"),
@@ -1108,6 +1119,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev_tool_and_backend,
             T0,
         )
@@ -1129,6 +1141,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(), // actor in `finance`
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000109").unwrap(),
                 agent_cnf: cnf_for(b"p109"),
@@ -1141,6 +1154,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev_ns,
             T0,
         )
@@ -1157,6 +1171,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("support-agent").unwrap(), // actor in `support`
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000110").unwrap(),
                 agent_cnf: cnf_for(b"p110"),
@@ -1169,6 +1184,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev_ns,
             T0,
         )
@@ -1185,6 +1201,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 client_id: "portal".to_owned(),
                 sub: carol,
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("support-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000111").unwrap(),
                 agent_cnf: cnf_for(b"p111"),
@@ -1197,6 +1214,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev_ns,
             T0,
         )
@@ -1229,13 +1247,13 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     assert!(
         svc.renew(
             RenewalRequest {
-                current_token: tree_a2.compact_jws,
+                current_token: tree_a2_successor.compact_jws,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 caller: edge_peer(&world),
             },
             &world.roots,
             &rev_lbl,
-            T0,
+            T0.plus(Duration::from_secs(20)),
         )
         .is_ok()
     );
@@ -1270,6 +1288,7 @@ fn state_isolation() {
                 client_id: "cli".to_owned(),
                 sub: alice.clone(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod_per_txn.clone(),
                 agent_cnf: cnf_for(b"per-txn-pod"),
@@ -1282,6 +1301,7 @@ fn state_isolation() {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -1299,6 +1319,7 @@ fn state_isolation() {
             client_id: "cli".to_owned(),
             sub: alice.clone(),
             session_started_at: Some(T0),
+            session_ends_at: Some(SESSION_END),
             entry_agent: BackendName::parse("planner-agent").unwrap(),
             agent_pod_uid: pod_per_txn,
             agent_cnf: cnf_for(b"per-txn-pod"),
@@ -1311,6 +1332,7 @@ fn state_isolation() {
             advisory_label: None,
             operation_binding: None,
         },
+        &world.roots,
         &rev,
         T0,
     );
@@ -1351,6 +1373,7 @@ fn state_isolation() {
                 client_id: "cli".to_owned(),
                 sub: mallory,
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000033").unwrap(),
                 agent_cnf: cnf_for(b"mallory-planner-pod"),
@@ -1363,6 +1386,7 @@ fn state_isolation() {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -1421,6 +1445,7 @@ fn hop_budget() {
                 client_id: "portal".to_owned(),
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000041").unwrap(),
                 agent_cnf: cnf_for(b"pod-41"),
@@ -1433,6 +1458,7 @@ fn hop_budget() {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -1564,6 +1590,7 @@ fn hop_budget() {
             client_id: "bench-client".to_owned(),
             sub: Subject::Service(spiffe("finance", "bench-svc")),
             session_started_at: None,
+            session_ends_at: Some(SESSION_END),
             entry_agent: BackendName::parse("specialist-agent").unwrap(),
             agent_pod_uid: bench_actor_pod,
             agent_cnf: Confirmation::SvidThumbprint(*bench_actor.certificate_thumbprint()),
@@ -1627,6 +1654,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 client_id: "valid-client".to_owned(),
                 sub: Subject::parse("usr_abcdef0123456789").unwrap(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod.clone(),
                 agent_cnf: cnf,
@@ -1639,6 +1667,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -1673,6 +1702,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 client_id: String::new(),
                 sub: Subject::parse("usr_abcdef0123456789").unwrap(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000052").unwrap(),
                 agent_cnf: cnf,
@@ -1685,6 +1715,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -1747,6 +1778,7 @@ proptest! {
                 client_id: "prop-client".to_owned(),
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000061").unwrap(),
                 agent_cnf: cnf_for(b"p61"),
@@ -1759,6 +1791,7 @@ proptest! {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         ).unwrap();
@@ -1831,6 +1864,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 client_id: "rot-client".to_owned(),
                 sub: Subject::parse("usr_abcdef0123456789").unwrap(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod_a.clone(),
                 agent_cnf: cnf_a,
@@ -1843,6 +1877,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 advisory_label: Some("lbl-protected".to_owned()),
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -1861,6 +1896,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 client_id: "rot-client".to_owned(),
                 sub: Subject::parse("usr_abcdef0123456789").unwrap(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod_b,
                 agent_cnf: cnf_a,
@@ -1873,6 +1909,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             after_key_expiry,
         )
@@ -1967,6 +2004,7 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         client_id: "edge-web".to_owned(),
         sub: Subject::Service(spiffe("finance", "scheduler")),
         session_started_at: None,
+        session_ends_at: Some(SESSION_END),
         entry_agent: name.clone(),
         agent_pod_uid: pod,
         agent_cnf: Confirmation::SvidThumbprint(*actor.certificate_thumbprint()),
@@ -1980,7 +2018,7 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         operation_binding: None,
     };
     let root = svc
-        .mint_root(root_request.clone(), &revocations, T0)
+        .mint_root(root_request.clone(), &world.roots, &revocations, T0)
         .unwrap();
     let target = BackendName::parse("payments-mcp").unwrap();
     let scope = ScopeName::parse("payments:refund").unwrap();
@@ -2094,7 +2132,9 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
 
     let mut strong = root_request;
     strong.high_assurance = true;
-    let strong_root = svc.mint_root(strong, &revocations, T0).unwrap();
+    let strong_root = svc
+        .mint_root(strong, &world.roots, &revocations, T0)
+        .unwrap();
     assert_eq!(
         svc.exchange(
             exchange(&strong_root.compact_jws, &gateway),
@@ -2238,6 +2278,7 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
                 client_id: "ha-gateway-client".to_owned(),
                 sub: Subject::Service(spiffe("finance", "scheduler")),
                 session_started_at: None,
+                session_ends_at: Some(SESSION_END),
                 entry_agent: name.clone(),
                 agent_pod_uid: actor_pod,
                 agent_cnf: Confirmation::SvidThumbprint(*actor_peer.certificate_thumbprint()),
@@ -2250,6 +2291,7 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -2338,6 +2380,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 client_id: "portal".to_owned(),
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000041").unwrap(),
                 agent_cnf: cnf_for(b"pod-41"),
@@ -2350,6 +2393,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world.roots,
             &rev,
             T0,
         )
@@ -2405,6 +2449,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 client_id: "portal".to_owned(),
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 session_started_at: Some(T0),
+                session_ends_at: Some(SESSION_END),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000041").unwrap(),
                 agent_cnf: cnf_for(b"pod-41"),
@@ -2417,6 +2462,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                 advisory_label: None,
                 operation_binding: None,
             },
+            &world2.roots,
             &rev,
             T0,
         )
@@ -2527,6 +2573,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                     client_id: "portal".to_owned(),
                     sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                     session_started_at: Some(T0),
+                    session_ends_at: Some(SESSION_END),
                     entry_agent: BackendName::parse("planner-agent").unwrap(),
                     agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000041")
                         .unwrap(),
@@ -2540,6 +2587,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                     advisory_label: None,
                     operation_binding: None,
                 },
+                &world.roots,
                 &rev,
                 T0,
             )

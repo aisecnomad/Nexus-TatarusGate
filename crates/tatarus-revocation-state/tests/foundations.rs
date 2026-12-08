@@ -472,8 +472,9 @@ fn gap_tampering_and_wrong_scope_cannot_establish_freshness() -> Result<()> {
             .is_err()
     );
     replica.apply_heartbeat(&heartbeat, TIME, now)?;
+    // A replayed heartbeat is refused and leaves the accepted proof in place.
     assert!(replica.apply_heartbeat(&heartbeat, TIME, now).is_err());
-    assert_eq!(replica.freshness(now), Freshness::Unverified);
+    assert_eq!(replica.freshness(now), Freshness::Fresh);
     let mut foreign = Replica::new(
         "cluster-b",
         key.public_key(),
