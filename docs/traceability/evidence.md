@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 564 named tests.
+Branch `main`. 343 of 3,889 requirements have an entry (304 of 2,757 security-critical): 4 full and 339 partial, over 571 named tests.
 
 ## By section
 
@@ -24,7 +24,7 @@ Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-cr
 | Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 5 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 6 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
@@ -2570,6 +2570,23 @@ Partial; security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth`
+
+### MED-057: A request that carries an Origin header is refused unless the origin is on the route's list
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `classify_for_route` checks the `Origin` header against the route's `AllowedOrigins` before it reads the body. On a route whose list holds one origin, a request with that origin and a request with no `Origin` header are processed and a request with another origin is refused with `RequestError::OriginRefused` (403), which is the requirement's verification. `classify` is the same check on a route that lists no origin, so every request that carries `Origin`, `null` included, is refused, as in the reference gateway. The value is compared byte for byte: other cases, a trailing slash, an explicit port, white space, bytes outside visible ASCII and a repeated header are refused. A route's list refuses `null` and entries that are not serialised origins, among them an entry that writes out its scheme's default port (`https://app.example:443`), which a browser leaves out, a port or host a browser never writes, and an IPv6 host not spelled as the URL Standard serialises it (`[::ffff:127.0.0.1]` for `[::ffff:7f00:1]`, or a zero run left uncompressed).
+
+**Does not show.** The Engine and the PEP, which are the components the requirement names, are built to the level of primitives: no data plane reads a route's list from its configuration and calls this check, and no request from a browser reaches it. The caller is told the reason `route_forbidden`, not the reference gateway's `origin_refused`, because the list of reasons in `tatarus-core` is closed.
+
+Tests:
+- `tatarus-mcp::conformance::a_request_carrying_an_origin_is_refused_on_a_route_with_no_list`
+- `tatarus-mcp::conformance::on_a_route_with_one_origin_only_that_origin_is_processed`
+- `tatarus-mcp::conformance::an_origin_is_compared_exactly`
+- `tatarus-mcp::conformance::a_route_list_holds_serialised_origins_and_never_null`
+- `tatarus-mcp::conformance::the_origin_check_stands_alone_for_a_request_without_a_body`
+- `tatarus-mcp::lib::origin::tests::only_the_listed_text_itself_is_admitted`
+- `tatarus-mcp::lib::origin::tests::an_empty_list_refuses_every_value`
 
 ### MED-068: A tool pin is SHA-256 over the RFC 8785 canonical JSON of the whole descriptor a model can see
 
