@@ -5,11 +5,15 @@
 use std::time::Duration;
 
 use proptest::prelude::*;
-use tatarus_core::{Sha256Digest, TaintFlags, Txn, UnixMillis};
+use tatarus_core::{Sha256Digest, SpiffeId, TaintFlags, Txn, UnixMillis};
 use tatarus_state_store::{
     FencedTokenDatabase, MintTransaction, ReplayCacheError, StateStoreError, TxnRecord,
     VolatileReplayCache,
 };
+
+fn replay_actor() -> SpiffeId {
+    SpiffeId::parse("spiffe://corp.example/ns/agents/sa/exchanger").unwrap()
+}
 
 proptest! {
     /// After any sequence of K >= 1 failovers, EVERY superseded lease epoch is
@@ -61,6 +65,7 @@ proptest! {
                     raise_taint: TaintFlags::CLEAN,
                 },
                 Duration::from_millis(5),
+                UnixMillis(1_800_000_000_000),
             );
             let is_fenced = matches!(res, Err(StateStoreError::FencedStalePrimary { .. }));
             prop_assert!(is_fenced);
@@ -79,6 +84,7 @@ proptest! {
                     raise_taint: TaintFlags::CLEAN,
                 },
                 Duration::from_millis(5),
+                UnixMillis(1_800_000_000_000),
             )
             .is_ok();
         prop_assert!(active_ok);
@@ -99,6 +105,7 @@ proptest! {
         let digest = Sha256Digest::from_bytes([byte_seed; 32]);
         prop_assert_eq!(
             cache.check_and_record(
+                &replay_actor(),
                 digest,
                 created_ts,
                 rebuild_ts.plus(Duration::from_secs(60)),
