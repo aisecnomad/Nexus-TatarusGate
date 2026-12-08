@@ -45,6 +45,28 @@
 //!   `Retry-After`), while a malformed exchange reply returns HTTP `403`
 //!   (`Reason::PolicyError`), matching `tatarus_pep`'s outage-vs-refusal table.
 //!
+//! # Concurrency model and mid-flight revocation (`TG-AUD-091`)
+//!
+//! Envoy routes each HTTP request through `ext_authz` (gates 1–3) *before*
+//! `ext_proc` (gates 4–8) on the same stream.  Between the two filter calls
+//! the revocation list may update: a token revoked after `ext_authz` admitted
+//! the call could still be live when `ext_proc` runs.  This is a known TOCTOU
+//! window inherent to Envoy's two-filter architecture.
+//!
+//! **Mitigation:** `ext_proc` calls [`Cleared::revocation`](tatarus_pep::Cleared)
+//! with a *fresh* revocation view, not the one `ext_authz` saw.  A revocation
+//! that lands between the two filter calls is therefore caught before any
+//! credential is exchanged or any `Forward` is produced.  For the narrower
+//! window inside `ext_proc` itself (revocation between `Cleared::revocation`
+//! and the response mutation), the token exchange deadline (see
+//! [`TOKEN_EXCHANGE_DEADLINE`]) bounds the exposure, and the upstream PEP's
+//! [`OrphanSink`](tatarus_pep::OrphanSink) releases the reservation on
+//! cancellation.
+//!
+//! Transport adapters that drive these state machines must ensure that the
+//! revocation view passed to `ext_proc` is obtained *after* `ext_authz`
+//! returns, not cached from the authorization phase.
+//!
 //! # What this crate does not do
 //!
 //! It does not open a gRPC socket (`tonic` / Envoy protobuf wire server),
