@@ -1,6 +1,6 @@
 # Security Policy
 
-TatarusGate is at the design stage. No release has been published: there is no container image, package, Helm chart, or `tatarusctl` binary. A control described in the documentation is not a control that exists until its acceptance evidence is linked. This policy says how to report a vulnerability in what is in this repository, and what a release will have to meet before one is published.
+TatarusGate is in active pre-Release 1a development. No release has been published: there is no container image, package, Helm chart, or prebuilt binary. The repository holds library crates, the `tatarusctl` command-line tool, which is built from source (`cargo run --locked -p tatarusctl`), a Go controller and a Python reference gateway. None of them is a supported release. A control described in the documentation is not a control that exists until its acceptance evidence is linked. This policy says how to report a vulnerability in what is in this repository, and what a release will have to meet before one is published.
 
 ## Reporting a vulnerability
 
@@ -23,8 +23,7 @@ We aim to acknowledge a report within **48 hours** and to give an initial triage
 
 In scope:
 
-- The reference gateway under `reference/`
-- The canonical-JSON contract and its oracles, when present
+- All code in this repository, built from source: the Rust crates under `crates/`, including `tatarusctl`, the Go controller under `controller/`, the reference gateway under `reference/`, the conformance suite under `conformance/`, the canonical-JSON contract and its oracles under `contracts/`, the JSON schemas under `schemas/`, the fuzz targets under `fuzz/`, the examples and drills under `examples/`, and the tools under `tools/`
 - Policy examples and other documentation that a reader would copy into a deployment
 - The workflows in `.github/workflows/`
 - The design of the Engine, the Token Service, delegation, revocation, the receipt chain, approval, and the Registry, including defects in the specification text published from this repository
@@ -41,7 +40,7 @@ Out of scope:
 
 Security research conducted in good faith is welcome when it:
 
-- Targets your own deployment or this repository's tests
+- Targets your own deployment, your own local build of any code in this repository, or this repository's tests
 - Does not access, modify, or destroy someone else's data
 - Does not disrupt a service you do not own
 - Is reported here before any public disclosure
