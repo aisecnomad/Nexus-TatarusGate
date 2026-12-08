@@ -302,7 +302,8 @@ pub enum RolloutError {
 /// Candidates enter only through [`Self::stage_verified_bundle`]. The record of
 /// published content lives in memory: a pipeline built with [`Self::new`] knows no
 /// content, so it refuses every rollback bundle until it has published that content
-/// itself.
+/// itself. A rollback after the publisher restarts therefore needs that record to
+/// be kept elsewhere; this pipeline fails closed without it.
 ///
 /// ```compile_fail,E0624
 /// # use tatarus_core::UnixMillis;
@@ -487,6 +488,11 @@ impl RolloutPipeline {
     }
 
     /// Records passing publish-time proofs (`Stage 2`, `POL-134`).
+    ///
+    /// It records only that the caller ran the proofs. The pipeline does not bind
+    /// that to the staged content digest, so the caller must run them on the
+    /// candidate it staged; [`sign_platform_bundle`](crate::sign_platform_bundle)
+    /// runs them on what it signs.
     ///
     /// # Errors
     /// Returns [`RolloutError::StageOrderViolation`] unless the candidate is in [`RolloutStage::Linted`].

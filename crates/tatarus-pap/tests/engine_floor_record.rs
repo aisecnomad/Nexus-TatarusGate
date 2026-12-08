@@ -291,6 +291,26 @@ fn a_lagging_engine_refuses_a_skipped_version_and_catches_up_in_order() {
     );
     assert_eq!(loader.running_version(), Some(BundleVersion(5)));
 
+    // An exception for a rule this Engine's floor never had excuses nothing here:
+    // this v7 still drops `block-over-500`.
+    let v7_unrelated = fx.sign(
+        7,
+        UNTRUSTED,
+        &floor(&[OVER_1000, UNTRUSTED]),
+        &["platform::block-over-1000"],
+    );
+    let unrelated = loader.apply_envelope(&v7_unrelated, fx.as_of);
+    assert!(
+        matches!(
+            &unrelated,
+            Err(BundleLoadError::FloorMonotonicity(
+                ProofError::FloorMonotonicityViolation(_)
+            ))
+        ),
+        "{unrelated:?}"
+    );
+    assert_eq!(loader.running_version(), Some(BundleVersion(5)));
+
     // Given in order, both load.
     assert_eq!(
         loader.apply_envelope(&v6, fx.as_of).unwrap(),
@@ -300,34 +320,110 @@ fn a_lagging_engine_refuses_a_skipped_version_and_catches_up_in_order() {
         loader.apply_envelope(&v7, fx.as_of).unwrap(),
         BundleVersion(7)
     );
+}
 
-    // An exception that names a rule the Engine's floor never had is refused too.
+/// A rollback carries exceptions computed against the floor of the bad bundle it
+/// replaces. An Engine that never loaded the bad bundle must still load the
+/// rollback: an exception for a rule its floor never had licenses nothing there,
+/// so the Engine leaves it out of the check.
+#[test]
+fn an_engine_that_skipped_a_bad_bundle_loads_its_rollback() {
     let fx = Fixture::new();
-    let u5 = fx.sign(5, OVER_500, "", &[]);
-    let u6 = fx.sign(6, &floor(&[OVER_500, OVER_1000]), OVER_500, &[]);
-    let u7 = fx.sign(
-        7,
-        OVER_500,
-        &floor(&[OVER_500, OVER_1000]),
-        &["platform::block-over-1000"],
+    let two: [&dyn Signer; 2] = [&fx.keyring.alice, &fx.keyring.bob];
+    let v5 = fx.sign(5, OVER_1000, "", &[]);
+    // The bad v6 adds the stricter `block-over-500`; the rollback v7 re-signs v5,
+    // which loosens v6's floor, so it carries an exception for that rule.
+    let v6 = fx.sign(6, &floor(&[OVER_1000, OVER_500]), OVER_1000, &[]);
+    let rollback = sign_rollback_platform_bundle(
+        &v5,
+        Some(&v6),
+        Some(BundleVersion(7)),
+        &fx.inventory,
+        &fx.keyring.roots,
+        &two,
+        fx.as_of,
+    )
+    .unwrap();
+    assert!(rollback.floor_exceptions_computed);
+    let PolicyBundleKind::Platform {
+        floor_exceptions, ..
+    } = &rollback.document.kind
+    else {
+        panic!("a rollback is a platform bundle");
+    };
+    assert_eq!(
+        floor_exceptions,
+        &vec![RuleId::parse("platform::block-over-500").unwrap()]
     );
+
+    let mut skipped = fx.open().unwrap();
+    skipped.apply_envelope(&v5, fx.as_of).unwrap();
+    assert_eq!(
+        skipped
+            .apply_envelope(&rollback.envelope, fx.as_of)
+            .unwrap(),
+        BundleVersion(7),
+        "an Engine that skipped the bad bundle loads its rollback"
+    );
+    drop(skipped);
+
+    let mut followed = EngineBundleLoader::open(
+        fx.keyring.trust_domain.clone(),
+        fx.keyring.roots.clone(),
+        &fx.dir.path().join("followed-version.json"),
+    )
+    .unwrap();
+    followed.apply_envelope(&v5, fx.as_of).unwrap();
+    followed.apply_envelope(&v6, fx.as_of).unwrap();
+    assert_eq!(
+        followed
+            .apply_envelope(&rollback.envelope, fx.as_of)
+            .unwrap(),
+        BundleVersion(7),
+        "an Engine that loaded the bad bundle loads its rollback"
+    );
+}
+
+/// The floor record is written before the guard accepts the bundle, so a write
+/// that fails leaves both as they were.
+#[test]
+fn a_floor_record_that_cannot_be_written_leaves_the_guard_where_it_was() {
+    let fx = Fixture::new();
+    let v5 = fx.sign(5, OVER_500, "", &[]);
+    let v6 = fx.sign(6, OVER_500, OVER_500, &[]);
     let mut loader = fx.open().unwrap();
-    loader.apply_envelope(&u5, fx.as_of).unwrap();
-    let unknown = loader.apply_envelope(&u7, fx.as_of);
+    loader.apply_envelope(&v5, fx.as_of).unwrap();
+
+    // A directory at the temporary name makes the write fail.
+    let temporary = temporary_record(&fx);
+    std::fs::create_dir(&temporary).unwrap();
+    let refused = loader.apply_envelope(&v6, fx.as_of);
     assert!(
-        matches!(
-            &unknown,
-            Err(BundleLoadError::FloorMonotonicity(ProofError::UnknownFloorException { rule }))
-                if rule.as_str() == "platform::block-over-1000"
-        ),
-        "{unknown:?}"
+        matches!(refused, Err(BundleLoadError::FloorRecordIo { .. })),
+        "{refused:?}"
     );
     assert_eq!(loader.running_version(), Some(BundleVersion(5)));
-    loader.apply_envelope(&u6, fx.as_of).unwrap();
+    drop(loader);
+    {
+        let guard = VersionGuard::open(&fx.state()).unwrap();
+        assert_eq!(
+            guard
+                .highest(POLICY_VERSION_KIND, PLATFORM_VERSION_SCOPE)
+                .unwrap()
+                .map(|(version, _)| version),
+            Some(5),
+            "the guard did not advance"
+        );
+    }
+    assert_eq!(std::fs::read(fx.record()).unwrap(), fx.payload(&v5));
+
+    std::fs::remove_dir(&temporary).unwrap();
+    let mut loader = fx.open().unwrap();
     assert_eq!(
-        loader.apply_envelope(&u7, fx.as_of).unwrap(),
-        BundleVersion(7)
+        loader.apply_envelope(&v6, fx.as_of).unwrap(),
+        BundleVersion(6)
     );
+    assert_eq!(std::fs::read(fx.record()).unwrap(), fx.payload(&v6));
 }
 
 #[test]
@@ -529,12 +625,17 @@ fn a_corrupt_floor_record_stops_the_loader_from_opening() {
     assert!(fx.open().is_ok(), "the record the loader wrote reads back");
 }
 
+fn temporary_record(fx: &Fixture) -> PathBuf {
+    let mut temporary = fx.record().into_os_string();
+    temporary.push(".tmp");
+    PathBuf::from(temporary)
+}
+
 #[test]
 fn a_stale_temporary_record_does_not_block_the_next_write() {
     let fx = Fixture::new();
     let v5 = fx.sign(5, OVER_500, "", &[]);
-    let mut temporary = fx.record().into_os_string();
-    temporary.push(".tmp");
+    let temporary = temporary_record(&fx);
     std::fs::write(&temporary, b"half-written").unwrap();
 
     let mut loader = fx.open().unwrap();
@@ -542,7 +643,7 @@ fn a_stale_temporary_record_does_not_block_the_next_write() {
         loader.apply_envelope(&v5, fx.as_of).unwrap(),
         BundleVersion(5)
     );
-    assert!(!Path::new(&temporary).exists());
+    assert!(!temporary.exists());
     drop(loader);
     let mut reopened = fx.open().unwrap();
     assert!(is_floor_monotonicity(
@@ -567,6 +668,11 @@ fn a_bundle_the_guard_refuses_never_reaches_the_floor_record() {
             RollbackError::ConflictingDigest { version: 5 }
         ))
     ));
+    assert!(
+        !temporary_record(&fx).exists(),
+        "the refused bundle's staged record is removed"
+    );
+    assert_eq!(std::fs::read(fx.record()).unwrap(), fx.payload(&v5));
     drop(loader);
     let mut loader = fx.open().unwrap();
     assert_eq!(

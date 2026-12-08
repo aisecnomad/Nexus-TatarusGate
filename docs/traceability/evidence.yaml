@@ -492,12 +492,17 @@ evidence:
   tests:
   - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
   - tatarus-pap::engine_floor_record::a_rollback_reports_whether_floor_exceptions_were_computed
+  - tatarus-pap::engine_floor_record::an_engine_that_skipped_a_bad_bundle_loads_its_rollback
   shows: '`rollback_platform_bundle` and `tatarusctl policy rollback` re-sign the exact policy content
     of `v4` on top of bad `v5` under higher version `v6`, which `EngineBundleLoader` and `tatarusctl policy
     verify` accept while continuing to refuse `v4`. `sign_rollback_platform_bundle` reports whether
     it computed `floor_exceptions` against the current bundle: it did with a current bundle whose floor
     loads, and the result loads on an Engine running that bundle; it did not without one, or with one
     whose floor does not load, and that result is refused by an Engine running the stricter floor (`CCA-040`).
+    A rollback of `v5` on top of a bad `v6` that added `block-over-500` carries an exception for that
+    rule. It loads on an Engine that ran `v6`, and on one that skipped it and still runs `v5`, which
+    leaves out an exception for a rule its own floor never had. Such an exception does not excuse a rule
+    dropped from the Engine''s floor.
 
     '
   not_shown: 'Fleet-wide control-plane broadcast after `tatarusctl policy rollback` writes the new envelope.

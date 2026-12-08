@@ -701,10 +701,10 @@ pub enum BundleLoadError {
     /// without listing the loosened rule in two-signer `floor_exceptions`.
     ///
     /// `floor_exceptions` name rules of the floor the publisher replaced, not of
-    /// this Engine's floor. An Engine that missed an intermediate bundle gets this
-    /// error too (a rule dropped without an exception, or an exception that names no
-    /// rule of its floor) and keeps its active bundle. It must be given the bundles
-    /// it missed, in order (`CCA-039`).
+    /// this Engine's floor. The Engine ignores an exception that names no rule of
+    /// its own floor, which licenses nothing there. An Engine that missed an
+    /// intermediate bundle that dropped a rule gets this error too, and keeps its
+    /// active bundle. It must be given the bundles it missed, in order (`CCA-039`).
     #[error(
         "floor monotonicity check against the Engine's active floor failed: {0} (floor_exceptions name rules of the publisher's previous floor; an Engine that missed a bundle must load it first)"
     )]
@@ -1074,11 +1074,11 @@ impl EngineBundleLoader {
         }
     }
 
-    /// Writes the floor record, the verified `payload` of the bundle the guard just
-    /// accepted: a temporary file, flushed to disk, renamed over the record, and the
-    /// directory flushed (`CCA-039`). A crash before the rename leaves the old
-    /// record, which then no longer names the bundle the guard accepted last.
-    fn persist_floor_record(&self, payload: &[u8]) -> Result<(), BundleLoadError> {
+    /// Writes the verified `payload` of the bundle about to be accepted to the
+    /// temporary floor record, flushed to disk (`CCA-039`). It runs before the
+    /// guard accepts the bundle, so a failed write leaves the guard and the record
+    /// as they were. [`Self::commit_floor_record`] renames it over the record.
+    fn stage_floor_record(&self, payload: &[u8]) -> Result<(), BundleLoadError> {
         // A leftover from an earlier crash is removed, and the new file is created
         // exclusively, so a link planted at this name is not followed.
         match fs::remove_file(&self.floor_temporary) {
@@ -1094,10 +1094,14 @@ impl EngineBundleLoader {
             .map_err(floor_io("temporary floor record"))?;
         file.write_all(payload)
             .map_err(floor_io("temporary floor record"))?;
-        file.sync_all()
-            .map_err(floor_io("temporary floor record"))?;
-        drop(file);
+        file.sync_all().map_err(floor_io("temporary floor record"))
+    }
 
+    /// Renames the staged floor record over the record, once the guard has
+    /// accepted its bundle, and flushes the directory (`CCA-039`). A crash before
+    /// the rename leaves the old record, which then no longer names the bundle the
+    /// guard accepted last.
+    fn commit_floor_record(&self) -> Result<(), BundleLoadError> {
         fs::rename(&self.floor_temporary, &self.floor_record)
             .map_err(floor_io("floor record rename"))?;
         File::open(&self.floor_directory)
@@ -1150,13 +1154,24 @@ impl EngineBundleLoader {
         if let Some(anchor) = self.floor_baseline(doc.version, &digest)?
             && doc.version > anchor.version
         {
+            // An exception licenses dropping or weakening one rule of the floor the
+            // publisher replaced. If that rule is not in this Engine's floor, the
+            // exception refers to a bundle this Engine never loaded, such as a bad
+            // version that a rollback replaces, and licenses nothing here. Leaving it
+            // out only makes the check stricter, and lets an Engine that skipped the
+            // bad version load the rollback.
+            let held = crate::proofs::floor_rule_ids(&anchor.floor_cedar, &anchor.policy_schema)?;
+            let applicable: Vec<RuleId> = floor_exceptions
+                .into_iter()
+                .filter(|rule| held.contains(rule))
+                .collect();
             crate::proofs::prove_floor_monotonicity(
                 &self.trust_domain,
                 &anchor.floor_cedar,
                 &anchor.policy_schema,
                 &floor_cedar,
                 &schema,
-                &floor_exceptions,
+                &applicable,
                 verified.signers().len(),
                 &[],
             )?;
@@ -1182,26 +1197,38 @@ impl EngineBundleLoader {
 
         let store = PolicyStore::new(self.trust_domain.clone(), floor, loaded_teams)?;
 
-        // Record in `VersionGuard` ONLY after the candidate `PolicyStore` has completely built,
-        // so a broken candidate never advances the persisted version counter!
-        let _accepted = self.version_guard.accept(
-            POLICY_VERSION_KIND,
-            PLATFORM_VERSION_SCOPE,
-            doc.version,
-            &digest,
-        )?;
-
-        // CCA-039: The floor record follows the guard. A crash in between leaves a
-        // record that no longer names the accepted bundle, which `floor_baseline`
-        // refuses for every bundle but that one.
+        // CCA-039: The floor record follows the guard. Its new content is written
+        // and flushed first, so a write that fails leaves both as they were. A crash
+        // after the guard accepts and before the rename leaves a record that no
+        // longer names the accepted bundle, which `floor_baseline` refuses for every
+        // bundle but that one.
         let record_current = self
             .floor_anchor
             .as_ref()
             .is_some_and(|anchor| anchor.version == doc.version && anchor.payload_digest == digest);
+        if !record_current {
+            self.stage_floor_record(verified.payload())?;
+        }
+
+        // Record in `VersionGuard` ONLY after the candidate `PolicyStore` has completely built,
+        // so a broken candidate never advances the persisted version counter!
+        if let Err(error) = self.version_guard.accept(
+            POLICY_VERSION_KIND,
+            PLATFORM_VERSION_SCOPE,
+            doc.version,
+            &digest,
+        ) {
+            if !record_current {
+                // Best effort: the next write removes a leftover in any case.
+                let _ignored = fs::remove_file(&self.floor_temporary);
+            }
+            return Err(error.into());
+        }
+
         let written_anchor = if record_current {
             None
         } else {
-            self.persist_floor_record(verified.payload())?;
+            self.commit_floor_record()?;
             Some(FloorAnchor {
                 version: doc.version,
                 payload_digest: digest,
