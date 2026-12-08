@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{KeyId, SpiffeId, Subject, Txn, UnixMillis};
@@ -480,6 +480,10 @@ pub enum ClusterAdmission {
     Revoked,
     /// The cluster's view of the global list is too old for the operation.
     Stale(Freshness),
+    /// The call named no revocation target, so no kill could be checked
+    /// against it. Every call carries at least its tree, workload and
+    /// principal; a caller that passes none is refused, never admitted.
+    NoTargets,
 }
 
 /// Per-cluster revocation view participating in the global tier (`RMP-059`,
@@ -494,7 +498,9 @@ pub enum ClusterAdmission {
 /// That age is the longer of the caller's wall-clock age and the time the
 /// node's own [`MonotonicClock`] has run since the last full sync, so a wall
 /// clock that ran ahead at a sync, or is held still, cannot make the cluster
-/// read younger than it is (`CCA-022` review).
+/// read younger than it is (review comment 6234683308 on `CCA-022`). The same
+/// age dates the sync when the gate asks whether a tree started before it, so
+/// the skew cannot make a later tree count as live either.
 #[derive(Debug)]
 pub struct ClusterRevocationNode {
     cluster_id: String,
@@ -507,36 +513,62 @@ pub struct ClusterRevocationNode {
     /// operators, so this grows only with the kill rate while cut off.
     overflow: BTreeMap<RevocationTarget, UnixMillis>,
     last_global_sync: Option<UnixMillis>,
-    /// The node's monotonic reading at its last full sync.
-    last_global_sync_monotonic: Option<Instant>,
+    /// The node's monotonic reading when its last full sync began.
+    last_global_sync_monotonic: Option<Duration>,
     monotonic: MonotonicClock,
     global_head: u64,
 }
 
 /// A monotonic clock a [`ClusterRevocationNode`] reads at each full sync and
-/// whenever it grades a call.
+/// whenever it grades a call: the time since a fixed point of its own, which
+/// never goes backwards.
 ///
-/// The default is [`Instant::now`]; tests replace it with
+/// [`MonotonicClock::system`] counts the time the host was suspended: on Linux
+/// and Android it reads `CLOCK_BOOTTIME`, so a host that sleeps and resumes
+/// with a wall clock that was not corrected still ages its last sync by the
+/// time it slept. Elsewhere it reads [`std::time::Instant`], which on some platforms,
+/// macOS among them, does not advance while the host sleeps; there that case
+/// rests on the wall clock. A virtual machine its hypervisor pauses may see no
+/// time pass on any guest clock, and that case too rests on the wall clock
+/// being corrected on resume. Tests replace the clock with
 /// [`MonotonicClock::from_fn`].
 #[derive(Clone)]
-pub struct MonotonicClock(Arc<dyn Fn() -> Instant + Send + Sync>);
+pub struct MonotonicClock(Arc<dyn Fn() -> Duration + Send + Sync>);
 
 impl MonotonicClock {
-    /// The process's monotonic clock, [`Instant::now`].
+    /// The host's monotonic clock, counting suspend where the host can.
     #[must_use]
     pub fn system() -> Self {
-        Self(Arc::new(Instant::now))
+        Self(Arc::new(system_monotonic))
     }
 
-    /// A clock that reads `read`. It must never go backwards.
+    /// A clock that reads `read`: the time since a fixed point. It must never
+    /// go backwards.
     #[must_use]
-    pub fn from_fn(read: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+    pub fn from_fn(read: impl Fn() -> Duration + Send + Sync + 'static) -> Self {
         Self(Arc::new(read))
     }
 
-    fn now(&self) -> Instant {
+    fn now(&self) -> Duration {
         (self.0)()
     }
+}
+
+/// `CLOCK_BOOTTIME`: monotonic, and counting the time the host was suspended.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn system_monotonic() -> Duration {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::from_secs(u64::try_from(now.tv_sec).unwrap_or(0)).saturating_add(
+        Duration::from_nanos(u64::try_from(now.tv_nsec).unwrap_or(0)),
+    )
+}
+
+/// [`std::time::Instant`], measured from the first reading in this process.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn system_monotonic() -> Duration {
+    use std::time::Instant;
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
 }
 
 impl fmt::Debug for MonotonicClock {
@@ -750,15 +782,14 @@ impl ClusterRevocationNode {
     /// Synchronizes all authoritative global revocations into this cluster (`DEP-268`, `RMP-065`),
     /// returning the count of newly applied entries.
     ///
-    /// The time of the last full sync only moves forward: a full sync whose
-    /// `now` is earlier than it leaves it where it is, so a replayed old
-    /// reading cannot make the cluster look current. A single `now` that runs
-    /// ahead is kept as the last sync: once the clock is corrected, the
-    /// cluster is [`Freshness::Unverified`] and fails closed until real time
-    /// passes that reading. Every full sync also records the node's own
-    /// [`MonotonicClock`], and the age is never less than the monotonic time
-    /// since then, so the skew cannot make a cluster cut off in the meantime
-    /// read younger than it is.
+    /// A full sync records `now` as the time of the last sync, and the node's
+    /// own [`MonotonicClock`] as read before the tier was. The age is never
+    /// less than the monotonic time since then, so a `now` that runs ahead
+    /// cannot make a cluster cut off in the meantime read younger than it is,
+    /// and a replayed old `now` only makes it read older. Until the clock
+    /// passes a `now` that ran ahead, the cluster is
+    /// [`Freshness::Unverified`] and fails closed; the next full sync on the
+    /// corrected clock ends that, as it does after a clock stepped back.
     ///
     /// # Errors
     /// Returns [`GlobalTierError::QuorumUnavailable`] if this cluster is partitioned
@@ -771,6 +802,8 @@ impl ClusterRevocationNode {
         if !self.connected_to_global {
             return Err(GlobalTierError::QuorumUnavailable);
         }
+        // Read before the tier answers, so the age counts the read itself.
+        let contact = self.monotonic.now();
         let read = tier.authoritative_read()?;
         let complete = read.is_complete();
         let mut newly_applied = 0_usize;
@@ -790,12 +823,9 @@ impl ClusterRevocationNode {
         // global tier: committing a kill does not show what others committed.
         if complete {
             self.global_head = self.global_head.max(read.head_sequence);
-            self.last_global_sync = Some(
-                self.last_global_sync
-                    .map_or(now, |prev| UnixMillis(prev.0.max(now.0))),
-            );
+            self.last_global_sync = Some(now);
             // The read was live contact with the tier, whatever `now` says.
-            self.last_global_sync_monotonic = Some(self.monotonic.now());
+            self.last_global_sync_monotonic = Some(contact);
         }
         Ok(newly_applied)
     }
@@ -829,9 +859,7 @@ impl ClusterRevocationNode {
         let synced = self.last_global_sync.filter(|synced| now.0 >= synced.0)?;
         let monotonic = self
             .last_global_sync_monotonic
-            .map_or(Duration::ZERO, |at| {
-                self.monotonic.now().saturating_duration_since(at)
-            });
+            .map_or(Duration::ZERO, |at| self.monotonic.now().saturating_sub(at));
         Some(now.since(synced).max(monotonic))
     }
 
@@ -866,10 +894,11 @@ impl ClusterRevocationNode {
     ///
     /// - A listed target refuses the call, whatever else holds.
     /// - Otherwise the age of the last full sync with the global tier decides,
-    ///   by the same ladder a gateway follows: past 5 seconds only read-only
-    ///   calls and additive internal writes on trees that started before that
-    ///   sync run, past 15 minutes only read-only calls, and a cluster that has
-    ///   never synced runs nothing.
+    ///   by the same ladder a gateway follows: from 5 seconds on only
+    ///   read-only calls and additive internal writes on trees that started
+    ///   before that sync run, from 15 minutes on only read-only calls, and a
+    ///   cluster that has never synced runs nothing.
+    /// - A call that names no target is refused ([`ClusterAdmission::NoTargets`]).
     /// - While two people have declared partition mode for this cluster, a
     ///   call on a tree that started here, or one that starts a new tree here,
     ///   runs whatever its class, and must be flagged in its receipt. A kill
@@ -878,13 +907,24 @@ impl ClusterRevocationNode {
     ///   still follow the ladder, and partition mode never stands in for a
     ///   cluster that has never synced. Partition mode ends as soon as contact
     ///   returns: once this cluster has completed a full sync after the mode
-    ///   was activated, it is no longer honoured, whatever its expiry.
+    ///   was activated, it is no longer honoured, whatever its expiry. "After"
+    ///   is judged on the wall clock, the only clock the declaration and the
+    ///   sync share: the sync counts if its time is not before the
+    ///   activation. A wall clock stepped back between the activation and the
+    ///   sync can hide that sync
+    ///   until the clock passes the activation again; while syncs go on, the
+    ///   cluster is current and the mode is not used, so the exposure is that
+    ///   the declaration still covers a new cut in that window, up to its
+    ///   expiry or [`PartitionModeController::end_partition_mode`].
     pub fn admit(
         &self,
         call: &ClusterCall<'_>,
         partitions: &PartitionModeController,
         now: UnixMillis,
     ) -> ClusterAdmission {
+        if call.targets.is_empty() {
+            return ClusterAdmission::NoTargets;
+        }
         let view = self.view(call.targets, now);
         if view.listed {
             return ClusterAdmission::Revoked;
@@ -910,11 +950,15 @@ impl ClusterRevocationNode {
 
     /// Whether the tree is live: it started before the last full sync, so every
     /// kill committed before it started is on this cluster's list.
+    ///
+    /// The sync is dated `now` less its age, not by its own stamp: the age is
+    /// the longer of the wall and monotonic ages, so this date is never later
+    /// than the stamp, and a stamp taken on a clock that ran ahead cannot make
+    /// a tree that started after the sync count as live.
     fn tree_predates_sync(&self, tree: Option<TreeFacts<'_>>, now: UnixMillis) -> bool {
-        self.sync_age(now).is_some()
-            && self
-                .last_global_sync
-                .zip(tree.and_then(|tree| tree.started_at))
-                .is_some_and(|(synced, started)| (1..synced.0).contains(&started.0))
+        self.sync_age(now)
+            .map(|age| now.minus(age))
+            .zip(tree.and_then(|tree| tree.started_at))
+            .is_some_and(|(synced, started)| (1..synced.0).contains(&started.0))
     }
 }

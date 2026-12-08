@@ -8,14 +8,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tatarus_core::{PersonId, SpiffeId, Txn, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_revocation_global::{
     ClusterAdmission, ClusterCall, ClusterRevocationNode, Freshness, GlobalRevocationTier,
-    KillPropagationStatus, Operation, PartitionDeclaration, PartitionModeController,
-    RevocationTarget, TreeFacts, sign_partition_declaration,
+    KillPropagationStatus, MonotonicClock, Operation, PartitionDeclaration,
+    PartitionModeController, RevocationTarget, TreeFacts, sign_partition_declaration,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -541,4 +543,116 @@ fn a_sync_at_the_instant_of_activation_counts_as_contact() {
         ),
         ClusterAdmission::Stale(Freshness::SustainedPartition)
     );
+}
+
+/// A tree is live only if it started before the full sync as the sync's age
+/// dates it. A sync stamped on a clock 600 s ahead does not make a tree that
+/// started after the sync, in fact, count as live once the clock is
+/// corrected (independent review 6235687472).
+#[test]
+fn a_sync_stamped_on_a_clock_that_ran_ahead_does_not_make_a_later_tree_live() {
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let tier = tier(&signer);
+    let elapsed_ms = Arc::new(AtomicU64::new(0));
+    let reading = Arc::clone(&elapsed_ms);
+    let mut here =
+        ClusterRevocationNode::new(HERE).with_monotonic_clock(MonotonicClock::from_fn(move || {
+            Duration::from_millis(reading.load(Ordering::SeqCst))
+        }));
+    // The sync happens at T0 in fact, on a clock that reads T0 + 600 s.
+    here.sync_from_global(&tier, after(T0, 600)).unwrap();
+    // The clock is corrected; 700 s pass with the link cut.
+    elapsed_ms.store(700_000, Ordering::SeqCst);
+    let now = after(T0, 700);
+    assert_eq!(here.global_freshness(now), Freshness::SustainedPartition);
+
+    let caller = workload("caller");
+    let partitions = PartitionModeController::new();
+    let started_after_the_sync = Some((ELSEWHERE, after(T0, 300)));
+    let started_before_the_sync = Some((ELSEWHERE, T0.minus(Duration::from_secs(10))));
+    for operation in [Operation::ReadOnly, Operation::AdditiveInternalWrite] {
+        assert_eq!(
+            admit(
+                &here,
+                &partitions,
+                &caller,
+                operation,
+                started_after_the_sync,
+                now
+            ),
+            ClusterAdmission::Stale(Freshness::SustainedPartition),
+            "{operation:?} on a tree that started after the sync"
+        );
+        assert_eq!(
+            admit(
+                &here,
+                &partitions,
+                &caller,
+                operation,
+                started_before_the_sync,
+                now
+            ),
+            ClusterAdmission::Allowed,
+            "{operation:?} on a tree that started before the sync"
+        );
+    }
+}
+
+/// A read below quorum is not contact: the kills it holds are applied, but
+/// partition mode stays in force, as it does with no read at all.
+#[test]
+fn an_incomplete_read_does_not_end_partition_mode() {
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut tier = tier(&signer);
+    let mut here = ClusterRevocationNode::new(HERE);
+    let synced = after(T0, 10);
+    here.sync_from_global(&tier, synced).unwrap();
+    let declared_at = after(synced, 60);
+    let partitions = declared(HERE, declared_at);
+
+    tier.simulate_region_loss("r1").unwrap();
+    tier.simulate_region_loss("r2").unwrap();
+    let read_at = after(declared_at, 60);
+    assert!(!tier.authoritative_read().unwrap().is_complete());
+    here.sync_from_global(&tier, read_at).unwrap();
+    assert_eq!(here.last_global_sync(), Some(synced));
+
+    let caller = workload("caller");
+    assert_eq!(
+        admit(
+            &here,
+            &partitions,
+            &caller,
+            Operation::HighImpact,
+            Some((HERE, after(synced, 5))),
+            after(read_at, 1),
+        ),
+        ClusterAdmission::AllowedInPartitionMode
+    );
+}
+
+/// A call that names no target cannot be checked against any kill, so it is
+/// refused even on a cluster that is current.
+#[test]
+fn a_call_that_names_no_target_is_refused() {
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let tier = tier(&signer);
+    let mut here = ClusterRevocationNode::new(HERE);
+    here.sync_from_global(&tier, T0).unwrap();
+    assert_eq!(here.global_freshness(T0), Freshness::Fresh);
+    let partitions = declared(HERE, T0);
+    for operation in [Operation::ReadOnly, Operation::HighImpact] {
+        assert_eq!(
+            here.admit(
+                &ClusterCall {
+                    targets: &[],
+                    operation,
+                    tree: None,
+                },
+                &partitions,
+                T0,
+            ),
+            ClusterAdmission::NoTargets
+        );
+    }
 }

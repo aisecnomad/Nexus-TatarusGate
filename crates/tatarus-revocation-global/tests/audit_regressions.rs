@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tatarus_core::{PersonId, Sha256Digest, Subject, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
@@ -1343,14 +1343,12 @@ fn a_read_is_complete_only_with_every_sequence_up_to_the_head() {
 /// A monotonic clock the test moves by hand.
 #[derive(Clone)]
 struct ManualClock {
-    base: Instant,
     elapsed_ms: Arc<AtomicU64>,
 }
 
 impl ManualClock {
     fn new() -> Self {
         Self {
-            base: Instant::now(),
             elapsed_ms: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -1363,11 +1361,7 @@ impl ManualClock {
     fn clock(&self) -> MonotonicClock {
         let this = self.clone();
         MonotonicClock::from_fn(move || {
-            this.base
-                .checked_add(Duration::from_millis(
-                    this.elapsed_ms.load(Ordering::SeqCst),
-                ))
-                .unwrap()
+            Duration::from_millis(this.elapsed_ms.load(Ordering::SeqCst))
         })
     }
 }
@@ -1424,4 +1418,45 @@ fn a_wall_clock_held_still_does_not_keep_the_cluster_fresh() {
 
     node.sync_from_global(&tier, held).unwrap();
     assert_eq!(node.global_freshness(held), Freshness::Fresh);
+}
+
+/// The review's lockout: after a full sync on a clock that ran ahead, the
+/// next full sync on the corrected clock makes the cluster current again,
+/// rather than leaving it `Unverified` until real time passes the skewed
+/// reading.
+#[test]
+fn a_full_sync_on_the_corrected_clock_ends_the_skew_lockout() {
+    let signer = key();
+    let tier = five_regions(&signer);
+    let monotonic = ManualClock::new();
+    let mut node = ClusterRevocationNode::new("cluster-eu").with_monotonic_clock(monotonic.clock());
+    node.sync_from_global(&tier, at(600)).unwrap();
+    monotonic.advance(10);
+    assert_eq!(node.global_freshness(at(10)), Freshness::Unverified);
+
+    node.sync_from_global(&tier, at(11)).unwrap();
+    assert_eq!(node.last_global_sync(), Some(at(11)));
+    monotonic.advance(1);
+    assert_eq!(node.global_freshness(at(12)), Freshness::Fresh);
+}
+
+/// A wall clock stepped back after a full sync does not lock out a cluster
+/// that keeps syncing, and the monotonic age still bounds the step.
+#[test]
+fn a_clock_stepped_back_after_a_sync_does_not_lock_out_a_cluster_that_keeps_syncing() {
+    let signer = key();
+    let tier = five_regions(&signer);
+    let monotonic = ManualClock::new();
+    let mut node = ClusterRevocationNode::new("cluster-eu").with_monotonic_clock(monotonic.clock());
+    node.sync_from_global(&tier, at(300)).unwrap();
+    monotonic.advance(1);
+    // The clock is stepped back 200 s; syncs go on.
+    node.sync_from_global(&tier, at(101)).unwrap();
+    monotonic.advance(1);
+    assert_eq!(node.global_freshness(at(102)), Freshness::Fresh);
+
+    // Then the link is cut: the monotonic time since the last full sync,
+    // not the wall clock, ages the cluster.
+    monotonic.advance(15 * 60);
+    assert_eq!(node.global_freshness(at(103)), Freshness::Contained);
 }

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 523 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 528 named tests.
 
 ## By section
 
@@ -3851,7 +3851,7 @@ Partial; security-critical; components at level library, none.
 
 **Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until an incident commander and security, each holding that review role, sign reviews dated after the mode ended, not before it was activated and no later than they are recorded, both citing the same reconciliation report digest, which may not be all zeros. A mode ends at its declared expiry, or earlier when end_partition_mode records that contact returned; it refuses an end before the activation. No review is signed or recorded while partition mode is in force for that cluster, a renewal included. Neither reviewer may be a declarer or hold a declarer's key, and the two reviewers may not share a key. Uses that have ended without a complete review are listed. They do not block a renewal, which is a declaration dated at or before the cluster's latest use expired, when end_partition_mode did not end that use. Any other declaration is refused until every earlier use for that cluster has been reviewed, including one dated back into a use that contact ended, or into an earlier use than the latest.
 
-**Does not show.** External ticketing/audit workflow integration. Calling end_partition_mode when contact returns is the operator's duty; admission stops honouring the mode on its own once a full sync completes (RMP-059). Checking that the cited reconciliation report exists is the caller's duty.
+**Does not show.** External ticketing/audit workflow integration. Calling end_partition_mode when contact returns is the operator's duty; admission stops honouring the mode on its own once a full sync completes after the activation on the wall clock (RMP-059). A wall clock stepped back between activation and sync can hide that sync until the clock passes the activation again, so the declaration may still cover a new cut in that window, up to its expiry or end_partition_mode. Checking that the cited reconciliation report exists is the caller's duty.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
@@ -4286,7 +4286,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode. A cluster cut off from the global tier follows the degradation ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores work only for trees that start in the cluster, until a full sync completes after the mode was activated. A sync is full only if a read quorum of regions served it and it holds every sequence up to the global head; a partial read still applies its kills but leaves the cluster's freshness as it was. The age of the last full sync is the longer of the wall-clock age and the node's own monotonic time since that sync: a wall clock held still does not keep a cut-off cluster fresh, and a sync recorded on a clock that ran 600 s ahead leaves the cluster unverified until real time passes that reading, and then shows its true age, not the 4 s the wall clock alone gives.
+**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode. A cluster cut off from the global tier follows the degradation ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores work only for trees that start in the cluster, until a full sync completes after the mode was activated on the wall clock. A sync is full only if a read quorum of regions served it and it holds every sequence up to the global head; a partial read still applies its kills but leaves the cluster's freshness, and a partition mode in force, as they were. The age of the last full sync is the longer of the wall-clock age and the node's own monotonic time (CLOCK_BOOTTIME on Linux, so a suspended host counts the time it slept) since that sync: a wall clock held still does not keep a cut-off cluster fresh, a sync recorded on a clock that ran 600 s ahead leaves the cluster unverified until real time passes that reading or the next full sync on the corrected clock, and then shows its true age, not the 4 s the wall clock alone gives, and a clock stepped back after a sync does not lock out a cluster that keeps syncing. Whether a tree started before the sync is judged on the sync as its age dates it, so a stamp taken on a clock that ran ahead does not make a later tree live. A call that names no target is refused.
 
 **Does not show.** Live multi-cluster Enterprise deployment and network transport.
 
@@ -4302,6 +4302,11 @@ Tests:
 - `tatarus-revocation-global::audit_regressions::a_read_is_complete_only_with_every_sequence_up_to_the_head`
 - `tatarus-revocation-global::audit_regressions::a_sync_on_a_clock_that_ran_ahead_does_not_make_the_cluster_read_younger`
 - `tatarus-revocation-global::audit_regressions::a_wall_clock_held_still_does_not_keep_the_cluster_fresh`
+- `tatarus-revocation-global::audit_regressions::a_full_sync_on_the_corrected_clock_ends_the_skew_lockout`
+- `tatarus-revocation-global::audit_regressions::a_clock_stepped_back_after_a_sync_does_not_lock_out_a_cluster_that_keeps_syncing`
+- `tatarus-revocation-global::partition_freshness::a_sync_stamped_on_a_clock_that_ran_ahead_does_not_make_a_later_tree_live`
+- `tatarus-revocation-global::partition_freshness::an_incomplete_read_does_not_end_partition_mode`
+- `tatarus-revocation-global::partition_freshness::a_call_that_names_no_target_is_refused`
 
 ### RMP-062: Phase 2 exit: policy evaluation takes under 100 µs
 
