@@ -992,7 +992,7 @@ impl PendingAuditTicket {
     pub fn mint(
         ticket_id: TicketId,
         txn: Txn,
-        request_bytes: Vec<u8>,
+        mut request_bytes: Vec<u8>,
         created_at: UnixMillis,
         ttl: Duration,
     ) -> Result<Self, RouterError> {
@@ -1009,6 +1009,10 @@ impl PendingAuditTicket {
                 max: MAX_TICKET_REQUEST_BYTES,
             });
         }
+        // The store charges the buffer's capacity, so drop any slack a reused
+        // caller buffer carries; the retained-bytes budget then equals the
+        // length bound that `MAX_TICKET_REQUEST_BYTES` advertises.
+        request_bytes.shrink_to_fit();
         let request_digest = sha256(&request_bytes);
         Ok(Self {
             ticket_id,
@@ -1181,7 +1185,8 @@ impl PendingAuditTicketStore {
 
     /// Creates an empty ticket store with explicit limits: total tickets,
     /// unexpired tickets (terminal tombstones included) per [`Txn`], and total
-    /// retained request-byte capacity.
+    /// retained request-byte capacity. A limit of zero refuses every ticket
+    /// (fail closed), so it is a valid way to switch the audit lane off.
     #[must_use]
     pub const fn with_limits(
         max_tickets: usize,

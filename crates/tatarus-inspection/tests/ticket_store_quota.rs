@@ -138,3 +138,48 @@ fn retained_bytes_budget_bounds_memory_across_rotating_txns() {
         Some(RouterError::TicketBytesBudgetExceeded { max_bytes: 4_096 })
     );
 }
+
+#[test]
+fn reused_buffers_with_slack_are_charged_for_their_length_not_their_capacity() {
+    let clock = ManualClock::new(UnixMillis(10_000));
+    // 64 tickets of 16 bytes each fit in a 4 KiB budget; a 1 MiB reused buffer
+    // must not be charged as 1 MiB when only 16 bytes are held.
+    let mut store = PendingAuditTicketStore::with_limits(1_000, 1, 4_096);
+    for n in 0..64u32 {
+        let mut buffer = Vec::with_capacity(1 << 20);
+        buffer.extend_from_slice(&[0x5A; 16]);
+        let t = Txn::from_random([u8::try_from(n).unwrap(); 16]);
+        let ticket = PendingAuditTicket::mint(
+            ticket_id(n),
+            t,
+            buffer,
+            clock.now(),
+            DEFAULT_PENDING_TICKET_TTL,
+        )
+        .unwrap();
+        store
+            .insert(&clock, ticket)
+            .unwrap_or_else(|e| panic!("ticket {n} refused: {e:?}"));
+    }
+}
+
+#[test]
+fn zero_limits_refuse_every_ticket() {
+    let clock = ManualClock::new(UnixMillis(10_000));
+    let t = txn(0xC3);
+    let mut no_tickets = PendingAuditTicketStore::with_limits(0, 16, 1 << 20);
+    assert_eq!(
+        no_tickets.insert(&clock, mint(&clock, 1, &t, 8)),
+        Err(RouterError::TicketStoreFull { max_tickets: 0 })
+    );
+    let mut no_per_txn = PendingAuditTicketStore::with_limits(8, 0, 1 << 20);
+    assert_eq!(
+        no_per_txn.insert(&clock, mint(&clock, 2, &t, 8)),
+        Err(RouterError::TicketTxnQuotaExceeded { max_per_txn: 0 })
+    );
+    let mut no_bytes = PendingAuditTicketStore::with_limits(8, 8, 0);
+    assert_eq!(
+        no_bytes.insert(&clock, mint(&clock, 3, &t, 8)),
+        Err(RouterError::TicketBytesBudgetExceeded { max_bytes: 0 })
+    );
+}

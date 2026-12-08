@@ -2065,7 +2065,7 @@ mod tests {
     }
 
     /// Best-of-`runs` wall time of `detect_secrets` over `unit` repeated `reps` times.
-    fn secret_scan_time(unit: &str, reps: usize, runs: usize) -> std::time::Duration {
+    fn scan_wall_time(unit: &str, reps: usize, runs: usize) -> std::time::Duration {
         let input = unit.repeat(reps);
         (0..runs)
             .map(|_| {
@@ -2083,8 +2083,8 @@ mod tests {
         for unit in ["ghp_", "github_pat_", "xoxb-", "sk-", "eyJ.", "eyJ.a."] {
             // The floor keeps scheduler noise on millisecond-scale runs from failing
             // linear code; quadratic code takes tens of seconds at the larger size.
-            let small = secret_scan_time(unit, 8_000, 3).max(std::time::Duration::from_millis(10));
-            let large = secret_scan_time(unit, 32_000, 3);
+            let small = scan_wall_time(unit, 8_000, 3).max(std::time::Duration::from_millis(10));
+            let large = scan_wall_time(unit, 32_000, 3);
             assert!(
                 large < small * 8,
                 "{unit:?}: scan time grew super-linearly ({small:?} -> {large:?})"
