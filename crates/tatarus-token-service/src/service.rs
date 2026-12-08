@@ -542,8 +542,9 @@ pub enum MintError {
     /// Hop budget exhausted (`hops_left == 0` when calling an agentic target) or requested hops exceed ceiling (`RMP-031`, `RMP-045`).
     #[error("delegation hop budget exhausted or exceeds ceiling")]
     HopBudgetExhausted,
-    /// Tree call budget (`CALLS_PER_TREE = 200`) or tree lifetime (`TREE_MAX_TTL = 8h`) exceeded.
-    #[error("delegation tree lifetime expired or call budget exhausted")]
+    /// The tree has ended or would end within a second, its call budget
+    /// (`CALLS_PER_TREE = 200`) is used up, or the token presented has less than a second left.
+    #[error("delegation tree or presented token expired, or call budget exhausted")]
     TreeExpiredOrExhausted,
     /// Renewal requested outside the 15-minute [`RENEWAL_WINDOW`] without fresh actor PoP (`RMP-031`).
     #[error("15-minute renewal window expired; fresh actor proof-of-possession required")]
@@ -1143,11 +1144,15 @@ impl TokenService {
     /// Drops every delegation tree that has ended by `now`, with the lineage records of its
     /// tokens, and says how many trees went.
     ///
-    /// [`mint_root`](Self::mint_root) does this before it opens a tree, so the store does not
-    /// grow with the trees that have ever been opened. A host with long quiet periods may also
+    /// [`mint_root`](Self::mint_root) does this before it opens a tree, so the trees and
+    /// lineage records held do not grow with the trees that have ever been opened. A pod's
+    /// binding is kept ([`StoreSize::pod_bindings`]). A host with long quiet periods may also
     /// call it on a timer. Nothing can be minted from what is dropped: a tree's end is fixed
     /// when it is opened, no token outlives its tree, and a parent whose tree is gone is refused
     /// as one whose tree has ended is.
+    ///
+    /// `now` is taken as given. A time ahead of the real one drops trees that are still live,
+    /// and their tokens are refused from then on: pass the clock the mints are given.
     pub fn drop_ended_trees(&mut self, now: UnixMillis) -> usize {
         self.store.drop_ended_trees(now)
     }
@@ -1205,7 +1210,10 @@ impl TokenService {
     /// not keep every operation for ever. A Receipt WAL replica does, and refuses it, and a
     /// reader reports two intents for one operation.
     ///
-    /// `now` is this service's clock. It only moves the moment intents age out.
+    /// `now` is this service's clock, taken as given. It decides when intents age out and
+    /// which are too far ahead to take. A time ahead of the real one drops intents early, and
+    /// with one dropped a second intent for its operation is taken as new; a time behind it
+    /// refuses intents written since. Pass the clock the mints are given.
     ///
     /// # Errors
     /// - [`MintError::IntentOutsideCallWindow`] when the intent's call deadline is not after
@@ -1388,7 +1396,8 @@ impl TokenService {
     ///
     /// The root is signed with the working key only after its certificate verifies against
     /// `roots`, as every exchange and renewal is. Nothing is stored and no pod is bound unless
-    /// the token was signed, so a refused mint leaves the service as it found it.
+    /// the token was signed, so a refused mint leaves the service as it found it, less the
+    /// trees that had ended ([`drop_ended_trees`](Self::drop_ended_trees)).
     ///
     /// # Errors
     /// Returns [`MintError`] on unauthorized or revoked edge caller, unregistered agent/backend,

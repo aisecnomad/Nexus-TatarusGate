@@ -5,8 +5,8 @@
 //! [`MintPorts`], the Token Service's own stores:
 //!
 //! 1. Make the rules' first checks, which need nothing stored: the caller is
-//!    registered, the parent has not expired, and the caller is the parent's
-//!    audience. A caller that fails them causes no read.
+//!    registered, the parent has at least a second left, and the caller is
+//!    the parent's audience. A caller that fails them causes no read.
 //! 2. Where the call is under cumulative limits ([`Limit`]), read its
 //!    dispatch intent from the Receipt WAL ([`Intent`]), once, and refuse the
 //!    call unless the intent is durable and is for this call: the same tree,
@@ -118,9 +118,9 @@ pub struct Snapshot {
 ///
 /// The store keeps a tree's record at least until the tree ends, and every
 /// lineage record at least as long as its tree's. No token outlives its tree,
-/// and [`mint`] reads only for a parent that has not expired, so a record
-/// that is not found was lost: [`mint`] answers it as an outage, never as a
-/// refusal of a token the issuer signed.
+/// and [`mint`] reads only for a parent with at least a second left, so a
+/// record that is not found was lost: [`mint`] answers it as an outage, never
+/// as a refusal of a token the issuer signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stored {
     /// The tree's record and the parent's lineage record.

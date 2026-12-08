@@ -24,7 +24,14 @@ use tatarus_trust::{
 };
 
 /// Schema identifier for the Phase 1 minimal signed entry file (`RMP-043`).
-pub const MINIMAL_ENTRY_SCHEMA: &str = "tatarusgate/minimal-entry-catalog/v1";
+///
+/// `v2` is `v1` with one more member: an agent's
+/// [`supported_scopes`](MinimalAgentEntry::supported_scopes), which a grant toward the agent
+/// is held to. A `v1` file is refused ([`CatalogError::InvalidHeader`]): where it grants a
+/// scope toward an agent, the agent declared none, and a reader that does not know the
+/// member cannot read a file that carries it. Sign the file again as `v2`, with the scopes
+/// each called agent accepts.
+pub const MINIMAL_ENTRY_SCHEMA: &str = "tatarusgate/minimal-entry-catalog/v2";
 
 /// The fewest registry reviewers whose signatures an entry file needs.
 ///
@@ -191,7 +198,11 @@ fn check_grants(
     agents_by_name: &BTreeMap<BackendName, MinimalAgentEntry>,
 ) -> Result<(), CatalogError> {
     for (target, scopes) in &agent.allowed_targets {
-        let accepted = match (backends_by_name.get(target), agents_by_name.get(target)) {
+        // A candidate is not in the catalog yet, and may still grant toward itself.
+        let callee = agents_by_name
+            .get(target)
+            .or_else(|| (*target == agent.name).then_some(agent));
+        let accepted = match (backends_by_name.get(target), callee) {
             (Some(backend), _) => Some(&backend.supported_scopes),
             // An agent with no audience cannot be called.
             (None, Some(callee)) => callee
@@ -527,8 +538,9 @@ impl SignedEntryCatalog {
 /// Validates and signs a [`MinimalEntryCatalogDoc`] into canonical DSSE envelope bytes (`RMP-043`).
 ///
 /// # Errors
-/// Returns [`CatalogError`] if validation fails or `signers` do not satisfy `min_reviewers`
-/// distinct [`Role::RegistryReviewer`] people.
+/// Returns [`CatalogError`] if validation fails or `signers` are fewer distinct
+/// [`Role::RegistryReviewer`] people than `min_reviewers`, or than [`MIN_ENTRY_REVIEWERS`]
+/// where `min_reviewers` is lower.
 pub fn sign_minimal_entry_catalog(
     doc: &MinimalEntryCatalogDoc,
     roots: &TrustRoots,

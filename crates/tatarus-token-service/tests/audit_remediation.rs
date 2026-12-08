@@ -22,6 +22,7 @@ use tatarus_crypto::{SignatureAlgorithm, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_registry::StateIsolation;
 use tatarus_token::{MAX_PINNED_KEYS, MAX_TARGETS};
+use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
     CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry, MintError,
     RenewalRequest, ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest,
@@ -906,16 +907,55 @@ fn a_candidate_agent_is_held_to_the_rules_of_the_file() {
         );
     };
     // A backend that is not registered, a scope a backend does not support, a scope an agent
-    // does not accept, and the candidate itself, which is not registered yet.
+    // does not accept, and the candidate itself, which has no audience and accepts no scope.
     grant_refused("unknown-mcp", "ledger:read");
     grant_refused("ledger-mcp", "payments:refund");
     grant_refused("specialist-agent", "payments:refund");
     grant_refused("reporting-agent", "a2a:invoke");
+
+    // A candidate that can be called may grant toward itself the scopes it accepts, as the
+    // same entry may in a signed file, and no others.
+    let callable = |granted: &str| {
+        let mut entry = candidate();
+        entry.resource_uri = Some(ResourceUri::parse("https://reporting.internal/a2a").unwrap());
+        entry.supported_scopes = scopes(&["a2a:invoke"]);
+        entry.allowed_targets = [(name("reporting-agent"), scopes(&[granted]))].into();
+        entry
+    };
+    assert_eq!(
+        catalog.check_agent_admission(&callable("a2a:invoke")),
+        Ok(())
+    );
+    let mut in_a_file = world.default_catalog_doc();
+    in_a_file.agents.push(callable("a2a:invoke"));
+    assert!(world.try_load_catalog(&in_a_file).is_ok());
+    assert_eq!(
+        catalog.check_agent_admission(&callable("ledger:read")),
+        Err(CatalogError::InvalidGrantTarget {
+            agent: name("reporting-agent"),
+            backend: name("reporting-agent"),
+        })
+    );
+}
+
+/// `F118-3`: the file's schema changed when agents began to declare the scopes they accept. A
+/// file of the schema before it is not loaded: its grants toward agents were never held to a
+/// declared scope.
+#[test]
+fn an_entry_file_of_the_schema_before_declared_agent_scopes_is_not_loaded() {
+    let world = Phase1World::new();
+    let mut earlier = world.default_catalog_doc();
+    earlier.schema = "tatarusgate/minimal-entry-catalog/v1".to_owned();
+    assert_eq!(
+        world.try_load_catalog(&earlier).err(),
+        Some(CatalogError::InvalidHeader)
+    );
+    assert_eq!(MINIMAL_ENTRY_SCHEMA, "tatarusgate/minimal-entry-catalog/v2");
 }
 
 /// `F118-6`: the store holds the trees that are live, not every tree there has been. A tree that
-/// has ended goes with the lineage records of its tokens when the next tree is opened, and what
-/// it leaves behind is refused as it was before.
+/// has ended goes with the lineage records of its tokens when the next tree is opened, and a
+/// token of a tree that was dropped mints nothing.
 #[test]
 fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
     let world = Phase1World::new();
@@ -942,13 +982,14 @@ fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
 
     // One tree with a root and a renewal: two lineage records.
     let first = open(&mut svc, 61, b"pod-61", T0);
-    svc.renew(
-        renewal(&first.compact_jws, "ledger-mcp", &edge),
-        &world.roots,
-        &rev,
-        T0.plus(Duration::from_secs(5)),
-    )
-    .unwrap();
+    let renewed = svc
+        .renew(
+            renewal(&first.compact_jws, "ledger-mcp", &edge),
+            &world.roots,
+            &rev,
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap();
     let ends_at = svc.txn_record(&first.claims.txn).unwrap().expires_at;
     let held = svc.store_size();
     assert_eq!((held.trees, held.lineages), (1, 2));
@@ -959,18 +1000,6 @@ fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
     let held = svc.store_size();
     assert_eq!((held.trees, held.lineages), (2, 3));
 
-    // What the ended tree is told does not depend on whether it has been dropped yet.
-    let refused = |svc: &mut TokenService| {
-        svc.renew(
-            renewal(&first.compact_jws, "ledger-mcp", &edge),
-            &world.roots,
-            &rev,
-            ends_at,
-        )
-        .unwrap_err()
-    };
-    let before = refused(&mut svc);
-
     // The first tree has ended. Nothing is dropped behind a caller's back, and a scheduler may
     // ask; the tree that is live stays, with its record.
     assert_eq!(svc.drop_ended_trees(just_before), 0);
@@ -980,7 +1009,23 @@ fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
     assert_eq!((held.trees, held.lineages), (1, 1));
     assert!(svc.txn_record(&first.claims.txn).is_none());
     assert!(svc.txn_record(&second.claims.txn).is_some());
-    assert_eq!(refused(&mut svc), before);
+
+    // No token outlives its tree, so a token of a dropped tree is refused for its expiry
+    // before the store is asked. Under a clock that ran back the token verifies again, and
+    // then it is the store that refuses it: its tree is gone, and nothing is minted.
+    let ran_back = T0.plus(Duration::from_secs(10));
+    assert_eq!(
+        svc.renew(
+            renewal(&renewed.compact_jws, "ledger-mcp", &edge),
+            &world.roots,
+            &rev,
+            ran_back,
+        )
+        .unwrap_err(),
+        MintError::TreeExpiredOrExhausted
+    );
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (1, 1));
 
     // Opening a tree makes the room itself.
     let after_second = svc
