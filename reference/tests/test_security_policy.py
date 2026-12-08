@@ -27,6 +27,7 @@ class SecurityPolicy(unittest.TestCase):
             "contracts/",
             "schemas/",
             "fuzz/",
+            "examples/",
             "tools/",
             ".github/workflows/",
         ):

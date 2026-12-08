@@ -209,6 +209,8 @@ spec:
           port: 443
 ---
 # The API group is not decided. This placeholder does not claim a project domain.
+# RoutePolicy and its field names are proposed: the specification defines what
+# a route may set, not this resource.
 apiVersion: tatarus.example/v1alpha1
 kind: RoutePolicy
 metadata:
@@ -221,12 +223,13 @@ spec:
     routerMode: deep_on_risk
   delegation:
     maxHops: 2
-    stateIsolation: per_txn_pod
 ```
 
 A route policy does not set data zones. The zone of each input comes from its source, never from the route, and a source with no valid grant in the Registry is Zone 3. See [Data Zones](architecture.md#data-zones).
 
-A route policy cannot turn the fast path off. It screens every inspected message, and on a model route such as this one a late or absent fast path gives 503.
+A route policy does not set state isolation either. Each agent and MCP server declares `stateIsolation` in its Registry entry, which two reviewers sign with the entry's grants, and an entry without it is treated as `shared_mutable`.
+
+A route policy cannot turn the fast path off. As specified, the fast path screens every inspected message, and on a model route such as this one a late or absent fast path gives 503 (specification, *When a dependency is down*). That handling is not built yet: `tatarus-inspection` implements the fast-path detectors and the deep path's outage handling, not the fast-path miss.
 
 ## Step 6: Verify **[future — use `tatarusctl receipt-verify` and `examples/local_drill.py` today]**
 
@@ -274,11 +277,11 @@ A deployment that handles regulated data does not pass Step 1 before Release 2 (
 | `engine.policy.bundlePath` | `values.yaml` | Path to the signed Cedar policy bundle |
 | `keyManager.provider` | `values.yaml` | `aws-kms`, `azure-keyvault`, `gcp-kms`, `pkcs11` |
 | `auth.issuer` | `values.yaml` | OIDC issuer URL for user authentication |
-| `spec.inspection.routerMode` | `RoutePolicy` CRD | When the deep path runs: `deep_on_risk` (the default), `deep_always`, or `fast_only`. A route that carries `code_execution` or `financial_transaction` cannot be set to `fast_only` |
-| `spec.inspection.deepPath` | `RoutePolicy` CRD | `inline` for a route that is not high-impact, or `hold`, the default on a high-impact route |
+| `spec.inspection.routerMode` (proposed) | `RoutePolicy` CRD | When the deep path runs, in the specification's three router modes as `tatarus_inspection::RouterMode` names them: `deep_on_risk` (the default), `deep_always`, or `fast_only`. A route that carries `code_execution` or `financial_transaction` cannot be set to `fast_only` |
+| `spec.inspection.deepPath` (proposed) | `RoutePolicy` CRD | `inline` for a route that is not high-impact, or `hold`, the default on a high-impact route |
 | `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | Unset or `pass_tainted`. When unset, a late or absent fast path gives 503. With `pass_tainted`, content on a tree not yet tainted passes uninspected and the tree takes the `untrusted_content` and `sensitive_data` flags. High-impact actions, external egress, model routes, memory writes, calls to a trust tier 2 or 3 destination and MNPI-governed routes get 503 whatever this field says |
-| `spec.delegation.maxHops` | `RoutePolicy` CRD | Maximum delegation depth (platform ceiling: 3) |
-| `spec.delegation.stateIsolation` | `RoutePolicy` CRD | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` |
+| `spec.delegation.maxHops` (proposed) | `RoutePolicy` CRD | Hop budget: how many agent callees a tree may pass through. The default is 2 and the ceiling is 3 |
+| `stateIsolation` | Registry entry | Not a route setting. Mandatory on every agent and MCP server entry and signed by two reviewers with the entry's grants: `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable`. An entry without it is treated as `shared_mutable` |
 
 ---
 
