@@ -119,6 +119,62 @@ class CheckActionPins(unittest.TestCase):
     def test_main_reports_zero_when_no_workflows(self):
         self.assertEqual(cap.main(["check", str(self.root)]), 0)
 
+    def test_flow_style_uses_unpinned_and_checkout_are_caught(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - { uses: actions/checkout@main }\n"
+        )
+        self.assertTrue(any("not a 40-hex commit SHA" in e for e in errors), errors)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_flow_style_checkout_with_inline_persist_false_passes(self):
+        errors, _ = self.check(
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - {{ uses: actions/checkout@{SHA}, with: {{ persist-credentials: false }} }}\n"
+        )
+        self.assertEqual(errors, [])
+
+    def test_write_all_and_unallowlisted_write_permissions_rejected(self):
+        errors, _ = self.check("permissions: write-all\njobs:\n  a:\n    steps: []\n")
+        self.assertTrue(any("write-all" in e for e in errors), errors)
+
+        errors, _ = self.check(
+            "permissions:\n  contents: write\njobs:\n  a:\n    steps: []\n"
+        )
+        self.assertTrue(any("unallowlisted write permission" in e for e in errors), errors)
+
+        errors, _ = self.check(
+            "permissions:\n  contents: read\njobs:\n  rogue:\n    permissions:\n      contents: write\n    steps: []\n"
+        )
+        self.assertTrue(any("unallowlisted write permission" in e for e in errors), errors)
+
+    def test_pull_request_target_rejected(self):
+        for body in (
+            "on:\n  pull_request_target:\npermissions: {}\njobs:\n  a:\n    steps: []\n",
+            "on: [push, pull_request_target]\npermissions: {}\njobs:\n  a:\n    steps: []\n",
+        ):
+            errors, _ = self.check(body)
+            self.assertTrue(any("pull_request_target" in e for e in errors), errors)
+
+    def test_malformed_docker_digest_rejected(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: docker://alpine@sha256:deadbeef\n"
+        )
+        self.assertTrue(any("docker image" in e for e in errors), errors)
+
+    def test_commented_persist_credentials_does_not_satisfy_checkout(self):
+        errors, _ = self.check(
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # persist-credentials: false\n"
+        )
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_preceding_checkout_persist_false_does_not_satisfy_next_checkout_step(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n          persist-credentials: false\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n          path: .ci/peer\n"
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(":8: actions/checkout without `persist-credentials: false`", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()
