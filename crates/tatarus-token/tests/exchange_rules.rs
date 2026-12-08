@@ -916,12 +916,22 @@ fn a_child_that_the_parents_expiry_would_leave_under_a_second_is_refused() {
         refused(world.run(&coordinator, &parent, &request, now)),
         ExchangeError::ParentExpired
     );
+}
 
-    // A full second left is the least that is minted, and it is not charged
-    // until it is.
-    let ok = world.run(&coordinator, &parent, &request, NOW).unwrap();
-    assert_eq!(ok.claims.exp, parent.exp);
-    assert_eq!(ok.tree.calls_made(), world.tree.calls_made() + 1);
+#[test]
+fn a_parent_with_one_second_left_yields_a_child_that_expires_with_it() {
+    // The shared exchange vector for INV-02 vector 2.1: one second is the
+    // least that is minted, the child's `exp` is the parent's, and the mint is
+    // charged to the tree.
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let mut parent = world.root();
+    parent.exp = NOW.as_secs() + 1;
+    let minted = world
+        .run(&coordinator, &parent, &ask(RECONCILER, "agent:invoke"), NOW)
+        .unwrap();
+    assert_eq!(minted.claims.exp, parent.exp);
+    assert_eq!(minted.tree.calls_made(), world.tree.calls_made() + 1);
 }
 
 // ---------------------------------------------------------------------------

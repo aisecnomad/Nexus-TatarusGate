@@ -2192,13 +2192,23 @@ evidence:
 
     '
 - requirement: DEL-074
-  covers: full
+  covers: partial
   tests:
-  - tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime
+  - tatarus-token::exchange_rules::a_child_is_capped_at_its_parents_expiry
+  - tatarus-token::exchange_rules::a_parent_with_one_second_left_yields_a_child_that_expires_with_it
+  - tatarus-token::exchange_rules::a_child_that_the_parents_expiry_would_leave_under_a_second_is_refused
+  - tatarus-token::exchange_rules::an_expired_parent_is_refused_at_its_exp_and_not_before
   - tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree
-  shows: 'A parent with 5 seconds left yields a child that lives 60 seconds, past the parent''s `exp`.
-    What caps a child is the tree''s record: its expiry and the session''s end (a session ending in 30
-    seconds gives a 30-second child). Every token stays at most 60 seconds.
+  shows: 'A parent with 5 seconds left yields a child that expires with it, and a child never outlives its
+    parent. A requested lifetime of 15 seconds under a full parent gives a 15-second child. A parent
+    with 1 second left still yields a child, and one with under a second left is refused before the
+    tree is charged. The tree''s record also caps a child: its expiry and the session''s end (a session
+    ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds.
+
+    '
+  not_shown: 'That work longer than one token continues by renewal, and that no tree is cut off at 120
+    seconds: the exchange tests do not run a workflow across several tokens. The TypeScript and Python
+    implementations are not shown to apply the same vector here.
 
     '
 - requirement: DEL-075

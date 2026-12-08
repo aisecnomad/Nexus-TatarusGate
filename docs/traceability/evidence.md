@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 488 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 491 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-cr
 | Enforcement modes | MODE | 182 | 0 | 27 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 20 |
-| Delegation | DEL | 124 | 4 | 44 |
+| Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 5 |
@@ -1637,14 +1637,19 @@ Tests:
 - `tatarus-token::mint_transaction::a_mint_that_loses_every_race_is_an_outage_and_charges_nothing`
 - `tatarus-token::mint_transaction::concurrent_mints_never_spend_one_call_twice`
 
-### DEL-074: Rejected alternative: child tokens are not capped at the parent's remaining lifetime
+### DEL-074: Rejected alternative: no 120-second tree-wide ceiling; a child expires no later than its parent
 
-Full; not security-critical; components at level library.
+Partial; not security-critical; components at level library.
 
-**Shows.** A parent with 5 seconds left yields a child that lives 60 seconds, past the parent's `exp`. What caps a child is the tree's record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds.
+**Shows.** A parent with 5 seconds left yields a child that expires with it, and a child never outlives its parent. A requested lifetime of 15 seconds under a full parent gives a 15-second child. A parent with 1 second left still yields a child, and one with under a second left is refused before the tree is charged. The tree's record also caps a child: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds.
+
+**Does not show.** That work longer than one token continues by renewal, and that no tree is cut off at 120 seconds: the exchange tests do not run a workflow across several tokens. The TypeScript and Python implementations are not shown to apply the same vector here.
 
 Tests:
-- `tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime`
+- `tatarus-token::exchange_rules::a_child_is_capped_at_its_parents_expiry`
+- `tatarus-token::exchange_rules::a_parent_with_one_second_left_yields_a_child_that_expires_with_it`
+- `tatarus-token::exchange_rules::a_child_that_the_parents_expiry_would_leave_under_a_second_is_refused`
+- `tatarus-token::exchange_rules::an_expired_parent_is_refused_at_its_exp_and_not_before`
 - `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
 
 ### DEL-075: Hop spending follows what the callee is, never how it is reached

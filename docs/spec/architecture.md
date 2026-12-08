@@ -547,7 +547,7 @@ The Token Service refuses any exchange that breaks one of these rules.
 - A scope means something only at its audience. Narrowing is checked on typed grants: the tool, the resource, the action and its constraints. Scope strings are never compared across audiences. Two services that happen to use the same string grant nothing to each other, and a scope is never copied from a token for one audience into a token for another.
 A call budget completes the bounds: a tree may make 200 calls by default (callsPerTxn).
 
-One alternative was rejected. Capping each child token at its parent's remaining lifetime, with a ceiling of 120 seconds, would end every tree within two minutes, and no workflow that contains a model call can meet that. The tree's lifetime is therefore set by the txn record, and each token stays short.
+One alternative was rejected: a tree-wide ceiling of 120 seconds, which would end every tree within two minutes, and no workflow that contains a model call can meet that. The tree's lifetime is therefore set by the txn record, and each token stays short. A child never outlives its parent: it expires at the earliest of now plus the lifetime asked (60 seconds at most), its parent's expiry and the tree's end, and a parent with less than a second left is not exchanged. Work that outlasts one token continues by renewal, which needs no parent token.
 
 
 ### What spends a hop
