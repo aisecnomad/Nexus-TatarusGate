@@ -538,14 +538,22 @@ class Gateway(unittest.TestCase):
             with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
                 conn.execute("INSERT INTO revoked VALUES (?)", (txn,))
 
-            # 2. Truncating the tail receipt breaks the external signed anchor at startup.
+            # 2. Truncating the tail receipt breaks the external signed anchor at startup
+            # and sync_anchor must refuse to re-sign a truncated receipt chain.
             with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
+                saved_seq2 = conn.execute(
+                    "SELECT seq, body, signature, wire FROM receipt WHERE seq=2"
+                ).fetchone()
                 conn.execute("DELETE FROM receipt WHERE seq=2")
             with self.assertRaises(ValueError):
                 Node(node_dir)
+            with self.assertRaises(ValueError):
+                evidence.sync_anchor(node_dir / "evidence.db", key)
+            with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
+                conn.execute("INSERT INTO receipt VALUES (?, ?, ?, ?)", saved_seq2)
+            Node(node_dir)
 
             # 3. Rewriting active route table without updating the signed anchor is detected.
-            evidence.sync_anchor(node_dir / "evidence.db", key)
             with evidence.transaction(node_dir / "evidence.db", write=True) as conn:
                 conn.execute("INSERT OR REPLACE INTO active VALUES (1, 99, 'forged')")
             with self.assertRaises(ValueError):
