@@ -35,7 +35,8 @@ pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Default wrong entry-code attempts before a ticket is permanently voided (`APR-Q3`).
 pub const MAX_WRONG_CODE_ATTEMPTS: u8 = 3;
 
-/// Default for [`TicketSpec::distinct_person_across_rules`]: one person may satisfy at
+/// Recommended value of [`TicketSpec::distinct_person_across_rules`] (`TicketSpec` has no
+/// `Default`; callers set the field): one person may satisfy at
 /// most one holding rule of a ticket (`ADR 0012`, "two approvers are two distinct people").
 pub const DEFAULT_DISTINCT_PERSON_ACROSS_RULES: bool = true;
 
@@ -358,7 +359,7 @@ pub struct TicketSpec {
     /// Minimum reading duration before flagging a rubber-stamp decision (`APR-118`).
     pub min_read_duration: Duration,
     /// Whether one person may satisfy at most one holding rule of this ticket
-    /// (defaults to [`DEFAULT_DISTINCT_PERSON_ACROSS_RULES`], `true`). When `true`, a person
+    /// (callers set it; the recommended value is [`DEFAULT_DISTINCT_PERSON_ACROSS_RULES`], `true`). When `true`, a person
     /// who already approved one group rule is refused with
     /// [`ApprovalError::DuplicateApproverAcrossRules`] on any other group rule, so a ticket
     /// with several group rules needs several distinct humans. `SelfUser` rules are not
