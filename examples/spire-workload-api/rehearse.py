@@ -26,23 +26,47 @@ ARCHIVE_SHA256 = "7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1
 
 # What a failure may print goes to a public CI log. The credentials here are disposable, and
 # the habit of printing them is not one to keep, so everything shaped like one is masked:
-# a compact JWT, a run of hexadecimal (an identifier or a join token), and a run of base64
-# (key or certificate material). A long run of one case, such as a file path, is left: it is
-# what makes the log worth reading.
+# a compact JWT, a run of hexadecimal (an identifier or a join token) together with whatever
+# base64 follows it, and a run of base64 (key or certificate material) that mixes upper case,
+# lower case and digits. A path is what makes the log worth reading, so a run that starts
+# with "/" is read one segment at a time: a segment is masked only if it is shaped like a
+# credential itself.
+JWT_LIKE = r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
 CREDENTIAL_LIKE = re.compile(
-    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
-    r"|[A-Za-z0-9+/_-]{32,}={0,2}"
-    r"|[A-Fa-f0-9-]{24,}")
+    rf"(?P<jwt>{JWT_LIKE})"
+    r"|(?P<path>(?:/[A-Za-z0-9._+=-]+)+/?)"
+    r"|(?P<hex>[A-Fa-f0-9-]{24,}[A-Za-z0-9+/_-]*={0,2})"
+    r"|(?P<base64>[A-Za-z0-9+/_-]{32,}={0,2})")
+HEX_RUN = re.compile(r"[A-Fa-f0-9-]{24,}")
 CREDENTIAL_WORDS = ("token", "private", "secret", "password", "bearer")
+
+
+def _mixed(text):
+    return (any(c.isupper() for c in text) and any(c.islower() for c in text)
+            and any(c.isdigit() for c in text))
+
+
+def _hex_run(text):
+    # At least sixteen hexadecimal digits: a line of dashes is not an identifier.
+    return any(sum(c != "-" for c in run) >= 16 for run in HEX_RUN.findall(text))
+
+
+def _segment(segment):
+    if re.search(JWT_LIKE, segment) or _hex_run(segment) or (len(segment) >= 20 and _mixed(segment)):
+        return "<redacted>"
+    return segment
 
 
 def redact(text):
     def mask(match):
         run = match[0]
-        base64_only = not run.startswith("eyJ") and re.fullmatch(r"[A-Fa-f0-9-]+", run) is None
-        mixed = (any(c.isupper() for c in run) and any(c.islower() for c in run)
-                 and any(c.isdigit() for c in run))
-        return run if base64_only and not mixed else "<redacted>"
+        if match["path"]:
+            return "/".join(_segment(segment) for segment in run.split("/"))
+        if match["hex"] and not _hex_run(run):
+            return run
+        if match["base64"] and not _mixed(run):
+            return run
+        return "<redacted>"
     return CREDENTIAL_LIKE.sub(mask, text)
 
 
@@ -57,7 +81,9 @@ def log_tail(text, lines=8):
 def run(args, timeout=5):
     result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
-        reason = redact(result.stderr[:600])
+        # Masked before it is cut: a credential cut at the limit could leave a remainder too
+        # short to be recognised.
+        reason = redact(result.stderr)[:600]
         raise RuntimeError(f"{Path(args[0]).name} {args[1]} failed: {reason.strip()}")
     return result.stdout
 

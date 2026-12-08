@@ -27,6 +27,16 @@ regexes = [
 '''^sk-live-0123456789abcdef$''',
 ]
 
+[[rules.allowlists]]
+description = "Synthetic key material and a hexadecimal run in the SPIRE rehearsal log-redaction tests"
+condition = "AND"
+paths = ['''(^|/)tools/ci/tests/test_spire_rehearsal_log\.py$''']
+regexTarget = "secret"
+regexes = [
+'''^MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgVcB/UNPxalR9zDYAjQIfjojUDiQuGnSJrFEEzZPT$''',
+'''^abcdef0123456789abcdef01$''',
+]
+
 [[rules]]
 id = "jwt"
 
@@ -36,3 +46,10 @@ condition = "AND"
 paths = ['''(^|/)crates/tatarus-crypto/src/jws\.rs$''']
 regexTarget = "secret"
 regexes = ['''^eyJhbGciOiJFUzI1NiJ9\.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ\.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q$''']
+
+[[rules.allowlists]]
+description = "Synthetic unsigned token in the SPIRE rehearsal log-redaction tests"
+condition = "AND"
+paths = ['''(^|/)tools/ci/tests/test_spire_rehearsal_log\.py$''']
+regexTarget = "secret"
+regexes = ['''^eyJhbGciOiJFUzI1NiJ9\.eyJzdWIiOiJzcGlmZmU6Ly9leGFtcGxlIn0\.c2lnbmF0dXJlLWJ5dGVzLWhlcmU$''']
