@@ -26,7 +26,12 @@
 //! - [`ticket`]: single-use ticket lifecycle (`Pending -> Approved -> Redeemed`,
 //!   plus terminal `Denied`, `Expired`, `Void`), brute-force wrong-code voiding,
 //!   separation-of-duties and transitive linked-tree eligibility, rota on-duty
-//!   checks, mid-flight user deactivation, Engine `VerifiedApprovals` emission,
+//!   checks, challenges bound server-side to the holding rule they were issued
+//!   for, distinct people across a ticket's group rules (unless the ticket opts
+//!   out with `distinct_person_across_rules`), re-checking at mint and on Engine
+//!   retry that the signing credential still binds to the same person and key,
+//!   mid-flight user
+//!   deactivation, Engine `VerifiedApprovals` emission,
 //!   and Token Service single-use mint redemption emitting
 //!   [`tatarus_wal::statement::ApprovalUse`], plus protocol pause signals.
 //! - [`display`]: deterministic signing-page and independent-notice rendering
@@ -81,11 +86,11 @@ pub use throughput::{
     TREE_STATE_TTL, ThroughputGovernor, ThroughputLimits, ThroughputRefusal,
 };
 pub use ticket::{
-    CHALLENGE_TTL, ChallengeId, DEFAULT_MIN_READ_DURATION, DEFAULT_POLL_AFTER_MS, ExclusionContext,
-    HoldingRule, MAX_ASYNC_TTL, MAX_WRONG_CODE_ATTEMPTS, PauseSignal, ProtocolSurface,
-    RecordedApproval, Redemption, RetryCaller, SINGLE_APPROVER_TTL, TWO_APPROVER_TTL, Ticket,
-    TicketProgress, TicketSpec, TicketState, VoidReason, check_on_duty_availability,
-    pause_signal_for_ticket,
+    CHALLENGE_TTL, ChallengeId, DEFAULT_DISTINCT_PERSON_ACROSS_RULES, DEFAULT_MIN_READ_DURATION,
+    DEFAULT_POLL_AFTER_MS, ExclusionContext, HoldingRule, MAX_ASYNC_TTL, MAX_WRONG_CODE_ATTEMPTS,
+    PauseSignal, ProtocolSurface, RecordedApproval, Redemption, RetryCaller, SINGLE_APPROVER_TTL,
+    TWO_APPROVER_TTL, Ticket, TicketProgress, TicketSpec, TicketState, VoidReason,
+    check_on_duty_availability, pause_signal_for_ticket,
 };
 pub use webauthn::{
     AssertionError, AssertionResponse, Ceremony, RelyingParty, VerifiedAssertion,
@@ -153,6 +158,10 @@ pub enum ApprovalError {
     /// The same person already recorded an approval for this holding rule.
     #[error("approver has already signed for this holding rule")]
     DuplicateApproverForRule,
+    /// The same person already approved another holding rule of this ticket, and the
+    /// ticket requires distinct people across rules.
+    #[error("approver has already signed for another holding rule of this ticket")]
+    DuplicateApproverAcrossRules,
     /// Entry mode is required, and the typed code is missing or wrong, or no key was supplied.
     #[error("entry confirmation code is missing or invalid")]
     EntryCodeInvalid,
@@ -181,7 +190,8 @@ impl ApprovalError {
             | Self::UnknownActorInChain
             | Self::UnknownHoldingRule
             | Self::NotEligible(_)
-            | Self::DuplicateApproverForRule => Reason::PolicyError,
+            | Self::DuplicateApproverForRule
+            | Self::DuplicateApproverAcrossRules => Reason::PolicyError,
             Self::Crypto => Reason::DependencyUnavailable,
         }
     }

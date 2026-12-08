@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use tatarus_approval::{
-    ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode, HoldingRule, PreviewBinding,
-    RelyingParty, SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
+    ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode,
+    DEFAULT_DISTINCT_PERSON_ACROSS_RULES, HoldingRule, PreviewBinding, RelyingParty,
+    SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
 };
 use tatarus_canon::{Limits, Object, Value, canonical_bytes_of, parse};
 use tatarus_core::{
@@ -55,6 +56,9 @@ pub(crate) struct TestWorld {
     pub(crate) alice_user: UserHandle,
     pub(crate) bob_user: UserHandle,
     pub(crate) linked_user_handle: UserHandle,
+    file: RegistryFile,
+    roots: TrustRoots,
+    reviewers: [SigningKey; 2],
     _dir: TempDir,
 }
 
@@ -358,7 +362,8 @@ impl TestWorld {
             });
         file.generated_at = T0;
 
-        let signers: [&dyn Signer; 2] = [&rev_a_key, &rev_b_key];
+        let reviewers = [rev_a_key, rev_b_key];
+        let signers: [&dyn Signer; 2] = [&reviewers[0], &reviewers[1]];
         let envelope = sign_registry(&file, &signers).unwrap();
         let env_bytes = canonical_bytes_of(&envelope).unwrap();
 
@@ -375,8 +380,26 @@ impl TestWorld {
             alice_user,
             bob_user,
             linked_user_handle,
+            file,
+            roots,
+            reviewers,
             _dir: dir,
         }
+    }
+
+    /// Loads a successor Registry (next version, same reviewers and roots) after
+    /// `edit` changed the file, so a test can model an operator removing or
+    /// rebinding an approver's credential while a ticket is in flight.
+    pub(crate) fn registry_with(&self, edit: impl FnOnce(&mut RegistryFile)) -> Registry {
+        let mut file = self.file.clone();
+        file.version = file.version.saturating_add(1);
+        edit(&mut file);
+        let signers: [&dyn Signer; 2] = [&self.reviewers[0], &self.reviewers[1]];
+        let envelope = sign_registry(&file, &signers).unwrap();
+        let env_bytes = canonical_bytes_of(&envelope).unwrap();
+        let dir = TempDir::new().unwrap();
+        let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
+        Registry::load(&env_bytes, &self.roots, &guard, T0).unwrap()
     }
 
     pub(crate) fn sample_subject(
@@ -433,6 +456,7 @@ impl TestWorld {
             async_ttl: None,
             max_wrong_code_attempts: 3,
             min_read_duration: Duration::from_secs(3),
+            distinct_person_across_rules: DEFAULT_DISTINCT_PERSON_ACROSS_RULES,
         }
     }
 }
