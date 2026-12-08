@@ -23,12 +23,13 @@ This document expands the ten core invariants with concrete test vectors (or pro
 
 ## INV-03: Byte-exact authorization
 
-**Formal property:** The SHA-256 of the bytes forwarded to the backend equals the SHA-256 of the authorized request (after any verified mutation).
+**Formal property:** The SHA-256 of the bytes forwarded to the backend equals the SHA-256 of the authorized request (after any verified mutation). The bytes are the JCS (RFC 8785) canonical bytes of the authorized request, under the V9 Range rule: below 2^53 in magnitude a number is the nearest IEEE-754 double, written in the ECMAScript form RFC 8785 requires; magnitudes from 2^53 inclusive to 1e21 exclusive are refused; at or above 1e21 a number is accepted only when the canonical spelling of that double means exactly the decimal that was written, and a number written as plain digits must be that spelling; a large-number literal longer than 64 characters is refused. Rule R is superseded. (Oracles: `contracts/jcs/python/canon.py`, `contracts/jcs/go/canon.go`; wire enforcement: `reference/tatarusgate/protocol.py`; tests: `reference/tests/test_number_profile.py`.)
 
 **Test vectors:**
 - Vector 3.1: Mutation applied by Engine. Forwarded body digest matches authorized digest.
 - Vector 3.2: Proxy attempts to rewrite body after authorization → reject and alert.
 - Vector 3.3: Response body for MCP tool result is bound to the original intent digest.
+- Vector 3.4: A request carrying `[1e17]` is refused (magnitude in [2^53, 1e21)); a request carrying `[1E30]` is accepted (canonical spelling `1e+30` means exactly the decimal written); a request carrying `9007199254740994` (2^53 + 2) is refused.
 
 ## INV-04: Fail-closed on any trust dependency
 
