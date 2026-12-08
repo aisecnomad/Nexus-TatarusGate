@@ -309,6 +309,9 @@ struct IdentityLedger {
     /// Settled units: always the sum of `consumed`.
     settled_units: u64,
     reserved_units: u64,
+    /// Live reservations on this key, including zero-unit ones that add nothing to
+    /// `reserved_units`: a key with any live reservation is never pruned.
+    live_reservations: u64,
     window_start: UnixMillis,
     last_reset_at: Option<UnixMillis>,
     /// Settled units by the time they were consumed (milliseconds), so a window reset
@@ -323,6 +326,7 @@ impl IdentityLedger {
         Self {
             settled_units: 0,
             reserved_units: 0,
+            live_reservations: 0,
             window_start,
             last_reset_at: None,
             consumed: BTreeMap::new(),
@@ -476,11 +480,15 @@ impl BudgetLedger {
         Some(sum)
     }
 
-    /// Drops the ledger of `key` once it holds nothing: no settled or reserved units and
-    /// no applied reset whose watermark must keep rejecting stale events.
+    /// Drops the ledger of `key` once it holds nothing: no settled or reserved units, no
+    /// live reservation (even a zero-unit one, whose settlement must still be recorded)
+    /// and no applied reset whose watermark must keep rejecting stale events.
     fn prune_if_idle(&mut self, key: &BudgetKey) {
         if self.identities.get(key).is_some_and(|l| {
-            l.settled_units == 0 && l.reserved_units == 0 && l.last_reset_at.is_none()
+            l.settled_units == 0
+                && l.reserved_units == 0
+                && l.live_reservations == 0
+                && l.last_reset_at.is_none()
         }) {
             self.identities.remove(key);
         }
@@ -590,6 +598,7 @@ impl BudgetLedger {
             .entry(key.clone())
             .or_insert_with(|| IdentityLedger::new(now));
         ledger.reserved_units = ledger.reserved_units.saturating_add(estimated_units);
+        ledger.live_reservations = ledger.live_reservations.saturating_add(1);
         self.txn_calls
             .insert(txn_key.clone(), current_calls.saturating_add(1));
 
@@ -615,6 +624,7 @@ impl BudgetLedger {
         };
         if let Some(ledger) = self.identities.get_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
+            ledger.live_reservations = ledger.live_reservations.saturating_sub(1);
         }
         self.prune_if_idle(&active.key);
         let remove_txn = if let Some(calls) = self.txn_calls.get_mut(&active.txn_key) {
@@ -651,6 +661,7 @@ impl BudgetLedger {
         let mut within_key_cap = true;
         if let Some(ledger) = self.identities.get_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
+            ledger.live_reservations = ledger.live_reservations.saturating_sub(1);
             within_key_cap = ledger
                 .settled_units
                 .checked_add(actual_units)
@@ -947,6 +958,27 @@ mod tests {
             .unwrap();
         assert!(ledger.release(r));
         assert_eq!(ledger.identities.len(), 1);
+    }
+
+    #[test]
+    fn identity_entry_survives_while_a_zero_unit_reservation_is_live() {
+        for (actual, within_cap) in [(90_u64, true), (101, false)] {
+            let mut ledger = small_ledger();
+            let k = key("tenant-a", "usr_0000000000000001", None);
+            let zero = ledger
+                .reserve(&k, &txn(), 0, OutageShare::CONNECTED, T0)
+                .unwrap();
+            let ten = ledger
+                .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+                .unwrap();
+            assert!(ledger.release(ten));
+            // The zero-unit reservation still references the key, so the entry stays.
+            assert_eq!(ledger.identities.len(), 1);
+            assert_eq!(ledger.settle(zero, actual), within_cap);
+            assert_eq!(ledger.total_used(&k), actual);
+            // Once nothing references the key and it holds spend, it stays for the window.
+            assert_eq!(ledger.identities.len(), 1);
+        }
     }
 
     #[test]
