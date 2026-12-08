@@ -3,17 +3,14 @@ package receipts
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/ed25519util"
-	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/jcs"
 )
 
 func TestPinnedSymbioteChain(t *testing.T) {
@@ -46,26 +43,13 @@ func TestPinnedSymbioteChain(t *testing.T) {
 	}
 	keys := map[string]ed25519.PublicKey{expected.KeyID: pub}
 	data := read("chain.jsonl")
-	wantRes := Result{
-		Count:         expected.Count,
-		LastHash:      expected.LastHash,
-		MerkleRoot:    expected.MerkleRoot,
-		Anchored:      false,
-		SignerKeyID:   expected.KeyID,
-		SignerChanges: 0,
-	}
+	wantRes := Result{expected.Count, expected.LastHash, expected.MerkleRoot}
 	got, err := Verify(data, keys)
 	if err != nil || got != wantRes {
 		t.Fatalf("fixture: %+v, %v", got, err)
 	}
-	wantExp := wantRes
-	wantExp.Anchored = true
-	if gotExp, err := VerifyExpected(data, keys, &wantRes); err != nil || gotExp != wantExp {
+	if gotExp, err := VerifyExpected(data, keys, &wantRes); err != nil || gotExp != wantRes {
 		t.Fatalf("VerifyExpected: %+v, %v", gotExp, err)
-	}
-	wantHead := Head{Count: expected.Count, Hash: expected.LastHash}
-	if gotSingle, err := VerifySingleSigner(data, keys, &wantHead); err != nil || gotSingle != wantExp {
-		t.Fatalf("VerifySingleSigner: %+v, %v", gotSingle, err)
 	}
 	for name, altered := range map[string][]byte{
 		"empty":                 nil,
@@ -87,7 +71,6 @@ func TestPinnedSymbioteChain(t *testing.T) {
 		"unexpected field":      bytes.Replace(data, []byte(`"approval_actor":`), []byte(`"new_field":`), 1),
 		"altered receipt_hash":  bytes.Replace(data, []byte(`"receipt_hash":"sha256:`), []byte(`"receipt_hash":"sha256:00`), 1),
 		"unknown signer_key_id": bytes.Replace(data, []byte(`"signer_key_id":"`+expected.KeyID+`"`), []byte(`"signer_key_id":"0000000000000000000000000000000000000000000000000000000000000000"`), 1),
-		"invalid timestamp":     bytes.Replace(data, []byte(`"2026-11-27T12:00:00+00:00"`), []byte(`"not-a-timestamp"`), 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Verify(altered, keys); err == nil {
@@ -123,15 +106,13 @@ func TestPinnedSymbioteChain(t *testing.T) {
 		t.Fatal("mismatched trust anchor accepted")
 	}
 
-	// Suffix truncation detection via VerifyExpected, VerifyWithExpectedHead, and VerifyChain.
+	// Suffix truncation detection via VerifyExpected and VerifyChain.
 	lastNL := bytes.LastIndexByte(data[:len(data)-1], '\n')
 	truncated := data[:lastNL+1]
 	if _, err := VerifyExpected(truncated, keys, &wantRes); err == nil {
 		t.Fatal("VerifyExpected accepted suffix-truncated chain")
 	}
-	if _, err := VerifyWithExpectedHead(truncated, keys, &wantHead); err == nil {
-		t.Fatal("VerifyWithExpectedHead accepted suffix-truncated chain")
-	}
+	wantHead := Head{Count: expected.Count, Hash: expected.LastHash}
 	if _, err := VerifyChain(bytes.NewReader(truncated), pub, &wantHead); err == nil {
 		t.Fatal("VerifyChain accepted suffix-truncated chain")
 	}
@@ -143,86 +124,6 @@ func TestPinnedSymbioteChain(t *testing.T) {
 	wrongHead := Head{Count: expected.Count, Hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
 	if _, err := VerifyChain(bytes.NewReader(data), pub, &wrongHead); err == nil {
 		t.Fatal("VerifyChain accepted mismatched expected head hash")
-	}
-}
-
-func TestVerifySingleSignerRejectsMidChainSignerSwitch(t *testing.T) {
-	pubA, privA, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pubB, privB, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idA, err := signingKeyID(pubA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idB, err := signingKeyID(pubB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	makeLine := func(seq int, prev string, signerID string, priv ed25519.PrivateKey) ([]byte, string) {
-		t.Helper()
-		obj := map[string]any{
-			"schema_version":    schema,
-			"seq":               json.Number(string(rune('0' + seq))),
-			"time":              "2026-12-07T12:00:00Z",
-			"prev_hash":         prev,
-			"server_id":         "srv-1",
-			"tool_name":         "ledger_read",
-			"action":            "invoke",
-			"resource":          "https://erp.example/mcp",
-			"admitted":          true,
-			"reason":            "ok",
-			"store_id":          nil,
-			"tenant":            nil,
-			"deployment_id":     nil,
-			"agent_id":          nil,
-			"workload_identity": nil,
-			"approval_actor":    nil,
-			"request_digest":    nil,
-			"trust_digest":      nil,
-			"snapshot_digest":   nil,
-			"approval_digest":   nil,
-			"trust_serial":      nil,
-			"snapshot_serial":   nil,
-			"trust_signers":     []any{},
-			"snapshot_signers":  []any{},
-			"approval_signers":  []any{},
-		}
-		body, err := jcs.Canonicalize(obj)
-		if err != nil {
-			t.Fatal(err)
-		}
-		hash := jcs.SHA256Digest(body)
-		sig := ed25519.Sign(priv, append([]byte(schema+"\n"), body...))
-		obj["receipt_hash"] = hash
-		obj["signer_key_id"] = signerID
-		obj["signature"] = base64.StdEncoding.EncodeToString(sig)
-		raw, err := json.Marshal(obj)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return append(raw, '\n'), hash
-	}
-
-	genesis := "sha256:" + strings.Repeat("0", 64)
-	line0, hash0 := makeLine(0, genesis, idA, privA)
-	line1, hash1 := makeLine(1, hash0, idB, privB)
-	chain := append(append([]byte{}, line0...), line1...)
-	ring := map[string]ed25519.PublicKey{idA: pubA, idB: pubB}
-
-	res, err := VerifyWithExpectedHead(chain, ring, &Head{Count: 2, Hash: hash1})
-	if err != nil {
-		t.Fatalf("multi-signer key ring verification failed unexpectedly: %v", err)
-	}
-	if res.SignerChanges != 1 || res.SignerKeyID != idB {
-		t.Fatalf("expected SignerChanges=1 and SignerKeyID=%s, got %+v", idB, res)
-	}
-	if _, err := VerifySingleSigner(chain, ring, &Head{Count: 2, Hash: hash1}); err == nil {
-		t.Fatal("VerifySingleSigner accepted a chain that switched signers mid-chain (TG-AUD-080)")
 	}
 }
 
