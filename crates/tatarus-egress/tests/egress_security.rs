@@ -10,9 +10,10 @@ use std::time::Duration;
 use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random};
 use tatarus_egress::{
-    DestinationClass, EgressDenyReason, EgressGateway, EgressOutcome, EgressPool, EgressRequest,
-    EgressRoutePolicy, EgressTrafficKind, PartnerKeyRing, PartnerMessage, PartnerMessageSignature,
-    PartnerMessageVerifier, PartnerSignatureError, PinnedEgressCredential, PinnedOrigin,
+    ApprovedEgressRequest, DestinationClass, EgressDenyReason, EgressGateway, EgressOutcome,
+    EgressPool, EgressRequest, EgressRoutePolicy, EgressTrafficKind, PartnerKeyRing,
+    PartnerMessage, PartnerMessageSignature, PartnerMessageVerifier, PartnerSignatureError,
+    PinnedEgressCredential, PinnedOrigin,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -40,11 +41,11 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let other_signer = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
 
-    let mut gw = EgressGateway::new();
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
     gw.register_route(EgressRoutePolicy {
         origin: partner_origin.clone(),
         class: DestinationClass::ExternalPartner,
-        traffic_kind: EgressTrafficKind::AgentRoute,
+        kind: EgressTrafficKind::AgentRoute,
         partner_id: Some("partner-acme".to_owned()),
     })
     .unwrap();
@@ -62,7 +63,6 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
             tenant_id: "tenant-a",
             workload: &workload,
             txn: &tree,
-            pool: EgressPool::Trusted,
             traffic_kind: EgressTrafficKind::AgentRoute,
             method: "POST",
             destination: &partner_origin,
@@ -85,11 +85,11 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
 
     // Baggage stripped toward external partner (`OBS-126`).
     assert_eq!(approved.stripped_baggage_count, 1);
-    assert!(!approved.headers.iter().any(|(k, _)| k == "baggage"));
+    assert!(!approved.headers().iter().any(|(k, _)| k == "baggage"));
 
-    let sig = PartnerMessageSignature::from_headers(&approved.headers).unwrap();
+    let sig = PartnerMessageSignature::from_headers(approved.headers()).unwrap();
     assert_eq!(Some(&sig), approved.partner_signature.as_ref());
-    let mut repeated = approved.headers.clone();
+    let mut repeated = approved.headers().to_vec();
     repeated.push(("Signature".into(), "duplicate".into()));
     assert!(PartnerMessageSignature::from_headers(&repeated).is_err());
 
@@ -99,7 +99,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     let expected_base = format!(
         concat!(
             "\"@method\": POST\n",
-            "\"@target-uri\": https://partner.example.com/v1/partner/events?tenant=a\n",
+            "\"@target-uri\": https://partner.example.com:443/v1/partner/events?tenant=a\n",
             "\"content-digest\": sha-256=:{digest}:\n",
             "\"@signature-params\": (\"@method\" \"@target-uri\" \"content-digest\");",
             "created=1800000000;expires=1800000060;nonce=\"{nonce}\";keyid=\"partner-acme/{key}\"",
@@ -223,7 +223,6 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::AgentRoute,
                 method: "POST",
                 destination: &partner_origin,
@@ -250,18 +249,18 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
     let saas_a = PinnedOrigin::parse("https://api.saas-a.example").unwrap();
     let saas_b = PinnedOrigin::parse("https://api.saas-b.example").unwrap();
 
-    let mut gw = EgressGateway::new();
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
     gw.register_route(EgressRoutePolicy {
         origin: saas_a.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        traffic_kind: EgressTrafficKind::ToolCall,
+        kind: EgressTrafficKind::ToolCall,
         partner_id: None,
     })
     .unwrap();
     gw.register_route(EgressRoutePolicy {
         origin: saas_b.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        traffic_kind: EgressTrafficKind::ToolCall,
+        kind: EgressTrafficKind::ToolCall,
         partner_id: None,
     })
     .unwrap();
@@ -293,7 +292,6 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
             tenant_id: "tenant-a",
             workload: &workload,
             txn: &tree,
-            pool: EgressPool::Trusted,
             traffic_kind: EgressTrafficKind::ToolCall,
             method: "GET",
             destination: &saas_a,
@@ -321,19 +319,24 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
     };
 
     assert_eq!(approved.stripped_baggage_count, 1);
-    assert!(!approved.headers.iter().any(|(k, _)| k == "baggage"));
-    assert!(!approved.headers.iter().any(|(_, value)| value == "caller"));
+    assert!(!approved.headers().iter().any(|(k, _)| k == "baggage"));
+    assert!(
+        !approved
+            .headers()
+            .iter()
+            .any(|(_, value)| value == "caller")
+    );
     assert_eq!(
         approved
-            .headers
+            .headers()
             .iter()
             .filter(|(k, _)| k == "host")
             .map(|(_, v)| v.as_str())
             .collect::<Vec<_>>(),
-        ["api.saas-a.example"]
+        ["api.saas-a.example:443"]
     );
     let auth_headers: Vec<&str> = approved
-        .headers
+        .headers()
         .iter()
         .filter(|(k, _)| k == "authorization")
         .map(|(_, v)| v.as_str())
@@ -355,7 +358,6 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::ToolCall,
                 method: "GET",
                 destination: &saas_b,
@@ -379,18 +381,33 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
     // Zero extra receipts written on refusal.
     assert_eq!(gw.injection_receipts().len(), 1);
 
-    // 3. Any redirect (cross-origin OR same-origin) with an injected credential is refused (`SUP-056`, `TG-AUD-090`).
+    // 3. Cross-origin redirect with an injected credential is refused (`SUP-056`).
     assert_eq!(
         gw.validate_redirect_target(&saas_a, "https://api.saas-b.example", true),
         Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
+    // A credentialed request follows no redirect, not even to its own pinned
+    // origin (`IDN-128`, `TG-AUD-090`). An uncredentialed one may stay on it.
     assert_eq!(
         gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", true),
-        Err(EgressDenyReason::CrossOriginRedirectForbidden)
+        Err(EgressDenyReason::RedirectAfterCredentialInjection)
     );
     assert!(
         gw.validate_redirect_target(&saas_a, "https://api.saas-a.example", false)
             .is_ok()
+    );
+    // The approval records the injection, so a transport that reports no
+    // credential cannot have the redirect followed with it.
+    assert!(approved.credential_injected());
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&approved, "https://api.saas-a.example", &ips, false)
+            .map(|permit| permit.vetted_ips().to_vec()),
+        Err(EgressDenyReason::RedirectAfterCredentialInjection)
+    );
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&approved, "https://api.saas-b.example", &ips, false)
+            .map(|permit| permit.vetted_ips().to_vec()),
+        Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
 }
 
@@ -399,18 +416,18 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
     let saas = PinnedOrigin::parse("https://api.tools.example").unwrap();
     let internal = PinnedOrigin::parse("https://ledger.corp.example").unwrap();
 
-    let mut gw = EgressGateway::new();
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
     gw.register_route(EgressRoutePolicy {
         origin: saas.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        traffic_kind: EgressTrafficKind::ToolCall,
+        kind: EgressTrafficKind::ToolCall,
         partner_id: None,
     })
     .unwrap();
     gw.register_route(EgressRoutePolicy {
         origin: internal.clone(),
         class: DestinationClass::InternalBackend,
-        traffic_kind: EgressTrafficKind::ToolCall,
+        kind: EgressTrafficKind::ToolCall,
         partner_id: None,
     })
     .unwrap();
@@ -420,13 +437,22 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
     let ips = public_ip();
 
     // 1. Untrusted-tier pool CANNOT reach an internal backend (`DEP-035`).
+    let mut untrusted_gw =
+        EgressGateway::new(EgressPool::from_trust_tier(TrustTier::new(3).unwrap()));
+    untrusted_gw
+        .register_route(EgressRoutePolicy {
+            origin: internal.clone(),
+            class: DestinationClass::InternalBackend,
+            kind: EgressTrafficKind::ToolCall,
+            partner_id: None,
+        })
+        .unwrap();
     assert!(matches!(
-        gw.prepare_outbound(
+        untrusted_gw.prepare_outbound(
             &EgressRequest {
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::from_trust_tier(TrustTier::new(3).unwrap()),
                 traffic_kind: EgressTrafficKind::ToolCall,
                 method: "GET",
                 destination: &internal,
@@ -454,7 +480,6 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::ModelRoute,
                 method: "POST",
                 destination: &saas,
@@ -490,7 +515,6 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::ToolCall,
                 method: "GET",
                 destination: &saas,
@@ -539,7 +563,6 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::ToolCall,
                 method: "GET",
                 destination: &saas,
@@ -577,7 +600,6 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::ToolCall,
                 method: "GET",
                 destination: &saas,
@@ -608,7 +630,6 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &other_tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::ToolCall,
                 method: "GET",
                 destination: &saas,
@@ -700,11 +721,11 @@ fn partner_replay_cache_evicts_earliest_expiring_entry_without_head_of_line_bloc
 fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
     let partner_origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
     let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let mut gw = EgressGateway::new();
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
     gw.register_route(EgressRoutePolicy {
         origin: partner_origin.clone(),
         class: DestinationClass::ExternalPartner,
-        traffic_kind: EgressTrafficKind::AgentRoute,
+        kind: EgressTrafficKind::AgentRoute,
         partner_id: Some("partner-acme".to_owned()),
     })
     .unwrap();
@@ -721,7 +742,6 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::AgentRoute,
                 method: "POST",
                 destination: &partner_origin,
@@ -749,7 +769,6 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
             tenant_id: "tenant-a",
             workload: &workload,
             txn: &tree,
-            pool: EgressPool::Trusted,
             traffic_kind: EgressTrafficKind::AgentRoute,
             method: "POST",
             destination: &partner_origin,
@@ -774,13 +793,13 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
     };
     assert!(
         !approved
-            .headers
+            .headers()
             .iter()
             .any(|(k, _)| k.starts_with("x-tatarus-partner-"))
     );
     for name in ["signature", "signature-input", "content-digest"] {
         assert_eq!(
-            approved.headers.iter().filter(|(k, _)| k == name).count(),
+            approved.headers().iter().filter(|(k, _)| k == name).count(),
             1
         );
     }
@@ -790,11 +809,11 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
 fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks_rebound_redirect()
 {
     let origin = PinnedOrigin::parse("https://api.public-tool.example").unwrap();
-    let mut gw = EgressGateway::new();
+    let mut gw = EgressGateway::new(EgressPool::UntrustedTier);
     gw.register_route(EgressRoutePolicy {
         origin: origin.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        traffic_kind: EgressTrafficKind::ToolCall,
+        kind: EgressTrafficKind::ToolCall,
         partner_id: None,
     })
     .unwrap();
@@ -807,7 +826,6 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
             tenant_id: "tenant-a",
             workload: &workload,
             txn: &tree,
-            pool: EgressPool::UntrustedTier,
             traffic_kind: EgressTrafficKind::ToolCall,
             method: "GET",
             destination: &origin,
@@ -848,27 +866,27 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
         "x-forwarded-for",
     ] {
         assert!(
-            !approved.headers.iter().any(|(k, _)| k == forbidden),
+            !approved.headers().iter().any(|(k, _)| k == forbidden),
             "forbidden inbound header {forbidden} leaked to external destination"
         );
     }
     assert!(
         approved
-            .headers
+            .headers()
             .iter()
             .any(|(k, v)| k == "accept" && v == "application/json")
     );
     assert!(
         approved
-            .headers
+            .headers()
             .iter()
-            .any(|(k, v)| k == "host" && v == "api.public-tool.example")
+            .any(|(k, v)| k == "host" && v == "api.public-tool.example:443")
     );
 
     let rebind_ip = [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))];
     assert!(matches!(
         gw.validate_redirect_target_with_ips(
-            &origin,
+            &approved,
             "https://api.public-tool.example",
             &rebind_ip,
             false
@@ -877,12 +895,13 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
     ));
     assert_eq!(
         gw.validate_redirect_target_with_ips(
-            &origin,
+            &approved,
             "https://api.public-tool.example",
             &ips,
             false
-        ),
-        Ok(())
+        )
+        .map(|permit| permit.vetted_ips().to_vec()),
+        Ok(ips.clone())
     );
 }
 
@@ -893,7 +912,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
 
     let partner_origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
     let saas_origin = PinnedOrigin::parse("https://api.saas-bounded.example").unwrap();
-    let mut gw = EgressGateway::new().with_max_in_memory_receipts(3);
+    let mut gw = EgressGateway::new(EgressPool::Trusted).with_max_in_memory_receipts(3);
 
     // 1. `F104-2`: `ExternalPartner` without `partner_id` is refused, and attempting to downgrade
     //    an established `ExternalPartner` route to unsigned `ExternalRemoteSaas` fails closed!
@@ -901,7 +920,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
         gw.try_register_route(EgressRoutePolicy {
             origin: partner_origin.clone(),
             class: DestinationClass::ExternalPartner,
-            traffic_kind: EgressTrafficKind::ToolCall,
+            kind: EgressTrafficKind::AgentRoute,
             partner_id: None,
         }),
         Err(RouteRegistrationError::MissingPartnerId)
@@ -910,7 +929,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
         gw.try_register_route(EgressRoutePolicy {
             origin: partner_origin.clone(),
             class: DestinationClass::ExternalPartner,
-            traffic_kind: EgressTrafficKind::ToolCall,
+            kind: EgressTrafficKind::AgentRoute,
             partner_id: Some("partner-acme".to_owned()),
         }),
         Ok(())
@@ -919,7 +938,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
         gw.try_register_route(EgressRoutePolicy {
             origin: partner_origin.clone(),
             class: DestinationClass::ExternalRemoteSaas,
-            traffic_kind: EgressTrafficKind::ToolCall,
+            kind: EgressTrafficKind::AgentRoute,
             partner_id: None,
         }),
         Err(RouteRegistrationError::SecurityClassDowngrade {
@@ -934,7 +953,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
     gw.register_route(EgressRoutePolicy {
         origin: saas_origin.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        traffic_kind: EgressTrafficKind::ToolCall,
+        kind: EgressTrafficKind::ToolCall,
         partner_id: None,
     })
     .unwrap();
@@ -968,7 +987,6 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
                 tenant_id: "tenant-a",
                 workload: &workload,
                 txn: &tree,
-                pool: EgressPool::Trusted,
                 traffic_kind: EgressTrafficKind::ToolCall,
                 method: "POST",
                 destination: &saas_origin,
@@ -998,7 +1016,7 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
             "forwarded",
         ] {
             assert!(
-                !approved.headers.iter().any(|(k, _)| k == stripped),
+                !approved.headers().iter().any(|(k, _)| k == stripped),
                 "header `{stripped}` must not leak to external destination"
             );
         }
@@ -1071,347 +1089,1122 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
     assert!(verifier.verify(&msg, Some(&s_honest), &keyring, T0).is_ok());
 }
 
+/// One outbound request with no credential, no partner nonce and no break-glass.
+fn request<'a>(
+    workload: &'a SpiffeId,
+    tree: &'a Txn,
+    traffic_kind: EgressTrafficKind,
+    destination: &'a PinnedOrigin,
+    resolved_ips: &'a [IpAddr],
+) -> EgressRequest<'a> {
+    EgressRequest {
+        tenant_id: "tenant-a",
+        workload,
+        txn: tree,
+        traffic_kind,
+        method: "POST",
+        destination,
+        path_and_query: "/v1/invoke",
+        resolved_ips,
+        inbound_headers: &[],
+        body: b"{}",
+        credential: None,
+        partner_nonce: None,
+        break_glass_bypass: false,
+    }
+}
+
+/// The approval `gw` gives `req` with no partner signer at `T0`; panics on a refusal.
+fn approve(gw: &mut EgressGateway, req: &EgressRequest<'_>) -> Box<ApprovedEgressRequest> {
+    match gw.prepare_outbound(req, None, T0) {
+        EgressOutcome::Allow(approved) => approved,
+        outcome => panic!("expected Allow: {outcome:?}"),
+    }
+}
+
+const EVERY_KIND: [EgressTrafficKind; 3] = [
+    EgressTrafficKind::ToolCall,
+    EgressTrafficKind::ModelRoute,
+    EgressTrafficKind::AgentRoute,
+];
+
+fn refused_as_not_agentic(outcome: &EgressOutcome) -> bool {
+    matches!(
+        outcome,
+        EgressOutcome::Deny {
+            http_status: 403,
+            reason: Reason::PolicyDenied,
+            detail: EgressDenyReason::ServerNotRegisteredAsAgentic,
+        }
+    )
+}
+
+/// `DEL-080`, `CC-SWARM-024`: whether a call needs a caller registered as agentic
+/// follows what the Registry records the destination route to be. The kind the
+/// request declares can add the check but never lift it.
 #[test]
-fn egress_hardens_default_port_tracestate_internal_headers_and_encoded_scrubbing() {
-    let port443 = PinnedOrigin::parse("https://api.example.com").unwrap();
-    let port8443 = PinnedOrigin::parse("https://api.example.com:8443").unwrap();
-    assert_eq!(port443.host_header(), "api.example.com");
-    assert_eq!(port443.target_uri_origin(), "https://api.example.com");
-    assert_eq!(port8443.host_header(), "api.example.com:8443");
-    assert_eq!(port8443.target_uri_origin(), "https://api.example.com:8443");
+fn a_model_or_agent_route_refuses_a_non_agentic_caller_whatever_kind_the_request_declares() {
+    let tool = PinnedOrigin::parse("https://api.tools.example").unwrap();
+    let model = PinnedOrigin::parse("https://api.models.example").unwrap();
+    let agent = PinnedOrigin::parse("https://agents.partner.example").unwrap();
 
-    // Short (< 8 char) secrets are rejected.
-    assert!(
-        PinnedEgressCredential::new(
-            port443.clone(),
-            "authorization",
-            "Bearer",
-            "x".to_owned(),
-            T0.plus(Duration::from_secs(60)),
-            T0,
-        )
-        .is_err()
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    for (origin, kind) in [
+        (&tool, EgressTrafficKind::ToolCall),
+        (&model, EgressTrafficKind::ModelRoute),
+        (&agent, EgressTrafficKind::AgentRoute),
+    ] {
+        gw.try_register_route(EgressRoutePolicy {
+            origin: origin.clone(),
+            class: DestinationClass::ExternalRemoteSaas,
+            kind,
+            partner_id: None,
+        })
+        .unwrap();
+    }
+    let plain = spiffe("spiffe://corp.example/ns/tools/sa/plain-tool-server");
+    let agentic = spiffe("spiffe://corp.example/ns/tools/sa/agentic-tool-server");
+    gw.set_agentic_caller(agentic.clone(), true);
+    let tree = txn("del-00000000-0000-4000-8000-000000000080");
+    let ips = public_ip();
+
+    // 1. A server not registered as agentic is refused a model route and an agent
+    //    route, however the request declares the call.
+    for destination in [&model, &agent] {
+        for kind in EVERY_KIND {
+            let outcome =
+                gw.prepare_outbound(&request(&plain, &tree, kind, destination, &ips), None, T0);
+            assert!(
+                refused_as_not_agentic(&outcome),
+                "non-agentic caller reached {destination} declared as {kind:?}: {outcome:?}"
+            );
+        }
+    }
+
+    // 2. The declared kind can only add the check: declaring a model or agent call
+    //    to a tool route is refused too, and a plain tool call is allowed.
+    for kind in [EgressTrafficKind::ModelRoute, EgressTrafficKind::AgentRoute] {
+        let outcome = gw.prepare_outbound(&request(&plain, &tree, kind, &tool, &ips), None, T0);
+        assert!(refused_as_not_agentic(&outcome), "{kind:?}: {outcome:?}");
+    }
+    let outcome = gw.prepare_outbound(
+        &request(&plain, &tree, EgressTrafficKind::ToolCall, &tool, &ips),
+        None,
+        T0,
     );
+    assert!(matches!(outcome, EgressOutcome::Allow(_)), "{outcome:?}");
 
-    // Encoded secret echoes (JSON, URL, HTML, Base64, partial unicode) are scrubbed.
-    let secret = r#"egress/tok&42"z"#;
+    // 3. A server registered agentic: true is allowed on every route.
+    for destination in [&tool, &model, &agent] {
+        for kind in EVERY_KIND {
+            let outcome =
+                gw.prepare_outbound(&request(&agentic, &tree, kind, destination, &ips), None, T0);
+            assert!(
+                matches!(outcome, EgressOutcome::Allow(_)),
+                "agentic caller refused {destination} declared as {kind:?}: {outcome:?}"
+            );
+        }
+    }
+
+    // 4. Withdrawing the registration refuses the server again.
+    gw.set_agentic_caller(agentic.clone(), false);
+    let outcome = gw.prepare_outbound(
+        &request(&agentic, &tree, EgressTrafficKind::ToolCall, &model, &ips),
+        None,
+        T0,
+    );
+    assert!(refused_as_not_agentic(&outcome), "{outcome:?}");
+}
+
+/// `DEL-080`, `F104-2`: registering an origin again cannot quietly change the
+/// kind the Registry recorded for it; only an explicit `remove_route` can.
+#[test]
+fn registering_a_route_again_cannot_change_its_registered_kind() {
+    use tatarus_egress::RouteRegistrationError;
+
+    let model = PinnedOrigin::parse("https://api.models.example").unwrap();
+    let route = |kind| EgressRoutePolicy {
+        origin: model.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        kind,
+        partner_id: None,
+    };
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    let plain = spiffe("spiffe://corp.example/ns/tools/sa/plain-tool-server");
+    let tree = txn("del-00000000-0000-4000-8000-000000000081");
+    let ips = public_ip();
+
+    assert_eq!(
+        gw.try_register_route(route(EgressTrafficKind::ModelRoute)),
+        Ok(())
+    );
+    assert_eq!(
+        gw.try_register_route(route(EgressTrafficKind::ToolCall)),
+        Err(RouteRegistrationError::RouteKindChange {
+            existing: EgressTrafficKind::ModelRoute,
+            attempted: EgressTrafficKind::ToolCall,
+        })
+    );
+    // `register_route` returns the same refusal (`CCA-016`), and the route keeps its kind.
+    assert_eq!(
+        gw.register_route(route(EgressTrafficKind::ToolCall)),
+        Err(RouteRegistrationError::RouteKindChange {
+            existing: EgressTrafficKind::ModelRoute,
+            attempted: EgressTrafficKind::ToolCall,
+        })
+    );
+    let outcome = gw.prepare_outbound(
+        &request(&plain, &tree, EgressTrafficKind::ToolCall, &model, &ips),
+        None,
+        T0,
+    );
+    assert!(refused_as_not_agentic(&outcome), "{outcome:?}");
+
+    // The same kind registers again, and only removing the route re-classifies it.
+    assert_eq!(
+        gw.try_register_route(route(EgressTrafficKind::ModelRoute)),
+        Ok(())
+    );
+    assert_eq!(
+        gw.remove_route(&model).map(|p| p.kind),
+        Some(EgressTrafficKind::ModelRoute)
+    );
+    assert_eq!(
+        gw.try_register_route(route(EgressTrafficKind::ToolCall)),
+        Ok(())
+    );
+    let outcome = gw.prepare_outbound(
+        &request(&plain, &tree, EgressTrafficKind::ToolCall, &model, &ips),
+        None,
+        T0,
+    );
+    assert!(matches!(outcome, EgressOutcome::Allow(_)), "{outcome:?}");
+}
+
+/// `DEP-035`, `CC-SWARM-024`: the pool tier belongs to the gateway and is fixed
+/// when it is built. Nothing a request says lets an untrusted-tier gateway reach
+/// an internal backend.
+#[test]
+fn an_untrusted_tier_gateway_refuses_every_request_to_an_internal_backend() {
+    let internal = PinnedOrigin::parse("https://ledger.corp.example").unwrap();
+    let external = PinnedOrigin::parse("https://api.tools.example").unwrap();
+    let internal_ips = [IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40))];
+    let ips = public_ip();
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/untrusted-tier-agent");
+    let tree = txn("del-00000000-0000-4000-8000-000000000035");
+    let build = |pool| {
+        let mut gw = EgressGateway::new(pool);
+        gw.try_register_route(EgressRoutePolicy {
+            origin: internal.clone(),
+            class: DestinationClass::InternalBackend,
+            kind: EgressTrafficKind::ToolCall,
+            partner_id: None,
+        })
+        .unwrap();
+        gw.try_register_route(EgressRoutePolicy {
+            origin: external.clone(),
+            class: DestinationClass::ExternalRemoteSaas,
+            kind: EgressTrafficKind::ToolCall,
+            partner_id: None,
+        })
+        .unwrap();
+        // Agentic, so that `DEL-080` is not what refuses a model or agent call.
+        gw.set_agentic_caller(workload.clone(), true);
+        gw
+    };
+
+    // 1. Tier 3 builds an untrusted-tier gateway. It refuses every request to the
+    //    internal backend, whatever the kind, and break-glass does not lift it.
+    let mut untrusted = build(EgressPool::from_trust_tier(TrustTier::new(3).unwrap()));
+    assert_eq!(untrusted.pool(), EgressPool::UntrustedTier);
+    for kind in EVERY_KIND {
+        for break_glass in [false, true] {
+            let mut req = request(&workload, &tree, kind, &internal, &internal_ips);
+            req.break_glass_bypass = break_glass;
+            let outcome = untrusted.prepare_outbound(&req, None, T0);
+            assert!(
+                matches!(
+                    outcome,
+                    EgressOutcome::Deny {
+                        http_status: 403,
+                        reason: Reason::PolicyDenied,
+                        detail: EgressDenyReason::UntrustedPoolInternalBackendForbidden,
+                    }
+                ),
+                "untrusted-tier gateway reached an internal backend ({kind:?}, break-glass {break_glass}): {outcome:?}"
+            );
+        }
+    }
+
+    // 2. The isolation is about internal backends only: the same gateway still
+    //    reaches an external destination.
+    let outcome = untrusted.prepare_outbound(
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &external,
+            &ips,
+        ),
+        None,
+        T0,
+    );
+    assert!(matches!(outcome, EgressOutcome::Allow(_)), "{outcome:?}");
+
+    // 3. Tier 2, the boundary, builds a trusted gateway, which reaches the internal backend.
+    let mut trusted = build(EgressPool::from_trust_tier(TrustTier::new(2).unwrap()));
+    assert_eq!(trusted.pool(), EgressPool::Trusted);
+    let outcome = trusted.prepare_outbound(
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &internal,
+            &internal_ips,
+        ),
+        None,
+        T0,
+    );
+    assert!(matches!(outcome, EgressOutcome::Allow(_)), "{outcome:?}");
+}
+
+/// `CCA-002`, `SUP-056`: an approval carries the addresses the SSRF check
+/// passed, and they are the only ones a transport may dial. Another lookup of
+/// the pinned host cannot take the pinned credential to an address the gateway
+/// never saw.
+#[test]
+fn an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial() {
+    use std::net::SocketAddr;
+    use tatarus_egress::{EgressDialError, OriginError};
+
+    let saas = PinnedOrigin::parse("https://api.saas-dial.example:8443").unwrap();
+    let partner = PinnedOrigin::parse("https://partner.example.com").unwrap();
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    gw.register_route(EgressRoutePolicy {
+        origin: saas.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        kind: EgressTrafficKind::ToolCall,
+        partner_id: None,
+    })
+    .unwrap();
+    gw.register_route(EgressRoutePolicy {
+        origin: partner.clone(),
+        class: DestinationClass::ExternalPartner,
+        kind: EgressTrafficKind::ToolCall,
+        partner_id: Some("partner-acme".to_owned()),
+    })
+    .unwrap();
     let cred = PinnedEgressCredential::new(
-        port443.clone(),
+        saas.clone(),
         "authorization",
         "Bearer",
-        secret.to_owned(),
+        "dial-bound-tok".to_owned(),
         T0.plus(Duration::from_secs(60)),
         T0,
     )
     .unwrap();
-    for (case_idx, sample) in [
-        format!("raw {secret}"),
-        r#"json egress\/tok&42\"z"#.to_owned(),
-        "url egress%2Ftok%2642%22z".to_owned(),
-        "html egress/tok&amp;42&quot;z".to_owned(),
-        format!("b64 {}", tatarus_crypto::b64_encode(secret.as_bytes())),
-        r#"unicode \u0065gress/tok&42"z"#.to_owned(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let out = cred.scrub_response_text(&sample);
-        assert!(
-            out.contains("[REDACTED_EGRESS_CREDENTIAL]"),
-            "egress scrubber case {case_idx} missing redaction marker"
-        );
-        assert!(
-            !out.contains(secret),
-            "egress scrubber case {case_idx} leaked raw credential"
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/dial-agent");
+    let tree = txn("del-00000000-0000-4000-8000-000000000200");
+    let v4: IpAddr = "93.184.216.34".parse().unwrap();
+    let v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+    let lookup = vec![v4, v6];
+
+    let mut req = request(
+        &workload,
+        &tree,
+        EgressTrafficKind::ToolCall,
+        &saas,
+        &lookup,
+    );
+    req.credential = Some(&cred);
+    let outcome = gw.prepare_outbound(&req, None, T0);
+    let EgressOutcome::Allow(approved) = outcome else {
+        panic!("expected Allow: {outcome:?}");
+    };
+
+    // 1. The approval exposes exactly the list the SSRF check passed, in order,
+    //    with the credential attached and SNI / Host still the pinned host.
+    assert_eq!(approved.vetted_ips(), lookup.as_slice());
+    assert_eq!(approved.destination(), &saas);
+    assert_eq!(approved.pinned_origin(), &saas);
+    assert_eq!(
+        approved
+            .headers()
+            .iter()
+            .filter(|(k, _)| k == "host")
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>(),
+        ["api.saas-dial.example:8443"]
+    );
+    assert!(
+        approved
+            .headers()
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer dial-bound-tok")
+    );
+    assert!(format!("{approved:?}").contains("93.184.216.34"));
+
+    // 2. Every vetted address may be dialed on the pinned port.
+    for ip in &lookup {
+        assert_eq!(approved.check_dial(SocketAddr::new(*ip, 8443)), Ok(()));
+    }
+
+    // 3. Any other address is refused: another answer for the pinned host, cloud
+    //    metadata, loopback, a private address, and a vetted IPv4 address written
+    //    as IPv4-mapped IPv6.
+    for other in [
+        "8.8.8.8",
+        "169.254.169.254",
+        "127.0.0.1",
+        "10.0.0.1",
+        "::ffff:93.184.216.34",
+    ] {
+        let ip: IpAddr = other.parse().unwrap();
+        assert_eq!(
+            approved.check_dial(SocketAddr::new(ip, 8443)),
+            Err(EgressDialError::AddressNotVetted(ip)),
+            "{other}"
         );
     }
 
-    // External routes strip `tracestate`, `baggage`, `cookie`, `x-real-ip`, and `mcp-*`;
-    // internal routes also strip untrusted `cookie`, `authorization`, `mcp-*`, and `x-real-ip`.
-    let internal = PinnedOrigin::parse("https://ledger.corp.example:8443").unwrap();
-    let mut gw = EgressGateway::new();
+    // 4. A vetted address on another port than the pinned one is refused.
+    assert_eq!(
+        approved.check_dial(SocketAddr::new(v4, 443)),
+        Err(EgressDialError::PortNotPinned {
+            pinned: 8443,
+            attempted: 443,
+        })
+    );
+
+    // 5. Approvals from two different lookups differ, and each refuses the
+    //    other's address.
+    let other_lookup: Vec<IpAddr> = vec!["8.8.8.8".parse().unwrap()];
+    let outcome = gw.prepare_outbound(
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &saas,
+            &other_lookup,
+        ),
+        None,
+        T0,
+    );
+    let EgressOutcome::Allow(other) = outcome else {
+        panic!("expected Allow: {outcome:?}");
+    };
+    assert_eq!(other.vetted_ips(), other_lookup.as_slice());
+    assert_eq!(
+        other.check_dial(SocketAddr::new(v4, 8443)),
+        Err(EgressDialError::AddressNotVetted(v4))
+    );
+    assert_eq!(
+        approved.check_dial(SocketAddr::new(other_lookup[0], 8443)),
+        Err(EgressDialError::AddressNotVetted(other_lookup[0]))
+    );
+
+    // The destination and the headers are read-only (the `compile_fail`
+    // examples on `ApprovedEgressRequest` show that neither can be assigned),
+    // so the `host` header, the pinned origin and the dial check agree.
+
+    // 6. A partner route binds its vetted addresses the same way.
+    let mut req = request(
+        &workload,
+        &tree,
+        EgressTrafficKind::ToolCall,
+        &partner,
+        &lookup,
+    );
+    let nonce = fresh_nonce();
+    req.partner_nonce = Some(&nonce);
+    let outcome = gw.prepare_outbound(&req, Some(&signer), T0);
+    let EgressOutcome::Allow(signed) = outcome else {
+        panic!("expected Allow: {outcome:?}");
+    };
+    assert_eq!(signed.vetted_ips(), lookup.as_slice());
+    assert_eq!(signed.check_dial(SocketAddr::new(v6, 443)), Ok(()));
+    assert!(signed.check_dial(SocketAddr::new(v6, 8443)).is_err());
+
+    // 7. Neither external class approves an empty set or a set with one
+    //    non-global address, so an approval never carries an empty vetted set.
+    let mixed: Vec<IpAddr> = vec![v4, "10.0.0.1".parse().unwrap()];
+    for destination in [&saas, &partner] {
+        for bad in [&[][..], mixed.as_slice()] {
+            let mut req = request(
+                &workload,
+                &tree,
+                EgressTrafficKind::ToolCall,
+                destination,
+                bad,
+            );
+            req.partner_nonce = Some(&nonce);
+            let outcome = gw.prepare_outbound(&req, Some(&signer), T0);
+            assert!(
+                matches!(
+                    outcome,
+                    EgressOutcome::Deny {
+                        http_status: 403,
+                        reason: Reason::PolicyDenied,
+                        detail: EgressDenyReason::SsrfBlocked(OriginError::NonGlobalResolvedIp),
+                    }
+                ),
+                "{destination} with {bad:?}: {outcome:?}"
+            );
+        }
+    }
+}
+
+/// `CCA-002`, `DEP-035`: an internal-backend route is not held to the
+/// globally-routable check, since internal backends live on private addresses,
+/// but its approval still names the only addresses a transport may dial, and
+/// never none. An empty set is refused as on an external route, and so is any
+/// set holding a loopback, unspecified, link-local, multicast or
+/// cloud-metadata address, in whatever IP spelling (IPv4-mapped,
+/// IPv4-compatible or NAT64), on the first hop and on a redirect.
+#[test]
+fn an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopback_or_link_local() {
+    use std::net::SocketAddr;
+    use tatarus_egress::{EgressDialError, OriginError};
+
+    let internal = PinnedOrigin::parse("https://ledger.corp.example").unwrap();
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
     gw.register_route(EgressRoutePolicy {
-        origin: port443.clone(),
+        origin: internal.clone(),
+        class: DestinationClass::InternalBackend,
+        kind: EgressTrafficKind::ToolCall,
+        partner_id: None,
+    })
+    .unwrap();
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/ledger-reader");
+    let tree = txn("del-00000000-0000-4000-8000-000000000201");
+    let private: IpAddr = "10.20.30.40".parse().unwrap();
+    let supplied: Vec<IpAddr> = vec![
+        private,
+        "192.168.7.8".parse().unwrap(),
+        "fd12:3456:789a::10".parse().unwrap(),
+    ];
+    let tool = EgressTrafficKind::ToolCall;
+    let refused = |outcome: &EgressOutcome, why: OriginError| {
+        matches!(
+            outcome,
+            EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: EgressDenyReason::SsrfBlocked(got),
+            } if *got == why
+        )
+    };
+
+    // 1. Private addresses are allowed and bound unchanged, in order.
+    let approved = approve(
+        &mut gw,
+        &request(&workload, &tree, tool, &internal, &supplied),
+    );
+    assert_eq!(approved.vetted_ips(), supplied.as_slice());
+    for ip in &supplied {
+        assert_eq!(approved.check_dial(SocketAddr::new(*ip, 443)), Ok(()));
+    }
+    for other in ["10.20.30.41", "93.184.216.34", "169.254.169.254"] {
+        let ip: IpAddr = other.parse().unwrap();
+        assert_eq!(
+            approved.check_dial(SocketAddr::new(ip, 443)),
+            Err(EgressDialError::AddressNotVetted(ip))
+        );
+    }
+
+    // 2. A request that supplies no address is refused, as on an external route.
+    let outcome = gw.prepare_outbound(&request(&workload, &tree, tool, &internal, &[]), None, T0);
+    assert!(
+        refused(&outcome, OriginError::NonGlobalResolvedIp),
+        "{outcome:?}"
+    );
+
+    // 3. A loopback, unspecified, link-local or cloud-metadata address is
+    //    refused, alone or next to a private one, however it is written.
+    for local in [
+        "127.0.0.1",
+        "127.9.9.9",
+        "0.0.0.0",
+        "169.254.169.254",
+        "169.254.1.1",
+        "::1",
+        "::",
+        "fe80::1",
+        "febf:ffff::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:0.0.0.0",
+        "64:ff9b::169.254.169.254",
+        "fd00:ec2::254",
+        // The deprecated IPv4-compatible form names an IPv4 address too.
+        "::127.0.0.1",
+        "::169.254.169.254",
+        "::10.0.0.1",
+        // The NAT64 local-use prefix maps to an address this check cannot see.
+        "64:ff9b:1::a00:1",
+        // Multicast, reserved and broadcast are no unicast backend.
+        "224.0.0.1",
+        "239.255.255.250",
+        "255.255.255.255",
+        "240.0.0.1",
+        "ff02::1",
+        "ff05::1:3",
+        // Alibaba Cloud's metadata address, in the shared address space.
+        "100.100.100.200",
+        "::ffff:100.100.100.200",
+    ] {
+        let ip: IpAddr = local.parse().unwrap();
+        for set in [vec![ip], vec![private, ip]] {
+            let outcome =
+                gw.prepare_outbound(&request(&workload, &tree, tool, &internal, &set), None, T0);
+            assert!(
+                refused(&outcome, OriginError::LocalOrMetadataResolvedIp),
+                "{set:?}: {outcome:?}"
+            );
+            assert_eq!(
+                gw.validate_redirect_target_with_ips(
+                    &approved,
+                    "https://ledger.corp.example",
+                    &set,
+                    false
+                ),
+                Err(EgressDenyReason::SsrfBlocked(
+                    OriginError::LocalOrMetadataResolvedIp
+                )),
+                "redirect to {set:?}"
+            );
+        }
+    }
+
+    // 4. A redirect to no address is refused too, and one to private
+    //    addresses gets its permit.
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&approved, "https://ledger.corp.example", &[], false),
+        Err(EgressDenyReason::SsrfBlocked(
+            OriginError::NonGlobalResolvedIp
+        ))
+    );
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &approved,
+            "https://ledger.corp.example",
+            &supplied,
+            false
+        )
+        .map(|permit| permit.vetted_ips().to_vec()),
+        Ok(supplied.clone())
+    );
+}
+
+/// `CCA-002`, `SUP-056`: a same-origin redirect whose host is resolved again
+/// goes through the same rule. The fresh addresses are checked, and the permit
+/// returned names the only ones the redirect hop may dial.
+#[test]
+fn a_redirect_resolved_again_binds_its_own_vetted_addresses() {
+    use std::net::SocketAddr;
+    use tatarus_egress::{EgressDialError, OriginError};
+
+    let saas = PinnedOrigin::parse("https://api.saas-dial.example:8443").unwrap();
+    let internal = PinnedOrigin::parse("https://ledger.corp.example").unwrap();
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    gw.register_route(EgressRoutePolicy {
+        origin: saas.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        traffic_kind: EgressTrafficKind::ToolCall,
+        kind: EgressTrafficKind::ToolCall,
         partner_id: None,
     })
     .unwrap();
     gw.register_route(EgressRoutePolicy {
         origin: internal.clone(),
         class: DestinationClass::InternalBackend,
-        traffic_kind: EgressTrafficKind::ToolCall,
+        kind: EgressTrafficKind::ToolCall,
         partner_id: None,
     })
     .unwrap();
-    let workload = spiffe("spiffe://corp.example/ns/agents/sa/caller");
-    let tree = txn("del-00000000-0000-4000-8000-000000000099");
-    let inbound = vec![
-        ("tracestate".to_owned(), "vendor=leak".to_owned()),
-        ("baggage".to_owned(), "tenant=secret".to_owned()),
-        ("cookie".to_owned(), "sid=stolen".to_owned()),
-        ("authorization".to_owned(), "Bearer spoof".to_owned()),
-        ("mcp-param-amount".to_owned(), "1".to_owned()),
-        ("x-real-ip".to_owned(), "127.0.0.1".to_owned()),
-        ("accept".to_owned(), "application/json".to_owned()),
-    ];
-
-    let EgressOutcome::Allow(ext_req) = gw.prepare_outbound(
-        &EgressRequest {
-            tenant_id: "tenant-a",
-            workload: &workload,
-            txn: &tree,
-            pool: EgressPool::from_trust_tier(TrustTier::new(1).unwrap()),
-            traffic_kind: EgressTrafficKind::ToolCall,
-            destination: &port443,
-            method: "POST",
-            path_and_query: "/v1/call",
-            body: b"{}",
-            resolved_ips: &public_ip(),
-            inbound_headers: &inbound,
-            credential: None,
-            partner_nonce: None,
-            break_glass_bypass: false,
-        },
-        None,
-        T0,
-    ) else {
-        panic!("expected Allow for external route");
-    };
-    for banned in [
-        "tracestate",
-        "baggage",
-        "cookie",
-        "authorization",
-        "mcp-param-amount",
-        "x-real-ip",
-    ] {
-        assert!(
-            !ext_req.headers.iter().any(|(k, _)| k == banned),
-            "leaked {banned}"
-        );
-    }
-    assert!(
-        ext_req
-            .headers
-            .iter()
-            .any(|(k, v)| k == "host" && v == "api.example.com")
+    let first: IpAddr = "93.184.216.34".parse().unwrap();
+    let fresh: Vec<IpAddr> = vec!["93.184.216.35".parse().unwrap()];
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/redirect-agent");
+    let tree = txn("del-00000000-0000-4000-8000-000000000300");
+    let first_lookup = vec![first];
+    let original = approve(
+        &mut gw,
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &saas,
+            &first_lookup,
+        ),
     );
 
-    let EgressOutcome::Allow(int_req) = gw.prepare_outbound(
-        &EgressRequest {
-            tenant_id: "tenant-a",
-            workload: &workload,
-            txn: &tree,
-            pool: EgressPool::from_trust_tier(TrustTier::new(1).unwrap()),
-            traffic_kind: EgressTrafficKind::ToolCall,
-            destination: &internal,
-            method: "POST",
-            path_and_query: "/v1/call",
-            body: b"{}",
-            resolved_ips: &[],
-            inbound_headers: &inbound,
-            credential: None,
-            partner_nonce: None,
-            break_glass_bypass: false,
-        },
-        None,
-        T0,
-    ) else {
-        panic!("expected Allow for internal route");
-    };
-    for banned in ["cookie", "authorization", "mcp-param-amount", "x-real-ip"] {
-        assert!(
-            !int_req.headers.iter().any(|(k, _)| k == banned),
-            "internal leaked {banned}"
+    let permit = gw
+        .validate_redirect_target_with_ips(
+            &original,
+            "https://API.saas-dial.example:8443",
+            &fresh,
+            false,
+        )
+        .unwrap();
+    assert_eq!(permit.pinned_origin(), &saas);
+    // No credential went into the first hop, so the redirect may stay on its
+    // origin. A transport that reports one gets no permit (`IDN-128`).
+    assert!(!original.credential_injected());
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &original,
+            "https://api.saas-dial.example:8443",
+            &fresh,
+            true,
+        )
+        .map(|permit| permit.vetted_ips().to_vec()),
+        Err(EgressDenyReason::RedirectAfterCredentialInjection)
+    );
+    assert_eq!(permit.vetted_ips(), fresh.as_slice());
+    assert_eq!(permit.check_dial(SocketAddr::new(fresh[0], 8443)), Ok(()));
+    assert_eq!(
+        permit.check_dial(SocketAddr::new(first, 8443)),
+        Err(EgressDialError::AddressNotVetted(first))
+    );
+    assert_eq!(
+        permit.check_dial(SocketAddr::new(fresh[0], 443)),
+        Err(EgressDialError::PortNotPinned {
+            pinned: 8443,
+            attempted: 443,
+        })
+    );
+
+    // An empty, rebound or partly private answer is refused, and so is another origin.
+    let rebound: Vec<IpAddr> = vec!["169.254.169.254".parse().unwrap()];
+    let mixed: Vec<IpAddr> = vec![fresh[0], "127.0.0.1".parse().unwrap()];
+    for bad in [&[][..], rebound.as_slice(), mixed.as_slice()] {
+        assert_eq!(
+            gw.validate_redirect_target_with_ips(
+                &original,
+                "https://api.saas-dial.example:8443",
+                bad,
+                false
+            ),
+            Err(EgressDenyReason::SsrfBlocked(
+                OriginError::NonGlobalResolvedIp
+            )),
+            "{bad:?}"
         );
     }
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &original,
+            "https://api.saas-dial.example",
+            &fresh,
+            false
+        ),
+        Err(EgressDenyReason::CrossOriginRedirectForbidden)
+    );
+
+    // An internal-backend redirect binds the supplied addresses unchecked, as
+    // `prepare_outbound` does.
+    let private: Vec<IpAddr> = vec!["10.20.30.40".parse().unwrap()];
+    let original_internal = approve(
+        &mut gw,
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &internal,
+            &private,
+        ),
+    );
+    let permit = gw
+        .validate_redirect_target_with_ips(
+            &original_internal,
+            "https://ledger.corp.example",
+            &private,
+            false,
+        )
+        .unwrap();
+    assert_eq!(permit.vetted_ips(), private.as_slice());
+    assert_eq!(permit.check_dial(SocketAddr::new(private[0], 443)), Ok(()));
+
+    // The redirect is a new hop: an untrusted-tier gateway gives no permit to
+    // an internal backend, even for a redirect of another gateway's approval.
+    let mut untrusted = EgressGateway::new(EgressPool::UntrustedTier);
+    untrusted
+        .register_route(EgressRoutePolicy {
+            origin: internal.clone(),
+            class: DestinationClass::InternalBackend,
+            kind: EgressTrafficKind::ToolCall,
+            partner_id: None,
+        })
+        .unwrap();
+    let rebound: Vec<IpAddr> = vec!["169.254.169.254".parse().unwrap()];
+    assert_eq!(
+        untrusted.validate_redirect_target_with_ips(
+            &original_internal,
+            "https://ledger.corp.example",
+            &rebound,
+            false,
+        ),
+        Err(EgressDenyReason::UntrustedPoolInternalBackendForbidden)
+    );
+
+    // A model route needs an agentic caller on the redirect hop too: a
+    // registration withdrawn between the hops refuses the redirect.
+    let model = PinnedOrigin::parse("https://api.models.example").unwrap();
+    gw.register_route(EgressRoutePolicy {
+        origin: model.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        kind: EgressTrafficKind::ModelRoute,
+        partner_id: None,
+    })
+    .unwrap();
+    gw.set_agentic_caller(workload.clone(), true);
+    let to_model = approve(
+        &mut gw,
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &model,
+            &fresh,
+        ),
+    );
+    gw.set_agentic_caller(workload.clone(), false);
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &to_model,
+            "https://api.models.example",
+            &fresh,
+            false
+        ),
+        Err(EgressDenyReason::ServerNotRegisteredAsAgentic)
+    );
+
+    // A tree or workload killed between the hops gets no permit.
+    let other_tree = txn("del-00000000-0000-4000-8000-000000000301");
+    let on_other_tree = approve(
+        &mut gw,
+        &request(
+            &workload,
+            &other_tree,
+            EgressTrafficKind::ToolCall,
+            &saas,
+            &first_lookup,
+        ),
+    );
+    gw.kill_tree(&tree);
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &original,
+            "https://api.saas-dial.example:8443",
+            &fresh,
+            false
+        ),
+        Err(EgressDenyReason::TreeKilled)
+    );
     assert!(
-        int_req
-            .headers
-            .iter()
-            .any(|(k, v)| k == "host" && v == "ledger.corp.example:8443")
+        gw.validate_redirect_target_with_ips(
+            &on_other_tree,
+            "https://api.saas-dial.example:8443",
+            &fresh,
+            false
+        )
+        .is_ok()
+    );
+    gw.kill_workload(&workload);
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(
+            &on_other_tree,
+            "https://api.saas-dial.example:8443",
+            &fresh,
+            false
+        ),
+        Err(EgressDenyReason::WorkloadKilled)
     );
 }
 
+/// `CCA-002`, `REV-032`, `IDN-140`, `DEL-080`: a redirect hop is admitted for
+/// the identity its first hop was approved for, read from the approval. The
+/// redirect takes no request, so no other workload, tree or traffic kind can be
+/// put in its place, and a kill or a withdrawn registration between the hops
+/// refuses it.
 #[test]
-fn hex_ipv4_origins_vetted_ips_route_kind_pool_binding_and_fallible_register_route() {
-    // 1. CCA-010: Reject hex, octal, and numeric IPv4 spellings in PinnedOrigin::parse.
-    for obfuscated in [
-        "https://0x7f.0x1",
-        "https://127.0.0.0x1",
-        "https://0x7f.0x0.0x0.0x1",
-        "https://0177.0.0.01",
-        "https://0xa9.0xfe.0xa9.0xfe",
-        "https://127.1",
-    ] {
-        assert!(
-            PinnedOrigin::parse(obfuscated).is_err(),
-            "expected PinnedOrigin::parse to reject {obfuscated}"
-        );
+fn a_redirect_is_admitted_for_the_identity_its_approval_was_given_for() {
+    let saas = PinnedOrigin::parse("https://api.saas-redirect.example").unwrap();
+    let same_origin = "https://api.saas-redirect.example";
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    gw.register_route(EgressRoutePolicy {
+        origin: saas.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        kind: EgressTrafficKind::ToolCall,
+        partner_id: None,
+    })
+    .unwrap();
+    let killed = spiffe("spiffe://corp.example/ns/agents/sa/killed");
+    let other = spiffe("spiffe://corp.example/ns/agents/sa/other");
+    let agentic = spiffe("spiffe://corp.example/ns/agents/sa/agentic");
+    let tree = txn("del-00000000-0000-4000-8000-000000000302");
+    let killed_tree = txn("del-00000000-0000-4000-8000-000000000303");
+    let ips = public_ip();
+    let tool = EgressTrafficKind::ToolCall;
+
+    // 1. Workload: an approval whose workload is killed after the first hop
+    //    gets no permit. Another workload's approval still does, and its permit
+    //    names that workload, tree, kind and origin.
+    let for_killed = approve(&mut gw, &request(&killed, &tree, tool, &saas, &ips));
+    let for_other = approve(&mut gw, &request(&other, &tree, tool, &saas, &ips));
+    gw.kill_workload(&killed);
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&for_killed, same_origin, &ips, false),
+        Err(EgressDenyReason::WorkloadKilled)
+    );
+    let permit = gw
+        .validate_redirect_target_with_ips(&for_other, same_origin, &ips, false)
+        .unwrap();
+    assert_eq!(permit.workload(), &other);
+    assert_eq!(permit.txn(), &tree);
+    assert_eq!(permit.traffic_kind(), tool);
+    assert_eq!(permit.pinned_origin(), &saas);
+    assert_eq!(permit.vetted_ips(), ips.as_slice());
+
+    // 2. Tree: an approval whose tree is killed after the first hop gets no
+    //    permit; the other tree is not affected.
+    let on_killed_tree = approve(&mut gw, &request(&other, &killed_tree, tool, &saas, &ips));
+    gw.kill_tree(&killed_tree);
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&on_killed_tree, same_origin, &ips, false),
+        Err(EgressDenyReason::TreeKilled)
+    );
+    assert!(
+        gw.validate_redirect_target_with_ips(&for_other, same_origin, &ips, false)
+            .is_ok()
+    );
+
+    // 3. Traffic kind: the kind the first hop declared still applies. Once the
+    //    caller's agentic registration is withdrawn, the redirect of its model
+    //    call to a tool route is refused, and that of its tool call is not.
+    gw.set_agentic_caller(agentic.clone(), true);
+    let as_model = approve(
+        &mut gw,
+        &request(&agentic, &tree, EgressTrafficKind::ModelRoute, &saas, &ips),
+    );
+    let as_tool = approve(&mut gw, &request(&agentic, &tree, tool, &saas, &ips));
+    gw.set_agentic_caller(agentic.clone(), false);
+    assert_eq!(
+        gw.validate_redirect_target_with_ips(&as_model, same_origin, &ips, false),
+        Err(EgressDenyReason::ServerNotRegisteredAsAgentic)
+    );
+    let permit = gw
+        .validate_redirect_target_with_ips(&as_tool, same_origin, &ips, false)
+        .unwrap();
+    assert_eq!(permit.workload(), &agentic);
+    assert_eq!(permit.traffic_kind(), tool);
+}
+
+/// `CCA-016`, `F104-2`: `register_route` returns its refusal to the caller.
+/// Registering an origin again with another destination class is refused in
+/// every direction, tightening included, and the registered class keeps
+/// applying until the route is removed.
+#[test]
+fn register_route_returns_the_refusal_to_change_an_existing_origins_class() {
+    use tatarus_egress::RouteRegistrationError;
+
+    const EVERY_CLASS: [DestinationClass; 3] = [
+        DestinationClass::ExternalRemoteSaas,
+        DestinationClass::ExternalPartner,
+        DestinationClass::InternalBackend,
+    ];
+    let origin = PinnedOrigin::parse("https://ledger.partner-saas.example").unwrap();
+    let policy = |class| EgressRoutePolicy {
+        origin: origin.clone(),
+        class,
+        kind: EgressTrafficKind::ToolCall,
+        partner_id: match class {
+            DestinationClass::ExternalPartner => Some("partner-acme".to_owned()),
+            DestinationClass::ExternalRemoteSaas | DestinationClass::InternalBackend => None,
+        },
+    };
+
+    // 1. Every change of class on a registered origin is returned as an error.
+    for existing in EVERY_CLASS {
+        for attempted in EVERY_CLASS {
+            let mut gw = EgressGateway::new(EgressPool::Trusted);
+            assert_eq!(gw.register_route(policy(existing)), Ok(()));
+            let expected = if existing == attempted {
+                Ok(())
+            } else {
+                Err(RouteRegistrationError::SecurityClassDowngrade {
+                    existing,
+                    attempted,
+                })
+            };
+            assert_eq!(
+                gw.register_route(policy(attempted)),
+                expected,
+                "{existing:?} -> {attempted:?}"
+            );
+        }
     }
 
-    // 2. CC-SWARM-024 & CCA-016: Gateway pool is fixed on the EgressGateway, route traffic_kind
-    //    is authoritative for DEL-080, and register_route surfaces errors instead of dropping them.
-    let model_origin = PinnedOrigin::parse("https://api.llm-provider.example").unwrap();
-    let internal_origin = PinnedOrigin::parse("https://internal-db.corp.example").unwrap();
-    let workload = spiffe("spiffe://corp.example/ns/agents/sa/non-agentic-svc");
-    let tree = txn("del-00000000-0000-4000-8000-000000000042");
-    let ips = public_ip();
-
-    let mut untrusted_gw = EgressGateway::for_pool(EgressPool::UntrustedTier);
-    untrusted_gw
-        .register_route(EgressRoutePolicy {
-            origin: model_origin.clone(),
-            class: DestinationClass::ExternalRemoteSaas,
-            traffic_kind: EgressTrafficKind::ModelRoute,
-            partner_id: None,
-        })
+    // 2. An origin registered as internal by mistake stays internal after a
+    //    refused re-registration, so the globally-routable check still does not
+    //    apply and a private address is allowed, and the caller is told.
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/reclassify");
+    let tree = txn("del-00000000-0000-4000-8000-000000000016");
+    let private: Vec<IpAddr> = vec!["10.20.30.40".parse().unwrap()];
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    gw.register_route(policy(DestinationClass::InternalBackend))
         .unwrap();
-    untrusted_gw
-        .register_route(EgressRoutePolicy {
-            origin: internal_origin.clone(),
-            class: DestinationClass::InternalBackend,
-            traffic_kind: EgressTrafficKind::ToolCall,
-            partner_id: None,
+    assert_eq!(
+        gw.register_route(policy(DestinationClass::ExternalRemoteSaas)),
+        Err(RouteRegistrationError::SecurityClassDowngrade {
+            existing: DestinationClass::InternalBackend,
+            attempted: DestinationClass::ExternalRemoteSaas,
         })
-        .unwrap();
-
-    // CCA-016: Reclassifying an existing origin via `register_route` returns an explicit Error.
-    assert!(matches!(
-        untrusted_gw.register_route(EgressRoutePolicy {
-            origin: model_origin.clone(),
-            class: DestinationClass::InternalBackend,
-            traffic_kind: EgressTrafficKind::ModelRoute,
-            partner_id: None,
-        }),
-        Err(tatarus_egress::RouteRegistrationError::SecurityClassDowngrade { .. })
-    ));
-    assert!(matches!(
-        untrusted_gw.register_route(EgressRoutePolicy {
-            origin: model_origin.clone(),
-            class: DestinationClass::ExternalRemoteSaas,
-            traffic_kind: EgressTrafficKind::ToolCall,
-            partner_id: None,
-        }),
-        Err(tatarus_egress::RouteRegistrationError::TrafficKindChange { .. })
-    ));
-
-    // CC-SWARM-024 (part A): Request claiming `pool: Trusted` CANNOT bypass UntrustedTier gateway!
-    assert!(matches!(
-        untrusted_gw.prepare_outbound(
-            &EgressRequest {
-                tenant_id: "tenant-a",
-                workload: &workload,
-                txn: &tree,
-                pool: EgressPool::Trusted,
-                traffic_kind: EgressTrafficKind::ToolCall,
-                method: "GET",
-                destination: &internal_origin,
-                path_and_query: "/v1/rows",
-                resolved_ips: &ips,
-                inbound_headers: &[],
-                body: b"",
-                credential: None,
-                partner_nonce: None,
-                break_glass_bypass: false,
-            },
-            None,
-            T0,
+    );
+    let outcome = gw.prepare_outbound(
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &origin,
+            &private,
         ),
-        EgressOutcome::Deny {
-            detail: EgressDenyReason::UntrustedPoolInternalBackendForbidden,
-            ..
-        }
-    ));
-
-    // CC-SWARM-024 (part B): Non-agentic caller declaring `traffic_kind: ToolCall` CANNOT bypass
-    // DEL-080 on a registered `ModelRoute`!
-    assert!(matches!(
-        untrusted_gw.prepare_outbound(
-            &EgressRequest {
-                tenant_id: "tenant-a",
-                workload: &workload,
-                txn: &tree,
-                pool: EgressPool::Trusted,
-                traffic_kind: EgressTrafficKind::ToolCall,
-                method: "POST",
-                destination: &model_origin,
-                path_and_query: "/v1/messages",
-                resolved_ips: &ips,
-                inbound_headers: &[],
-                body: b"{}",
-                credential: None,
-                partner_nonce: None,
-                break_glass_bypass: false,
-            },
-            None,
-            T0,
-        ),
-        EgressOutcome::Deny {
-            detail: EgressDenyReason::ServerNotRegisteredAsAgentic,
-            ..
-        }
-    ));
-
-    // Even when registered as agentic, declaring `ToolCall` on a `ModelRoute` fails closed!
-    untrusted_gw.set_agentic_caller(workload.clone(), true);
-    assert!(matches!(
-        untrusted_gw.prepare_outbound(
-            &EgressRequest {
-                tenant_id: "tenant-a",
-                workload: &workload,
-                txn: &tree,
-                pool: EgressPool::Trusted,
-                traffic_kind: EgressTrafficKind::ToolCall,
-                method: "POST",
-                destination: &model_origin,
-                path_and_query: "/v1/messages",
-                resolved_ips: &ips,
-                inbound_headers: &[],
-                body: b"{}",
-                credential: None,
-                partner_nonce: None,
-                break_glass_bypass: false,
-            },
-            None,
-            T0,
-        ),
-        EgressOutcome::Deny {
-            detail: EgressDenyReason::TrafficKindMismatch,
-            ..
-        }
-    ));
-
-    // 3. CCA-002: Allowed request carries exact `vetted_ips()` and rejects mismatching dial IPs.
-    let EgressOutcome::Allow(approved) = untrusted_gw.prepare_outbound(
-        &EgressRequest {
-            tenant_id: "tenant-a",
-            workload: &workload,
-            txn: &tree,
-            pool: EgressPool::Trusted,
-            traffic_kind: EgressTrafficKind::ModelRoute,
-            method: "POST",
-            destination: &model_origin,
-            path_and_query: "/v1/messages",
-            resolved_ips: &ips,
-            inbound_headers: &[],
-            body: b"{}",
-            credential: None,
-            partner_nonce: None,
-            break_glass_bypass: false,
-        },
         None,
         T0,
-    ) else {
-        panic!("expected Allow for registered agentic caller on ModelRoute");
-    };
-    assert_eq!(approved.vetted_ips(), ips.as_slice());
-    assert!(approved.permits_dial_addr(ips[0]));
-    assert!(!approved.permits_dial_addr("169.254.169.254".parse().unwrap()));
+    );
+    assert!(matches!(outcome, EgressOutcome::Allow(_)), "{outcome:?}");
 
-    let pinned_redirect_ips = untrusted_gw
-        .validate_redirect_target_pinned(&model_origin, &model_origin.to_string(), &ips, false)
-        .unwrap();
-    assert_eq!(pinned_redirect_ips, ips);
+    // 3. Removing the route first is how an origin is re-classified; the SSRF
+    //    check then applies.
+    assert_eq!(
+        gw.remove_route(&origin).map(|p| p.class),
+        Some(DestinationClass::InternalBackend)
+    );
+    assert_eq!(
+        gw.register_route(policy(DestinationClass::ExternalRemoteSaas)),
+        Ok(())
+    );
+    let outcome = gw.prepare_outbound(
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &origin,
+            &private,
+        ),
+        None,
+        T0,
+    );
+    assert!(
+        matches!(
+            outcome,
+            EgressOutcome::Deny {
+                detail: EgressDenyReason::SsrfBlocked(_),
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+
+    // 4. Malformed partner policies are returned too, and register nothing.
+    let fresh = PinnedOrigin::parse("https://new.partner.example").unwrap();
+    assert_eq!(
+        gw.register_route(EgressRoutePolicy {
+            origin: fresh.clone(),
+            class: DestinationClass::ExternalPartner,
+            kind: EgressTrafficKind::ToolCall,
+            partner_id: None,
+        }),
+        Err(RouteRegistrationError::MissingPartnerId)
+    );
+    assert_eq!(
+        gw.register_route(EgressRoutePolicy {
+            origin: fresh.clone(),
+            class: DestinationClass::ExternalRemoteSaas,
+            kind: EgressTrafficKind::ToolCall,
+            partner_id: Some("partner-acme".to_owned()),
+        }),
+        Err(RouteRegistrationError::UnexpectedPartnerId)
+    );
+    let outcome = gw.prepare_outbound(
+        &request(
+            &workload,
+            &tree,
+            EgressTrafficKind::ToolCall,
+            &fresh,
+            &public_ip(),
+        ),
+        None,
+        T0,
+    );
+    assert!(
+        matches!(
+            outcome,
+            EgressOutcome::Deny {
+                detail: EgressDenyReason::DestinationNotAllowlisted,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+/// `RMP-055`, `F104-2`: registering a partner origin again cannot change the
+/// partner it signs as. `register_route` returns the refusal, the route keeps
+/// signing as the registered partner, and an exact duplicate is still accepted.
+#[test]
+fn register_route_returns_the_refusal_to_change_an_existing_partner_routes_partner_id() {
+    use tatarus_egress::RouteRegistrationError;
+
+    let origin = PinnedOrigin::parse("https://p.partner.example").unwrap();
+    let policy = |partner_id: &str| EgressRoutePolicy {
+        origin: origin.clone(),
+        class: DestinationClass::ExternalPartner,
+        kind: EgressTrafficKind::ToolCall,
+        partner_id: Some(partner_id.to_owned()),
+    };
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/partner-caller");
+    let tree = txn("del-00000000-0000-4000-8000-000000000017");
+    let ips = public_ip();
+    let signs_as = |gw: &mut EgressGateway| {
+        let nonce = fresh_nonce();
+        let mut req = request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips);
+        req.partner_nonce = Some(&nonce);
+        let outcome = gw.prepare_outbound(&req, Some(&signer), T0);
+        let EgressOutcome::Allow(approved) = outcome else {
+            panic!("expected Allow: {outcome:?}");
+        };
+        approved
+            .partner_signature
+            .as_ref()
+            .unwrap()
+            .partner_id
+            .clone()
+    };
+
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    assert_eq!(gw.register_route(policy("partner-a")), Ok(()));
+
+    // 1. An exact duplicate registration is accepted.
+    assert_eq!(gw.register_route(policy("partner-a")), Ok(()));
+    assert_eq!(gw.try_register_route(policy("partner-a")), Ok(()));
+
+    // 2. Another partner_id with the same class and kind is refused by both
+    //    entry points, and the route keeps signing as the registered partner.
+    let refused = Err(RouteRegistrationError::PartnerIdChange {
+        existing: "partner-a".to_owned(),
+        attempted: "partner-evil".to_owned(),
+    });
+    assert_eq!(gw.register_route(policy("partner-evil")), refused);
+    assert_eq!(gw.try_register_route(policy("partner-evil")), refused);
+    assert_eq!(signs_as(&mut gw), "partner-a");
+
+    // 3. Removing the route first is how an origin changes partner.
+    assert_eq!(
+        gw.remove_route(&origin).and_then(|p| p.partner_id),
+        Some("partner-a".to_owned())
+    );
+    assert_eq!(gw.register_route(policy("partner-b")), Ok(()));
+    assert_eq!(signs_as(&mut gw), "partner-b");
 }

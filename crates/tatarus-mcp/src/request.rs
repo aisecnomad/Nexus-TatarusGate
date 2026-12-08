@@ -32,6 +32,7 @@ use crate::header::{
 use crate::jsonrpc::{Envelope, RequestId, parse_envelope};
 use crate::meta::{Cursor, ModernMeta, is_progress_token};
 use crate::method::Method;
+use crate::origin::AllowedOrigins;
 use crate::reply::APPROVAL_INPUT_KEY;
 use crate::revision::{Era, Revision};
 use crate::session::SessionId;
@@ -470,145 +471,45 @@ impl VerifiedToolsCall {
     }
 }
 
-/// Normalizes an HTTP `Origin` value (`http` or `https` scheme + host + optional
-/// port, no userinfo/path/query/fragment/control characters) for exact comparison
-/// (`MED-057`, `CC-SWARM-044`).
-fn canonical_origin(raw: &str) -> Option<String> {
-    if raw.is_empty()
-        || raw.len() > 512
-        || !raw.bytes().all(|b| b.is_ascii_graphic())
-        || raw.eq_ignore_ascii_case("null")
-    {
-        return None;
-    }
-    let (scheme_raw, rest) = raw.split_once("://")?;
-    let scheme = if scheme_raw.eq_ignore_ascii_case("https") {
-        "https"
-    } else if scheme_raw.eq_ignore_ascii_case("http") {
-        "http"
-    } else {
-        return None;
-    };
-    if rest.is_empty()
-        || rest.contains(['/', '?', '#', '@', '\\'])
-        || rest.bytes().any(|b| b <= 0x20 || b >= 0x7F)
-    {
-        return None;
-    }
-    let (host, port_opt) = if let Some(after_open) = rest.strip_prefix('[') {
-        let (v6, tail) = after_open.split_once(']')?;
-        if v6.is_empty()
-            || !v6
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            return None;
-        }
-        let port = if tail.is_empty() {
-            None
-        } else {
-            let p_str = tail.strip_prefix(':')?;
-            let p: u16 = p_str.parse().ok()?;
-            if p == 0 || p_str != p.to_string() {
-                return None;
-            }
-            Some(p)
-        };
-        (format!("[{}]", v6.to_ascii_lowercase()), port)
-    } else {
-        match rest.split_once(':') {
-            Some((h, p_str)) => {
-                if h.is_empty() || h.contains(':') {
-                    return None;
-                }
-                let p: u16 = p_str.parse().ok()?;
-                if p == 0 || p_str != p.to_string() {
-                    return None;
-                }
-                (h.to_ascii_lowercase(), Some(p))
-            }
-            None => (rest.to_ascii_lowercase(), None),
-        }
-    };
-    if host.is_empty() {
-        return None;
-    }
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    match port_opt {
-        Some(p) if p != default_port => Some(format!("{scheme}://{host}:{p}")),
-        _ => Some(format!("{scheme}://{host}")),
-    }
-}
-
-/// Validates the HTTP `Origin` header against a route's configured allowlist
-/// (`MED-057`, `CC-SWARM-044`).
-///
-/// - Requests without an `Origin` header pass (non-browser clients).
-/// - Requests with duplicate, malformed, `"null"`, or unlisted `Origin` headers
-///   are refused fail-closed with [`RequestError::DisallowedOrigin`] (`HTTP 403`).
-///
-/// # Errors
-/// Returns [`Rejected`] with [`RequestError::DisallowedOrigin`] when `Origin` is
-/// present and not canonically listed in `allowed_origins`.
-pub fn check_origin(headers: &HeaderMap, allowed_origins: &[&str]) -> Result<(), Rejected> {
-    let mut values = headers.get_all(http::header::ORIGIN).iter();
-    let Some(first) = values.next() else {
-        return Ok(());
-    };
-    if values.next().is_some() {
-        return Err(Rejected::new(RequestError::DisallowedOrigin, None));
-    }
-    let Ok(raw) = first.to_str() else {
-        return Err(Rejected::new(RequestError::DisallowedOrigin, None));
-    };
-    let Some(presented) = canonical_origin(raw) else {
-        return Err(Rejected::new(RequestError::DisallowedOrigin, None));
-    };
-    let allowed = allowed_origins
-        .iter()
-        .filter_map(|candidate| canonical_origin(candidate))
-        .any(|canon| canon == presented);
-    if !allowed {
-        return Err(Rejected::new(RequestError::DisallowedOrigin, None));
-    }
-    Ok(())
-}
-
-/// Reads and classifies a client's POST body together with its headers,
-/// validating any inbound `Origin` header against `allowed_origins` (`MED-057`,
-/// `CC-SWARM-044`) before parsing the body.
-///
-/// # Errors
-/// A [`Rejected`] carrying the reason, and the request id when it could be
-/// read.
-pub fn classify_with_allowed_origins(
-    headers: &HeaderMap,
-    body: &[u8],
-    allowed_origins: &[&str],
-) -> Result<Classified, Rejected> {
-    check_origin(headers, allowed_origins)?;
-    let envelope = parse_envelope(body)?;
-    let id = envelope.id.clone();
-    classify_envelope(headers, envelope).map_err(|error| Rejected::new(error, id))
-}
-
 /// Reads and classifies a client's POST body together with its headers.
 ///
 /// This is the whole of gate 4's protocol knowledge for a request: strict
-/// JSON-RPC, the era, the method allowlist, per-method parameters, the
-/// mirrored `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers, and
-/// default-deny `Origin` enforcement (`MED-057`: any `Origin` header is refused
-/// unless permitted via [`classify_with_allowed_origins`]). Every decision is
-/// made from the body; a header is only checked against it.
+/// JSON-RPC, the era, the method allowlist, per-method parameters, and the
+/// mirrored `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers. Every
+/// decision is made from the body; a header is only checked against it.
 ///
 /// What it returns when it cannot decide is a refusal: nothing here is
 /// guessed or defaulted.
+///
+/// This is [`classify_for_route`] on a route that lists no origin, so a
+/// request that carries an `Origin` header is refused (`MED-057`).
 ///
 /// # Errors
 /// A [`Rejected`] carrying the reason, and the request id when it could be
 /// read.
 pub fn classify(headers: &HeaderMap, body: &[u8]) -> Result<Classified, Rejected> {
-    classify_with_allowed_origins(headers, body, &[])
+    classify_for_route(headers, body, &AllowedOrigins::none())
+}
+
+/// [`classify`] on a route whose `Origin` list is `origins`.
+///
+/// The `Origin` header is checked first, before the body is read, and a
+/// request that carries one not on the list is refused with
+/// [`RequestError::OriginRefused`] (`MED-057`). A request without the header
+/// is not affected. See [`AllowedOrigins`].
+///
+/// # Errors
+/// A [`Rejected`] carrying the reason, and the request id when it could be
+/// read. An `Origin` refusal has no request id: the body was not read.
+pub fn classify_for_route(
+    headers: &HeaderMap,
+    body: &[u8],
+    origins: &AllowedOrigins,
+) -> Result<Classified, Rejected> {
+    origins.check(headers)?;
+    let envelope = parse_envelope(body)?;
+    let id = envelope.id.clone();
+    classify_envelope(headers, envelope).map_err(|error| Rejected::new(error, id))
 }
 
 fn read_version_header(headers: &HeaderMap) -> Result<Option<Revision>, RequestError> {
@@ -1058,77 +959,4 @@ fn parse_tools_call(
         approval_ticket,
         continuation,
     })
-}
-
-#[cfg(test)]
-mod origin_tests {
-    use http::{HeaderMap, HeaderValue};
-    use tatarus_core::Reason;
-
-    use super::*;
-
-    const MODERN_LIST_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
-
-    fn modern_headers() -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(
-            "mcp-protocol-version",
-            HeaderValue::from_static("2026-07-28"),
-        );
-        h.insert("mcp-method", HeaderValue::from_static("tools/list"));
-        h
-    }
-
-    #[test]
-    fn med057_origin_header_enforces_route_allowlist_and_fails_closed_by_default() {
-        let allowed = ["https://app.example.com", "http://localhost:3000"];
-
-        // 1. No Origin header is accepted by both default `classify` and allowlisted `classify_with_allowed_origins`.
-        let no_origin = modern_headers();
-        assert!(classify(&no_origin, MODERN_LIST_BODY).is_ok());
-        assert!(classify_with_allowed_origins(&no_origin, MODERN_LIST_BODY, &allowed).is_ok());
-
-        // 2. Allowlisted Origin (including canonical default port / case normalization) passes.
-        let mut good_origin = modern_headers();
-        good_origin.insert(
-            http::header::ORIGIN,
-            HeaderValue::from_static("HTTPS://APP.EXAMPLE.COM:443"),
-        );
-        assert!(classify_with_allowed_origins(&good_origin, MODERN_LIST_BODY, &allowed).is_ok());
-
-        // Default `classify` with no route allowlist MUST refuse ANY Origin header fail-closed.
-        let err_default = classify(&good_origin, MODERN_LIST_BODY).unwrap_err();
-        assert_eq!(err_default.error(), &RequestError::DisallowedOrigin);
-        assert_eq!(err_default.reason(), Reason::PolicyDenied);
-        assert_eq!(err_default.reply(None).status(), 403);
-
-        // 3. Disallowed, null, path-smuggled, and duplicated Origin headers MUST be refused.
-        for bad in [
-            "https://evil.example.com",
-            "http://app.example.com",
-            "https://app.example.com:8443",
-            "https://app.example.com/path",
-            "https://user@app.example.com",
-            "null",
-            "",
-        ] {
-            let mut h = modern_headers();
-            h.insert(http::header::ORIGIN, HeaderValue::from_str(bad).unwrap());
-            let err = classify_with_allowed_origins(&h, MODERN_LIST_BODY, &allowed).unwrap_err();
-            assert_eq!(err.error(), &RequestError::DisallowedOrigin, "bad={bad:?}");
-            assert_eq!(err.reply(None).status(), 403);
-        }
-
-        let mut dup = modern_headers();
-        dup.append(
-            http::header::ORIGIN,
-            HeaderValue::from_static("https://app.example.com"),
-        );
-        dup.append(
-            http::header::ORIGIN,
-            HeaderValue::from_static("https://app.example.com"),
-        );
-        let dup_err = classify_with_allowed_origins(&dup, MODERN_LIST_BODY, &allowed).unwrap_err();
-        assert_eq!(dup_err.error(), &RequestError::DisallowedOrigin);
-    }
 }

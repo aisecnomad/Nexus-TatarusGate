@@ -1,6 +1,6 @@
 # Security Policy
 
-TatarusGate is in active pre-Release 1a development. No release has been published: there is no container image, package, Helm chart, or published `tatarusctl` release binary (although `crates/tatarusctl` builds from source in this workspace). A control described in the documentation is not a control that exists until its acceptance evidence is linked. This policy says how to report a vulnerability in what is in this repository, and what a release will have to meet before one is published.
+TatarusGate is in active pre-Release 1a development. No release has been published: there is no container image, package, Helm chart, or prebuilt binary. The repository holds library crates, the `tatarusctl` command-line tool, which is built from source (`cargo run --locked -p tatarusctl`), a Go controller and a Python reference gateway. None of them is a supported release. A control described in the documentation is not a control that exists until its acceptance evidence is linked. This policy says how to report a vulnerability in what is in this repository, and what a release will have to meet before one is published.
 
 ## Reporting a vulnerability
 
@@ -17,18 +17,15 @@ Include:
 - Which part of the repository is affected
 - Your view of the severity, if you have one
 
-We aim to acknowledge a report within **48 hours** and to give an initial triage within **5 business days**. Remediation timelines for confirmed Critical and High issues will be tracked once the first packaged release ships; prior to Release 1a, fixes land directly on `main`.
+We aim to acknowledge a report within **48 hours** and to give an initial triage within **5 business days**. Those are targets for a project that does not yet have a release to patch.
 
 ## Scope
 
 In scope:
 
-- The 38-crate Rust kernel workspace under `crates/` (Engine, PEP, Policy, PAP, Token Service, Revocation, WAL, Audit Ledger, Registry, MCP, Envoy, Egress, Vault, Approval, Inspection, and `tatarusctl`)
-- The Go off-path controller and differential verifiers under `controller/` and `contracts/jcs/go`
-- The TypeScript decision conformance oracle under `conformance/` and JSON schemas under `schemas/`
-- The Python reference gateway under `reference/` and canonical-JSON oracle under `contracts/jcs/python`
-- The libFuzzer harness under `fuzz/` and CI/release workflows under `.github/workflows/` and `tools/ci/`
+- All code in this repository, built from source: the Rust crates under `crates/`, including `tatarusctl`, the Go controller under `controller/`, the reference gateway under `reference/`, the conformance suite under `conformance/`, the canonical-JSON contract and its oracles under `contracts/`, the JSON schemas under `schemas/`, the fuzz targets under `fuzz/`, the examples and drills under `examples/`, and the tools under `tools/`
 - Policy examples and other documentation that a reader would copy into a deployment
+- The workflows in `.github/workflows/`
 - The design of the Engine, the Token Service, delegation, revocation, the receipt chain, approval, and the Registry, including defects in the specification text published from this repository
 
 Out of scope:
@@ -43,7 +40,7 @@ Out of scope:
 
 Security research conducted in good faith is welcome when it:
 
-- Targets your own deployment, local builds of any code in this repository, or this repository's tests
+- Targets your own deployment, your own local build of any code in this repository, or this repository's tests
 - Does not access, modify, or destroy someone else's data
 - Does not disrupt a service you do not own
 - Is reported here before any public disclosure
@@ -59,7 +56,7 @@ The first release requires the following controls.
 - Publish a signed CycloneDX SBOM
 - Use short-lived credentials for publication. Two maintainers approve a release
 
-The SLSA workflow produces signed source-archive attestations as CI artifacts on manual dispatches and `v*` tag pushes. On a tag push, the ancestry guard checks whether the tagged commit is an ancestor of `main` and fails the `gate` job if it is not; because the `provenance` job runs before `gate` and the tagged commit supplies the workflow file, the ancestry guard reddens the CI run rather than preventing attestation signing until a tag-creation ruleset with a separate release identity is enabled. The SHA-256-pinned `slsa-verifier` verifies the Sigstore signature, Rekor entry, source repository, tag and builder. The pinned-values check reads the authenticated bundle's statement and requires the source commit to match the workflow's selected commit. It checks the subject digest, repository and owner identities, tag, push event, entry point, builder and build type against the release policy in `tools/ci/release.lock`. [Provenance workflow](.github/workflows/slsa-provenance.yml)
+The SLSA workflow produces signed source-archive attestations as CI artifacts on manual dispatches and `v*` tag pushes. On a tag push, the ancestry guard requires the release commit to be on `main`. The SHA-256-pinned `slsa-verifier` verifies the Sigstore signature, Rekor entry, source repository, tag and builder. The pinned-values check reads the authenticated bundle's statement and requires the source commit to match the workflow's selected commit. It checks the subject digest, repository and owner identities, tag, push event, entry point, builder and build type against the release policy in `tools/ci/release.lock`. [Provenance workflow](.github/workflows/slsa-provenance.yml)
 
 The hosted rehearsal authenticated the genuine branch archive and required both checks to report the expected refusal for a release tag, a wrong repository and an altered archive. Separate checks refused the off-main commit and the substituted branch ref. The generator skipped its publication job. [Hosted rehearsal](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/47598281061)
 

@@ -6,10 +6,13 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 use tatarus_core::{ResourceUri, Sha256Digest};
+use tatarus_envoy::config::{
+    ConfigViolation, ExtProcHeaderMode, ExtProcRouteOverride, ProcessingMode,
+};
 use tatarus_envoy::{
     EnvoyRuntimeConfig, EnvoyVersion, ExchangedCredential, ExtAuthzConfig, ExtProcBodyMode,
-    ExtProcConfig, ExtProcHeaderMode, ExtProcTrailerMode, HeaderMutation, StreamSettings,
-    audit_envoy_config, audit_stream_settings, required_route_deadline,
+    ExtProcConfig, HeaderMutation, StreamSettings, audit_envoy_config, audit_stream_settings,
+    required_route_deadline,
 };
 
 fn valid_config(
@@ -23,25 +26,97 @@ fn valid_config(
         version,
         ext_authz: ExtAuthzConfig {
             failure_mode_allow: false,
+            status_on_error: Some(503),
             disabled_route_overrides: Vec::new(),
         },
         ext_proc: ExtProcConfig {
             failure_mode_allow: false,
-            request_header_mode: ExtProcHeaderMode::Send,
-            body_mode: ExtProcBodyMode::Buffered,
-            response_header_mode: ExtProcHeaderMode::Send,
-            response_body_mode: ExtProcBodyMode::Buffered,
-            response_trailer_mode: ExtProcTrailerMode::Skip,
+            processing_mode: ProcessingMode::buffered(),
             observability_mode: false,
             allow_mode_override,
+            disable_immediate_response: false,
+            status_on_error: Some(503),
+            mutation_rejection_is_error: true,
+            processing_request_modifier: false,
+            on_processing_response: false,
             message_timeout: Some(Duration::from_millis(timeout_ms)),
             route_uses_inline_deep_path: inline_deep_path,
             route_uses_hold_mode: hold_mode,
             envoy_strips_inbound_authorization: true,
             disabled_route_overrides: Vec::new(),
-            processing_mode_override_routes: Vec::new(),
+            route_overrides: Vec::new(),
         },
     }
+}
+
+fn body_mode(idx: u8) -> ExtProcBodyMode {
+    match idx {
+        0 => ExtProcBodyMode::Buffered,
+        1 => ExtProcBodyMode::FullDuplexStreamed {
+            server_holds_body_until_checked: true,
+        },
+        2 => ExtProcBodyMode::FullDuplexStreamed {
+            server_holds_body_until_checked: false,
+        },
+        3 => ExtProcBodyMode::Streamed,
+        4 => ExtProcBodyMode::BufferedPartial,
+        _ => ExtProcBodyMode::None,
+    }
+}
+
+fn header_mode(idx: u8) -> ExtProcHeaderMode {
+    match idx {
+        0 => ExtProcHeaderMode::Send,
+        1 => ExtProcHeaderMode::Default,
+        _ => ExtProcHeaderMode::Skip,
+    }
+}
+
+/// Envoy's own reading of a mode, written out independently of the crate:
+/// headers are sent unless `SKIP`, trailers only when `SEND`.
+fn header_sent(mode: ExtProcHeaderMode) -> bool {
+    mode != ExtProcHeaderMode::Skip
+}
+
+fn trailer_sent(mode: ExtProcHeaderMode) -> bool {
+    mode == ExtProcHeaderMode::Send
+}
+
+fn body_checked(mode: ExtProcBodyMode) -> bool {
+    mode == ExtProcBodyMode::Buffered || body_held_full_duplex(mode)
+}
+
+fn body_held_full_duplex(mode: ExtProcBodyMode) -> bool {
+    mode == ExtProcBodyMode::FullDuplexStreamed {
+        server_holds_body_until_checked: true,
+    }
+}
+
+fn processing_mode(idx: [u8; 6]) -> ProcessingMode {
+    let [rq_h, rq_b, rq_t, rs_h, rs_b, rs_t] = idx;
+    ProcessingMode {
+        request_header_mode: header_mode(rq_h),
+        request_body_mode: body_mode(rq_b),
+        request_trailer_mode: header_mode(rq_t),
+        response_header_mode: header_mode(rs_h),
+        response_body_mode: body_mode(rs_b),
+        response_trailer_mode: header_mode(rs_t),
+    }
+}
+
+/// Whether every part of both messages reaches the processing server
+/// (`MODE-076`, `MODE-081`; trailers per `ProcessingMode`'s documented choice).
+fn every_part_processed(mode: &ProcessingMode) -> bool {
+    header_sent(mode.request_header_mode)
+        && body_checked(mode.request_body_mode)
+        && trailer_sent(mode.request_trailer_mode)
+        && header_sent(mode.response_header_mode)
+        && body_checked(mode.response_body_mode)
+        && trailer_sent(mode.response_trailer_mode)
+}
+
+fn mode_indices() -> impl Strategy<Value = [u8; 6]> {
+    [0u8..3, 0u8..6, 0u8..3, 0u8..3, 0u8..6, 0u8..3]
 }
 
 fn sample_aud() -> ResourceUri {
@@ -67,7 +142,7 @@ proptest! {
     }
 
     #[test]
-    fn buffered_timeout_must_exceed_or_equal_inspection_deadline(
+    fn buffered_timeout_must_exceed_inspection_deadline(
         timeout_ms in 0u64..4_500,
         inline_deep_path in any::<bool>(),
         hold_mode in any::<bool>(),
@@ -109,8 +184,7 @@ proptest! {
 
     #[test]
     fn stream_audit_fails_closed_on_any_misconfiguration(
-        body_mode_idx in 0u8..6,
-        resp_body_mode_idx in 0u8..6,
+        mode_idx in mode_indices(),
         observability_mode in any::<bool>(),
         allow_mode_override in any::<bool>(),
         failure_mode_allow in any::<bool>(),
@@ -119,29 +193,10 @@ proptest! {
         hold_mode in any::<bool>(),
         inbound_authorization_stripped in any::<bool>(),
         route_bypass_detected in any::<bool>(),
-        processing_mode_override_detected in any::<bool>(),
-        protocol_config_verified in any::<bool>(),
     ) {
-        let map_mode = |idx: u8| match idx {
-            0 => ExtProcBodyMode::Buffered,
-            1 => ExtProcBodyMode::FullDuplexStreamed {
-                server_holds_body_until_checked: true,
-            },
-            2 => ExtProcBodyMode::FullDuplexStreamed {
-                server_holds_body_until_checked: false,
-            },
-            3 => ExtProcBodyMode::Streamed,
-            4 => ExtProcBodyMode::BufferedPartial,
-            _ => ExtProcBodyMode::None,
-        };
-        let body_mode = map_mode(body_mode_idx);
-        let response_body_mode = map_mode(resp_body_mode_idx);
+        let mode = processing_mode(mode_idx);
         let settings = StreamSettings {
-            request_header_mode: ExtProcHeaderMode::Send,
-            body_mode,
-            response_header_mode: ExtProcHeaderMode::Send,
-            response_body_mode,
-            response_trailer_mode: ExtProcTrailerMode::Send,
+            processing_mode: mode,
             observability_mode,
             allow_mode_override,
             failure_mode_allow,
@@ -150,27 +205,64 @@ proptest! {
             route_uses_hold_mode: hold_mode,
             inbound_authorization_stripped,
             route_bypass_detected,
-            processing_mode_override_detected,
-            protocol_config_verified,
         };
 
-        let timeout_ok = (body_mode.uses_full_duplex_stream()
-            && response_body_mode.uses_full_duplex_stream())
+        let timeout_ok = (body_held_full_duplex(mode.request_body_mode)
+            && body_held_full_duplex(mode.response_body_mode))
             || timeout_ms.is_some_and(|ms| {
                 Duration::from_millis(ms) > required_route_deadline(inline_deep_path, hold_mode)
             });
-        let expected_ok = body_mode.is_permitted()
-            && response_body_mode.is_permitted()
+        let expected_ok = every_part_processed(&mode)
             && !observability_mode
             && !allow_mode_override
             && !failure_mode_allow
             && timeout_ok
             && inbound_authorization_stripped
-            && !route_bypass_detected
-            && !processing_mode_override_detected
-            && protocol_config_verified;
+            && !route_bypass_detected;
 
-        prop_assert_eq!(audit_stream_settings(&settings).is_ok(), expected_ok);
+        let audited = audit_stream_settings(&settings);
+        prop_assert_eq!(audited.is_ok(), expected_ok);
+        let response_flagged = audited.as_ref().err().is_some_and(|errs| {
+            errs.iter()
+                .any(|e| matches!(e, ConfigViolation::ResponseNotProcessed { .. }))
+        });
+        let response_processed = header_sent(mode.response_header_mode)
+            && body_checked(mode.response_body_mode)
+            && trailer_sent(mode.response_trailer_mode);
+        prop_assert_eq!(response_flagged, !response_processed);
+    }
+
+    /// A per-route `processing_mode` override is refused exactly when the same
+    /// mode would be refused at filter level, and the refusal names the route
+    /// (`MODE-083`, `MODE-085`).
+    #[test]
+    fn route_override_is_refused_exactly_when_its_mode_is_not_governed(
+        mode_idx in mode_indices(),
+        override_fails_open in prop::option::of(any::<bool>()),
+    ) {
+        let ver = EnvoyVersion { major: 1, minor: 40, patch: 0 };
+        let mut cfg = valid_config(ver, 4_000, true, false, false);
+        let mode = processing_mode(mode_idx);
+        cfg.ext_proc.route_overrides.push(ExtProcRouteOverride {
+            route: "tools".to_owned(),
+            processing_mode: Some(mode),
+            failure_mode_allow: override_fails_open,
+            grpc_service_overridden: false,
+            processing_request_modifier: false,
+                async_mode: None,
+        });
+        let expected_ok = every_part_processed(&mode) && override_fails_open != Some(true);
+        let audited = audit_envoy_config(&cfg);
+        prop_assert_eq!(audited.is_ok(), expected_ok);
+        if let Err(errs) = audited {
+            for e in errs {
+                let names_route = matches!(
+                    &e,
+                    ConfigViolation::ExtProcOverrideWeakensRoute { route, .. } if route == "tools"
+                );
+                prop_assert!(names_route, "violation not attributed to the route: {e:?}");
+            }
+        }
     }
 
     #[test]

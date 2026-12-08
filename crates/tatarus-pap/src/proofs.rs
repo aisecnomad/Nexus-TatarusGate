@@ -2246,6 +2246,25 @@ fn confirm_team_match_with_engine(
     }
 }
 
+/// The ids of the rules of a platform floor, loaded as [`prove_floor_monotonicity`]
+/// loads the previous floor.
+pub(crate) fn floor_rule_ids(
+    floor_cedar: &str,
+    schema: &PolicySchema,
+) -> Result<BTreeSet<RuleId>, ProofError> {
+    let source = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: BundleVersion(1),
+        schema,
+        policies: floor_cedar,
+    };
+    let floor = PlatformFloor::load(&source).map_err(|error| ProofError::EngineLoad {
+        owner: RuleId::PLATFORM.to_owned(),
+        error,
+    })?;
+    Ok(floor.rule_ids().cloned().collect())
+}
+
 /// Proof 2 (`POL-062`, `POL-064`, `RMP-049`): Proves `candidate_floor_cedar` is at least as
 /// restrictive as `prev_floor_cedar` unless two distinct policy signers declare each loosened
 /// rule in `floor_exceptions`.

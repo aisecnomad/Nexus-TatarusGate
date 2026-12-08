@@ -15,10 +15,27 @@ class SecurityPolicy(unittest.TestCase):
         self.assertNotIn("tatarusgate.dev", body)
         self.assertIn("security/advisories/new", body)
 
-    def test_recommended_ruleset_targets_main_with_verified_ci(self):
+    def test_scope_covers_the_code_built_from_source(self):
+        body = (ROOT / "SECURITY.md").read_text()
+        self.assertNotIn("or `tatarusctl` binary", body)
+        self.assertIn("cargo run --locked -p tatarusctl", body)
+        for path in (
+            "crates/",
+            "controller/",
+            "reference/",
+            "conformance/",
+            "contracts/",
+            "schemas/",
+            "fuzz/",
+            "examples/",
+            "tools/",
+            ".github/workflows/",
+        ):
+            self.assertIn(f"`{path}`", body, path)
+        self.assertIn("local build of any code in this repository", body)
+
+    def test_recommended_ruleset_targets_main_and_is_not_applied_here(self):
         text = (ROOT / "docs" / "governance" / "branch-protection.md").read_text()
-        self.assertIn("Ruleset `main`", text)
-        self.assertIn("active, no bypass actors", text)
         self.assertIn("does not perform them", text)
         ruleset = json.loads(
             (ROOT / "docs" / "governance" / "recommended-ruleset.json").read_text()

@@ -117,51 +117,24 @@ func (p *processor) Process(stream procv3.ExternalProcessor_ProcessServer) error
 		})
 	}
 	p.exchanged.Add(1)
-	if err := stream.Send(&procv3.ProcessingResponse{
+	// Header mutation only, so Envoy forwards the client's buffered body as is;
+	// the backend checks exactly that. This rehearsal has no Engine. A governed
+	// processor must also send the Engine-authorised payload as the body
+	// mutation, with its content-length (tatarus-envoy EnvoyForward::dispatch
+	// and EnvoyUpstreamRequest): stock Envoy forwards the client's body
+	// otherwise, including fields the canonical rebuild drops.
+	return stream.Send(&procv3.ProcessingResponse{
 		Response: &procv3.ProcessingResponse_RequestBody{
 			RequestBody: &procv3.BodyResponse{Response: &procv3.CommonResponse{
-				Status: procv3.CommonResponse_CONTINUE_AND_REPLACE,
 				HeaderMutation: &procv3.HeaderMutation{
 					SetHeaders: []*corev3.HeaderValueOption{{
 						Header:       &corev3.HeaderValue{Key: "authorization", RawValue: []byte(p.credential)},
 						AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 					}},
 				},
-				BodyMutation: &procv3.BodyMutation{
-					Mutation: &procv3.BodyMutation_Body{Body: fixtureBody},
-				},
 			}},
 		},
-	}); err != nil {
-		return err
-	}
-	for {
-		respMsg, err := stream.Recv()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		switch respMsg.GetRequest().(type) {
-		case *procv3.ProcessingRequest_ResponseHeaders:
-			if err := stream.Send(&procv3.ProcessingResponse{
-				Response: &procv3.ProcessingResponse_ResponseHeaders{
-					ResponseHeaders: &procv3.HeadersResponse{Response: &procv3.CommonResponse{}},
-				},
-			}); err != nil {
-				return err
-			}
-		case *procv3.ProcessingRequest_ResponseBody:
-			if err := stream.Send(&procv3.ProcessingResponse{
-				Response: &procv3.ProcessingResponse_ResponseBody{
-					ResponseBody: &procv3.BodyResponse{Response: &procv3.CommonResponse{}},
-				},
-			}); err != nil {
-				return err
-			}
-		}
-	}
+	})
 }
 
 type backend struct {

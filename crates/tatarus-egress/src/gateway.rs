@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use http::HeaderName;
@@ -16,13 +16,18 @@ use tatarus_crypto::Signer;
 use thiserror::Error;
 use zeroize::Zeroize;
 
-use crate::origin::{OriginError, PinnedOrigin, validate_resolved_ips};
+use crate::origin::{
+    OriginError, PinnedOrigin, validate_internal_resolved_ips, validate_resolved_ips,
+};
 use crate::partner::{
     PartnerMessage, PartnerMessageSignature, PartnerSignatureError, sign_partner_message,
     valid_request_target,
 };
 
 /// Pool tier of the egress enforcement point (`DEP-034`, `DEP-035`).
+///
+/// It is a property of the deployment, fixed when the gateway is built with
+/// [`EgressGateway::new`]. A request carries no pool of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EgressPool {
     /// High-assurance / trusted enforcement pool.
@@ -55,6 +60,10 @@ pub enum DestinationClass {
 }
 
 /// Kind of egress traffic (`DEL-080`).
+///
+/// A route carries the kind the Registry records for its destination
+/// ([`EgressRoutePolicy::kind`]); a request carries the kind the hosting data
+/// plane classified the call as ([`EgressRequest::traffic_kind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EgressTrafficKind {
     /// Standard tool call.
@@ -65,6 +74,15 @@ pub enum EgressTrafficKind {
     AgentRoute,
 }
 
+impl EgressTrafficKind {
+    /// Whether traffic of this kind is refused to a caller not registered as
+    /// agentic (`DEL-080`): true for a model route and an agent route.
+    #[must_use]
+    pub const fn needs_agentic_caller(self) -> bool {
+        matches!(self, Self::ModelRoute | Self::AgentRoute)
+    }
+}
+
 /// Registered allowlist entry for an outbound destination (`SUP-056`, `DEL-080`, `REL-074`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressRoutePolicy {
@@ -72,8 +90,10 @@ pub struct EgressRoutePolicy {
     pub origin: PinnedOrigin,
     /// Destination classification (external SaaS, partner, or internal).
     pub class: DestinationClass,
-    /// Registry-authoritative traffic kind enforced for `DEL-080` (`CC-SWARM-024`).
-    pub traffic_kind: EgressTrafficKind,
+    /// What the Registry records the destination to be: a tool, a model or an
+    /// agent (`DEL-080`). A route registered as a model or an agent is refused to
+    /// any caller not registered as agentic, whatever kind the request declares.
+    pub kind: EgressTrafficKind,
     /// Partner ID used to sign outbound requests when `class == ExternalPartner` (`RMP-055`).
     pub partner_id: Option<String>,
 }
@@ -147,7 +167,7 @@ impl PinnedEgressCredential {
         {
             return Err(PinnedCredentialError::InvalidHeader);
         }
-        if secret.len() < 8 || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+        if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(PinnedCredentialError::InvalidSecret);
         }
         if expires_at.0 <= now.0 {
@@ -191,11 +211,13 @@ impl PinnedEgressCredential {
     }
 
     /// Defense-in-depth scrubber ensuring an upstream echoing the injected secret
-    /// verbatim or in JSON-escaped, URL-percent-encoded, HTML-entity, or Base64
-    /// form never delivers it back to an agent.
+    /// never delivers it back to an agent.
     #[must_use]
     pub fn scrub_response_text(&self, text: &str) -> String {
-        scrub_egress_secret(text, &self.secret, "[REDACTED_EGRESS_CREDENTIAL]")
+        if self.secret.is_empty() || !text.contains(&self.secret) {
+            return text.to_owned();
+        }
+        text.replace(&self.secret, "[REDACTED_EGRESS_CREDENTIAL]")
     }
 }
 
@@ -228,14 +250,15 @@ pub enum EgressDenyReason {
     TreeKilled,
     /// Destination origin is not on the default-deny allowlist (`REL-074`).
     DestinationNotAllowlisted,
-    /// Resolved IP set was empty or contained a private/loopback/metadata IP (SSRF defense).
+    /// Resolved IP set was empty, or held an address the route's class refuses:
+    /// any non-global address on an external route, a loopback, unspecified,
+    /// link-local, multicast or cloud-metadata address on an internal one (SSRF
+    /// defense).
     SsrfBlocked(OriginError),
     /// Untrusted-tier pool attempted to reach an internal backend (`DEP-035`).
     UntrustedPoolInternalBackendForbidden,
     /// Calling workload requested a model or agent route without agentic registration (`DEL-080`).
     ServerNotRegisteredAsAgentic,
-    /// Request's declared traffic kind disagreed with the route's registered kind (`CC-SWARM-024`).
-    TrafficKindMismatch,
     /// Brokered credential's pinned origin did not match request origin (`SUP-056`, `OPS-030`).
     CredentialOriginMismatch,
     /// Brokered credential was already expired at egress time.
@@ -244,6 +267,10 @@ pub enum EgressDenyReason {
     PartnerSigningFailed(String),
     /// Upstream returned a redirect to a different origin (`SUP-056`).
     CrossOriginRedirectForbidden,
+    /// Upstream answered a request that carried a brokered credential with a
+    /// redirect. A credentialed request follows no redirect, not even one to
+    /// its own pinned origin (`IDN-128`, `TG-AUD-090`).
+    RedirectAfterCredentialInjection,
     /// Method or request target is not a valid origin-form request.
     InvalidRequestTarget,
     /// An inbound header name or value was invalid.
@@ -258,9 +285,9 @@ pub struct EgressRequest<'a> {
     pub workload: &'a SpiffeId,
     /// Delegation tree (`Txn`) identifier.
     pub txn: &'a Txn,
-    /// Caller/request pool tier (`DEP-035`; combined monotonically with the gateway's own deployment pool).
-    pub pool: EgressPool,
-    /// Traffic kind (`ToolCall`, `ModelRoute`, or `AgentRoute`; validated against route's registered kind).
+    /// How the hosting data plane classifies this call (`DEL-080`). It can only
+    /// add the agentic-caller check: a route registered as a model or an agent
+    /// needs an agentic caller even when this says `ToolCall`.
     pub traffic_kind: EgressTrafficKind,
     /// HTTP method (`GET`, `POST`, etc.).
     pub method: &'a str,
@@ -268,7 +295,12 @@ pub struct EgressRequest<'a> {
     pub destination: &'a PinnedOrigin,
     /// Request path and optional query string starting with `'/'`.
     pub path_and_query: &'a str,
-    /// DNS-resolved IP addresses for `destination` checked before connecting.
+    /// DNS-resolved IP addresses for `destination`. They must not be empty. On
+    /// an external route they must all be globally routable; on an internal
+    /// route none may be a loopback, unspecified, link-local, multicast or
+    /// cloud-metadata address. On an allow they become the approval's
+    /// [`ApprovedEgressRequest::vetted_ips`], the only addresses a transport may
+    /// dial.
     pub resolved_ips: &'a [IpAddr],
     /// Inbound request headers (will be sanitized: `baggage` and caller `authorization` stripped).
     pub inbound_headers: &'a [(String, String)],
@@ -282,54 +314,281 @@ pub struct EgressRequest<'a> {
     pub break_glass_bypass: bool,
 }
 
+/// Why a dial address was refused by [`DialPermit::check_dial`] or
+/// [`ApprovedEgressRequest::check_dial`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EgressDialError {
+    /// The address is not one of the addresses the gateway approved.
+    #[error("dial address {0} is not one of the approved addresses")]
+    AddressNotVetted(IpAddr),
+    /// The port is not the port of the pinned origin.
+    #[error("dial port {attempted} is not the pinned origin port {pinned}")]
+    PortNotPinned {
+        /// Port of the pinned origin.
+        pinned: u16,
+        /// Port the transport tried to dial.
+        attempted: u16,
+    },
+}
+
+/// The addresses a transport may connect to for one approved hop to a pinned
+/// origin (`SUP-056`, SSRF defense), and the identity the hop was admitted for.
+///
+/// Only [`EgressGateway`] builds one, and only after the hop has passed the
+/// kill, allowlist, pool and agentic checks:
+/// [`EgressGateway::prepare_outbound`] puts one in every
+/// [`ApprovedEgressRequest`], and
+/// [`EgressGateway::validate_redirect_target_with_ips`] returns one for a
+/// redirect hop of an approved request.
+///
+/// The identity is every field of the request those checks read: the
+/// [`workload`](Self::workload), the [`txn`](Self::txn), the
+/// [`traffic_kind`](Self::traffic_kind) and the
+/// [`pinned_origin`](Self::pinned_origin). A redirect hop is admitted again for
+/// the identity of the approval it follows, and its permit carries the same
+/// identity.
+///
+/// The addresses are the ones the gateway was shown, in the order it was
+/// shown them:
+///
+/// - On an external route (`ExternalRemoteSaas`, `ExternalPartner`) they are
+///   exactly the addresses that passed [`validate_resolved_ips`]. The set is
+///   never empty and every address is globally routable.
+/// - On an `InternalBackend` route they are exactly the addresses that passed
+///   [`validate_internal_resolved_ips`]. Internal backends live on private
+///   addresses, so these need not be globally routable, and an untrusted-tier
+///   gateway never reaches them (`DEP-035`). The set is still never empty,
+///   and no address is a loopback, unspecified, link-local, multicast or
+///   cloud-metadata address in any spelling, `169.254.169.254` included.
+///
+/// A transport MUST dial only [`vetted_ips`](Self::vetted_ips), on the pinned
+/// origin's port, and MUST check every address with
+/// [`check_dial`](Self::check_dial) before connecting. It MUST NOT resolve the
+/// pinned host again. The TLS server name (SNI) and the `host` header stay the
+/// pinned host, [`pinned_origin`](Self::pinned_origin), never an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialPermit {
+    hop: HopIdentity,
+    ips: Vec<IpAddr>,
+}
+
+/// Every field of a request that hop admission reads
+/// ([`EgressGateway::admit_hop`]): the kills read the workload and the tree,
+/// the allowlist and the pool rule read the origin, and the agentic check
+/// reads the workload, the origin's route and the traffic kind.
+///
+/// [`EgressGateway::prepare_outbound`] admits a request for this identity and
+/// stores the same value in the approval's [`DialPermit`], so a redirect hop
+/// is admitted for exactly what the first hop was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HopIdentity {
+    workload: SpiffeId,
+    txn: Txn,
+    traffic_kind: EgressTrafficKind,
+    origin: PinnedOrigin,
+}
+
+impl HopIdentity {
+    fn of(req: &EgressRequest<'_>) -> Self {
+        Self {
+            workload: req.workload.clone(),
+            txn: req.txn.clone(),
+            traffic_kind: req.traffic_kind,
+            origin: req.destination.clone(),
+        }
+    }
+}
+
+impl DialPermit {
+    /// Checks `resolved_ips` for a route of class `class` to `hop`'s origin,
+    /// and binds them as the only addresses a transport may dial for `hop`.
+    fn vet(
+        hop: HopIdentity,
+        class: DestinationClass,
+        resolved_ips: &[IpAddr],
+    ) -> Result<Self, OriginError> {
+        match class {
+            DestinationClass::ExternalRemoteSaas | DestinationClass::ExternalPartner => {
+                validate_resolved_ips(resolved_ips)?;
+            }
+            DestinationClass::InternalBackend => {
+                validate_internal_resolved_ips(resolved_ips)?;
+            }
+        }
+        Ok(Self {
+            hop,
+            ips: resolved_ips.to_vec(),
+        })
+    }
+
+    /// The pinned origin this permit is for. Its host is the TLS server name
+    /// and the `host` header; its port is the only port a transport may dial.
+    #[must_use]
+    pub const fn pinned_origin(&self) -> &PinnedOrigin {
+        &self.hop.origin
+    }
+
+    /// The calling workload the hop was admitted for.
+    #[must_use]
+    pub const fn workload(&self) -> &SpiffeId {
+        &self.hop.workload
+    }
+
+    /// The delegation tree the hop was admitted for.
+    #[must_use]
+    pub const fn txn(&self) -> &Txn {
+        &self.hop.txn
+    }
+
+    /// The traffic kind the data plane declared for the hop (`DEL-080`).
+    #[must_use]
+    pub const fn traffic_kind(&self) -> EgressTrafficKind {
+        self.hop.traffic_kind
+    }
+
+    /// The only addresses a transport may dial.
+    #[must_use]
+    pub fn vetted_ips(&self) -> &[IpAddr] {
+        &self.ips
+    }
+
+    /// Refuses `addr` unless its IP address is one of
+    /// [`vetted_ips`](Self::vetted_ips), compared exactly, and its port is the
+    /// pinned origin's port. An IPv4 address written as IPv4-mapped IPv6 is a
+    /// different address and is refused.
+    ///
+    /// # Errors
+    /// Returns [`EgressDialError::AddressNotVetted`] for an address outside the
+    /// set and [`EgressDialError::PortNotPinned`] for another port.
+    pub fn check_dial(&self, addr: SocketAddr) -> Result<(), EgressDialError> {
+        if !self.ips.contains(&addr.ip()) {
+            return Err(EgressDialError::AddressNotVetted(addr.ip()));
+        }
+        if addr.port() != self.hop.origin.port() {
+            return Err(EgressDialError::PortNotPinned {
+                pinned: self.hop.origin.port(),
+                attempted: addr.port(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Approved outbound request ready for wire transmission.
 ///
 /// Header values may hold injected credentials, so `Debug` redacts sensitive
-/// header values to prevent accidental logging. Carries the exact vetted IP
-/// address list (`CCA-002`) so the transport dials ONLY a pre-validated address
-/// (with SNI/`Host` pinned to `destination`) and never re-resolves DNS.
+/// header values to prevent accidental logging.
+///
+/// The approval carries the addresses the gateway vetted for this request
+/// (see [`DialPermit`]). This crate has no resolver and no transport. The
+/// transport that sends the request MUST dial only
+/// [`vetted_ips`](Self::vetted_ips), MUST check every address with
+/// [`check_dial`](Self::check_dial) before connecting, and MUST NOT resolve
+/// the host again. The TLS server name (SNI) is the host of
+/// [`pinned_origin`](Self::pinned_origin). A redirect is followed only after
+/// [`EgressGateway::validate_redirect_target`], dialing these same addresses,
+/// or [`EgressGateway::validate_redirect_target_with_ips`] on this approval,
+/// dialing only the addresses of the [`DialPermit`] it returns.
+///
+/// The destination and the headers, `host` included, are read-only: a
+/// transport reads them through [`destination`](Self::destination) and
+/// [`headers`](Self::headers) and cannot point the approval at another host
+/// after the gateway approved it. Neither of these compiles:
+///
+/// ```compile_fail
+/// fn retarget(
+///     approved: &mut tatarus_egress::ApprovedEgressRequest,
+///     other: tatarus_egress::PinnedOrigin,
+/// ) {
+///     approved.destination = other;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn rewrite_host(approved: &mut tatarus_egress::ApprovedEgressRequest) {
+///     approved.headers[0].1 = "attacker.example:443".to_owned();
+/// }
+/// ```
 pub struct ApprovedEgressRequest {
-    /// Target origin.
-    pub destination: PinnedOrigin,
-    /// Exact pre-validated IP addresses the outbound transport is permitted to dial (`CCA-002`).
-    vetted_ips: Vec<IpAddr>,
     /// Sanitized outbound headers (zero `baggage` on external routes; credential injected if applicable).
-    pub headers: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
     /// Optional partner-route signature envelope (`RMP-055`).
     pub partner_signature: Option<PartnerMessageSignature>,
     /// Exactly one receipt if a credential was injected (`IDN-142`, `OBS-008`), else `None`.
     pub injection_receipt: Option<CredentialInjectionReceipt>,
     /// Number of `baggage` headers stripped (`OBS-126`).
     pub stripped_baggage_count: usize,
+    /// The only addresses a transport may dial for this request, and the
+    /// origin they are for.
+    dial: DialPermit,
+    /// Whether the gateway injected a brokered credential into this request.
+    /// Kept apart from the public `injection_receipt`, which a caller may take
+    /// to persist, so that a redirect of this request is refused whatever the
+    /// caller reports (`IDN-128`).
+    credential_injected: bool,
 }
 
 impl ApprovedEgressRequest {
-    /// Exact IP addresses vetted by [`EgressGateway::prepare_outbound`] (`CCA-002`).
-    ///
-    /// Outbound transports MUST connect strictly to an address in this slice
-    /// (with TLS SNI and `Host` set to `self.destination`) rather than performing
-    /// a second DNS resolution.
+    /// Target origin: the origin the gateway approved, the same as
+    /// [`pinned_origin`](Self::pinned_origin).
     #[must_use]
-    pub fn vetted_ips(&self) -> &[IpAddr] {
-        &self.vetted_ips
+    pub const fn destination(&self) -> &PinnedOrigin {
+        self.dial.pinned_origin()
     }
 
-    /// Returns `true` iff `dial_ip` is present in [`Self::vetted_ips`] (`CCA-002`).
+    /// Sanitized outbound headers, in the order to send them: the `host`
+    /// header first, set to the pinned host and port, then the caller's
+    /// headers that survived sanitization (no `baggage` on an external route),
+    /// then the partner signature fields and the injected credential, if any.
     #[must_use]
-    pub fn permits_dial_addr(&self, dial_ip: IpAddr) -> bool {
-        self.vetted_ips.contains(&dial_ip)
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    /// The origin the gateway approved: its host is the TLS server name and
+    /// its port the only port a transport may dial (see
+    /// [`DialPermit::pinned_origin`]).
+    #[must_use]
+    pub const fn pinned_origin(&self) -> &PinnedOrigin {
+        self.dial.pinned_origin()
+    }
+
+    /// The only addresses a transport may dial for this request: exactly the
+    /// addresses that passed [`validate_resolved_ips`] on an external route, or
+    /// [`validate_internal_resolved_ips`] on an internal one (see
+    /// [`DialPermit`]). Never empty.
+    #[must_use]
+    pub fn vetted_ips(&self) -> &[IpAddr] {
+        self.dial.vetted_ips()
+    }
+
+    /// Whether the gateway injected a brokered credential into this request.
+    /// A redirect of such a request is refused (`IDN-128`).
+    #[must_use]
+    pub const fn credential_injected(&self) -> bool {
+        self.credential_injected
+    }
+
+    /// Refuses a dial address outside [`vetted_ips`](Self::vetted_ips) or on
+    /// another port than the pinned origin's (see [`DialPermit::check_dial`]).
+    ///
+    /// # Errors
+    /// Returns [`EgressDialError`] when `addr` may not be dialed.
+    pub fn check_dial(&self, addr: SocketAddr) -> Result<(), EgressDialError> {
+        self.dial.check_dial(addr)
     }
 }
 
 impl fmt::Debug for ApprovedEgressRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApprovedEgressRequest")
-            .field("destination", &self.destination)
-            .field("vetted_ip_count", &self.vetted_ips.len())
+            .field("destination", self.destination())
             .field("header_count", &self.headers.len())
             .field("has_partner_signature", &self.partner_signature.is_some())
             .field("injection_receipt", &self.injection_receipt)
             .field("stripped_baggage_count", &self.stripped_baggage_count)
+            .field("vetted_ips", &self.dial.vetted_ips())
+            .field("credential_injected", &self.credential_injected)
             .finish()
     }
 }
@@ -363,7 +622,7 @@ pub enum EgressOutcome {
 /// memory on [`EgressGateway`] before oldest entries are evicted (`TG-AUD-058`).
 pub const MAX_IN_MEMORY_RECEIPTS: usize = 16_384;
 
-/// Errors returned when registering or updating an [`EgressRoutePolicy`] (`F104-2`, `CC-SWARM-024`, `CCA-016`).
+/// Errors returned when registering or updating an [`EgressRoutePolicy`] (`F104-2`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RouteRegistrationError {
     /// An `ExternalPartner` route must specify a non-empty `partner_id`.
@@ -372,6 +631,16 @@ pub enum RouteRegistrationError {
     /// Non-partner routes must not carry a `partner_id`.
     #[error("non-partner route must not declare a partner_id")]
     UnexpectedPartnerId,
+    /// Overwriting an existing route attempted to change its registered kind (`DEL-080`).
+    #[error(
+        "refusing route kind change from {existing:?} to {attempted:?} without explicit remove_route"
+    )]
+    RouteKindChange {
+        /// Currently registered route kind.
+        existing: EgressTrafficKind,
+        /// Attempted replacement route kind.
+        attempted: EgressTrafficKind,
+    },
     /// Overwriting an existing route attempted to change or downgrade its destination security class.
     #[error(
         "refusing destination class change from {existing:?} to {attempted:?} without explicit remove_route"
@@ -382,15 +651,16 @@ pub enum RouteRegistrationError {
         /// Attempted replacement destination class.
         attempted: DestinationClass,
     },
-    /// Overwriting an existing route attempted to change its registered `traffic_kind` (`CC-SWARM-024`).
+    /// Overwriting an existing `ExternalPartner` route attempted to change the
+    /// partner ID its outbound requests are signed as (`RMP-055`).
     #[error(
-        "refusing traffic_kind change from {existing:?} to {attempted:?} without explicit remove_route"
+        "refusing partner_id change from {existing:?} to {attempted:?} without explicit remove_route"
     )]
-    TrafficKindChange {
-        /// Currently registered traffic kind.
-        existing: EgressTrafficKind,
-        /// Attempted replacement traffic kind.
-        attempted: EgressTrafficKind,
+    PartnerIdChange {
+        /// Currently registered partner ID.
+        existing: String,
+        /// Attempted replacement partner ID.
+        attempted: String,
     },
 }
 
@@ -407,10 +677,17 @@ pub struct EgressGateway {
     total_receipts_emitted: u64,
 }
 
-impl Default for EgressGateway {
-    fn default() -> Self {
+impl EgressGateway {
+    /// Creates a new default-deny [`EgressGateway`] for the enforcement-point
+    /// pool it is deployed in (`DEP-034`, `DEP-035`).
+    ///
+    /// The pool is fixed for the gateway's lifetime. A request carries no pool of
+    /// its own, so no request can take an untrusted-tier gateway to an internal
+    /// backend.
+    #[must_use]
+    pub const fn new(pool: EgressPool) -> Self {
         Self {
-            pool: EgressPool::Trusted,
+            pool,
             routes: BTreeMap::new(),
             agentic_callers: BTreeSet::new(),
             killed_workloads: BTreeSet::new(),
@@ -420,34 +697,8 @@ impl Default for EgressGateway {
             total_receipts_emitted: 0,
         }
     }
-}
 
-impl EgressGateway {
-    /// Creates a new default-deny [`EgressGateway`] in the [`EgressPool::Trusted`] pool.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a new default-deny [`EgressGateway`] pinned to its deployment [`EgressPool`]
-    /// tier (`DEP-035`, `CC-SWARM-024`) so requests cannot downgrade an untrusted-tier gateway
-    /// to reach internal backends.
-    #[must_use]
-    pub fn for_pool(pool: EgressPool) -> Self {
-        Self {
-            pool,
-            ..Self::default()
-        }
-    }
-
-    /// Pins this gateway instance to a deployment [`EgressPool`] tier (`DEP-035`, `CC-SWARM-024`).
-    #[must_use]
-    pub const fn with_pool(mut self, pool: EgressPool) -> Self {
-        self.pool = pool;
-        self
-    }
-
-    /// Deployment [`EgressPool`] tier configured on this gateway.
+    /// The enforcement-point pool this gateway was built for (`DEP-035`).
     #[must_use]
     pub const fn pool(&self) -> EgressPool {
         self.pool
@@ -463,11 +714,15 @@ impl EgressGateway {
 
     /// Validates and registers an explicitly allowlisted destination route,
     /// refusing missing `partner_id` on `ExternalPartner` routes and refusing
-    /// destination security-class or traffic-kind changes (`REL-074`, `F104-2`, `CC-SWARM-024`).
+    /// destination security-class changes/downgrades (`REL-074`, `F104-2`),
+    /// changes of the registered route kind (`DEL-080`) and changes of the
+    /// partner ID a partner route signs as (`RMP-055`). Registering exactly the
+    /// policy already registered is accepted and changes nothing.
     ///
     /// # Errors
-    /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID or
-    /// class/kind immutability invariants.
+    /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID,
+    /// class-immutability, kind-immutability or partner-ID-immutability
+    /// invariants.
     pub fn try_register_route(
         &mut self,
         policy: EgressRoutePolicy,
@@ -495,10 +750,18 @@ impl EgressGateway {
                     attempted: policy.class,
                 });
             }
-            if existing.traffic_kind != policy.traffic_kind {
-                return Err(RouteRegistrationError::TrafficKindChange {
-                    existing: existing.traffic_kind,
-                    attempted: policy.traffic_kind,
+            if existing.kind != policy.kind {
+                return Err(RouteRegistrationError::RouteKindChange {
+                    existing: existing.kind,
+                    attempted: policy.kind,
+                });
+            }
+            // Same class, so both carry a partner ID (`ExternalPartner`) or
+            // neither does; any difference is a change of signing identity.
+            if existing.partner_id != policy.partner_id {
+                return Err(RouteRegistrationError::PartnerIdChange {
+                    existing: existing.partner_id.clone().unwrap_or_default(),
+                    attempted: policy.partner_id.clone().unwrap_or_default(),
                 });
             }
         }
@@ -512,12 +775,21 @@ impl EgressGateway {
         self.routes.remove(origin)
     }
 
-    /// Registers an explicitly allowlisted destination route (`REL-074`, `CCA-016`),
-    /// returning any [`RouteRegistrationError`] instead of silently discarding it.
+    /// Registers an explicitly allowlisted destination route (`REL-074`),
+    /// refusing malformed partner policies and any change of an existing
+    /// origin's destination class, route kind or partner ID (`F104-2`,
+    /// `DEL-080`, `RMP-055`).
+    ///
+    /// Runs the same checks as [`try_register_route`](Self::try_register_route)
+    /// and returns its refusal to the caller. A refused policy leaves the
+    /// registered route unchanged. To re-classify an origin, even to a stricter
+    /// class, or to sign for it as another partner, remove it first with
+    /// [`remove_route`](Self::remove_route).
     ///
     /// # Errors
-    /// Returns [`RouteRegistrationError`] on invalid partner metadata or attempted
-    /// in-place class/kind reclassification.
+    /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID,
+    /// class-immutability, kind-immutability or partner-ID-immutability
+    /// invariants.
     pub fn register_route(
         &mut self,
         policy: EgressRoutePolicy,
@@ -567,20 +839,30 @@ impl EgressGateway {
     /// Evaluates an HTTP redirect target against the original pinned origin (`SUP-056`, `OPS-030`).
     ///
     /// Redirects may only reuse the original allowlisted origin. A different
-    /// origin requires a new request through the complete egress policy.
+    /// origin requires a new request through the complete egress policy. A
+    /// request that carried a brokered credential follows no redirect at all,
+    /// to its own origin included: the credential is injected with redirects
+    /// disabled (`IDN-128`, `TG-AUD-090`).
+    ///
+    /// This checks the origin only: it vets no addresses and runs no kill,
+    /// pool or agentic check. A transport that follows the redirect after it
+    /// dials only the original approval's
+    /// [`ApprovedEgressRequest::vetted_ips`]. One that resolves the host again,
+    /// or that must see a kill issued since the first hop, uses
+    /// [`validate_redirect_target_with_ips`](Self::validate_redirect_target_with_ips)
+    /// instead.
     ///
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on any origin change
-    /// or malformed redirect origin.
+    /// or malformed redirect origin, and
+    /// [`EgressDenyReason::RedirectAfterCredentialInjection`] for a same-origin
+    /// redirect when `credential_was_injected` is set.
     pub fn validate_redirect_target(
         &self,
         original_origin: &PinnedOrigin,
         redirect_raw_origin: &str,
         credential_was_injected: bool,
     ) -> Result<(), EgressDenyReason> {
-        if credential_was_injected {
-            return Err(EgressDenyReason::CrossOriginRedirectForbidden);
-        }
         let Ok(target) = PinnedOrigin::parse(redirect_raw_origin) else {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
         };
@@ -590,64 +872,110 @@ impl EgressGateway {
         if !self.routes.contains_key(&target) {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
         }
+        if credential_was_injected {
+            return Err(EgressDenyReason::RedirectAfterCredentialInjection);
+        }
         Ok(())
     }
 
-    /// Evaluates an HTTP redirect target against the original pinned origin,
-    /// re-validates its freshly resolved IP addresses against DNS-rebinding /
-    /// SSRF when the route is external (`SUP-056`, `OPS-030`), and returns the
-    /// exact vetted IP list the transport MUST dial (`CCA-002`).
+    /// Evaluates an HTTP redirect of `approved`, the approval the first hop
+    /// was given, and re-validates the redirect target's freshly resolved IP
+    /// addresses against DNS-rebinding / SSRF when the route is external
+    /// (`SUP-056`, `OPS-030`).
+    ///
+    /// The redirect is a new hop of the same request. It takes no request of
+    /// its own: the workload, tree, traffic kind and origin are the ones
+    /// `approved` was admitted for (see [`DialPermit`]), so no other identity
+    /// can be put in their place. The redirect must stay on that pinned
+    /// origin, and steps 1 to 5 of [`prepare_outbound`](Self::prepare_outbound)
+    /// run again for that identity as the gateway stands now: workload and
+    /// tree kills, the allowlist, the pool and the agentic registration. A
+    /// workload or tree killed between the hops gets no permit. Then the same
+    /// address rule applies: the returned [`DialPermit`] holds the addresses
+    /// that passed and the same identity, and the transport MUST dial only
+    /// those addresses for the redirect hop.
+    ///
+    /// A redirect of a request into which the gateway injected a brokered
+    /// credential is refused whatever `credential_was_injected` says: the
+    /// approval records the injection, and the flag can only add the refusal
+    /// (`IDN-128`).
     ///
     /// # Errors
-    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin mismatch
-    /// and [`EgressDenyReason::SsrfBlocked`] if an external route resolves to a
-    /// non-globally-routable IP set.
-    pub fn validate_redirect_target_pinned(
-        &self,
-        original_origin: &PinnedOrigin,
-        redirect_raw_origin: &str,
-        resolved_ips: &[IpAddr],
-        credential_was_injected: bool,
-    ) -> Result<Vec<IpAddr>, EgressDenyReason> {
-        self.validate_redirect_target(
-            original_origin,
-            redirect_raw_origin,
-            credential_was_injected,
-        )?;
-        if let Some(route) = self.routes.get(original_origin)
-            && route.class != DestinationClass::InternalBackend
-            && let Err(err) = validate_resolved_ips(resolved_ips)
-        {
-            return Err(EgressDenyReason::SsrfBlocked(err));
-        }
-        Ok(resolved_ips.to_vec())
-    }
-
-    /// Evaluates an HTTP redirect target against the original pinned origin and
-    /// re-validates the redirect target's freshly resolved IP addresses against
-    /// DNS-rebinding / SSRF when the route is external (`SUP-056`, `OPS-030`).
-    ///
-    /// Prefer [`Self::validate_redirect_target_pinned`] when the transport needs
-    /// the returned vetted IP list directly (`CCA-002`).
-    ///
-    /// # Errors
-    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin mismatch
-    /// and [`EgressDenyReason::SsrfBlocked`] if an external route resolves to a
-    /// non-globally-routable IP set.
+    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin
+    /// mismatch, [`EgressDenyReason::RedirectAfterCredentialInjection`] for a
+    /// redirect of a credentialed request, the refusal of the first of steps 1 to 5 that fails, and
+    /// [`EgressDenyReason::SsrfBlocked`] if the IP set is empty, or holds a
+    /// non-globally-routable address on an external route or a loopback,
+    /// unspecified, link-local, multicast or cloud-metadata address on an
+    /// internal one.
     pub fn validate_redirect_target_with_ips(
         &self,
-        original_origin: &PinnedOrigin,
+        approved: &ApprovedEgressRequest,
         redirect_raw_origin: &str,
         resolved_ips: &[IpAddr],
         credential_was_injected: bool,
-    ) -> Result<(), EgressDenyReason> {
-        self.validate_redirect_target_pinned(
-            original_origin,
+    ) -> Result<DialPermit, EgressDenyReason> {
+        let hop = &approved.dial.hop;
+        self.validate_redirect_target(
+            &hop.origin,
             redirect_raw_origin,
-            resolved_ips,
-            credential_was_injected,
-        )
-        .map(|_| ())
+            credential_was_injected || approved.credential_injected,
+        )?;
+        let route = self.admit_hop(hop).map_err(|(_, detail)| detail)?;
+        DialPermit::vet(hop.clone(), route.class, resolved_ips)
+            .map_err(EgressDenyReason::SsrfBlocked)
+    }
+
+    /// Steps 1 to 5 of [`Self::prepare_outbound`] for one hop admitted for
+    /// `hop`, as the gateway's state stands now. Every hop runs them, a
+    /// redirect hop included ([`Self::validate_redirect_target_with_ips`]),
+    /// so a kill or a change of registration between hops applies to the next
+    /// one.
+    fn admit_hop(
+        &self,
+        hop: &HopIdentity,
+    ) -> Result<&EgressRoutePolicy, (Reason, EgressDenyReason)> {
+        // 1. Workload kill blocks at egress immediately, even with no token (`REV-032`).
+        if self.killed_workloads.contains(hop.workload.as_str()) {
+            return Err((Reason::Revoked, EgressDenyReason::WorkloadKilled));
+        }
+
+        // 2. Tree kill stops brokered credential use immediately (`IDN-140`).
+        if self.killed_trees.contains(hop.txn.as_str()) {
+            return Err((Reason::Revoked, EgressDenyReason::TreeKilled));
+        }
+
+        // 3. Default-deny destination allowlist (`REL-074`).
+        let Some(route) = self.routes.get(&hop.origin) else {
+            return Err((
+                Reason::PolicyDenied,
+                EgressDenyReason::DestinationNotAllowlisted,
+            ));
+        };
+
+        // 4. Untrusted-tier pool cannot reach an internal backend (`DEP-035`). The
+        //    pool is the gateway's own, fixed at construction; the request has none.
+        if self.pool == EgressPool::UntrustedTier
+            && route.class == DestinationClass::InternalBackend
+        {
+            return Err((
+                Reason::PolicyDenied,
+                EgressDenyReason::UntrustedPoolInternalBackendForbidden,
+            ));
+        }
+
+        // 5. Model and agent routes require a server registered as agentic (`DEL-080`).
+        //    The kind the Registry recorded for the route decides; the data plane's
+        //    classification of the call can add the check but never lift it.
+        if (route.kind.needs_agentic_caller() || hop.traffic_kind.needs_agentic_caller())
+            && !self.agentic_callers.contains(&hop.workload)
+        {
+            return Err((
+                Reason::PolicyDenied,
+                EgressDenyReason::ServerNotRegisteredAsAgentic,
+            ));
+        }
+        Ok(route)
     }
 
     /// Enforces all egress invariants and prepares an outbound request.
@@ -656,9 +984,14 @@ impl EgressGateway {
     /// 1. Workload kill (`REV-032`) — enforced even without a token or under break-glass.
     /// 2. Tree kill (`IDN-140`) — stops brokered credential use immediately.
     /// 3. Default-deny destination allowlist (`REL-074`).
-    /// 4. Untrusted-tier pool isolation (`DEP-035`, enforced on both gateway pool and request pool).
-    /// 5. Non-agentic model/agent route refusal (`DEL-080`, enforced on Registry route kind + request kind).
-    /// 6. SSRF check on resolved IP addresses for external destinations, bound into `ApprovedEgressRequest::vetted_ips`.
+    /// 4. Untrusted-tier pool isolation, on the gateway's own pool (`DEP-035`).
+    /// 5. Non-agentic caller refusal on a route registered as a model or an
+    ///    agent, or a call the data plane classified as one (`DEL-080`).
+    /// 6. SSRF check on the resolved IP addresses: never empty, globally
+    ///    routable on an external route, and no loopback, unspecified,
+    ///    link-local, multicast or cloud-metadata address on an internal one. On an
+    ///    allow, the addresses checked are the approval's
+    ///    [`ApprovedEgressRequest::vetted_ips`], the only ones a transport may dial.
     /// 7. Pinned-origin credential verification (`SUP-056`, `OPS-030` — immune to bypass!).
     /// 8. Header sanitization: strip `baggage` on external destinations (`OBS-126`) and
     ///    caller `authorization` when injecting brokered credentials. Pin the authority.
@@ -670,76 +1003,19 @@ impl EgressGateway {
         partner_signer: Option<&dyn Signer>,
         now: UnixMillis,
     ) -> EgressOutcome {
-        // 1. Workload kill blocks at egress immediately, even with no token (`REV-032`).
-        if self.killed_workloads.contains(req.workload.as_str()) {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::Revoked,
-                detail: EgressDenyReason::WorkloadKilled,
-            };
-        }
-
-        // 2. Tree kill stops brokered credential use immediately (`IDN-140`).
-        if self.killed_trees.contains(req.txn.as_str()) {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::Revoked,
-                detail: EgressDenyReason::TreeKilled,
-            };
-        }
-
-        // 3. Default-deny destination allowlist (`REL-074`).
-        let Some(route) = self.routes.get(req.destination) else {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::DestinationNotAllowlisted,
-            };
+        // Steps 1 to 5: kills, allowlist, pool and agentic registration. The
+        // identity admitted here is the one the approval keeps for a redirect.
+        let hop = HopIdentity::of(req);
+        let route = match self.admit_hop(&hop) {
+            Ok(route) => route,
+            Err((reason, detail)) => {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason,
+                    detail,
+                };
+            }
         };
-
-        // 4. Untrusted-tier pool cannot reach an internal backend (`DEP-035`, `CC-SWARM-024`).
-        //    Enforced monotonically against BOTH the gateway's fixed pool tier and `req.pool`.
-        let effective_pool =
-            if self.pool == EgressPool::UntrustedTier || req.pool == EgressPool::UntrustedTier {
-                EgressPool::UntrustedTier
-            } else {
-                EgressPool::Trusted
-            };
-        if effective_pool == EgressPool::UntrustedTier
-            && route.class == DestinationClass::InternalBackend
-        {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::UntrustedPoolInternalBackendForbidden,
-            };
-        }
-
-        // 5. Model and agent routes require a server registered as agentic (`DEL-080`, `CC-SWARM-024`).
-        //    Enforced against the route's Registry-authoritative `traffic_kind` first so a caller
-        //    cannot bypass `DEL-080` by claiming `ToolCall`, AND any mismatch with `req.traffic_kind`
-        //    fails closed.
-        let requires_agentic = matches!(
-            route.traffic_kind,
-            EgressTrafficKind::ModelRoute | EgressTrafficKind::AgentRoute
-        ) || matches!(
-            req.traffic_kind,
-            EgressTrafficKind::ModelRoute | EgressTrafficKind::AgentRoute
-        );
-        if requires_agentic && !self.agentic_callers.contains(req.workload) {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::ServerNotRegisteredAsAgentic,
-            };
-        }
-        if req.traffic_kind != route.traffic_kind {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::TrafficKindMismatch,
-            };
-        }
 
         if !valid_request_target(req.method, req.path_and_query) {
             return EgressOutcome::Deny {
@@ -749,19 +1025,24 @@ impl EgressGateway {
             };
         }
 
-        // 6. External destinations MUST resolve strictly to globally routable IPs (SSRF defense).
+        // 6. External destinations MUST resolve strictly to globally routable IPs,
+        //    and internal ones to no loopback, link-local or metadata address (SSRF
+        //    defense). The addresses checked are bound to the approval as the only
+        //    ones a transport may dial, so no later lookup can swap them.
         let is_external = matches!(
             route.class,
             DestinationClass::ExternalRemoteSaas | DestinationClass::ExternalPartner
         );
-        if is_external && let Err(e) = validate_resolved_ips(req.resolved_ips) {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::SsrfBlocked(e),
-            };
-        }
-        let vetted_ips = req.resolved_ips.to_vec();
+        let dial = match DialPermit::vet(hop, route.class, req.resolved_ips) {
+            Ok(dial) => dial,
+            Err(e) => {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: EgressDenyReason::SsrfBlocked(e),
+                };
+            }
+        };
 
         // 7. Pinned-origin credential check (`SUP-056`, `OPS-030`).
         //    Notice `req.break_glass_bypass` is deliberately NOT allowed to relax this check!
@@ -790,7 +1071,7 @@ impl EgressGateway {
         let mut headers = Vec::with_capacity(req.inbound_headers.len().saturating_add(2));
         let mut stripped_baggage_count: usize = 0;
         let injected_header_name = req.credential.map(|c| c.header_name.as_str());
-        let authority = req.destination.host_header();
+        let authority = format!("{}:{}", req.destination.host(), req.destination.port());
         headers.push(("host".to_owned(), authority));
 
         for (k, v) in req.inbound_headers {
@@ -805,30 +1086,29 @@ impl EgressGateway {
                 };
             }
             let folded = lower.replace('_', "-");
-            let collapsed = lower.replace(['_', '-'], "");
+            let collapsed = lower.replace('_', "");
             if is_external && (folded == "baggage" || collapsed == "baggage") {
                 stripped_baggage_count = stripped_baggage_count.saturating_add(1);
                 continue;
             }
-            if is_external && (folded == "tracestate" || collapsed == "tracestate") {
-                continue;
-            }
-            if reserved_header(&folded) || folded.starts_with("mcp-") {
+            if reserved_header(&folded) || (is_external && folded.starts_with("mcp-")) {
                 continue;
             }
             if let Some(target_hdr) = injected_header_name
                 && (folded == target_hdr.replace('_', "-")
-                    || collapsed == target_hdr.replace(['_', '-'], ""))
+                    || collapsed == target_hdr.replace('_', ""))
             {
                 continue;
             }
-            if matches!(
-                folded.as_str(),
-                "authorization" | "proxy-authorization" | "cookie"
-            ) || matches!(
-                collapsed.as_str(),
-                "authorization" | "proxyauthorization" | "cookie"
-            ) {
+            if is_external
+                && (matches!(
+                    folded.as_str(),
+                    "authorization" | "proxy-authorization" | "cookie"
+                ) || matches!(
+                    collapsed.as_str(),
+                    "authorization" | "proxyauthorization" | "cookie"
+                ))
+            {
                 continue;
             }
             headers.push((lower, v.clone()));
@@ -922,12 +1202,12 @@ impl EgressGateway {
         };
 
         EgressOutcome::Allow(Box::new(ApprovedEgressRequest {
-            destination: req.destination.clone(),
-            vetted_ips,
             headers,
             partner_signature,
+            credential_injected: injection_receipt.is_some(),
             injection_receipt,
             stripped_baggage_count,
+            dial,
         }))
     }
 }
@@ -940,10 +1220,6 @@ fn reserved_header(name: &str) -> bool {
             | "signature-input"
             | "content-digest"
             | "forwarded"
-            | "x-forwarded"
-            | "x-real-ip"
-            | "x-client-ip"
-            | "x-client-cert"
             | "content-length"
             | "transfer-encoding"
             | "te"
@@ -955,165 +1231,6 @@ fn reserved_header(name: &str) -> bool {
     ) || name.starts_with("x-tatarus-")
         || name.starts_with("x-forwarded-")
         || name.starts_with("x-envoy-")
-}
-
-fn scrub_egress_secret(text: &str, secret: &str, replacement: &str) -> String {
-    if secret.is_empty() {
-        return text.to_owned();
-    }
-    let mut out = text.to_owned();
-    let json_escaped = {
-        let mut s = String::with_capacity(secret.len());
-        for ch in secret.chars() {
-            match ch {
-                '"' => s.push_str("\\\""),
-                '\\' => s.push_str("\\\\"),
-                '/' => s.push_str("\\/"),
-                _ => s.push(ch),
-            }
-        }
-        s
-    };
-    let pct_part = |upper: bool| {
-        let hex = if upper {
-            b"0123456789ABCDEF"
-        } else {
-            b"0123456789abcdef"
-        };
-        let mut s = String::with_capacity(secret.len());
-        for b in secret.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                s.push(char::from(b));
-            } else {
-                s.push('%');
-                if let Some(&hi) = hex.get(usize::from(b >> 4)) {
-                    s.push(char::from(hi));
-                }
-                if let Some(&lo) = hex.get(usize::from(b & 0x0f)) {
-                    s.push(char::from(lo));
-                }
-            }
-        }
-        s
-    };
-    let pct_all = |upper: bool| {
-        let hex = if upper {
-            b"0123456789ABCDEF"
-        } else {
-            b"0123456789abcdef"
-        };
-        let mut s = String::with_capacity(secret.len().saturating_mul(3));
-        for b in secret.bytes() {
-            s.push('%');
-            if let Some(&hi) = hex.get(usize::from(b >> 4)) {
-                s.push(char::from(hi));
-            }
-            if let Some(&lo) = hex.get(usize::from(b & 0x0f)) {
-                s.push(char::from(lo));
-            }
-        }
-        s
-    };
-    let html_escaped = {
-        let mut s = String::with_capacity(secret.len());
-        for ch in secret.chars() {
-            match ch {
-                '&' => s.push_str("&amp;"),
-                '<' => s.push_str("&lt;"),
-                '>' => s.push_str("&gt;"),
-                '"' => s.push_str("&quot;"),
-                '\'' => s.push_str("&#39;"),
-                _ => s.push(ch),
-            }
-        }
-        s
-    };
-    let b64_std = tatarus_crypto::b64_encode(secret.as_bytes());
-    let b64_std_nopad = b64_std.trim_end_matches('=').to_owned();
-    let b64_url_nopad = tatarus_crypto::b64url_encode(secret.as_bytes());
-    let b64_url = b64_std.replace('+', "-").replace('/', "_");
-
-    for needle in [
-        secret,
-        &json_escaped,
-        &pct_part(true),
-        &pct_part(false),
-        &pct_all(true),
-        &pct_all(false),
-        &html_escaped,
-        &b64_std,
-        &b64_std_nopad,
-        &b64_url,
-        &b64_url_nopad,
-    ] {
-        if !needle.is_empty() && out.contains(needle) {
-            out = out.replace(needle, replacement);
-        }
-    }
-
-    let decoded = decode_egress_escapes(&out);
-    if decoded.contains(secret) {
-        return replacement.to_owned();
-    }
-    out
-}
-
-fn decode_egress_escapes(text: &str) -> String {
-    let stage1 = text
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&#X27;", "'");
-    let bytes = stage1.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
-        if b == b'\\' {
-            if let Some(&next) = bytes.get(i.saturating_add(1)) {
-                match next {
-                    b'"' | b'\\' | b'/' => {
-                        out.push(char::from(next));
-                        i = i.saturating_add(2);
-                        continue;
-                    }
-                    b'u' => {
-                        if let Some(hex_slice) = bytes.get(i.saturating_add(2)..i.saturating_add(6))
-                            && let Ok(hex_str) = std::str::from_utf8(hex_slice)
-                            && let Ok(code) = u32::from_str_radix(hex_str, 16)
-                            && let Some(ch) = char::from_u32(code)
-                        {
-                            out.push(ch);
-                            i = i.saturating_add(6);
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if b == b'%'
-            && let Some(hex_slice) = bytes.get(i.saturating_add(1)..i.saturating_add(3))
-            && let Ok(hex_str) = std::str::from_utf8(hex_slice)
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-            && val.is_ascii_graphic()
-        {
-            out.push(char::from(val));
-            i = i.saturating_add(3);
-            continue;
-        }
-        if let Some(ch) = stage1.get(i..).and_then(|rest| rest.chars().next()) {
-            out.push(ch);
-            i = i.saturating_add(ch.len_utf8());
-        } else {
-            break;
-        }
-    }
-    out
 }
 
 fn format_sig_err(err: &PartnerSignatureError) -> String {

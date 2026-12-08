@@ -5,17 +5,20 @@
 
 use std::time::Duration;
 
+use tatarus_core::limits::delegation::HOPS_CEILING;
 use tatarus_core::{
     ActionClass, ActionClasses, Effect, OperationId, Outcome, Reason, Refusal, ResourceUri,
     RouteId, Sha256Digest, SpiffeId, Stage, Subject, TicketId, TraceId, Txn,
 };
+use tatarus_envoy::config::{ExtProcHeaderMode, ProcessingMode};
+use tatarus_envoy::server::EnvoyUpstreamRequest;
 use tatarus_envoy::{
     ConfigViolation, DispatchIntentPort, DispatchIntentRequest, EnvoyRuntimeConfig, EnvoyVersion,
-    ExchangeBinding, ExchangedCredential, ExtAuthzConfig, ExtProcBodyMode, ExtProcConfig,
-    ExtProcHeaderMode, ExtProcRequestOutcome, ExtProcResponseOutcome, ExtProcTrailerMode,
-    StreamSettings, TokenExchangePort, TokenExchangeRequest, audit_envoy_config,
-    process_ext_proc_response, run_envoy_request_path, run_envoy_request_path_with_headers,
-    run_envoy_request_path_with_intent,
+    ExchangeBinding, ExchangedCredential, ExtAuthzConfig, ExtAuthzOutcome, ExtProcBodyMode,
+    ExtProcConfig, ExtProcRequestOutcome, ExtProcResponseOutcome, InboundHeaderNames,
+    MissingInboundHeaders, RouteAudiencePort, StreamSettings, TokenExchangePort,
+    TokenExchangeRequest, audit_envoy_config, check_ext_authz, process_ext_proc_request,
+    process_ext_proc_response, run_envoy_request_path,
 };
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Allowed, Budget, Call, Caller, EchoedTag, EngineAnswer, EngineReply,
@@ -23,18 +26,6 @@ use tatarus_pep::{
     RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts, Verdict, decide,
 };
 use tatarus_revocation::Freshness;
-
-#[derive(Default)]
-struct OkIntent {
-    calls: usize,
-}
-
-impl DispatchIntentPort for OkIntent {
-    fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
-        self.calls = self.calls.saturating_add(1);
-        Ok(())
-    }
-}
 
 #[derive(Clone)]
 struct ScriptedPorts {
@@ -44,6 +35,8 @@ struct ScriptedPorts {
     route_rules: Port<RouteRules>,
     engine: Port<EngineOutcome>,
     rev_dispatch: Port<RevocationView>,
+    /// The Registry's audience for each route's backend (`CCA-011`).
+    route_audiences: Vec<(RouteId, ResourceUri)>,
 }
 
 #[derive(Clone)]
@@ -119,17 +112,26 @@ impl Ports<Vec<u8>> for ScriptedPorts {
     }
 }
 
-fn sample_binding_for(target: Target) -> ExchangeBinding {
-    ExchangeBinding {
-        expected_target: target,
-        audience: ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap(),
-        sender_cnf_thumbprint: Sha256Digest::from_bytes([0xEE; 32]),
-        hops_left: 2,
+impl RouteAudiencePort for ScriptedPorts {
+    fn route_audience(&mut self, route: &RouteId) -> Option<ResourceUri> {
+        self.route_audiences
+            .iter()
+            .find(|(registered, _)| registered == route)
+            .map(|(_, audience)| audience.clone())
     }
 }
 
+/// The audience the Registry binds the sample route's backend to.
+fn payments_audience() -> ResourceUri {
+    ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap()
+}
+
 fn sample_binding() -> ExchangeBinding {
-    sample_binding_for(sample_target(true))
+    ExchangeBinding {
+        audience: payments_audience(),
+        sender_cnf_thumbprint: Sha256Digest::from_bytes([0xEE; 32]),
+        hops_left: 2,
+    }
 }
 
 struct CountingExchange {
@@ -139,7 +141,8 @@ struct CountingExchange {
 
 enum ExchangeMode {
     MintMatching(String),
-    MintFixed(Option<ExchangedCredential>),
+    /// Mints what the closure builds: a credential is not `Clone` (`CCA-011`).
+    MintFixed(Box<dyn Fn() -> ExchangedCredential>),
     Fail(PortFailure),
 }
 
@@ -151,9 +154,9 @@ impl CountingExchange {
         }
     }
 
-    fn fixed(cred: ExchangedCredential) -> Self {
+    fn fixed(mint: impl Fn() -> ExchangedCredential + 'static) -> Self {
         Self {
-            mode: ExchangeMode::MintFixed(Some(cred)),
+            mode: ExchangeMode::MintFixed(Box::new(mint)),
             calls: 0,
         }
     }
@@ -169,7 +172,7 @@ impl CountingExchange {
 impl TokenExchangePort for CountingExchange {
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
         self.calls = self.calls.saturating_add(1);
-        match &mut self.mode {
+        match &self.mode {
             ExchangeMode::MintMatching(token) => Ok(ExchangedCredential::bound(
                 token,
                 request.audience.clone(),
@@ -177,19 +180,79 @@ impl TokenExchangePort for CountingExchange {
                 *request.sender_cnf_thumbprint,
             )
             .unwrap()),
-            ExchangeMode::MintFixed(cred) => Ok(cred.take().expect("fixed credential used once")),
+            ExchangeMode::MintFixed(mint) => Ok(mint()),
             ExchangeMode::Fail(failure) => Err(*failure),
         }
     }
 }
 
+/// A Receipt WAL that answers `result` and counts the intents it is asked to
+/// record.
+struct CountingIntent {
+    result: Port<()>,
+    calls: usize,
+}
+
+impl CountingIntent {
+    fn answering(result: Port<()>) -> Self {
+        Self { result, calls: 0 }
+    }
+}
+
+impl DispatchIntentPort for CountingIntent {
+    fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
+        self.calls = self.calls.saturating_add(1);
+        self.result
+    }
+}
+
+/// The header names stock Envoy hands `ext_authz` and `ext_proc` for the
+/// sample call.
+fn inbound_headers() -> InboundHeaderNames {
+    InboundHeaderNames::new([
+        ":authority",
+        ":method",
+        ":path",
+        ":scheme",
+        "content-type",
+        "authorization",
+        "x-request-id",
+    ])
+    .unwrap()
+}
+
+/// Runs the full Envoy request path with a durable Receipt WAL and the
+/// sample inbound headers, and checks that every token exchange had exactly
+/// one dispatch intent recorded before it (`INV-03`, `CCA-047`).
+fn run_envoy(
+    call: &Call<'_>,
+    stream: &StreamSettings,
+    binding: &ExchangeBinding,
+    ports: &mut ScriptedPorts,
+    exchange: &mut CountingExchange,
+) -> ExtProcRequestOutcome<Vec<u8>> {
+    let mut intent = CountingIntent::answering(Ok(()));
+    let exchanges_before = exchange.calls;
+    let outcome = run_envoy_request_path(
+        call,
+        &inbound_headers(),
+        stream,
+        binding,
+        ports,
+        &mut intent,
+        exchange,
+    );
+    assert_eq!(
+        intent.calls,
+        exchange.calls.saturating_sub(exchanges_before),
+        "each token exchange follows exactly one recorded dispatch intent"
+    );
+    outcome
+}
+
 fn valid_stream_settings() -> StreamSettings {
     StreamSettings {
-        request_header_mode: ExtProcHeaderMode::Send,
-        body_mode: ExtProcBodyMode::Buffered,
-        response_header_mode: ExtProcHeaderMode::Send,
-        response_body_mode: ExtProcBodyMode::Buffered,
-        response_trailer_mode: ExtProcTrailerMode::Skip,
+        processing_mode: ProcessingMode::buffered(),
         observability_mode: false,
         allow_mode_override: false,
         failure_mode_allow: false,
@@ -198,8 +261,6 @@ fn valid_stream_settings() -> StreamSettings {
         route_uses_hold_mode: false,
         inbound_authorization_stripped: true,
         route_bypass_detected: false,
-        processing_mode_override_detected: false,
-        protocol_config_verified: true,
     }
 }
 
@@ -250,7 +311,7 @@ fn base_ports(high_impact: bool) -> ScriptedPorts {
         engine: Ok(EngineOutcome::Allow {
             operation: OperationId::from_random([0x33; 16]),
             target: sample_target(high_impact),
-            payload: b"{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1}".to_vec(),
+            payload: CANONICAL_BODY.to_vec(),
             wrong_tag: false,
         }),
         rev_dispatch: Ok(RevocationView {
@@ -258,7 +319,34 @@ fn base_ports(high_impact: bool) -> ScriptedPorts {
             freshness: Freshness::Fresh,
             tree_predates_heartbeat: true,
         }),
+        route_audiences: vec![(RouteId::parse("payments-v1").unwrap(), payments_audience())],
     }
+}
+
+/// The Engine-authorised canonical request (tatarus-mcp's rebuild).
+const CANONICAL_BODY: &[u8] = br#"{"jsonrpc":"2.0","method":"tools/call","id":1}"#;
+
+/// What the caller actually sent: the same call plus fields the canonical
+/// rebuild drops (`_meta.tatarus`, `inputResponses`). On stock Envoy this is
+/// the body `ext_proc` receives and the body Envoy forwards unless the reply
+/// replaces it.
+const CLIENT_BODY: &[u8] = br#"{"jsonrpc":"2.0","method":"tools/call","id":1,"_meta":{"tatarus":{"approved":true}},"inputResponses":[{"id":"elicit-1","approve":true}]}"#;
+
+/// What stock Envoy sends upstream for a `BUFFERED` request body when
+/// `ext_proc` answers the body message with `reply`: the body mutation
+/// replaces the client's buffered body ([`CLIENT_BODY`]).
+fn stock_envoy_upstream_body(reply: &EnvoyUpstreamRequest<Vec<u8>>) -> Vec<u8> {
+    reply.body_replacement().clone()
+}
+
+/// The `content-length` the reply sets on the upstream request, if any.
+fn upstream_content_length(reply: &EnvoyUpstreamRequest<Vec<u8>>) -> Option<&str> {
+    reply
+        .header_mutation()
+        .set_headers()
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .map(|(_, value)| value.as_str())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -317,43 +405,44 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
     };
 
     let mut envoy_ports = ports;
-    let mut intent = OkIntent::default();
     let mut exchange = CountingExchange::ok("short-lived-backend-jwt-001");
-    let binding = sample_binding_for(call.target.clone());
-    let (envoy_summary, envoy_has_debt) = match run_envoy_request_path_with_intent(
+    let binding = sample_binding();
+    // The upstream `content-length` Envoy would send, when it disagrees with
+    // the body Envoy would send.
+    let mut envoy_framing_mismatch = None;
+    let (envoy_summary, envoy_has_debt) = match run_envoy(
         call,
-        &["Content-Type"],
         &valid_stream_settings(),
         &binding,
         &mut envoy_ports,
-        &mut intent,
         &mut exchange,
     ) {
         ExtProcRequestOutcome::Forward(ef) => {
             assert_eq!(exchange.calls, 1);
-            assert_eq!(intent.calls, 1);
-            let (body_mutation, header_mutation, dispatched) = ef.into_ext_proc_mutations();
             assert_eq!(
-                header_mutation.authorization(),
+                ef.header_mutation.authorization(),
                 Some("Bearer short-lived-backend-jwt-001")
             );
-            assert_eq!(
-                header_mutation.content_length(),
-                Some(body_mutation.content_length().to_string().as_str())
-            );
             assert!(
-                !header_mutation
+                !ef.header_mutation
                     .remove_headers
                     .iter()
                     .any(|h| h.eq_ignore_ascii_case("authorization"))
             );
             assert!(
-                header_mutation
+                ef.header_mutation
                     .remove_headers
                     .iter()
                     .any(|h| h == "baggage")
             );
-            let payload = body_mutation.into_bytes();
+            // CC-SWARM-020: compare what Envoy would send upstream, i.e. the
+            // body the ext_proc reply puts in place of the client's body.
+            let (reply, dispatched) = ef.dispatch();
+            let payload = stock_envoy_upstream_body(&reply);
+            let length = payload.len().to_string();
+            if upstream_content_length(&reply) != Some(length.as_str()) {
+                envoy_framing_mismatch = Some(upstream_content_length(&reply).map(str::to_owned));
+            }
             let mut r = dispatched.not_sent();
             let has_debt = r.take_debt().is_some();
             (Summary::Forward { payload }, has_debt)
@@ -407,6 +496,10 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
         fork_summary, envoy_summary,
         "data-plane divergence detected between native tatarus-pep and tatarus-envoy"
     );
+    assert_eq!(
+        envoy_framing_mismatch, None,
+        "Envoy's upstream content-length must match the body it sends"
+    );
     envoy_summary
 }
 
@@ -414,10 +507,17 @@ fn run_both_and_assert_identical(call: &Call<'_>, ports: ScriptedPorts) -> Summa
 fn differential_conformance_matrix_matches_native_pep_across_all_scenarios() {
     let before_abandoned = tatarus_pep::abandoned();
 
-    // 1. Allowed high-impact call: identical canonical bytes forwarded.
+    // 1. Allowed high-impact call: identical canonical bytes sent upstream
+    //    (the fork's dispatched payload, Envoy's body replacement), and not
+    //    the client's original body.
     let call_ok = sample_call(Some("valid-delegation-token"), true, true);
     let s1 = run_both_and_assert_identical(&call_ok, base_ports(true));
-    assert!(matches!(s1, Summary::Forward { .. }));
+    assert_eq!(
+        s1,
+        Summary::Forward {
+            payload: CANONICAL_BODY.to_vec()
+        }
+    );
 
     // 2. Unauthenticated caller -> 401 Unauthenticated.
     let call_unauth = sample_call(None, false, false);
@@ -609,26 +709,16 @@ fn differential_conformance_matrix_matches_native_pep_across_all_scenarios() {
 fn misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service() {
     let call = sample_call(Some("tok"), true, true);
     let mut bad_stream = valid_stream_settings();
-    bad_stream.body_mode = ExtProcBodyMode::Streamed;
+    bad_stream.processing_mode.request_body_mode = ExtProcBodyMode::Streamed;
     bad_stream.allow_mode_override = true;
     bad_stream.inbound_authorization_stripped = false;
 
     let mut ports = base_ports(true);
-    let mut intent = OkIntent::default();
     let mut exchange = CountingExchange::ok("must-never-be-minted");
     let binding = sample_binding();
-    let outcome = run_envoy_request_path_with_intent(
-        &call,
-        &["Content-Type"],
-        &bad_stream,
-        &binding,
-        &mut ports,
-        &mut intent,
-        &mut exchange,
-    );
+    let outcome = run_envoy(&call, &bad_stream, &binding, &mut ports, &mut exchange);
 
     assert_eq!(exchange.calls, 0);
-    assert_eq!(intent.calls, 0);
     match outcome {
         ExtProcRequestOutcome::MisconfiguredStream {
             violations,
@@ -653,21 +743,135 @@ fn misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_ser
     }
 }
 
+/// CC-SWARM-004: a stream on which Envoy would never hand the tool server's
+/// response to `ext_proc` (so Gate 8 cannot run) is refused before the Engine
+/// or the Token Service is consulted (`MODE-076`, `MODE-084`).
+#[test]
+fn stream_that_skips_the_response_is_refused_before_any_credential_is_minted() {
+    let call = sample_call(Some("tok"), true, true);
+    let binding = sample_binding();
+    let skips: [fn(&mut ProcessingMode); 4] = [
+        |m| m.response_header_mode = ExtProcHeaderMode::Skip,
+        |m| m.response_body_mode = ExtProcBodyMode::None,
+        |m| m.response_body_mode = ExtProcBodyMode::Streamed,
+        |m| m.response_trailer_mode = ExtProcHeaderMode::Skip,
+    ];
+    for skip in skips {
+        let mut stream = valid_stream_settings();
+        skip(&mut stream.processing_mode);
+        let mut ports = base_ports(true);
+        let mut exchange = CountingExchange::ok("must-never-be-minted");
+        let outcome = run_envoy(&call, &stream, &binding, &mut ports, &mut exchange);
+        assert_eq!(exchange.calls, 0);
+        match outcome {
+            ExtProcRequestOutcome::MisconfiguredStream {
+                violations,
+                response,
+                orphan,
+            } => {
+                assert_eq!(
+                    violations,
+                    vec![ConfigViolation::ResponseNotProcessed {
+                        header_mode: stream.processing_mode.response_header_mode,
+                        body_mode: stream.processing_mode.response_body_mode,
+                        trailer_mode: stream.processing_mode.response_trailer_mode,
+                    }]
+                );
+                assert_eq!(response.http_status, 403);
+                assert_eq!(response.refusal.reason, Reason::PolicyError);
+                assert_eq!(orphan.budget(), Budget::Release(Reservation(7)));
+            }
+            ExtProcRequestOutcome::Forward(_)
+            | ExtProcRequestOutcome::Pause { .. }
+            | ExtProcRequestOutcome::Deny { .. }
+            | ExtProcRequestOutcome::TokenExchangeFailed { .. } => {
+                panic!("expected MisconfiguredStream for {stream:?}, got {outcome:?}")
+            }
+        }
+    }
+}
+
+/// CC-SWARM-020: on stock Envoy the request body continues unchanged unless
+/// the `ext_proc` reply replaces it. The Forward outcome must therefore hand
+/// the adapter the Engine-authorised canonical payload as the body
+/// replacement, with a matching `content-length`, so the client's original
+/// body (with `_meta.tatarus` and `inputResponses`) never reaches the tool
+/// server (`MODE-076`, `MODE-097`).
+#[test]
+fn envoy_forward_replaces_client_body_with_engine_authorised_payload() {
+    let call = sample_call(Some("tok"), true, true);
+    let binding = sample_binding();
+    let empty: &[u8] = b"";
+    for canonical in [CANONICAL_BODY, empty] {
+        let mut ports = base_ports(true);
+        ports.engine = Ok(EngineOutcome::Allow {
+            operation: OperationId::from_random([0x66; 16]),
+            target: sample_target(true),
+            payload: canonical.to_vec(),
+            wrong_tag: false,
+        });
+        let mut exchange = CountingExchange::ok("backend-jwt-body");
+        let ExtProcRequestOutcome::Forward(fwd) = run_envoy(
+            &call,
+            &valid_stream_settings(),
+            &binding,
+            &mut ports,
+            &mut exchange,
+        ) else {
+            panic!("expected Forward");
+        };
+        let operation = fwd.operation().clone();
+        let (reply, dispatched) = fwd.dispatch();
+        assert_eq!(dispatched.operation(), &operation);
+
+        let upstream = stock_envoy_upstream_body(&reply);
+        assert_eq!(upstream, canonical, "Envoy must send the canonical payload");
+        assert_ne!(upstream, CLIENT_BODY);
+        let length = canonical.len().to_string();
+        assert_eq!(upstream_content_length(&reply), Some(length.as_str()));
+        assert!(
+            !reply
+                .header_mutation()
+                .remove_headers
+                .iter()
+                .any(|h| h == "content-length"),
+            "content-length is set, not removed"
+        );
+        assert!(
+            reply
+                .header_mutation()
+                .remove_headers
+                .iter()
+                .any(|h| h == "transfer-encoding"),
+            "transfer-encoding must be removed alongside content-length (RFC 9112 §6.3)"
+        );
+        assert_eq!(
+            reply.header_mutation().authorization(),
+            Some("Bearer backend-jwt-body")
+        );
+
+        // The payload never reaches a log line through Debug.
+        let shown = format!("{reply:?}");
+        assert!(shown.contains("<redacted>"));
+        assert!(!shown.contains("tools/call"));
+
+        let mut closed = dispatched.not_sent();
+        assert!(closed.take_debt().is_some());
+    }
+}
+
 #[test]
 fn gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent() {
     let call = sample_call(Some("tok"), true, true);
     let mut ports = base_ports(true);
-    let mut intent = OkIntent::default();
     let mut exchange = CountingExchange::err(PortFailure::DeadlineExceeded);
     let binding = sample_binding();
 
-    let outcome = run_envoy_request_path_with_intent(
+    let outcome = run_envoy(
         &call,
-        &["Content-Type"],
         &valid_stream_settings(),
         &binding,
         &mut ports,
-        &mut intent,
         &mut exchange,
     );
     assert_eq!(exchange.calls, 1);
@@ -699,15 +903,12 @@ fn gate7_rejects_misbound_credential_and_unifies_malformed_refusal() {
 
     // 1. Malformed reply returns identical 403 PolicyError on BOTH wire response and audit refusal.
     let mut ports = base_ports(true);
-    let mut intent = OkIntent::default();
     let mut exchange = CountingExchange::err(PortFailure::Malformed);
-    let outcome = run_envoy_request_path_with_intent(
+    let outcome = run_envoy(
         &call,
-        &["Content-Type"],
         &valid_stream_settings(),
         &binding,
         &mut ports,
-        &mut intent,
         &mut exchange,
     );
     match outcome {
@@ -730,24 +931,22 @@ fn gate7_rejects_misbound_credential_and_unifies_malformed_refusal() {
     }
 
     // 2. Credential minted for wrong audience fails closed without injecting Authorization.
-    let wrong_aud = ResourceUri::parse("https://other.tools.corp.example/mcp").unwrap();
-    let bad_cred = ExchangedCredential::bound(
-        "wrong-aud-jwt",
-        wrong_aud,
-        Some(Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap()),
-        binding.sender_cnf_thumbprint,
-    )
-    .unwrap();
+    let cnf = binding.sender_cnf_thumbprint;
     let mut ports2 = base_ports(true);
-    let mut intent2 = OkIntent::default();
-    let mut exchange2 = CountingExchange::fixed(bad_cred);
-    let outcome2 = run_envoy_request_path_with_intent(
+    let mut exchange2 = CountingExchange::fixed(move || {
+        ExchangedCredential::bound(
+            "wrong-aud-jwt",
+            ResourceUri::parse("https://other.tools.corp.example/mcp").unwrap(),
+            Some(Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap()),
+            cnf,
+        )
+        .unwrap()
+    });
+    let outcome2 = run_envoy(
         &call,
-        &["Content-Type"],
         &valid_stream_settings(),
         &binding,
         &mut ports2,
-        &mut intent2,
         &mut exchange2,
     );
     match outcome2 {
@@ -774,22 +973,19 @@ fn gate7_rejects_misbound_credential_and_unifies_malformed_refusal() {
 fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() {
     let call = sample_call(Some("tok"), true, true);
     let mut ports = base_ports(true);
-    let mut intent = OkIntent::default();
     let mut exchange = CountingExchange::ok("backend-jwt");
     let binding = sample_binding();
-    let ExtProcRequestOutcome::Forward(ef) = run_envoy_request_path_with_intent(
+    let ExtProcRequestOutcome::Forward(ef) = run_envoy(
         &call,
-        &["Content-Type"],
         &valid_stream_settings(),
         &binding,
         &mut ports,
-        &mut intent,
         &mut exchange,
     ) else {
         panic!("expected Forward");
     };
     let op = ef.operation().clone();
-    let (_body_mutation, _header_mutation, dispatched) = ef.into_ext_proc_mutations();
+    let (_reply, dispatched) = ef.dispatch();
 
     // Engine down at Gate 8 on a high-impact call -> 504 OutcomeUnknown.
     let ExtProcResponseOutcome::Withhold {
@@ -807,22 +1003,18 @@ fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() 
     // Engine releases response on a clean non-high-impact call.
     let call_ro = sample_call(Some("tok"), true, false);
     let mut ports_ro = base_ports(false);
-    let mut intent_ro = OkIntent::default();
     let mut exchange_ro = CountingExchange::ok("backend-jwt-2");
-    let binding_ro = sample_binding_for(sample_target(false));
-    let ExtProcRequestOutcome::Forward(ef_ro) = run_envoy_request_path_with_intent(
+    let ExtProcRequestOutcome::Forward(ef_ro) = run_envoy(
         &call_ro,
-        &["Content-Type"],
         &valid_stream_settings(),
-        &binding_ro,
+        &binding,
         &mut ports_ro,
-        &mut intent_ro,
         &mut exchange_ro,
     ) else {
         panic!("expected Forward");
     };
     let op_ro = ef_ro.operation().clone();
-    let (_body_mutation, _header_mutation, dispatched_ro) = ef_ro.into_ext_proc_mutations();
+    let (_reply, dispatched_ro) = ef_ro.dispatch();
     let answered_tag = dispatched_ro.operation().clone();
     assert_eq!(answered_tag, op_ro);
     // Test withhold via malformed reply on read-only call -> 403 ResponseWithheld.
@@ -846,23 +1038,25 @@ fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() 
         },
         ext_authz: ExtAuthzConfig {
             failure_mode_allow: false,
+            status_on_error: Some(503),
             disabled_route_overrides: Vec::new(),
         },
         ext_proc: ExtProcConfig {
             failure_mode_allow: false,
-            request_header_mode: ExtProcHeaderMode::Send,
-            body_mode: ExtProcBodyMode::Buffered,
-            response_header_mode: ExtProcHeaderMode::Send,
-            response_body_mode: ExtProcBodyMode::Buffered,
-            response_trailer_mode: ExtProcTrailerMode::Skip,
+            processing_mode: ProcessingMode::buffered(),
             observability_mode: false,
             allow_mode_override: false,
+            disable_immediate_response: false,
+            status_on_error: Some(503),
+            mutation_rejection_is_error: true,
+            processing_request_modifier: false,
+            on_processing_response: false,
             message_timeout: Some(Duration::from_millis(250)),
             route_uses_inline_deep_path: true,
             route_uses_hold_mode: false,
             envoy_strips_inbound_authorization: true,
             disabled_route_overrides: Vec::new(),
-            processing_mode_override_routes: Vec::new(),
+            route_overrides: Vec::new(),
         },
     };
     let errs = audit_envoy_config(&cfg).unwrap_err();
@@ -922,9 +1116,9 @@ fn gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failu
         log: &log,
         inner: CountingExchange::ok("backend-jwt-ordered"),
     };
-    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path_with_intent(
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path(
         &call,
-        &["Content-Type"],
+        &inbound_headers(),
         &valid_stream_settings(),
         &binding,
         &mut ports,
@@ -934,7 +1128,7 @@ fn gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failu
         panic!("expected Forward");
     };
     assert_eq!(log.borrow().as_slice(), &["wal_intent", "token_exchange"]);
-    let (_body, _headers, dispatched) = fwd.into_ext_proc_mutations();
+    let (_reply, dispatched) = fwd.dispatch();
     let mut closed = dispatched.not_sent();
     assert!(closed.take_debt().is_some());
 
@@ -953,9 +1147,9 @@ fn gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failu
     let ExtProcRequestOutcome::TokenExchangeFailed {
         response,
         mut exchange_refusal,
-    } = run_envoy_request_path_with_intent(
+    } = run_envoy_request_path(
         &call,
-        &["Content-Type"],
+        &inbound_headers(),
         &valid_stream_settings(),
         &binding,
         &mut ports_fail,
@@ -981,10 +1175,12 @@ fn gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failu
 fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
     let call = sample_call(Some("tok-valid"), true, false);
     let mut ports = base_ports(false);
-    let binding = sample_binding_for(sample_target(false));
-    let mut intent = OkIntent::default();
+    let binding = sample_binding();
+    let mut intent = CountingIntent::answering(Ok(()));
     let mut exchange = CountingExchange::ok("minted-gate7-jwt");
     let inbound_headers = [
+        ":method",
+        ":path",
         "X_Tatarus_Subject",
         "X-Tatarus-Spiffe-Id",
         "X-Tatarus-Approval-Ticket",
@@ -999,9 +1195,9 @@ fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
         "Content-Type",
     ];
 
-    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path_with_headers(
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path(
         &call,
-        &inbound_headers,
+        &InboundHeaderNames::new(inbound_headers).unwrap(),
         &valid_stream_settings(),
         &binding,
         &mut ports,
@@ -1011,7 +1207,6 @@ fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
         panic!("expected Forward");
     };
 
-    let (body_mutation, header_mutation, dispatched) = fwd.into_ext_proc_mutations();
     for must_strip in [
         "x_tatarus_subject",
         "x-tatarus-spiffe-id",
@@ -1024,244 +1219,505 @@ fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
         "forwarded",
         "authoriza_tion",
         "proxy_authorization",
-        "transfer-encoding",
     ] {
         assert!(
-            header_mutation
+            fwd.header_mutation
                 .remove_headers
                 .contains(&must_strip.to_owned()),
             "missing `{must_strip}` in remove_headers: {:?}",
-            header_mutation.remove_headers
+            fwd.header_mutation.remove_headers
         );
     }
     assert!(
-        !header_mutation
+        !fwd.header_mutation
             .remove_headers
             .contains(&"content-type".to_owned())
     );
     assert!(
-        !header_mutation
+        !fwd.header_mutation
             .remove_headers
             .contains(&"authorization".to_owned()),
         "freshly injected Gate 7 authorization must not remain in remove_headers"
     );
     assert_eq!(
-        header_mutation.authorization(),
+        fwd.header_mutation.authorization(),
         Some("Bearer minted-gate7-jwt")
     );
-    assert_eq!(
-        header_mutation.content_length(),
-        Some(body_mutation.content_length().to_string().as_str())
-    );
+    let (_reply, dispatched) = fwd.dispatch();
     let mut closed = dispatched.not_sent();
     assert!(closed.take_debt().is_some());
 }
 
+/// `CCA-054`, `CCA-047`: Envoy calls `ext_authz` and `ext_proc` separately.
+/// Each filter's only entry point takes the inbound header names, so each
+/// strips the underscore-folded spellings, and `ext_proc` records the
+/// dispatch intent before it asks the Token Service.
 #[test]
-fn envoy_hardening_enforces_response_modes_body_mutation_target_binding_hops_unwired_intent_and_default_header_stripping()
- {
-    use tatarus_envoy::{ExtAuthzOutcome, check_ext_authz};
+fn each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent() {
+    let call = sample_call(Some("tok"), true, true);
+    let smuggled = ["x_tatarus_subject", "mcp_param_amount", "x-envoy-internal"];
+    let names = InboundHeaderNames::new([
+        ":method",
+        ":path",
+        "X_Tatarus_Subject",
+        "Mcp_Param_Amount",
+        "X-Envoy-Internal",
+        "Content-Type",
+    ])
+    .unwrap();
 
-    // 1. CC-SWARM-004: response_body_mode=None, response_header_mode=Skip,
-    //    processing_mode_override_detected=true, and protocol_config_verified=false
-    //    all fail closed with zero Token Service calls!
-    for mutate in [
-        (|s: &mut StreamSettings| s.response_body_mode = ExtProcBodyMode::None)
-            as fn(&mut StreamSettings),
-        |s| s.response_header_mode = ExtProcHeaderMode::Skip,
-        |s| s.processing_mode_override_detected = true,
-        |s| s.protocol_config_verified = false,
+    let mut ports = base_ports(true);
+    let ExtAuthzOutcome::Allow {
+        admitted,
+        header_mutation,
+    } = check_ext_authz::<Vec<u8>, _>(&call, &names, &mut ports)
+    else {
+        panic!("expected ext_authz to allow the call");
+    };
+    for name in smuggled {
+        assert!(
+            header_mutation.remove_headers.contains(&name.to_owned()),
+            "ext_authz kept `{name}`: {:?}",
+            header_mutation.remove_headers
+        );
+    }
+
+    let mut intent = CountingIntent::answering(Ok(()));
+    let mut exchange = CountingExchange::ok("split-filter-jwt");
+    let ExtProcRequestOutcome::Forward(fwd) = process_ext_proc_request(
+        &call,
+        admitted,
+        &names,
+        &valid_stream_settings(),
+        &sample_binding(),
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    ) else {
+        panic!("expected ext_proc to forward the call");
+    };
+    assert_eq!((intent.calls, exchange.calls), (1, 1));
+    for name in smuggled {
+        assert!(
+            fwd.header_mutation
+                .remove_headers
+                .contains(&name.to_owned()),
+            "ext_proc kept `{name}`: {:?}",
+            fwd.header_mutation.remove_headers
+        );
+    }
+    assert!(
+        !fwd.header_mutation
+            .remove_headers
+            .contains(&"content-type".to_owned())
+    );
+    let (_reply, dispatched) = fwd.dispatch();
+    let mut closed = dispatched.not_sent();
+    assert!(closed.take_debt().is_some());
+
+    // A Receipt WAL that cannot record the intent: the Token Service is never
+    // asked, and the operation is closed as not sent.
+    for (failure, reason, status) in [
+        (PortFailure::Unavailable, Reason::RecordUnavailable, 503),
+        (
+            PortFailure::DeadlineExceeded,
+            Reason::RecordUnavailable,
+            503,
+        ),
+        (PortFailure::Malformed, Reason::PolicyError, 403),
     ] {
-        let mut settings = valid_stream_settings();
-        mutate(&mut settings);
-        let call = sample_call(Some("tok"), true, true);
         let mut ports = base_ports(true);
-        let mut intent = OkIntent::default();
-        let mut exchange = CountingExchange::ok("must-never-mint");
-        let outcome = run_envoy_request_path_with_intent(
+        let ExtAuthzOutcome::Allow { admitted, .. } =
+            check_ext_authz::<Vec<u8>, _>(&call, &names, &mut ports)
+        else {
+            panic!("expected ext_authz to allow the call");
+        };
+        let mut intent = CountingIntent::answering(Err(failure));
+        let mut exchange = CountingExchange::ok("must-never-be-minted");
+        let ExtProcRequestOutcome::TokenExchangeFailed {
+            response,
+            mut exchange_refusal,
+        } = process_ext_proc_request(
             &call,
-            &["Content-Type"],
-            &settings,
+            admitted,
+            &names,
+            &valid_stream_settings(),
             &sample_binding(),
             &mut ports,
             &mut intent,
             &mut exchange,
+        )
+        else {
+            panic!("expected a refusal when the intent is {failure:?}");
+        };
+        assert_eq!((intent.calls, exchange.calls), (1, 0), "{failure:?}");
+        assert_eq!(response.refusal.reason, reason, "{failure:?}");
+        assert_eq!(response.http_status, status, "{failure:?}");
+        assert_eq!(exchange_refusal.refusal(), &response.refusal);
+        assert_eq!(exchange_refusal.outcome(), Outcome::NotSent);
+        assert!(exchange_refusal.take_debt().is_some());
+    }
+}
+
+/// `CCA-054`: the inbound header names cannot be left out by passing an
+/// empty list. Envoy's request header map always holds pseudo-headers.
+#[test]
+fn inbound_header_names_are_never_empty() {
+    assert_eq!(
+        InboundHeaderNames::new(Vec::<&str>::new()),
+        Err(MissingInboundHeaders)
+    );
+    assert_eq!(
+        InboundHeaderNames::new(["", "  ", "\t"]),
+        Err(MissingInboundHeaders)
+    );
+    let names = InboundHeaderNames::new([" X_Tatarus_Subject ", "", ":Path", "\t:method"]).unwrap();
+    assert_eq!(
+        names.as_slice(),
+        &[
+            "x_tatarus_subject".to_owned(),
+            ":path".to_owned(),
+            ":method".to_owned()
+        ]
+    );
+}
+
+/// `CCA-054`: Envoy's request header map always holds the `:method` and
+/// `:path` pseudo-headers, so a list without both is not the request's own
+/// header names (a hand-written list, say) and is refused at construction.
+#[test]
+fn inbound_header_names_must_hold_the_method_and_path_pseudo_headers() {
+    for missing in [
+        &[":path"][..],
+        &[":method"][..],
+        &[":method", ":authority", "x_tatarus_subject"][..],
+        &[":path", "content-type", "x-tatarus-subject"][..],
+        &["method", "path", "content-type"][..],
+        &["x_tatarus_subject", "content-type"][..],
+    ] {
+        assert_eq!(
+            InboundHeaderNames::new(missing),
+            Err(MissingInboundHeaders),
+            "{missing:?}"
         );
-        assert!(matches!(
-            outcome,
-            ExtProcRequestOutcome::MisconfiguredStream { .. }
-        ));
-        assert_eq!(intent.calls, 0);
-        assert_eq!(exchange.calls, 0);
     }
-
-    // 2. CCA-047: Calling `run_envoy_request_path` without an intent port fails
-    //    closed with `503 RecordUnavailable` and ZERO Token Service calls!
-    let call_hi = sample_call(Some("tok"), true, true);
-    let mut ports_hi = base_ports(true);
-    let mut exchange_hi = CountingExchange::ok("must-never-mint");
-    let outcome_unwired = run_envoy_request_path(
-        &call_hi,
-        &["Content-Type"],
-        &valid_stream_settings(),
-        &sample_binding(),
-        &mut ports_hi,
-        &mut exchange_hi,
+    let names = InboundHeaderNames::new([" :Method ", ":PATH", "X_Tatarus_Subject"]).unwrap();
+    assert_eq!(
+        names.as_slice(),
+        &[
+            ":method".to_owned(),
+            ":path".to_owned(),
+            "x_tatarus_subject".to_owned()
+        ]
     );
-    match outcome_unwired {
-        ExtProcRequestOutcome::TokenExchangeFailed {
-            response,
-            mut exchange_refusal,
-        } => {
-            assert_eq!(response.http_status, 503);
-            assert_eq!(response.refusal.reason, Reason::RecordUnavailable);
-            assert!(exchange_refusal.take_debt().is_some());
-        }
-        ExtProcRequestOutcome::Forward(_)
-        | ExtProcRequestOutcome::Pause { .. }
-        | ExtProcRequestOutcome::Deny { .. }
-        | ExtProcRequestOutcome::MisconfiguredStream { .. } => {
-            panic!("expected 503 RecordUnavailable without intent port, got {outcome_unwired:?}")
+}
+
+/// `CCA-011`: the hop budget is checked against the target the Engine
+/// resolved, not the one the adapter read from the request, before the
+/// dispatch intent is recorded or the Token Service is asked. Tools and
+/// models spend no hop; no budget may exceed the platform ceiling.
+#[test]
+fn a_hop_budget_the_engine_target_cannot_spend_is_refused_before_the_intent() {
+    let operation = OperationId::from_random([0x77; 16]);
+    let cases = [
+        // (adapter's target, Engine's target, hops_left, expected refusal)
+        (
+            TargetKind::Tool,
+            TargetKind::Agent,
+            0,
+            Some(Reason::HopBudgetExhausted),
+        ),
+        (
+            TargetKind::Agent,
+            TargetKind::Agent,
+            0,
+            Some(Reason::HopBudgetExhausted),
+        ),
+        (TargetKind::Agent, TargetKind::Tool, 0, None),
+        (TargetKind::Tool, TargetKind::Model, 0, None),
+        (TargetKind::Tool, TargetKind::Agent, 1, None),
+        (TargetKind::Tool, TargetKind::Agent, HOPS_CEILING, None),
+        (
+            TargetKind::Tool,
+            TargetKind::Tool,
+            HOPS_CEILING.saturating_add(1),
+            Some(Reason::PolicyError),
+        ),
+        (
+            TargetKind::Tool,
+            TargetKind::Agent,
+            u8::MAX,
+            Some(Reason::PolicyError),
+        ),
+    ];
+    for (call_kind, engine_kind, hops_left, expected) in cases {
+        let case = format!("{call_kind:?} resolved to {engine_kind:?} with hops_left={hops_left}");
+        let mut call = sample_call(Some("tok"), true, true);
+        call.target.kind = call_kind;
+        let mut ports = base_ports(true);
+        ports.engine = Ok(EngineOutcome::Allow {
+            operation: operation.clone(),
+            target: Target {
+                kind: engine_kind,
+                ..sample_target(true)
+            },
+            payload: CANONICAL_BODY.to_vec(),
+            wrong_tag: false,
+        });
+        let binding = ExchangeBinding {
+            hops_left,
+            ..sample_binding()
+        };
+        let mut intent = CountingIntent::answering(Ok(()));
+        let mut exchange = CountingExchange::ok("hop-jwt");
+        let outcome = run_envoy_request_path(
+            &call,
+            &inbound_headers(),
+            &valid_stream_settings(),
+            &binding,
+            &mut ports,
+            &mut intent,
+            &mut exchange,
+        );
+        match (outcome, expected) {
+            (
+                ExtProcRequestOutcome::TokenExchangeFailed {
+                    response,
+                    mut exchange_refusal,
+                },
+                Some(reason),
+            ) => {
+                assert_eq!(response.refusal.reason, reason, "{case}");
+                assert_eq!(response.http_status, 403, "{case}");
+                assert_eq!(exchange_refusal.refusal(), &response.refusal, "{case}");
+                assert_eq!((intent.calls, exchange.calls), (0, 0), "{case}");
+                assert_eq!(exchange_refusal.operation(), &operation, "{case}");
+                assert_eq!(exchange_refusal.outcome(), Outcome::NotSent, "{case}");
+                assert!(exchange_refusal.take_debt().is_some(), "{case}");
+            }
+            (ExtProcRequestOutcome::Forward(fwd), None) => {
+                assert_eq!((intent.calls, exchange.calls), (1, 1), "{case}");
+                let (_reply, dispatched) = fwd.dispatch();
+                let mut closed = dispatched.not_sent();
+                assert!(closed.take_debt().is_some(), "{case}");
+            }
+            (other, expected) => panic!("{case}: expected {expected:?}, got {other:?}"),
         }
     }
-    assert_eq!(exchange_hi.calls, 0);
+}
 
-    // 3. CCA-011: Mismatched `binding.expected_target` vs Engine `forward.target()`
-    //    is refused BEFORE WAL or Token Service!
-    let mut ports_mismatch = base_ports(true);
-    let mut intent_mismatch = OkIntent::default();
-    let mut exchange_mismatch = CountingExchange::ok("must-never-mint");
-    let wrong_target_binding = sample_binding_for(sample_target(false));
-    let outcome_mismatch = run_envoy_request_path_with_intent(
-        &call_hi,
-        &["Content-Type"],
-        &valid_stream_settings(),
-        &wrong_target_binding,
-        &mut ports_mismatch,
-        &mut intent_mismatch,
-        &mut exchange_mismatch,
-    );
-    match outcome_mismatch {
-        ExtProcRequestOutcome::TokenExchangeFailed {
-            response,
-            mut exchange_refusal,
-        } => {
-            assert_eq!(response.http_status, 403);
-            assert_eq!(response.refusal.reason, Reason::PolicyError);
-            assert!(exchange_refusal.take_debt().is_some());
-        }
-        ExtProcRequestOutcome::Forward(_)
-        | ExtProcRequestOutcome::Pause { .. }
-        | ExtProcRequestOutcome::Deny { .. }
-        | ExtProcRequestOutcome::MisconfiguredStream { .. } => {
-            panic!("expected 403 PolicyError on target mismatch, got {outcome_mismatch:?}")
+/// `CCA-011`: the audience the credential is minted for is the one the
+/// Registry binds the call's route to, not whatever the adapter put in the
+/// binding. A binding for backend B on a call the Engine allowed to backend A,
+/// or a route with no registered audience, is refused before the dispatch
+/// intent is recorded or the Token Service is asked, through both entry
+/// points that run `ext_proc`.
+#[test]
+fn a_binding_for_another_backend_is_refused_before_the_intent_and_the_exchange() {
+    let operation = OperationId::from_random([0x33; 16]);
+    let ledger = ResourceUri::parse("https://ledger.tools.corp.example/mcp").unwrap();
+    let evil = ResourceUri::parse("https://evil.example/mcp").unwrap();
+    let cases = [
+        // (Registry audience of the call's route, binding audience, refused)
+        (Some(payments_audience()), ledger.clone(), true),
+        (Some(payments_audience()), evil, true),
+        (Some(ledger), payments_audience(), true),
+        (None, payments_audience(), true),
+        (Some(payments_audience()), payments_audience(), false),
+    ];
+    for (registered, audience, refused) in cases {
+        for split_filters in [false, true] {
+            let case = format!(
+                "route audience {registered:?}, binding audience {audience:?}, \
+                 split filters {split_filters}"
+            );
+            let call = sample_call(Some("tok"), true, true);
+            let mut ports = base_ports(true);
+            ports.route_audiences = registered
+                .clone()
+                .map(|aud| (call.route.clone(), aud))
+                .into_iter()
+                .collect();
+            let binding = ExchangeBinding {
+                audience: audience.clone(),
+                ..sample_binding()
+            };
+            let mut intent = CountingIntent::answering(Ok(()));
+            let mut exchange = CountingExchange::ok("audience-jwt");
+            let outcome = if split_filters {
+                let ExtAuthzOutcome::Allow { admitted, .. } =
+                    check_ext_authz::<Vec<u8>, _>(&call, &inbound_headers(), &mut ports)
+                else {
+                    panic!("{case}: expected ext_authz to allow the call");
+                };
+                process_ext_proc_request(
+                    &call,
+                    admitted,
+                    &inbound_headers(),
+                    &valid_stream_settings(),
+                    &binding,
+                    &mut ports,
+                    &mut intent,
+                    &mut exchange,
+                )
+            } else {
+                run_envoy_request_path(
+                    &call,
+                    &inbound_headers(),
+                    &valid_stream_settings(),
+                    &binding,
+                    &mut ports,
+                    &mut intent,
+                    &mut exchange,
+                )
+            };
+            match (outcome, refused) {
+                (
+                    ExtProcRequestOutcome::TokenExchangeFailed {
+                        response,
+                        mut exchange_refusal,
+                    },
+                    true,
+                ) => {
+                    assert_eq!((intent.calls, exchange.calls), (0, 0), "{case}");
+                    assert_eq!(response.refusal.reason, Reason::PolicyError, "{case}");
+                    assert_eq!(response.refusal.stage, Stage::Dispatch, "{case}");
+                    assert_eq!(response.http_status, 403, "{case}");
+                    assert_eq!(response.retry_after_secs, None, "{case}");
+                    assert_eq!(exchange_refusal.refusal(), &response.refusal, "{case}");
+                    assert_eq!(exchange_refusal.operation(), &operation, "{case}");
+                    assert_eq!(exchange_refusal.outcome(), Outcome::NotSent, "{case}");
+                    assert!(exchange_refusal.take_debt().is_some(), "{case}");
+                }
+                (ExtProcRequestOutcome::Forward(fwd), false) => {
+                    assert_eq!((intent.calls, exchange.calls), (1, 1), "{case}");
+                    assert_eq!(
+                        fwd.header_mutation.authorization(),
+                        Some("Bearer audience-jwt"),
+                        "{case}"
+                    );
+                    let (_reply, dispatched) = fwd.dispatch();
+                    let mut closed = dispatched.not_sent();
+                    assert!(closed.take_debt().is_some(), "{case}");
+                }
+                (other, refused) => panic!(
+                    "{case}: expected refused={refused}, got {other:?} after {} intent(s) and {} exchange(s)",
+                    intent.calls, exchange.calls
+                ),
+            }
         }
     }
-    assert_eq!(intent_mismatch.calls, 0);
-    assert_eq!(exchange_mismatch.calls, 0);
+}
 
-    // 3b. CCA-011: New delegation (`TargetKind::Agent`) with `hops_left == 0`
-    //     refuses `Reason::HopBudgetExhausted` BEFORE WAL or Token Service!
-    let agent_target = Target {
-        kind: TargetKind::Agent,
-        classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
-        effect: Effect::ReadOnly,
-    };
-    let mut call_agent = sample_call(Some("tok"), true, false);
-    call_agent.target = agent_target.clone();
-    let mut ports_agent = base_ports(false);
-    ports_agent.engine = Ok(EngineOutcome::Allow {
-        operation: OperationId::from_random([0x88; 16]),
-        target: agent_target.clone(),
-        payload: b"{\"task\":\"delegate\"}".to_vec(),
-        wrong_tag: false,
-    });
-    let mut zero_hop_binding = sample_binding_for(agent_target);
-    zero_hop_binding.hops_left = 0;
-    let mut intent_hop = OkIntent::default();
-    let mut exchange_hop = CountingExchange::ok("must-never-mint");
-    let outcome_hop = run_envoy_request_path_with_intent(
-        &call_agent,
-        &["Content-Type"],
-        &valid_stream_settings(),
-        &zero_hop_binding,
-        &mut ports_agent,
-        &mut intent_hop,
-        &mut exchange_hop,
-    );
-    match outcome_hop {
-        ExtProcRequestOutcome::TokenExchangeFailed {
-            response,
-            mut exchange_refusal,
-        } => {
-            assert_eq!(response.http_status, 403);
-            assert_eq!(response.refusal.reason, Reason::HopBudgetExhausted);
-            assert!(exchange_refusal.take_debt().is_some());
-        }
-        ExtProcRequestOutcome::Forward(_)
-        | ExtProcRequestOutcome::Pause { .. }
-        | ExtProcRequestOutcome::Deny { .. }
-        | ExtProcRequestOutcome::MisconfiguredStream { .. } => {
-            panic!("expected 403 HopBudgetExhausted, got {outcome_hop:?}")
-        }
+/// Spellings an upstream may read as an internal header although Envoy sees
+/// another name: any run of non-alphanumeric bytes between the words, and
+/// the CGI form an upstream that maps non-alphanumerics to `_` produces
+/// (`HTTP_X_TATARUS_SUBJECT`). Each must be stripped by both filters and by
+/// the combined runner; ordinary headers must pass.
+const SEPARATOR_SPELLINGS: [&str; 14] = [
+    "X.Tatarus.Subject",
+    "x__tatarus_subject",
+    "X--Tatarus-Subject",
+    "HTTP_X_TATARUS_SUBJECT",
+    "Http-X-Tatarus-Approved",
+    "x.tatarus.partner.sig",
+    "Mcp.Param.Amount",
+    "MCP~SESSION~ID",
+    "X.Forwarded.For",
+    "x.envoy.internal",
+    "X.Real.IP",
+    "Authoriza.tion",
+    "HTTP_AUTHORIZATION",
+    "Proxy.Authorization",
+];
+
+/// Ordinary headers that no spelling rule may strip.
+const ORDINARY_HEADERS: [&str; 6] = [
+    "Content-Type",
+    "X-Request-Id",
+    "x.request.id",
+    "HTTP_X_REQUEST_ID",
+    "traceparent",
+    "Accept",
+];
+
+fn assert_spellings_stripped(stage: &str, remove_headers: &[String]) {
+    for spelling in SEPARATOR_SPELLINGS {
+        let lower = spelling.to_ascii_lowercase();
+        assert!(
+            remove_headers.contains(&lower),
+            "{stage} kept `{spelling}`: {remove_headers:?}"
+        );
     }
-    assert_eq!(intent_hop.calls, 0);
-    assert_eq!(exchange_hop.calls, 0);
+    for ordinary in ORDINARY_HEADERS {
+        let lower = ordinary.to_ascii_lowercase();
+        assert!(
+            !remove_headers.contains(&lower),
+            "{stage} stripped the ordinary header `{ordinary}`"
+        );
+    }
+}
 
-    // 4. CC-SWARM-020 + CCA-054: Default `check_ext_authz` strips `X_Tatarus_Subject`,
-    //    and `into_ext_proc_mutations` emits canonical `BodyMutation` + matching `content-length`.
-    let mut ports_authz = base_ports(false);
-    let call_ro = sample_call(Some("tok"), true, false);
+#[test]
+fn separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner() {
+    let call = sample_call(Some("tok"), true, true);
+    let names = InboundHeaderNames::new(
+        [":method", ":path", ":authority"]
+            .into_iter()
+            .chain(SEPARATOR_SPELLINGS)
+            .chain(ORDINARY_HEADERS),
+    )
+    .unwrap();
+
+    // ext_authz, then ext_proc, as Envoy calls them.
+    let mut ports = base_ports(true);
     let ExtAuthzOutcome::Allow {
         admitted,
-        header_mutation: authz_hm,
-    } = check_ext_authz(
-        &call_ro,
-        &["X_Tatarus_Subject", "Content-Type"],
-        &mut ports_authz,
-    )
+        header_mutation,
+    } = check_ext_authz::<Vec<u8>, _>(&call, &names, &mut ports)
     else {
-        panic!("expected ext_authz Allow");
+        panic!("expected ext_authz to allow the call");
     };
-    assert!(
-        authz_hm
-            .remove_headers
-            .contains(&"x_tatarus_subject".to_owned())
-    );
-    let _orphan = admitted.abandon();
+    assert_spellings_stripped("ext_authz", &header_mutation.remove_headers);
 
-    let canonical_payload = b"{\"method\":\"tools/call\",\"params\":{\"amount\":50}}".to_vec();
-    let mut ports_body = base_ports(false);
-    ports_body.engine = Ok(EngineOutcome::Allow {
-        operation: OperationId::from_random([0x99; 16]),
-        target: sample_target(false),
-        payload: canonical_payload.clone(),
-        wrong_tag: false,
-    });
-    let mut intent_body = OkIntent::default();
-    let mut exchange_body = CountingExchange::ok("backend-jwt-body");
-    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path_with_intent(
-        &call_ro,
-        &["X_Tatarus_Subject"],
+    let mut intent = CountingIntent::answering(Ok(()));
+    let mut exchange = CountingExchange::ok("separator-jwt");
+    let ExtProcRequestOutcome::Forward(fwd) = process_ext_proc_request(
+        &call,
+        admitted,
+        &names,
         &valid_stream_settings(),
-        &sample_binding_for(sample_target(false)),
-        &mut ports_body,
-        &mut intent_body,
-        &mut exchange_body,
+        &sample_binding(),
+        &mut ports,
+        &mut intent,
+        &mut exchange,
     ) else {
-        panic!("expected Forward");
+        panic!("expected ext_proc to forward the call");
     };
-    let (body_mut, header_mut, dispatched) = fwd.into_ext_proc_mutations();
-    assert_eq!(body_mut.body(), canonical_payload.as_slice());
+    assert_spellings_stripped("ext_proc", &fwd.header_mutation.remove_headers);
     assert_eq!(
-        header_mut.content_length(),
-        Some(canonical_payload.len().to_string().as_str())
+        fwd.header_mutation.authorization(),
+        Some("Bearer separator-jwt")
     );
-    assert!(
-        header_mut
-            .remove_headers
-            .contains(&"x_tatarus_subject".to_owned())
-    );
-    let mut closed = dispatched.not_sent();
-    assert!(closed.take_debt().is_some());
+    let (_reply, dispatched) = fwd.dispatch();
+    assert!(dispatched.not_sent().take_debt().is_some());
+
+    // Both filters in one call.
+    let mut ports = base_ports(true);
+    let mut intent = CountingIntent::answering(Ok(()));
+    let mut exchange = CountingExchange::ok("separator-jwt");
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path(
+        &call,
+        &names,
+        &valid_stream_settings(),
+        &sample_binding(),
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    ) else {
+        panic!("expected the request path to forward the call");
+    };
+    assert_spellings_stripped("combined runner", &fwd.header_mutation.remove_headers);
+    let (_reply, dispatched) = fwd.dispatch();
+    assert!(dispatched.not_sent().take_debt().is_some());
 }

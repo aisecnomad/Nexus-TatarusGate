@@ -4,20 +4,30 @@
 //! native agentgateway fork, guaranteeing identical decisions, reason codes,
 //! HTTP statuses, `Retry-After` headers and forwarded bytes across both data
 //! planes (`MODE-093`, `MODE-097`).
+//!
+//! Forwarded bytes are identical because the fork sends the Engine-authorised
+//! payload byte for byte, and on Envoy the only way to release an allowed call
+//! is [`EnvoyForward::dispatch`], which hands that same payload over as the
+//! [`EnvoyUpstreamRequest::body_replacement`] for the `ext_proc` reply. Stock
+//! Envoy forwards the client's original body unless `ext_proc` replaces it, so
+//! a transport adapter MUST send that replacement (see
+//! [`EnvoyUpstreamRequest`]); a header-only reply would forward fields the
+//! canonical rebuild drops, such as `_meta.tatarus` and `inputResponses`.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use tatarus_core::limits::delegation::HOPS_CEILING;
 use tatarus_core::{
-    OperationId, Outcome, Reason, Refusal, ResourceUri, Sha256Digest, Stage, TraceId,
+    OperationId, Outcome, Reason, Refusal, ResourceUri, RouteId, Sha256Digest, Stage, TraceId,
 };
 use tatarus_pep::{
-    Admitted, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan, Paused, Port,
-    PortFailure, Ports, PresentedToken, Refused, ResponseReply, Ruling, Target, TokenFacts,
+    Admitted, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan, OrphanSink, Paused,
+    Port, PortFailure, Ports, PresentedToken, Refused, ResponseReply, Ruling, Target, TokenFacts,
 };
 
 use crate::config::{ConfigViolation, StreamSettings, audit_stream_settings};
-use crate::headers::{BodyMutation, ExchangedCredential, HeaderMutation};
+use crate::headers::{ExchangedCredential, HeaderMutation, InboundHeaderNames};
 
 /// Immediate HTTP refusal response returned by `ext_authz` or `ext_proc` to
 /// Envoy (`MODE-075`, `MODE-076`, `MODE-080`).
@@ -60,18 +70,43 @@ impl EnvoyImmediateResponse {
 }
 
 /// Cryptographic RFC 8693 binding parameters required for Gate 7 token exchange
-/// on unmodified Envoy (`MODE-086`, `CCA-011`).
+/// on unmodified Envoy (`MODE-086`).
+///
+/// The exchanged credential is checked against these values, so they must
+/// come from configuration the adapter trusts, never from the request.
+///
+/// The audience must be the one the Registry binds the backend of the call's
+/// route to, never one read from `:authority`, `Host` or a path segment.
+/// [`process_ext_proc_request`] asks the [`RouteAudiencePort`] for the
+/// audience of [`Call::route`] and refuses a binding that names any other
+/// audience, or a route with none, before the dispatch intent is recorded or
+/// the Token Service is asked (`CCA-011`). The route is the only link this
+/// crate has between the call and a backend: the target the Engine resolves
+/// (`tatarus_pep::Target`) names a kind, classes and an effect but no
+/// audience, so the binding is not compared with the Engine's decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangeBinding {
-    /// Engine/Registry-verified target that this binding authorizes (`CCA-011`).
-    /// Must match the Engine's `forward.target()` before calling WAL or Token Service.
-    pub expected_target: Target,
-    /// Target backend canonical audience URI (`aud`).
+    /// Target backend canonical audience URI (`aud`), from the Registry
+    /// entry for the route's backend. It must equal
+    /// [`RouteAudiencePort::route_audience`] for the call's route.
     pub audience: ResourceUri,
     /// Sender-constrained key thumbprint (`cnf.x5t#S256` / `jkt`) of the
     /// forwarding Envoy egress identity.
     pub sender_cnf_thumbprint: Sha256Digest,
-    /// Remaining hop budget carried from the verified parent token.
+    /// Remaining hop budget carried from the verified parent token. A call
+    /// the Engine resolves to an agent spends a hop, so it is refused at
+    /// zero. A value above the platform ceiling ([`HOPS_CEILING`]) is refused
+    /// for every call (`CCA-011`).
+    ///
+    /// This value is the adapter's and is not compared with the token: the
+    /// verified facts this crate receives ([`TokenFacts`]) hold the tree
+    /// (`txn`), the subject and the session start, but no hop claim. The
+    /// check here therefore bounds only what the adapter says. The
+    /// platform's token exchange (`tatarus_token::exchange`) does not take
+    /// the budget from this field: it spends the hop from the verified parent
+    /// token's own `hops_left` and refuses an agent target when that is zero.
+    /// An overstated value here therefore cannot raise the budget of the
+    /// minted credential, and an understated one is refused here.
     pub hops_left: u8,
 }
 
@@ -104,11 +139,32 @@ pub struct TokenExchangeRequest<'a> {
 /// (`MODE-086`).
 ///
 /// Envoy itself has no RFC 8693 token-exchange client, so `ext_proc` invokes
-/// this port only after `Cleared::revocation` succeeds, stream settings pass
-/// [`audit_stream_settings`], and durable dispatch intent is written (`INV-03`).
+/// this port only after `Cleared::revocation` succeeds and stream settings
+/// pass [`audit_stream_settings`].
+///
+/// The implementation builds the credential with
+/// [`ExchangedCredential::bound`], which copies the token. The Token
+/// Service's reply, and every buffer the token passed through on the way,
+/// are the implementation's to wipe: hold them in wiping storage such as
+/// `zeroize::Zeroizing`.
 pub trait TokenExchangePort {
     /// Exchanges for a short-lived backend credential bound to `request`.
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential>;
+}
+
+/// The Registry's audience for the backend of each route (`CCA-011`).
+///
+/// The `Ports` object an `ext_proc` entry point is given must also answer
+/// this, so the audience in the [`ExchangeBinding`] is checked against the
+/// route the call arrived on ([`Call::route`]) before the dispatch intent is
+/// recorded or a credential is minted. Answer from the same Registry entry
+/// the route's backend is served from, never from the request.
+pub trait RouteAudiencePort {
+    /// The canonical audience URI (`aud`) of the backend the Registry binds
+    /// `route` to, or `None` if the route has no registered backend or the
+    /// Registry copy cannot be read. `None` refuses the call with
+    /// `Reason::PolicyError`.
+    fn route_audience(&mut self, route: &RouteId) -> Option<ResourceUri>;
 }
 
 /// Durable dispatch-intent parameters committed to the Receipt WAL after Gate 6
@@ -136,17 +192,6 @@ pub trait DispatchIntentPort {
     /// Writes the signed dispatch intent to a WAL quorum before any token is
     /// minted or credential is injected.
     fn record_intent(&mut self, request: &DispatchIntentRequest<'_>) -> Port<()>;
-}
-
-struct UnwiredIntentPort;
-
-impl DispatchIntentPort for UnwiredIntentPort {
-    fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
-        // CCA-047: INV-03 intent-before-exchange is mandatory; callers omitting
-        // a DispatchIntentPort fail closed with RecordUnavailable (503) before
-        // any Token Service mint or upstream dispatch occurs.
-        Err(PortFailure::Unavailable)
-    }
 }
 
 /// Unified Gate 7 refusal carrying the exact [`Refusal`] used on BOTH the wire
@@ -211,31 +256,21 @@ pub enum ExtAuthzOutcome<'c> {
     },
 }
 
-/// Runs Envoy `ext_authz` (Gates 1–3) directly over [`tatarus_pep`] while
-/// dynamically stripping untrusted inbound prefixes and underscore-smuggled
-/// headers (`MODE-075`, `TG-AUD-002`, `NTG-SWARM-006`, `CCA-054`).
-pub fn check_ext_authz<'c, P, D, S>(
+/// Runs Envoy `ext_authz` (Gates 1–3) directly over [`tatarus_pep`]
+/// (`MODE-075`), stripping the untrusted inbound headers, prefixes and
+/// separator- or CGI-smuggled spellings `inbound_header_names` lists (see
+/// [`HeaderMutation::strip_untrusted_prefixes`]; `TG-AUD-002`,
+/// `NTG-SWARM-006`).
+///
+/// This is the only `ext_authz` entry point. It takes the inbound header
+/// names, so the stripping cannot be left out (`CCA-054`).
+pub fn check_ext_authz<'c, P, D>(
     call: &'c Call<'c>,
-    inbound_header_names: &[S],
+    inbound_header_names: &InboundHeaderNames,
     ports: &mut D,
 ) -> ExtAuthzOutcome<'c>
 where
     D: Ports<P>,
-    S: AsRef<str>,
-{
-    check_ext_authz_with_headers(call, inbound_header_names, ports)
-}
-
-/// Alias for [`check_ext_authz`] retained for explicitness (`TG-AUD-002`,
-/// `NTG-SWARM-006`, `CCA-054`).
-pub fn check_ext_authz_with_headers<'c, P, D, S>(
-    call: &'c Call<'c>,
-    inbound_header_names: &[S],
-    ports: &mut D,
-) -> ExtAuthzOutcome<'c>
-where
-    D: Ports<P>,
-    S: AsRef<str>,
 {
     let authed = match tatarus_pep::authenticate(call) {
         Ok(a) => a,
@@ -286,7 +321,7 @@ where
     match reserved.route_rules(rules) {
         Ok(admitted) => {
             let mut header_mutation = HeaderMutation::strip_untrusted();
-            header_mutation.strip_untrusted_prefixes(inbound_header_names);
+            header_mutation.strip_untrusted_prefixes(inbound_header_names.as_slice());
             ExtAuthzOutcome::Allow {
                 admitted,
                 header_mutation,
@@ -300,62 +335,177 @@ where
 }
 
 /// Cleared Envoy upstream dispatch carrying both the [`Forward`] proof token
-/// from `tatarus-pep` and the Gate 7 [`HeaderMutation`] containing the
-/// exchanged credential (`MODE-086`, `MODE-088`, `CC-SWARM-020`).
+/// from `tatarus-pep`, which holds the Engine-authorised payload, and the
+/// Gate 7 [`HeaderMutation`] containing the exchanged credential (`MODE-086`,
+/// `MODE-088`).
 ///
-/// The inner `Forward<P>` is sealed so Envoy adapters MUST call
-/// [`Self::into_ext_proc_mutations`] or [`Self::into_dispatch_mutations`] to
-/// obtain `(BodyMutation, HeaderMutation, Dispatched)`, guaranteeing that
-/// Envoy forwards the exact Engine-canonicalized body bytes via
-/// `CONTINUE_AND_REPLACE` with an updated `content-length` header (`CC-SWARM-020`).
+/// The payload can leave only through [`EnvoyForward::dispatch`], as the body
+/// that replaces the client's (`MODE-097`):
+///
+/// ```
+/// fn release(
+///     forward: tatarus_envoy::EnvoyForward<Vec<u8>>,
+/// ) -> (Vec<u8>, tatarus_envoy::HeaderMutation, tatarus_pep::Dispatched) {
+///     let (reply, dispatched) = forward.dispatch();
+///     let (body, headers) = reply.into_reply_parts();
+///     (body, headers, dispatched)
+/// }
+/// ```
+///
+/// An adapter cannot take the dispatch duty while leaving the body behind:
+///
+/// ```compile_fail
+/// fn header_only(
+///     forward: tatarus_envoy::EnvoyForward<Vec<u8>>,
+/// ) -> (Vec<u8>, tatarus_pep::Dispatched) {
+///     forward.forward.dispatch()
+/// }
+/// ```
 pub struct EnvoyForward<P> {
+    /// `tatarus-pep` forward handle (unforgeable outside `tatarus-pep`).
     forward: Forward<P>,
-    header_mutation: HeaderMutation,
+    /// Header mutations setting the Gate 7 exchanged `Authorization` header
+    /// and stripping untrusted headers.
+    pub header_mutation: HeaderMutation,
 }
 
 impl<P> EnvoyForward<P> {
-    /// Engine operation ID opened for this call.
+    /// The operation this call is recorded under.
     #[must_use]
-    pub fn operation(&self) -> &OperationId {
+    pub const fn operation(&self) -> &OperationId {
         self.forward.operation()
     }
 
-    /// Engine-resolved target classification for this call.
+    /// What the call is addressed to, as the Engine resolved it.
     #[must_use]
-    pub fn target(&self) -> &Target {
+    pub const fn target(&self) -> &Target {
         self.forward.target()
     }
 
-    /// Read-only view of the prepared [`HeaderMutation`] prior to body-length
-    /// finalization.
+    /// Names who is told if this call is dropped before it has ended
+    /// (see [`Forward::watched`]).
+    #[must_use = "a forward must be dispatched and then ended"]
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        Self {
+            forward: self.forward.watched(sink),
+            header_mutation: self.header_mutation,
+        }
+    }
+}
+
+impl<P: AsRef<[u8]>> EnvoyForward<P> {
+    /// Hands over the `ext_proc` reply that releases the call upstream: the
+    /// Engine-authorised payload as the body replacement, and the header
+    /// mutation with `content-length` set to the payload's length
+    /// (`MODE-086`, `MODE-097`; CC-SWARM-020).
+    ///
+    /// Like [`Forward::dispatch`], the [`Dispatched`] value must be ended by
+    /// exactly one of [`Dispatched::not_sent`] (the reply never reached
+    /// Envoy), [`Dispatched::no_answer`] and [`Dispatched::answered`]
+    /// (through [`process_ext_proc_response`]).
+    #[must_use = "the dispatched call must be ended"]
+    pub fn dispatch(self) -> (EnvoyUpstreamRequest<P>, Dispatched) {
+        let Self {
+            forward,
+            mut header_mutation,
+        } = self;
+        let (payload, dispatched) = forward.dispatch();
+        // Envoy keeps the client's `content-length` on a buffered body unless
+        // the reply sets one; it rejects a body replacement whose length does
+        // not match. Remove `transfer-encoding` alongside setting
+        // `content-length` so a chunked inbound request cannot reach upstream
+        // with both framing headers (RFC 9112 §6.3). The name and a decimal
+        // length are always accepted.
+        if !header_mutation
+            .remove_headers
+            .iter()
+            .any(|h| h == "transfer-encoding")
+        {
+            header_mutation
+                .remove_headers
+                .push("transfer-encoding".to_owned());
+        }
+        let _ = header_mutation.set_header("content-length", &payload.as_ref().len().to_string());
+        (
+            EnvoyUpstreamRequest {
+                body_replacement: payload,
+                header_mutation,
+            },
+            dispatched,
+        )
+    }
+}
+
+/// The `ext_proc` reply that releases an allowed call upstream on stock Envoy
+/// (`MODE-076`, `MODE-086`, `MODE-097`).
+///
+/// Stock Envoy forwards the client's original request body unless the
+/// processing server replaces it. The transport adapter MUST therefore answer
+/// Envoy's request-body message with BOTH parts of this value:
+///
+/// - **Buffered body** (`request_body_mode: BUFFERED`): a `BodyResponse` whose
+///   `CommonResponse` carries `header_mutation` and
+///   `body_mutation.body = body_replacement` (status `CONTINUE`, or
+///   `CONTINUE_AND_REPLACE` semantics). `header_mutation` already sets
+///   `content-length` to the replacement's length, which Envoy requires when
+///   it forwards a mutated buffered body.
+/// - **Full-duplex streamed body, held until checked**: stream
+///   `body_replacement` back as the `StreamedBodyResponse` chunks, ending
+///   with `end_of_stream`, in place of the client's chunks. Envoy removes
+///   `content-length` in this mode.
+///
+/// A reply that carries only the header mutation lets Envoy forward the
+/// client's own body, including fields the canonical rebuild drops, so the
+/// two data planes would send different bytes. The fields are private so an
+/// adapter cannot move `header_mutation` out without also receiving
+/// `body_replacement` via [`EnvoyUpstreamRequest::into_reply_parts`]:
+///
+/// ```compile_fail,E0616
+/// fn drop_body(reply: tatarus_envoy::EnvoyUpstreamRequest<Vec<u8>>) -> tatarus_envoy::HeaderMutation {
+///     reply.header_mutation
+/// }
+/// ```
+///
+/// `Debug` redacts `body_replacement`.
+#[must_use = "both body_replacement and header_mutation must be applied to the ext_proc reply"]
+pub struct EnvoyUpstreamRequest<P> {
+    /// The Engine-authorised payload (for MCP, the canonical rebuild) that
+    /// replaces the client's request body.
+    body_replacement: P,
+    /// Header mutations: untrusted-header removals, the Gate 7
+    /// `authorization` credential, `x-tatarus-operation-id`, `transfer-encoding`
+    /// removal, and the replacement's `content-length`.
+    header_mutation: HeaderMutation,
+}
+
+impl<P> EnvoyUpstreamRequest<P> {
+    /// Consumes the reply into `(body_replacement, header_mutation)` together so
+    /// the transport adapter receives both parts of the Envoy `ext_proc` answer
+    /// in a single step.
+    #[must_use]
+    pub fn into_reply_parts(self) -> (P, HeaderMutation) {
+        (self.body_replacement, self.header_mutation)
+    }
+
+    /// Borrow the Engine-authorised body replacement payload.
+    #[must_use]
+    pub const fn body_replacement(&self) -> &P {
+        &self.body_replacement
+    }
+
+    /// Borrow the upstream header mutations paired with [`Self::body_replacement`].
     #[must_use]
     pub const fn header_mutation(&self) -> &HeaderMutation {
         &self.header_mutation
     }
-
-    /// Consumes this cleared dispatch, encodes the Engine-authorized payload
-    /// into a `CONTINUE_AND_REPLACE` [`BodyMutation`], updates `content-length`
-    /// (and strips `transfer-encoding`) in [`HeaderMutation`], and transitions
-    /// to [`Dispatched`] (`CC-SWARM-020`).
-    pub fn into_dispatch_mutations(
-        mut self,
-        encode: impl FnOnce(P) -> Vec<u8>,
-    ) -> (BodyMutation, HeaderMutation, Dispatched) {
-        let (payload, dispatched) = self.forward.dispatch();
-        let body_mutation = BodyMutation::replace(encode(payload));
-        self.header_mutation
-            .set_content_length(body_mutation.content_length());
-        (body_mutation, self.header_mutation, dispatched)
-    }
 }
 
-impl EnvoyForward<Vec<u8>> {
-    /// Consumes this cleared dispatch, returning the ready-to-send canonical
-    /// [`BodyMutation`] (`CONTINUE_AND_REPLACE`), the [`HeaderMutation`] with
-    /// updated `content-length` and Gate 7 `Authorization`, and the
-    /// [`Dispatched`] handle for Gate 8 (`CC-SWARM-020`).
-    pub fn into_ext_proc_mutations(self) -> (BodyMutation, HeaderMutation, Dispatched) {
-        self.into_dispatch_mutations(|bytes| bytes)
+impl<P> fmt::Debug for EnvoyUpstreamRequest<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvoyUpstreamRequest")
+            .field("body_replacement", &"<redacted>")
+            .field("header_mutation", &self.header_mutation)
+            .finish()
     }
 }
 
@@ -372,10 +522,10 @@ impl<P> fmt::Debug for EnvoyForward<P> {
 /// `MODE-084`, `MODE-086..088`).
 #[derive(Debug)]
 pub enum ExtProcRequestOutcome<P> {
-    /// Every gate and stream check passed; call
-    /// [`EnvoyForward::into_ext_proc_mutations`] (or
-    /// [`EnvoyForward::into_dispatch_mutations`]) to emit BOTH the canonical
-    /// `BodyMutation` (`CONTINUE_AND_REPLACE`) and `HeaderMutation` to Envoy.
+    /// Every gate and stream check passed. Release the call with
+    /// [`EnvoyForward::dispatch`] and answer Envoy with the
+    /// [`EnvoyUpstreamRequest`] it returns: the authorised body replacement
+    /// plus `header_mutation`.
     Forward(EnvoyForward<P>),
     /// Held for human approval (`Paused` carries the ticket and debt).
     Pause {
@@ -392,10 +542,11 @@ pub enum ExtProcRequestOutcome<P> {
         /// Underlying `tatarus-pep` refusal holding reservation/operation debt.
         refused: Refused,
     },
-    /// Refused at Gate 7 token exchange (WAL outage, Token Service outage,
-    /// timeout, malformed reply, hop budget exhaustion, or mismatched
-    /// `(target, aud, txn, cnf)` binding): `response` and
-    /// `exchange_refusal.refusal()` carry the exact same refusal reason,
+    /// Refused at Gate 7 token exchange (a binding audience the Registry does
+    /// not give the call's route, a hop budget the call cannot spend, a
+    /// dispatch intent that could not be recorded, Token Service outage,
+    /// timeout, malformed reply, or mismatched `(aud, txn, cnf)` binding): `response`
+    /// and `exchange_refusal.refusal()` carry the exact same refusal reason,
     /// ZERO credentials are injected, and the operation is closed `NotSent`.
     TokenExchangeFailed {
         /// Immediate HTTP response to Envoy (`503` or `403`).
@@ -439,84 +590,52 @@ fn close_exchange_failure<P>(
     }
 }
 
-/// Fail-closed wrapper invoked when no [`DispatchIntentPort`] is wired
-/// (`CCA-047`, `INV-03`): always refuses with `503 RecordUnavailable` before
-/// calling `TokenExchangePort`. Use [`process_ext_proc_request_with_intent`]
-/// or [`process_ext_proc_request_with_headers`] with a durable Receipt WAL port.
-#[allow(clippy::too_many_arguments)]
-pub fn process_ext_proc_request<P, D, T, S>(
-    call: &Call<'_>,
-    admitted: Admitted<'_>,
-    inbound_header_names: &[S],
-    stream_settings: &StreamSettings,
-    binding: &ExchangeBinding,
-    ports: &mut D,
-    token_exchange: &mut T,
-) -> ExtProcRequestOutcome<P>
-where
-    D: Ports<P>,
-    T: TokenExchangePort,
-    S: AsRef<str>,
-{
-    let mut unwired = UnwiredIntentPort;
-    process_ext_proc_request_with_headers(
-        call,
-        admitted,
-        inbound_header_names,
-        stream_settings,
-        binding,
-        ports,
-        &mut unwired,
-        token_exchange,
-    )
+/// The refusal for a binding whose audience is not the one the Registry gives
+/// the call's route, or for a route with no registered audience (`CCA-011`).
+fn audience_refusal(registered: Option<&ResourceUri>, bound: &ResourceUri) -> Option<Reason> {
+    if registered == Some(bound) {
+        None
+    } else {
+        Some(Reason::PolicyError)
+    }
 }
 
-/// Runs Envoy `ext_proc` request processing with mandatory inbound header
-/// stripping and durable Receipt WAL intent persistence strictly BEFORE Gate 7
-/// token exchange (`INV-03`, `TG-AUD-070`, `CCA-054`).
-#[allow(clippy::too_many_arguments)]
-pub fn process_ext_proc_request_with_intent<P, D, I, T, S>(
-    call: &Call<'_>,
-    admitted: Admitted<'_>,
-    inbound_header_names: &[S],
-    stream_settings: &StreamSettings,
-    binding: &ExchangeBinding,
-    ports: &mut D,
-    dispatch_intent: &mut I,
-    token_exchange: &mut T,
-) -> ExtProcRequestOutcome<P>
-where
-    D: Ports<P>,
-    I: DispatchIntentPort,
-    T: TokenExchangePort,
-    S: AsRef<str>,
-{
-    process_ext_proc_request_with_headers(
-        call,
-        admitted,
-        inbound_header_names,
-        stream_settings,
-        binding,
-        ports,
-        dispatch_intent,
-        token_exchange,
-    )
+/// The refusal for a hop budget the Engine-resolved `target` cannot spend
+/// (`CCA-011`): a delegation to an agent with no hop left, or a budget above
+/// the platform ceiling.
+fn hop_budget_refusal(target: &Target, hops_left: u8) -> Option<Reason> {
+    if hops_left > HOPS_CEILING {
+        Some(Reason::PolicyError)
+    } else if target.is_new_delegation() && hops_left == 0 {
+        Some(Reason::HopBudgetExhausted)
+    } else {
+        None
+    }
 }
 
-/// Runs Envoy `ext_proc` request processing with inbound untrusted prefix /
-/// underscore header stripping AND durable Receipt WAL intent persistence
-/// strictly BEFORE Gate 7 token exchange (`TG-AUD-002`, `NTG-SWARM-006`,
-/// `INV-03`, `TG-AUD-070`, `CCA-011`, `CCA-054`).
+/// Runs Envoy `ext_proc` request processing: the per-stream self-audit,
+/// Gates 4–6, the durable dispatch intent and the Gate 7 token exchange
+/// (`MODE-076`, `MODE-084`, `MODE-086..088`, `INV-03`, `TG-AUD-070`,
+/// `TG-AUD-002`, `NTG-SWARM-006`).
+///
+/// This is the only `ext_proc` request entry point. It takes the dispatch
+/// intent port and the inbound header names, so neither the intent nor the
+/// header stripping can be left out (`CCA-047`, `CCA-054`).
 ///
 /// * If [`audit_stream_settings`] finds ANY violation, returns
 ///   [`ExtProcRequestOutcome::MisconfiguredStream`] immediately: neither the
 ///   Engine, the Receipt WAL, nor the Token Service is invoked, ZERO
 ///   credentials are injected, and the Gate 3 reservation is released cleanly.
 /// * Otherwise drives `Admitted::engine` -> `Cleared::revocation` ->
-///   `(expected_target, hops_left)` cross-check -> `DispatchIntentPort::record_intent`
-///   -> `TokenExchangePort::exchange`.
-/// * If `binding.expected_target != forward.target()` or hop limits are
-///   violated, neither WAL nor Token Service is called (`CCA-011`).
+///   `DispatchIntentPort::record_intent` -> `TokenExchangePort::exchange`.
+/// * Before the intent is recorded, refuses with `Reason::PolicyError` a
+///   `binding.audience` that is not [`RouteAudiencePort::route_audience`]
+///   for `call.route`, or a route with no registered audience (`CCA-011`).
+/// * Before the intent is recorded, refuses a call the Engine resolved to an
+///   agent when `binding.hops_left` is zero (`Reason::HopBudgetExhausted`),
+///   and any call whose `binding.hops_left` is above the platform ceiling
+///   (`Reason::PolicyError`). Neither the Receipt WAL nor the Token Service
+///   is called, and `Forward` is closed `NotSent` (`CCA-011`).
 /// * If WAL intent persistence fails, `TokenExchangePort::exchange` is NEVER
 ///   called, ZERO credentials are injected, and `Forward` is closed `NotSent`
 ///   with `Reason::RecordUnavailable` (`503`) or `Reason::PolicyError` (`403`).
@@ -524,10 +643,10 @@ where
 ///   `(binding.audience, token.txn, binding.sender_cnf_thumbprint)` before
 ///   injecting `Authorization` and stripping all untrusted inbound prefixes.
 #[allow(clippy::too_many_arguments)]
-pub fn process_ext_proc_request_with_headers<P, D, I, T, S>(
+pub fn process_ext_proc_request<P, D, I, T>(
     call: &Call<'_>,
     admitted: Admitted<'_>,
-    inbound_header_names: &[S],
+    inbound_header_names: &InboundHeaderNames,
     stream_settings: &StreamSettings,
     binding: &ExchangeBinding,
     ports: &mut D,
@@ -535,10 +654,9 @@ pub fn process_ext_proc_request_with_headers<P, D, I, T, S>(
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
 where
-    D: Ports<P>,
+    D: Ports<P> + RouteAudiencePort,
     I: DispatchIntentPort,
     T: TokenExchangePort,
-    S: AsRef<str>,
 {
     // MODE-084: inspect stream settings before consulting Engine or injecting
     // any credential.
@@ -585,16 +703,18 @@ where
         }
     };
 
-    // CCA-011: cross-check the adapter-supplied ExchangeBinding target and
-    // hop budget against the Engine/Registry-verified `forward.target()`
-    // strictly BEFORE calling WAL or the Token Service.
-    if &binding.expected_target != forward.target()
-        || binding.hops_left > tatarus_core::limits::delegation::HOPS_CEILING
-    {
-        return close_exchange_failure(forward, Reason::PolicyError, call.trace_id.clone());
+    // CCA-011: the credential is minted only for the audience the Registry
+    // gives the route the call arrived on, never for one the adapter alone
+    // vouches for.
+    let registered = ports.route_audience(&call.route);
+    if let Some(reason) = audience_refusal(registered.as_ref(), &binding.audience) {
+        return close_exchange_failure(forward, reason, call.trace_id.clone());
     }
-    if forward.target().is_new_delegation() && binding.hops_left == 0 {
-        return close_exchange_failure(forward, Reason::HopBudgetExhausted, call.trace_id.clone());
+
+    // CCA-011: the hop budget is spent by what the Engine resolved the target
+    // to be, never by what the request said it was.
+    if let Some(reason) = hop_budget_refusal(forward.target(), binding.hops_left) {
+        return close_exchange_failure(forward, reason, call.trace_id.clone());
     }
 
     // INV-03 & TG-AUD-070: commit durable dispatch intent to the Receipt WAL
@@ -641,7 +761,7 @@ where
                 return close_exchange_failure(forward, Reason::PolicyError, call.trace_id.clone());
             }
             let mut header_mutation = HeaderMutation::strip_untrusted();
-            header_mutation.strip_untrusted_prefixes(inbound_header_names);
+            header_mutation.strip_untrusted_prefixes(inbound_header_names.as_slice());
             header_mutation.set_authorization(&cred);
             let _ =
                 header_mutation.set_header("x-tatarus-operation-id", forward.operation().as_ref());
@@ -692,42 +812,18 @@ pub fn process_ext_proc_response<R>(
     }
 }
 
-/// Fail-closed wrapper invoked when no [`DispatchIntentPort`] is wired
-/// (`CCA-047`, `INV-03`): always refuses with `503 RecordUnavailable` before
-/// calling `TokenExchangePort`. Use [`run_envoy_request_path_with_intent`] or
-/// [`run_envoy_request_path_with_headers`] with a durable Receipt WAL port.
-pub fn run_envoy_request_path<P, D, T, S>(
-    call: &Call<'_>,
-    inbound_header_names: &[S],
-    stream_settings: &StreamSettings,
-    binding: &ExchangeBinding,
-    ports: &mut D,
-    token_exchange: &mut T,
-) -> ExtProcRequestOutcome<P>
-where
-    D: Ports<P>,
-    T: TokenExchangePort,
-    S: AsRef<str>,
-{
-    let mut unwired = UnwiredIntentPort;
-    run_envoy_request_path_with_headers(
-        call,
-        inbound_header_names,
-        stream_settings,
-        binding,
-        ports,
-        &mut unwired,
-        token_exchange,
-    )
-}
-
 /// Full synchronous Envoy request-path runner (`ext_authz` + `ext_proc`, Gates
-/// 1–7) enforcing dynamic untrusted header/prefix stripping AND durable Receipt
-/// WAL intent persistence strictly BEFORE Gate 7 token exchange (`INV-03`,
-/// `TG-AUD-070`, `CCA-054`).
-pub fn run_envoy_request_path_with_intent<P, D, I, T, S>(
+/// 1–7) for cross-data-plane differential conformance replay (`MODE-093`,
+/// `MODE-097`). It strips untrusted headers and prefixes across both filters
+/// and records the durable dispatch intent before the Gate 7 token exchange
+/// (`TG-AUD-002`, `NTG-SWARM-006`, `INV-03`, `TG-AUD-070`).
+///
+/// This is the only full request-path entry point. It takes the dispatch
+/// intent port and the inbound header names (`CCA-047`, `CCA-054`), and
+/// `ports` must answer the route's audience (`CCA-011`).
+pub fn run_envoy_request_path<P, D, I, T>(
     call: &Call<'_>,
-    inbound_header_names: &[S],
+    inbound_header_names: &InboundHeaderNames,
     stream_settings: &StreamSettings,
     binding: &ExchangeBinding,
     ports: &mut D,
@@ -735,50 +831,19 @@ pub fn run_envoy_request_path_with_intent<P, D, I, T, S>(
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
 where
-    D: Ports<P>,
+    D: Ports<P> + RouteAudiencePort,
     I: DispatchIntentPort,
     T: TokenExchangePort,
-    S: AsRef<str>,
 {
-    run_envoy_request_path_with_headers(
-        call,
-        inbound_header_names,
-        stream_settings,
-        binding,
-        ports,
-        dispatch_intent,
-        token_exchange,
-    )
-}
-
-/// Full synchronous Envoy request-path runner (`ext_authz` + `ext_proc`, Gates
-/// 1–7) enforcing dynamic untrusted header/prefix stripping across both filters
-/// and durable Receipt WAL intent persistence prior to Gate 7 token exchange
-/// (`TG-AUD-002`, `NTG-SWARM-006`, `INV-03`, `TG-AUD-070`, `CCA-054`).
-pub fn run_envoy_request_path_with_headers<P, D, I, T, S>(
-    call: &Call<'_>,
-    inbound_header_names: &[S],
-    stream_settings: &StreamSettings,
-    binding: &ExchangeBinding,
-    ports: &mut D,
-    dispatch_intent: &mut I,
-    token_exchange: &mut T,
-) -> ExtProcRequestOutcome<P>
-where
-    D: Ports<P>,
-    I: DispatchIntentPort,
-    T: TokenExchangePort,
-    S: AsRef<str>,
-{
-    match check_ext_authz_with_headers(call, inbound_header_names, ports) {
+    match check_ext_authz(call, inbound_header_names, ports) {
         ExtAuthzOutcome::Deny { response, refused } => {
             ExtProcRequestOutcome::Deny { response, refused }
         }
         ExtAuthzOutcome::Allow {
             admitted,
-            header_mutation: authz_headers,
+            header_mutation: mut authz_headers,
         } => {
-            let mut outcome = process_ext_proc_request_with_headers(
+            let mut outcome = process_ext_proc_request(
                 call,
                 admitted,
                 inbound_header_names,
@@ -789,7 +854,7 @@ where
                 token_exchange,
             );
             if let ExtProcRequestOutcome::Forward(ref mut fwd) = outcome {
-                for removed in authz_headers.remove_headers {
+                for removed in std::mem::take(&mut authz_headers.remove_headers) {
                     if !removed.eq_ignore_ascii_case("authorization")
                         && removed != "x-tatarus-operation-id"
                         && !fwd.header_mutation.remove_headers.contains(&removed)

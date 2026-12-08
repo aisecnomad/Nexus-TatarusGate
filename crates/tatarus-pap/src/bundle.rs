@@ -3,11 +3,16 @@
 //! `MODE-153..159`, `MODE-170`).
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 
+use rustix::fs::{Mode, OFlags, open};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{Namespace, PersonId, RuleId, Sha256Digest, TrustDomain, UnixMillis};
+use tatarus_core::{Namespace, RuleId, Sha256Digest, TrustDomain, UnixMillis};
 use tatarus_crypto::Signer;
 use tatarus_crypto::dsse::Envelope;
 use tatarus_policy::{
@@ -37,9 +42,34 @@ pub const PLATFORM_VERSION_SCOPE: &str = "platform";
 pub const MIN_PLATFORM_SIGNERS: usize = 2;
 
 /// Minimum distinct human [`Role::PolicySigner`] signers required on a standalone team bundle.
-pub const MIN_TEAM_SIGNERS: usize = 1;
+///
+/// The same as [`MIN_PLATFORM_SIGNERS`]. The trust roots give a person
+/// [`Role::PolicySigner`] for the whole platform policy, not for one namespace,
+/// so nothing says which signers speak for a team. A team bundle therefore
+/// needs the authority the platform bundle needs, which can already carry any
+/// team's policy. One signer must not be able to sign for a team alone, or
+/// advance its anti-rollback watermark (`CC-SWARM-022`).
+pub const MIN_TEAM_SIGNERS: usize = MIN_PLATFORM_SIGNERS;
 
 const ENVELOPE_LIMITS: Limits = Limits::new(MAX_STATEMENT_BYTES, 64, 1_000_000);
+
+/// Added to the name of an [`EngineBundleLoader`]'s [`VersionGuard`] state file to
+/// name its floor record, which sits beside it (`CCA-039`).
+pub const FLOOR_RECORD_SUFFIX: &str = ".floor";
+
+/// The most bytes a floor record may have: the record is a verified bundle
+/// payload, which is at most [`MAX_STATEMENT_BYTES`].
+const MAX_FLOOR_RECORD_BYTES: usize = MAX_STATEMENT_BYTES;
+
+/// Returns the path of the floor record an [`EngineBundleLoader`] keeps beside the
+/// [`VersionGuard`] state file at `version_state` (`<file name>.floor`), or `None`
+/// when the path has no file name (`CCA-039`).
+#[must_use]
+pub fn engine_floor_record_path(version_state: &Path) -> Option<PathBuf> {
+    let mut name = version_state.file_name()?.to_owned();
+    name.push(FLOOR_RECORD_SUFFIX);
+    Some(version_state.with_file_name(name))
+}
 
 /// Returns the `VersionGuard` scope string for a standalone team bundle (`"team:<namespace>"`).
 #[must_use]
@@ -346,6 +376,9 @@ pub fn rollback_platform_bundle(
 ///   still verifies `current_envelope`'s DSSE signatures, trust domain, and version so
 ///   emergency rollback is never trapped by a broken active bundle!
 ///
+/// [`sign_rollback_platform_bundle`] does the same and also says whether the
+/// exceptions were computed.
+///
 /// # Errors
 /// Returns [`BundleSignError`] on signature, trust-domain, version, or proof failure.
 pub fn rollback_platform_bundle_with_inventory(
@@ -357,6 +390,51 @@ pub fn rollback_platform_bundle_with_inventory(
     signers: &[&dyn Signer],
     as_of: UnixMillis,
 ) -> Result<(Envelope, PolicyBundleDocument, Vec<StatementSigner>), BundleSignError> {
+    let signed = sign_rollback_platform_bundle(
+        last_good_envelope,
+        current_envelope,
+        new_version,
+        inventory,
+        roots,
+        signers,
+        as_of,
+    )?;
+    Ok((signed.envelope, signed.document, signed.signers))
+}
+
+/// A rollback bundle signed by [`sign_rollback_platform_bundle`] (`CCA-040`).
+#[derive(Debug)]
+pub struct SignedRollback {
+    /// The signed DSSE envelope.
+    pub envelope: Envelope,
+    /// The signed rollback document (`is_rollback = true`).
+    pub document: PolicyBundleDocument,
+    /// The distinct [`Role::PolicySigner`] principals who signed it.
+    pub signers: Vec<StatementSigner>,
+    /// Whether `floor_exceptions` were computed against the floor of the current
+    /// bundle. `false` when no current bundle was given, or when it is not a
+    /// platform bundle whose schema and floor load. The document's
+    /// `floor_exceptions` are then empty, and an Engine whose active floor is
+    /// stricter than the rolled-back floor refuses the bundle with
+    /// [`BundleLoadError::FloorMonotonicity`].
+    pub floor_exceptions_computed: bool,
+}
+
+/// [`rollback_platform_bundle_with_inventory`], reporting in
+/// [`SignedRollback::floor_exceptions_computed`] whether the co-signed
+/// `floor_exceptions` were computed against `current_envelope`'s floor (`CCA-040`).
+///
+/// # Errors
+/// Returns [`BundleSignError`] on signature, trust-domain, version, or proof failure.
+pub fn sign_rollback_platform_bundle(
+    last_good_envelope: &Envelope,
+    current_envelope: Option<&Envelope>,
+    new_version: Option<BundleVersion>,
+    inventory: &TeamInventory,
+    roots: &TrustRoots,
+    signers: &[&dyn Signer],
+    as_of: UnixMillis,
+) -> Result<SignedRollback, BundleSignError> {
     let (good_doc, _) = verify_policy_bundle_envelope(last_good_envelope, roots, as_of)?;
     let PolicyBundleKind::Platform {
         floor_cedar,
@@ -483,14 +561,19 @@ pub fn rollback_platform_bundle_with_inventory(
     let (envelope, verified) =
         sign_and_self_verify(&rollback_doc, roots, signers, MIN_PLATFORM_SIGNERS, as_of)?;
 
-    Ok((envelope, rollback_doc, verified.signers().to_vec()))
+    Ok(SignedRollback {
+        envelope,
+        document: rollback_doc,
+        signers: verified.signers().to_vec(),
+        floor_exceptions_computed: prev_floor_ref.is_some(),
+    })
 }
 
 /// Verifies a DSSE [`Envelope`] carrying a [`PolicyBundleDocument`] against `roots` (`POL-131`, `MODE-153`, `MODE-157`).
 ///
-/// Enforces `MIN_PLATFORM_SIGNERS` (`2`) when the payload is a `Platform` bundle and
-/// `MIN_TEAM_SIGNERS` (`1`) when it is a standalone `Team` bundle, plus exact canonical
-/// round-trip byte equality and the trust domain pinned by the roots.
+/// Enforces [`MIN_PLATFORM_SIGNERS`] when the payload is a `Platform` bundle and
+/// [`MIN_TEAM_SIGNERS`] when it is a standalone `Team` bundle, both two distinct people,
+/// plus exact canonical round-trip byte equality and the trust domain pinned by the roots.
 ///
 /// # Errors
 /// Returns [`BundleLoadError`] if signatures, signer thresholds, schema tag, version,
@@ -505,7 +588,7 @@ pub fn verify_policy_bundle_envelope(
         roots,
         payload_type::POLICY_BUNDLE,
         Role::PolicySigner,
-        MIN_TEAM_SIGNERS,
+        MIN_PLATFORM_SIGNERS.min(MIN_TEAM_SIGNERS),
         as_of,
     )?;
 
@@ -526,72 +609,19 @@ pub fn verify_policy_bundle_envelope(
         ));
     }
 
-    if matches!(doc.kind, PolicyBundleKind::Platform { .. })
-        && verified.signers().len() < MIN_PLATFORM_SIGNERS
-    {
+    let required = match doc.kind {
+        PolicyBundleKind::Platform { .. } => MIN_PLATFORM_SIGNERS,
+        PolicyBundleKind::Team { .. } => MIN_TEAM_SIGNERS,
+    };
+    if verified.signers().len() < required {
         return Err(BundleLoadError::Statement(
             StatementError::InsufficientSigners {
-                required: MIN_PLATFORM_SIGNERS,
+                required,
                 found: verified.signers().len(),
             },
         ));
     }
 
-    // CC-SWARM-022: Never accept a standalone Team bundle whose Cedar rules escape
-    // its own namespace (`POL-061` confinement) even if signed directly bypassing PAP.
-    if let PolicyBundleKind::Team {
-        ref namespace,
-        ref cedar,
-    } = doc.kind
-    {
-        let parsed_schema = PolicySchema::parse(&doc.policy_schema)?;
-        let empty_inventory = TeamInventory::default();
-        let _ = prove_team_bundle(
-            &doc.trust_domain,
-            namespace,
-            BundleVersion(doc.version),
-            &parsed_schema,
-            cedar,
-            &empty_inventory,
-        )?;
-    }
-
-    Ok((doc, verified))
-}
-
-/// Verifies a standalone [`PolicyBundleKind::Team`] envelope for a specific `expected_namespace`,
-/// enforcing Proof 1 confinement (`POL-061`) AND verifying that at least one verifying signer
-/// is explicitly authorized for `expected_namespace` (`CC-SWARM-022`).
-///
-/// # Errors
-/// Returns [`BundleLoadError::UnauthorizedTeamSigner`] if the bundle is not a standalone
-/// `Team` bundle for `expected_namespace` or none of its verified signers appear in
-/// `authorized_signers`, or any underlying [`BundleLoadError`].
-pub fn verify_team_bundle_envelope_for_namespace(
-    envelope: &Envelope,
-    roots: &TrustRoots,
-    expected_namespace: &Namespace,
-    authorized_signers: &BTreeSet<PersonId>,
-    as_of: UnixMillis,
-) -> Result<(PolicyBundleDocument, VerifiedStatement), BundleLoadError> {
-    let (doc, verified) = verify_policy_bundle_envelope(envelope, roots, as_of)?;
-    match &doc.kind {
-        PolicyBundleKind::Team { namespace, .. } if namespace == expected_namespace => {}
-        PolicyBundleKind::Team { .. } | PolicyBundleKind::Platform { .. } => {
-            return Err(BundleLoadError::UnauthorizedTeamSigner {
-                namespace: expected_namespace.clone(),
-            });
-        }
-    }
-    if !verified
-        .signers()
-        .iter()
-        .any(|signer| authorized_signers.contains(&signer.subject))
-    {
-        return Err(BundleLoadError::UnauthorizedTeamSigner {
-            namespace: expected_namespace.clone(),
-        });
-    }
     Ok((doc, verified))
 }
 
@@ -608,11 +638,12 @@ impl From<BundleLoadError> for BundleSignError {
             | BundleLoadError::TrustDomainMismatch { .. }
             | BundleLoadError::UnsupportedAnnotationSemantics { .. }
             | BundleLoadError::ExpectedPlatformBundle
-            | BundleLoadError::UnauthorizedTeamSigner { .. }
             | BundleLoadError::PolicyLoad { .. }
             | BundleLoadError::Store(_)
-            | BundleLoadError::PersistedFloorState(_)
-            | BundleLoadError::Rollback(_)) => Self::Canonical(other.to_string()),
+            | BundleLoadError::Rollback(_)
+            | BundleLoadError::FloorRecordCorrupt { .. }
+            | BundleLoadError::FloorRecordIo { .. }
+            | BundleLoadError::FloorRecordMismatch { .. }) => Self::Canonical(other.to_string()),
         }
     }
 }
@@ -654,12 +685,6 @@ pub enum BundleLoadError {
     /// Engine expected a `Platform` bundle and received a standalone `Team` bundle.
     #[error("engine loader expects a platform bundle")]
     ExpectedPlatformBundle,
-    /// `CC-SWARM-022`: Standalone team bundle signer is not authorized for `namespace` (or namespace mismatch).
-    #[error("no verified signer is authorized for team namespace `{namespace}`")]
-    UnauthorizedTeamSigner {
-        /// Target team namespace.
-        namespace: Namespace,
-    },
     /// Cedar schema failed [`PolicySchema::parse`].
     #[error("policy schema rejected: {0}")]
     Schema(#[from] SchemaError),
@@ -675,42 +700,59 @@ pub enum BundleLoadError {
     #[error("policy store assembly failed: {0}")]
     Store(#[from] StoreError),
     /// `POL-062` / `TG-AUD-054`: Candidate bundle silently weakened the active platform floor
-    /// without listing the loosened rule in two-signer `floor_exceptions` (or team confinement failed).
-    #[error("policy proof check failed: {0}")]
+    /// without listing the loosened rule in two-signer `floor_exceptions`.
+    ///
+    /// `floor_exceptions` name rules of the floor the publisher replaced, not of
+    /// this Engine's floor. The Engine ignores an exception that names no rule of
+    /// its own floor, which licenses nothing there. An Engine that missed an
+    /// intermediate bundle that dropped a rule gets this error too, and keeps its
+    /// active bundle. It must be given the bundles it missed, in order (`CCA-039`).
+    #[error(
+        "floor monotonicity check against the Engine's active floor failed: {0} (floor_exceptions name rules of the publisher's previous floor; an Engine that missed a bundle must load it first)"
+    )]
     FloorMonotonicity(#[from] ProofError),
-    /// `CCA-039`: Persisted active floor state file is missing, unreadable, or mismatched with [`VersionGuard`].
-    #[error("persisted active floor state error: {0}")]
-    PersistedFloorState(String),
     /// `POL-140` / `MODE-154`: [`VersionGuard`] rejected a rollback or conflicting digest.
     #[error("anti-rollback check failed: {0}")]
     Rollback(#[from] RollbackError),
-}
-
-const FLOOR_SNAPSHOT_SCHEMA: &str = "tatarusgate/active-floor-snapshot/v1";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PersistedFloorSnapshot {
-    schema: String,
-    version: u64,
-    payload_digest_hex: String,
-    policy_schema: String,
-    floor_cedar: String,
-}
-
-#[derive(Debug, Clone)]
-struct BaselineFloor {
-    version: BundleVersion,
-    floor_cedar: String,
-    policy_schema: PolicySchema,
+    /// `CCA-039`: The floor record beside the [`VersionGuard`] state is not the
+    /// canonical payload of a platform bundle. The loader does not guess: it refuses
+    /// to open, and a person decides.
+    #[error("the engine floor record is corrupt: {reason}")]
+    FloorRecordCorrupt {
+        /// What is wrong, as fixed text.
+        reason: &'static str,
+    },
+    /// `CCA-039`: The floor record could not be read or written. When the write
+    /// fails, the [`VersionGuard`] has already accepted the bundle; the bundle is not
+    /// activated, and only that bundle may load until the record is written.
+    #[error("the engine floor record could not be accessed ({what}): {source}")]
+    FloorRecordIo {
+        /// Which step failed, as fixed text.
+        what: &'static str,
+        /// The operating system's error.
+        #[source]
+        source: io::Error,
+    },
+    /// `CCA-039`: The floor record does not name the platform bundle the
+    /// [`VersionGuard`] accepted last: it is missing, older (a crash between the
+    /// accept and the record write), or from other state. A new bundle cannot be
+    /// checked against the active floor, so only the bundle the guard accepted last
+    /// may load; loading it writes the record again.
+    #[error(
+        "the engine floor record (version {recorded:?}) does not match the platform bundle the version guard accepted last (version {accepted:?}); load that exact bundle first, or, if the guard has none, have a person remove the stray floor record"
+    )]
+    FloorRecordMismatch {
+        /// Version the [`VersionGuard`] accepted last for the platform scope, if any.
+        accepted: Option<u64>,
+        /// Version named by the floor record, if there is one.
+        recorded: Option<u64>,
+    },
 }
 
 /// Snapshot of the verified policy bundle currently active in an [`EngineBundleLoader`].
 #[derive(Debug)]
 pub struct ActiveBundle {
     store: PolicyStore,
-    floor_cedar: String,
-    policy_schema: PolicySchema,
     version: BundleVersion,
     payload_digest: Sha256Digest,
     annotation_semantics: u32,
@@ -756,98 +798,174 @@ impl ActiveBundle {
     }
 }
 
+/// The floor an [`EngineBundleLoader`] keeps every later platform bundle to, and the
+/// bundle it came from (`CCA-039`).
+#[derive(Debug)]
+struct FloorAnchor {
+    version: u64,
+    payload_digest: Sha256Digest,
+    floor_cedar: String,
+    policy_schema: PolicySchema,
+}
+
+fn floor_io(what: &'static str) -> impl FnOnce(io::Error) -> BundleLoadError {
+    move |source| BundleLoadError::FloorRecordIo { what, source }
+}
+
+const fn floor_corrupt(reason: &'static str) -> BundleLoadError {
+    BundleLoadError::FloorRecordCorrupt { reason }
+}
+
+/// Reads the floor record at `path`. A record that is not there is `None`.
+/// Anything else that is not the canonical payload of a platform bundle is an
+/// error. The digest is computed here from the bytes read, never taken from the
+/// file, so a record names a bundle only by being that bundle's payload.
+fn read_floor_record(path: &Path) -> Result<Option<FloorAnchor>, BundleLoadError> {
+    // A link or a device at this path is somebody's decision to point the
+    // loader elsewhere. The path is opened without following a link and
+    // without waiting on a FIFO, and the opened file is what gets checked, so
+    // nothing can be swapped in between a check and the open.
+    let file = match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => File::from(descriptor),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(floor_corrupt("the path is not a regular file")),
+        Err(errno) => return Err(floor_io("floor record")(errno.into())),
+    };
+    if !file.metadata().map_err(floor_io("floor record"))?.is_file() {
+        return Err(floor_corrupt("the path is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    let read_limit = u64::try_from(MAX_FLOOR_RECORD_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(floor_io("floor record"))?;
+    if bytes.len() > MAX_FLOOR_RECORD_BYTES {
+        return Err(floor_corrupt("the file is too large"));
+    }
+    let doc: PolicyBundleDocument = parse_as(&bytes, &ENVELOPE_LIMITS)
+        .map_err(|_| floor_corrupt("the file is not a policy bundle payload"))?;
+    if canonical_bytes_of(&doc).ok().as_deref() != Some(bytes.as_slice()) {
+        return Err(floor_corrupt("the file is not canonical"));
+    }
+    if doc.schema != POLICY_BUNDLE_SCHEMA {
+        return Err(floor_corrupt("the bundle schema is unknown"));
+    }
+    if doc.version == 0 || doc.version > MAX_VERSION {
+        return Err(floor_corrupt("the version is impossible"));
+    }
+    let PolicyBundleKind::Platform { floor_cedar, .. } = doc.kind else {
+        return Err(floor_corrupt("the payload is not a platform bundle"));
+    };
+    let policy_schema = PolicySchema::parse(&doc.policy_schema)
+        .map_err(|_| floor_corrupt("the policy schema does not parse"))?;
+    Ok(Some(FloorAnchor {
+        version: doc.version,
+        payload_digest: tatarus_crypto::sha256(&bytes),
+        floor_cedar,
+        policy_schema,
+    }))
+}
+
 /// Stateful Engine policy bundle loader enforcing signature verification (`MODE-153`, `MODE-157`),
 /// `annotationSemantics` compatibility (`POL-052`), durable monotonic versions (`POL-140`,
-/// `MODE-154`), durable floor monotonicity across restarts (`CCA-039`), and last-good bundle
-/// retention (`MODE-155`).
+/// `MODE-154`), floor monotonicity across restarts (`TG-AUD-054`, `CCA-039`), and last-good
+/// bundle retention (`MODE-155`).
+///
+/// # The floor record
+///
+/// Beside its [`VersionGuard`] state file the loader keeps a floor record
+/// (`<state file>.floor`, [`engine_floor_record_path`]): the verified payload of the
+/// platform bundle it accepted last, byte for byte. [`Self::open`] reads it and hashes
+/// it, so the first bundle after a restart is checked against the floor that was active
+/// before it, like every other bundle. The record carries no version or digest of its
+/// own: it names a bundle only by being that bundle's payload, so a record edited in any
+/// way no longer matches the digest the guard recorded.
+///
+/// - The record is written after the [`VersionGuard`] accepts the bundle, as a temporary
+///   file that is flushed, renamed over the record, and followed by a flush of the
+///   directory, the way the guard writes its own state.
+/// - A bundle is checked against the record only when the record names the version and
+///   digest the guard accepted last for the platform scope. If it does not (no record,
+///   an older record after a crash between the accept and the write, or a record from
+///   other state), [`Self::apply_envelope`] refuses every bundle with
+///   [`BundleLoadError::FloorRecordMismatch`], except the exact bundle the guard accepted
+///   last: that bundle's floor is the floor that was active, and loading it writes the
+///   record again. The check is never skipped for a new bundle.
+/// - A fresh install, where the guard has accepted no platform bundle and there is no
+///   record, loads its first bundle without a floor check: there is no floor to keep.
+/// - A record that is not the canonical payload of a platform bundle stops
+///   [`Self::open`] ([`BundleLoadError::FloorRecordCorrupt`]). Neither file is signed:
+///   whoever can replace both the guard's state and the record can reset the Engine,
+///   but the record alone cannot change the floor.
+///
+/// # Bundles must arrive in order
+///
+/// `floor_exceptions` name rules of the floor the publisher replaced, and the loader
+/// checks them against its own floor. An Engine that missed an intermediate bundle
+/// refuses the next one with [`BundleLoadError::FloorMonotonicity`] and keeps its active
+/// bundle; it never accepts the skip silently. It must be given the bundles it missed,
+/// in order.
 #[derive(Debug)]
 pub struct EngineBundleLoader {
     trust_domain: TrustDomain,
     roots: TrustRoots,
     version_guard: VersionGuard,
-    floor_state_path: Option<PathBuf>,
-    persisted_baseline: Option<BaselineFloor>,
+    floor_record: PathBuf,
+    floor_temporary: PathBuf,
+    floor_directory: PathBuf,
+    floor_anchor: Option<FloorAnchor>,
     active: Option<ActiveBundle>,
     rejected_attempts: u64,
 }
 
 impl EngineBundleLoader {
-    /// Creates a new [`EngineBundleLoader`] with no active bundle yet loaded.
-    #[must_use]
-    pub const fn new(
+    /// Opens a loader over the [`VersionGuard`] state file at `version_state` and the
+    /// floor record beside it, with no active bundle yet loaded (`CCA-039`).
+    ///
+    /// The directory must exist. A missing state file is a first start, and a missing
+    /// floor record is read as no record: see the type's documentation for when the
+    /// loader then refuses a bundle.
+    ///
+    /// # Errors
+    /// Returns [`BundleLoadError::Rollback`] when the [`VersionGuard`] cannot be opened,
+    /// [`BundleLoadError::FloorRecordCorrupt`] when the floor record is not one this
+    /// loader wrote, and [`BundleLoadError::FloorRecordIo`] when it cannot be read.
+    pub fn open(
         trust_domain: TrustDomain,
         roots: TrustRoots,
-        version_guard: VersionGuard,
-    ) -> Self {
-        Self {
+        version_state: &Path,
+    ) -> Result<Self, BundleLoadError> {
+        let version_guard = VersionGuard::open(version_state)?;
+        let floor_record = engine_floor_record_path(version_state)
+            .ok_or(BundleLoadError::Rollback(RollbackError::InvalidPath))?;
+        let mut temporary_name = floor_record
+            .file_name()
+            .ok_or(BundleLoadError::Rollback(RollbackError::InvalidPath))?
+            .to_owned();
+        temporary_name.push(".tmp");
+        let floor_temporary = floor_record.with_file_name(temporary_name);
+        let floor_directory = match version_state.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+            Some(_) | None => PathBuf::from("."),
+        };
+        let floor_anchor = read_floor_record(&floor_record)?;
+        Ok(Self {
             trust_domain,
             roots,
             version_guard,
-            floor_state_path: None,
-            persisted_baseline: None,
+            floor_record,
+            floor_temporary,
+            floor_directory,
+            floor_anchor,
             active: None,
             rejected_attempts: 0,
-        }
-    }
-
-    /// Attaches a durable floor-snapshot file paired with [`VersionGuard`] so the Engine
-    /// reloads its previous active floor across process restarts and enforces floor
-    /// monotonicity on the very first post-restart bundle load (`CCA-039`).
-    ///
-    /// Fails closed if [`VersionGuard`] already records an accepted platform bundle version
-    /// while the floor snapshot file is absent or mismatches the guard's `(version, digest)`.
-    ///
-    /// # Errors
-    /// Returns [`BundleLoadError::PersistedFloorState`], [`BundleLoadError::Rollback`],
-    /// or [`BundleLoadError::Schema`].
-    pub fn with_floor_state_path(mut self, path: PathBuf) -> Result<Self, BundleLoadError> {
-        let guard_highest = self
-            .version_guard
-            .highest(POLICY_VERSION_KIND, PLATFORM_VERSION_SCOPE)?;
-        if path.exists() {
-            let bytes = std::fs::read(&path).map_err(|e| {
-                BundleLoadError::PersistedFloorState(format!(
-                    "failed to read persisted floor snapshot: {e}"
-                ))
-            })?;
-            if bytes.len() > MAX_STATEMENT_BYTES {
-                return Err(BundleLoadError::PersistedFloorState(
-                    "persisted floor snapshot exceeds maximum statement size".to_owned(),
-                ));
-            }
-            let snap: PersistedFloorSnapshot = parse_as(&bytes, &ENVELOPE_LIMITS)
-                .map_err(|e| BundleLoadError::PersistedFloorState(e.to_string()))?;
-            if snap.schema != FLOOR_SNAPSHOT_SCHEMA {
-                return Err(BundleLoadError::PersistedFloorState(
-                    "unknown persisted floor snapshot schema".to_owned(),
-                ));
-            }
-            let Some((guard_ver, guard_digest)) = guard_highest else {
-                return Err(BundleLoadError::PersistedFloorState(
-                    "persisted floor snapshot exists without matching VersionGuard state"
-                        .to_owned(),
-                ));
-            };
-            if snap.version != guard_ver || snap.payload_digest_hex != guard_digest.to_hex() {
-                return Err(BundleLoadError::PersistedFloorState(
-                    "persisted floor snapshot does not match VersionGuard highest version/digest"
-                        .to_owned(),
-                ));
-            }
-            let parsed_schema = PolicySchema::parse(&snap.policy_schema)?;
-            self.persisted_baseline = Some(BaselineFloor {
-                version: BundleVersion(snap.version),
-                floor_cedar: snap.floor_cedar,
-                policy_schema: parsed_schema,
-            });
-        } else if guard_highest.is_some() {
-            return Err(BundleLoadError::PersistedFloorState(
-                "VersionGuard records an active platform bundle but persisted floor snapshot is missing"
-                    .to_owned(),
-            ));
-        }
-        self.floor_state_path = Some(path);
-        Ok(self)
+        })
     }
 
     /// Currently active verified bundle, if one has been loaded (`MODE-155`).
@@ -872,25 +990,6 @@ impl EngineBundleLoader {
     #[must_use]
     pub const fn rejected_attempts(&self) -> u64 {
         self.rejected_attempts
-    }
-
-    /// Applies an ordered chain of intermediate platform bundle envelopes so an Engine
-    /// catching up across skipped versions verifies every hop's `floor_exceptions`
-    /// cumulatively (`CCA-039`).
-    ///
-    /// # Errors
-    /// Returns [`BundleLoadError`] on the first envelope that fails verification; the
-    /// last good bundle applied prior to failure remains active.
-    pub fn apply_envelope_chain(
-        &mut self,
-        envelopes: &[&Envelope],
-        as_of: UnixMillis,
-    ) -> Result<Option<BundleVersion>, BundleLoadError> {
-        let mut last = None;
-        for env in envelopes {
-            last = Some(self.apply_envelope(env, as_of)?);
-        }
-        Ok(last)
     }
 
     /// Parses, verifies, loads, and activates a DSSE policy bundle from raw JSON bytes.
@@ -933,13 +1032,11 @@ impl EngineBundleLoader {
         as_of: UnixMillis,
     ) -> Result<BundleVersion, BundleLoadError> {
         match self.try_load_candidate(envelope, as_of) {
-            Ok(candidate) => {
+            Ok((candidate, written_anchor)) => {
                 let version = candidate.version;
-                self.persisted_baseline = Some(BaselineFloor {
-                    version,
-                    floor_cedar: candidate.floor_cedar.clone(),
-                    policy_schema: candidate.policy_schema.clone(),
-                });
+                if let Some(anchor) = written_anchor {
+                    self.floor_anchor = Some(anchor);
+                }
                 self.active = Some(candidate);
                 Ok(version)
             }
@@ -950,11 +1047,81 @@ impl EngineBundleLoader {
         }
     }
 
+    /// The floor a candidate of `version` with payload `digest` must keep, once the floor
+    /// record is known to name the platform bundle the [`VersionGuard`] accepted last
+    /// (`CCA-039`).
+    fn floor_baseline(
+        &self,
+        version: u64,
+        digest: &Sha256Digest,
+    ) -> Result<Option<&FloorAnchor>, BundleLoadError> {
+        let accepted = self
+            .version_guard
+            .highest(POLICY_VERSION_KIND, PLATFORM_VERSION_SCOPE)?;
+        match (accepted, &self.floor_anchor) {
+            // A fresh install: nothing accepted, so no floor to keep.
+            (None, None) => Ok(None),
+            (Some((accepted_version, accepted_digest)), Some(anchor))
+                if anchor.version == accepted_version
+                    && anchor.payload_digest == accepted_digest =>
+            {
+                Ok(Some(anchor))
+            }
+            // The record is missing or names another bundle. The bundle the guard
+            // accepted last carries the floor that was active; loading it again
+            // writes the record.
+            (Some((accepted_version, accepted_digest)), _)
+                if accepted_version == version && accepted_digest == *digest =>
+            {
+                Ok(None)
+            }
+            (accepted, anchor) => Err(BundleLoadError::FloorRecordMismatch {
+                accepted: accepted.map(|(accepted_version, _)| accepted_version),
+                recorded: anchor.as_ref().map(|anchor| anchor.version),
+            }),
+        }
+    }
+
+    /// Writes the verified `payload` of the bundle about to be accepted to the
+    /// temporary floor record, flushed to disk (`CCA-039`). It runs before the
+    /// guard accepts the bundle, so a failed write leaves the guard and the record
+    /// as they were. [`Self::commit_floor_record`] renames it over the record.
+    fn stage_floor_record(&self, payload: &[u8]) -> Result<(), BundleLoadError> {
+        // A leftover from an earlier crash is removed, and the new file is created
+        // exclusively, so a link planted at this name is not followed.
+        match fs::remove_file(&self.floor_temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(floor_io("temporary floor record")(error)),
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&self.floor_temporary)
+            .map_err(floor_io("temporary floor record"))?;
+        file.write_all(payload)
+            .map_err(floor_io("temporary floor record"))?;
+        file.sync_all().map_err(floor_io("temporary floor record"))
+    }
+
+    /// Renames the staged floor record over the record, once the guard has
+    /// accepted its bundle, and flushes the directory (`CCA-039`). A crash before
+    /// the rename leaves the old record, which then no longer names the bundle the
+    /// guard accepted last.
+    fn commit_floor_record(&self) -> Result<(), BundleLoadError> {
+        fs::rename(&self.floor_temporary, &self.floor_record)
+            .map_err(floor_io("floor record rename"))?;
+        File::open(&self.floor_directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(floor_io("floor record directory"))
+    }
+
     fn try_load_candidate(
         &self,
         envelope: &Envelope,
         as_of: UnixMillis,
-    ) -> Result<ActiveBundle, BundleLoadError> {
+    ) -> Result<(ActiveBundle, Option<FloorAnchor>), BundleLoadError> {
         let (doc, verified) = verify_policy_bundle_envelope(envelope, &self.roots, as_of)?;
 
         doc.check_trust_domain(&self.trust_domain)?;
@@ -974,6 +1141,7 @@ impl EngineBundleLoader {
         };
 
         let version = BundleVersion(doc.version);
+        let digest = verified.payload_digest();
         let schema = PolicySchema::parse(&doc.policy_schema)?;
         let floor = PlatformFloor::load(&BundleSource {
             annotation_semantics: doc.annotation_semantics,
@@ -986,29 +1154,32 @@ impl EngineBundleLoader {
             error,
         })?;
 
-        // TG-AUD-054 & CCA-039: Verify floor monotonicity on Engine hot-reload transitions
-        // AND across process restarts (via `persisted_baseline`) whenever transitioning to a
-        // higher platform bundle version, ensuring no higher-version bundle can silently drop
-        // or weaken an active floor rule without explicit two-signer `floor_exceptions`!
-        let baseline = self
-            .active
-            .as_ref()
-            .map(|a| (a.version, a.floor_cedar.as_str(), &a.policy_schema))
-            .or_else(|| {
-                self.persisted_baseline
-                    .as_ref()
-                    .map(|b| (b.version, b.floor_cedar.as_str(), &b.policy_schema))
-            });
-        if let Some((prev_version, prev_floor_cedar, prev_policy_schema)) = baseline
-            && version > prev_version
+        // TG-AUD-054 / CCA-039: Verify floor monotonicity whenever transitioning to a
+        // higher-version platform bundle, against the floor record that names the
+        // bundle the `VersionGuard` accepted last, so no higher-version bundle can
+        // silently drop or weaken an active floor rule without an explicit two-signer
+        // `floor_exceptions` declaration, including the first bundle after a restart.
+        if let Some(anchor) = self.floor_baseline(doc.version, &digest)?
+            && doc.version > anchor.version
         {
+            // An exception licenses dropping or weakening one rule of the floor the
+            // publisher replaced. If that rule is not in this Engine's floor, the
+            // exception refers to a bundle this Engine never loaded, such as a bad
+            // version that a rollback replaces, and licenses nothing here. Leaving it
+            // out only makes the check stricter, and lets an Engine that skipped the
+            // bad version load the rollback.
+            let held = crate::proofs::floor_rule_ids(&anchor.floor_cedar, &anchor.policy_schema)?;
+            let applicable: Vec<RuleId> = floor_exceptions
+                .into_iter()
+                .filter(|rule| held.contains(rule))
+                .collect();
             crate::proofs::prove_floor_monotonicity(
                 &self.trust_domain,
-                prev_floor_cedar,
-                prev_policy_schema,
+                &anchor.floor_cedar,
+                &anchor.policy_schema,
                 &floor_cedar,
                 &schema,
-                &floor_exceptions,
+                &applicable,
                 verified.signers().len(),
                 &[],
             )?;
@@ -1034,92 +1205,58 @@ impl EngineBundleLoader {
 
         let store = PolicyStore::new(self.trust_domain.clone(), floor, loaded_teams)?;
 
+        // CCA-039: The floor record follows the guard. Its new content is written
+        // and flushed first, so a write that fails leaves both as they were. A crash
+        // after the guard accepts and before the rename leaves a record that no
+        // longer names the accepted bundle, which `floor_baseline` refuses for every
+        // bundle but that one.
+        let record_current = self
+            .floor_anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.version == doc.version && anchor.payload_digest == digest);
+        if !record_current {
+            self.stage_floor_record(verified.payload())?;
+        }
+
         // Record in `VersionGuard` ONLY after the candidate `PolicyStore` has completely built,
         // so a broken candidate never advances the persisted version counter!
-        let digest = verified.payload_digest();
-        let _accepted = self.version_guard.accept(
+        if let Err(error) = self.version_guard.accept(
             POLICY_VERSION_KIND,
             PLATFORM_VERSION_SCOPE,
             doc.version,
             &digest,
-        )?;
-
-        if let Some(ref floor_path) = self.floor_state_path {
-            persist_floor_snapshot(
-                floor_path,
-                &PersistedFloorSnapshot {
-                    schema: FLOOR_SNAPSHOT_SCHEMA.to_owned(),
-                    version: doc.version,
-                    payload_digest_hex: digest.to_hex(),
-                    policy_schema: doc.policy_schema,
-                    floor_cedar: floor_cedar.clone(),
-                },
-            )?;
+        ) {
+            if !record_current {
+                // Best effort: the next write removes a leftover in any case.
+                let _ignored = fs::remove_file(&self.floor_temporary);
+            }
+            return Err(error.into());
         }
 
-        Ok(ActiveBundle {
-            store,
-            floor_cedar,
-            policy_schema: schema,
-            version,
-            payload_digest: digest,
-            annotation_semantics: doc.annotation_semantics,
-            is_rollback: doc.is_rollback,
-            signers: verified.signers().to_vec(),
-        })
-    }
-}
-
-fn persist_floor_snapshot(
-    path: &std::path::Path,
-    snapshot: &PersistedFloorSnapshot,
-) -> Result<(), BundleLoadError> {
-    let bytes = canonical_bytes_of(snapshot)
-        .map_err(|e| BundleLoadError::PersistedFloorState(e.to_string()))?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let nonce = u64::from_be_bytes(
-        tatarus_crypto::random::random_array::<8>()
-            .map_err(|e| BundleLoadError::PersistedFloorState(e.to_string()))?,
-    );
-    let tmp_path = parent.join(format!(
-        ".floor-snapshot-{}-{nonce:016x}.tmp",
-        std::process::id()
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?
+        let written_anchor = if record_current {
+            None
+        } else {
+            self.commit_floor_record()?;
+            Some(FloorAnchor {
+                version: doc.version,
+                payload_digest: digest,
+                floor_cedar,
+                policy_schema: schema,
+            })
         };
-        #[cfg(not(unix))]
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)?;
-        if let Ok(dir) = std::fs::File::open(parent) {
-            drop(dir.sync_all());
-        }
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        drop(std::fs::remove_file(&tmp_path));
-        return Err(BundleLoadError::PersistedFloorState(format!(
-            "failed to atomically persist active floor snapshot: {err}"
-        )));
+
+        Ok((
+            ActiveBundle {
+                store,
+                version,
+                payload_digest: digest,
+                annotation_semantics: doc.annotation_semantics,
+                is_rollback: doc.is_rollback,
+                signers: verified.signers().to_vec(),
+            },
+            written_anchor,
+        ))
     }
-    Ok(())
 }
 
 fn validate_version(version: u64) -> Result<(), BundleSignError> {

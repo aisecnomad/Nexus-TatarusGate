@@ -26,7 +26,7 @@ Install the enforcement point and Engine. The Helm chart deploys both in a singl
 ```bash
 # No Helm chart has been published yet. When one is, its repository URL will be
 # announced in this repository's releases. Do not add a chart repository from any other source.
-helm repo add tatarusgate "<chart-repository-url>"
+helm repo add tatarusgate <chart-repository-url>
 helm repo update
 
 # Install with a minimal values file
@@ -49,7 +49,7 @@ engine:
 
 keyManager:
   provider: aws-kms        # aws-kms | azure-keyvault | gcp-kms | pkcs11
-  keyArn: arn:aws:kms:us-east-1:123456789012:key/example
+  keyArn: arn:aws:kms:us-east-1:123456789:key/example
 
 revocation:
   replicas: 3              # across zones, on reserved capacity
@@ -140,23 +140,15 @@ unless { context.approved_rules.contains("demo::financial-needs-approval") };
 # permit refusal, annotation semantics, DSSE signatures, or VersionGuard state;
 # verify signed bundles with `tatarusctl policy verify`)
 cedar validate --schema tatarusgate-schema.cedarschema --policies team-policy.cedar
+tatarusctl policy verify bundle.json --schema bundle.schema.json --public-key key1.pub.pem
 
-# Implemented today: verify a signed DSSE policy bundle against pinned trust roots
-tatarusctl policy verify \
-  --trust-roots trust-roots.json \
-  --trust-roots-digest "sha256:<64-hex-digest>" \
-  --bundle bundle.json \
-  --version-state version-guard.json \
-  --read-only-version-state
-
-# Build and sign a bundle with a hardware-backed KMS/HSM key (never store raw PEM
-# signing keys on developer laptops or CI runners in production) [future]
+# Build and sign a bundle [future]
 tatarusctl policy build \
   --policies team-policy.cedar \
-  --signer-uri "awskms:///arn:aws:kms:us-east-1:123456789012:key/example" \
+  --sign-with key1.pem \
   --output bundle.tar.gz
 
-# Apply (requires a second hardware-backed signature for platform-floor changes) [future]
+# Apply (requires a second signature for platform-floor changes) [future]
 tatarusctl policy apply bundle.tar.gz --namespace my-team
 ```
 
@@ -169,29 +161,32 @@ Policy changes deploy through shadow evaluation first: the new bundle evaluates 
 An AgentBOM declares what an agent is — its tools, models, prompts, egress domains, and requested trust tier. It is a CycloneDX 1.7 JSON document inside a signed DSSE envelope.
 
 ```bash
-# Generate and sign an AgentBOM using short-lived OIDC/KMS CI signing credentials [future]
+# Generate an AgentBOM from your agent's manifest
 nexus-symbiote scan \
   --manifest agent-manifest.yaml \
-  --signer-uri "awskms:///arn:aws:kms:us-east-1:123456789012:key/ci-agentbom" \
+  --sign-with ci-key.pem \
   --output agentbom.json
 ```
 
 ### Register with the gateway **[future — `tatarusctl registry` CLI planned; library implemented in `tatarus-registry`]**
 
 ```bash
-# Submit the AgentBOM for review [future]
+# Submit the AgentBOM for review
 tatarusctl registry submit agentbom.json --namespace my-team
 
 # A security reviewer grants trust tier, autonomy level, and action classes
-# (requires two hardware-token/KMS reviewers for high-impact grants) [future]
+# (requires two reviewers for high-impact grants). Action classes are
+# code_execution, financial_transaction, production_filesystem,
+# production_database, external_sink and internal_record; read-only, additive
+# and destructive are a tool's effect, not classes.
 tatarusctl registry approve assistant-v1 \
   --trust-tier 1 \
   --autonomy-level L3 \
-  --action-classes read_only,additive_write \
-  --signer-uri "pkcs11:token=security-reviewer-1"
+  --action-classes internal_record \
+  --sign-with reviewer1.pem
 ```
 
-The controller verifies the AgentBOM signature, checks that the image digest matches the SPIRE registration (`k8s:container-image:<repo>@sha256:<hex>`), and pins every tool definition by its `rfc8785-jcs-v2` hash.
+The controller verifies the AgentBOM signature, checks that the image digest matches the SPIRE registration, and pins every tool definition by its `rfc8785-jcs-v2` hash.
 
 ## Step 5: Route Traffic Through TatarusGate **[future]**
 
@@ -217,6 +212,8 @@ spec:
           port: 443
 ---
 # The API group is not decided. This placeholder does not claim a project domain.
+# RoutePolicy and its field names are proposed: the specification defines what
+# a route may set, not this resource.
 apiVersion: tatarus.example/v1alpha1
 kind: RoutePolicy
 metadata:
@@ -227,13 +224,15 @@ spec:
     name: assistant-to-model
   inspection:
     routerMode: deep_on_risk
-    fastPathOnMiss: fail_closed
   delegation:
     maxHops: 2
-    stateIsolation: per_txn_pod
 ```
 
-> **Data zones are never set by a route default:** every input takes its zone from its authenticated source and signed Registry grant (`zone1` only by digest-matched pin; unattributed content and sources without a valid grant default to `zone3`).
+A route policy does not set data zones. The zone of each input comes from its source, never from the route, and a source with no valid grant in the Registry is Zone 3. See [Data Zones](architecture.md#data-zones).
+
+A route policy does not set state isolation either. Each agent and MCP server declares `stateIsolation` in its Registry entry, which two reviewers sign with the entry's grants, and an entry without it is treated as `shared_mutable`.
+
+A route policy cannot turn the fast path off. As specified, the fast path screens every inspected message, and on a model route such as this one a late or absent fast path gives 503 (specification, *When a dependency is down*). That handling is not built yet: `tatarus-inspection` implements the fast-path detectors and the deep path's outage handling, not the fast-path miss.
 
 ## Step 6: Verify **[future — use `tatarusctl receipt-verify` and `examples/local_drill.py` today]**
 
@@ -273,7 +272,7 @@ Deploy progressively. Each step waits for the one before it.
 
 A deployment that handles regulated data does not pass Step 1 before Release 2 (MNPI barriers and processing-domain matrix).
 
-## Key Configuration Reference **[future — illustrative Helm/CRD layout]**
+## Key Configuration Reference **[future]**
 
 | Field | Location | Description |
 |-------|----------|-------------|
@@ -281,11 +280,11 @@ A deployment that handles regulated data does not pass Step 1 before Release 2 (
 | `engine.policy.bundlePath` | `values.yaml` | Path to the signed Cedar policy bundle |
 | `keyManager.provider` | `values.yaml` | `aws-kms`, `azure-keyvault`, `gcp-kms`, `pkcs11` |
 | `auth.issuer` | `values.yaml` | OIDC issuer URL for user authentication |
-| `spec.inspection.routerMode` | `RoutePolicy` CRD | `deep_on_risk` (default), `deep_always`, or `fast_only` (`fast_only` is refused on routes carrying `code_execution` or `financial_transaction`) |
-| `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | `fail_closed` (default; mandatory on model, high-impact, egress, memory-write, tier-2/3, and MNPI routes) or `pass_tainted` (low-risk internal routes only; sets `untrusted_content` and `sensitive_data`) |
-| `spec.delegation.maxHops` | `RoutePolicy` CRD | Maximum delegation depth (platform ceiling: 3) |
-| `spec.delegation.stateIsolation` | `RoutePolicy` CRD | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` |
-| Data-zone grants | Signed Registry entry | Source-bound provenance (`zone1` earned by digest pin; unattributed or ungranted sources default to `zone3`; no route-level override) |
+| `spec.inspection.routerMode` (proposed) | `RoutePolicy` CRD | When the deep path runs, in the specification's three router modes as `tatarus_inspection::RouterMode` names them: `deep_on_risk` (the default), `deep_always`, or `fast_only`. A route that carries `code_execution` or `financial_transaction` cannot be set to `fast_only` |
+| `spec.inspection.deepPath` (proposed) | `RoutePolicy` CRD | `inline` for a route that is not high-impact, or `hold`, the default on a high-impact route |
+| `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | Unset or `pass_tainted`. When unset, a late or absent fast path gives 503. With `pass_tainted`, content on a tree not yet tainted passes uninspected and the tree takes the `untrusted_content` and `sensitive_data` flags. High-impact actions, external egress, model routes, memory writes, calls to a trust tier 2 or 3 destination and MNPI-governed routes get 503 whatever this field says |
+| `spec.delegation.maxHops` (proposed) | `RoutePolicy` CRD | Hop budget: how many agent callees a tree may pass through. The default is 2 and the ceiling is 3 |
+| `stateIsolation` | Registry entry | Not a route setting. Mandatory on every agent and MCP server entry and signed by two reviewers with the entry's grants: `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable`. An entry without it is treated as `shared_mutable` |
 
 ---
 

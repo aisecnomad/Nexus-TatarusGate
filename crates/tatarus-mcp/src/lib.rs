@@ -25,10 +25,13 @@
 //!
 //! # The path of a call
 //!
-//! 1. [`classify`] reads the body (strict JSON-RPC, one object, no batch),
-//!    decides the era, checks the method against that era's allowlist, reads
-//!    the parameters of the method, and checks the headers that mirror the
-//!    body: `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`.
+//! 1. [`classify_for_route`] first refuses an `Origin` header that is not on
+//!    the route's [`AllowedOrigins`] ([`classify`] does the same on a route
+//!    that lists none). It then reads the body (strict JSON-RPC, one object,
+//!    no batch), decides the era, checks the method against that era's
+//!    allowlist, reads the parameters of the method, and checks the headers
+//!    that mirror the body: `MCP-Protocol-Version`, `Mcp-Method` and
+//!    `Mcp-Name`.
 //! 2. For a `tools/call` in the modern era the caller looks up the tool's
 //!    pinned input schema, builds [`HeaderBindings`] from it, and calls
 //!    [`ToolsCall::verify_headers`]. Only the [`VerifiedToolsCall`] it
@@ -109,6 +112,7 @@ mod jsonrpc;
 pub mod limits;
 mod meta;
 mod method;
+mod origin;
 pub mod reply;
 mod request;
 mod response;
@@ -135,14 +139,14 @@ pub use header::{
 pub use jsonrpc::{RequestId, RequestIdError};
 pub use meta::{Cursor, Implementation, ImplementationError, ModernMeta, TraceContext};
 pub use method::Method;
+pub use origin::{AllowedOrigins, OriginListError};
 pub use reply::{
     ApprovalLink, ApprovalLinkError, HttpReply, Pause, UrlElicitationSupport, accepted_reply,
     discover_reply, outcome_unknown_reply, pause_reply, ping_reply, refusal_reply, result_reply,
 };
 pub use request::{
     CancelledNotification, Classified, Continuation, DiscoverRequest, InitializeRequest, Request,
-    ToolsCall, ToolsListRequest, VerifiedToolsCall, check_origin, classify,
-    classify_with_allowed_origins,
+    ToolsCall, ToolsListRequest, VerifiedToolsCall, classify, classify_for_route,
 };
 pub use response::{
     DroppedMessages, JsonRpcResponse, ParsedResponse, ResponseError, ResponseLimits, RpcError,
