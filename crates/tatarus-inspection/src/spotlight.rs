@@ -814,7 +814,7 @@ mod tests {
 
         // Closers of wrong type after each opener.
         let mismatch = "«TG:payload>> <<TG:payload» ^TG:payload»";
-        let (clean3, _) = strip_marker_shapes(&mismatch);
+        let (clean3, _) = strip_marker_shapes(mismatch);
         assert!(!clean3.contains("TG:"));
     }
 
@@ -830,7 +830,7 @@ mod tests {
 
         // 31 stealth chars (just under the new limit of 32) between
         // cross-type openers must still be consumed.
-        let padding: String = std::iter::repeat(zwj).take(31).collect();
+        let padding: String = std::iter::repeat_n(zwj, 31).collect();
         let edge = format!("«TG:{padding}<<TG:body>>tail»");
         let (clean_edge, count_edge) = strip_marker_shapes(&edge);
         assert!(!clean_edge.contains("TG:"), "residual TG: in: {clean_edge}");
