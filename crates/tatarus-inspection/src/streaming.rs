@@ -58,6 +58,27 @@ const BUFFERED_SCAN_BATCH_BYTES: usize = 4_096;
 /// secret prefix (`eyJ...` or `-----BEGIN ...`) is in flight (`TG-AUD-028`).
 const MAX_DYNAMIC_SECRET_HOLDBACK_BYTES: usize = 16_384;
 
+/// Detector work a streamed response may spend before it has earned any, in
+/// bytes handed to the prose detectors (`CCA-003`). Every scan of a short
+/// response fits inside it, so a secret completed by a one-byte chunk is still
+/// caught by the push that completes it.
+pub const STREAM_SCAN_CREDIT_INITIAL_BYTES: usize = 1 << 20;
+
+/// Detector work each received byte earns, in bytes handed to the prose
+/// detectors (`CCA-003`). A scan window is the hold-back, the new bytes and up
+/// to 8 KiB (`SCAN_OVERLAP_BYTES`) of already released text, so a backend that frames
+/// its output as one-byte deltas would otherwise buy about eight kilobytes of
+/// scanning per byte; with the credit it buys at most this many, and the
+/// filter scans less often instead of releasing anything unscanned.
+pub const STREAM_SCAN_WORK_PER_INPUT_BYTE: usize = 64;
+
+/// Unscanned bytes at which a streamed response is scanned whatever its credit
+/// (`CCA-003`), so a very large chunk is never held unscanned until `finish`.
+pub const STREAM_SCAN_BATCH_BYTES: usize = 4_096;
+
+const _: () = assert!(STREAM_SCAN_WORK_PER_INPUT_BYTE > 1);
+const _: () = assert!(STREAM_SCAN_BATCH_BYTES <= STREAM_SCAN_CREDIT_INITIAL_BYTES);
+
 /// Kind of finding detected inside a stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -201,6 +222,16 @@ fn advance_html_state(mut state: HtmlTagState, text: &str, next_after: Option<u8
 }
 
 /// Stateful filter for streamed model prose (`INS-237..248`).
+///
+/// No byte leaves the filter before it has been scanned together with the
+/// hold-back window after it (`INS-238`). The work that scanning costs is
+/// bounded per byte received (`CCA-003`): a stream starts with
+/// [`STREAM_SCAN_CREDIT_INITIAL_BYTES`] of detector work and earns
+/// [`STREAM_SCAN_WORK_PER_INPUT_BYTE`] for every byte it delivers; a push scans
+/// when the credit covers the window, or once [`STREAM_SCAN_BATCH_BYTES`] wait
+/// unscanned, and otherwise releases nothing new. A backend that frames its
+/// output as tiny deltas therefore gets the same guarantee at a bounded cost,
+/// never a cheaper scan.
 #[derive(Debug)]
 pub struct StreamFilter {
     config: StreamFilterConfig,
@@ -209,6 +240,13 @@ pub struct StreamFilter {
     link_scanned_up_to: usize,
     emitted_tail: String,
     link_tail: String,
+    /// The hold-back the last scan established; bytes beyond it are released
+    /// only once a later scan has covered them.
+    hold_back_at_scan: usize,
+    /// Detector work the stream may still spend before it earns more.
+    scan_credit: usize,
+    /// Detector work the stream has spent so far, for telemetry and tests.
+    scan_work_bytes: u64,
     link_tail_base_html_state: HtmlTagState,
     pending_base_html_state: HtmlTagState,
     terminated: Option<StreamFindingKind>,
@@ -218,6 +256,7 @@ impl StreamFilter {
     /// Creates a new stream filter with `config`.
     #[must_use]
     pub fn new(config: StreamFilterConfig) -> Self {
+        let hold_back_at_scan = config.hold_back_bytes;
         Self {
             config,
             pending: String::new(),
@@ -225,10 +264,22 @@ impl StreamFilter {
             link_scanned_up_to: 0,
             emitted_tail: String::new(),
             link_tail: String::new(),
+            hold_back_at_scan,
+            scan_credit: STREAM_SCAN_CREDIT_INITIAL_BYTES,
+            scan_work_bytes: 0,
             link_tail_base_html_state: HtmlTagState::default(),
             pending_base_html_state: HtmlTagState::default(),
             terminated: None,
         }
+    }
+
+    /// Bytes this stream has handed to the prose detectors so far (`CCA-003`).
+    /// Bounded by [`STREAM_SCAN_CREDIT_INITIAL_BYTES`] plus
+    /// [`STREAM_SCAN_WORK_PER_INPUT_BYTE`] per byte received, the batch
+    /// backstop and the final scan in [`Self::finish`].
+    #[must_use]
+    pub const fn scan_work_bytes(&self) -> u64 {
+        self.scan_work_bytes
     }
 
     /// Feeds the next streamed prose chunk into the filter.
@@ -244,62 +295,42 @@ impl StreamFilter {
         }
 
         self.pending.push_str(chunk);
+        self.scan_credit = self
+            .scan_credit
+            .saturating_add(chunk.len().saturating_mul(STREAM_SCAN_WORK_PER_INPUT_BYTE))
+            .min(STREAM_SCAN_CREDIT_INITIAL_BYTES);
 
         if !self.config.streaming_enabled {
             // In buffered mode no byte is emitted until `finish()`. Run incremental
             // link and DLP sweeps in amortized `BUFFERED_SCAN_BATCH_BYTES` batches
             // so 4 MiB of 4-byte chunks finishes in strict O(N) time (`TG-AUD-030`).
             let unscanned = self.pending.len().saturating_sub(self.scanned_up_to);
-            if unscanned >= BUFFERED_SCAN_BATCH_BYTES {
-                if self.config.link_tracking {
-                    let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
-                    if let Some(finding) = check_link_chunk(
-                        &mut self.link_tail,
-                        &mut self.link_tail_base_html_state,
-                        link_slice,
-                        &self.config.allowed_link_hosts,
-                    ) {
-                        self.pending.clear();
-                        self.terminated = Some(finding.clone());
-                        return self.terminal_action(finding);
-                    }
-                    self.link_scanned_up_to = self.pending.len();
-                }
-                if let Some(finding) = self.scan_incremental_pending() {
-                    self.pending.clear();
-                    self.terminated = Some(finding.clone());
-                    return self.terminal_action(finding);
-                }
+            if unscanned >= BUFFERED_SCAN_BATCH_BYTES
+                && let Some(finding) = self.scan_pending()
+            {
+                self.pending.clear();
+                self.terminated = Some(finding.clone());
+                return self.terminal_action(finding);
             }
             return StreamAction::Emit(String::new());
         }
 
-        if self.config.link_tracking
-            && let Some(finding) = check_link_chunk(
-                &mut self.link_tail,
-                &mut self.link_tail_base_html_state,
-                chunk,
-                &self.config.allowed_link_hosts,
-            )
-        {
-            self.pending.clear();
-            self.terminated = Some(finding.clone());
-            return self.terminal_action(finding);
+        // Scan when the stream's credit covers the window, or once enough waits
+        // unscanned; otherwise release nothing new (`CCA-003`). What a scan
+        // establishes, the hold-back included, stands until the next one.
+        if self.streaming_scan_is_due() {
+            if let Some(finding) = self.scan_pending() {
+                self.pending.clear();
+                self.terminated = Some(finding.clone());
+                return self.terminal_action(finding);
+            }
+            self.hold_back_at_scan = self.effective_hold_back_bytes();
         }
 
-        if let Some(finding) = self.scan_incremental_pending() {
-            self.pending.clear();
-            self.terminated = Some(finding.clone());
-            return self.terminal_action(finding);
-        }
-
-        let effective_hold_back = self.effective_hold_back_bytes();
-        if self.pending.len() <= effective_hold_back {
-            return StreamAction::Emit(String::new());
-        }
-
-        let desired_emit = self.pending.len().saturating_sub(effective_hold_back);
-        let split_at = floor_char_boundary_index(&self.pending, desired_emit);
+        // Only bytes a scan has covered together with the hold-back after them
+        // may leave (`INS-238`). Without a scan this push, nothing new may.
+        let releasable = self.scanned_up_to.saturating_sub(self.hold_back_at_scan);
+        let split_at = floor_char_boundary_index(&self.pending, releasable);
         if split_at == 0 {
             return StreamAction::Emit(String::new());
         }
@@ -311,6 +342,7 @@ impl StreamFilter {
             self.pending.as_bytes().first().copied(),
         );
         self.scanned_up_to = self.scanned_up_to.saturating_sub(split_at);
+        self.link_scanned_up_to = self.link_scanned_up_to.saturating_sub(split_at);
         self.emitted_tail.push_str(&emitted);
         trim_front_to_max(&mut self.emitted_tail, SCAN_OVERLAP_BYTES);
         StreamAction::Emit(emitted)
@@ -323,7 +355,7 @@ impl StreamFilter {
             return self.terminal_action(existing.clone());
         }
         if self.config.link_tracking {
-            if !self.config.streaming_enabled && self.link_scanned_up_to < self.pending.len() {
+            if self.link_scanned_up_to < self.pending.len() {
                 let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
                 if let Some(finding) = check_link_chunk(
                     &mut self.link_tail,
@@ -360,21 +392,77 @@ impl StreamFilter {
         StreamAction::Emit(final_bytes)
     }
 
-    fn scan_incremental_pending(&mut self) -> Option<StreamFindingKind> {
+    /// Whether this push scans: when the credit covers the prose window, or
+    /// once [`STREAM_SCAN_BATCH_BYTES`] wait unscanned (`CCA-003`). Credit grows
+    /// [`STREAM_SCAN_WORK_PER_INPUT_BYTE`] times faster than the window, so a
+    /// stream that is short of credit scans again within a few bytes.
+    fn streaming_scan_is_due(&self) -> bool {
+        let unscanned = self.pending.len().saturating_sub(self.scanned_up_to);
+        if unscanned == 0 {
+            return false;
+        }
+        unscanned >= STREAM_SCAN_BATCH_BYTES || self.scan_credit >= self.prose_window_len()
+    }
+
+    /// Runs the link tracker over the bytes it has not yet seen, then the prose
+    /// detectors over the unscanned bytes and their overlap.
+    fn scan_pending(&mut self) -> Option<StreamFindingKind> {
+        if self.config.link_tracking && self.link_scanned_up_to < self.pending.len() {
+            let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
+            if let Some(finding) = check_link_chunk(
+                &mut self.link_tail,
+                &mut self.link_tail_base_html_state,
+                link_slice,
+                &self.config.allowed_link_hosts,
+            ) {
+                return Some(finding);
+            }
+            self.link_scanned_up_to = self.pending.len();
+        }
+        self.scan_incremental_pending()
+    }
+
+    /// Where the next prose scan starts in `pending`, and whether it prepends
+    /// the released tail: it does when the overlap reaches back past the start
+    /// of `pending`, so a secret that straddles a release is seen whole.
+    fn prose_window_start(&self) -> (usize, bool) {
         let start = floor_char_boundary_index(
             &self.pending,
             self.scanned_up_to.saturating_sub(SCAN_OVERLAP_BYTES),
         );
+        (start, start == 0 && !self.emitted_tail.is_empty())
+    }
+
+    /// Bytes the next prose scan would hand to the detectors.
+    fn prose_window_len(&self) -> usize {
+        let (start, with_tail) = self.prose_window_start();
+        let tail = if with_tail {
+            self.emitted_tail.len()
+        } else {
+            0
+        };
+        self.pending
+            .len()
+            .saturating_sub(start)
+            .saturating_add(tail)
+    }
+
+    fn scan_incremental_pending(&mut self) -> Option<StreamFindingKind> {
+        let (start, with_tail) = self.prose_window_start();
         let window = self.pending.get(start..).unwrap_or("");
-        let finding = if start == 0 && !self.emitted_tail.is_empty() {
+        let (finding, scanned) = if with_tail {
             let mut combined =
                 String::with_capacity(self.emitted_tail.len().saturating_add(window.len()));
             combined.push_str(&self.emitted_tail);
             combined.push_str(window);
-            scan_prose_for_findings(&combined)
+            (scan_prose_for_findings(&combined), combined.len())
         } else {
-            scan_prose_for_findings(window)
+            (scan_prose_for_findings(window), window.len())
         };
+        self.scan_credit = self.scan_credit.saturating_sub(scanned);
+        self.scan_work_bytes = self
+            .scan_work_bytes
+            .saturating_add(u64::try_from(scanned).unwrap_or(u64::MAX));
         self.scanned_up_to = self.pending.len();
         finding
     }
