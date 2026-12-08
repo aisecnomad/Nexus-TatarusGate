@@ -311,9 +311,9 @@ pub enum CertificateError {
     /// class allows a window to last.
     #[error("the certificate was issued too long before its window opens")]
     IssuedTooEarly,
-    /// A node audit certificate's validity extends too far past its `issued_at`
-    /// timestamp (`not_after - issued_at > max_lifetime`, `CC-SWARM-002`).
-    #[error("the certificate remains valid too long after it was issued")]
+    /// A node audit certificate remains valid longer after its issue timestamp
+    /// than its class lifetime allows (`CC-SWARM-002`).
+    #[error("the certificate remains valid for longer after its issue than its class allows")]
     ValidTooLongAfterIssue,
     /// The certificate claims to have been issued after the time it is being
     /// checked at.
@@ -432,15 +432,15 @@ impl CertifiedKey {
         &self.serial
     }
 
-    /// Serial of the intermediate enrolment certificate that certified this
-    /// node audit key, if verified via [`verify_node_chain`] (`CC-SWARM-002`).
+    /// For a [`WorkingKeyClass::NodeAudit`] key verified via [`verify_node_chain`],
+    /// the serial of the middle-link enrolment certificate (`CC-SWARM-002`).
     #[must_use]
     pub fn enrolment_serial(&self) -> Option<&CertificateSerial> {
         self.enrolment_serial.as_ref()
     }
 
-    /// Key identifier of the intermediate enrolment key that certified this
-    /// node audit key, if verified via [`verify_node_chain`] (`CC-SWARM-002`).
+    /// For a [`WorkingKeyClass::NodeAudit`] key verified via [`verify_node_chain`],
+    /// the key identifier of the middle-link enrolment signing key (`CC-SWARM-002`).
     #[must_use]
     pub fn enrolment_key_id(&self) -> Option<&KeyId> {
         self.enrolment_key_id.as_ref()
@@ -453,10 +453,6 @@ impl CertifiedKey {
         self.not_before <= at && at < self.not_after
     }
 }
-
-/// Maximum pre-activation skew permitted on a [`WorkingKeyClass::NodeAudit`]
-/// certificate (`not_before - issued_at <= 5 minutes`, `CC-SWARM-002`).
-const MAX_NODE_AUDIT_PRE_ISSUE_LEAD: Duration = Duration::from_secs(5 * 60);
 
 /// The rules that depend on the certificate alone.
 fn check_shape(cert: &KeyCertificate) -> Result<(), CertificateError> {
@@ -473,17 +469,22 @@ fn check_shape(cert: &KeyCertificate) -> Result<(), CertificateError> {
     if cert.not_after.since(cert.not_before) > longest {
         return Err(CertificateError::LifetimeTooLong);
     }
-    if cert.class == WorkingKeyClass::NodeAudit {
-        if cert.not_after.since(cert.issued_at) > longest {
-            return Err(CertificateError::ValidTooLongAfterIssue);
-        }
-        if cert.not_before > cert.issued_at
-            && cert.not_before.since(cert.issued_at) > MAX_NODE_AUDIT_PRE_ISSUE_LEAD
-        {
-            return Err(CertificateError::IssuedTooEarly);
-        }
-    } else if cert.not_before.since(cert.issued_at) > longest {
+    if cert.not_before.since(cert.issued_at) > longest {
         return Err(CertificateError::IssuedTooEarly);
+    }
+    // `issued_at` is a time the signer wrote. For a node audit key the signer
+    // is the enrolment key, whose certificate lasts hours and is checked only
+    // at that time, so a thief of that key can write certificates long after
+    // it expired, dated into its window. Without this rule such a certificate
+    // could open a month after its date and last another month (~60 days from
+    // a time the thief chose). With it, `not_after - issued_at` is capped at
+    // one class lifetime (`CC-SWARM-002`).
+    //
+    // Root-certified working keys live for hours and are intentionally
+    // published ahead of their validity window, so this rule applies to
+    // `WorkingKeyClass::NodeAudit` only.
+    if cert.class == WorkingKeyClass::NodeAudit && cert.not_after.since(cert.issued_at) > longest {
+        return Err(CertificateError::ValidTooLongAfterIssue);
     }
     Ok(())
 }
@@ -1794,6 +1795,99 @@ mod tests {
     }
 
     #[test]
+    fn a_node_certificate_cannot_stay_valid_for_longer_than_a_lifetime_after_its_date() {
+        let world = chain_world();
+        let issued_at = T0.plus(HOUR);
+        let thirty = thirty_days();
+        let node = certificate(
+            WorkingKeyClass::NodeAudit,
+            &world.node_key.public_key(),
+            issued_at,
+            issued_at.plus(thirty),
+            issued_at.plus(thirty).plus(thirty),
+        );
+        let chain = forged_chain(&world, &node);
+        for as_of in [issued_at.plus(thirty), issued_at.plus(days(59))] {
+            assert_eq!(
+                verify_node_chain(&chain, &world.roots, as_of).unwrap_err(),
+                CertificateError::ValidTooLongAfterIssue,
+                "{as_of:?}"
+            );
+        }
+
+        let opens = issued_at.plus(days(10));
+        let at_limit = certificate(
+            WorkingKeyClass::NodeAudit,
+            &world.node_key.public_key(),
+            issued_at,
+            opens,
+            issued_at.plus(thirty),
+        );
+        let verified = verify_node_chain(&forged_chain(&world, &at_limit), &world.roots, opens)
+            .expect("node certificate at exact lifetime after issue must verify");
+        assert!(verified.enrolment_serial().is_some());
+        assert_eq!(
+            verified.enrolment_key_id(),
+            Some(&world.enrolment_key.public_key().key_id())
+        );
+
+        let over = certificate(
+            WorkingKeyClass::NodeAudit,
+            &world.node_key.public_key(),
+            issued_at,
+            opens,
+            issued_at.plus(thirty).plus(millisecond()),
+        );
+        assert_eq!(
+            verify_node_chain(&forged_chain(&world, &over), &world.roots, opens).unwrap_err(),
+            CertificateError::ValidTooLongAfterIssue
+        );
+        let mut request = node_request(&world, issued_at);
+        request.not_before = opens;
+        request.not_after = issued_at.plus(thirty).plus(millisecond());
+        assert_eq!(
+            issue_node_certificate(&world.enrolment_key, &world.enrolment_cert, request)
+                .unwrap_err(),
+            CertificateError::ValidTooLongAfterIssue
+        );
+    }
+
+    #[test]
+    fn a_node_that_enrols_at_start_up_still_gets_the_whole_thirty_days() {
+        let world = chain_world();
+        let issued_at = T0.plus(HOUR);
+        let chain = issue_node_certificate(
+            &world.enrolment_key,
+            &world.enrolment_cert,
+            node_request(&world, issued_at),
+        )
+        .unwrap();
+        let last = issued_at.plus(thirty_days()).minus(millisecond());
+        assert!(verify_node_chain(&chain, &world.roots, issued_at).is_ok());
+        assert!(verify_node_chain(&chain, &world.roots, last).is_ok());
+    }
+
+    #[test]
+    fn a_root_certified_key_may_still_be_published_ahead_of_its_use() {
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Evaluation);
+        let key = working_key();
+        let class = WorkingKeyClass::TokenSigning;
+        let opens = T0.plus(twelve_hours());
+        let ahead = certificate(
+            class,
+            &key.public_key(),
+            T0,
+            opens,
+            opens.plus(twelve_hours()),
+        );
+        let envelope = store.forge(RootKeyClass::Issuer, &ahead);
+        let certified = verify_key_certificate(&envelope, &roots, class, opens).unwrap();
+        assert!(certified.enrolment_serial().is_none());
+        assert!(certified.enrolment_key_id().is_none());
+    }
+
+    #[test]
     fn a_node_certificate_must_say_it_is_one() {
         let world = chain_world();
         let mut node = node_cert(&world, T0, T0.plus(DAY));
@@ -1965,68 +2059,5 @@ mod tests {
         }
         assert_eq!(WorkingKeyClass::NodeAudit.max_lifetime(), thirty_days());
         assert_eq!(WorkingKeyClass::NodeAudit.certifying_root(), None);
-    }
-
-    #[test]
-    fn node_audit_certificate_cannot_backdate_past_thirty_days_from_issue_and_exposes_enrolment_metadata()
-     {
-        let world = chain_world();
-
-        // Legitimate enrolment exposes enrolment_serial and enrolment_key_id.
-        let good_chain = issue_node_certificate(
-            &world.enrolment_key,
-            &world.enrolment_cert,
-            node_request(&world, T0.plus(HOUR)),
-        )
-        .unwrap();
-        let good = verify_node_chain(&good_chain, &world.roots, T0.plus(HOUR)).unwrap();
-        let enrolment_cert = verify_key_certificate(
-            &world.enrolment_cert,
-            &world.roots,
-            WorkingKeyClass::EnrolmentSigning,
-            T0.plus(HOUR),
-        )
-        .unwrap();
-        assert_eq!(good.enrolment_serial(), Some(enrolment_cert.serial()));
-        assert_eq!(good.enrolment_key_id(), Some(&enrolment_cert.key_id()));
-        assert_eq!(enrolment_cert.enrolment_serial(), None);
-        assert_eq!(enrolment_cert.enrolment_key_id(), None);
-
-        // Stolen expired enrolment key backdates `issued_at` into its 12h window
-        // and sets `not_before = issued_at + 30d`, `not_after = issued_at + 60d`:
-        // MUST fail with ValidTooLongAfterIssue!
-        let issued_at = T0.plus(HOUR);
-        let backdated_60d = certificate(
-            WorkingKeyClass::NodeAudit,
-            &world.node_key.public_key(),
-            issued_at,
-            issued_at.plus(thirty_days()),
-            issued_at.plus(thirty_days()).plus(thirty_days()),
-        );
-        let forged_60d = forged_chain(&world, &backdated_60d);
-        assert_eq!(
-            verify_node_chain(&forged_60d, &world.roots, issued_at.plus(days(31))).unwrap_err(),
-            CertificateError::ValidTooLongAfterIssue
-        );
-
-        // Backdated `issued_at` with `not_before = issued_at + 10m` and short
-        // `not_after = issued_at + 20m` (still > 5m pre-issue lead): MUST fail with IssuedTooEarly!
-        let delayed_start = certificate(
-            WorkingKeyClass::NodeAudit,
-            &world.node_key.public_key(),
-            issued_at,
-            issued_at.plus(Duration::from_secs(10 * 60)),
-            issued_at.plus(Duration::from_secs(20 * 60)),
-        );
-        let forged_delayed = forged_chain(&world, &delayed_start);
-        assert_eq!(
-            verify_node_chain(
-                &forged_delayed,
-                &world.roots,
-                issued_at.plus(Duration::from_secs(11 * 60))
-            )
-            .unwrap_err(),
-            CertificateError::IssuedTooEarly
-        );
     }
 }

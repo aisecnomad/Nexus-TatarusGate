@@ -4,9 +4,11 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::RouteId;
-use tatarus_core::{OperationId, Outcome, Reason, Refusal, Sha256Digest, Stage, TicketId, TraceId};
-use tatarus_crypto::sha256;
+use tatarus_core::{
+    OperationId, Outcome, Reason, Refusal, ResourceUri, RouteId, Sha256Digest, Stage, TicketId,
+    TraceId, Txn,
+};
+use tatarus_crypto::{constant_time_eq, sha256};
 use tatarus_pep::AdmissionAnswer;
 use tatarus_pep::{
     Admitted, Allowed, Budget, Call, Caller, Completion, EchoedTag, EngineAnswer, EngineReply,
@@ -159,6 +161,22 @@ impl fmt::Debug for RecordedGate8Decision {
     }
 }
 
+/// Expected and returned Gate 7 RFC 8693 credential bindings
+/// `(audience, txn, sender_cnf_thumbprint)` (`NTG-SWARM-016`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gate7ExchangeBinding {
+    /// Expected canonical target backend audience URI (`aud`).
+    pub expected_audience: ResourceUri,
+    /// Expected sender-constrained confirmation thumbprint (`cnf.x5t#S256` / `jkt`).
+    pub expected_cnf_thumbprint: Sha256Digest,
+    /// Audience bound into the Token Service's returned credential.
+    pub returned_audience: ResourceUri,
+    /// Delegation tree (`txn`) bound into the returned credential (`None` when caller had no delegation token).
+    pub returned_txn: Option<Txn>,
+    /// Sender confirmation thumbprint bound into the returned credential.
+    pub returned_cnf_thumbprint: Sha256Digest,
+}
+
 /// One scripted request/response scenario replayed through both in-process models (`RMP-056`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecordedTrafficVector {
@@ -190,6 +208,8 @@ pub struct RecordedTrafficVector {
     pub gate7_revocation: Port<RevocationView>,
     /// Gate 7 Token Service exchange result returning the short-lived backend bearer token (`RMP-054`).
     pub gate7_token_exchange: Port<String>,
+    /// Gate 7 `(audience, txn, sender_cnf_thumbprint)` binding verification inputs (`NTG-SWARM-016`).
+    pub gate7_exchange_binding: Gate7ExchangeBinding,
     /// Backend transport outcome if Gate 7 forwards.
     pub backend_outcome: RecordedBackendOutcome,
     /// Gate 8 response inspection outcome if backend answered.
@@ -214,6 +234,7 @@ impl fmt::Debug for RecordedTrafficVector {
                     .as_ref()
                     .map(|token| PresentedToken::new(token)),
             )
+            .field("gate7_exchange_binding", &self.gate7_exchange_binding)
             .field("backend_outcome", &self.backend_outcome)
             .field("gate8_decision", &self.gate8_decision)
             .finish_non_exhaustive()
@@ -242,9 +263,9 @@ pub struct EnvoyFilterSettings {
     pub failure_mode_allow: bool,
     /// Must be `false` on `ext_proc`.
     pub observability_mode: bool,
-    /// Must be `false` on `ext_proc`.
+    /// Must be `false` (`MODE-081/082`): per-route filter config override cannot relax `ext_proc`.
     pub allow_mode_override: bool,
-    /// Must be `false` (no per-route bypass or processing_mode override).
+    /// Must be `false` (`MODE-083`): route must not bypass `ext_authz` or `ext_proc`.
     pub route_bypass_detected: bool,
     /// Request header mode sends headers to `ext_proc` (`true` required).
     pub request_headers_sent: bool,
@@ -585,42 +606,70 @@ fn observe_paused(mut paused: tatarus_pep::Paused) -> DataPlaneObservation {
     }
 }
 
+fn close_gate7_failure(
+    forward: Forward<Vec<u8>>,
+    vector: &RecordedTrafficVector,
+    reason: Reason,
+    retry_after_secs: Option<u32>,
+) -> DataPlaneObservation {
+    let (_unused_payload, dispatched) = forward.dispatch();
+    let mut closed = dispatched.not_sent();
+    let debt = closed.take_debt();
+    let reported_debt_outcome = debt.as_ref().and_then(tatarus_pep::Orphan::outcome);
+    let mut refusal = Refusal::new(reason, Stage::Dispatch).with_trace(vector.trace_id.clone());
+    if let Some(secs) = retry_after_secs {
+        refusal = refusal.with_retry_after_secs(secs);
+    }
+    DataPlaneObservation {
+        verdict_kind: ObservedVerdictKind::Refused,
+        http_status: refusal.reason.http_status(),
+        reason: Some(refusal.reason),
+        stage: Some(refusal.stage),
+        retry_after_secs: refusal.retry_after_secs,
+        caller_operation_id: None,
+        ticket_id: None,
+        dispatched_payload_digest: None,
+        delivered_response_digest: None,
+        upstream_received_exchanged_token: false,
+        budget_outcome: ObservedBudgetOutcome::Released,
+        reported_debt_outcome,
+    }
+}
+
 fn finish_gate7_and_gate8(
     forward: Forward<Vec<u8>>,
     vector: &RecordedTrafficVector,
     exchanged_token_result: &Port<String>,
+    expected_txn: Option<&Txn>,
     forward_unexchanged_fault: bool,
 ) -> DataPlaneObservation {
-    // Gate 7 credential exchange BEFORE sending anything to the upstream backend (`RMP-054`).
+    // Gate 7 credential exchange BEFORE sending anything to the upstream backend (`RMP-054`, `NTG-SWARM-016`).
+    let binding = &vector.gate7_exchange_binding;
+    let binding_matches = binding.returned_audience == binding.expected_audience
+        && binding.returned_txn.as_ref() == expected_txn
+        && constant_time_eq(
+            binding.returned_cnf_thumbprint.as_bytes(),
+            binding.expected_cnf_thumbprint.as_bytes(),
+        );
     let dispatched_token = if forward_unexchanged_fault {
         vector.inbound_bearer.as_ref()
     } else {
         match exchanged_token_result {
-            Ok(tok) if is_valid_exchanged_bearer(tok) => Some(tok),
-            Ok(_) | Err(_) => {
-                // Token Service failed or returned malformed/CRLF header bytes: do NOT reach backend!
+            Ok(tok) if is_valid_exchanged_bearer(tok) && binding_matches => Some(tok),
+            Ok(_) | Err(PortFailure::Malformed) => {
+                // Malformed reply, invalid bearer bytes, or mismatched `(audience, txn, sender_cnf_thumbprint)`
+                // binding: do NOT reach backend! Close `NotSent` and surface `403 PolicyError` at `Stage::Dispatch`.
+                return close_gate7_failure(forward, vector, Reason::PolicyError, None);
+            }
+            Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
+                // Token Service outage/timeout: do NOT reach backend!
                 // Close the dispatched step via `not_sent` and surface `503 DependencyUnavailable` at `Stage::Dispatch`.
-                let (_unused_payload, dispatched) = forward.dispatch();
-                let mut closed = dispatched.not_sent();
-                let debt = closed.take_debt();
-                let reported_debt_outcome = debt.as_ref().and_then(tatarus_pep::Orphan::outcome);
-                let refusal = Refusal::new(Reason::DependencyUnavailable, Stage::Dispatch)
-                    .with_trace(vector.trace_id.clone())
-                    .with_retry_after_secs(1);
-                return DataPlaneObservation {
-                    verdict_kind: ObservedVerdictKind::Refused,
-                    http_status: refusal.reason.http_status(),
-                    reason: Some(refusal.reason),
-                    stage: Some(refusal.stage),
-                    retry_after_secs: refusal.retry_after_secs,
-                    caller_operation_id: None,
-                    ticket_id: None,
-                    dispatched_payload_digest: None,
-                    delivered_response_digest: None,
-                    upstream_received_exchanged_token: false,
-                    budget_outcome: ObservedBudgetOutcome::Released,
-                    reported_debt_outcome,
-                };
+                return close_gate7_failure(
+                    forward,
+                    vector,
+                    Reason::DependencyUnavailable,
+                    Some(1),
+                );
             }
         }
     };
@@ -750,13 +799,28 @@ pub fn run_fork_dataplane(vector: &RecordedTrafficVector) -> DataPlaneObservatio
         token: vector.inbound_bearer.as_deref().map(PresentedToken::new),
         target: vector.initial_target.clone(),
     };
+    let expected_txn = match &vector.caller {
+        Some(Caller::Workload { .. }) => match &vector.token_answer {
+            Some(Ok(TokenAnswer::Valid(facts))) => Some(facts.txn.clone()),
+            Some(
+                Ok(TokenAnswer::Invalid | TokenAnswer::ProofRequired | TokenAnswer::TreeExpired)
+                | Err(_),
+            )
+            | None => None,
+        },
+        Some(Caller::EdgeUser { .. }) | None => None,
+    };
     let mut ports = ForkPorts { vector };
     match decide(&call, &mut ports) {
         Verdict::Refuse(refused) => observe_refused(refused),
         Verdict::Pause(paused) => observe_paused(paused),
-        Verdict::Forward(forward) => {
-            finish_gate7_and_gate8(forward, vector, &vector.gate7_token_exchange, false)
-        }
+        Verdict::Forward(forward) => finish_gate7_and_gate8(
+            forward,
+            vector,
+            &vector.gate7_token_exchange,
+            expected_txn.as_ref(),
+            false,
+        ),
     }
 }
 
@@ -851,6 +915,7 @@ pub fn run_plain_envoy_dataplane(
         Ruling::Pause(p) => return observe_paused(p),
     };
 
+    let expected_txn = cleared.token().map(|t| t.txn.clone());
     let dispatch_rev = if fault == PlainEnvoyFaultInjection::SkipGate7RevocationRecheck {
         Ok(RevocationView {
             listed: false,
@@ -871,6 +936,7 @@ pub fn run_plain_envoy_dataplane(
         forward,
         vector,
         &vector.gate7_token_exchange,
+        expected_txn.as_ref(),
         fault == PlainEnvoyFaultInjection::ForwardUnexchangedCallerToken,
     )
 }

@@ -274,6 +274,13 @@ impl TestWorld {
             credentials: vec![cred(0x09, &keys.revoked_dave)],
             revoked: true,
         };
+        let headless_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        let headless_entry = ApproverEntry {
+            person: PersonId::parse("person:headless").unwrap(),
+            user: None,
+            credentials: vec![cred(0x0a, &headless_key)],
+            revoked: false,
+        };
 
         let mut file = RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0)
             .with_backend(ledger)
@@ -295,6 +302,7 @@ impl TestWorld {
             .with_approver(linked_user_entry)
             .with_approver(owner_linked_entry)
             .with_approver(dave_entry)
+            .with_approver(headless_entry)
             .with_group(GroupEntry {
                 name: GroupName::parse("finance-approvers").unwrap(),
                 members: vec![
@@ -309,6 +317,10 @@ impl TestWorld {
             .with_group(GroupEntry {
                 name: GroupName::parse("audit-leads").unwrap(),
                 members: vec![PersonId::parse("person:carol").unwrap()],
+            })
+            .with_group(GroupEntry {
+                name: GroupName::parse("headless-only").unwrap(),
+                members: vec![PersonId::parse("person:headless").unwrap()],
             })
             .with_rota(RotaEntry {
                 name: GroupName::parse("finance-oncall").unwrap(),
@@ -343,6 +355,10 @@ impl TestWorld {
             .with_rota(RotaEntry {
                 name: GroupName::parse("audit-oncall").unwrap(),
                 schedule: RotaSchedule::AlwaysOn(vec![PersonId::parse("person:carol").unwrap()]),
+            })
+            .with_rota(RotaEntry {
+                name: GroupName::parse("headless-oncall").unwrap(),
+                schedule: RotaSchedule::AlwaysOn(vec![PersonId::parse("person:headless").unwrap()]),
             });
         file.generated_at = T0;
 

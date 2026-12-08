@@ -661,3 +661,116 @@ fn a_configured_session_hold_is_used() {
             .is_ok()
     );
 }
+
+#[test]
+fn ag_aud_054_atomic_session_hold_failure_never_burns_proof_or_partially_holds() {
+    // 1. Capacity = 3: first DPoP request holds 2 distinct sessions ([sid, by_subject]),
+    // leaving 1 free slot (capacity - 1). A second distinct request needing 2 slots must
+    // fail atomically with 503 BEFORE inserting either session AND WITHOUT burning its proof!
+    let proofs = std::sync::Arc::new(MemoryProofReplay::new(100, secs(-60)));
+    let sessions = std::sync::Arc::new(MemoryDpopSessions::new(3));
+    let gate = Gate::new(config(), proofs.clone(), sessions.clone());
+    let client = Client::es256();
+
+    let first_token = okta_token(&bound(claims(OKTA), &client));
+    let first_proof = client.proof("POST", RESOURCE, &first_token);
+    assert!(
+        Req::dpop(&first_token, &first_proof)
+            .admit(&gate, &open_route(), now())
+            .is_ok()
+    );
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(proofs.len(), 1);
+
+    let mut second_claims = bound(claims(OKTA), &client);
+    second_claims["sub"] = json!("00u-second-user");
+    second_claims["sid"] = json!("sid-second-user");
+    let second_token = okta_token(&second_claims);
+    let second_proof = client.proof("POST", RESOURCE, &second_token);
+    let refusal = Req::dpop(&second_token, &second_proof)
+        .admit(&gate, &open_route(), now())
+        .unwrap_err();
+    assert_eq!(refusal.reason(), Reason::StoreUnavailable);
+    assert_eq!(refusal.status(), 503);
+    // Neither session of the second user was partially held, and the proof was NOT burned.
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(proofs.len(), 1);
+    let mut unbound_second = claims(OKTA);
+    unbound_second["sub"] = json!("00u-second-user");
+    unbound_second["sid"] = json!("sid-second-user");
+    assert!(
+        Req::bearer(&okta_token(&unbound_second))
+            .admit(&gate, &open_route(), now())
+            .is_ok(),
+        "partial sid hold must not exist after failed batch hold"
+    );
+
+    // 2. A DownStore sessions backend must also NOT burn the proof in MemoryProofReplay.
+    let proofs_down = std::sync::Arc::new(MemoryProofReplay::new(100, secs(-60)));
+    let down_gate = Gate::new(config(), proofs_down.clone(), DownStore);
+    let refusal = Req::dpop(&second_token, &second_proof)
+        .admit(&down_gate, &open_route(), now())
+        .unwrap_err();
+    assert_eq!(refusal.reason(), Reason::StoreUnavailable);
+    assert!(
+        proofs_down.is_empty(),
+        "DownStore sessions must not burn proof"
+    );
+
+    // Once sessions recovers, the exact same second_proof succeeds!
+    let recovered = Gate::new(config(), proofs_down, MemoryDpopSessions::new(10));
+    assert!(
+        Req::dpop(&second_token, &second_proof)
+            .admit(&recovered, &open_route(), now())
+            .is_ok()
+    );
+}
+
+#[test]
+fn ag_aud_054_one_key_cannot_exhaust_sessions_for_other_keys() {
+    let proofs = std::sync::Arc::new(MemoryProofReplay::new(100, secs(-60)));
+    let sessions = std::sync::Arc::new(MemoryDpopSessions::new(100).with_per_key_limit(2));
+    let gate = Gate::new(config(), proofs.clone(), sessions.clone());
+
+    let attacker = Client::es256();
+    let mut c1 = bound(claims(OKTA), &attacker);
+    c1["sub"] = json!("attacker-1");
+    c1["sid"] = json!("sid-a1");
+    let t1 = okta_token(&c1);
+    assert!(
+        Req::dpop(&t1, &attacker.proof("POST", RESOURCE, &t1))
+            .admit(&gate, &open_route(), now())
+            .is_ok()
+    );
+    assert_eq!(sessions.len(), 2);
+
+    // Second distinct session for attacker needs 2 more slots (exceeding per_key=2) -> 429.
+    let mut c2 = bound(claims(OKTA), &attacker);
+    c2["sub"] = json!("attacker-2");
+    c2["sid"] = json!("sid-a2");
+    let t2 = okta_token(&c2);
+    let p2 = attacker.proof("POST", RESOURCE, &t2);
+    let refusal = Req::dpop(&t2, &p2)
+        .admit(&gate, &open_route(), now())
+        .unwrap_err();
+    assert_eq!(refusal.reason(), Reason::SessionQuotaExceeded);
+    assert_eq!(refusal.status(), 429);
+    assert_eq!(refusal.retry_after_secs(), Some(1));
+    assert_eq!(
+        proofs.len(),
+        1,
+        "over-quota session hold must not burn proof"
+    );
+
+    // Victim with another key is completely unaffected.
+    let victim = Client::es256();
+    let mut vc = bound(claims(OKTA), &victim);
+    vc["sub"] = json!("victim");
+    vc["sid"] = json!("sid-v");
+    let vt = okta_token(&vc);
+    assert!(
+        Req::dpop(&vt, &victim.proof("POST", RESOURCE, &vt))
+            .admit(&gate, &open_route(), now())
+            .is_ok()
+    );
+}

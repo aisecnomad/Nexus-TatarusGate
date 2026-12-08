@@ -1122,3 +1122,183 @@ fn multi_rule_ticket_binds_challenges_to_rules_and_rejects_same_person_across_ru
     );
     assert_eq!(ticket.state(), &TicketState::Approved);
 }
+
+#[test]
+fn cross_midnight_previous_day_entry_code_grace_window_works_and_expires_cleanly() {
+    use tatarus_approval::{
+        DEFAULT_CROSS_MIDNIGHT_GRACE, SINGLE_APPROVER_TTL, duration_since_utc_midnight, utc_day_for,
+    };
+
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let master = Secret::new(&[0xaa; 32]);
+    let tenant = Namespace::parse("finance").unwrap();
+
+    // T0 is 2027-01-15T08:00:00Z (`1_800_000_000_000 ms`, day 20_833).
+    // Compute 23:55 UTC on day D = 20_833 (`15h 55m` after T0) and 00:05 UTC on day D + 1 = 20_834.
+    let day_d_2355 = T0.plus(Duration::from_secs(15 * 3600 + 55 * 60));
+    let day_d = utc_day_for(day_d_2355);
+    let day_d1_0005 = day_d_2355.plus(Duration::from_secs(10 * 60));
+    assert_eq!(utc_day_for(day_d1_0005), day_d + 1);
+    assert_eq!(
+        duration_since_utc_midnight(day_d1_0005),
+        Duration::from_secs(5 * 60)
+    );
+
+    let key_d = EntryCodeKey::derive(&master, &tenant, day_d).unwrap();
+    let key_d1 = EntryCodeKey::derive(&master, &tenant, day_d + 1).unwrap();
+    let key_d1_with_grace = EntryCodeKey::derive_for_timestamp_with_grace(
+        &master,
+        &tenant,
+        day_d1_0005,
+        Duration::from_secs(30 * 60),
+    )
+    .unwrap();
+    assert_eq!(key_d1_with_grace.previous_utc_day(), Some(day_d));
+
+    // Register ticket at 23:55 UTC on day D (within alice/bob's 12h shift? Use Carol in audit-oncall AlwaysOn!).
+    let hold = group_hold(
+        "finance::audit_hold",
+        "audit-leads",
+        "audit-oncall",
+        ApproverCount::One,
+    );
+    let rule_id = hold.rule.clone();
+    let mut spec = world.default_spec(vec![hold.clone()]);
+    spec.created_at = day_d_2355;
+    spec.subject.expires_at = day_d_2355.plus(SINGLE_APPROVER_TTL);
+    let mut ticket_a = Ticket::register(spec.clone(), &world.registry, &exclusions).unwrap();
+    assert_eq!(ticket_a.created_utc_day(), day_d);
+
+    let code_d = key_d.code_for(ticket_a.h());
+
+    // 1. At 00:05 UTC (D+1), standard `record_assertion` with `key_d1_with_grace` accepts day-D code!
+    let va_a = verify_for_person(
+        &world,
+        "person:carol",
+        0,
+        &world.keys.carol,
+        &mut ticket_a,
+        &rule_id,
+        day_d1_0005,
+    );
+    assert_eq!(
+        ticket_a
+            .record_assertion(
+                va_a,
+                Some(code_d.expose()),
+                Some(&key_d1_with_grace),
+                &world.registry,
+                &exclusions,
+                day_d1_0005.plus(Duration::from_secs(5)),
+            )
+            .unwrap(),
+        TicketProgress::AllRulesApproved
+    );
+
+    // 2. Explicit `record_assertion_with_grace` with separate `(key_d1, key_d)` also succeeds at 00:05 UTC!
+    let mut spec_b = spec.clone();
+    spec_b.ticket_id = tatarus_core::TicketId::from_random([0x43; 16]);
+    let mut ticket_b = Ticket::register(spec_b, &world.registry, &exclusions).unwrap();
+    let code_b = key_d.code_for(ticket_b.h());
+    let va_b = verify_for_person(
+        &world,
+        "person:carol",
+        0,
+        &world.keys.carol,
+        &mut ticket_b,
+        &rule_id,
+        day_d1_0005,
+    );
+    assert_eq!(
+        ticket_b
+            .record_assertion_with_grace(
+                va_b,
+                Some(code_b.expose()),
+                Some(&key_d1),
+                Some(&key_d),
+                Duration::from_secs(30 * 60),
+                &world.registry,
+                &exclusions,
+                day_d1_0005.plus(Duration::from_secs(5)),
+            )
+            .unwrap(),
+        TicketProgress::AllRulesApproved
+    );
+
+    // 3. Past grace window (00:31 UTC with 30m grace), day-D code is refused under `key_d1_with_grace`.
+    let day_d1_0031 = day_d_2355.plus(Duration::from_secs(36 * 60));
+    let mut spec_c = spec;
+    spec_c.ticket_id = tatarus_core::TicketId::from_random([0x44; 16]);
+    spec_c.async_ttl = Some(MAX_ASYNC_TTL);
+    spec_c.subject.expires_at = day_d_2355.plus(MAX_ASYNC_TTL);
+    let mut ticket_c = Ticket::register(spec_c, &world.registry, &exclusions).unwrap();
+    let code_c = key_d.code_for(ticket_c.h());
+    let va_c = verify_for_person(
+        &world,
+        "person:carol",
+        0,
+        &world.keys.carol,
+        &mut ticket_c,
+        &rule_id,
+        day_d1_0031,
+    );
+    assert_eq!(
+        ticket_c.record_assertion_with_grace(
+            va_c,
+            Some(code_c.expose()),
+            Some(&key_d1),
+            Some(&key_d),
+            Duration::from_secs(30 * 60),
+            &world.registry,
+            &exclusions,
+            day_d1_0031.plus(Duration::from_secs(5)),
+        ),
+        Err(ApprovalError::EntryCodeInvalid)
+    );
+
+    // 4. A ticket created AFTER midnight (day D+1) NEVER accepts day-D's key even within the grace window!
+    let mut spec_d1 = world.default_spec(vec![hold]);
+    spec_d1.ticket_id = tatarus_core::TicketId::from_random([0x45; 16]);
+    spec_d1.created_at = day_d1_0005;
+    spec_d1.subject.expires_at = day_d1_0005.plus(SINGLE_APPROVER_TTL);
+    let mut ticket_d1 = Ticket::register(spec_d1, &world.registry, &exclusions).unwrap();
+    let code_wrong_day = key_d.code_for(ticket_d1.h());
+    let va_d1 = verify_for_person(
+        &world,
+        "person:carol",
+        0,
+        &world.keys.carol,
+        &mut ticket_d1,
+        &rule_id,
+        day_d1_0005,
+    );
+    assert_eq!(
+        ticket_d1.record_assertion(
+            va_d1,
+            Some(code_wrong_day.expose()),
+            Some(&key_d1_with_grace),
+            &world.registry,
+            &exclusions,
+            day_d1_0005.plus(Duration::from_secs(5)),
+        ),
+        Err(ApprovalError::EntryCodeInvalid)
+    );
+
+    // 5. Cross-tenant or non-adjacent `with_previous_day` fails closed.
+    let other_tenant = Namespace::parse("hr").unwrap();
+    let wrong_tenant_prev = EntryCodeKey::derive(&master, &other_tenant, day_d).unwrap();
+    assert!(matches!(
+        EntryCodeKey::derive(&master, &tenant, day_d + 1)
+            .unwrap()
+            .with_previous_day(wrong_tenant_prev, DEFAULT_CROSS_MIDNIGHT_GRACE),
+        Err(ApprovalError::Invalid(_))
+    ));
+    let stale_prev = EntryCodeKey::derive(&master, &tenant, day_d - 1).unwrap();
+    assert!(matches!(
+        EntryCodeKey::derive(&master, &tenant, day_d + 1)
+            .unwrap()
+            .with_previous_day(stale_prev, DEFAULT_CROSS_MIDNIGHT_GRACE),
+        Err(ApprovalError::Invalid(_))
+    ));
+}

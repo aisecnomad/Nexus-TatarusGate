@@ -63,8 +63,11 @@ pub mod throughput;
 pub mod ticket;
 pub mod webauthn;
 
-pub use code::{CompareCode, EntryCode, EntryCodeKey, effective_code_mode};
-pub use digest::{ApprovalSubject, MAX_APPROVAL_ARGUMENTS_BYTES, PreviewBinding, shape_digest};
+pub use code::{
+    CompareCode, DEFAULT_CROSS_MIDNIGHT_GRACE, EntryCode, EntryCodeKey,
+    duration_since_utc_midnight, effective_code_mode, utc_day_for,
+};
+pub use digest::{ApprovalSubject, PreviewBinding, shape_digest};
 pub use display::{
     ArgumentDisplay, ArgumentMetadata, AuditorVerdict, CumulativeSpendSummary, DisplayInput,
     IndependentNoticeView, MAX_DISPLAY_ARGUMENTS, MAX_DISPLAY_FIELD_CHARS, NoticeCode,
@@ -73,8 +76,9 @@ pub use display::{
 };
 pub use tatarus_policy::{ApproverCount, Approvers, CodeMode, Hold, VerifiedApprovals};
 pub use throughput::{
-    AdmissionOutcome, ApprovalPressureAlert, ApprovalRequest, GroupMetrics, Lane, PressureKind,
-    ResolutionKind, ThroughputGovernor, ThroughputLimits, ThroughputRefusal,
+    AdmissionOutcome, ApprovalPressureAlert, ApprovalRequest, GovernorMapSizes, GroupMetrics, Lane,
+    MAX_PENDING_TICKETS, MAX_TRACKED_KEYS, PressureKind, ResolutionKind, SWEEP_INTERVAL,
+    TREE_STATE_TTL, ThroughputGovernor, ThroughputLimits, ThroughputRefusal,
 };
 pub use ticket::{
     CHALLENGE_TTL, ChallengeId, DEFAULT_MIN_READ_DURATION, DEFAULT_POLL_AFTER_MS, ExclusionContext,

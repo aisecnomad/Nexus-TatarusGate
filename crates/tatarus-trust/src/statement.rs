@@ -37,7 +37,7 @@ use tatarus_crypto::{Signer, sha256};
 
 use crate::payload::{PayloadError, canonical_value, parse_canonical};
 use crate::role::Role;
-use crate::roots::TrustRoots;
+use crate::roots::{TrustRoots, canonical_person_id};
 
 /// The largest statement payload a verifier reads, in bytes.
 pub const MAX_STATEMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -199,14 +199,15 @@ pub fn verify_signed_statement(
     };
     let verified = dsse::verify(envelope, &resolve, MAX_STATEMENT_BYTES)?;
 
-    // One entry per person. The key IDs come out of a sorted set, so the key
-    // kept for a person is the same on every run.
-    let mut people: BTreeMap<PersonId, KeyId> = BTreeMap::new();
+    // One entry per person, compared ASCII-case-insensitively (`TG-AUD-098`).
+    // The key IDs come out of a sorted set, so the key kept for a person is
+    // the same on every run.
+    let mut people: BTreeMap<String, (PersonId, KeyId)> = BTreeMap::new();
     for key_id in verified.signers() {
         if let Some(signer) = roots.signer_by_key(key_id, as_of) {
             people
-                .entry(signer.subject.clone())
-                .or_insert_with(|| key_id.clone());
+                .entry(canonical_person_id(&signer.subject))
+                .or_insert_with(|| (signer.subject.clone(), key_id.clone()));
         }
     }
     if people.len() < min_signers {
@@ -221,7 +222,7 @@ pub fn verify_signed_statement(
         payload: verified.into_payload(),
         signers: people
             .into_iter()
-            .map(|(subject, key_id)| StatementSigner { subject, key_id })
+            .map(|(_canonical, (subject, key_id))| StatementSigner { subject, key_id })
             .collect(),
     })
 }
@@ -747,5 +748,77 @@ mod tests {
         assert!(shown.contains("payload_len"));
         assert!(!shown.contains("do-not-log-this-statement-body"));
         assert!(!shown.contains("secret"));
+    }
+
+    #[test]
+    fn case_variant_person_ids_count_once_in_quorum() {
+        let store = Store::new();
+        let mut alice_upper = person("Alice");
+        alice_upper.id = PersonId::parse("person:Alice").unwrap();
+        let mut alice_lower = second_key(&alice_upper);
+        alice_lower.id = PersonId::parse("person:alice").unwrap();
+        let mut alice_caps = second_key(&alice_upper);
+        alice_caps.id = PersonId::parse("PERSON:ALICE").unwrap();
+        let bob = person("bob");
+
+        let signers = vec![
+            signer(&alice_upper, &[Role::PolicySigner], T0.plus(DAY)),
+            signer(&alice_lower, &[Role::PolicySigner], T0.plus(DAY)),
+            signer(&alice_caps, &[Role::PolicySigner], T0.plus(DAY)),
+            signer(&bob, &[Role::PolicySigner], T0.plus(DAY)),
+        ];
+        let roots = load(&document(
+            KeyCustody::Evaluation,
+            store.certifying_roots(),
+            signers,
+        ));
+
+        let one_person_three_cases = sign_with(
+            payload_type::POLICY_BUNDLE,
+            PAYLOAD,
+            &[&alice_upper, &alice_lower, &alice_caps],
+        );
+        assert_eq!(
+            verify_signed_statement(
+                &one_person_three_cases,
+                &roots,
+                payload_type::POLICY_BUNDLE,
+                Role::PolicySigner,
+                2,
+                T0,
+            )
+            .unwrap_err(),
+            StatementError::InsufficientSigners {
+                required: 2,
+                found: 1
+            }
+        );
+
+        let one = verify_signed_statement(
+            &one_person_three_cases,
+            &roots,
+            payload_type::POLICY_BUNDLE,
+            Role::PolicySigner,
+            1,
+            T0,
+        )
+        .unwrap();
+        assert_eq!(one.signers().len(), 1);
+
+        let with_bob = sign_with(
+            payload_type::POLICY_BUNDLE,
+            PAYLOAD,
+            &[&alice_upper, &alice_lower, &bob],
+        );
+        let two = verify_signed_statement(
+            &with_bob,
+            &roots,
+            payload_type::POLICY_BUNDLE,
+            Role::PolicySigner,
+            2,
+            T0,
+        )
+        .unwrap();
+        assert_eq!(two.signers().len(), 2);
     }
 }

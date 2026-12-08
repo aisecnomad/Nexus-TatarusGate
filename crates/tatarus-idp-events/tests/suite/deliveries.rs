@@ -371,16 +371,16 @@ fn scim_lookup_is_scoped_to_the_transmitter_and_tenant_and_uses_only_an_enrolled
 
 #[test]
 fn unmapped_and_out_of_scope_scim_resources_make_no_write() {
-    use tatarus_idp_events::{Dependency, Rejection};
+    use tatarus_idp_events::Rejection;
     let h = Harness::new();
     for (uri, result) in [
         (
             "/Users/unknown",
-            Delivery::Unavailable(Dependency::SubjectResolver),
+            Delivery::Rejected(Rejection::SubjectNotEnrolled),
         ),
         (
             "/Groups/directory-42",
-            Delivery::Unavailable(Dependency::SubjectResolver),
+            Delivery::Rejected(Rejection::SubjectNotEnrolled),
         ),
         (
             "/Users/misconfigured",
@@ -521,4 +521,83 @@ fn zero_negative_and_ancient_caep_event_timestamps_are_rejected() {
         );
     }
     assert!(h.sink.writes().is_empty());
+}
+
+#[test]
+fn tg_aud_034_scim_not_enrolled_is_terminal_without_budget_refund_while_outage_retries() {
+    use std::sync::atomic::Ordering;
+    use tatarus_idp_events::push::{MEDIA_TYPE, PATH, handle};
+    use tatarus_idp_events::{
+        DeferReason, Deferral, Dependency, MemoryReplayStore, Receiver, ReceiverConfig, Rejection,
+    };
+
+    let mut okta = okta_spec();
+    okta.writes_per_minute = Some(1);
+    let cfg = ReceiverConfig::new(AUDIENCE, vec![okta]).unwrap();
+    let resolver = Resolver::default();
+    let sink = Sink::default();
+    let receiver = Receiver::new(cfg, &resolver, &sink, MemoryReplayStore::default());
+
+    let enrolled = sign(
+        &keys().okta_current,
+        &header(&keys().okta_current),
+        &claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim","uri":"/Users/directory-42"}),
+            "scim-enrolled",
+        ),
+    );
+    let unenrolled = sign(
+        &keys().okta_current,
+        &header(&keys().okta_current),
+        &claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim","uri":"/Users/unknown"}),
+            "scim-unenrolled",
+        ),
+    );
+
+    // 1. Outage returns 503 and refunds the write budget so the retry succeeds.
+    resolver.down.store(true, Ordering::SeqCst);
+    let req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(PATH)
+        .header(http::header::CONTENT_TYPE, MEDIA_TYPE)
+        .body(bytes::Bytes::from(enrolled.clone()))
+        .unwrap();
+    let (resp, delivery) = handle(&receiver, &req, now());
+    assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        delivery,
+        Some(Delivery::Unavailable(Dependency::SubjectResolver))
+    );
+    resolver.down.store(false, Ordering::SeqCst);
+
+    // 2. Unenrolled SCIM returns terminal 400 (NOT infinite 503) and does NOT refund budget.
+    let req_unenrolled = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(PATH)
+        .header(http::header::CONTENT_TYPE, MEDIA_TYPE)
+        .body(bytes::Bytes::from(unenrolled))
+        .unwrap();
+    let (resp, delivery) = handle(&receiver, &req_unenrolled, now());
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        delivery,
+        Some(Delivery::Rejected(Rejection::SubjectNotEnrolled))
+    );
+
+    // Budget was consumed by NotEnrolled, so the immediate next delivery hits WriteBudget.
+    assert!(matches!(
+        receiver.receive(enrolled.as_bytes(), now()),
+        Delivery::Deferred(Deferral {
+            reason: DeferReason::WriteBudget,
+            ..
+        })
+    ));
+    // Once budget refills 60 s later, the enrolled SCIM deactivation succeeds.
+    accepted(receiver.receive(enrolled.as_bytes(), UnixMillis::from_secs(NOW_SECS + 60)));
+    assert_eq!(sink.writes().len(), 1);
 }

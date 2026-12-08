@@ -31,6 +31,18 @@ pub trait Introspector: Send + Sync {
     /// # Errors
     /// [`NoAnswer`] when there is no reply to judge.
     fn introspect(&self, session: &SessionKey) -> Result<IntrospectionReply, NoAnswer>;
+
+    /// The provider's reply about the session's edge token at `generation`.
+    ///
+    /// # Errors
+    /// [`NoAnswer`] when there is no reply to judge.
+    fn introspect_generation(
+        &self,
+        session: &SessionKey,
+        _generation: u64,
+    ) -> Result<IntrospectionReply, NoAnswer> {
+        self.introspect(session)
+    }
 }
 
 /// The trees of a session the identity provider ended, to be written to the
@@ -83,11 +95,27 @@ impl<T: Introspector + ?Sized> Introspector for &T {
     fn introspect(&self, session: &SessionKey) -> Result<IntrospectionReply, NoAnswer> {
         (**self).introspect(session)
     }
+
+    fn introspect_generation(
+        &self,
+        session: &SessionKey,
+        generation: u64,
+    ) -> Result<IntrospectionReply, NoAnswer> {
+        (**self).introspect_generation(session, generation)
+    }
 }
 
 impl<T: Introspector + ?Sized> Introspector for Arc<T> {
     fn introspect(&self, session: &SessionKey) -> Result<IntrospectionReply, NoAnswer> {
         (**self).introspect(session)
+    }
+
+    fn introspect_generation(
+        &self,
+        session: &SessionKey,
+        generation: u64,
+    ) -> Result<IntrospectionReply, NoAnswer> {
+        (**self).introspect_generation(session, generation)
     }
 }
 

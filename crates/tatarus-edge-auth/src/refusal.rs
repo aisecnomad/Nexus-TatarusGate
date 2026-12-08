@@ -54,6 +54,9 @@ pub enum Reason {
     /// The proof's key holds as many live proofs as the replay store allows
     /// one key.
     ProofQuotaExceeded,
+    /// The proof's key holds as many live held sessions as the session store
+    /// allows one key.
+    SessionQuotaExceeded,
     /// The route sets `maxAuthAge` and the sign-in is older, or the token
     /// does not say when it was.
     SignInTooOld,
@@ -129,7 +132,10 @@ impl Refusal {
     #[must_use]
     pub fn error_code(&self) -> Option<ErrorCode> {
         match self.reason {
-            Reason::NoCredentials | Reason::StoreUnavailable | Reason::ProofQuotaExceeded => None,
+            Reason::NoCredentials
+            | Reason::StoreUnavailable
+            | Reason::ProofQuotaExceeded
+            | Reason::SessionQuotaExceeded => None,
             Reason::MalformedCredentials | Reason::ProofWithBearer => {
                 Some(ErrorCode::InvalidRequest)
             }
@@ -153,7 +159,7 @@ impl Refusal {
     pub fn status(&self) -> u16 {
         match (self.reason, self.error_code()) {
             (Reason::StoreUnavailable, _) => 503,
-            (Reason::ProofQuotaExceeded, _) => 429,
+            (Reason::ProofQuotaExceeded | Reason::SessionQuotaExceeded, _) => 429,
             (_, Some(ErrorCode::InvalidRequest)) => 400,
             (_, Some(_) | None) => 401,
         }
@@ -164,7 +170,7 @@ impl Refusal {
     pub fn retry_after_secs(&self) -> Option<u32> {
         matches!(
             self.reason,
-            Reason::StoreUnavailable | Reason::ProofQuotaExceeded
+            Reason::StoreUnavailable | Reason::ProofQuotaExceeded | Reason::SessionQuotaExceeded
         )
         .then_some(DEFAULT_RETRY_AFTER_SECS)
     }

@@ -27,15 +27,25 @@
 //! in between: the repeat then revokes the user again. That needs a lift and
 //! a replay inside the issuer's window, and it fails toward revoking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_crypto::{frame_fields, sha256};
 
 /// The default number of tokens [`MemoryReplayStore`] remembers per issuer.
 pub const DEFAULT_CAPACITY: usize = 100_000;
+
+/// How often a full issuer share may sweep expired entries, so repeated
+/// deliveries against a saturated share cannot walk every entry under the
+/// lock on every request.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum distinct signed digests tracked per `(issuer, jti)` key while
+/// live: the original digest plus a small bounded collision list.
+const MAX_DIGESTS_PER_JTI: usize = 8;
 
 /// The identity of a token for the replay check: its issuer and its `jti`,
 /// hashed with their boundaries framed, so the store holds digests and
@@ -117,8 +127,9 @@ pub trait ReplayStore: Send + Sync {
     ) -> Result<Seen, ReplayStoreError>;
 
     /// Remembers an accepted token until `until`, after which its `iat` is
-    /// outside the window and the age check refuses it anyway. A token
-    /// already held under the same key is replaced.
+    /// outside the window and the age check refuses it anyway. On a `jti`
+    /// collision while live, the original `signed_digest` is preserved so
+    /// legitimate retries of the first token remain idempotent.
     ///
     /// # Errors
     /// [`ReplayStoreError::Full`] or [`ReplayStoreError::Unavailable`]. The
@@ -175,13 +186,59 @@ impl<T: ReplayStore + ?Sized> ReplayStore for Arc<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Entry {
-    signed_digest: Sha256Digest,
-    until: UnixMillis,
+    original_digest: Sha256Digest,
+    original_until: UnixMillis,
+    collisions: VecDeque<(Sha256Digest, UnixMillis)>,
 }
 
-type Share = HashMap<Sha256Digest, Entry>;
+impl Entry {
+    fn is_live(&self, now: UnixMillis) -> bool {
+        self.original_until >= now || self.collisions.iter().any(|(_, until)| *until >= now)
+    }
+
+    fn contains_live(&self, signed_digest: &Sha256Digest, now: UnixMillis) -> bool {
+        (self.original_until >= now && self.original_digest == *signed_digest)
+            || self
+                .collisions
+                .iter()
+                .any(|(digest, until)| *until >= now && digest == signed_digest)
+    }
+
+    fn prune_and_promote(&mut self, now: UnixMillis) -> bool {
+        self.collisions.retain(|(_, until)| *until >= now);
+        if self.original_until >= now {
+            return true;
+        }
+        if let Some((next_digest, next_until)) = self.collisions.pop_front() {
+            self.original_digest = next_digest;
+            self.original_until = next_until;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct IssuerShare {
+    entries: HashMap<Sha256Digest, Entry>,
+    last_sweep: Option<UnixMillis>,
+}
+
+impl IssuerShare {
+    fn sweep(&mut self, now: UnixMillis) {
+        if self
+            .last_sweep
+            .is_some_and(|last| now < last.plus(SWEEP_INTERVAL))
+        {
+            return;
+        }
+        self.last_sweep = Some(now);
+        self.entries.retain(|_, entry| entry.prune_and_promote(now));
+    }
+}
 
 /// A replay store in memory, with a bounded share for each issuer.
 ///
@@ -193,7 +250,7 @@ type Share = HashMap<Sha256Digest, Entry>;
 /// [`ReplayStore`].
 #[derive(Debug)]
 pub struct MemoryReplayStore {
-    shares: Mutex<HashMap<Sha256Digest, Share>>,
+    shares: Mutex<HashMap<Sha256Digest, IssuerShare>>,
     capacity_per_issuer: usize,
 }
 
@@ -217,7 +274,7 @@ impl MemoryReplayStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .map(HashMap::len)
+            .map(|share| share.entries.len())
             .sum()
     }
 
@@ -246,15 +303,10 @@ impl ReplayStore for MemoryReplayStore {
         let shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = shares
             .get(&key.issuer)
-            .and_then(|share| share.get(&key.token));
+            .and_then(|share| share.entries.get(&key.token));
         Ok(match entry {
-            Some(entry) if entry.until >= now => {
-                if entry.signed_digest == *signed_digest {
-                    Seen::Same
-                } else {
-                    Seen::Different
-                }
-            }
+            Some(entry) if entry.contains_live(signed_digest, now) => Seen::Same,
+            Some(entry) if entry.is_live(now) => Seen::Different,
             Some(_) | None => Seen::New,
         })
     }
@@ -268,17 +320,42 @@ impl ReplayStore for MemoryReplayStore {
     ) -> Result<(), ReplayStoreError> {
         let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
         let share = shares.entry(key.issuer).or_default();
-        if !share.contains_key(&key.token) && share.len() >= self.capacity_per_issuer {
-            share.retain(|_, entry| entry.until >= now);
-            if share.len() >= self.capacity_per_issuer {
+        if let Some(entry) = share.entries.get_mut(&key.token) {
+            if !entry.prune_and_promote(now) {
+                entry.original_digest = signed_digest;
+                entry.original_until = until;
+                return Ok(());
+            }
+            if entry.original_digest == signed_digest {
+                entry.original_until = entry.original_until.max(until);
+                return Ok(());
+            }
+            if let Some((_, existing_until)) = entry
+                .collisions
+                .iter_mut()
+                .find(|(digest, _)| *digest == signed_digest)
+            {
+                *existing_until = (*existing_until).max(until);
+                return Ok(());
+            }
+            if entry.collisions.len() < MAX_DIGESTS_PER_JTI.saturating_sub(1) {
+                entry.collisions.push_back((signed_digest, until));
+                return Ok(());
+            }
+            return Err(ReplayStoreError::Full);
+        }
+        if share.entries.len() >= self.capacity_per_issuer {
+            share.sweep(now);
+            if share.entries.len() >= self.capacity_per_issuer {
                 return Err(ReplayStoreError::Full);
             }
         }
-        share.insert(
+        share.entries.insert(
             key.token,
             Entry {
-                signed_digest,
-                until,
+                original_digest: signed_digest,
+                original_until: until,
+                collisions: VecDeque::new(),
             },
         );
         Ok(())
@@ -327,11 +404,23 @@ mod tests {
             store.seen(&key, &digest(1), UnixMillis(2_001)),
             Ok(Seen::New)
         );
-        // Remembering again replaces the bytes held under the key.
+        // On collision while live, the original digest is preserved AND the new
+        // digest is also tracked for repeat idempotency.
         store
             .remember(key, digest(2), UnixMillis(3_000), now)
             .unwrap();
+        assert_eq!(store.seen(&key, &digest(1), now), Ok(Seen::Same));
         assert_eq!(store.seen(&key, &digest(2), now), Ok(Seen::Same));
+        assert_eq!(store.seen(&key, &digest(3), now), Ok(Seen::Different));
+        // Once digest(1) expires at 2_001, digest(2) remains live (until 3_000).
+        assert_eq!(
+            store.seen(&key, &digest(1), UnixMillis(2_001)),
+            Ok(Seen::Different)
+        );
+        assert_eq!(
+            store.seen(&key, &digest(2), UnixMillis(2_001)),
+            Ok(Seen::Same)
+        );
     }
 
     #[test]
@@ -339,31 +428,31 @@ mod tests {
         let store = MemoryReplayStore::new(2);
         let now = UnixMillis(0);
         store
-            .remember(ReplayKey::new("i", "1"), digest(1), UnixMillis(10), now)
+            .remember(ReplayKey::new("i", "1"), digest(1), UnixMillis(10_000), now)
             .unwrap();
         store
-            .remember(ReplayKey::new("i", "2"), digest(2), UnixMillis(20), now)
+            .remember(ReplayKey::new("i", "2"), digest(2), UnixMillis(20_000), now)
             .unwrap();
         assert_eq!(
-            store.remember(ReplayKey::new("i", "3"), digest(3), UnixMillis(30), now),
+            store.remember(ReplayKey::new("i", "3"), digest(3), UnixMillis(30_000), now),
             Err(ReplayStoreError::Full)
         );
         // Remembering a key that is already held never needs room.
         store
-            .remember(ReplayKey::new("i", "2"), digest(2), UnixMillis(25), now)
+            .remember(ReplayKey::new("i", "2"), digest(2), UnixMillis(25_000), now)
             .unwrap();
-        // At 15 the first entry has expired and is swept to make room.
+        // At 15 s (past SWEEP_INTERVAL) the first entry has expired and is swept to make room.
         store
             .remember(
                 ReplayKey::new("i", "3"),
                 digest(3),
-                UnixMillis(30),
-                UnixMillis(15),
+                UnixMillis(30_000),
+                UnixMillis(15_000),
             )
             .unwrap();
         assert_eq!(store.len(), 2);
         assert_eq!(
-            store.seen(&ReplayKey::new("i", "1"), &digest(1), UnixMillis(15)),
+            store.seen(&ReplayKey::new("i", "1"), &digest(1), UnixMillis(15_000)),
             Ok(Seen::New)
         );
     }
@@ -390,5 +479,78 @@ mod tests {
             Ok(Seen::Same)
         );
         assert_eq!(store.len(), 3);
+    }
+
+    #[test]
+    fn a_full_share_sweeps_at_most_once_per_sweep_interval() {
+        let store = MemoryReplayStore::new(1);
+        store
+            .remember(
+                ReplayKey::new("i", "short"),
+                digest(1),
+                UnixMillis(5_200),
+                UnixMillis(0),
+            )
+            .unwrap();
+        // At 5.0 s the entry is still live; sweep runs and sets last_sweep = 5.0 s.
+        assert_eq!(
+            store.remember(
+                ReplayKey::new("i", "next"),
+                digest(2),
+                UnixMillis(60_000),
+                UnixMillis(5_000),
+            ),
+            Err(ReplayStoreError::Full)
+        );
+        // At 5.5 s the entry has expired, but sweep is throttled within SWEEP_INTERVAL (1 s).
+        assert_eq!(
+            store.remember(
+                ReplayKey::new("i", "next"),
+                digest(2),
+                UnixMillis(60_000),
+                UnixMillis(5_500),
+            ),
+            Err(ReplayStoreError::Full)
+        );
+        // Meanwhile another issuer's share is unaffected by issuer "i"'s sweep throttle.
+        store
+            .remember(
+                ReplayKey::new("other", "x"),
+                digest(9),
+                UnixMillis(60_000),
+                UnixMillis(5_500),
+            )
+            .unwrap();
+        // At 6.0 s SWEEP_INTERVAL has elapsed, so issuer "i" sweeps and admits "next".
+        store
+            .remember(
+                ReplayKey::new("i", "next"),
+                digest(2),
+                UnixMillis(60_000),
+                UnixMillis(6_000),
+            )
+            .unwrap();
+        assert_eq!(
+            store.seen(&ReplayKey::new("i", "next"), &digest(2), UnixMillis(6_000)),
+            Ok(Seen::Same)
+        );
+    }
+
+    #[test]
+    fn jti_collisions_are_bounded_and_never_evict_the_original_digest() {
+        let store = MemoryReplayStore::new(4);
+        let key = ReplayKey::new("i", "shared-jti");
+        let now = UnixMillis(1_000);
+        let until = UnixMillis(10_000);
+        for b in 0..u8::try_from(MAX_DIGESTS_PER_JTI).unwrap() {
+            store.remember(key, digest(b), until, now).unwrap();
+        }
+        // Exceeding MAX_DIGESTS_PER_JTI fails boundedly rather than evicting digest(0).
+        assert_eq!(
+            store.remember(key, digest(99), until, now),
+            Err(ReplayStoreError::Full)
+        );
+        assert_eq!(store.seen(&key, &digest(0), now), Ok(Seen::Same));
+        assert_eq!(store.seen(&key, &digest(99), now), Ok(Seen::Different));
     }
 }

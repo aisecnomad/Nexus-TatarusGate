@@ -1,6 +1,7 @@
 """Track verified user sessions in the single-node identity reference rig."""
 
 import hashlib
+import http.client
 import time
 from dataclasses import dataclass
 
@@ -30,7 +31,7 @@ class EdgeGrant:
     @classmethod
     def verify(cls, token, verify):
         if not isinstance(token, str) or not token or not token.isascii():
-            raise ValueError("edge credential must be a non-empty ASCII token")
+            raise ValueError("edge credential must be non-empty ASCII")
         claims = verify(token)
         if any(not isinstance(claims.get(k), str) or not claims[k] for k in ("iss", "sub", "sid", "jti", "azp")):
             raise ValueError("verified user credential lacks a session binding")
@@ -43,10 +44,11 @@ class EdgeGrant:
                    claims["iat"], claims["exp"], handle, hashlib.sha256(token.encode("ascii")).hexdigest())
 
     def matches(self, answer):
+        iat_ok = "iat" not in answer or (type(answer["iat"]) is int and answer["iat"] == self.issued)
         return (answer.get("iss") == self.issuer and answer.get("sub") == self.subject
                 and answer.get("sid") == self.sid and answer.get("jti") == self.token_id
                 and answer.get("client_id") == self.client_id and type(answer.get("exp")) is int
-                and answer["exp"] == self.expires)
+                and answer["exp"] == self.expires and iat_ok)
 
 
 class SessionTrees:
@@ -73,8 +75,12 @@ class SessionTrees:
             now = self.now()
             if not grant.issued <= now < grant.expires:
                 raise ValueError("edge credential is outside its lifetime")
+            if db.execute("SELECT 1 FROM revoked WHERE txn=?", (txn,)).fetchone() is not None:
+                raise ValueError("delegation tree is revoked")
             row = db.execute("SELECT fingerprint,issued,closed FROM idp_session WHERE handle=?",
                              (grant.handle,)).fetchone()
+            # iat has 1-second resolution; accepting another token with row[1] == grant.issued
+            # would let an out-of-order same-second sibling token evict and ban the live token.
             if row and (row[2] or (row[0] != grant.fingerprint and row[1] >= grant.issued)):
                 raise ValueError("closed session or superseded edge credential")
             db.execute("""INSERT INTO idp_session VALUES (?,?,?,?,0) ON CONFLICT(handle) DO UPDATE SET
@@ -118,8 +124,9 @@ class SessionTrees:
         try:
             answer = introspect(grant.token)
         except Exception:
-            # L-128-2: Treat any unexpected introspection client failure as
-            # transient unavailability rather than killing the polling loop.
+            # L-128-2: Treat any unexpected introspection client failure (incl.
+            # http.client.HTTPException, OSError, ValueError) as transient
+            # unavailability rather than killing the polling loop.
             return "unavailable"
         if not isinstance(answer, dict) or type(answer.get("active")) is not bool:
             return "unavailable"
@@ -147,7 +154,7 @@ class SessionTrees:
             sleep(max(0, due - clock()))
             started = clock()
             latest = self._live_grants.get(handle)
-            if latest is not None and latest.issued >= current.issued:
+            if latest is not None and latest.issued > current.issued:
                 current = latest
             status = self.poll(current, introspect)
             if status == "idle":

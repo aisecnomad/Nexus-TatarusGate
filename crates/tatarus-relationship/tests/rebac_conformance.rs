@@ -5,14 +5,22 @@
 
 use std::time::Duration;
 
-use tatarus_core::{Effect, Reason, Subject, UnixMillis};
+use tatarus_core::{Effect, Namespace, Reason, Subject, UnixMillis};
 use tatarus_relationship::{
-    InMemoryOpenFga, MAX_CACHE_TTL, MAX_TRAVERSAL_DEPTH, RecordRef, Relation, RelationshipAdapter,
-    RelationshipDenyReason, RelationshipOutcome, RelationshipQuery, StoreError, TaskId, TaskScope,
-    TypeError,
+    GroupId, InMemoryOpenFga, MAX_CACHE_TTL, MAX_TRAVERSAL_DEPTH, Principal, RecordRef, Relation,
+    RelationshipAdapter, RelationshipDenyReason, RelationshipOutcome, RelationshipQuery,
+    RelationshipStorePort, StoreCheckReply, StoreError, StoreId, TaskId, TaskScope, TypeError,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+fn tenant(name: &str) -> Namespace {
+    Namespace::parse(name).unwrap()
+}
+
+fn store_id(id: &str) -> StoreId {
+    StoreId::parse(id).unwrap()
+}
 
 fn user() -> Subject {
     Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap()
@@ -34,9 +42,15 @@ fn task(s: &str) -> TaskId {
     TaskId::parse(s).unwrap()
 }
 
+fn group(s: &str) -> GroupId {
+    GroupId::parse(s).unwrap()
+}
+
 #[test]
 fn four_case_truth_table_requires_both_user_relationship_and_task_scope() {
     let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
     let subj = user();
     let rel = editor();
     let tid = task("task_refund_42");
@@ -46,10 +60,10 @@ fn four_case_truth_table_requires_both_user_relationship_and_task_scope() {
     let r_scope_only = rec("order:ord_3");
     let r_neither = rec("order:ord_4");
 
-    store.grant_direct(subj.as_str(), rel.clone(), r_both.clone());
+    store.grant_user(&subj, rel.clone(), r_both.clone());
     store.add_task_record(tid.clone(), r_both.clone());
 
-    store.grant_direct(subj.as_str(), rel.clone(), r_rel_only.clone());
+    store.grant_user(&subj, rel.clone(), r_rel_only.clone());
     store.add_task_record(tid.clone(), r_scope_only.clone());
 
     let mut adapter = RelationshipAdapter::default();
@@ -58,6 +72,8 @@ fn four_case_truth_table_requires_both_user_relationship_and_task_scope() {
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -79,6 +95,8 @@ fn four_case_truth_table_requires_both_user_relationship_and_task_scope() {
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -98,10 +116,13 @@ fn four_case_truth_table_requires_both_user_relationship_and_task_scope() {
         }
     );
 
-    // Case 3: NO relationship AND in-set -> 403 NoUserRelationship (`POL-010`, `POL-129`).
+    // Case 3: NO relationship AND in-set -> 403 NoUserRelationship (`POL-010`, `POL-129`),
+    // never leaking `record_in_task_scope: true` on `Denied` (`TG-AUD-025`).
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -117,7 +138,7 @@ fn four_case_truth_table_requires_both_user_relationship_and_task_scope() {
             http_status: 403,
             reason: Reason::PolicyDenied,
             detail: RelationshipDenyReason::NoUserRelationship,
-            record_in_task_scope: true,
+            record_in_task_scope: false,
         }
     );
 
@@ -125,6 +146,8 @@ fn four_case_truth_table_requires_both_user_relationship_and_task_scope() {
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -148,16 +171,20 @@ fn four_case_truth_table_requires_both_user_relationship_and_task_scope() {
 #[test]
 fn optional_route_and_recordless_call_never_query_store() {
     let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
     let subj = user();
     let rel = viewer();
     let tid = task("task_1");
     let record = rec("doc:d1");
     let mut adapter = RelationshipAdapter::default();
 
-    // Route does not require check (`ARCH-183`) -> Skipped, zero queries.
+    // Route does not require check (`ARCH-183`) -> Skipped { record_in_task_scope: false }, zero queries.
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: false,
                 subject: &subj,
                 relation: &rel,
@@ -169,14 +196,18 @@ fn optional_route_and_recordless_call_never_query_store() {
             &mut store,
             T0,
         ),
-        RelationshipOutcome::Skipped
+        RelationshipOutcome::Skipped {
+            record_in_task_scope: false,
+        }
     );
     assert_eq!(store.query_count, 0);
 
-    // Route requires check, but tool call names NO record (`LIFE-051`) -> Skipped, zero queries.
+    // Route requires check, but tool call names NO record (`LIFE-051`) -> Skipped { record_in_task_scope: false }, zero queries.
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -188,7 +219,9 @@ fn optional_route_and_recordless_call_never_query_store() {
             &mut store,
             T0,
         ),
-        RelationshipOutcome::Skipped
+        RelationshipOutcome::Skipped {
+            record_in_task_scope: false,
+        }
     );
     assert_eq!(store.query_count, 0);
 }
@@ -217,15 +250,19 @@ fn task_scope_only_narrows_across_hops_and_intersects_live_check() {
 
     // Even if OpenFGA still lists B in task_tree_1, the narrowed token_task_scope (`{A}`) blocks B!
     let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
     let subj = user();
     let rel = editor();
-    store.grant_direct(subj.as_str(), rel.clone(), b.clone());
+    store.grant_user(&subj, rel.clone(), b.clone());
     store.add_task_record(tid.clone(), b.clone());
 
     let mut adapter = RelationshipAdapter::default();
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -249,11 +286,13 @@ fn task_scope_only_narrows_across_hops_and_intersects_live_check() {
 #[test]
 fn deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s() {
     let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
     let subj = user();
     let rel = viewer();
     let tid = task("task_cache");
     let record = rec("customer:c_42");
-    store.grant_direct(subj.as_str(), rel.clone(), record.clone());
+    store.grant_user(&subj, rel.clone(), record.clone());
     store.add_task_record(tid.clone(), record.clone());
 
     let mut adapter = RelationshipAdapter::default();
@@ -263,6 +302,8 @@ fn deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s(
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -285,6 +326,8 @@ fn deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s(
     assert!(matches!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -310,6 +353,8 @@ fn deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s(
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -331,6 +376,8 @@ fn deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s(
     assert!(matches!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -349,6 +396,8 @@ fn deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s(
     assert!(matches!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -367,6 +416,8 @@ fn deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s(
     assert!(matches!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &editor(),
@@ -392,6 +443,8 @@ fn cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected()
     assert!(TaskId::parse("task 1").is_err());
 
     let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
     let subj = user();
     let rel = viewer();
     let tid = task("task_cyc");
@@ -399,15 +452,19 @@ fn cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected()
     store.add_task_record(tid.clone(), record.clone());
 
     // Create a group cycle: subj -> g1 -> g2 -> g1 (no grant anywhere).
-    store.add_group_member(subj.as_str(), "group:g1");
-    store.add_group_member("group:g1", "group:g2");
-    store.add_group_member("group:g2", "group:g1");
+    let g1 = group("group:g1");
+    let g2 = group("group:g2");
+    store.add_user_to_group(&subj, g1.clone());
+    store.add_subgroup(g1.clone(), g2.clone());
+    store.add_subgroup(g2, g1);
 
     let mut adapter = RelationshipAdapter::default();
-    // Terminates cleanly without infinite loop and denies.
+    // Terminates cleanly without infinite loop and denies with `record_in_task_scope: false`.
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -423,22 +480,26 @@ fn cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected()
             http_status: 403,
             reason: Reason::PolicyDenied,
             detail: RelationshipDenyReason::NoUserRelationship,
-            record_in_task_scope: true,
+            record_in_task_scope: false,
         }
     );
 
     // Over-deep chain exceeding MAX_TRAVERSAL_DEPTH fails closed as 503 TraversalLimitExceeded.
     let mut deep_store = InMemoryOpenFga::new();
     deep_store.add_task_record(tid.clone(), record.clone());
-    let mut prev = subj.as_str().to_owned();
-    for i in 0..=MAX_TRAVERSAL_DEPTH {
-        let next = format!("group:lvl_{i}");
-        deep_store.add_group_member(prev, next.clone());
+    let first_group = group("group:lvl_0");
+    deep_store.add_user_to_group(&subj, first_group.clone());
+    let mut prev = first_group;
+    for i in 1..=MAX_TRAVERSAL_DEPTH {
+        let next = group(&format!("group:lvl_{i}"));
+        deep_store.add_subgroup(prev, next.clone());
         prev = next;
     }
     assert!(matches!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -458,12 +519,14 @@ fn cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected()
 #[test]
 fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fail_closed() {
     let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
     let subj = user();
     let rel = viewer();
     let tid_a = task("task_alpha");
     let tid_b = task("task_beta");
     let record = rec("doc:sensitive_1");
-    store.grant_direct(subj.as_str(), rel.clone(), record.clone());
+    store.grant_user(&subj, rel.clone(), record.clone());
     store.add_task_record(tid_a.clone(), record.clone());
     store.add_task_record(tid_b.clone(), record.clone());
 
@@ -473,6 +536,8 @@ fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fa
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -497,6 +562,8 @@ fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fa
     assert_eq!(
         adapter.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -521,6 +588,8 @@ fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fa
         assert!(matches!(
             adapter.evaluate(
                 &RelationshipQuery {
+                    tenant: &t,
+                    store_id: &sid,
                     route_requires_check: true,
                     subject: &subj,
                     relation: &rel,
@@ -542,6 +611,8 @@ fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fa
     assert!(matches!(
         zero_ttl.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -559,6 +630,8 @@ fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fa
     assert!(matches!(
         zero_ttl.evaluate(
             &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
                 route_requires_check: true,
                 subject: &subj,
                 relation: &rel,
@@ -630,58 +703,509 @@ fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fa
 }
 
 #[test]
-fn late_authoritative_deny_overrides_stale_cached_allow_and_evicts_cache() {
-    // Covers `CC-SWARM-021`: if OpenFGA answers after the 50 ms deadline with an
-    // authoritative DENY (e.g. relationship just revoked), the adapter MUST honor
-    // the fresh deny and evict the stale positive cache entry instead of serving
-    // the stale allow.
+fn cache_key_isolates_tenants_and_store_ids_and_bound_scope_blocks_cross_tenant() {
     let mut store = InMemoryOpenFga::new();
-    let subj = user();
+    let svc = Subject::parse("spiffe://prod.example/ns/shared/sa/worker").unwrap();
     let rel = viewer();
-    let tid = task("task_late_deny");
-    let record = rec("doc:revoked_rec");
-    store.grant_direct(subj.as_str(), rel.clone(), record.clone());
+    let tid = task("task_shared");
+    let record = rec("doc:1");
+    store.grant_user(&svc, rel.clone(), record.clone());
     store.add_task_record(tid.clone(), record.clone());
-    store.simulated_latency = Duration::from_millis(2);
+
+    let tenant_a = tenant("alpha");
+    let tenant_b = tenant("beta");
+    let store_1 = store_id("store-1");
+    let store_2 = store_id("store-2");
 
     let mut adapter = RelationshipAdapter::default();
-    let q = RelationshipQuery {
-        route_requires_check: true,
-        subject: &subj,
-        relation: &rel,
-        record: Some(&record),
-        task_id: &tid,
-        token_task_scope: None,
-        tool_effect: Effect::ReadOnly,
-    };
-
-    // t0: fast allow populates the ReadOnly cache.
     assert_eq!(
-        adapter.evaluate(&q, &mut store, T0),
+        adapter.evaluate(
+            &RelationshipQuery {
+                tenant: &tenant_a,
+                store_id: &store_1,
+                route_requires_check: true,
+                subject: &svc,
+                relation: &rel,
+                record: Some(&record),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0,
+        ),
         RelationshipOutcome::Allowed {
             record_in_task_scope: true,
             served_from_cache: false,
         }
     );
 
-    // t0 + 1s: relationship is revoked AND store answers slowly (60 ms > 50 ms deadline).
-    // Adapter MUST return Denied (NOT stale Allowed{served_from_cache: true})!
-    let mut revoked_store = InMemoryOpenFga::new();
-    revoked_store.add_task_record(tid.clone(), record.clone());
-    revoked_store.simulated_latency = Duration::from_millis(60);
+    // Outage: tenant `beta` on same `store_1` MUST NOT receive tenant `alpha`'s cached entry!
+    store.forced_error = Some(StoreError::Unavailable);
     assert!(matches!(
-        adapter.evaluate(&q, &mut revoked_store, T0.plus(Duration::from_secs(1))),
-        RelationshipOutcome::Denied {
-            detail: RelationshipDenyReason::NoUserRelationship,
-            ..
-        }
-    ));
-
-    // t0 + 2s: if OpenFGA now goes completely unavailable, the evicted cache entry must NOT
-    // resurrect the revoked allow (fails closed with 503).
-    revoked_store.forced_error = Some(StoreError::Unavailable);
-    assert!(matches!(
-        adapter.evaluate(&q, &mut revoked_store, T0.plus(Duration::from_secs(2))),
+        adapter.evaluate(
+            &RelationshipQuery {
+                tenant: &tenant_b,
+                store_id: &store_1,
+                route_requires_check: true,
+                subject: &svc,
+                relation: &rel,
+                record: Some(&record),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0.plus(Duration::from_millis(500)),
+        ),
         RelationshipOutcome::Outage(ref o) if o.http_status == 503
     ));
+
+    // Outage: same tenant `alpha` on different `store_2` MUST NOT receive `store_1`'s cached entry!
+    assert!(matches!(
+        adapter.evaluate(
+            &RelationshipQuery {
+                tenant: &tenant_a,
+                store_id: &store_2,
+                route_requires_check: true,
+                subject: &svc,
+                relation: &rel,
+                record: Some(&record),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0.plus(Duration::from_millis(500)),
+        ),
+        RelationshipOutcome::Outage(ref o) if o.http_status == 503
+    ));
+
+    // Bound adapter refuses cross-tenant or cross-store queries fail-closed with zero store calls.
+    store.forced_error = None;
+    let before_queries = store.query_count;
+    let mut bound = RelationshipAdapter::default().bind_scope(tenant_a, store_1);
+    assert_eq!(
+        bound.evaluate(
+            &RelationshipQuery {
+                tenant: &tenant_b,
+                store_id: &store_2,
+                route_requires_check: true,
+                subject: &svc,
+                relation: &rel,
+                record: Some(&record),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0,
+        ),
+        RelationshipOutcome::Denied {
+            http_status: 403,
+            reason: Reason::PolicyDenied,
+            detail: RelationshipDenyReason::NoRelationshipAndOutsideTaskScope,
+            record_in_task_scope: false,
+        }
+    );
+    assert_eq!(store.query_count, before_queries);
+}
+
+#[test]
+fn skipped_decisions_bind_token_task_scope_and_keep_record_in_task_scope_false() {
+    let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
+    let subj = user();
+    let rel = viewer();
+    let tid = task("task_alpha");
+    let other_tid = task("task_beta");
+    let rec_a = rec("doc:a");
+    let rec_b = rec("doc:b");
+    let scope_a = TaskScope::new(tid.clone(), [rec_a.clone()]).unwrap();
+    let mut adapter = RelationshipAdapter::default();
+
+    // 1. Mismatched `token_task_scope` on a recordless checked route MUST deny (`RecordOutsideTaskScope`),
+    //    never silently `Skipped` (`NTG-SWARM-027`).
+    let outcome = adapter.evaluate(
+        &RelationshipQuery {
+            tenant: &t,
+            store_id: &sid,
+            route_requires_check: true,
+            subject: &subj,
+            relation: &rel,
+            record: None,
+            task_id: &other_tid,
+            token_task_scope: Some(&scope_a),
+            tool_effect: Effect::ReadOnly,
+        },
+        &mut store,
+        T0,
+    );
+    assert_eq!(
+        outcome,
+        RelationshipOutcome::Denied {
+            http_status: 403,
+            reason: Reason::PolicyDenied,
+            detail: RelationshipDenyReason::RecordOutsideTaskScope,
+            record_in_task_scope: false,
+        }
+    );
+    assert!(!outcome.record_in_task_scope());
+
+    // 2. Out-of-scope record on `!route_requires_check` route MUST deny with zero store queries.
+    let outcome2 = adapter.evaluate(
+        &RelationshipQuery {
+            tenant: &t,
+            store_id: &sid,
+            route_requires_check: false,
+            subject: &subj,
+            relation: &rel,
+            record: Some(&rec_b),
+            task_id: &tid,
+            token_task_scope: Some(&scope_a),
+            tool_effect: Effect::ReadOnly,
+        },
+        &mut store,
+        T0,
+    );
+    assert_eq!(
+        outcome2,
+        RelationshipOutcome::Denied {
+            http_status: 403,
+            reason: Reason::PolicyDenied,
+            detail: RelationshipDenyReason::RecordOutsideTaskScope,
+            record_in_task_scope: false,
+        }
+    );
+
+    // 3. Matching `token_task_scope` on a recordless call returns `Skipped { record_in_task_scope: false }`.
+    let skipped = adapter.evaluate(
+        &RelationshipQuery {
+            tenant: &t,
+            store_id: &sid,
+            route_requires_check: true,
+            subject: &subj,
+            relation: &rel,
+            record: None,
+            task_id: &tid,
+            token_task_scope: Some(&scope_a),
+            tool_effect: Effect::ReadOnly,
+        },
+        &mut store,
+        T0,
+    );
+    assert_eq!(
+        skipped,
+        RelationshipOutcome::Skipped {
+            record_in_task_scope: false,
+        }
+    );
+    assert!(!skipped.record_in_task_scope());
+    assert_eq!(store.query_count, 0);
+}
+
+#[test]
+fn identifiers_reject_dot_and_dotdot_path_segments() {
+    for bad_rec in ["doc:.", "doc:..", ".:1", "..:1", "doc:a..b", "doc:..x"] {
+        assert!(
+            matches!(
+                RecordRef::parse(bad_rec),
+                Err(TypeError::InvalidCharacters { .. })
+            ),
+            "expected InvalidCharacters for {bad_rec}"
+        );
+    }
+    for bad_seg in [".", "..", "a..b", "..x", "x.."] {
+        assert!(Relation::parse(bad_seg).is_err(), "relation {bad_seg}");
+        assert!(TaskId::parse(bad_seg).is_err(), "task {bad_seg}");
+        assert!(StoreId::parse(bad_seg).is_err(), "store {bad_seg}");
+        assert!(GroupId::parse(bad_seg).is_err(), "group {bad_seg}");
+    }
+    assert!(GroupId::parse("group:..").is_err());
+    assert!(GroupId::parse("group:.").is_err());
+
+    // Valid single-dot filenames/versions still parse cleanly.
+    assert!(RecordRef::parse("doc:report_v1.2.pdf").is_ok());
+    assert!(StoreId::parse("store.v1").is_ok());
+}
+
+#[test]
+fn fifo_cache_eviction_is_bounded_and_evicts_oldest_inserted() {
+    let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
+    let subj = user();
+    let rel = viewer();
+    let tid = task("task_fifo");
+    let r1 = rec("doc:1");
+    let r2 = rec("doc:2");
+    let r3 = rec("doc:3");
+
+    for r in [&r1, &r2, &r3] {
+        store.grant_user(&subj, rel.clone(), r.clone());
+        store.add_task_record(tid.clone(), r.clone());
+    }
+
+    let mut adapter = RelationshipAdapter::new(MAX_CACHE_TTL, 2);
+    for (idx, r) in [&r1, &r2].into_iter().enumerate() {
+        let now = T0.plus(Duration::from_millis(u64::try_from(idx).unwrap()));
+        assert!(matches!(
+            adapter.evaluate(
+                &RelationshipQuery {
+                    tenant: &t,
+                    store_id: &sid,
+                    route_requires_check: true,
+                    subject: &subj,
+                    relation: &rel,
+                    record: Some(r),
+                    task_id: &tid,
+                    token_task_scope: None,
+                    tool_effect: Effect::ReadOnly,
+                },
+                &mut store,
+                now,
+            ),
+            RelationshipOutcome::Allowed { .. }
+        ));
+    }
+    assert_eq!(adapter.cache_len(), 2);
+
+    // Refreshing `r1` updates its value in place without evicting `r2` or growing cache.
+    assert!(matches!(
+        adapter.evaluate(
+            &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
+                route_requires_check: true,
+                subject: &subj,
+                relation: &rel,
+                record: Some(&r1),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0.plus(Duration::from_millis(10)),
+        ),
+        RelationshipOutcome::Allowed { .. }
+    ));
+    assert_eq!(adapter.cache_len(), 2);
+
+    // Inserting `r3` evicts `r1` (first-in, first-out) in O(1) while retaining `r2` and `r3`.
+    assert!(matches!(
+        adapter.evaluate(
+            &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
+                route_requires_check: true,
+                subject: &subj,
+                relation: &rel,
+                record: Some(&r3),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0.plus(Duration::from_millis(20)),
+        ),
+        RelationshipOutcome::Allowed { .. }
+    ));
+    assert_eq!(adapter.cache_len(), 2);
+
+    store.forced_error = Some(StoreError::Unavailable);
+    // `r1` was FIFO-evicted -> 503 Outage; `r2` and `r3` are still cached.
+    assert!(matches!(
+        adapter.evaluate(
+            &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
+                route_requires_check: true,
+                subject: &subj,
+                relation: &rel,
+                record: Some(&r1),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0.plus(Duration::from_millis(30)),
+        ),
+        RelationshipOutcome::Outage(_)
+    ));
+    for r in [&r2, &r3] {
+        assert_eq!(
+            adapter.evaluate(
+                &RelationshipQuery {
+                    tenant: &t,
+                    store_id: &sid,
+                    route_requires_check: true,
+                    subject: &subj,
+                    relation: &rel,
+                    record: Some(r),
+                    task_id: &tid,
+                    token_task_scope: None,
+                    tool_effect: Effect::ReadOnly,
+                },
+                &mut store,
+                T0.plus(Duration::from_millis(30)),
+            ),
+            RelationshipOutcome::Allowed {
+                record_in_task_scope: true,
+                served_from_cache: true,
+            }
+        );
+    }
+}
+
+#[test]
+fn evaluator_separates_user_and_group_namespaces_and_enforces_wall_clock_deadline() {
+    let victim = Subject::parse("usr_1111111111111111").unwrap();
+    let attacker = Subject::parse("usr_2222222222222222").unwrap();
+    let svc = Subject::parse("spiffe://prod.example/ns/a/sa/b").unwrap();
+
+    // `GroupId` rejects user and service subject formats (`TG-AUD-096`).
+    assert!(GroupId::parse(victim.as_str()).is_err());
+    assert!(GroupId::parse(svc.as_str()).is_err());
+    assert!(GroupId::parse("user:alice").is_err());
+
+    let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
+    let rel = viewer();
+    let tid = task("task_ns");
+    let secret = rec("doc:secret");
+    let admins = group("group:admins");
+    let leads = group("group:leads");
+
+    store.grant_principal(Principal::User(victim.clone()), rel.clone(), secret.clone());
+    store.grant_principal(
+        Principal::Group(admins.clone()),
+        rel.clone(),
+        secret.clone(),
+    );
+    store.add_subgroup(leads.clone(), admins);
+    store.add_user_to_group(&attacker, leads);
+    store.add_task_record(tid.clone(), secret.clone());
+
+    let mut adapter = RelationshipAdapter::default();
+    // Attacker gets access ONLY through legitimate `leads -> admins` membership;
+    // victim's direct permissions stay strictly isolated from attacker when not in `admins`.
+    assert_eq!(
+        adapter.evaluate(
+            &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
+                route_requires_check: true,
+                subject: &attacker,
+                relation: &rel,
+                record: Some(&secret),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0,
+        ),
+        RelationshipOutcome::Allowed {
+            record_in_task_scope: true,
+            served_from_cache: false,
+        }
+    );
+
+    // Wall-clock slow store that lies about `elapsed = 1ms` still times out (`TG-AUD-096`).
+    struct DishonestSlowStore;
+    impl RelationshipStorePort for DishonestSlowStore {
+        fn check(
+            &mut self,
+            _subject: &Subject,
+            _relation: &Relation,
+            _record: &RecordRef,
+            _task_id: &TaskId,
+            _deadline: Duration,
+        ) -> Result<StoreCheckReply, StoreError> {
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(StoreCheckReply {
+                user_has_relationship: true,
+                record_in_task_scope: true,
+                elapsed: Duration::from_millis(1),
+            })
+        }
+    }
+
+    let mut slow = DishonestSlowStore;
+    let mut fresh_adapter = RelationshipAdapter::default();
+    assert!(matches!(
+        fresh_adapter.evaluate(
+            &RelationshipQuery {
+                tenant: &t,
+                store_id: &sid,
+                route_requires_check: true,
+                subject: &victim,
+                relation: &rel,
+                record: Some(&secret),
+                task_id: &tid,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut slow,
+            T0,
+        ),
+        RelationshipOutcome::Outage(ref o)
+            if o.http_status == 503 && o.detail == StoreError::Timeout
+    ));
+}
+
+#[test]
+fn late_authoritative_deny_evicts_cached_allow_and_denies_immediately() {
+    let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
+    let subj = user();
+    let rel = viewer();
+    let tid = task("task_late_deny");
+    let r = rec("doc:revoked");
+
+    store.grant_user(&subj, rel.clone(), r.clone());
+    store.add_task_record(tid.clone(), r.clone());
+
+    let mut adapter = RelationshipAdapter::default();
+    let query = RelationshipQuery {
+        tenant: &t,
+        store_id: &sid,
+        route_requires_check: true,
+        subject: &subj,
+        relation: &rel,
+        record: Some(&r),
+        task_id: &tid,
+        token_task_scope: None,
+        tool_effect: Effect::ReadOnly,
+    };
+
+    // t0: fast positive answer populates cache.
+    assert_eq!(
+        adapter.evaluate(&query, &mut store, T0),
+        RelationshipOutcome::Allowed {
+            record_in_task_scope: true,
+            served_from_cache: false,
+        }
+    );
+    assert_eq!(adapter.cache_len(), 1);
+
+    // t0 + 1s: relationship is revoked AND the store answers slowly (60 ms > 50 ms).
+    // `CC-SWARM-021`: The authoritative negative answer must evict the cached allow
+    // and return `Denied` immediately rather than serving the stale cached allow.
+    let mut revoked_store = InMemoryOpenFga::new();
+    revoked_store.add_task_record(tid.clone(), r.clone());
+    revoked_store.simulated_latency = Duration::from_millis(60);
+    assert_eq!(
+        adapter.evaluate(&query, &mut revoked_store, T0.plus(Duration::from_secs(1))),
+        RelationshipOutcome::Denied {
+            http_status: 403,
+            reason: tatarus_core::Reason::PolicyDenied,
+            detail: tatarus_relationship::RelationshipDenyReason::NoUserRelationship,
+            record_in_task_scope: false,
+        }
+    );
+    assert_eq!(adapter.cache_len(), 0);
 }

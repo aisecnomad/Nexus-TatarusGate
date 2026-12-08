@@ -173,3 +173,43 @@ class SessionChecks(unittest.TestCase):
             raise RuntimeError("unexpected HTTP client crash")
 
         self.assertEqual(self.registry.poll(self.grant, explode), "unavailable")
+
+    def test_http_exception_same_second_sibling_revoked_attach_and_iat_correlation(self):
+        import http.client
+
+        # http.client.HTTPException (e.g. RemoteDisconnected) degrades cleanly to "unavailable".
+        def disconnected(_):
+            raise http.client.RemoteDisconnected("peer closed connection without response")
+
+        self.assertEqual(self.registry.poll(self.grant, disconnected), "unavailable")
+        self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
+
+        # Non-ASCII raw edge token raises clean ValueError instead of UnicodeEncodeError.
+        with self.assertRaisesRegex(ValueError, "non-empty ASCII"):
+            EdgeGrant.verify("token-\u202e-bidi", lambda _: self.claims)
+
+        # Mismatched iat in introspection reply returns "unavailable".
+        bad_iat = {"active": True, **self.claims, "client_id": self.grant.client_id, "iat": self.now - 5}
+        self.assertEqual(self.registry.poll(self.grant, lambda _: bad_iat), "unavailable")
+
+        # Same-second sibling token (iat == self.now, different jti) cannot evict or ban the
+        # live credential; monotonic iat > row[1] is required to supersede.
+        same_sec_sibling = self.new_grant(jti="same-second-sibling", iat=self.now, exp=self.now + 1600)
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.registry.attach(same_sec_sibling, self.txn)
+        self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
+
+        # Attaching an already-revoked delegation tree fails closed without altering the session.
+        revoked_txn = lab.new_txn()
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("INSERT INTO revoked(txn) VALUES (?)", (revoked_txn,))
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            self.registry.attach(self.grant, revoked_txn)
+
+        # Strictly newer second (iat > row[1]) supersedes self.grant cleanly.
+        self.now += 1
+        next_sec = self.new_grant(jti="next-second-refresh", iat=self.now, exp=self.now + 1600)
+        self.registry.attach(next_sec, self.txn)
+        self.assertTrue(self.registry.mint(next_sec, self.txn, lambda *_: True))
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.registry.attach(self.grant, self.txn)

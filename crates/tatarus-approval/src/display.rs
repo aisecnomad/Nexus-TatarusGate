@@ -13,6 +13,7 @@
 
 use tatarus_canon::to_canonical_string;
 use tatarus_core::{DataZone, Sha256Digest, TaintFlags};
+use tatarus_crypto::{constant_time_eq, sha256};
 use tatarus_policy::CodeMode;
 
 use crate::ApprovalError;
@@ -54,12 +55,24 @@ impl SanitizedText {
     }
 }
 
+impl std::fmt::Display for SanitizedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// Sanitizes `raw` for human display (`ADR 0012`).
 ///
 /// Replaces ASCII C0/DEL, Unicode C1, bidirectional overrides/isolates/marks
 /// (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`),
-/// zero-width/invisible formatters (`U+00AD`, `U+200B..=U+200D`, `U+2060`,
-/// `U+FEFF`), and line/paragraph separators (`U+2028`, `U+2029`) with `U+FFFD`.
+/// zero-width/invisible fillers and formatters (`U+00AD`, `U+034F`,
+/// `U+115F..=U+1160`, `U+17B4..=U+17B5`, `U+180B..=U+180F`, `U+200B..=U+200D`,
+/// `U+2060..=U+2064`, `U+206A..=U+206F`, `U+2800`, `U+3164`, `U+FEFF`, `U+FFA0`,
+/// `U+1BCA0..=U+1BCA3`), variation selectors (`U+FE00..=U+FE0F`,
+/// `U+E0100..=U+E01EF`), Unicode Tags (`U+E0000..=U+E007F`), and
+/// line/paragraph separators (`U+2028`, `U+2029`) with `U+FFFD`.
+/// When `raw` exceeds `max_chars`, truncates on a character boundary to
+/// `max_chars.max(1)` characters ending with `'…'` (`U+2026`).
 #[must_use]
 pub fn sanitize_display_text(raw: &str, max_chars: usize) -> SanitizedText {
     let cap = max_chars.max(1);
@@ -83,9 +96,6 @@ pub fn sanitize_display_text(raw: &str, max_chars: usize) -> SanitizedText {
     }
 
     if truncated {
-        // Replace the final character with a visible ellipsis so truncated
-        // fields are never visually indistinguishable from complete values
-        // while keeping `chars().count() == cap`.
         let _ = out.pop();
         out.push('\u{2026}');
     }
@@ -103,11 +113,22 @@ const fn is_dangerous_display_char(ch: char) -> bool {
         '\u{0000}'..='\u{001F}'
             | '\u{007F}'..='\u{009F}'
             | '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -278,8 +299,8 @@ pub struct SigningPageView {
     pub code_widget: SigningPageCode,
     /// Total count of dangerous characters replaced across all displayed fields.
     pub total_sanitized_chars: usize,
-    /// Whether any displayed field (including advisory metadata) was truncated (`#92-M1`).
-    pub any_field_truncated: bool,
+    /// Total count of displayed fields that exceeded `MAX_DISPLAY_FIELD_CHARS` and were truncated (`#92-M3`).
+    pub total_truncated_fields: usize,
 }
 
 /// Confirmation code carried inside the Token Service's out-of-band notice (`APR-025`, `APR-065`).
@@ -306,16 +327,18 @@ pub struct IndependentNoticeView {
     pub key_arguments: Vec<SanitizedText>,
     /// Confirmation code for the approver (`Compare` or `Entry`).
     pub code: NoticeCode,
-    /// Whether any notice field or argument summary was truncated (`#92-M1`).
-    pub any_field_truncated: bool,
+    /// Total count of notice fields (`tool`, `target`, or `key_arguments`) that were truncated (`#92-M3`).
+    pub total_truncated_fields: usize,
 }
 
 /// Builds both [`SigningPageView`] and [`IndependentNoticeView`] from one stored [`Ticket`] (`ADR 0012`).
 ///
 /// # Errors
 /// Returns [`ApprovalError::EntryCodeInvalid`] when the ticket requires
-/// `CodeMode::Entry` and `entry_key` is `None`, or [`ApprovalError::Invalid`]
-/// if the stored arguments are not an object or exceed [`MAX_DISPLAY_ARGUMENTS`].
+/// `CodeMode::Entry` and `entry_key` is `None` (or scoped to another tenant),
+/// or [`ApprovalError::Invalid`] if the stored arguments are not an object,
+/// exceed [`MAX_DISPLAY_ARGUMENTS`], or `input.preview_summary` does not match
+/// `PreviewBinding::Digest` (or is supplied when no preview digest exists).
 pub fn render_views(
     ticket: &Ticket,
     input: &DisplayInput,
@@ -329,13 +352,15 @@ pub fn render_views(
         return Err(ApprovalError::Invalid(
             "ticket arguments exceed maximum displayable argument count",
         ));
-    }
+    };
 
     let mut total_sanitized: usize = 0;
-    let mut page_truncated = false;
+    let mut total_page_truncated: usize = 0;
     let mut track = |s: SanitizedText| -> SanitizedText {
         total_sanitized = total_sanitized.saturating_add(s.replaced_dangerous_chars());
-        page_truncated |= s.truncated();
+        if s.truncated() {
+            total_page_truncated = total_page_truncated.saturating_add(1);
+        }
         s
     };
 
@@ -351,10 +376,11 @@ pub fn render_views(
         subject.target.as_str(),
         MAX_DISPLAY_FIELD_CHARS,
     ));
+    let mut total_notice_truncated: usize =
+        usize::from(tool.truncated()).saturating_add(usize::from(target.truncated()));
 
     let mut arg_displays = Vec::with_capacity(arg_obj.len());
     let mut notice_args = Vec::with_capacity(arg_obj.len());
-    let mut notice_truncated = tool.truncated() || target.truncated();
 
     for (name_str, val) in arg_obj.iter() {
         let meta = input.argument_metadata.iter().find(|m| m.name == name_str);
@@ -384,7 +410,9 @@ pub fn render_views(
         if name_san.truncated() || val_san.truncated() {
             summary_san.truncated = true;
         }
-        notice_truncated |= summary_san.truncated();
+        if summary_san.truncated() {
+            total_notice_truncated = total_notice_truncated.saturating_add(1);
+        }
         notice_args.push(summary_san);
 
         arg_displays.push(ArgumentDisplay {
@@ -402,10 +430,18 @@ pub fn render_views(
             digest,
             enforced_at_commit,
         } => {
-            let raw_summary = input
-                .preview_summary
-                .as_deref()
-                .unwrap_or("(preview digest captured; summary omitted)");
+            let raw_summary = match input.preview_summary.as_deref() {
+                Some(summary) => {
+                    let computed = sha256(summary.as_bytes());
+                    if !constant_time_eq(computed.as_bytes(), digest.as_bytes()) {
+                        return Err(ApprovalError::Invalid(
+                            "preview_summary does not match PreviewBinding::Digest",
+                        ));
+                    }
+                    summary
+                }
+                None => "(preview digest captured; summary omitted)",
+            };
             let summary = track(sanitize_display_text(raw_summary, MAX_DISPLAY_FIELD_CHARS));
             if enforced_at_commit {
                 PreviewBanner::EnforcedAtCommit { digest, summary }
@@ -417,10 +453,24 @@ pub fn render_views(
                 }
             }
         }
-        PreviewBinding::NotSupported => PreviewBanner::NoLivePreviewExists {
-            disclosure: "No live preview exists for this change (backend declares previewSupported: false).",
-        },
-        PreviewBinding::NotRequired => PreviewBanner::NotApplicable,
+        PreviewBinding::NotSupported => {
+            if input.preview_summary.is_some() {
+                return Err(ApprovalError::Invalid(
+                    "preview_summary provided for PreviewBinding::NotSupported",
+                ));
+            }
+            PreviewBanner::NoLivePreviewExists {
+                disclosure: "No live preview exists for this change (backend declares previewSupported: false).",
+            }
+        }
+        PreviewBinding::NotRequired => {
+            if input.preview_summary.is_some() {
+                return Err(ApprovalError::Invalid(
+                    "preview_summary provided for PreviewBinding::NotRequired",
+                ));
+            }
+            PreviewBanner::NotApplicable
+        }
     };
 
     let auditor_finding_label = input
@@ -439,7 +489,12 @@ pub fn render_views(
             let Some(key) = entry_key else {
                 return Err(ApprovalError::EntryCodeInvalid);
             };
-            let secret_code = key.code_for(ticket.h());
+            if let Some(key_tenant) = key.tenant()
+                && key_tenant != ticket.tenant()
+            {
+                return Err(ApprovalError::EntryCodeInvalid);
+            }
+            let secret_code = key.code_for_ticket(ticket.h(), ticket.created_utc_day());
             (
                 SigningPageCode::PromptForEntryCode,
                 NoticeCode::Entry(secret_code),
@@ -461,7 +516,7 @@ pub fn render_views(
         auditor_finding_label,
         code_widget,
         total_sanitized_chars: total_sanitized,
-        any_field_truncated: page_truncated,
+        total_truncated_fields: total_page_truncated,
     };
     let notice = IndependentNoticeView {
         ticket_id: ticket.ticket_id().as_str().to_owned(),
@@ -470,7 +525,7 @@ pub fn render_views(
         target,
         key_arguments: notice_args,
         code: notice_code,
-        any_field_truncated: notice_truncated,
+        total_truncated_fields: total_notice_truncated,
     };
     Ok((page, notice))
 }

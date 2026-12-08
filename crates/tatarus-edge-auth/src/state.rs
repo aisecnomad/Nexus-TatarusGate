@@ -25,72 +25,37 @@ pub struct StoreUnavailable;
 /// store: about 140 requests a second, sustained, for one client key.
 pub const DEFAULT_PROOFS_PER_KEY: usize = 10_000;
 
-/// The default number of live proofs one authenticated principal `(issuer, sub)`
-/// may hold across all of its DPoP keys so generating fresh keys cannot exhaust
-/// the global replay cache (`CC-SWARM-030`).
-pub const DEFAULT_PROOFS_PER_PRINCIPAL: usize = 20_000;
+/// The default number of live proofs one authenticated `(issuer, subject)`
+/// principal may hold across all of its DPoP keys combined (`CC-SWARM-030`),
+/// preventing a single user minting fresh DPoP keys from exhausting global capacity.
+pub const DEFAULT_PROOFS_PER_PRINCIPAL: usize = 10_000;
 
-/// The default number of live proofs one issuer may hold across all of its
-/// principals (`CC-SWARM-030`).
-pub const DEFAULT_PROOFS_PER_ISSUER: usize = 200_000;
+/// The default number of live held sessions one key may hold in the in-memory
+/// session store, preventing a single key from exhausting global capacity.
+pub const DEFAULT_SESSIONS_PER_KEY: usize = 10_000;
 
-/// Opaque domain-separated digest of an authenticated principal `(issuer, sub)`
-/// used for per-principal replay quotas without storing PII (`CC-SWARM-030`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PrincipalId(Sha256Digest);
-
-impl PrincipalId {
-    /// Derives the opaque principal quota key for `(issuer, subject)`.
-    #[must_use]
-    pub fn of(issuer: &str, subject: &str) -> Self {
-        Self(sha256(&frame_fields(&[
-            b"tatarusgate/edge/dpop-replay/principal/v1",
-            issuer.as_bytes(),
-            subject.as_bytes(),
-        ])))
-    }
+/// Why a batch session hold could not be validated or recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SessionHoldError {
+    /// The key already holds as many live sessions as the store allows one key.
+    #[error("the key holds the most live sessions the edge store allows")]
+    OverQuota,
+    /// The session store cannot answer or is globally full of live holds.
+    #[error("the edge's session store cannot answer")]
+    Unavailable,
 }
 
-impl fmt::Debug for PrincipalId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PrincipalId(..)")
-    }
-}
-
-/// Opaque domain-separated digest of an issuer used for per-issuer replay quotas (`CC-SWARM-030`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct IssuerId(Sha256Digest);
-
-impl IssuerId {
-    /// Derives the opaque issuer quota key for `issuer`.
-    #[must_use]
-    pub fn of(issuer: &str) -> Self {
-        Self(sha256(&frame_fields(&[
-            b"tatarusgate/edge/dpop-replay/issuer/v1",
-            issuer.as_bytes(),
-        ])))
-    }
-}
-
-impl fmt::Debug for IssuerId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("IssuerId(..)")
-    }
-}
-
-/// A proof to record: the key that made it, its `jti`, optional authenticated
-/// principal/issuer quota keys (`CC-SWARM-030`), and the span of clock time in
-/// which a gate could accept it.
+/// A proof to record: the key that made it, its `jti`, and the span of
+/// clock time in which a gate could accept it.
 #[derive(Debug, Clone, Copy)]
 pub struct SeenProof<'a> {
     /// The RFC 7638 thumbprint of the proof's key.
     pub key: &'a KeyId,
     /// The proof's `jti`.
     pub jti: &'a str,
-    /// Authenticated `(issuer, sub)` principal owning the access token (`CC-SWARM-030`).
-    pub principal: Option<PrincipalId>,
-    /// Authenticated issuer of the access token (`CC-SWARM-030`).
-    pub issuer: Option<IssuerId>,
+    /// Optional authenticated `(issuer, subject)` principal owning the access
+    /// token bound to this proof (`CC-SWARM-030`).
+    pub principal: Option<(&'a str, &'a str)>,
     /// The first moment a gate could accept the proof: its `iat` less the
     /// most a proof may be dated ahead. A store must refuse the proof as
     /// [`ProofUse::PredatesMemory`] if this is before its memory begins,
@@ -112,14 +77,29 @@ pub enum ProofUse {
     /// or a rebuild), so a lost copy may have seen it. The specification
     /// refuses such a proof; the client makes a fresh one.
     PredatesMemory,
-    /// The proof's key, principal, or issuer already holds as many live proofs
-    /// as the store allows, so that one client cannot fill the store for
+    /// The proof's key already holds as many live proofs as the store
+    /// allows one key, so that one client cannot fill the store for
     /// everyone. The gate answers `429`.
     OverQuota,
 }
 
 /// Remembers DPoP proofs until their window closes.
 pub trait ProofReplayStore: Send + Sync {
+    /// Non-mutating pre-check of `proof` before mutating or validating
+    /// downstream session state. Default implementations return
+    /// [`ProofUse::First`] and enforce checks in [`ProofReplayStore::use_proof`].
+    ///
+    /// # Errors
+    /// [`StoreUnavailable`] when the store cannot answer or is full of live
+    /// proofs.
+    fn check_proof(
+        &self,
+        _proof: &SeenProof<'_>,
+        _now: UnixMillis,
+    ) -> Result<ProofUse, StoreUnavailable> {
+        Ok(ProofUse::First)
+    }
+
     /// Records `proof` and says whether it was new. Must be atomic: two
     /// concurrent uses of one proof get one [`ProofUse::First`].
     ///
@@ -131,6 +111,11 @@ pub trait ProofReplayStore: Send + Sync {
         proof: &SeenProof<'_>,
         now: UnixMillis,
     ) -> Result<ProofUse, StoreUnavailable>;
+
+    /// Rolls back a proof just recorded by [`ProofReplayStore::use_proof`] if a
+    /// subsequent atomic session hold fails concurrently, so a transient `503`
+    /// or `429` does not burn the client's valid proof.
+    fn release_proof(&self, _proof: &SeenProof<'_>, _now: UnixMillis) {}
 }
 
 /// The sessions that have presented a DPoP proof, which may not fall back
@@ -153,6 +138,45 @@ pub trait DpopSessions: Send + Sync {
     /// # Errors
     /// [`StoreUnavailable`] when the store cannot answer.
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable>;
+
+    /// Non-mutating validation that `sessions` can be held atomically for
+    /// `key` at `now`, checked before mutating the proof replay store.
+    ///
+    /// # Errors
+    /// [`SessionHoldError`] when the store cannot answer, is full, or `key`
+    /// has exhausted its per-key quota.
+    fn validate_sessions_hold(
+        &self,
+        _key: &KeyId,
+        sessions: &[SessionId],
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        for session in sessions {
+            self.is_held(session, now)
+                .map_err(|_| SessionHoldError::Unavailable)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically holds every session in `sessions` for `key` until at least
+    /// `until`. Either all sessions are held or none are modified.
+    ///
+    /// # Errors
+    /// [`SessionHoldError`] when the store cannot answer, is full, or `key`
+    /// exceeds its per-key quota.
+    fn hold_sessions(
+        &self,
+        _key: &KeyId,
+        sessions: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        for session in sessions {
+            self.hold(session, until, now)
+                .map_err(|_| SessionHoldError::Unavailable)?;
+        }
+        Ok(())
+    }
 }
 
 /// A session at the edge: the identity provider's session if the token names
@@ -199,6 +223,14 @@ impl fmt::Debug for SessionId {
 }
 
 impl<T: ProofReplayStore + ?Sized> ProofReplayStore for &T {
+    fn check_proof(
+        &self,
+        proof: &SeenProof<'_>,
+        now: UnixMillis,
+    ) -> Result<ProofUse, StoreUnavailable> {
+        (**self).check_proof(proof, now)
+    }
+
     fn use_proof(
         &self,
         proof: &SeenProof<'_>,
@@ -206,15 +238,31 @@ impl<T: ProofReplayStore + ?Sized> ProofReplayStore for &T {
     ) -> Result<ProofUse, StoreUnavailable> {
         (**self).use_proof(proof, now)
     }
+
+    fn release_proof(&self, proof: &SeenProof<'_>, now: UnixMillis) {
+        (**self).release_proof(proof, now);
+    }
 }
 
 impl<T: ProofReplayStore + ?Sized> ProofReplayStore for Arc<T> {
+    fn check_proof(
+        &self,
+        proof: &SeenProof<'_>,
+        now: UnixMillis,
+    ) -> Result<ProofUse, StoreUnavailable> {
+        (**self).check_proof(proof, now)
+    }
+
     fn use_proof(
         &self,
         proof: &SeenProof<'_>,
         now: UnixMillis,
     ) -> Result<ProofUse, StoreUnavailable> {
         (**self).use_proof(proof, now)
+    }
+
+    fn release_proof(&self, proof: &SeenProof<'_>, now: UnixMillis) {
+        (**self).release_proof(proof, now);
     }
 }
 
@@ -231,6 +279,25 @@ impl<T: DpopSessions + ?Sized> DpopSessions for &T {
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable> {
         (**self).is_held(session, now)
     }
+
+    fn validate_sessions_hold(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        (**self).validate_sessions_hold(key, sessions, now)
+    }
+
+    fn hold_sessions(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        (**self).hold_sessions(key, sessions, until, now)
+    }
 }
 
 impl<T: DpopSessions + ?Sized> DpopSessions for Arc<T> {
@@ -246,36 +313,52 @@ impl<T: DpopSessions + ?Sized> DpopSessions for Arc<T> {
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable> {
         (**self).is_held(session, now)
     }
+
+    fn validate_sessions_hold(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        (**self).validate_sessions_hold(key, sessions, now)
+    }
+
+    fn hold_sessions(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        (**self).hold_sessions(key, sessions, until, now)
+    }
 }
 
-/// Proofs in memory, bounded in all, per key, per principal, and per issuer (`CC-SWARM-030`).
+/// Proofs in memory, bounded in all, per key, and per authenticated principal.
 /// Its memory begins when it is made: a proof acceptable earlier is [`ProofUse::PredatesMemory`].
 pub struct MemoryProofReplay {
     state: Mutex<ReplayState>,
     capacity: usize,
     per_key: usize,
     per_principal: usize,
-    per_issuer: usize,
     memory_since: UnixMillis,
 }
 
-struct SeenEntry {
+#[derive(Clone, Copy)]
+struct SeenProofEntry {
     until: UnixMillis,
     key: Sha256Digest,
-    principal: Option<PrincipalId>,
-    issuer: Option<IssuerId>,
+    principal: Option<Sha256Digest>,
 }
 
 #[derive(Default)]
 struct ReplayState {
     /// Each proof, by the digest of its key and `jti`.
-    seen: HashMap<Sha256Digest, SeenEntry>,
+    seen: HashMap<Sha256Digest, SeenProofEntry>,
     /// How many remembered proofs each key holds.
     per_key: HashMap<Sha256Digest, usize>,
-    /// How many remembered proofs each authenticated principal `(issuer, sub)` holds (`CC-SWARM-030`).
-    per_principal: HashMap<PrincipalId, usize>,
-    /// How many remembered proofs each issuer holds (`CC-SWARM-030`).
-    per_issuer: HashMap<IssuerId, usize>,
+    /// How many remembered proofs each authenticated `(issuer, subject)` holds (`CC-SWARM-030`).
+    per_principal: HashMap<Sha256Digest, usize>,
     /// When expired proofs were last swept out.
     last_sweep: Option<UnixMillis>,
 }
@@ -295,20 +378,14 @@ impl ReplayState {
         self.last_sweep = Some(now);
         let per_key = &mut self.per_key;
         let per_principal = &mut self.per_principal;
-        let per_issuer = &mut self.per_issuer;
         self.seen.retain(|_, entry| {
             let live = entry.until >= now;
             if !live {
                 if let Some(count) = per_key.get_mut(&entry.key) {
                     *count = count.saturating_sub(1);
                 }
-                if let Some(p) = entry.principal
-                    && let Some(count) = per_principal.get_mut(&p)
-                {
-                    *count = count.saturating_sub(1);
-                }
-                if let Some(i) = entry.issuer
-                    && let Some(count) = per_issuer.get_mut(&i)
+                if let Some(principal) = &entry.principal
+                    && let Some(count) = per_principal.get_mut(principal)
                 {
                     *count = count.saturating_sub(1);
                 }
@@ -317,14 +394,37 @@ impl ReplayState {
         });
         per_key.retain(|_, count| *count > 0);
         per_principal.retain(|_, count| *count > 0);
-        per_issuer.retain(|_, count| *count > 0);
+    }
+
+    /// Forgets the proof `id` together with its share of its key's and its
+    /// principal's quotas, in one step, so that no count is left naming a
+    /// proof the store no longer holds.
+    fn forget(&mut self, id: &Sha256Digest) {
+        let Some(entry) = self.seen.remove(id) else {
+            return;
+        };
+        release_one(&mut self.per_key, &entry.key);
+        if let Some(principal) = &entry.principal {
+            release_one(&mut self.per_principal, principal);
+        }
+    }
+}
+
+/// Takes one proof off `owner`'s count, and the count away when it reaches
+/// zero.
+fn release_one(counts: &mut HashMap<Sha256Digest, usize>, owner: &Sha256Digest) {
+    if let Some(count) = counts.get_mut(owner) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(owner);
+        }
     }
 }
 
 impl MemoryProofReplay {
     /// A store that holds at most `capacity` live proofs, at most
-    /// [`DEFAULT_PROOFS_PER_KEY`] per key, [`DEFAULT_PROOFS_PER_PRINCIPAL`] per
-    /// principal, and [`DEFAULT_PROOFS_PER_ISSUER`] per issuer, and remembers every
+    /// [`DEFAULT_PROOFS_PER_KEY`] of them from one key, at most
+    /// [`DEFAULT_PROOFS_PER_PRINCIPAL`] from one principal, and remembers every
     /// proof acceptable from `memory_since` on, the moment it is made.
     #[must_use]
     pub fn new(capacity: usize, memory_since: UnixMillis) -> Self {
@@ -333,7 +433,6 @@ impl MemoryProofReplay {
             capacity,
             per_key: DEFAULT_PROOFS_PER_KEY,
             per_principal: DEFAULT_PROOFS_PER_PRINCIPAL,
-            per_issuer: DEFAULT_PROOFS_PER_ISSUER,
             memory_since,
         }
     }
@@ -345,18 +444,11 @@ impl MemoryProofReplay {
         self
     }
 
-    /// The same store with at most `per_principal` live proofs from one authenticated
-    /// principal across all keys (`CC-SWARM-030`).
+    /// The same store with at most `per_principal` live proofs from one
+    /// `(issuer, subject)` principal across all keys (`CC-SWARM-030`).
     #[must_use]
     pub fn with_per_principal_limit(mut self, per_principal: usize) -> Self {
         self.per_principal = per_principal;
-        self
-    }
-
-    /// The same store with at most `per_issuer` live proofs from one issuer (`CC-SWARM-030`).
-    #[must_use]
-    pub fn with_per_issuer_limit(mut self, per_issuer: usize) -> Self {
-        self.per_issuer = per_issuer;
         self
     }
 
@@ -384,13 +476,74 @@ impl fmt::Debug for MemoryProofReplay {
             .field("capacity", &self.capacity)
             .field("per_key", &self.per_key)
             .field("per_principal", &self.per_principal)
-            .field("per_issuer", &self.per_issuer)
             .field("memory_since", &self.memory_since)
             .finish_non_exhaustive()
     }
 }
 
+fn proof_digests(proof: &SeenProof<'_>) -> (Sha256Digest, Sha256Digest, Option<Sha256Digest>) {
+    let key = sha256(&frame_fields(&[
+        b"tatarusgate/edge/dpop-replay/key/v1",
+        proof.key.as_str().as_bytes(),
+    ]));
+    let id = sha256(&frame_fields(&[
+        b"tatarusgate/edge/dpop-replay/v1",
+        proof.key.as_str().as_bytes(),
+        proof.jti.as_bytes(),
+    ]));
+    let principal = proof.principal.map(|(issuer, subject)| {
+        sha256(&frame_fields(&[
+            b"tatarusgate/edge/dpop-replay/principal/v1",
+            issuer.as_bytes(),
+            subject.as_bytes(),
+        ]))
+    });
+    (key, id, principal)
+}
+
 impl ProofReplayStore for MemoryProofReplay {
+    fn check_proof(
+        &self,
+        proof: &SeenProof<'_>,
+        now: UnixMillis,
+    ) -> Result<ProofUse, StoreUnavailable> {
+        if proof.accepted_from < self.memory_since {
+            return Ok(ProofUse::PredatesMemory);
+        }
+        let (key, id, principal) = proof_digests(proof);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.seen.get(&id).copied() {
+            Some(existing) if existing.until >= now => return Ok(ProofUse::Replayed),
+            // Its window has closed, so it refuses nothing: it is dropped, as
+            // a sweep would drop it, and the proof is weighed below as new,
+            // against the quotas of whoever presents it now.
+            Some(_) => state.forget(&id),
+            None => {}
+        }
+        if self.per_key == 0 || (principal.is_some() && self.per_principal == 0) {
+            return Ok(ProofUse::OverQuota);
+        }
+        let key_held = |s: &ReplayState| s.per_key.get(&key).copied().unwrap_or(0);
+        let principal_over = |s: &ReplayState| {
+            principal.is_some_and(|p| {
+                s.per_principal.get(&p).copied().unwrap_or(0) >= self.per_principal
+            })
+        };
+        if state.seen.len() >= self.capacity
+            || key_held(&state) >= self.per_key
+            || principal_over(&state)
+        {
+            state.sweep(now);
+        }
+        if key_held(&state) >= self.per_key || principal_over(&state) {
+            return Ok(ProofUse::OverQuota);
+        }
+        if state.seen.len() >= self.capacity {
+            return Err(StoreUnavailable);
+        }
+        Ok(ProofUse::First)
+    }
+
     fn use_proof(
         &self,
         proof: &SeenProof<'_>,
@@ -399,78 +552,38 @@ impl ProofReplayStore for MemoryProofReplay {
         if proof.accepted_from < self.memory_since {
             return Ok(ProofUse::PredatesMemory);
         }
-        let key = sha256(&frame_fields(&[
-            b"tatarusgate/edge/dpop-replay/key/v1",
-            proof.key.as_str().as_bytes(),
-        ]));
-        let id = sha256(&frame_fields(&[
-            b"tatarusgate/edge/dpop-replay/v1",
-            proof.key.as_str().as_bytes(),
-            proof.jti.as_bytes(),
-        ]));
+        let (key, id, principal) = proof_digests(proof);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.seen.get(&id) {
-            Some(entry) if entry.until >= now => return Ok(ProofUse::Replayed),
-            // An expired entry for the same proof: overwrite it in place.
-            Some(old) => {
-                let old_principal = old.principal;
-                let old_issuer = old.issuer;
-                if old_principal != proof.principal {
-                    if let Some(p) = old_principal
-                        && let Some(c) = state.per_principal.get_mut(&p)
-                    {
-                        *c = c.saturating_sub(1);
-                    }
-                    if let Some(p) = proof.principal {
-                        let c = state.per_principal.entry(p).or_insert(0);
-                        *c = c.saturating_add(1);
-                    }
-                }
-                if old_issuer != proof.issuer {
-                    if let Some(i) = old_issuer
-                        && let Some(c) = state.per_issuer.get_mut(&i)
-                    {
-                        *c = c.saturating_sub(1);
-                    }
-                    if let Some(i) = proof.issuer {
-                        let c = state.per_issuer.entry(i).or_insert(0);
-                        *c = c.saturating_add(1);
-                    }
-                }
-                state.seen.insert(
-                    id,
-                    SeenEntry {
-                        until: proof.until,
-                        key,
-                        principal: proof.principal,
-                        issuer: proof.issuer,
-                    },
-                );
-                return Ok(ProofUse::First);
+        if let Some(existing) = state.seen.get(&id).copied() {
+            if existing.until >= now {
+                return Ok(ProofUse::Replayed);
             }
-            None => {}
+            // Its window has closed, so it refuses nothing. It is forgotten,
+            // with its share of its key's and its principal's quotas, before
+            // the proof is weighed below as new against whoever presents it
+            // now. Replacing it in place under another principal, and then
+            // refusing that principal, would leave the entry naming the
+            // first principal after its count had been taken down once: the
+            // next sweep would take it down again, and that principal could
+            // then hold more live proofs than its share.
+            state.forget(&id);
         }
-        let over_quota = |state: &ReplayState| -> bool {
-            let key_used = state.per_key.get(&key).copied().unwrap_or(0);
-            if key_used >= self.per_key {
-                return true;
-            }
-            if let Some(p) = proof.principal
-                && state.per_principal.get(&p).copied().unwrap_or(0) >= self.per_principal
-            {
-                return true;
-            }
-            if let Some(i) = proof.issuer
-                && state.per_issuer.get(&i).copied().unwrap_or(0) >= self.per_issuer
-            {
-                return true;
-            }
-            false
+        if self.per_key == 0 || (principal.is_some() && self.per_principal == 0) {
+            return Ok(ProofUse::OverQuota);
+        }
+        let key_held = |s: &ReplayState| s.per_key.get(&key).copied().unwrap_or(0);
+        let principal_over = |s: &ReplayState| {
+            principal.is_some_and(|p| {
+                s.per_principal.get(&p).copied().unwrap_or(0) >= self.per_principal
+            })
         };
-        if state.seen.len() >= self.capacity || over_quota(&state) {
+        if state.seen.len() >= self.capacity
+            || key_held(&state) >= self.per_key
+            || principal_over(&state)
+        {
             state.sweep(now);
         }
-        if over_quota(&state) {
+        if key_held(&state) >= self.per_key || principal_over(&state) {
             return Ok(ProofUse::OverQuota);
         }
         if state.seen.len() >= self.capacity {
@@ -480,52 +593,218 @@ impl ProofReplayStore for MemoryProofReplay {
         }
         state.seen.insert(
             id,
-            SeenEntry {
+            SeenProofEntry {
                 until: proof.until,
                 key,
-                principal: proof.principal,
-                issuer: proof.issuer,
+                principal,
             },
         );
         let count = state.per_key.entry(key).or_insert(0);
         *count = count.saturating_add(1);
-        if let Some(p) = proof.principal {
-            let count = state.per_principal.entry(p).or_insert(0);
-            *count = count.saturating_add(1);
-        }
-        if let Some(i) = proof.issuer {
-            let count = state.per_issuer.entry(i).or_insert(0);
-            *count = count.saturating_add(1);
+        if let Some(p) = principal {
+            let p_count = state.per_principal.entry(p).or_insert(0);
+            *p_count = p_count.saturating_add(1);
         }
         Ok(ProofUse::First)
     }
+
+    fn release_proof(&self, proof: &SeenProof<'_>, _now: UnixMillis) {
+        let (_key, id, _principal) = proof_digests(proof);
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget(&id);
+    }
 }
 
-#[derive(Default)]
-struct SessionHoldState {
-    held: HashMap<SessionId, UnixMillis>,
-    last_sweep: Option<UnixMillis>,
-}
-
-/// Session holds in memory, bounded, with throttled expiry sweeps (`CC-SWARM-030`)
-/// and optional post-restart fail-closed guard (`CCA-028`).
-///
-/// Production deployments must either use a durable/shared [`DpopSessions`] backend
-/// or construct with [`Self::with_restart_guard`] so a process restart cannot forget
-/// active DPoP holds and allow bearer downgrade on routes where DPoP is optional.
+/// Session holds in memory, bounded globally and per key, with throttled
+/// expired-entry sweeps and optional post-restart fail-closed guard (`CCA-028`).
 pub struct MemoryDpopSessions {
-    state: Mutex<SessionHoldState>,
+    state: Mutex<SessionsState>,
     capacity: usize,
+    per_key: usize,
     restart_guard: Option<(UnixMillis, std::time::Duration)>,
 }
 
+#[derive(Default)]
+struct SessionsState {
+    held: HashMap<SessionId, (UnixMillis, Option<Sha256Digest>)>,
+    per_key: HashMap<Sha256Digest, usize>,
+    unkeyed_count: usize,
+    last_sweep: Option<UnixMillis>,
+}
+
+fn session_key_digest(key: &KeyId) -> Sha256Digest {
+    sha256(&frame_fields(&[
+        b"tatarusgate/edge/dpop-sessions/key/v1",
+        key.as_str().as_bytes(),
+    ]))
+}
+
+fn dedup_sessions(sessions: &[SessionId]) -> Vec<SessionId> {
+    let mut unique = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if !unique.contains(session) {
+            unique.push(*session);
+        }
+    }
+    unique
+}
+
+impl SessionsState {
+    fn sweep(&mut self, now: UnixMillis) {
+        if self
+            .last_sweep
+            .is_some_and(|last| now < last.plus(SWEEP_INTERVAL))
+        {
+            return;
+        }
+        self.last_sweep = Some(now);
+        let per_key = &mut self.per_key;
+        let unkeyed_count = &mut self.unkeyed_count;
+        self.held.retain(|_, (until, owner)| {
+            let live = *until >= now;
+            if !live {
+                match owner {
+                    Some(key) => {
+                        if let Some(count) = per_key.get_mut(key) {
+                            *count = count.saturating_sub(1);
+                        }
+                    }
+                    None => {
+                        *unkeyed_count = unkeyed_count.saturating_sub(1);
+                    }
+                }
+            }
+            live
+        });
+        per_key.retain(|_, count| *count > 0);
+    }
+
+    fn decrement_owner(&mut self, owner: Option<Sha256Digest>) {
+        match owner {
+            Some(key) => {
+                if let Some(count) = self.per_key.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.per_key.remove(&key);
+                    }
+                }
+            }
+            None => {
+                self.unkeyed_count = self.unkeyed_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn increment_owner(&mut self, owner: Option<Sha256Digest>) {
+        match owner {
+            Some(key) => {
+                let count = self.per_key.entry(key).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            None => {
+                self.unkeyed_count = self.unkeyed_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn needed_slots(
+        &self,
+        owner: Option<Sha256Digest>,
+        unique: &[SessionId],
+        now: UnixMillis,
+    ) -> (usize, usize) {
+        let mut needed_global = 0_usize;
+        let mut needed_owner = 0_usize;
+        for session in unique {
+            match self.held.get(session) {
+                None => {
+                    needed_global = needed_global.saturating_add(1);
+                    if owner.is_some() {
+                        needed_owner = needed_owner.saturating_add(1);
+                    }
+                }
+                Some((existing_until, old_owner)) => {
+                    if *existing_until < now && owner.is_some() && *old_owner != owner {
+                        needed_owner = needed_owner.saturating_add(1);
+                    }
+                }
+            }
+        }
+        (needed_global, needed_owner)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_holds(
+        &mut self,
+        owner: Option<Sha256Digest>,
+        unique: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+        capacity: usize,
+        per_key: usize,
+        mutate: bool,
+    ) -> Result<(), SessionHoldError> {
+        if owner.is_some() && per_key == 0 {
+            return Err(SessionHoldError::OverQuota);
+        }
+        let (mut needed_global, mut needed_owner) = self.needed_slots(owner, unique, now);
+        let mut current_owner = owner
+            .as_ref()
+            .map_or(0, |key| self.per_key.get(key).copied().unwrap_or(0));
+        let over_quota = owner.is_some() && current_owner.saturating_add(needed_owner) > per_key;
+        let over_capacity = self.held.len().saturating_add(needed_global) > capacity;
+        if over_quota || over_capacity {
+            self.sweep(now);
+            (needed_global, needed_owner) = self.needed_slots(owner, unique, now);
+            current_owner = owner
+                .as_ref()
+                .map_or(0, |key| self.per_key.get(key).copied().unwrap_or(0));
+            if owner.is_some() && current_owner.saturating_add(needed_owner) > per_key {
+                return Err(SessionHoldError::OverQuota);
+            }
+            if self.held.len().saturating_add(needed_global) > capacity {
+                return Err(SessionHoldError::Unavailable);
+            }
+        }
+        if !mutate {
+            return Ok(());
+        }
+        for session in unique {
+            match self.held.get_mut(session) {
+                Some((existing_until, _)) if *existing_until >= now => {
+                    // A live hold only ever lengthens.
+                    *existing_until = (*existing_until).max(until);
+                }
+                Some((existing_until, old_owner)) => {
+                    let prev = *old_owner;
+                    *existing_until = until;
+                    *old_owner = owner;
+                    if prev != owner {
+                        self.decrement_owner(prev);
+                        self.increment_owner(owner);
+                    }
+                }
+                None => {
+                    self.held.insert(*session, (until, owner));
+                    self.increment_owner(owner);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl MemoryDpopSessions {
-    /// A store that holds at most `capacity` live sessions (without a restart guard).
+    /// A store that holds at most `capacity` live sessions, and at most
+    /// [`DEFAULT_SESSIONS_PER_KEY`] attributed to any one key.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
-            state: Mutex::new(SessionHoldState::default()),
+            state: Mutex::new(SessionsState::default()),
             capacity,
+            per_key: DEFAULT_SESSIONS_PER_KEY,
             restart_guard: None,
         }
     }
@@ -541,10 +820,19 @@ impl MemoryDpopSessions {
         hold_window: std::time::Duration,
     ) -> Self {
         Self {
-            state: Mutex::new(SessionHoldState::default()),
+            state: Mutex::new(SessionsState::default()),
             capacity,
+            per_key: DEFAULT_SESSIONS_PER_KEY,
             restart_guard: Some((memory_since, hold_window)),
         }
+    }
+
+    /// The same store with at most `per_key` live held sessions attributed
+    /// to any one key.
+    #[must_use]
+    pub fn with_per_key_limit(mut self, per_key: usize) -> Self {
+        self.per_key = per_key;
+        self
     }
 
     /// How many sessions are held, expired ones included until the next
@@ -588,38 +876,69 @@ impl DpopSessions for MemoryDpopSessions {
         now: UnixMillis,
     ) -> Result<(), StoreUnavailable> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = state.held.get_mut(session) {
-            // A hold only ever lengthens.
-            *existing = (*existing).max(until);
-            return Ok(());
-        }
-        if state.held.len() >= self.capacity {
-            let may_sweep = state
-                .last_sweep
-                .is_none_or(|last| now >= last.plus(SWEEP_INTERVAL));
-            if may_sweep {
-                state.last_sweep = Some(now);
-                state.held.retain(|_, held_until| *held_until >= now);
-            }
-            if state.held.len() >= self.capacity {
-                return Err(StoreUnavailable);
-            }
-        }
-        state.held.insert(*session, until);
-        Ok(())
+        state
+            .apply_holds(
+                None,
+                &[*session],
+                until,
+                now,
+                self.capacity,
+                self.per_key,
+                true,
+            )
+            .map_err(|_| StoreUnavailable)
     }
 
     fn is_held(&self, session: &SessionId, now: UnixMillis) -> Result<bool, StoreUnavailable> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.held.get(session).is_some_and(|until| *until >= now) {
+        let held = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .held
+            .get(session)
+            .is_some_and(|(until, _)| *until >= now);
+        if held {
             return Ok(true);
         }
-        if let Some((since, window)) = self.restart_guard
-            && (now < since || now < since.plus(window))
+        if let Some((memory_since, hold_window)) = self.restart_guard
+            && now < memory_since.plus(hold_window)
         {
             return Err(StoreUnavailable);
         }
         Ok(false)
+    }
+
+    fn validate_sessions_hold(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        let unique = dedup_sessions(sessions);
+        let owner = Some(session_key_digest(key));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.apply_holds(owner, &unique, now, now, self.capacity, self.per_key, false)
+    }
+
+    fn hold_sessions(
+        &self,
+        key: &KeyId,
+        sessions: &[SessionId],
+        until: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<(), SessionHoldError> {
+        let unique = dedup_sessions(sessions);
+        let owner = Some(session_key_digest(key));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.apply_holds(
+            owner,
+            &unique,
+            until,
+            now,
+            self.capacity,
+            self.per_key,
+            true,
+        )
     }
 }
 
@@ -644,7 +963,6 @@ mod tests {
             key,
             jti,
             principal: None,
-            issuer: None,
             accepted_from: at(issued).minus(Duration::from_secs(10)),
             until: at(issued).plus(Duration::from_secs(60)),
         }
@@ -732,7 +1050,6 @@ mod tests {
             key: &a,
             jti: "short",
             principal: None,
-            issuer: None,
             accepted_from: ms(0),
             until: ms(5_200),
         };
@@ -741,7 +1058,6 @@ mod tests {
             key: &a,
             jti,
             principal: None,
-            issuer: None,
             accepted_from: ms(0),
             until: ms(60_000),
         };
@@ -758,6 +1074,146 @@ mod tests {
         // At 6.0 s the sweep runs and makes room.
         assert_eq!(store.use_proof(&next("b"), ms(6_000)), Ok(ProofUse::First));
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn one_principal_across_many_keys_cannot_take_more_than_its_share() {
+        let store = MemoryProofReplay::new(100, at(-100))
+            .with_per_key_limit(10)
+            .with_per_principal_limit(2);
+        let (k1, k2, k3, k_bob) = (key(11), key(12), key(13), key(20));
+        let mk = |k, jti, user| SeenProof {
+            key: k,
+            jti,
+            principal: Some(("https://idp.example", user)),
+            accepted_from: at(0).minus(Duration::from_secs(10)),
+            until: at(0).plus(Duration::from_secs(60)),
+        };
+        assert_eq!(
+            store.use_proof(&mk(&k1, "1", "alice"), at(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k2, "2", "alice"), at(0)),
+            Ok(ProofUse::First)
+        );
+        // Third fresh key for the same authenticated principal hits OverQuota (429), not 503.
+        assert_eq!(
+            store.check_proof(&mk(&k3, "3", "alice"), at(0)),
+            Ok(ProofUse::OverQuota)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k3, "3", "alice"), at(0)),
+            Ok(ProofUse::OverQuota)
+        );
+        // Another principal is unaffected.
+        assert_eq!(
+            store.use_proof(&mk(&k_bob, "1", "bob"), at(0)),
+            Ok(ProofUse::First)
+        );
+    }
+
+    #[test]
+    fn an_expired_proof_refused_to_another_principal_leaves_every_count_exact() {
+        // Review of PR 166: an expired entry presented again under a second
+        // principal who is at its share was refused, but kept naming the
+        // first principal after that principal's count had been taken down;
+        // the next sweep took it down again.
+        let store = MemoryProofReplay::new(100, UnixMillis(-100_000))
+            .with_per_key_limit(10)
+            .with_per_principal_limit(2);
+        let (k1, k2, k3, k4) = (key(31), key(32), key(33), key(34));
+        let mk = |key, jti, user, until| SeenProof {
+            key,
+            jti,
+            principal: Some(("https://idp.example", user)),
+            accepted_from: UnixMillis(0),
+            until: UnixMillis(until),
+        };
+        let ms = UnixMillis;
+        // Alice holds a proof that closes at 1.5 s and one that stays live.
+        assert_eq!(
+            store.use_proof(&mk(&k1, "short", "alice", 1_500), ms(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k2, "live", "alice", 60_000), ms(0)),
+            Ok(ProofUse::First)
+        );
+        // Bob takes his share; his third proof at 1.0 s sweeps, and nothing
+        // has expired yet.
+        assert_eq!(
+            store.use_proof(&mk(&k3, "1", "bob", 60_000), ms(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k3, "2", "bob", 60_000), ms(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k3, "3", "bob", 60_000), ms(1_000)),
+            Ok(ProofUse::OverQuota)
+        );
+        // At 1.6 s Alice's short proof has closed and comes back under Bob,
+        // inside the second in which no sweep runs. Bob is at his share.
+        let again = mk(&k1, "short", "bob", 60_000);
+        assert_eq!(
+            store.check_proof(&again, ms(1_600)),
+            Ok(ProofUse::OverQuota)
+        );
+        assert_eq!(store.use_proof(&again, ms(1_600)), Ok(ProofUse::OverQuota));
+        assert_eq!(store.len(), 3);
+        // Alice now holds one live proof, so she may hold exactly one more,
+        // and the sweep her refused proof runs finds nothing to take down.
+        assert_eq!(
+            store.use_proof(&mk(&k4, "a", "alice", 60_000), ms(2_000)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k4, "b", "alice", 60_000), ms(2_000)),
+            Ok(ProofUse::OverQuota)
+        );
+    }
+
+    #[test]
+    fn an_expired_proof_presented_again_is_counted_once_against_its_new_holder() {
+        let store = MemoryProofReplay::new(100, UnixMillis(-100_000))
+            .with_per_key_limit(10)
+            .with_per_principal_limit(1);
+        let k = key(41);
+        let mk = |user, until| SeenProof {
+            key: &k,
+            jti: "j",
+            principal: Some(("https://idp.example", user)),
+            accepted_from: UnixMillis(0),
+            until: UnixMillis(until),
+        };
+        assert_eq!(
+            store.use_proof(&mk("alice", 1_000), UnixMillis(0)),
+            Ok(ProofUse::First)
+        );
+        // Closed at 1 s; at 2 s it comes back under Bob, who holds nothing.
+        assert_eq!(
+            store.use_proof(&mk("bob", 60_000), UnixMillis(2_000)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(store.len(), 1);
+        // Alice's share is free again; Bob's is taken.
+        let other = |jti, user| SeenProof {
+            key: &k,
+            jti,
+            principal: Some(("https://idp.example", user)),
+            accepted_from: UnixMillis(0),
+            until: UnixMillis(60_000),
+        };
+        assert_eq!(
+            store.use_proof(&other("x", "alice"), UnixMillis(2_000)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&other("y", "bob"), UnixMillis(2_000)),
+            Ok(ProofUse::OverQuota)
+        );
     }
 
     #[test]
@@ -795,69 +1251,6 @@ mod tests {
         assert_eq!(DEFAULT_PROOFS_PER_KEY, 10_000);
         let debug = format!("{store:?}");
         assert!(debug.starts_with("MemoryProofReplay") && debug.contains("per_key: 2"));
-    }
-
-    #[test]
-    fn one_principal_cannot_bypass_quota_with_fresh_keys_and_restart_guard_fails_closed() {
-        // 1. `CC-SWARM-030`: One attacker principal minting fresh DPoP keys hits its
-        // per-principal quota (OverQuota / 429) without exhausting global capacity (503) for peers.
-        let store = MemoryProofReplay::new(10, at(-100))
-            .with_per_key_limit(2)
-            .with_per_principal_limit(3)
-            .with_per_issuer_limit(8);
-        let iss = IssuerId::of("https://idp.example");
-        let attacker = PrincipalId::of("https://idp.example", "attacker");
-        let victim = PrincipalId::of("https://idp.example", "victim");
-        let keys = [key(1), key(2), key(3), key(4), key(5)];
-
-        for (idx, k) in keys.iter().take(3).enumerate() {
-            let p = SeenProof {
-                key: k,
-                jti: &format!("j-{idx}"),
-                principal: Some(attacker),
-                issuer: Some(iss),
-                accepted_from: at(0),
-                until: at(60),
-            };
-            assert_eq!(store.use_proof(&p, at(10)), Ok(ProofUse::First));
-        }
-        // 4th fresh key for the SAME principal is refused with OverQuota (429)!
-        let fourth = SeenProof {
-            key: &keys[3],
-            jti: "j-3",
-            principal: Some(attacker),
-            issuer: Some(iss),
-            accepted_from: at(0),
-            until: at(60),
-        };
-        assert_eq!(store.use_proof(&fourth, at(10)), Ok(ProofUse::OverQuota));
-
-        // Victim principal is unaffected and admitted cleanly.
-        let victim_proof = SeenProof {
-            key: &keys[4],
-            jti: "v-1",
-            principal: Some(victim),
-            issuer: Some(iss),
-            accepted_from: at(0),
-            until: at(60),
-        };
-        assert_eq!(store.use_proof(&victim_proof, at(10)), Ok(ProofUse::First));
-        assert_eq!(format!("{attacker:?}"), "PrincipalId(..)");
-        assert_eq!(format!("{iss:?}"), "IssuerId(..)");
-
-        // 2. `CCA-028`: After restart, MemoryDpopSessions::with_restart_guard fails closed (503)
-        // for unknown sessions until a full hold_window has elapsed, preventing bearer downgrade.
-        let restarted =
-            MemoryDpopSessions::with_restart_guard(16, at(1_000), Duration::from_secs(3_600));
-        let sess = SessionId::of_sid("https://idp.example", "held-before-restart");
-        assert_eq!(restarted.is_held(&sess, at(1_005)), Err(StoreUnavailable));
-        // Once the session presents a DPoP proof after restart, `is_held` answers Ok(true).
-        restarted.hold(&sess, at(4_605), at(1_005)).unwrap();
-        assert_eq!(restarted.is_held(&sess, at(1_010)), Ok(true));
-        // Another unknown session fails closed until restart_guard window passes, then returns Ok(false).
-        let other = SessionId::of_sid("https://idp.example", "other-session");
-        assert_eq!(restarted.is_held(&other, at(4_599)), Err(StoreUnavailable));
-        assert_eq!(restarted.is_held(&other, at(4_600)), Ok(false));
     }
 
     #[test]
@@ -908,5 +1301,83 @@ mod tests {
             format!("{:?}", SessionId::of_sid("iss", "secret")),
             "SessionId(..)"
         );
+    }
+
+    #[test]
+    fn a_full_session_store_sweeps_at_most_once_a_second() {
+        let sessions = MemoryDpopSessions::new(1);
+        let first = SessionId::of_sid("iss", "first");
+        let next = SessionId::of_sid("iss", "next");
+        let ms = UnixMillis;
+        assert_eq!(sessions.hold(&first, ms(5_200), ms(0)), Ok(()));
+        // At 5.0 s the entry is still live; sweep runs and sets last_sweep = 5.0 s.
+        assert_eq!(
+            sessions.hold(&next, ms(60_000), ms(5_000)),
+            Err(StoreUnavailable)
+        );
+        // At 5.5 s the entry expired, but SWEEP_INTERVAL (1 s) throttles the sweep.
+        assert_eq!(
+            sessions.hold(&next, ms(60_000), ms(5_500)),
+            Err(StoreUnavailable)
+        );
+        // At 6.0 s the sweep runs and makes room.
+        assert_eq!(sessions.hold(&next, ms(60_000), ms(6_000)), Ok(()));
+        assert_eq!(sessions.len(), 1);
+    }
+
+    #[test]
+    fn one_key_cannot_exhaust_session_holds_and_batch_holds_are_atomic() {
+        let sessions = MemoryDpopSessions::new(100).with_per_key_limit(2);
+        let (a, b) = (key(1), key(2));
+        let s1 = SessionId::of_sid("iss", "s1");
+        let s2 = SessionId::of_sid("iss", "s2");
+        let s3 = SessionId::of_sid("iss", "s3");
+        let s4 = SessionId::of_sid("iss", "s4");
+
+        // Key A holds 1 session.
+        assert_eq!(sessions.hold_sessions(&a, &[s1], at(100), at(0)), Ok(()));
+        // Batch of 2 more for Key A exceeds per-key limit (1 + 2 > 2); neither s2 nor s3 may land.
+        assert_eq!(
+            sessions.hold_sessions(&a, &[s2, s3], at(100), at(0)),
+            Err(SessionHoldError::OverQuota)
+        );
+        assert_eq!(sessions.is_held(&s2, at(0)), Ok(false));
+        assert_eq!(sessions.is_held(&s3, at(0)), Ok(false));
+
+        // Key B is completely unaffected by Key A's quota exhaustion.
+        assert_eq!(
+            sessions.hold_sessions(&b, &[s2, s3], at(100), at(0)),
+            Ok(())
+        );
+        assert_eq!(sessions.is_held(&s2, at(0)), Ok(true));
+        assert_eq!(sessions.is_held(&s3, at(0)), Ok(true));
+
+        // Global capacity exhaustion is also atomic across a 2-session batch.
+        let tight = MemoryDpopSessions::new(2);
+        assert_eq!(tight.hold_sessions(&a, &[s1], at(100), at(0)), Ok(()));
+        assert_eq!(
+            tight.hold_sessions(&b, &[s3, s4], at(100), at(0)),
+            Err(SessionHoldError::Unavailable)
+        );
+        assert_eq!(tight.is_held(&s3, at(0)), Ok(false));
+        assert_eq!(tight.is_held(&s4, at(0)), Ok(false));
+        assert_eq!(tight.len(), 1);
+    }
+
+    #[test]
+    fn restart_guard_fails_closed_until_hold_window_elapses() {
+        // `CCA-028`: After restart, MemoryDpopSessions::with_restart_guard fails closed (503)
+        // for unknown sessions until a full hold_window has elapsed, preventing bearer downgrade.
+        let restarted =
+            MemoryDpopSessions::with_restart_guard(16, at(1_000), Duration::from_secs(3_600));
+        let sess = SessionId::of_sid("https://idp.example", "held-before-restart");
+        assert_eq!(restarted.is_held(&sess, at(1_005)), Err(StoreUnavailable));
+        // Once the session presents a DPoP proof after restart, `is_held` answers Ok(true).
+        restarted.hold(&sess, at(4_605), at(1_005)).unwrap();
+        assert_eq!(restarted.is_held(&sess, at(1_010)), Ok(true));
+        // Another unknown session fails closed until restart_guard window passes, then returns Ok(false).
+        let other = SessionId::of_sid("https://idp.example", "other-session");
+        assert_eq!(restarted.is_held(&other, at(4_599)), Err(StoreUnavailable));
+        assert_eq!(restarted.is_held(&other, at(4_600)), Ok(false));
     }
 }

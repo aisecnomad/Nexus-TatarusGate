@@ -53,7 +53,7 @@ pub fn reply(status: u16, body: &str) -> IntrospectionReply {
 pub fn active() -> IntrospectionReply {
     reply(
         200,
-        r#"{"active":true,"sub":"248289761001","iss":"https://idp.example"}"#,
+        r#"{"active":true,"sub":"248289761001","iss":"https://idp.example","client_id":"tatarus-token-service"}"#,
     )
 }
 

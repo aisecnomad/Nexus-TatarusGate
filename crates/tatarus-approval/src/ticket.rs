@@ -16,8 +16,12 @@ use tatarus_registry::{CredentialId, Registry};
 use tatarus_wal::statement::{ApprovalUse, Approver as WalApprover, Approvers as WalApprovers};
 
 use crate::ApprovalError;
-use crate::code::{EntryCodeKey, effective_code_mode};
+use crate::code::{
+    DEFAULT_CROSS_MIDNIGHT_GRACE, EntryCodeKey, duration_since_utc_midnight, effective_code_mode,
+    utc_day_for,
+};
 use crate::digest::{ApprovalSubject, PreviewBinding};
+use crate::display::MAX_DISPLAY_ARGUMENTS;
 use crate::webauthn::{VerifiedAssertion, encoded_webauthn_challenge};
 
 /// Default ticket lifetime for a single-approver hold (`15 minutes`, `APR-085`).
@@ -112,6 +116,18 @@ pub struct ExclusionContext {
     pub live_group_members: Option<BTreeMap<GroupName, BTreeSet<PersonId>>>,
 }
 
+fn canonical_person_id(person: &PersonId) -> String {
+    person.as_str().to_ascii_lowercase()
+}
+
+fn set_contains_person_folded<'a>(
+    items: impl IntoIterator<Item = &'a PersonId>,
+    person: &PersonId,
+) -> bool {
+    let target = canonical_person_id(person);
+    items.into_iter().any(|p| canonical_person_id(p) == target)
+}
+
 impl ExclusionContext {
     fn chain_owners(
         &self,
@@ -149,7 +165,7 @@ impl ExclusionContext {
     }
 
     fn is_person_revoked(&self, person: &PersonId, registry: &Registry) -> bool {
-        if self.live_revoked_people.contains(person) {
+        if set_contains_person_folded(&self.live_revoked_people, person) {
             return true;
         }
         registry
@@ -168,7 +184,7 @@ impl ExclusionContext {
         let Some(entry) = registry.approver_by_person(person) else {
             return Err("approver is not registered");
         };
-        if entry.revoked || self.live_revoked_people.contains(person) {
+        if entry.revoked || set_contains_person_folded(&self.live_revoked_people, person) {
             return Err("approver has been revoked or deactivated");
         }
         match &rule.approvers {
@@ -183,26 +199,26 @@ impl ExclusionContext {
             }
             Approvers::Group { group, .. } => {
                 if let Subject::User(sub_user) = sub {
-                    let Some(approver_user) = &entry.user else {
+                    let Some(user) = &entry.user else {
                         return Err(
-                            "group approver without a user handle cannot prove separation from requesting user",
+                            "group-hold approver for a user-subject call must have an enrolled user handle",
                         );
                     };
-                    if approver_user == sub_user {
+                    if user == sub_user {
                         return Err("requesting user in sub cannot approve a group hold");
                     }
                 }
                 if !self.linked_subjects.is_empty() {
                     let Some(user) = &entry.user else {
                         return Err(
-                            "group approver without a user handle cannot prove separation from linked delegation trees",
+                            "group-hold approver under linked delegation must have an enrolled user handle",
                         );
                     };
                     if self.linked_subjects.contains(user) {
                         return Err("user of a linked delegation tree cannot approve a group hold");
                     }
                 }
-                if chain_owners.contains(person) {
+                if set_contains_person_folded(chain_owners, person) {
                     return Err(
                         "owner of an agent in the actor chain or linked tree cannot approve",
                     );
@@ -482,6 +498,13 @@ impl Ticket {
                 "max_wrong_code_attempts must be at least 1",
             ));
         }
+        if let tatarus_canon::Value::Object(arg_map) = &spec.subject.arguments
+            && arg_map.len() > MAX_DISPLAY_ARGUMENTS
+        {
+            return Err(ApprovalError::Invalid(
+                "arguments exceed maximum displayable argument count",
+            ));
+        }
         let ttl = spec.effective_ttl()?;
         let expected_expiry = spec.created_at.plus(ttl);
         if spec.subject.expires_at != expected_expiry {
@@ -547,6 +570,12 @@ impl Ticket {
     #[must_use]
     pub fn tenant(&self) -> &Namespace {
         &self.tenant
+    }
+
+    /// UTC day index (`unix_ms / 86_400_000`) when this ticket was registered.
+    #[must_use]
+    pub fn created_utc_day(&self) -> u64 {
+        utc_day_for(self.created_at)
     }
 
     /// Stored canonical approval subject.
@@ -739,6 +768,72 @@ impl Ticket {
         exclusions: &ExclusionContext,
         now: UnixMillis,
     ) -> Result<TicketProgress, ApprovalError> {
+        self.record_assertion_inner(
+            verified,
+            typed_entry_code,
+            entry_key,
+            None,
+            Duration::ZERO,
+            registry,
+            exclusions,
+            now,
+        )
+    }
+
+    /// Records a cryptographically verified WebAuthn assertion while allowing a
+    /// previous-day [`EntryCodeKey`] during a bounded cross-midnight UTC grace window
+    /// (`AG-AUD-058`).
+    ///
+    /// `previous_entry_key` is accepted **only** when the ticket was created on
+    /// UTC day `D`, `now` falls on UTC day `D + 1`, `duration_since_utc_midnight(now) < grace_window`,
+    /// `grace_window <= DEFAULT_CROSS_MIDNIGHT_GRACE`, and `previous_entry_key`
+    /// matches tenant `self.tenant()` and day `D`.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError`] on any violation; voids the ticket on `H` mismatch
+    /// or once `wrong_code_attempts` reaches `max_wrong_code_attempts`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit current and previous-day EntryCodeKeys keep rotation and grace boundaries auditable."
+    )]
+    pub fn record_assertion_with_grace(
+        &mut self,
+        verified: VerifiedAssertion,
+        typed_entry_code: Option<&str>,
+        current_entry_key: Option<&EntryCodeKey>,
+        previous_entry_key: Option<&EntryCodeKey>,
+        grace_window: Duration,
+        registry: &Registry,
+        exclusions: &ExclusionContext,
+        now: UnixMillis,
+    ) -> Result<TicketProgress, ApprovalError> {
+        self.record_assertion_inner(
+            verified,
+            typed_entry_code,
+            current_entry_key,
+            previous_entry_key,
+            grace_window,
+            registry,
+            exclusions,
+            now,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared internal implementation for record_assertion and record_assertion_with_grace."
+    )]
+    fn record_assertion_inner(
+        &mut self,
+        verified: VerifiedAssertion,
+        typed_entry_code: Option<&str>,
+        current_entry_key: Option<&EntryCodeKey>,
+        previous_entry_key: Option<&EntryCodeKey>,
+        grace_window: Duration,
+        registry: &Registry,
+        exclusions: &ExclusionContext,
+        now: UnixMillis,
+    ) -> Result<TicketProgress, ApprovalError> {
         self.refresh_expiry(now)?;
         if !matches!(self.state, TicketState::Pending) {
             return Err(ApprovalError::NotPending);
@@ -798,11 +893,11 @@ impl Ticket {
             )
             .map_err(ApprovalError::NotEligible)?;
 
-        if self
-            .approvals_by_rule
-            .get(&hold.rule)
-            .is_some_and(|m| m.contains_key(verified.person()))
-        {
+        let verified_person_folded = canonical_person_id(verified.person());
+        if self.approvals_by_rule.get(&hold.rule).is_some_and(|m| {
+            m.keys()
+                .any(|existing| canonical_person_id(existing) == verified_person_folded)
+        }) {
             return Err(ApprovalError::DuplicateApproverForRule);
         }
 
@@ -820,13 +915,36 @@ impl Ticket {
             ch.used = true;
         }
 
-        // Enforce keyed entry code when required (`APR-033`, `APR-068`).
+        // Enforce keyed entry code when required (`APR-033`, `APR-068`, `AG-AUD-058`).
         if self.code_mode == CodeMode::Entry {
-            let Some(key) = entry_key else {
+            if current_entry_key.is_none() && previous_entry_key.is_none() {
                 return Err(ApprovalError::EntryCodeInvalid);
-            };
-            let code_ok = typed_entry_code.is_some_and(|typed| key.verify(&self.h, typed));
-            if !code_ok {
+            }
+            if current_entry_key
+                .and_then(EntryCodeKey::tenant)
+                .is_some_and(|t| t != &self.tenant)
+                || previous_entry_key
+                    .and_then(EntryCodeKey::tenant)
+                    .is_some_and(|t| t != &self.tenant)
+            {
+                return Err(ApprovalError::EntryCodeInvalid);
+            }
+            let created_day = self.created_utc_day();
+            let current_ok = current_entry_key.is_some_and(|key| {
+                typed_entry_code
+                    .is_some_and(|typed| key.verify_at(&self.h, typed, created_day, now))
+            });
+            let grace_ok = !current_ok
+                && !grace_window.is_zero()
+                && grace_window <= DEFAULT_CROSS_MIDNIGHT_GRACE
+                && utc_day_for(now) == created_day.saturating_add(1)
+                && duration_since_utc_midnight(now) < grace_window
+                && previous_entry_key.is_some_and(|prev| {
+                    prev.utc_day().is_none_or(|d| d == created_day)
+                        && typed_entry_code
+                            .is_some_and(|typed| prev.verify_at(&self.h, typed, created_day, now))
+                });
+            if !current_ok && !grace_ok {
                 self.wrong_code_attempts = self.wrong_code_attempts.saturating_add(1);
                 if self.wrong_code_attempts >= self.max_wrong_code_attempts {
                     self.state = TicketState::Void(VoidReason::TooManyWrongCodes);
@@ -901,31 +1019,6 @@ impl Ticket {
         Ok(())
     }
 
-    /// Explicitly voids an unredeemed ticket (`#92-M2`, `APR-108`).
-    ///
-    /// Used when [`crate::ThroughputGovernor::admit`] sheds a lower-priority
-    /// ticket (`VoidReason::CapacityShed`), on delegation-tree revocation, or on
-    /// operator cancellation (`VoidReason::ExplicitlyVoided`). Clears all active
-    /// WebAuthn challenges and permanently prevents approval or redemption.
-    ///
-    /// # Errors
-    /// Returns [`ApprovalError::AlreadyRedeemed`], [`ApprovalError::Denied`],
-    /// [`ApprovalError::Expired`], or [`ApprovalError::Void`] if the ticket is
-    /// already in a terminal state.
-    pub fn void(&mut self, reason: VoidReason) -> Result<(), ApprovalError> {
-        match &self.state {
-            TicketState::Pending | TicketState::Approved => {
-                self.challenges.clear();
-                self.state = TicketState::Void(reason);
-                Ok(())
-            }
-            TicketState::Redeemed { .. } => Err(ApprovalError::AlreadyRedeemed),
-            TicketState::Denied { .. } => Err(ApprovalError::Denied),
-            TicketState::Expired => Err(ApprovalError::Expired),
-            TicketState::Void(existing) => Err(ApprovalError::Void(*existing)),
-        }
-    }
-
     /// Handles a user/approver deactivation event (`APR-097`), purging any
     /// unredeemed approval recorded by `person`.
     ///
@@ -967,11 +1060,43 @@ impl Ticket {
                 return;
             }
         }
+        let target_folded = canonical_person_id(person);
         for rule_map in self.approvals_by_rule.values_mut() {
-            let _ = rule_map.remove(person);
+            rule_map.retain(|existing, _| canonical_person_id(existing) != target_folded);
         }
         if matches!(self.state, TicketState::Approved) && self.unsatisfied_rule_count() > 0 {
             self.state = TicketState::Pending;
+        }
+    }
+
+    /// Explicitly voids an unredeemed (`Pending` or `Approved`) ticket due to
+    /// operator action, tree revocation, or queue shedding (`#92-M2`).
+    ///
+    /// Terminal states (`Expired`, `Denied`, `Redeemed`, `Void`) are strictly
+    /// absorbing and return their corresponding [`ApprovalError`].
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError`] if the ticket is already in a terminal state.
+    pub fn void(&mut self) -> Result<(), ApprovalError> {
+        self.void_with_reason(VoidReason::ExplicitlyVoided)
+    }
+
+    /// Transitions an unredeemed (`Pending` or `Approved`) ticket to
+    /// [`TicketState::Void`] with `reason`, preserving absorbing terminal states.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError`] if the ticket is already in a terminal state.
+    pub fn void_with_reason(&mut self, reason: VoidReason) -> Result<(), ApprovalError> {
+        match &self.state {
+            TicketState::Pending | TicketState::Approved => {
+                self.challenges.clear();
+                self.state = TicketState::Void(reason);
+                Ok(())
+            }
+            TicketState::Expired => Err(ApprovalError::Expired),
+            TicketState::Denied { .. } => Err(ApprovalError::Denied),
+            TicketState::Redeemed { .. } => Err(ApprovalError::AlreadyRedeemed),
+            TicketState::Void(existing) => Err(ApprovalError::Void(*existing)),
         }
     }
 
@@ -1026,17 +1151,18 @@ impl Ticket {
         self.refresh_expiry(now)?;
         self.verify_recomputed_and_standing(recomputed_subject, registry, exclusions)?;
 
-        // Collect unique (PersonId, KeyId) across all satisfied rules for the WAL record.
-        let mut by_person: BTreeMap<PersonId, KeyId> = BTreeMap::new();
+        // Collect unique (PersonId, KeyId) across all satisfied rules for the WAL record,
+        // folding ASCII case so case-variant spellings never emit duplicate WAL approvers.
+        let mut by_person_folded: BTreeMap<String, (PersonId, KeyId)> = BTreeMap::new();
         for rule_map in self.approvals_by_rule.values() {
             for rec in rule_map.values() {
-                by_person
-                    .entry(rec.person.clone())
-                    .or_insert_with(|| rec.key_id.clone());
+                by_person_folded
+                    .entry(canonical_person_id(&rec.person))
+                    .or_insert_with(|| (rec.person.clone(), rec.key_id.clone()));
             }
         }
-        let wal_vec: Vec<WalApprover> = by_person
-            .into_iter()
+        let wal_vec: Vec<WalApprover> = by_person_folded
+            .into_values()
             .map(|(person, key_id)| WalApprover { person, key_id })
             .collect();
         let wal_approvers = WalApprovers::new(wal_vec)

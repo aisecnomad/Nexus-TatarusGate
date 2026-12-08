@@ -13,18 +13,18 @@ use std::time::Duration;
 use proptest::prelude::*;
 use tatarus_canon::{Limits, Value, canonical_bytes_of, parse_as};
 use tatarus_core::{
-    ActionClass, ActionClasses, BackendName, Effect, KeyCustody, Namespace, OperationId, PersonId,
-    PodUid, Reason, Refusal, ResourceUri, RouteId, ScopeName, SpiffeId, Stage, Subject, TicketId,
-    ToolName, TraceId, TrustDomain, TrustTier, Txn, UnixMillis,
+    ActionClass, ActionClasses, BackendName, Effect, KeyCustody, Namespace, OperationId, Outcome,
+    PersonId, PodUid, Reason, Refusal, ResourceUri, RouteId, ScopeName, Sha256Digest, SpiffeId,
+    Stage, Subject, TicketId, ToolName, TraceId, TrustDomain, TrustTier, Txn, UnixMillis,
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_dataplane_diff::replay::RecordedGate8Decision;
 use tatarus_dataplane_diff::{
-    DifferentialFailure, DivergenceField, DriftKind, EnvoyFilterSettings, ObservedBudgetOutcome,
-    ObservedVerdictKind, PinGateError, PlainEnvoyFaultInjection, RecordedBackendOutcome,
-    RecordedEngineDecision, RecordedTrafficVector, SUPPORTED_DATA_PLANES, TrafficProtocol,
-    evaluate_conformance_matrix, mediate_tool_call, mediate_tools_list, run_differential_replay,
-    run_fork_dataplane, run_phase2_cedar_scenarios,
+    DifferentialFailure, DivergenceField, DriftKind, EnvoyFilterSettings, Gate7ExchangeBinding,
+    ObservedBudgetOutcome, ObservedVerdictKind, PinGateError, PlainEnvoyFaultInjection,
+    RecordedBackendOutcome, RecordedEngineDecision, RecordedTrafficVector, SUPPORTED_DATA_PLANES,
+    TrafficProtocol, evaluate_conformance_matrix, mediate_tool_call, mediate_tools_list,
+    run_differential_replay, run_fork_dataplane, run_phase2_cedar_scenarios,
 };
 use tatarus_mcp::Era;
 use tatarus_pep::{
@@ -55,11 +55,14 @@ fn fresh_rev() -> RevocationView {
 
 fn base_vector(id: &str, protocol: TrafficProtocol) -> RecordedTrafficVector {
     let op = OperationId::from_random([0x11; 16]);
+    let txn = Txn::from_random([0x22; 16]);
     let target = Target {
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction])),
         effect: Effect::Additive,
     };
+    let expected_aud = ResourceUri::parse("https://erp.internal/mcp").unwrap();
+    let expected_cnf = Sha256Digest::from_bytes([0xAB; 32]);
     RecordedTrafficVector {
         id: id.to_owned(),
         protocol,
@@ -72,7 +75,7 @@ fn base_vector(id: &str, protocol: TrafficProtocol) -> RecordedTrafficVector {
         inbound_bearer: Some("caller-subject-jwt-v1".to_owned()),
         initial_target: target.clone(),
         token_answer: Some(Ok(TokenAnswer::Valid(TokenFacts::new(
-            Txn::from_random([0x22; 16]),
+            txn.clone(),
             Subject::parse("usr_0123456789abcdef").unwrap(),
         )))),
         gate2_revocation: Ok(fresh_rev()),
@@ -86,6 +89,13 @@ fn base_vector(id: &str, protocol: TrafficProtocol) -> RecordedTrafficVector {
         },
         gate7_revocation: Ok(fresh_rev()),
         gate7_token_exchange: Ok("exchanged-gate7-backend-jwt-v2".to_owned()),
+        gate7_exchange_binding: Gate7ExchangeBinding {
+            expected_audience: expected_aud.clone(),
+            expected_cnf_thumbprint: expected_cnf,
+            returned_audience: expected_aud,
+            returned_txn: Some(txn),
+            returned_cnf_thumbprint: expected_cnf,
+        },
         backend_outcome: RecordedBackendOutcome::Answered {
             raw_response: br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.to_vec(),
         },
@@ -386,6 +396,7 @@ fn an_edge_user_without_an_inbound_bearer_still_requires_exchange() {
     });
     request.inbound_bearer = None;
     request.token_answer = None;
+    request.gate7_exchange_binding.returned_txn = None;
     let settings = EnvoyFilterSettings::hardened_default();
     let corpus = [request];
     let clean = run_fork_dataplane(&corpus[0]);
@@ -745,4 +756,110 @@ fn envoy_requires_buffered_timeout_headroom_for_each_selected_inspection_path() 
     let mut bad = EnvoyFilterSettings::hardened_default();
     bad.route_bypass_detected = true;
     assert!(!bad.is_compliant());
+}
+
+#[test]
+fn envoy_rejects_mode_override_and_route_bypass_settings() {
+    let corpus = [base_vector("ok", TrafficProtocol::McpToolsCall)];
+
+    let mut override_allowed = EnvoyFilterSettings::hardened_default();
+    override_allowed.allow_mode_override = true;
+    assert!(!override_allowed.is_compliant());
+    let obs_override = tatarus_dataplane_diff::run_plain_envoy_dataplane(
+        &corpus[0],
+        &override_allowed,
+        PlainEnvoyFaultInjection::None,
+    );
+    assert_eq!(obs_override.verdict_kind, ObservedVerdictKind::Refused);
+    assert_eq!(obs_override.http_status, 403);
+    assert_eq!(obs_override.reason, Some(Reason::PolicyError));
+    assert_eq!(obs_override.stage, Some(Stage::Validate));
+    assert_eq!(
+        obs_override.budget_outcome,
+        ObservedBudgetOutcome::Untouched
+    );
+    assert!(
+        run_differential_replay(&corpus, &override_allowed, PlainEnvoyFaultInjection::None)
+            .is_err()
+    );
+
+    let mut bypassed = EnvoyFilterSettings::hardened_default();
+    bypassed.route_bypass_detected = true;
+    assert!(!bypassed.is_compliant());
+    let obs_bypass = tatarus_dataplane_diff::run_plain_envoy_dataplane(
+        &corpus[0],
+        &bypassed,
+        PlainEnvoyFaultInjection::None,
+    );
+    assert_eq!(obs_bypass.verdict_kind, ObservedVerdictKind::Refused);
+    assert_eq!(obs_bypass.http_status, 403);
+    assert_eq!(obs_bypass.reason, Some(Reason::PolicyError));
+    assert_eq!(obs_bypass.stage, Some(Stage::Validate));
+    assert!(run_differential_replay(&corpus, &bypassed, PlainEnvoyFaultInjection::None).is_err());
+}
+
+#[test]
+fn gate7_rejects_malformed_exchange_and_misbound_credentials_with_403_policy_error() {
+    let settings = EnvoyFilterSettings::hardened_default();
+
+    let assert_both_refuse_403_policy_error = |vector: RecordedTrafficVector| {
+        let report = run_differential_replay(
+            std::slice::from_ref(&vector),
+            &settings,
+            PlainEnvoyFaultInjection::None,
+        )
+        .expect("both planes must refuse identically");
+        assert_eq!(report.total_vectors, 1);
+
+        let fork_obs = run_fork_dataplane(&vector);
+        assert_eq!(fork_obs.verdict_kind, ObservedVerdictKind::Refused);
+        assert_eq!(fork_obs.http_status, 403);
+        assert_eq!(fork_obs.reason, Some(Reason::PolicyError));
+        assert_eq!(fork_obs.stage, Some(Stage::Dispatch));
+        assert_eq!(fork_obs.retry_after_secs, None);
+        assert_eq!(fork_obs.dispatched_payload_digest, None);
+        assert!(!fork_obs.upstream_received_exchanged_token);
+        assert_eq!(fork_obs.budget_outcome, ObservedBudgetOutcome::Released);
+        assert_eq!(fork_obs.reported_debt_outcome, Some(Outcome::NotSent));
+    };
+
+    // 1. PortFailure::Malformed -> 403 PolicyError (not 503).
+    let mut malformed = base_vector("gate7_malformed", TrafficProtocol::McpToolsCall);
+    malformed.gate7_token_exchange = Err(PortFailure::Malformed);
+    assert_both_refuse_403_policy_error(malformed);
+
+    // 2. CRLF/whitespace in returned bearer -> 403 PolicyError.
+    let mut crlf = base_vector("gate7_crlf_bearer", TrafficProtocol::McpToolsCall);
+    crlf.gate7_token_exchange = Ok("bad-jwt\r\nX-Injected: 1".to_owned());
+    assert_both_refuse_403_policy_error(crlf);
+
+    // 3. Mismatched audience -> 403 PolicyError.
+    let mut wrong_aud = base_vector("gate7_wrong_audience", TrafficProtocol::McpToolsCall);
+    wrong_aud.gate7_exchange_binding.returned_audience =
+        ResourceUri::parse("https://other.internal/mcp").unwrap();
+    assert_both_refuse_403_policy_error(wrong_aud);
+
+    // 4. Mismatched or missing txn -> 403 PolicyError.
+    let mut wrong_txn = base_vector("gate7_wrong_txn", TrafficProtocol::McpToolsCall);
+    wrong_txn.gate7_exchange_binding.returned_txn = Some(Txn::from_random([0x99; 16]));
+    assert_both_refuse_403_policy_error(wrong_txn);
+
+    let mut missing_txn = base_vector("gate7_missing_txn", TrafficProtocol::McpToolsCall);
+    missing_txn.gate7_exchange_binding.returned_txn = None;
+    assert_both_refuse_403_policy_error(missing_txn);
+
+    let mut unexpected_edge_txn =
+        base_vector("gate7_unexpected_edge_txn", TrafficProtocol::McpToolsCall);
+    unexpected_edge_txn.caller = Some(Caller::EdgeUser {
+        subject: Subject::parse("usr_0123456789abcdef").unwrap(),
+    });
+    unexpected_edge_txn.inbound_bearer = None;
+    unexpected_edge_txn.token_answer = None;
+    // returned_txn remains Some(...) while EdgeUser has no delegation txn -> 403 PolicyError!
+    assert_both_refuse_403_policy_error(unexpected_edge_txn);
+
+    // 5. Mismatched sender_cnf_thumbprint -> 403 PolicyError.
+    let mut wrong_cnf = base_vector("gate7_wrong_cnf", TrafficProtocol::McpToolsCall);
+    wrong_cnf.gate7_exchange_binding.returned_cnf_thumbprint = Sha256Digest::from_bytes([0xCD; 32]);
+    assert_both_refuse_403_policy_error(wrong_cnf);
 }
