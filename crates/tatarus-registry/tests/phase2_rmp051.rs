@@ -753,3 +753,213 @@ fn gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner
         ReviewStatus::Approved
     );
 }
+
+#[test]
+fn time_aware_tool_lookups_fail_closed_under_quarantine_for_internal_and_remote_backends() {
+    let reviewers = Reviewers::new();
+    let due = NOW.plus(DAY.saturating_mul(20));
+
+    // 1. Ordinary Tier 1 backend: DeploymentsBlocked at +1d, ApprovalRequiredForWrites at +8d -> tools stay visible.
+    let mut tier1_backend = BackendEntry::new(
+        BackendName::parse("billing-mcp").unwrap(),
+        Namespace::parse("finance").unwrap(),
+        spiffe("finance", "billing-mcp"),
+        "billing.finance.svc.cluster.local:8443",
+        ResourceUri::parse("https://mcp.eval.example/billing").unwrap(),
+    )
+    .with_trust_tier(TrustTier::new(1).unwrap())
+    .with_agentic(false)
+    .with_image_digest(digest(0x11))
+    .with_review(ReviewPolicy::new(person("person:alice"), due));
+    tier1_backend.tools.push(pinned_tool(
+        "billing.refund",
+        "billing:write",
+        Effect::Additive,
+        DataZone::Zone2,
+    ));
+
+    // 2. Temporary-exception Tier 1 backend: Quarantined immediately on review_due_at (`MED-026`).
+    let mut temp_exception_backend = BackendEntry::new(
+        BackendName::parse("legacy-mcp").unwrap(),
+        Namespace::parse("finance").unwrap(),
+        spiffe("finance", "legacy-mcp"),
+        "legacy.finance.svc.cluster.local:8443",
+        ResourceUri::parse("https://mcp.eval.example/legacy").unwrap(),
+    )
+    .with_trust_tier(TrustTier::new(1).unwrap())
+    .with_agentic(false)
+    .with_image_digest(digest(0x22))
+    .with_review(ReviewPolicy::new(person("person:alice"), due).as_temporary_exception());
+    temp_exception_backend.tools.push(pinned_tool(
+        "legacy.export",
+        "legacy:read",
+        Effect::ReadOnly,
+        DataZone::Zone2,
+    ));
+
+    // 3. Trust Tier 3 backend: Quarantined immediately on review_due_at (`MED-027`).
+    let mut tier3_backend = BackendEntry::new(
+        BackendName::parse("partner-mcp").unwrap(),
+        Namespace::parse("sales").unwrap(),
+        spiffe("sales", "partner-mcp"),
+        "partner.sales.svc.cluster.local:8443",
+        ResourceUri::parse("https://mcp.eval.example/partner").unwrap(),
+    )
+    .with_trust_tier(TrustTier::new(3).unwrap())
+    .with_image_digest(digest(0x33))
+    .with_review(ReviewPolicy::new(person("person:alice"), due));
+    tier3_backend.tools.push(pinned_tool(
+        "partner.fetch",
+        "partner:read",
+        Effect::ReadOnly,
+        DataZone::Zone3,
+    ));
+
+    // 4. `remote_saas_mcp` without review schedule: always Quarantined (`Grok-5`, `TG-AUD-101`).
+    let mut unreviewed_remote = RemoteSaasMcpEntry::new(
+        BackendName::parse("remote-unreviewed").unwrap(),
+        Namespace::parse("sales").unwrap(),
+        "https://mcp.remote-unreviewed.example",
+        ResourceUri::parse("https://mcp.remote-unreviewed.example/v1").unwrap(),
+    )
+    .with_pinned_tls_spki_sha256(digest(0x44))
+    .with_trust_tier(TrustTier::new(3).unwrap());
+    unreviewed_remote.tools.push(pinned_tool(
+        "remote.query",
+        "remote:read",
+        Effect::ReadOnly,
+        DataZone::Zone3,
+    ));
+
+    let file = RegistryFile::new(1, domain(), NOW)
+        .with_backend(tier1_backend)
+        .with_backend(temp_exception_backend)
+        .with_backend(tier3_backend)
+        .with_remote_saas_mcp(valid_remote_entry())
+        .with_remote_saas_mcp(unreviewed_remote);
+    let registry = reviewers.load(&file).unwrap();
+
+    let billing = BackendName::parse("billing-mcp").unwrap();
+    let legacy = BackendName::parse("legacy-mcp").unwrap();
+    let partner = BackendName::parse("partner-mcp").unwrap();
+    let saas_crm = BackendName::parse("saas-crm").unwrap();
+    let remote_unrev = BackendName::parse("remote-unreviewed").unwrap();
+    let unknown = BackendName::parse("unknown-mcp").unwrap();
+
+    let billing_tool = ToolName::parse("billing.refund").unwrap();
+    let legacy_tool = ToolName::parse("legacy.export").unwrap();
+    let partner_tool = ToolName::parse("partner.fetch").unwrap();
+    let crm_tool = ToolName::parse("crm.search").unwrap();
+    let remote_tool = ToolName::parse("remote.query").unwrap();
+
+    let billing_scope = ScopeName::parse("billing:write").unwrap();
+    let legacy_scope = ScopeName::parse("legacy:read").unwrap();
+    let partner_scope = ScopeName::parse("partner:read").unwrap();
+    let crm_scope = ScopeName::parse("crm:read").unwrap();
+    let remote_scope = ScopeName::parse("remote:read").unwrap();
+
+    // Before expiry: internal and reviewed remote tools resolve cleanly.
+    assert_eq!(
+        registry.backend_review_status(&billing, NOW),
+        Some(ReviewStatus::Approved)
+    );
+    assert_eq!(
+        registry.backend_review_status(&legacy, NOW),
+        Some(ReviewStatus::Approved)
+    );
+    assert_eq!(
+        registry.backend_review_status(&partner, NOW),
+        Some(ReviewStatus::Approved)
+    );
+    assert_eq!(
+        registry.backend_review_status(&saas_crm, NOW),
+        Some(ReviewStatus::Approved)
+    );
+    assert!(registry.backend_review_status(&unknown, NOW).is_none());
+
+    assert!(registry.tool_at(&legacy, &legacy_tool, NOW).is_some());
+    assert!(
+        registry
+            .approved_definition_at(&legacy, &legacy_tool, NOW)
+            .is_some()
+    );
+    assert_eq!(registry.tools_in_scope_at(&legacy, &legacy_scope, NOW).len(), 1);
+    assert_eq!(
+        registry.scope_of_at(&legacy, &legacy_tool, NOW),
+        Some(&legacy_scope)
+    );
+    assert!(registry.tool_at(&saas_crm, &crm_tool, NOW).is_some());
+    assert_eq!(registry.tools_in_scope_at(&saas_crm, &crm_scope, NOW).len(), 1);
+
+    // Unreviewed `remote_saas_mcp` fails closed even at NOW!
+    assert_eq!(
+        registry.backend_review_status(&remote_unrev, NOW),
+        Some(ReviewStatus::Quarantined)
+    );
+    assert!(registry.tool_at(&remote_unrev, &remote_tool, NOW).is_none());
+    assert!(
+        registry
+            .approved_definition_at(&remote_unrev, &remote_tool, NOW)
+            .is_none()
+    );
+    assert!(
+        registry
+            .tools_in_scope_at(&remote_unrev, &remote_scope, NOW)
+            .is_empty()
+    );
+    assert!(registry.scope_of_at(&remote_unrev, &remote_tool, NOW).is_none());
+
+    // One day past `due`: Tier 1 ordinary remains visible (`DeploymentsBlocked`), while
+    // temporary-exception Tier 1 and Tier 3 quarantine immediately (`None` / `[]`).
+    let one_day_past = due.plus(DAY);
+    assert_eq!(
+        registry.backend_review_status(&billing, one_day_past),
+        Some(ReviewStatus::DeploymentsBlocked)
+    );
+    assert!(registry.tool_at(&billing, &billing_tool, one_day_past).is_some());
+    assert_eq!(
+        registry
+            .tools_in_scope_at(&billing, &billing_scope, one_day_past)
+            .len(),
+        1
+    );
+
+    for (quarantined_backend, tool, scope) in [
+        (&legacy, &legacy_tool, &legacy_scope),
+        (&partner, &partner_tool, &partner_scope),
+    ] {
+        assert_eq!(
+            registry.backend_review_status(quarantined_backend, one_day_past),
+            Some(ReviewStatus::Quarantined)
+        );
+        assert!(registry.tool_at(quarantined_backend, tool, one_day_past).is_none());
+        assert!(
+            registry
+                .approved_definition_at(quarantined_backend, tool, one_day_past)
+                .is_none()
+        );
+        assert!(
+            registry
+                .tools_in_scope_at(quarantined_backend, scope, one_day_past)
+                .is_empty()
+        );
+        assert!(registry.scope_of_at(quarantined_backend, tool, one_day_past).is_none());
+    }
+
+    // Eight days past `due`: Tier 1 ordinary moves to `ApprovalRequiredForWrites` and stays visible.
+    let eight_days_past = due.plus(DAY.saturating_mul(8));
+    assert_eq!(
+        registry.backend_review_status(&billing, eight_days_past),
+        Some(ReviewStatus::ApprovalRequiredForWrites)
+    );
+    assert!(
+        registry
+            .tool_at(&billing, &billing_tool, eight_days_past)
+            .is_some()
+    );
+    assert_eq!(
+        registry.scope_of_at(&billing, &billing_tool, eight_days_past),
+        Some(&billing_scope)
+    );
+}
+

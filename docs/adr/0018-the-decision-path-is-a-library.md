@@ -48,8 +48,10 @@ crate and its pull request.
   is not decided here. 0003 noted that the process boundary the specification
   puts between proxy and Engine is absent when the Engine is linked in, and
   that remains a security cost wherever the Engine is linked in.
-- The fork and Envoy adapters are not built in this release. A reader of the
-  deviations page should treat them as decided and not built.
+- The `crates/tatarus-envoy` library now implements the Envoy `ext_authz` and
+  `ext_proc` adapter state machine over `tatarus-pep` (without a standalone
+  gRPC wire binary yet), while the `agentgateway` fork patch continues to be
+  rehearsed in CI (`AG-AUD-072`).
 
 ## Alternatives considered
 
