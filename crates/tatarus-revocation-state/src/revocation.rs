@@ -1,6 +1,6 @@
 //! Signed local revocation statements and the gateway freshness ladder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -436,6 +436,23 @@ struct SelectorState {
     record_index: usize,
 }
 
+/// Deterministic pool occupancy and saturation snapshot for operator alerting (`I8`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct AutomatedPoolTelemetry {
+    /// Total active automated revocations persisted in the journal.
+    pub automated_total: usize,
+    /// Configured automated pool ceiling (`max_entries - operator_reserve`).
+    pub automated_pool_limit: usize,
+    /// Remaining free slots available to automated revocations.
+    pub remaining_automated_pool_slots: usize,
+    /// Number of distinct tenants holding at least one automated revocation.
+    pub active_automated_tenants: usize,
+    /// Remaining total journal slots available to [`KillOrigin::Operator`] kills.
+    pub operator_reserve_remaining: usize,
+    /// Pool occupancy in basis points (`0..=10_000`; `10_000` means exhausted).
+    pub occupancy_bps: u16,
+}
+
 /// Single writer that replays, persists and signs the local revocation list.
 pub struct Authority {
     cluster: String,
@@ -446,6 +463,7 @@ pub struct Authority {
     revoked: HashMap<Selector, SelectorState>,
     automated_total: usize,
     automated_by_tenant: HashMap<String, usize>,
+    enrolled_tenants: Option<BTreeSet<String>>,
 }
 
 /// Result of a verified repair of the local revocation journal.
@@ -655,7 +673,23 @@ impl Authority {
             revoked,
             automated_total,
             automated_by_tenant,
+            enrolled_tenants: None,
         })
+    }
+
+    /// Pin the set of enrolled tenants permitted to consume automated revocation pool slots.
+    ///
+    /// Once configured, any [`KillOrigin::Automated`] write naming an unenrolled tenant is
+    /// refused before touching the automated pool, preventing Sybil-tenant exhaustion while
+    /// leaving [`KillOrigin::Operator`] kills unrestricted.
+    pub fn set_enrolled_tenants(&mut self, tenants: BTreeSet<String>) {
+        self.enrolled_tenants = Some(tenants);
+    }
+
+    /// Return the configured enrolled-tenant allowlist for automated revocations, if any.
+    #[must_use]
+    pub const fn enrolled_tenants(&self) -> Option<&BTreeSet<String>> {
+        self.enrolled_tenants.as_ref()
     }
 
     /// Return the configured V22 capacity policy for this authority.
@@ -687,11 +721,45 @@ impl Authority {
         journal.min(pool)
     }
 
+    /// Return a deterministic pool occupancy snapshot for `I8` saturation alerting.
+    #[must_use]
+    pub fn automated_pool_telemetry(&self) -> AutomatedPoolTelemetry {
+        let limit = self.capacity.automated_pool_limit();
+        let remaining = self.remaining_automated_pool_slots();
+        let used_effective = limit.saturating_sub(remaining);
+        let occupancy_bps = match u128::try_from(limit) {
+            Ok(0) => 10_000,
+            Ok(limit_u128) => {
+                let used_u128 = u128::try_from(used_effective).unwrap_or(limit_u128);
+                let bps = used_u128
+                    .saturating_mul(10_000)
+                    .checked_div(limit_u128)
+                    .unwrap_or(10_000)
+                    .min(10_000);
+                u16::try_from(bps).unwrap_or(10_000)
+            }
+            Err(_) => 10_000,
+        };
+        AutomatedPoolTelemetry {
+            automated_total: self.automated_total,
+            automated_pool_limit: limit,
+            remaining_automated_pool_slots: remaining,
+            active_automated_tenants: self.automated_by_tenant.len(),
+            operator_reserve_remaining: self.remaining_operator_slots(),
+            occupancy_bps,
+        }
+    }
+
     /// Return how many more automated writes `tenant` would be admitted for, with nobody
     /// else writing in between: no other tenant, and no operator past the reserve (see
     /// [`Self::kill`] for the rule).
     #[must_use]
     pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
+        if let Some(allowed) = &self.enrolled_tenants
+            && !allowed.contains(tenant)
+        {
+            return 0;
+        }
         let used = self.automated_by_tenant.get(tenant).copied().unwrap_or(0);
         let under_cap = self.capacity.per_tenant_automated_cap.saturating_sub(used);
         // Each write adds one to what the tenant holds and takes one from what is free, and
@@ -711,6 +779,12 @@ impl Authority {
         match kill.origin {
             KillOrigin::Operator => Ok(()),
             KillOrigin::Automated => {
+                if let Some(allowed) = &self.enrolled_tenants {
+                    ensure!(
+                        allowed.contains(&kill.selector.tenant),
+                        "automated revocation tenant is not enrolled"
+                    );
+                }
                 let free = self.remaining_automated_pool_slots();
                 ensure!(
                     free > 0,

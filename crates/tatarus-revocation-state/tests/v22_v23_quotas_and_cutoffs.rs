@@ -658,3 +658,59 @@ fn the_reserve_is_the_operator_kills_a_journal_is_sure_to_take() -> Result<()> {
     assert!(authority.kill(operator(20)).is_err());
     Ok(())
 }
+
+/// When enrolled tenants are pinned, invented Sybil tenant names cannot consume automated
+/// pool slots, while operator kills remain unrestricted and `automated_pool_telemetry`
+/// exposes deterministic occupancy basis points for `I8` saturation alerting.
+#[test]
+fn enrolled_tenants_block_sybil_exhaustion_and_telemetry_tracks_occupancy() -> Result<()> {
+    use std::collections::BTreeSet;
+
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+    let cap = AuthorityCapacity::new(100, 20, 40)?;
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+
+    let initial = authority.automated_pool_telemetry();
+    assert_eq!(initial.automated_total, 0);
+    assert_eq!(initial.automated_pool_limit, 80);
+    assert_eq!(initial.remaining_automated_pool_slots, 80);
+    assert_eq!(initial.active_automated_tenants, 0);
+    assert_eq!(initial.operator_reserve_remaining, 100);
+    assert_eq!(initial.occupancy_bps, 0);
+
+    authority.set_enrolled_tenants(BTreeSet::from(["acme".to_owned(), "beta".to_owned()]));
+    assert_eq!(authority.remaining_automated_slots_for_tenant("sybil-1"), 0);
+    assert!(authority.kill(automated("sybil-1", 0)).is_err());
+    assert_eq!(authority.automated_pool_telemetry().automated_total, 0);
+
+    // Operator kills for an unenrolled tenant name still succeed.
+    authority.kill(Kill::operator(
+        workload_selector("sybil-1", "w0"),
+        "operator:alice",
+        "manual_kill",
+    ))?;
+
+    // Enrolled tenant fills half the automated pool (40 / 80 = 5_000 bps).
+    assert_eq!(fill(&mut authority, "acme"), 40);
+    let mid = authority.automated_pool_telemetry();
+    assert_eq!(mid.automated_total, 40);
+    assert_eq!(mid.remaining_automated_pool_slots, 40);
+    assert_eq!(mid.active_automated_tenants, 1);
+    assert_eq!(mid.occupancy_bps, 5_000);
+
+    // Sybil tenants still cannot touch the remaining 40 slots; enrolled `beta` can.
+    for i in 0..25 {
+        assert!(authority.kill(automated(&format!("sybil-{i}"), 0)).is_err());
+    }
+    assert_eq!(authority.remaining_automated_pool_slots(), 40);
+    assert!(authority.kill(automated("beta", 0)).is_ok());
+    assert_eq!(
+        authority
+            .automated_pool_telemetry()
+            .active_automated_tenants,
+        2
+    );
+    Ok(())
+}
