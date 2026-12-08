@@ -1,11 +1,8 @@
-#!/usr/bin/env python3
-"""Fail unless every GitHub Actions workflow in this repository is pinned and least-privilege.
+"""Enforce supply-chain pin and least-privilege invariants on GitHub workflows.
 
-Rules (each failure names the file and line):
-
-1. Every ``uses:`` of a remote action (block-style or flow-style) is pinned to a
-   full 40-hex commit SHA. A tag or branch can be moved; a commit cannot.
-   ``docker://`` images must carry a valid ``@sha256:<64-hex>`` digest. Local
+Checks enforced across every ``.github/workflows/*.yml`` / ``.yaml`` file:
+1. Every ``uses:`` action reference is pinned to a full 40-hex commit SHA
+   (or ``docker://...@sha256:<64-hex>`` for container actions); repository-local
    actions (``./``) are exempt.
    One reviewed exception: the SLSA reusable builders
    (``slsa-framework/slsa-github-generator/.github/workflows/*_slsa3.yml``)
@@ -13,23 +10,39 @@ Rules (each failure names the file and line):
 2. Every workflow declares a top-level ``permissions:`` block with strictly
    read-only or empty scopes (never ``write-all`` or top-level ``: write``).
    Job-level ``: write`` permissions are refused unless explicitly allowlisted
-   in ``ALLOWED_WRITE_SCOPES``. ``pull_request_target:`` triggers are refused.
+   in ``ALLOWED_WRITE_SCOPES``. ``pull_request_target`` and ``workflow_run``
+   triggers are refused across block, flow, and quoted syntax.
 3. Every ``actions/checkout`` step sets ``persist-credentials: false`` inside
    its own step (outside YAML comments), so the token is not written into
    ``.git/config`` where later steps can read it.
+4. Evasion vectors closed fail-closed in this stdlib-only subset checker:
+   - Double-quoted YAML mapping keys containing backslash escapes (e.g.
+     ``"\\x75ses":``, ``"pull_request_\\x74arget":``) are refused outright, and
+     double-quoted escape sequences in scalars are decoded before checks run.
+   - YAML anchors and aliases (``&anchor``, ``*alias``) outside quoted strings,
+     ``${{ ... }}`` expressions, comments, and ``run:`` lines are refused.
+   - Single-line and multi-line YAML flow mappings/sequences (``{...}``,
+     ``[...]``) for triggers, permissions, jobs, and steps are parsed
+     recursively and checked per job/step; unclosed flow blocks are refused.
+
+Note on scope: this script stays standard-library only so it executes cleanly
+before any dependency installation in ``verified-ci.yml``. It therefore parses
+block structure and full recursive flow collections rather than general
+third-party PyYAML features such as complex multi-line plain scalars or aliases
+(the latter are rejected fail-closed above).
 
 A ``# vX.Y.Z`` comment after a pinned SHA is recommended so a reader can see
 which release the SHA came from; its absence is reported as a warning only,
 because the comment is documentation and the SHA is the control.
-
-Standard library only: this script must run before anything is installed.
 """
 
 from __future__ import annotations
 
+import codecs
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DOCKER_PIN_RE = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
@@ -38,20 +51,40 @@ SLSA_BUILDER_RE = re.compile(
 )
 RELEASE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 TAG_COMMENT_RE = re.compile(r"#\s*v?\d+(\.\d+)*")
-USES_ANY_RE = re.compile(
-    r"""(?:^|[\s,{])uses:\s*(?P<quote>["']?)(?P<ref>[^\s"',}]+)(?P=quote)"""
-)
 BLOCK_USES_RE = re.compile(
-    r"""^(?P<indent>\s*)(?P<dash>-\s+)?uses:\s*["']?(?P<ref>[^\s"'#]+)["']?\s*(?P<comment>#.*)?$"""
+    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*(?P<quote>["']?)(?P<ref>[^\s"'#|>][^\s"'#]*)(?P=quote)\s*(?P<comment>#.*)?$"""
 )
-FLOW_USES_RE = re.compile(
-    r"""^(?P<indent>\s*)(?P<dash>-\s+)?\{(?P<body>.*)\}\s*(?P<comment>#.*)?$"""
+BARE_OR_MULTILINE_USES_RE = re.compile(
+    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*(?P<scalar>[|>][+-0-9]*)?\s*$"""
+)
+USES_ANY_RE = re.compile(
+    r"""^\s*(?:-\s+)?(?:![^\s]+\s+)?["']?uses["']?\s*:"""
 )
 STEP_START_RE = re.compile(r"^(\s*)-\s")
-TOP_PERMISSIONS_RE = re.compile(r"^permissions:\s*(?P<val>.*?)\s*$")
-JOB_HEADER_RE = re.compile(r"^  (?P<name>[A-Za-z0-9_-]+):\s*$")
-JOB_PERMISSIONS_RE = re.compile(r"^    permissions:\s*(?P<val>.*?)\s*$")
-PERM_ENTRY_RE = re.compile(r"^\s*(?P<scope>[a-z][a-z0-9-]*)\s*:\s*(?P<level>\S+)\s*$")
+SEQ_PREFIX_RE = re.compile(r"^(\s*-\s+)")
+JOBS_KEY_RE = re.compile(r"""^["']?jobs["']?\s*:\s*(?P<rest>.*)$""")
+MAPPING_KEY_RE = re.compile(
+    r"""^(?P<indent>\s*)(?P<q>["']?)(?P<name>[A-Za-z0-9_-]+)(?P=q)\s*:\s*(?P<rest>.*)$"""
+)
+PERM_KEY_RE = re.compile(
+    r"""^(?P<indent>\s*)["']?permissions["']?\s*:\s*(?P<val>.*?)\s*$"""
+)
+PERM_ENTRY_RE = re.compile(
+    r"""^\s*["']?(?P<scope>[a-z][a-z0-9-]*)["']?\s*:\s*["']?(?P<level>[^\s"',}]+)["']?\s*$"""
+)
+ON_KEY_RE = re.compile(r"""^["']?on["']?\s*:(?P<rest>.*)$""")
+RUN_KEY_RE = re.compile(r"""^\s*(?:-\s+)?["']?run["']?\s*:""")
+FORBIDDEN_TRIGGER_RE = re.compile(
+    r"""["']?\b(?P<trig>pull_request_target|workflow_run)\b["']?"""
+)
+ANCHOR_OR_ALIAS_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>[&*][A-Za-z0-9_-]+)""")
+YAML_TAG_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>!(?:![A-Za-z0-9_/-]+|<[^>]+>))""")
+EXPLICIT_KEY_RE = re.compile(r"""^\s*(?:-\s+)?\?(?:\s|$)""")
+WITH_KEY_RE = re.compile(r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?with["']?\s*:\s*(?P<rest>.*)$""")
+PERSIST_CRED_FALSE_RE = re.compile(
+    r"""^\s*["']?persist-credentials["']?\s*:\s*["']?false["']?\s*$""",
+    re.IGNORECASE,
+)
 BLOCK_SCALAR_START_RE = re.compile(r":\s*[|>][+-0-9]*\s*$")
 
 # Explicit least-privilege allowlist for job-level write scopes.
@@ -61,6 +94,189 @@ ALLOWED_WRITE_SCOPES: dict[tuple[str, str], set[str]] = {
     ("scorecard.yml", "analysis"): {"id-token", "security-events"},
     ("pr-labeler.yml", "labeler"): {"pull-requests"},
 }
+
+FORBIDDEN_TRIGGERS = ("pull_request_target", "workflow_run")
+
+
+def decode_double_quoted_inner(inner: str) -> str:
+    """Decode standard YAML double-quoted escape sequences using Python stdlib."""
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    simple = {
+        "0": "\x00",
+        "a": "\a",
+        "b": "\b",
+        "t": "\t",
+        "\t": "\t",
+        "n": "\n",
+        "v": "\v",
+        "f": "\f",
+        "r": "\r",
+        "e": "\x1b",
+        " ": " ",
+        '"': '"',
+        "/": "/",
+        "\\": "\\",
+        "N": "\x85",
+        "_": "\xa0",
+        "L": "\u2028",
+        "P": "\u2029",
+    }
+    while i < n:
+        ch = inner[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        esc = inner[i + 1]
+        if esc in simple:
+            out.append(simple[esc])
+            i += 2
+        elif esc == "x" and i + 4 <= n:
+            try:
+                out.append(chr(int(inner[i + 2 : i + 4], 16)))
+                i += 4
+                continue
+            except ValueError:
+                pass
+            out.append(ch)
+            i += 1
+        elif esc == "u" and i + 6 <= n:
+            try:
+                out.append(chr(int(inner[i + 2 : i + 6], 16)))
+                i += 6
+                continue
+            except ValueError:
+                pass
+            out.append(ch)
+            i += 1
+        elif esc == "U" and i + 10 <= n:
+            try:
+                out.append(chr(int(inner[i + 2 : i + 10], 16)))
+                i += 10
+                continue
+            except ValueError:
+                pass
+            out.append(ch)
+            i += 1
+        else:
+            try:
+                out.append(codecs.decode("\\" + esc, "unicode_escape"))
+                i += 2
+            except Exception:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def scan_double_quoted_keys_and_decode(
+    path: Path, line_no: int, code: str, errors: list[str]
+) -> str:
+    """Reject escaped double-quoted mapping keys and decode double-quoted escapes outside `${{ ... }}`."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    in_single = False
+    while i < n:
+        if not in_single and code[i : i + 3] == "${{":
+            end = code.find("}}", i + 3)
+            if end == -1:
+                out.append(code[i:])
+                break
+            out.append(code[i : end + 2])
+            i = end + 2
+            continue
+        ch = code[i]
+        if ch == "'":
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if not in_single and ch == '"':
+            j = i + 1
+            escaped = False
+            while j < n:
+                cj = code[j]
+                if escaped:
+                    escaped = False
+                    j += 1
+                    continue
+                if cj == "\\":
+                    escaped = True
+                    j += 1
+                    continue
+                if cj == '"':
+                    break
+                j += 1
+            if j >= n:
+                out.append(code[i:])
+                break
+            raw_inner = code[i + 1 : j]
+            k = j + 1
+            while k < n and code[k] in (" ", "\t"):
+                k += 1
+            is_key = k < n and code[k] == ":" and (k + 1 >= n or code[k + 1] in (" ", "\t", ",", "}", "]", "{", "["))
+            if is_key and "\\" in raw_inner:
+                errors.append(
+                    f"{path}:{line_no}: escaped double-quoted YAML mapping key `{code[i:j+1]}` is forbidden"
+                )
+            decoded = decode_double_quoted_inner(raw_inner)
+            escaped_clean = decoded.replace("\\", "\\\\").replace('"', '\\"')
+            out.append(f'"{escaped_clean}"')
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def mask_quoted_and_expressions(code: str) -> str:
+    """Mask quoted YAML scalars and `${{ ... }}` expressions with spaces."""
+    chars = list(code)
+    i = 0
+    n = len(chars)
+    while i < n:
+        if code[i : i + 3] == "${{":
+            end = code.find("}}", i + 3)
+            stop = end + 2 if end != -1 else n
+            for pos in range(i, stop):
+                chars[pos] = " "
+            i = stop
+            continue
+        if code[i] == "'":
+            chars[i] = " "
+            i += 1
+            while i < n:
+                if code[i] == "'" and i + 1 < n and code[i + 1] == "'":
+                    chars[i] = " "
+                    chars[i + 1] = " "
+                    i += 2
+                    continue
+                if code[i] == "'":
+                    chars[i] = " "
+                    i += 1
+                    break
+                chars[i] = " "
+                i += 1
+            continue
+        if code[i] == '"':
+            chars[i] = " "
+            i += 1
+            escaped = False
+            while i < n:
+                c = code[i]
+                chars[i] = " "
+                i += 1
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    break
+            continue
+        i += 1
+    return "".join(chars)
 
 
 def strip_yaml_comment(line: str) -> str:
@@ -110,8 +326,291 @@ def yaml_code_mask(lines: list[str]) -> list[bool]:
         code = strip_yaml_comment(line)
         mask.append(True)
         if BLOCK_SCALAR_START_RE.search(code):
-            scalar_indent = len(line) - len(line.lstrip(" "))
+            seq_m = SEQ_PREFIX_RE.match(code)
+            if seq_m:
+                scalar_indent = len(seq_m.group(1))
+            else:
+                scalar_indent = len(line) - len(line.lstrip(" "))
     return mask
+
+
+class FlowParseError(ValueError):
+    """Raised when a YAML flow collection is malformed or unclosed."""
+
+    def __init__(self, line_no: int, message: str) -> None:
+        super().__init__(message)
+        self.line_no = line_no
+        self.message = message
+
+
+class FlowParser:
+    """Recursive-descent YAML flow mapping/sequence parser carrying line numbers."""
+
+    def __init__(self, chars: list[tuple[str, int]]) -> None:
+        self.chars = chars
+        self.pos = 0
+        self.n = len(chars)
+
+    def _skip_ws(self) -> None:
+        while self.pos < self.n and self.chars[self.pos][0] in (" ", "\t", "\n", "\r"):
+            self.pos += 1
+
+    def _cur_line(self) -> int:
+        if self.pos < self.n:
+            return self.chars[self.pos][1]
+        return self.chars[-1][1] if self.chars else 1
+
+    def parse(self) -> tuple[Any, int]:
+        self._skip_ws()
+        if self.pos >= self.n:
+            raise FlowParseError(self._cur_line(), "empty YAML flow expression")
+        start_line = self._cur_line()
+        val = self.parse_value(depth=0)
+        self._skip_ws()
+        if self.pos != self.n:
+            raise FlowParseError(self._cur_line(), "unexpected trailing content after YAML flow collection")
+        return val, start_line
+
+    def parse_value(self, depth: int) -> Any:
+        if depth > 32:
+            raise FlowParseError(self._cur_line(), "YAML flow nesting exceeds limit")
+        self._skip_ws()
+        if self.pos >= self.n:
+            raise FlowParseError(self._cur_line(), "unexpected end of YAML flow value")
+        ch, line_no = self.chars[self.pos]
+        if ch == "{":
+            return self.parse_mapping(depth + 1)
+        if ch == "[":
+            return self.parse_sequence(depth + 1)
+        if ch == '"':
+            return self._read_double_quoted()
+        if ch == "'":
+            return self._read_single_quoted()
+        return self._read_plain_scalar()
+
+    def parse_mapping(self, depth: int) -> tuple[str, list[tuple[str, Any, int]]]:
+        open_line = self._cur_line()
+        self.pos += 1  # consume '{'
+        entries: list[tuple[str, Any, int]] = []
+        self._skip_ws()
+        if self.pos < self.n and self.chars[self.pos][0] == "}":
+            self.pos += 1
+            return ("map", entries)
+        while self.pos < self.n:
+            self._skip_ws()
+            if self.pos >= self.n:
+                break
+            if self.chars[self.pos][0] == "}":
+                self.pos += 1
+                return ("map", entries)
+            key_line = self._cur_line()
+            ch = self.chars[self.pos][0]
+            if ch == '"':
+                key = self._read_double_quoted()
+            elif ch == "'":
+                key = self._read_single_quoted()
+            else:
+                key = self._read_plain_key()
+            self._skip_ws()
+            if self.pos >= self.n or self.chars[self.pos][0] != ":":
+                raise FlowParseError(key_line, f"expected `:` after flow mapping key `{key}`")
+            self.pos += 1  # consume ':'
+            self._skip_ws()
+            if self.pos < self.n and self.chars[self.pos][0] in (",", "}"):
+                val: Any = ""
+            else:
+                val = self.parse_value(depth)
+            entries.append((key, val, key_line))
+            self._skip_ws()
+            if self.pos >= self.n:
+                break
+            delim = self.chars[self.pos][0]
+            if delim == ",":
+                self.pos += 1
+                continue
+            if delim == "}":
+                self.pos += 1
+                return ("map", entries)
+            raise FlowParseError(self._cur_line(), f"unexpected `{delim}` in YAML flow mapping")
+        raise FlowParseError(open_line, "unterminated YAML flow mapping `{`")
+
+    def parse_sequence(self, depth: int) -> tuple[str, list[tuple[Any, int]]]:
+        open_line = self._cur_line()
+        self.pos += 1  # consume '['
+        items: list[tuple[Any, int]] = []
+        self._skip_ws()
+        if self.pos < self.n and self.chars[self.pos][0] == "]":
+            self.pos += 1
+            return ("seq", items)
+        while self.pos < self.n:
+            self._skip_ws()
+            if self.pos >= self.n:
+                break
+            if self.chars[self.pos][0] == "]":
+                self.pos += 1
+                return ("seq", items)
+            item_line = self._cur_line()
+            val = self.parse_value(depth)
+            items.append((val, item_line))
+            self._skip_ws()
+            if self.pos >= self.n:
+                break
+            delim = self.chars[self.pos][0]
+            if delim == ",":
+                self.pos += 1
+                continue
+            if delim == "]":
+                self.pos += 1
+                return ("seq", items)
+            raise FlowParseError(self._cur_line(), f"unexpected `{delim}` in YAML flow sequence")
+        raise FlowParseError(open_line, "unterminated YAML flow sequence `[`")
+
+    def _read_double_quoted(self) -> str:
+        start_line = self._cur_line()
+        self.pos += 1
+        buf: list[str] = []
+        escaped = False
+        while self.pos < self.n:
+            ch, _ = self.chars[self.pos]
+            self.pos += 1
+            if escaped:
+                buf.append("\\" + ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                return decode_double_quoted_inner("".join(buf))
+            else:
+                buf.append(ch)
+        raise FlowParseError(start_line, "unterminated double-quoted string in YAML flow collection")
+
+    def _read_single_quoted(self) -> str:
+        start_line = self._cur_line()
+        self.pos += 1
+        buf: list[str] = []
+        while self.pos < self.n:
+            ch, _ = self.chars[self.pos]
+            self.pos += 1
+            if ch == "'":
+                if self.pos < self.n and self.chars[self.pos][0] == "'":
+                    buf.append("'")
+                    self.pos += 1
+                    continue
+                return "".join(buf)
+            buf.append(ch)
+        raise FlowParseError(start_line, "unterminated single-quoted string in YAML flow collection")
+
+    def _read_plain_key(self) -> str:
+        buf: list[str] = []
+        while self.pos < self.n:
+            ch, _ = self.chars[self.pos]
+            if ch == ":" and (
+                self.pos + 1 >= self.n
+                or self.chars[self.pos + 1][0] in (" ", "\t", "\n", "\r", ",", "}", "]", "{", "[")
+            ):
+                break
+            if ch in (",", "}", "]", "{", "["):
+                break
+            buf.append(ch)
+            self.pos += 1
+        return "".join(buf).strip()
+
+    def _read_plain_scalar(self) -> str:
+        buf: list[str] = []
+        while self.pos < self.n:
+            if (
+                self.pos + 2 < self.n
+                and self.chars[self.pos][0] == "$"
+                and self.chars[self.pos + 1][0] == "{"
+                and self.chars[self.pos + 2][0] == "{"
+            ):
+                # Consume `${{ ... }}` expression intact as part of scalar
+                buf.extend(("${", "{"))
+                self.pos += 3
+                while self.pos + 1 < self.n:
+                    c1 = self.chars[self.pos][0]
+                    c2 = self.chars[self.pos + 1][0]
+                    if c1 == "}" and c2 == "}":
+                        buf.extend(("}", "}"))
+                        self.pos += 2
+                        break
+                    buf.append(c1)
+                    self.pos += 1
+                continue
+            ch, _ = self.chars[self.pos]
+            if ch in (",", "}", "]"):
+                break
+            buf.append(ch)
+            self.pos += 1
+        return "".join(buf).strip()
+
+
+def extract_flow_spans(
+    decoded_lines: list[str],
+    is_yaml: list[bool],
+    start_idx: int,
+    start_col: int,
+) -> tuple[list[tuple[str, int]], int, int] | None:
+    """Collect balanced `{...}` or `[...]` starting at `(start_idx, start_col)` across YAML lines."""
+    chars: list[tuple[str, int]] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    idx = start_idx
+    col = start_col
+    n = len(decoded_lines)
+
+    while idx < n:
+        if not is_yaml[idx]:
+            idx += 1
+            col = 0
+            continue
+        line = decoded_lines[idx]
+        line_no = idx + 1
+        while col < len(line):
+            ch = line[col]
+            chars.append((ch, line_no))
+            if in_single:
+                if ch == "'":
+                    if col + 1 < len(line) and line[col + 1] == "'":
+                        chars.append(("'", line_no))
+                        col += 2
+                        continue
+                    in_single = False
+                col += 1
+                continue
+            if in_double:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+                col += 1
+                continue
+            if line[col : col + 3] == "${{":
+                end = line.find("}}", col + 3)
+                if end != -1:
+                    for p in range(col + 1, end + 2):
+                        chars.append((line[p], line_no))
+                    col = end + 2
+                    continue
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch in ("{", "["):
+                depth += 1
+            elif ch in ("}", "]"):
+                depth -= 1
+                if depth == 0:
+                    return chars, idx, col + 1
+            col += 1
+        chars.append(("\n", line_no))
+        idx += 1
+        col = 0
+    return chars, n - 1, 0
 
 
 def step_block(lines: list[str], is_yaml: list[bool], start: int, step_indent: int) -> list[str]:
@@ -133,8 +632,9 @@ def step_block(lines: list[str], is_yaml: list[bool], start: int, step_indent: i
 
 def parse_inline_permissions(raw: str) -> dict[str, str] | str | None:
     val = raw.strip()
-    if val in ("{}", "read-all", "write-all"):
-        return val
+    unquoted = val.strip("\"'")
+    if val == "{}" or unquoted in ("read-all", "write-all"):
+        return "{}" if val == "{}" else unquoted
     if val.startswith("{") and val.endswith("}"):
         inner = val[1:-1].strip()
         if not inner:
@@ -149,61 +649,309 @@ def parse_inline_permissions(raw: str) -> dict[str, str] | str | None:
     return None
 
 
+def validate_flow_permissions(
+    path: Path,
+    line_no: int,
+    perm_val: Any,
+    is_top: bool,
+    current_job: str | None,
+    errors: list[str],
+) -> None:
+    if isinstance(perm_val, str):
+        stripped = perm_val.strip("\"'")
+        if stripped == "write-all":
+            errors.append(f"{path}:{line_no}: permissive `permissions: write-all` is forbidden")
+            return
+        if stripped in ("read-all", ""):
+            return
+        errors.append(
+            f"{path}:{line_no}: unrecognized `permissions:` specification `{perm_val}`"
+        )
+        return
+    if not isinstance(perm_val, tuple) or perm_val[0] != "map":
+        errors.append(
+            f"{path}:{line_no}: unrecognized `permissions:` specification `{perm_val}`"
+        )
+        return
+    allowed_writes = (
+        set()
+        if is_top
+        else ALLOWED_WRITE_SCOPES.get((path.name, current_job or ""), set())
+    )
+    seen_scopes: set[str] = set()
+    for scope, level_val, entry_line in perm_val[1]:
+        if scope in seen_scopes:
+            errors.append(
+                f"{path}:{entry_line}: duplicate permission scope `{scope}` is forbidden"
+            )
+        seen_scopes.add(scope)
+        if not isinstance(level_val, str):
+            errors.append(
+                f"{path}:{entry_line}: invalid permission level `{scope}: {level_val}`"
+            )
+            continue
+        if level_val not in {"read", "write", "none"}:
+            errors.append(
+                f"{path}:{entry_line}: invalid permission level `{scope}: {level_val}`"
+            )
+        elif level_val == "write" and scope not in allowed_writes:
+            where_scope = "top-level" if is_top else f"job `{current_job}`"
+            errors.append(
+                f"{path}:{entry_line}: unallowlisted write permission `{scope}: write` in {where_scope}"
+            )
+
+
+def _step_has_persist_credentials_false(entries: list[tuple[str, Any, int]]) -> bool:
+    for k, v, _ in entries:
+        if k == "with" and isinstance(v, tuple) and v[0] == "map":
+            for wk, wv, _ in v[1]:
+                if wk == "persist-credentials" and isinstance(wv, str) and wv.lower() == "false":
+                    return True
+    return False
+
+
+def _block_step_has_persist_credentials_false(step_lines: list[str]) -> bool:
+    """Return True only when `persist-credentials: false` is set under a step's `with:` mapping."""
+    i = 0
+    total = len(step_lines)
+    while i < total:
+        line = step_lines[i]
+        wm = WITH_KEY_RE.match(line)
+        if not wm:
+            i += 1
+            continue
+        with_indent = len(wm.group("indent")) + (len(wm.group("dash")) if wm.group("dash") else 0)
+        rest = wm.group("rest").strip()
+        if rest.startswith("{"):
+            try:
+                chars = [(ch, 1) for ch in rest]
+                parsed, _ = FlowParser(chars).parse()
+            except FlowParseError:
+                parsed = None
+            if isinstance(parsed, tuple) and parsed[0] == "map":
+                for wk, wv, _ in parsed[1]:
+                    if wk == "persist-credentials" and isinstance(wv, str) and wv.lower() == "false":
+                        return True
+        j = i + 1
+        while j < total:
+            sub = step_lines[j]
+            if not sub.strip():
+                j += 1
+                continue
+            sub_indent = len(sub) - len(sub.lstrip(" "))
+            if sub_indent <= with_indent:
+                break
+            if PERSIST_CRED_FALSE_RE.match(sub):
+                return True
+            j += 1
+        i = j
+    return False
+
+
+def validate_flow_triggers(
+    path: Path, node: Any, fallback_line: int, errors: list[str]
+) -> None:
+    if isinstance(node, str):
+        for trig in FORBIDDEN_TRIGGERS:
+            if node == trig:
+                errors.append(f"{path}:{fallback_line}: `{trig}` workflow trigger is forbidden")
+    elif isinstance(node, tuple) and node[0] == "seq":
+        for item, ln in node[1]:
+            validate_flow_triggers(path, item, ln, errors)
+    elif isinstance(node, tuple) and node[0] == "map":
+        for k, v, ln in node[1]:
+            if k in FORBIDDEN_TRIGGERS:
+                errors.append(f"{path}:{ln}: `{k}` workflow trigger is forbidden")
+            validate_flow_triggers(path, v, ln, errors)
+
+
+def validate_flow_ast(
+    path: Path,
+    node: Any,
+    *,
+    context: str,
+    current_job: str | None,
+    raw_lines: list[str],
+    errors: list[str],
+    warnings: list[str],
+) -> bool:
+    """Validate parsed flow YAML AST recursively. Returns True if top-level `permissions` seen."""
+    seen_top_permissions = False
+    if isinstance(node, tuple) and node[0] == "seq":
+        for item, _ in node[1]:
+            if context == "on":
+                validate_flow_triggers(path, item, 1, errors)
+            else:
+                sub_ctx = "step" if context == "steps" else context
+                if validate_flow_ast(
+                    path,
+                    item,
+                    context=sub_ctx,
+                    current_job=current_job,
+                    raw_lines=raw_lines,
+                    errors=errors,
+                    warnings=warnings,
+                ):
+                    seen_top_permissions = True
+        return seen_top_permissions
+
+    if not isinstance(node, tuple) or node[0] != "map":
+        return False
+
+    entries = node[1]
+    if context == "jobs":
+        for job_name, job_val, _ in entries:
+            validate_flow_ast(
+                path,
+                job_val,
+                context="job",
+                current_job=job_name,
+                raw_lines=raw_lines,
+                errors=errors,
+                warnings=warnings,
+            )
+        return False
+
+    for k, v, ln in entries:
+        if k == "on" or context == "on":
+            if k in FORBIDDEN_TRIGGERS:
+                errors.append(f"{path}:{ln}: `{k}` workflow trigger is forbidden")
+            validate_flow_triggers(path, v, ln, errors)
+            continue
+        if k == "permissions":
+            is_top = context == "root"
+            if is_top:
+                seen_top_permissions = True
+            validate_flow_permissions(path, ln, v, is_top, current_job, errors)
+            continue
+        if k == "jobs":
+            validate_flow_ast(
+                path,
+                v,
+                context="jobs",
+                current_job=None,
+                raw_lines=raw_lines,
+                errors=errors,
+                warnings=warnings,
+            )
+            continue
+        if k == "steps":
+            validate_flow_ast(
+                path,
+                v,
+                context="steps",
+                current_job=current_job,
+                raw_lines=raw_lines,
+                errors=errors,
+                warnings=warnings,
+            )
+            continue
+        if k == "uses":
+            if not isinstance(v, str) or not v:
+                errors.append(
+                    f"{path}:{ln}: multiline or empty `uses:` is forbidden; place `uses: owner/repo@<40-hex-sha>` on one line"
+                )
+                continue
+            raw_line = raw_lines[ln - 1] if 1 <= ln <= len(raw_lines) else ""
+            raw_code = strip_yaml_comment(raw_line)
+            comment = raw_line[len(raw_code) :].strip() if len(raw_code) < len(raw_line) else ""
+            action = validate_uses_ref(path, ln, v, comment, errors, warnings)
+            if action and action.split("/")[:2] == ["actions", "checkout"]:
+                if not _step_has_persist_credentials_false(entries):
+                    errors.append(
+                        f"{path}:{ln}: actions/checkout without `persist-credentials: false`"
+                    )
+            continue
+        if k == "run":
+            continue
+        validate_flow_ast(
+            path,
+            v,
+            context="other" if context != "steps" else "step",
+            current_job=current_job,
+            raw_lines=raw_lines,
+            errors=errors,
+            warnings=warnings,
+        )
+    return seen_top_permissions
+
+
 def check_permissions(
-    path: Path, lines: list[str], is_yaml: list[bool], errors: list[str]
+    path: Path, lines: list[str], decoded_lines: list[str], is_yaml: list[bool], errors: list[str]
 ) -> None:
     has_top_permissions = False
     current_job: str | None = None
     in_jobs = False
+    job_indent: int | None = None
     idx = 0
-    n = len(lines)
+    n = len(decoded_lines)
 
     while idx < n:
         if not is_yaml[idx]:
             idx += 1
             continue
         raw_line = lines[idx]
-        code = strip_yaml_comment(raw_line)
+        code = decoded_lines[idx]
         line_no = idx + 1
 
         if not code.strip():
             idx += 1
             continue
 
-        if re.match(r"^jobs:\s*$", code):
+        line_indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if line_indent == 0 and JOBS_KEY_RE.match(code):
             in_jobs = True
+            job_indent = None
             current_job = None
             idx += 1
             continue
 
-        if in_jobs:
-            jm = JOB_HEADER_RE.match(code)
-            if jm:
-                current_job = jm.group("name")
-                idx += 1
-                continue
-            if not raw_line.startswith(" "):
-                in_jobs = False
-                current_job = None
+        if in_jobs and line_indent == 0:
+            in_jobs = False
+            job_indent = None
+            current_job = None
 
-        top_m = TOP_PERMISSIONS_RE.match(code) if not in_jobs else None
-        job_m = JOB_PERMISSIONS_RE.match(code) if in_jobs and current_job else None
-        m = top_m or job_m
-        if m:
-            is_top = top_m is not None
+        pm_key = PERM_KEY_RE.match(code)
+        if in_jobs and not pm_key:
+            km = MAPPING_KEY_RE.match(code)
+            if km and line_indent > 0:
+                if job_indent is None:
+                    job_indent = line_indent
+                if line_indent == job_indent:
+                    current_job = km.group("name")
+                    idx += 1
+                    continue
+
+        if pm_key:
+            is_top = not in_jobs and line_indent == 0
             if is_top:
                 has_top_permissions = True
-            val = m.group("val").strip()
-            perm_indent = len(raw_line) - len(raw_line.lstrip(" "))
-            scopes: dict[str, str] = {}
+            elif not in_jobs or current_job is None or (job_indent is not None and line_indent <= job_indent):
+                errors.append(
+                    f"{path}:{line_no}: misplaced `permissions:` block outside top-level or job scope"
+                )
+                idx += 1
+                continue
+
+            val = pm_key.group("val").strip()
+            perm_indent = line_indent
+            entries: list[tuple[str, str, int]] = []
             if val:
+                if val.startswith("{"):
+                    # Both single-line and multiline flow permissions mappings are validated
+                    # by FlowParser + validate_flow_permissions in check_file (preserving
+                    # duplicate-key detection and quoted-key handling without duplicate errors).
+                    idx += 1
+                    continue
                 parsed = parse_inline_permissions(val)
                 if parsed == "write-all":
                     errors.append(
                         f"{path}:{line_no}: permissive `permissions: write-all` is forbidden"
                     )
                 elif isinstance(parsed, dict):
-                    scopes = parsed
+                    for scope, level in parsed.items():
+                        entries.append((scope, level, line_no))
                 elif parsed is None:
                     errors.append(
                         f"{path}:{line_no}: unrecognized `permissions:` specification `{val}`"
@@ -215,7 +963,7 @@ def check_permissions(
                         j += 1
                         continue
                     sub_raw = lines[j]
-                    sub_code = strip_yaml_comment(sub_raw)
+                    sub_code = decoded_lines[j]
                     if not sub_code.strip():
                         j += 1
                         continue
@@ -224,7 +972,7 @@ def check_permissions(
                         break
                     pm = PERM_ENTRY_RE.match(sub_code)
                     if pm:
-                        scopes[pm.group("scope")] = pm.group("level")
+                        entries.append((pm.group("scope"), pm.group("level"), j + 1))
                     else:
                         errors.append(
                             f"{path}:{j + 1}: unrecognized permission entry `{sub_code.strip()}`"
@@ -237,15 +985,21 @@ def check_permissions(
                 if is_top
                 else ALLOWED_WRITE_SCOPES.get((path.name, current_job or ""), set())
             )
-            for scope, level in scopes.items():
+            seen_scopes: set[str] = set()
+            for scope, level, entry_line in entries:
+                if scope in seen_scopes:
+                    errors.append(
+                        f"{path}:{entry_line}: duplicate permission scope `{scope}` is forbidden"
+                    )
+                seen_scopes.add(scope)
                 if level not in {"read", "write", "none"}:
                     errors.append(
-                        f"{path}:{line_no}: invalid permission level `{scope}: {level}`"
+                        f"{path}:{entry_line}: invalid permission level `{scope}: {level}`"
                     )
                 elif level == "write" and scope not in allowed_writes:
                     where_scope = "top-level" if is_top else f"job `{current_job}`"
                     errors.append(
-                        f"{path}:{line_no}: unallowlisted write permission `{scope}: write` in {where_scope}"
+                        f"{path}:{entry_line}: unallowlisted write permission `{scope}: write` in {where_scope}"
                     )
         idx += 1
 
@@ -294,51 +1048,168 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     is_yaml = yaml_code_mask(lines)
+    decoded_lines = [
+        scan_double_quoted_keys_and_decode(path, idx + 1, strip_yaml_comment(line), errors)
+        if is_yaml[idx]
+        else strip_yaml_comment(line)
+        for idx, line in enumerate(lines)
+    ]
 
-    check_permissions(path, lines, is_yaml, errors)
+    check_permissions(path, lines, decoded_lines, is_yaml, errors)
+
+    # Reject YAML anchors/aliases, explicit tags (`!!str`, `!<...>`), and explicit `?`
+    # complex mapping keys across every non-`run:` YAML line BEFORE the flow-skipping loop.
+    for scan_idx, scan_code in enumerate(decoded_lines):
+        if not is_yaml[scan_idx] or not scan_code.strip():
+            continue
+        if RUN_KEY_RE.match(scan_code) is not None:
+            continue
+        masked_scan = mask_quoted_and_expressions(scan_code)
+        for am in ANCHOR_OR_ALIAS_RE.finditer(masked_scan):
+            errors.append(
+                f"{path}:{scan_idx + 1}: YAML anchor or alias `{am.group('tok')}` is forbidden"
+            )
+        for tm in YAML_TAG_RE.finditer(masked_scan):
+            errors.append(
+                f"{path}:{scan_idx + 1}: YAML tag `{tm.group('tok')}` is forbidden"
+            )
+        if EXPLICIT_KEY_RE.match(masked_scan):
+            errors.append(
+                f"{path}:{scan_idx + 1}: explicit YAML complex mapping key `?` is forbidden"
+            )
 
     in_on = False
-    for number, line in enumerate(lines, start=1):
-        if not is_yaml[number - 1]:
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    idx = 0
+    n = len(lines)
+
+    while idx < n:
+        number = idx + 1
+        if not is_yaml[idx]:
+            idx += 1
             continue
-        code = strip_yaml_comment(line)
+        line = lines[idx]
+        code = decoded_lines[idx]
         stripped = code.strip()
         if not stripped:
+            idx += 1
             continue
 
-        if re.match(r"^on\s*:", code):
+        line_indent = len(line) - len(line.lstrip(" "))
+        is_run_line = RUN_KEY_RE.match(code) is not None
+
+        if line_indent == 0 and JOBS_KEY_RE.match(code):
+            in_jobs = True
+            job_indent = None
+            current_job = None
+            in_on = False
+        elif in_jobs and line_indent == 0:
+            in_jobs = False
+            job_indent = None
+            current_job = None
+
+        is_on_header = line_indent == 0 and ON_KEY_RE.match(code) is not None
+        if is_on_header:
             in_on = True
         elif not line.startswith(" ") and not line.startswith("-"):
             in_on = False
 
-        if (in_on or re.match(r"^on\s*:", code)) and re.search(r"\bpull_request_target\b", code):
+        if in_jobs and not PERM_KEY_RE.match(code):
+            km = MAPPING_KEY_RE.match(code)
+            if km and line_indent > 0:
+                if job_indent is None:
+                    job_indent = line_indent
+                if line_indent == job_indent:
+                    current_job = km.group("name")
+
+        if in_on or is_on_header:
+            for tm in FORBIDDEN_TRIGGER_RE.finditer(code):
+                trig = tm.group("trig")
+                msg = f"{path}:{number}: `{trig}` workflow trigger is forbidden"
+                if msg not in errors:
+                    errors.append(msg)
+
+        # Parse and recursively check any flow collection (`{...}` or `[...]`) outside `run:`.
+        if not is_run_line:
+            masked = mask_quoted_and_expressions(code)
+            flow_pos = -1
+            for ch_idx, ch in enumerate(masked):
+                if ch in ("{", "["):
+                    flow_pos = ch_idx
+                    break
+            if flow_pos != -1:
+                extracted = extract_flow_spans(decoded_lines, is_yaml, idx, flow_pos)
+                if extracted is not None:
+                    flow_chars, end_idx, _ = extracted
+                    try:
+                        parsed_flow, start_line = FlowParser(flow_chars).parse()
+                        flow_ctx = "other"
+                        flow_job = current_job
+                        flow_is_top = False
+                        if is_on_header or in_on:
+                            flow_ctx = "on"
+                        elif line_indent == 0 and JOBS_KEY_RE.match(code):
+                            flow_ctx = "jobs"
+                        elif in_jobs and job_indent == line_indent and MAPPING_KEY_RE.match(code):
+                            flow_ctx = "job"
+                            flow_job = current_job
+                        elif PERM_KEY_RE.match(code):
+                            flow_ctx = "permissions"
+                            flow_is_top = not in_jobs and line_indent == 0
+                            if flow_is_top:
+                                flow_job = None
+                        elif isinstance(parsed_flow, tuple) and parsed_flow[0] == "map":
+                            flow_ctx = "step"
+                        if flow_ctx == "permissions":
+                            validate_flow_permissions(
+                                path, start_line, parsed_flow, flow_is_top, flow_job, errors
+                            )
+                        else:
+                            validate_flow_ast(
+                                path,
+                                parsed_flow,
+                                context=flow_ctx,
+                                current_job=flow_job,
+                                raw_lines=lines,
+                                errors=errors,
+                                warnings=warnings,
+                            )
+                    except FlowParseError as exc:
+                        errors.append(f"{path}:{exc.line_no}: {exc.message}")
+                    idx = max(idx + 1, end_idx + 1)
+                    continue
+
+        raw_code = strip_yaml_comment(line)
+        comment = line[len(raw_code) :].strip() if len(raw_code) < len(line) else ""
+
+        if BARE_OR_MULTILINE_USES_RE.match(code):
             errors.append(
-                f"{path}:{number}: `pull_request_target` workflow trigger is forbidden"
+                f"{path}:{number}: multiline or empty `uses:` is forbidden; place `uses: owner/repo@<40-hex-sha>` on one line"
             )
+            idx += 1
+            continue
 
-        comment = ""
-        if len(code) < len(line):
-            comment = line[len(code):].strip()
-
-        bm = BLOCK_USES_RE.match(line)
+        bm = BLOCK_USES_RE.match(code)
         if bm:
             ref = bm.group("ref")
             action = validate_uses_ref(
-                path, number, ref, bm.group("comment") or "", errors, warnings
+                path, number, ref, bm.group("comment") or comment, errors, warnings
             )
             if action and action.split("/")[:2] == ["actions", "checkout"]:
                 if bm.group("dash"):
                     step_indent = len(bm.group("indent"))
                 else:
                     step_indent = len(bm.group("indent")) - 2
-                block = step_block(lines, is_yaml, number - 1, step_indent)
+                block = step_block(decoded_lines, is_yaml, idx, step_indent)
                 preceding: list[str] = []
                 if not bm.group("dash"):
-                    for prev_idx in range(number - 2, -1, -1):
+                    for prev_idx in range(idx - 1, -1, -1):
                         if not is_yaml[prev_idx]:
                             continue
                         prev_raw = lines[prev_idx]
-                        prev_code = strip_yaml_comment(prev_raw)
+                        prev_code = decoded_lines[prev_idx]
                         if not prev_code.strip():
                             continue
                         if STEP_START_RE.match(prev_raw) and (
@@ -348,32 +1219,15 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                                 preceding.append(prev_code)
                             break
                         preceding.append(prev_code)
-                if not any(
-                    re.search(r"\bpersist-credentials:\s*false\b", l)
-                    for l in block + preceding
-                ):
+                if not _block_step_has_persist_credentials_false(list(reversed(preceding)) + block):
                     errors.append(
                         f"{path}:{number}: actions/checkout without `persist-credentials: false`"
                     )
-            continue
-
-        # Catch flow-style `- { uses: ... }` or inline `uses:` mappings
-        fm = FLOW_USES_RE.match(code)
-        uses_matches = list(USES_ANY_RE.finditer(code))
-        if uses_matches:
-            for um in uses_matches:
-                ref = um.group("ref")
-                action = validate_uses_ref(path, number, ref, comment, errors, warnings)
-                if action and action.split("/")[:2] == ["actions", "checkout"]:
-                    step_indent = len(fm.group("indent")) if fm and fm.group("dash") else len(line) - len(line.lstrip(" "))
-                    block = step_block(lines, is_yaml, number - 1, step_indent)
-                    combined = [code] + block
-                    if not any(
-                        re.search(r"\bpersist-credentials:\s*false\b", l) for l in combined
-                    ):
-                        errors.append(
-                            f"{path}:{number}: actions/checkout without `persist-credentials: false`"
-                        )
+        elif not is_run_line and USES_ANY_RE.match(code):
+            errors.append(
+                f"{path}:{number}: malformed or tagged `uses:` entry `{code.strip()}` is forbidden"
+            )
+        idx += 1
 
     return errors, warnings
 

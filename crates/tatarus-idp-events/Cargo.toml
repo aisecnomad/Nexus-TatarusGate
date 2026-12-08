@@ -15,6 +15,9 @@ tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 serde.workspace = true
+# `raw_value` keeps `sub_id` and the legacy CAEP/RISC subject as the JSON text
+# that arrived, so the two are compared strictly before serde merges anything.
+# Member-level by choice: see docs/how-to/add-a-dependency.md, rule 1.
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 http.workspace = true
