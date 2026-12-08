@@ -494,7 +494,9 @@ fn asymmetric_state_authority_prevents_compromised_node_from_resetting_budget() 
     assert_eq!(ledger.total_used(&key), 4_500);
 
     // 4. Token Service authority CAN sign a permissive window reset (`KEY-102`).
-    let auth_reset = sign_window_reset_event(&authority, key.clone(), T0).unwrap();
+    // The new window starts after the recorded consumption; spend at or after it would stay.
+    let auth_reset =
+        sign_window_reset_event(&authority, key.clone(), UnixMillis(T0.0 + 1)).unwrap();
     ledger.apply_signed_window_reset(&auth_reset).unwrap();
     assert_eq!(ledger.total_used(&key), 0);
 }
