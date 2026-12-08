@@ -506,3 +506,96 @@ func TestInventoryAndLiveDescriptorProfiles(t *testing.T) {
 		}
 	}
 }
+
+type embeddedMarshalerA struct {
+	A string `json:"a"`
+}
+
+func (embeddedMarshalerA) MarshalJSON() ([]byte, error) {
+	return []byte(`"ok-a"`), nil
+}
+
+type embeddedMarshalerB struct {
+	B string `json:"b"`
+}
+
+func (embeddedMarshalerB) MarshalJSON() ([]byte, error) {
+	return []byte(`"ok-b"`), nil
+}
+
+func TestEmbeddedMarshalerStructsDoNotPanicOrBypassUTF8(t *testing.T) {
+	// Outer struct embeds two unexported anonymous structs that each implement
+	// MarshalJSON: encoding/json flattens A and B rather than calling either
+	// MarshalJSON, so validation must inspect exported fields without panicking
+	// on CanInterface() or trusting MarshalJSON().
+	type outer struct {
+		*embeddedMarshalerA
+		*embeddedMarshalerB
+	}
+	valid := outer{
+		embeddedMarshalerA: &embeddedMarshalerA{A: "hello"},
+		embeddedMarshalerB: &embeddedMarshalerB{B: "world"},
+	}
+	out, err := jcs.Canonicalize(valid)
+	if err != nil {
+		t.Fatalf("valid embedded marshalers failed: %v", err)
+	}
+	if string(out) != `{"a":"hello","b":"world"}` {
+		t.Fatalf("unexpected canonical output %s", out)
+	}
+
+	// Untrusted invalid UTF-8 inside an unexported anonymous embedded struct
+	// implementing MarshalJSON must return ErrInvalidUTF8 rather than panicking or
+	// silencing the invalid UTF-8 via MarshalJSON() -> U+FFFD.
+	invalid := outer{
+		embeddedMarshalerA: &embeddedMarshalerA{A: "bad\xff"},
+		embeddedMarshalerB: &embeddedMarshalerB{B: "ok"},
+	}
+	if res, err := jcs.Canonicalize(invalid); !errors.Is(err, jcs.ErrInvalidUTF8) || res != nil {
+		t.Fatalf("expected ErrInvalidUTF8 on flattened invalid UTF-8, got out=%q err=%v", res, err)
+	}
+}
+
+func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
+	longNum := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling) + "]"
+	if _, err := jcs.CanonicalizeJSON([]byte(longNum), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
+		t.Fatalf("expected ErrUnsafeInteger for oversized number spelling, got %v", err)
+	}
+
+	if _, err := jcs.CanonicalizeJSON([]byte(`[1,2,3,4]`), jcs.ParseOptions{MaxNodes: 4}); !errors.Is(err, jcs.ErrTooManyNodes) {
+		t.Fatalf("expected ErrTooManyNodes when node count exceeds MaxNodes, got %v", err)
+	}
+}
+
+func TestSharedVectors(t *testing.T) {
+	vecPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json")
+	raw, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatalf("read shared vectors: %v", err)
+	}
+	var doc struct {
+		Vectors []struct {
+			Input     string `json:"input"`
+			Accepted  bool   `json:"accepted"`
+			Canonical string `json:"canonical"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal shared vectors: %v", err)
+	}
+	if len(doc.Vectors) == 0 {
+		t.Fatal("expected non-empty shared vectors list")
+	}
+	for i, vec := range doc.Vectors {
+		out, err := jcs.CanonicalizeJSON([]byte(vec.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
+		if vec.Accepted {
+			if err != nil {
+				t.Errorf("vector[%d] %s: expected acceptance %q, got err=%v", i, vec.Input, vec.Canonical, err)
+			} else if string(out) != vec.Canonical {
+				t.Errorf("vector[%d] %s: got %q, want %q", i, vec.Input, string(out), vec.Canonical)
+			}
+		} else if err == nil {
+			t.Errorf("vector[%d] %s: expected refusal, got %q", i, vec.Input, string(out))
+		}
+	}
+}

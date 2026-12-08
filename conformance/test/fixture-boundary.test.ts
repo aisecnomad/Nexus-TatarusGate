@@ -73,3 +73,17 @@ test("fixture decoder rejects lone surrogates and prototype keys in arguments wi
   const protoArgs = JSON.parse('{"__proto__":1}');
   assert.throws(() => decodeCall({ ...input, arguments: protoArgs }), FixtureError);
 });
+
+test("fixture decoder enforces when-clause property bounds (1..=32) matching policy-rule.schema.json", () => {
+  assert.throws(() => decodeCall(callWithRule({
+    id: "empty-when", layer: "team", effect: "forbid", action_class: "write", when: {},
+  })), { name: FixtureError.name, message: /rules\[0\]\.when/ });
+
+  const tooMany: Record<string, { eq: number }> = Object.create(null);
+  for (let i = 0; i < 33; i++) {
+    tooMany[`k${i}`] = { eq: i };
+  }
+  assert.throws(() => decodeCall(callWithRule({
+    id: "too-many-when", layer: "team", effect: "forbid", action_class: "write", when: tooMany,
+  })), { name: FixtureError.name, message: /rules\[0\]\.when/ });
+});

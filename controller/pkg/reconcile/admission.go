@@ -75,24 +75,42 @@ const (
 )
 
 // UntrustedHeadersStrippedAtEdge lists exact headers Envoy must unconditionally
-// remove before forwarding upstream (MODE-087, OBS-126, SEAM-3).
+// remove before forwarding upstream (MODE-087, OBS-126, SEAM-3, TG-AUD-002, AG-AUD-019).
 var UntrustedHeadersStrippedAtEdge = []string{
 	"authorization",
+	"proxy-authorization",
 	"baggage",
+	"forwarded",
+	"x-forwarded",
 	"x-forwarded-client-cert",
 	"x-forwarded-for",
 	"x-forwarded-host",
 	"x-forwarded-proto",
 	"x-forwarded-user",
 	"x-forwarded-email",
+	"x-real-ip",
+	"x-client-ip",
+	"x-cluster-client-ip",
+	"x-original-forwarded-for",
+	"x-originating-ip",
+	"true-client-ip",
+	"cf-connecting-ip",
+	"x-client-cert",
+	"x-ssl-client-cert",
+	"ssl-client-cert",
+	"x-original-url",
+	"x-rewrite-url",
 	"x-tatarus-subject",
+	"x-tatarus-spiffe-id",
+	"x-tatarus-actor",
 	"x-tatarus-txn",
 	"x-tatarus-zone",
 	"x-tatarus-taint",
 	"x-tatarus-approved",
+	"x-tatarus-approval-ticket",
+	"x-tatarus-expected-preview-digest",
 	"x-tatarus-operation-id",
 	"x-tatarus-trace-id",
-	"x-tatarus-approval-ticket",
 	"mcp-method",
 	"mcp-name",
 	"mcp-protocol-version",
@@ -101,26 +119,35 @@ var UntrustedHeadersStrippedAtEdge = []string{
 
 // UntrustedHeaderPrefixesStrippedAtEdge lists header prefixes stripped at the
 // Envoy edge so callers cannot spoof internal TatarusGate, partner-signature,
-// or mirrored MCP headers (x-tatarus-*, mcp-*).
+// proxy-forwarding, or mirrored MCP headers (x-tatarus-*, x-forwarded-*, x-envoy-*, mcp-*).
 var UntrustedHeaderPrefixesStrippedAtEdge = []string{
 	"x-tatarus-",
+	"x-tatarus-partner-",
+	"x-forwarded-",
+	"x-envoy-",
 	"mcp-",
 }
 
 // IsUntrustedEdgeHeader reports whether header name must be stripped at the
-// Envoy edge under UntrustedHeadersStrippedAtEdge or UntrustedHeaderPrefixesStrippedAtEdge.
+// Envoy edge under UntrustedHeadersStrippedAtEdge, UntrustedHeaderPrefixesStrippedAtEdge,
+// or underscore-folded/authorization-alias variants matching tatarus-envoy.
 func IsUntrustedEdgeHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" {
 		return false
 	}
+	collapsed := strings.ReplaceAll(strings.ReplaceAll(lower, "_", ""), "-", "")
+	if collapsed == "authorization" || collapsed == "proxyauthorization" {
+		return true
+	}
+	folded := strings.ReplaceAll(lower, "_", "-")
 	for _, h := range UntrustedHeadersStrippedAtEdge {
-		if lower == h {
+		if folded == h {
 			return true
 		}
 	}
 	for _, prefix := range UntrustedHeaderPrefixesStrippedAtEdge {
-		if strings.HasPrefix(lower, prefix) {
+		if strings.HasPrefix(folded, prefix) {
 			return true
 		}
 	}

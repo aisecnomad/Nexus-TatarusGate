@@ -471,3 +471,72 @@ func TestControlPlaneReconciler_ConcurrentRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestEdgeHeaderStrippingSliceIsolationAndRollbackConvergence(t *testing.T) {
+	// 1. Expanded headers, prefixes, and underscore-folded auth aliases from tatarus-envoy (#173).
+	for _, hdr := range []string{
+		"Proxy-Authorization",
+		"Forwarded",
+		"X-Real-Ip",
+		"X-Client-Cert",
+		"X-Envoy-Internal",
+		"x_tatarus_subject",
+		"authoriza_tion",
+		"proxy_authorization",
+		"mcp_method",
+	} {
+		if !IsUntrustedEdgeHeader(hdr) {
+			t.Fatalf("IsUntrustedEdgeHeader(%q) = false, want true", hdr)
+		}
+	}
+
+	// 2. Returned route and snapshot slice mutations must not alias internal state.
+	rec := NewControlPlaneReconciler(30 * time.Second)
+	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      "deadbeef",
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+	}); err != nil {
+		t.Fatalf("ApplyRegistrySnapshot: %v", err)
+	}
+	rt, violations := rec.ReconcileRoute(validBufferedRoute("payments"))
+	if len(violations) != 0 || rt == nil {
+		t.Fatalf("ReconcileRoute failed: %v", violations)
+	}
+	origFirst := rt.RequestHeadersToRemove[0]
+	origPrefix := rt.RequestHeaderPrefixesToRemove[0]
+	rt.RequestHeadersToRemove[0] = "tampered"
+	rt.RequestHeaderPrefixesToRemove[0] = "tampered-"
+
+	snap := rec.Snapshot()
+	if snap.Routes[0].RequestHeadersToRemove[0] != origFirst || snap.Routes[0].RequestHeaderPrefixesToRemove[0] != origPrefix {
+		t.Fatalf("caller mutation aliased reconciler state")
+	}
+	snap.Routes[0].RequestHeadersToRemove[0] = "tampered-snap"
+	snap2 := rec.Snapshot()
+	if snap2.Routes[0].RequestHeadersToRemove[0] != origFirst {
+		t.Fatalf("snapshot mutation aliased reconciler state")
+	}
+
+	// 3. Engines stuck on a higher rolled-back canary version (ver > target) must count as non-converged (CC-SWARM-015).
+	t0 := time.Unix(1800000000, 0).UTC()
+	rec.RegisterEngines(map[string]uint64{"canary-engine": 7})
+	thresholds := CanaryThresholds{MinSamples: 10, MaxDenialRateIncreaseBPS: 100, MaxErrorRateIncreaseBPS: 100}
+	if err := rec.BeginPolicyRollout(6, thresholds); err != nil {
+		t.Fatalf("BeginPolicyRollout v6: %v", err)
+	}
+	_ = rec.MarkShadowEvaluated()
+	_ = rec.StartCanary()
+	base := TrafficMetrics{TotalRequests: 10, Denials: 0, Errors: 0}
+	if _, err := rec.ObserveCanary(base, base); err != nil {
+		t.Fatalf("ObserveCanary: %v", err)
+	}
+	if _, err := rec.PublishPolicy(t0); err != nil {
+		t.Fatalf("PublishPolicy v6: %v", err)
+	}
+	conv := rec.CheckConvergence(t0.Add(31 * time.Second))
+	if conv.Converged || !conv.AlertTriggered || len(conv.LaggingEngines) != 1 || conv.LaggingEngines[0] != "canary-engine" {
+		t.Fatalf("expected rolled-back engine with v7 != active v6 to report non-converged, got %+v", conv)
+	}
+}

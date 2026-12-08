@@ -209,7 +209,7 @@ function decodeRule(value: unknown, index: number): Rule {
   if (has(record, "when")) {
     const when = plain(record.when, `${where}.when`);
     const whenKeys = Object.keys(when);
-    if (whenKeys.length > 64) fail(`${where}.when`);
+    if (whenKeys.length === 0 || whenKeys.length > 32) fail(`${where}.when`);
     const decoded: NonNullable<Rule["when"]> = Object.create(null);
     for (const key of whenKeys) {
       if (isPrototypeKey(key)) fail(`${where}.when contains ${key}`);

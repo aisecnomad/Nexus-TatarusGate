@@ -286,9 +286,10 @@ func (r *ControlPlaneReconciler) ReconcileRoute(spec RouteSpec) (*EnvoyXdsRoute,
 		}
 	}
 
-	r.routes[key] = *emitted
+	stored := cloneEnvoyXdsRoute(*emitted)
+	r.routes[key] = stored
 	r.revision++
-	cp := *emitted
+	cp := cloneEnvoyXdsRoute(stored)
 	return &cp, nil
 }
 
@@ -472,7 +473,7 @@ func (r *ControlPlaneReconciler) CheckConvergence(now time.Time) ConvergenceResu
 	target := r.rollout.ActiveVersion
 	var lagging []string
 	for id, ver := range r.engineVersions {
-		if ver < target {
+		if ver != target {
 			lagging = append(lagging, id)
 		}
 	}
@@ -501,7 +502,7 @@ func (r *ControlPlaneReconciler) Snapshot() XdsClusterSnapshot {
 
 	routes := make([]EnvoyXdsRoute, 0, len(keys))
 	for _, k := range keys {
-		routes = append(routes, r.routes[k])
+		routes = append(routes, cloneEnvoyXdsRoute(r.routes[k]))
 	}
 
 	snap := XdsClusterSnapshot{
@@ -515,6 +516,20 @@ func (r *ControlPlaneReconciler) Snapshot() XdsClusterSnapshot {
 	sum := sha256.Sum256(raw)
 	snap.DigestSHA256 = hex.EncodeToString(sum[:])
 	return snap
+}
+
+func cloneEnvoyXdsRoute(rt EnvoyXdsRoute) EnvoyXdsRoute {
+	if rt.RequestHeadersToRemove != nil {
+		cp := make([]string, len(rt.RequestHeadersToRemove))
+		copy(cp, rt.RequestHeadersToRemove)
+		rt.RequestHeadersToRemove = cp
+	}
+	if rt.RequestHeaderPrefixesToRemove != nil {
+		cp := make([]string, len(rt.RequestHeaderPrefixesToRemove))
+		copy(cp, rt.RequestHeaderPrefixesToRemove)
+		rt.RequestHeaderPrefixesToRemove = cp
+	}
+	return rt
 }
 
 func stringsTrimPrefixCluster(cluster string) string {
