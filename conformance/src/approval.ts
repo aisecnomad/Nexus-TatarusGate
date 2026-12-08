@@ -3,6 +3,13 @@ import { canonicalize, type Json } from "./canonical.ts";
 import { approvalCode, sha256Hex } from "./sha256.ts";
 import type { Actor } from "./delegation.ts";
 
+export function constantTimeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 export interface ApprovalSubject {
   tool: string;
   toolPin: string;
@@ -45,46 +52,50 @@ function actorToJson(actor: Actor): Json {
   return out;
 }
 
-/** Constant-time string comparison over UTF-8 bytes (TG-AUD-043). */
-export function constantTimeStringEqual(a: string, b: string): boolean {
-  const left = Buffer.from(a, "utf8");
-  const right = Buffer.from(b, "utf8");
-  if (left.length !== right.length) return false;
-  return timingSafeEqual(left, right);
-}
-
 export interface ApprovalCheck {
   subject: ApprovalSubject;
   presentedDigest: string;
+  now: number;
   used: boolean;
   challengeAgeSeconds: number;
-  /** Current verification timestamp (seconds); checked against subject.expiry (TG-AUD-009). */
-  now?: number;
   /** Entry mode: the approver typed the code from the independent notice. */
   code?: { key: string; presented: string };
 }
 
 export type ApprovalVerdict =
   | { ok: true; digest: string }
-  | {
-      ok: false;
-      reason: "approval_mismatch" | "approval_used" | "approval_expired" | "challenge_stale" | "code_mismatch";
-    };
+  | { ok: false; reason: "approval_mismatch" | "approval_used" | "approval_expired" | "challenge_stale" | "code_mismatch" };
 
 const CHALLENGE_FRESH_SECONDS = 5 * 60;
 
 export function checkApproval(check: ApprovalCheck): ApprovalVerdict {
   const digest = approvalDigest(check.subject);
   if (check.used) return { ok: false, reason: "approval_used" };
-  // TG-AUD-009: Reject expired approvals before digest comparison (INV-05 Vector 5.3).
-  if (check.now !== undefined && check.now >= check.subject.expiry) {
+  if (
+    typeof check.now !== "number" ||
+    !Number.isSafeInteger(check.now) ||
+    typeof check.subject.expiry !== "number" ||
+    !Number.isSafeInteger(check.subject.expiry) ||
+    check.subject.expiry <= check.now
+  ) {
     return { ok: false, reason: "approval_expired" };
   }
-  if (check.challengeAgeSeconds > CHALLENGE_FRESH_SECONDS) return { ok: false, reason: "challenge_stale" };
-  if (!constantTimeStringEqual(check.presentedDigest, digest)) return { ok: false, reason: "approval_mismatch" };
+  if (
+    typeof check.challengeAgeSeconds !== "number" ||
+    !Number.isFinite(check.challengeAgeSeconds) ||
+    check.challengeAgeSeconds < 0 ||
+    check.challengeAgeSeconds > CHALLENGE_FRESH_SECONDS
+  ) {
+    return { ok: false, reason: "challenge_stale" };
+  }
+  if (typeof check.presentedDigest !== "string" || !constantTimeEqual(check.presentedDigest, digest)) {
+    return { ok: false, reason: "approval_mismatch" };
+  }
   if (check.code) {
     const expected = approvalCode(check.code.key, digest);
-    if (!constantTimeStringEqual(check.code.presented, expected)) return { ok: false, reason: "code_mismatch" };
+    if (typeof check.code.presented !== "string" || !constantTimeEqual(check.code.presented, expected)) {
+      return { ok: false, reason: "code_mismatch" };
+    }
   }
   return { ok: true, digest };
 }

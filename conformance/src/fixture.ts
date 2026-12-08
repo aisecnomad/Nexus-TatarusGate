@@ -97,7 +97,7 @@ function has(record: Record<string, unknown>, key: string): boolean {
 }
 
 function decodeActor(value: unknown, depth = 0): Actor {
-  if (depth > 8) fail("actor chain is too deep");
+  if (depth >= 8) fail("actor chain is too deep");
   const record = take(value, "actor", ["sub"], ["act"]);
   const actor: Actor = { sub: text(record.sub, "actor.sub") };
   if (has(record, "act")) actor.act = decodeActor(record.act, depth + 1);
@@ -203,14 +203,17 @@ function decodeRule(value: unknown, index: number): Rule {
   };
   if (has(record, "action_class")) rule.action_class = text(record.action_class, `${where}.action_class`);
   if (has(record, "tool")) rule.tool = text(record.tool, `${where}.tool`);
+  if (rule.effect === "permit" && !rule.action_class && !rule.tool) {
+    fail(`${where} unscoped permit requires tool or action_class`);
+  }
   if (has(record, "when")) {
     const when = plain(record.when, `${where}.when`);
-    const keys = Object.keys(when);
-    if (keys.length > 32) fail(`${where}.when has too many keys`);
+    const whenKeys = Object.keys(when);
+    if (whenKeys.length === 0 || whenKeys.length > 32) fail(`${where}.when`);
     const decoded: NonNullable<Rule["when"]> = Object.create(null);
-    for (const key of keys) {
+    for (const key of whenKeys) {
       if (isPrototypeKey(key)) fail(`${where}.when contains ${key}`);
-      if (key.length > 256 || !key.isWellFormed()) fail(`${where}.when key invalid`);
+      if (key.length > 256 || !key.isWellFormed()) fail(`${where}.when.${key}`);
       const clause = take(when[key], `${where}.when.${key}`, [], ["gt", "lt", "eq"]);
       if (!has(clause, "gt") && !has(clause, "lt") && !has(clause, "eq")) fail(`${where}.when.${key} is empty`);
       decoded[key] = {};
@@ -225,10 +228,8 @@ function decodeRule(value: unknown, index: number): Rule {
 
 function decodeArguments(value: unknown): Record<string, string | number | boolean | null> {
   const record = plain(value, "arguments");
-  const keys = Object.keys(record);
-  if (keys.length > 64) fail("arguments has too many keys");
   const out: Record<string, string | number | boolean | null> = Object.create(null);
-  for (const key of keys) {
+  for (const key of Object.keys(record)) {
     if (isPrototypeKey(key) || key.length > 256 || !key.isWellFormed()) fail("arguments");
     const item = record[key];
     if (typeof item === "string") {
@@ -264,20 +265,21 @@ function decodePresented(value: unknown): PresentedToken | null {
 function normalize(value: unknown): unknown {
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") {
-    if (!value.isWellFormed()) fail("string contains unpaired surrogates");
+    if (!value.isWellFormed()) fail("strings require paired Unicode surrogates");
     return value;
   }
   if (typeof value === "number") return integer(value, "number");
   if (Array.isArray(value)) return list(value, "array").map(normalize);
   if (typeof value === "object") {
     const record = plain(value, "value");
-    // TG-AUD-008: Reject prototype keys and use defineProperty so no own key can invoke a setter.
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(record).sort()) {
-      if (isPrototypeKey(key)) fail(`value contains ${key}`);
-      if (record[key] !== undefined) {
+      if (!key.isWellFormed()) fail("strings require paired Unicode surrogates");
+      if (!Object.hasOwn(record, key)) continue;
+      const desc = Object.getOwnPropertyDescriptor(record, key);
+      if (desc && desc.value !== undefined) {
         Object.defineProperty(out, key, {
-          value: normalize(record[key]),
+          value: normalize(desc.value),
           enumerable: true,
           writable: true,
           configurable: true,

@@ -219,6 +219,15 @@ impl WorkloadIdentity {
     /// decoded copy made here is wiped before this function returns; the
     /// caller remains responsible for its own buffer.
     ///
+    /// The bundle is the anchors of this workload's own trust domain, which
+    /// is what the Workload API and a SPIFFE bundle file deliver. When every
+    /// anchor carries a `spiffe://` URI name the bundle is partitioned by
+    /// those names and each domain is verified against its own anchors;
+    /// otherwise the anchors vouch for the own trust domain and for no other.
+    /// Either way an authority of one domain cannot issue an identity in
+    /// another. Anchors for federated domains are given by domain through
+    /// [`WorkloadIdentity::from_federated_pem`].
+    ///
     /// # Errors
     /// Returns [`IdentityError`] when a document is not valid PEM, is empty
     /// or too large, the key does not match the leaf certificate, the leaf is
@@ -441,10 +450,26 @@ impl WorkloadIdentity {
         &self.roots
     }
 
+    /// Whether the unpartitioned bundle vouches for `trust_domain`.
+    ///
+    /// A bundle whose anchors carry no SPIFFE URI name cannot be partitioned
+    /// by domain, so it is taken for what the Workload API and a SPIFFE
+    /// bundle file deliver: the anchors of this workload's own trust domain.
+    /// It vouches for no other. Letting it vouch for every allowed domain
+    /// would be the flaw `TG-AUD-007` describes, kept for exactly the
+    /// bundles that cannot be told apart; a federated domain needs anchors
+    /// of its own, given by domain through
+    /// [`WorkloadIdentity::from_federated_pem`].
+    fn flat_bundle_covers(&self, trust_domain: &str) -> bool {
+        self.own.spiffe_id().trust_domain() == trust_domain
+    }
+
     pub(crate) fn roots_for_domain(&self, trust_domain: &str) -> Option<&RootCertStore> {
         match &self.domain_verifiers {
             Some(map) => map.get(trust_domain).map(|dt| dt.roots.as_ref()),
-            None => Some(self.roots.as_ref()),
+            None => self
+                .flat_bundle_covers(trust_domain)
+                .then_some(self.roots.as_ref()),
         }
     }
 
@@ -469,9 +494,12 @@ impl WorkloadIdentity {
                 dt.client_verifier
                     .verify_client_cert(end_entity, intermediates, now)
             }
-            None => self
+            None if self.flat_bundle_covers(trust_domain) => self
                 .client_chain_verifier
                 .verify_client_cert(end_entity, intermediates, now),
+            None => Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            )),
         }
     }
 

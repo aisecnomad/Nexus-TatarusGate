@@ -89,8 +89,6 @@ class SignedTokenProfile(unittest.TestCase):
                     }
                     self.assertEqual(jwt.get_unverified_header(token), header)
                     key = pin["public_key_pem"]
-                    if case == "rs256-with-es256-issuer-pin":
-                        key = vector["verification_key_pem"]
                     # Verify the fixture before testing the ingress refusal. Each
                     # named mismatch needs a valid signature (or exact forged MAC /
                     # empty alg=none signature) over its exact claims.
@@ -112,7 +110,10 @@ class SignedTokenProfile(unittest.TestCase):
                         self.assertEqual(json.loads(raw_payload), expected_claims)
                     else:
                         signer = key
-                        if case == "unpinned-signing-key":
+                        if case == "rs256-with-es256-issuer-pin":
+                            signer = vector["verification_key_pem"]
+                            self.assertNotEqual(signer, key)
+                        elif case == "unpinned-signing-key":
                             signer = vector["fixture_signer_public_key_pem"]
                             self.assertNotEqual(signer, key)
                             with self.assertRaises(jwt.InvalidSignatureError):

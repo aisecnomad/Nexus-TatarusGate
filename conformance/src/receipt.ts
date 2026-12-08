@@ -1,7 +1,24 @@
+import { constantTimeEqual } from "./approval.ts";
 import { canonicalize, type Json } from "./canonical.ts";
 import { sha256Hex } from "./sha256.ts";
 
 export const GENESIS = "0".repeat(64);
+
+const REQUIRED_RECEIPT_KEYS = [
+  "seq",
+  "prev",
+  "time",
+  "traceId",
+  "txn",
+  "sub",
+  "actor",
+  "tool",
+  "decision",
+  "reason",
+  "http",
+  "hash",
+] as const;
+const ALLOWED_RECEIPT_KEYS = new Set<string>([...REQUIRED_RECEIPT_KEYS, "rule", "outcome"]);
 
 export interface ReceiptBody {
   seq: number;
@@ -29,13 +46,42 @@ export function sealReceipt(body: ReceiptBody): SealedReceipt {
 }
 
 export function verifyChain(receipts: SealedReceipt[]): { ok: true } | { ok: false; brokenAt: number } {
+  if (!Array.isArray(receipts) || receipts.length === 0) return { ok: false, brokenAt: 0 };
   let prev = GENESIS;
+  let prevTime: number | undefined;
   for (let i = 0; i < receipts.length; i++) {
-    const receipt = receipts[i]!;
-    if (receipt.prev !== prev) return { ok: false, brokenAt: i };
+    const receipt = receipts[i];
+    if (typeof receipt !== "object" || receipt === null || Array.isArray(receipt)) {
+      return { ok: false, brokenAt: i };
+    }
+    for (const key of Object.keys(receipt)) {
+      if (!ALLOWED_RECEIPT_KEYS.has(key)) return { ok: false, brokenAt: i };
+    }
+    for (const req of REQUIRED_RECEIPT_KEYS) {
+      if (!Object.hasOwn(receipt, req)) return { ok: false, brokenAt: i };
+    }
+    if (typeof receipt.seq !== "number" || !Number.isSafeInteger(receipt.seq) || receipt.seq !== i + 1) {
+      return { ok: false, brokenAt: i };
+    }
+    if (typeof receipt.time !== "number" || !Number.isSafeInteger(receipt.time) || receipt.time < 0) {
+      return { ok: false, brokenAt: i };
+    }
+    if (prevTime !== undefined && receipt.time < prevTime) {
+      return { ok: false, brokenAt: i };
+    }
+    prevTime = receipt.time;
+    if (typeof receipt.prev !== "string" || typeof receipt.hash !== "string" || !constantTimeEqual(receipt.prev, prev)) {
+      return { ok: false, brokenAt: i };
+    }
+    if (receipt.rule !== undefined && typeof receipt.rule !== "string") return { ok: false, brokenAt: i };
+    if (receipt.outcome !== undefined && typeof receipt.outcome !== "string") return { ok: false, brokenAt: i };
     const { hash, ...body } = receipt;
-    const again = sealReceipt(body);
-    if (again.hash !== hash) return { ok: false, brokenAt: i };
+    try {
+      const again = sealReceipt(body);
+      if (!constantTimeEqual(again.hash, hash)) return { ok: false, brokenAt: i };
+    } catch {
+      return { ok: false, brokenAt: i };
+    }
     prev = hash;
   }
   return { ok: true };

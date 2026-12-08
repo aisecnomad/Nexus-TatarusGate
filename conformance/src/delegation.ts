@@ -1,12 +1,13 @@
 /** Delegation exchange. Authority only narrows. Any break is a refusal. */
 
-import { constantTimeStringEqual } from "./approval.ts";
+import { constantTimeEqual } from "./approval.ts";
 
 export const MAX_TOKEN_TTL_SECONDS = 60;
+export const MAX_HOPS = 3;
+export const MAX_ACTOR_DEPTH = 8;
 export const TOKEN_TYPE = "at+jwt";
 export const PINNED_ALGS = ["ES256", "RS256"] as const;
-
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 export interface Actor {
   sub: string;
@@ -90,7 +91,6 @@ export type ExchangeError =
   | "actor_mismatch"
   | "hop_exhausted"
   | "approval_required"
-  | "approval_mismatch"
   | "ttl"
   | "live_lineage";
 
@@ -107,6 +107,17 @@ function spendsHop(kind: CalleeKind): boolean {
   return kind === "agent" || kind === "agentic_tool";
 }
 
+function actorDepth(actor: Actor | undefined): number {
+  let depth = 0;
+  let current = actor;
+  while (current) {
+    depth += 1;
+    if (depth > MAX_ACTOR_DEPTH || !current.sub) return MAX_ACTOR_DEPTH + 1;
+    current = current.act;
+  }
+  return depth;
+}
+
 export function isTainted(tree: Tree): boolean {
   return !tree.taintRecordPresent || tree.tainted;
 }
@@ -114,47 +125,41 @@ export function isTainted(tree: Tree): boolean {
 /**
  * Exchange parent for one narrower, key-bound token.
  * The caller cannot choose the actor, the issuer, or a tenant.
- *
- * Per DEL-074 (docs/traceability/requirements/06-delegation.yaml), child
- * expiry is bounded by `min(now + ttlSeconds, tree.expiresAt)` (not
- * parent.exp, so short-lived 60s hops within a 15-minute tree remain viable).
- *
- * When invoked from Gate 7 (`verifiedApproval` provided):
- *   - `{ digest }` binds `token.approval` strictly to the Gate 7 verified digest
- *     and refuses any conflicting `input.approvalDigest` (`TG-AUD-010`).
- *   - `null` asserts Gate 7 verified NO approval: any `needsApproval` call or
- *     caller-supplied `input.approvalDigest` is refused (`TG-AUD-010`).
- * When invoked standalone (`verifiedApproval === undefined`), `input.approvalDigest`
- * must be a valid 64-lowercase-hex SHA-256 digest (`TG-AUD-010`).
  */
 export function exchange(
   input: ExchangeInput,
   verifiedApproval?: { digest: string } | null,
 ): ExchangeResult {
   const { parent, tree } = input;
-  if (!input.presenterThumbprint || input.presenterThumbprint !== parent.cnf["x5t#S256"]) {
+  const parentThumbprint = parent.cnf["x5t#S256"];
+  if (!input.presenterThumbprint || !parentThumbprint || !constantTimeEqual(input.presenterThumbprint, parentThumbprint)) {
     return { ok: false, error: "unbound", http: 401 };
   }
-  if (input.presenterSpiffeId !== parent.act.sub) {
+  if (!parent.act?.sub || input.presenterSpiffeId !== parent.act.sub) {
     return { ok: false, error: "actor_mismatch", http: 401 };
   }
-  if (input.exchangerSpiffeId !== input.audienceIdentity) {
+  if (!input.exchangerSpiffeId || input.exchangerSpiffeId !== input.audienceIdentity) {
     return { ok: false, error: "not_audience", http: 403 };
   }
   if (!input.childThumbprint) return { ok: false, error: "unbound", http: 401 };
-  if (tree.revoked || parent.txn !== tree.txn) return { ok: false, error: "revoked", http: 401 };
-  // NTG-SWARM-020: Enforce parent lifetime bounds matching tatarus-token.
+  if (tree.revoked || !parent.sub || !tree.sub || parent.txn !== tree.txn || parent.sub !== tree.sub) {
+    return { ok: false, error: "revoked", http: 401 };
+  }
   if (
-    parent.iat > input.now ||
+    !Number.isSafeInteger(input.now) ||
+    !Number.isSafeInteger(parent.iat) ||
+    !Number.isSafeInteger(parent.exp) ||
+    !Number.isSafeInteger(tree.expiresAt) ||
+    parent.iat <= 0 ||
     parent.exp <= parent.iat ||
     parent.exp - parent.iat > MAX_TOKEN_TTL_SECONDS
   ) {
     return { ok: false, error: "ttl", http: 401 };
   }
-  if (input.now >= tree.expiresAt || input.now >= parent.exp) {
+  if (parent.iat > input.now || input.now >= tree.expiresAt || input.now >= parent.exp) {
     return { ok: false, error: "expired", http: 401 };
   }
-  if (!Number.isInteger(input.ttlSeconds) || input.ttlSeconds <= 0 || input.ttlSeconds > MAX_TOKEN_TTL_SECONDS) {
+  if (!Number.isSafeInteger(input.ttlSeconds) || input.ttlSeconds <= 0 || input.ttlSeconds > MAX_TOKEN_TTL_SECONDS) {
     return { ok: false, error: "ttl", http: 403 };
   }
   if (!input.newAudience || input.newAudience.includes(" ")) {
@@ -173,7 +178,13 @@ export function exchange(
     return { ok: false, error: "widened", http: 403 };
   }
 
+  if (!Number.isSafeInteger(parent.hops_left) || parent.hops_left < 0 || parent.hops_left > MAX_HOPS) {
+    return { ok: false, error: "hop_exhausted", http: 403 };
+  }
   if (spendsHop(input.calleeKind) && parent.hops_left <= 0) {
+    return { ok: false, error: "hop_exhausted", http: 403 };
+  }
+  if (actorDepth(parent.act) >= MAX_ACTOR_DEPTH) {
     return { ok: false, error: "hop_exhausted", http: 403 };
   }
 
@@ -182,29 +193,23 @@ export function exchange(
     input.effect === "destructive" ||
     (input.actionClass === "external_sink" && tainted && tree.sensitive);
 
-  // TG-AUD-010: Never accept an arbitrary unverified string as token.approval.
+  // TG-AUD-010: Refuse unverified caller-supplied approvalDigest when invoked from Gate 7.
   let boundApproval: string | undefined;
   if (verifiedApproval === null) {
-    if (needsApproval) {
+    if (needsApproval || input.approvalDigest !== undefined) {
       return { ok: false, error: "approval_required", http: 403 };
     }
-    if (input.approvalDigest !== undefined) {
-      return { ok: false, error: "approval_mismatch", http: 403 };
-    }
   } else if (verifiedApproval !== undefined) {
-    if (!SHA256_HEX_RE.test(verifiedApproval.digest)) {
-      return { ok: false, error: "approval_mismatch", http: 403 };
+    if (!SHA256_HEX.test(verifiedApproval.digest)) {
+      return { ok: false, error: "approval_required", http: 403 };
     }
-    if (
-      input.approvalDigest !== undefined &&
-      !constantTimeStringEqual(input.approvalDigest, verifiedApproval.digest)
-    ) {
-      return { ok: false, error: "approval_mismatch", http: 403 };
+    if (input.approvalDigest !== undefined && !constantTimeEqual(input.approvalDigest, verifiedApproval.digest)) {
+      return { ok: false, error: "approval_required", http: 403 };
     }
     boundApproval = verifiedApproval.digest;
   } else if (input.approvalDigest !== undefined) {
-    if (!SHA256_HEX_RE.test(input.approvalDigest)) {
-      return { ok: false, error: "approval_mismatch", http: 403 };
+    if (!SHA256_HEX.test(input.approvalDigest)) {
+      return { ok: false, error: "approval_required", http: 403 };
     }
     boundApproval = input.approvalDigest;
   }
@@ -212,20 +217,18 @@ export function exchange(
     return { ok: false, error: "approval_required", http: 403 };
   }
 
-  // TG-AUD-011 / DEL-074: Cap child expiry at tree.expiresAt (and MAX_TOKEN_TTL_SECONDS).
-  const exp = Math.min(input.now + input.ttlSeconds, tree.expiresAt);
-  if (exp <= input.now) {
+  const hops = spendsHop(input.calleeKind) ? parent.hops_left - 1 : parent.hops_left;
+  const childExp = Math.min(parent.exp, tree.expiresAt, input.now + input.ttlSeconds, input.now + MAX_TOKEN_TTL_SECONDS);
+  if (childExp <= input.now) {
     return { ok: false, error: "expired", http: 401 };
   }
-
-  const hops = spendsHop(input.calleeKind) ? parent.hops_left - 1 : parent.hops_left;
   const token: Token = {
     iss: parent.iss,
     sub: parent.sub,
     client_id: input.clientId,
     aud: input.newAudience,
     iat: input.now,
-    exp,
+    exp: childExp,
     jti: input.jti,
     txn: parent.txn,
     scope: input.requestedScopes.join(" "),

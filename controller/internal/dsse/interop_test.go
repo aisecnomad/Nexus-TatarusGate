@@ -3,7 +3,6 @@ package dsse
 import (
 	"crypto/ed25519"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"os"
@@ -42,27 +41,26 @@ func TestVerifiesNexusSymbioteEnvelopes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var env Envelope
-		if err := json.Unmarshal(raw, &env); err != nil {
+		env, err := ParseEnvelope(raw)
+		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		keys := make(map[string]ed25519.PublicKey, len(env.Signatures))
 		for _, s := range env.Signatures {
 			keys[s.KeyID] = pub
 		}
-		const expectedType = "application/vnd.in-toto+json"
-		if _, ids, err := Verify(&env, expectedType, keys, 1); err != nil || len(ids) != 1 {
+		if _, ids, err := VerifyWithPayloadType(env, "application/vnd.in-toto+json", keys, 1); err != nil || len(ids) != 1 {
 			t.Fatalf("%s: verify = %v, signers %v", name, err, ids)
 		}
-		if _, _, err := Verify(&env, "application/vnd.unexpected+json", keys, 1); err == nil {
-			t.Fatalf("%s: wrong expectedPayloadType accepted", name)
+		if _, _, err := VerifyWithPayloadType(env, "application/other", keys, 1); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%s: mismatched payloadType accepted", name)
 		}
-		tampered := env
+		tampered := *env
 		tampered.Payload = tampered.Payload[:10] + "A" + tampered.Payload[11:]
 		if tampered.Payload == env.Payload {
 			tampered.Payload = tampered.Payload[:10] + "B" + tampered.Payload[11:]
 		}
-		if _, _, err := Verify(&tampered, expectedType, keys, 1); err == nil {
+		if _, _, err := Verify(&tampered, keys, 1); err == nil {
 			t.Fatalf("%s: tampered payload accepted", name)
 		}
 	}
