@@ -1394,6 +1394,7 @@ fn an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial() {
     //    with the credential attached and SNI / Host still the pinned host.
     assert_eq!(approved.vetted_ips(), lookup.as_slice());
     assert_eq!(approved.destination, saas);
+    assert_eq!(approved.pinned_origin(), &saas);
     assert_eq!(
         approved
             .headers
@@ -1468,6 +1469,19 @@ fn an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial() {
     assert_eq!(
         approved.check_dial(SocketAddr::new(other_lookup[0], 8443)),
         Err(EgressDialError::AddressNotVetted(other_lookup[0]))
+    );
+
+    // Rewriting the public `destination` after approval moves neither the
+    // pinned origin (SNI, port) nor the dial check.
+    let mut approved = approved;
+    approved.destination = partner.clone();
+    assert_eq!(approved.pinned_origin(), &saas);
+    assert_eq!(
+        approved.check_dial(SocketAddr::new(v4, 443)),
+        Err(EgressDialError::PortNotPinned {
+            pinned: 8443,
+            attempted: 443,
+        })
     );
 
     // 6. A partner route binds its vetted addresses the same way.

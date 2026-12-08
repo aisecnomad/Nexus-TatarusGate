@@ -414,8 +414,10 @@ impl DialPermit {
 /// transport that sends the request MUST dial only
 /// [`vetted_ips`](Self::vetted_ips), MUST check every address with
 /// [`check_dial`](Self::check_dial) before connecting, and MUST NOT resolve
-/// `destination` again. The TLS server name (SNI) and the `host` header stay
-/// `destination`'s host. A redirect is followed only after
+/// the host again. The TLS server name (SNI) is the host of
+/// [`pinned_origin`](Self::pinned_origin), which is the permit's own copy:
+/// `destination` is a public field and changing it after approval changes
+/// neither the permit nor the `host` header. A redirect is followed only after
 /// [`EgressGateway::validate_redirect_target`], dialing these same addresses,
 /// or [`EgressGateway::validate_redirect_target_with_ips`], dialing only the
 /// addresses of the [`DialPermit`] it returns.
@@ -435,6 +437,14 @@ pub struct ApprovedEgressRequest {
 }
 
 impl ApprovedEgressRequest {
+    /// The origin the gateway approved: its host is the TLS server name and
+    /// its port the only port a transport may dial (see
+    /// [`DialPermit::pinned_origin`]).
+    #[must_use]
+    pub const fn pinned_origin(&self) -> &PinnedOrigin {
+        self.dial.pinned_origin()
+    }
+
     /// The only addresses a transport may dial for this request: on an external
     /// route, exactly the addresses that passed [`validate_resolved_ips`]
     /// (see [`DialPermit`]).
