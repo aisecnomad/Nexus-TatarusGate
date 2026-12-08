@@ -314,6 +314,7 @@ pub struct ThroughputGovernor {
     recent_denials: BTreeMap<Sha256Digest, DenialMemoryEntry>,
     tree_denials: BTreeMap<Txn, TreeDenialEntry>,
     suspended_trees: BTreeMap<Txn, UnixMillis>,
+    suspension_overflow_at: Option<UnixMillis>,
     agent_arrivals: BTreeMap<SpiffeId, VecDeque<UnixMillis>>,
     user_arrivals: BTreeMap<Subject, VecDeque<UnixMillis>>,
     team_arrivals: BTreeMap<Namespace, VecDeque<UnixMillis>>,
@@ -338,10 +339,11 @@ impl ThroughputGovernor {
         &self.limits
     }
 
-    /// Whether `txn` has been suspended after repeated approval denials (`APR-103`).
+    /// Whether `txn` has been suspended after repeated approval denials (`APR-103`),
+    /// or the suspension table overflowed (fail closed until TTL expiry).
     #[must_use]
     pub fn is_tree_suspended(&self, txn: &Txn) -> bool {
-        self.suspended_trees.contains_key(txn)
+        self.suspension_overflow_at.is_some() || self.suspended_trees.contains_key(txn)
     }
 
     /// Published metrics for `group` (`APR-117`).
@@ -370,6 +372,17 @@ impl ThroughputGovernor {
     /// Evaluates capacity, duplicate suppression, and priority-lane shedding for `req`.
     pub fn admit(&mut self, req: ApprovalRequest, now: UnixMillis) -> AdmissionOutcome {
         self.maybe_sweep(now);
+
+        if let Some(overflow_at) = self.suspension_overflow_at {
+            if now >= overflow_at && now.since(overflow_at) >= TREE_STATE_TTL {
+                self.suspension_overflow_at = None;
+            } else {
+                return AdmissionOutcome::Refused {
+                    refusal: ThroughputRefusal::TreeSuspended,
+                    alerts: Vec::new(),
+                };
+            }
+        }
 
         if let Some(&suspended_at) = self.suspended_trees.get(&req.txn) {
             if now >= suspended_at && now.since(suspended_at) >= TREE_STATE_TTL {
@@ -496,17 +509,41 @@ impl ThroughputGovernor {
         }
 
         if self.pending.len() >= MAX_PENDING_TICKETS {
-            let refusal = if req.group.is_some() {
-                ThroughputRefusal::GroupQueueFull {
-                    retry_after_secs: self.limits.group_retry_after_secs,
+            // Priority-lane protection across the global table: shed the oldest
+            // pending ticket in a strictly lower priority lane so Batch volume
+            // cannot starve Interactive or Emergency tickets (`APR-108`, `APR-109`).
+            let global_victim = self
+                .pending
+                .values()
+                .filter(|e| e.lane < req.lane)
+                .min_by_key(|e| (e.lane, e.created_at))
+                .map(|e| e.ticket_id.clone());
+
+            if let Some(victim_id) = global_victim {
+                if let Some(victim) = self.pending.remove(&victim_id) {
+                    let _ = self
+                        .pending_by_request_key
+                        .remove(&(victim.txn, victim.request_key));
+                    if let Some(victim_group) = victim.group {
+                        self.record_group_expired_or_shed(&victim_group, now);
+                    }
+                }
+                if shed_ticket.is_none() {
+                    shed_ticket = Some(victim_id);
                 }
             } else {
-                ThroughputRefusal::TeamHourlyRate
-            };
-            return AdmissionOutcome::Refused {
-                refusal,
-                alerts: Vec::new(),
-            };
+                let refusal = if req.group.is_some() {
+                    ThroughputRefusal::GroupQueueFull {
+                        retry_after_secs: self.limits.group_retry_after_secs,
+                    }
+                } else {
+                    ThroughputRefusal::TeamHourlyRate
+                };
+                return AdmissionOutcome::Refused {
+                    refusal,
+                    alerts: Vec::new(),
+                };
+            }
         }
 
         // Commit arrival into bounded sliding windows and pending table.
@@ -626,6 +663,12 @@ impl ThroughputGovernor {
             .retain(|_, e| now < e.last_seen || now.since(e.last_seen) < TREE_STATE_TTL);
         self.suspended_trees
             .retain(|_, ts| now < *ts || now.since(*ts) < TREE_STATE_TTL);
+        if let Some(overflow_at) = self.suspension_overflow_at
+            && now >= overflow_at
+            && now.since(overflow_at) >= TREE_STATE_TTL
+        {
+            self.suspension_overflow_at = None;
+        }
         self.prune_expired_pending(now);
     }
 
@@ -667,7 +710,7 @@ impl ThroughputGovernor {
                 let oldest = self
                     .recent_denials
                     .iter()
-                    .min_by_key(|(_, d)| d.denied_at)
+                    .min_by_key(|(_, e)| e.denied_at)
                     .map(|(k, _)| *k);
                 let Some(key) = oldest else {
                     break;
@@ -688,16 +731,11 @@ impl ThroughputGovernor {
         if !self.tree_denials.contains_key(&txn) && self.tree_denials.len() >= MAX_TRACKED_KEYS {
             self.tree_denials
                 .retain(|_, e| now < e.last_seen || now.since(e.last_seen) < TREE_STATE_TTL);
-            while self.tree_denials.len() >= MAX_TRACKED_KEYS {
-                let oldest = self
-                    .tree_denials
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_seen)
-                    .map(|(k, _)| k.clone());
-                let Some(key) = oldest else {
-                    break;
-                };
-                let _ = self.tree_denials.remove(&key);
+            if self.tree_denials.len() >= MAX_TRACKED_KEYS {
+                // Fail closed: never evict another tree's active denial counter
+                // (which would let a denial flood reset a victim tree's count).
+                // Escalate this denied tree directly to suspension instead.
+                return self.limits.denials_to_suspend_tree;
             }
         }
         let entry = self.tree_denials.entry(txn).or_insert(TreeDenialEntry {
@@ -715,16 +753,11 @@ impl ThroughputGovernor {
         {
             self.suspended_trees
                 .retain(|_, ts| now < *ts || now.since(*ts) < TREE_STATE_TTL);
-            while self.suspended_trees.len() >= MAX_TRACKED_KEYS {
-                let oldest = self
-                    .suspended_trees
-                    .iter()
-                    .min_by_key(|(_, ts)| **ts)
-                    .map(|(k, _)| k.clone());
-                let Some(key) = oldest else {
-                    break;
-                };
-                let _ = self.suspended_trees.remove(&key);
+            if self.suspended_trees.len() >= MAX_TRACKED_KEYS {
+                // Fail closed: never evict an active suspended tree to make room.
+                // Mark the suspension table saturated until TREE_STATE_TTL elapses.
+                self.suspension_overflow_at = Some(now);
+                return;
             }
         }
         self.suspended_trees.insert(txn, now);

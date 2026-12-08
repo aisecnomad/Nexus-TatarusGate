@@ -157,11 +157,11 @@ impl ExclusionContext {
         if let Some(overrides) = &self.live_group_members {
             return overrides
                 .get(group)
-                .is_some_and(|members| set_contains_person_folded(members, person));
+                .is_some_and(|members| members.contains(person));
         }
         registry
             .group_members(group)
-            .is_some_and(|members| set_contains_person_folded(members, person))
+            .is_some_and(|members| members.contains(person))
     }
 
     fn is_person_revoked(&self, person: &PersonId, registry: &Registry) -> bool {

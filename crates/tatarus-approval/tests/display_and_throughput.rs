@@ -736,3 +736,146 @@ fn explicit_void_and_visible_truncation_indicators_work_end_to_end() {
     );
     assert!(Ticket::register(svc_spec, &world.registry, &exclusions).is_ok());
 }
+
+#[test]
+fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emergency() {
+    use tatarus_approval::{MAX_PENDING_TICKETS, MAX_TRACKED_KEYS};
+
+    // 1. Flooding denials beyond MAX_TRACKED_KEYS must never evict an active suspended tree.
+    let mut gov = ThroughputGovernor::new(ThroughputLimits {
+        denials_to_suspend_tree: 1,
+        per_group_pending: 10_000,
+        per_team_hour: 100_000,
+        per_agent_hour: 100_000,
+        per_user_hour: 100_000,
+        ..ThroughputLimits::default()
+    });
+    let victim_txn = Txn::from_random([0xaa; 16]);
+    let victim_tid = TicketId::from_random([0xaa; 16]);
+    let agent = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/a").unwrap();
+    let sub = Subject::User(UserHandle::from_bytes([0xaa; 8]));
+    let team = Namespace::parse("finance").unwrap();
+    assert!(matches!(
+        gov.admit(
+            tatarus_approval::ApprovalRequest {
+                ticket_id: victim_tid.clone(),
+                request_key: sha256(b"victim"),
+                txn: victim_txn.clone(),
+                agent: agent.clone(),
+                sub: sub.clone(),
+                team: team.clone(),
+                group: None,
+                lane: Lane::Batch,
+            },
+            T0,
+        ),
+        AdmissionOutcome::Admitted { .. }
+    ));
+    let _ = gov.resolve(&victim_tid, ResolutionKind::Denied, T0);
+    assert!(gov.is_tree_suspended(&victim_txn));
+
+    // Saturate suspended_trees past MAX_TRACKED_KEYS with throwaway trees.
+    for i in 0_u32..=(u32::try_from(MAX_TRACKED_KEYS).unwrap() + 10) {
+        let mut bytes = [0_u8; 16];
+        bytes[..4].copy_from_slice(&i.to_be_bytes());
+        bytes[15] = 1;
+        let tid = TicketId::from_random(bytes);
+        let txn = Txn::from_random(bytes);
+        let t = T0.plus(Duration::from_millis(u64::from(i) + 1));
+        if matches!(
+            gov.admit(
+                tatarus_approval::ApprovalRequest {
+                    ticket_id: tid.clone(),
+                    request_key: sha256(&bytes),
+                    txn,
+                    agent: agent.clone(),
+                    sub: sub.clone(),
+                    team: team.clone(),
+                    group: None,
+                    lane: Lane::Batch,
+                },
+                t,
+            ),
+            AdmissionOutcome::Admitted { .. }
+        ) {
+            let _ = gov.resolve(&tid, ResolutionKind::Denied, t);
+        }
+    }
+    // Victim tree remains suspended and bounded size never exceeds MAX_TRACKED_KEYS.
+    assert!(gov.is_tree_suspended(&victim_txn));
+    assert!(gov.map_sizes().suspended_trees <= MAX_TRACKED_KEYS);
+    let retry_t = T0.plus(Duration::from_secs(60));
+    assert_eq!(
+        gov.admit(
+            tatarus_approval::ApprovalRequest {
+                ticket_id: TicketId::from_random([0xab; 16]),
+                request_key: sha256(b"victim-retry"),
+                txn: victim_txn,
+                agent: agent.clone(),
+                sub: sub.clone(),
+                team: team.clone(),
+                group: None,
+                lane: Lane::Batch,
+            },
+            retry_t,
+        ),
+        AdmissionOutcome::Refused {
+            refusal: ThroughputRefusal::TreeSuspended,
+            alerts: Vec::new(),
+        }
+    );
+
+    // 2. Filling MAX_PENDING_TICKETS with Batch tickets sheds a Batch ticket for Emergency.
+    let mut lane_gov = ThroughputGovernor::new(ThroughputLimits {
+        per_group_pending: MAX_PENDING_TICKETS + 10,
+        per_team_hour: 100_000,
+        per_agent_hour: 100_000,
+        per_user_hour: 100_000,
+        ..ThroughputLimits::default()
+    });
+    for i in 0_u32..u32::try_from(MAX_PENDING_TICKETS).unwrap() {
+        let mut bytes = [0_u8; 16];
+        bytes[..4].copy_from_slice(&i.to_be_bytes());
+        bytes[15] = 2;
+        assert!(matches!(
+            lane_gov.admit(
+                tatarus_approval::ApprovalRequest {
+                    ticket_id: TicketId::from_random(bytes),
+                    request_key: sha256(&bytes),
+                    txn: Txn::from_random(bytes),
+                    agent: agent.clone(),
+                    sub: sub.clone(),
+                    team: team.clone(),
+                    group: None,
+                    lane: Lane::Batch,
+                },
+                T0.plus(Duration::from_millis(u64::from(i))),
+            ),
+            AdmissionOutcome::Admitted { .. }
+        ));
+    }
+    assert_eq!(lane_gov.map_sizes().pending, MAX_PENDING_TICKETS);
+    let emergency_tid = TicketId::from_random([0xf0; 16]);
+    let emergency_outcome = lane_gov.admit(
+        tatarus_approval::ApprovalRequest {
+            ticket_id: emergency_tid.clone(),
+            request_key: sha256(b"emergency"),
+            txn: Txn::from_random([0xf0; 16]),
+            agent,
+            sub,
+            team,
+            group: None,
+            lane: Lane::InteractivePersonal,
+        },
+        T0.plus(Duration::from_secs(10)),
+    );
+    assert!(matches!(
+        emergency_outcome,
+        AdmissionOutcome::Admitted {
+            ticket_id,
+            shed_ticket: Some(_),
+            alerts: _,
+        } if ticket_id == emergency_tid
+    ));
+    assert_eq!(lane_gov.map_sizes().pending, MAX_PENDING_TICKETS);
+}
