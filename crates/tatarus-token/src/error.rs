@@ -40,7 +40,8 @@ pub enum ExchangeError {
     /// The tree is suspended after repeated denials.
     #[error("the tree is suspended")]
     TreeSuspended,
-    /// The parent token has expired.
+    /// The parent token has expired, or less than a second of it remains: a
+    /// child expires no later than its parent.
     #[error("the parent token has expired")]
     ParentExpired,
     /// The parent token is not one these rules could have minted for this
