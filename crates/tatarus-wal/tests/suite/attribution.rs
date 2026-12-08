@@ -5,16 +5,18 @@
 //! hand. Resolutions have their own module, `resolution`.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
 use tatarus_core::{KeyCustody, Outcome, Reason, UnixMillis};
+use tatarus_trust::verify_node_chain;
 use tatarus_wal::reconcile::VerifiedRecords;
 use tatarus_wal::statement::Resolution;
 use tatarus_wal::store::{StoreOpenReport, default_log_options};
 use tatarus_wal::{
     Finding, FindingKind, ReceiptSummary, RecordError, Statement, StatementKind, StoreError,
-    UnverifiedRecord, VerifiedRecord, WalAccess, WalStore, reconcile,
+    UnverifiedRecord, VerifiedRecord, WalAccess, WalRecord, WalStore, reconcile,
 };
 use tempfile::TempDir;
 
@@ -290,9 +292,19 @@ async fn another_pod_of_the_deployment_cannot_record_the_outcome_of_an_operation
     drop(store);
     let (reopened, report) = open(&path);
     assert_eq!(report.conflicting_entries, 0);
+    // The stolen outcome now contradicts the one that is held. A statement
+    // with a key of its own, which nothing held contradicts, is still
+    // refused for its writer.
     assert!(matches!(
         reopened.append(&stolen).await.unwrap_err(),
-        StoreError::Conflict { .. } | StoreError::OtherWriter { .. }
+        StoreError::Conflict { .. }
+    ));
+    let looked_up = resolution_of(&pki, &pod_b, 1, Outcome::Committed, NOW);
+    assert!(matches!(
+        reopened.append(&looked_up).await.unwrap_err(),
+        StoreError::OtherWriter {
+            kind: StatementKind::DispatchOutcome
+        }
     ));
 }
 
@@ -316,6 +328,77 @@ async fn the_writer_of_an_intent_is_known_after_a_restart() {
     ));
     let committed = outcome_of(&pki, &pod_a, 1, Outcome::Committed);
     assert!(!reopened.append(&committed).await.unwrap().duplicate);
+}
+
+#[tokio::test]
+async fn a_record_is_stored_only_with_the_chain_of_the_key_that_verified_it() {
+    let pki = Pki::new(KeyCustody::Hardware);
+    let (pod_a, pod_b) = (engine_pod(&pki, 1), engine_pod(&pki, 2));
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let (store, _) = open(&path);
+
+    // Pod A signs an intent. It is verified under pod A's key while it
+    // carries pod B's chain: the signature is good, and the chain that
+    // would go to disk, which is all a restart has to say who wrote the
+    // record, names another pod.
+    let key = verify_node_chain(&pod_a.chain, &pki.roots, NOW).unwrap();
+    let signed = WalRecord::sign(
+        &Statement::Intent(intent(&engine(), 1, NOW)),
+        pod_a.key.as_ref(),
+    )
+    .unwrap();
+    let mislabelled = signed
+        .with_chain(Arc::new(pod_b.chain.clone()))
+        .verify(&key)
+        .unwrap();
+    let own = intent_of(&pki, &pod_a, 1);
+    assert_eq!(mislabelled.digest(), own.digest());
+    assert_eq!(mislabelled.writer(), own.writer());
+    let error = store.append(&mislabelled).await.unwrap_err();
+    assert!(matches!(error, StoreError::ChainOfAnotherWriter));
+    assert_eq!(error.reason(), Reason::MalformedRequest);
+    assert_eq!(store.last_position(), 0);
+
+    // With the chain of its own key it is stored, and after a restart pod A
+    // is its writer and pod B is not.
+    assert!(!store.append(&own).await.unwrap().duplicate);
+    drop(store);
+    let (reopened, report) = open(&path);
+    assert_eq!(report.conflicting_entries, 0);
+    assert!(matches!(
+        reopened
+            .append(&outcome_of(&pki, &pod_b, 1, Outcome::NotSent))
+            .await
+            .unwrap_err(),
+        StoreError::OtherWriter { .. }
+    ));
+    let committed = outcome_of(&pki, &pod_a, 1, Outcome::Committed);
+    assert!(!reopened.append(&committed).await.unwrap().duplicate);
+}
+
+#[test]
+fn a_record_verified_with_a_chain_carries_that_chain_and_no_other() {
+    let pki = Pki::new(KeyCustody::Hardware);
+    let (pod_a, pod_b) = (engine_pod(&pki, 1), engine_pod(&pki, 2));
+    let signed = WalRecord::sign(
+        &Statement::Intent(intent(&engine(), 1, NOW)),
+        pod_a.key.as_ref(),
+    )
+    .unwrap();
+    // The record arrives with no chain, or with another pod's.
+    for arrived in [
+        signed.clone(),
+        signed.with_chain(Arc::new(pod_b.chain.clone())),
+    ] {
+        let verified = arrived
+            .verify_with_chain(&pod_a.chain, &pki.roots, NOW)
+            .unwrap();
+        assert_eq!(
+            verified.record().chain().map(|chain| chain.as_ref()),
+            Some(&pod_a.chain)
+        );
+    }
 }
 
 #[tokio::test]
@@ -347,9 +430,18 @@ async fn an_outcome_held_first_refuses_the_intent_of_another_instance() {
 
     drop(store);
     let (reopened, _) = open(&path);
+    // Pod A's intent now contradicts the one that is held. A statement of
+    // pod A's with a key of its own is still refused for its writer.
     assert!(matches!(
         reopened.append(&intent).await.unwrap_err(),
-        StoreError::Conflict { .. } | StoreError::OtherWriter { .. }
+        StoreError::Conflict { .. }
+    ));
+    let looked_up = resolution_of(&pki, &pod_a, 1, Outcome::Committed, NOW);
+    assert!(matches!(
+        reopened.append(&looked_up).await.unwrap_err(),
+        StoreError::OtherWriter {
+            kind: StatementKind::DispatchOutcome
+        }
     ));
 }
 

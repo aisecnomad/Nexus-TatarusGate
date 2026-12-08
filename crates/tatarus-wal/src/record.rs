@@ -123,7 +123,9 @@ const STORED_CERTIFICATE_LIMITS: Limits = Limits::new(16 * 1024, 8, 200);
 /// outcome is still the same writer; another pod of the same deployment is
 /// not, and neither is another key with no pod named.
 ///
-/// A value is made only from a certified key.
+/// A value is made from a certified key. A replica that rebuilds its
+/// indexes also makes one from the certificate of an entry on its own log,
+/// which it verified before it wrote the entry, and from nothing else.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Writer {
     workload: SpiffeId,
@@ -342,6 +344,14 @@ impl WalRecord {
     /// its own clock. A reader of old records verifies at the time the
     /// record claims, which this function then holds the record to.
     ///
+    /// The chain the record carries, if it carries one, is not looked at
+    /// here: `key` may have come from another. The writer of the result is
+    /// the one `key` is certified for, whatever the chain says, and a store
+    /// refuses a record whose chain names another
+    /// ([`crate::StoreError::ChainOfAnotherWriter`]). Use
+    /// [`WalRecord::verify_with_chain`] to get a record that carries the
+    /// chain it was verified with.
+    ///
     /// # Errors
     /// Returns [`RecordError`] naming the first check that failed.
     pub fn verify(&self, key: &CertifiedKey) -> Result<VerifiedRecord, RecordError> {
@@ -377,6 +387,10 @@ impl WalRecord {
     /// record against the key it certifies. This is what a reader of stored
     /// records calls with the chain the replica returned.
     ///
+    /// The record that comes back carries `chain`, and not whatever chain
+    /// this record arrived with: what was verified and what travels on are
+    /// the same chain.
+    ///
     /// # Errors
     /// Returns [`RecordError::Chain`] when the chain is refused, and every
     /// error of [`WalRecord::verify`].
@@ -387,7 +401,11 @@ impl WalRecord {
         as_of: UnixMillis,
     ) -> Result<VerifiedRecord, RecordError> {
         let key = verify_node_chain(chain, roots, as_of)?;
-        self.verify(&key)
+        let mut verified = self.verify(&key)?;
+        if verified.record.chain.as_deref() != Some(chain) {
+            verified.record.chain = Some(Arc::new(chain.clone()));
+        }
+        Ok(verified)
     }
 }
 
@@ -446,6 +464,11 @@ impl VerifiedRecord {
     #[must_use]
     pub fn into_statement(self) -> Statement {
         self.statement
+    }
+
+    /// The record's digest, its writer and its statement, by value.
+    pub(crate) fn into_attested(self) -> (Sha256Digest, Writer, Statement) {
+        (self.record.digest(), self.writer, self.statement)
     }
 
     /// The key that signed.
@@ -526,6 +549,7 @@ impl SignerError {
 pub struct NodeSigner {
     signer: Arc<dyn Signer>,
     certified: CertifiedKey,
+    writer: Writer,
     chain: Arc<NodeChain>,
 }
 
@@ -558,9 +582,11 @@ impl NodeSigner {
         if *certified.public_key() != signer.public_key() {
             return Err(SignerError::KeyMismatch);
         }
+        let writer = Writer::of_certified(&certified);
         Ok(Self {
             signer,
             certified,
+            writer,
             chain: Arc::new(chain),
         })
     }
@@ -569,6 +595,15 @@ impl NodeSigner {
     #[must_use]
     pub fn subject(&self) -> &SpiffeId {
         self.certified.subject()
+    }
+
+    /// The instance of the workload a replica takes the records this signs
+    /// to be from: see [`Writer`]. Two signers of one node are the same
+    /// writer when their certificates name the same pod, and are not when
+    /// they name none.
+    #[must_use]
+    pub fn writer(&self) -> &Writer {
+        &self.writer
     }
 
     /// The custody of the key's chain of trust.

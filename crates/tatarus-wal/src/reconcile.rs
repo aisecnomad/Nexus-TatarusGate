@@ -34,7 +34,7 @@
 //! intent with no outcome is *unknown*, and a committed action is reported as
 //! committed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
@@ -58,6 +58,14 @@ pub const RECEIPT_GRACE: Duration = Duration::from_secs(30);
 /// signed is one that may write this kind of statement.
 ///
 /// There is no public constructor. Use [`VerifiedRecords::from_verified`].
+///
+/// What the value proves is what its caller's configuration proved: the
+/// signature was checked against the trust roots the caller pinned, at the
+/// time the caller chose, and the grant against the [`WalAccess`] the
+/// caller passed. The type stops code from using a statement nobody
+/// checked. It does not stop a caller that builds roots or grants of its
+/// own, so build both once, from the deployment's configuration, and pass
+/// the same grants the replicas hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attested<T> {
     digest: Sha256Digest,
@@ -134,9 +142,8 @@ impl VerifiedRecords {
                 ));
                 continue;
             }
-            let digest = record.digest();
-            let writer = record.writer().clone();
-            match record.into_statement() {
+            let (digest, writer, statement) = record.into_attested();
+            match statement {
                 Statement::Intent(statement) => sorted.intents.push(Attested {
                     digest,
                     writer,
@@ -382,7 +389,9 @@ impl FindingKind {
             Self::CommittedWithoutReceipt => {
                 "The action committed and the ledger holds no receipt for it yet."
             }
-            Self::UnverifiedRecord => "A record did not verify and was not used.",
+            Self::UnverifiedRecord => {
+                "A record did not verify, or its signer may not write its kind, and it was not used."
+            }
         }
     }
 
@@ -531,26 +540,43 @@ fn subjects_disagree(
 }
 
 /// Who signed each intent and outcome, by the digest of its record.
+///
+/// A digest names an envelope, and the chain that certifies the signing key
+/// is not part of the envelope. One envelope read with two chains, which
+/// certify its key for two pods, therefore has two writers. Both are kept,
+/// so that what a reader concludes does not depend on which it met last.
+type Writers<'a> = BTreeMap<Sha256Digest, BTreeSet<&'a Writer>>;
+
 fn writers_of<'a>(
     intents: &'a [Attested<DispatchIntent>],
     outcomes: &'a [Attested<DispatchOutcome>],
-) -> BTreeMap<Sha256Digest, &'a Writer> {
+) -> Writers<'a> {
     let intents = intents.iter().map(|record| (record.digest, &record.writer));
     let outcomes = outcomes
         .iter()
         .map(|record| (record.digest, &record.writer));
-    intents.chain(outcomes).collect()
+    let mut writers = Writers::new();
+    for (digest, writer) in intents.chain(outcomes) {
+        writers.entry(digest).or_default().insert(writer);
+    }
+    writers
 }
 
-/// The instances that signed the intents of one operation.
-fn intent_writers<'a>(
-    intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
-    writers: &BTreeMap<Sha256Digest, &'a Writer>,
-) -> BTreeSet<&'a Writer> {
-    intents
-        .keys()
-        .filter_map(|digest| writers.get(digest).copied())
-        .collect()
+/// Whether the instance that signed `intent` signed `outcome`: every writer
+/// the outcome was read with is one the intent was read with.
+///
+/// The comparison is of who signed and not of the `node` the statements
+/// name: every pod of one deployment names the same workload, and only the
+/// certificate of the signing key tells them apart.
+fn signed_by_the_writer_of(
+    intent: &Sha256Digest,
+    outcome: &Sha256Digest,
+    writers: &Writers<'_>,
+) -> bool {
+    match (writers.get(intent), writers.get(outcome)) {
+        (Some(of_intent), Some(of_outcome)) => of_outcome.is_subset(of_intent),
+        _ => false,
+    }
 }
 
 /// Whether an outcome was signed by another instance than the ones that
@@ -560,21 +586,17 @@ fn intent_writers<'a>(
 /// a re-send or a status call found. A person's decision is written by a
 /// resolver and is held to that grant instead, before it gets here
 /// ([`VerifiedRecords::from_verified`]).
-///
-/// The comparison is of who signed and not of the `node` the statements
-/// name: every pod of one deployment names the same workload, and only the
-/// certificate of the signing key tells them apart.
 fn from_another_node(
-    intent_writers: &BTreeSet<&Writer>,
+    intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
     digest: &Sha256Digest,
     outcome: &DispatchOutcome,
-    writers: &BTreeMap<Sha256Digest, &Writer>,
+    writers: &Writers<'_>,
 ) -> bool {
     !outcome.is_persons_decision()
-        && !intent_writers.is_empty()
-        && writers
-            .get(digest)
-            .is_none_or(|writer| !intent_writers.contains(writer))
+        && !intents.is_empty()
+        && !intents
+            .keys()
+            .any(|intent| signed_by_the_writer_of(intent, digest, writers))
 }
 
 /// For each operation, the outcomes that say what became of it: those
@@ -590,17 +612,17 @@ fn from_another_node(
 fn standing_outcomes<'a>(
     intents: &Grouped<'_, DispatchIntent>,
     outcomes: &Grouped<'a, DispatchOutcome>,
-    writers: &BTreeMap<Sha256Digest, &Writer>,
+    writers: &Writers<'_>,
 ) -> Grouped<'a, DispatchOutcome> {
+    let no_intents = BTreeMap::new();
     let mut standing = Grouped::new();
     for (operation_id, operation_outcomes) in outcomes {
-        let dispatchers = intents
-            .get(operation_id)
-            .map(|operation_intents| intent_writers(operation_intents, writers))
-            .unwrap_or_default();
+        let operation_intents = intents.get(operation_id).unwrap_or(&no_intents);
         let kept: BTreeMap<Sha256Digest, &DispatchOutcome> = operation_outcomes
             .iter()
-            .filter(|(digest, outcome)| !from_another_node(&dispatchers, digest, outcome, writers))
+            .filter(|(digest, outcome)| {
+                !from_another_node(operation_intents, digest, outcome, writers)
+            })
             .map(|(digest, outcome)| (*digest, *outcome))
             .collect();
         if !kept.is_empty() {
@@ -608,6 +630,47 @@ fn standing_outcomes<'a>(
         }
     }
     standing
+}
+
+/// The intents of one operation that nothing closes.
+///
+/// An outcome closes the intents of the instance that signed it, and a
+/// person's decision closes every intent of the operation. Where two
+/// instances each wrote an intent for one operation, the outcome of one
+/// says nothing about the call the other dispatched: otherwise a second
+/// intent and a `not_sent` would account for a call that was sent.
+fn open_intents<'a>(
+    intents: &BTreeMap<Sha256Digest, &'a DispatchIntent>,
+    standing: Option<&BTreeMap<Sha256Digest, &DispatchOutcome>>,
+    writers: &Writers<'_>,
+) -> BTreeMap<Sha256Digest, &'a DispatchIntent> {
+    let no_outcomes = BTreeMap::new();
+    let standing = standing.unwrap_or(&no_outcomes);
+    if standing
+        .values()
+        .any(|outcome| outcome.is_persons_decision())
+    {
+        return BTreeMap::new();
+    }
+    intents
+        .iter()
+        .filter(|(intent, _)| {
+            !standing
+                .keys()
+                .any(|outcome| signed_by_the_writer_of(intent, outcome, writers))
+        })
+        .map(|(digest, intent)| (*digest, *intent))
+        .collect()
+}
+
+/// The open intents whose calls must have ended [`INTENT_WITHOUT_OUTCOME_AFTER`]
+/// ago: each is held to its own deadline, so that a second intent with a
+/// later one does not put off the report of the first.
+fn overdue(open: &BTreeMap<Sha256Digest, &DispatchIntent>, now: UnixMillis) -> Vec<Sha256Digest> {
+    open.iter()
+        .filter(|(_, intent)| now >= intent.call_deadline.plus(INTENT_WITHOUT_OUTCOME_AFTER))
+        .map(|(digest, _)| *digest)
+        .collect()
 }
 
 /// Whether the outcomes of one operation contradict each other.
@@ -618,12 +681,10 @@ fn standing_outcomes<'a>(
 /// each settle the operation, differently, are a contradiction any replica
 /// holds.
 fn outcomes_conflict(outcomes: &BTreeMap<Sha256Digest, &DispatchOutcome>) -> bool {
-    let repeated_way = outcomes.values().enumerate().any(|(index, outcome)| {
-        outcomes
-            .values()
-            .skip(index.saturating_add(1))
-            .any(|other| other.resolved_by == outcome.resolved_by)
-    });
+    let mut ways = HashSet::new();
+    let repeated_way = outcomes
+        .values()
+        .any(|outcome| !ways.insert(outcome.resolved_by));
     let mut settled = outcomes
         .values()
         .filter(|outcome| outcome.resolved_by.is_some() && outcome.outcome != Outcome::Unknown)
@@ -735,6 +796,12 @@ fn approval_digests_disagree(
     digests.len() > 1 || (intent_omits && bound_elsewhere) || (intent_binds && mint_omits)
 }
 
+/// Whether a token was minted for the operation's own call. A token for a
+/// status call is for another request ([`for_status_call`]) and is not one.
+fn minted_for_the_call(mints: Option<&BTreeMap<Sha256Digest, &MintRecord>>) -> bool {
+    mints.is_some_and(|mints| mints.values().any(|mint| !for_status_call(mint)))
+}
+
 /// Whether an approved intent left the node or received a mint without an `ApprovalUse`.
 fn approved_without_approval_use(
     intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
@@ -748,7 +815,7 @@ fn approved_without_approval_use(
     if approvals.is_some_and(|a| !a.is_empty()) {
         return false;
     }
-    let has_mint = mints.is_some_and(|m| !m.is_empty());
+    let has_mint = minted_for_the_call(mints);
     let left_node = outcomes.is_some_and(|os| {
         os.values()
             .any(|outcome| outcome.outcome != Outcome::NotSent)
@@ -761,27 +828,29 @@ fn approved_without_approval_use(
 /// The findings are returned in a fixed order, by kind and then by operation,
 /// so that two runs over the same records give the same list.
 ///
-/// Rules, with `deadline` the latest call deadline among an operation's
-/// intents:
+/// Rules:
 ///
-/// - **Intent without outcome**: no outcome that stands for the operation,
-///   and `now` is at or after `deadline` plus
+/// - **Intent without outcome**: an intent that no outcome closes, once
+///   `now` is at or after its call deadline plus
 ///   [`INTENT_WITHOUT_OUTCOME_AFTER`]. An outcome stands if an instance
 ///   that signed one of the operation's intents signed it, or if it is a
-///   person's decision. An outcome from anyone else is reported (outcome
-///   node disagreement) and closes nothing.
+///   person's decision. An outcome that stands closes the intents its own
+///   instance signed, and a person's decision closes every intent of the
+///   operation. An outcome from anyone else is reported (outcome node
+///   disagreement) and closes nothing.
 /// - **Outcome without intent**: an outcome for an operation with no intent.
 /// - **Mint without intent**: a mint record that names an operation with no
 ///   intent. A mint with no operation ID is not for a dispatch and is not
 ///   joined.
 /// - **High-impact without mint**: an operation with a high-impact intent, no
-///   mint record, and an outcome other than `not_sent`. An operation with no
-///   outcome yet is not reported here.
-/// - **Approval use without outcome**: an approval use for an operation with
-///   no outcome that stands, once `now` is at or after the operation's
-///   deadline plus
-///   [`INTENT_WITHOUT_OUTCOME_AFTER`], or, for an operation with no intent,
-///   the approval's own time plus the same interval.
+///   mint record for its call, and an outcome other than `not_sent`. A mint
+///   for a status call ([`MintKind::StatusLookup`]) is not for the call. An
+///   operation with no outcome yet is not reported here.
+/// - **Approval use without outcome**: an approval use for an operation one
+///   of whose intents is reported as an intent without outcome, or, for an
+///   operation with no intent, with no outcome that stands once `now` is at
+///   or after the approval's own time plus
+///   [`INTENT_WITHOUT_OUTCOME_AFTER`].
 /// - **Conflicting intents**: more than one intent, by digest, for one
 ///   operation.
 /// - **Conflicting outcomes**: more than one statement, by digest, of how
@@ -800,8 +869,9 @@ fn approved_without_approval_use(
 ///   approval was used where the intent records none, or a mint omits an
 ///   approval digest required by the intent. A mint for a status call
 ///   carries no approval and may omit it.
-/// - **Approved without approval use**: an approved intent executed or
-///   minted without any corresponding `ApprovalUse` record.
+/// - **Approved without approval use**: an approved intent executed, or
+///   minted for other than a status call, without any corresponding
+///   `ApprovalUse` record.
 /// - **Subject disagreement**: an intent and a mint for one operation name
 ///   different originating subjects.
 /// - **Outcome node disagreement**: an outcome that is not a person's
@@ -890,11 +960,10 @@ pub fn reconcile(
                     .collect(),
             );
         }
-        let dispatchers = intent_writers(operation_intents, &writers);
         let from_another_node = operation_outcomes.is_some_and(|operation_outcomes| {
-            operation_outcomes
-                .iter()
-                .any(|(digest, outcome)| from_another_node(&dispatchers, digest, outcome, &writers))
+            operation_outcomes.iter().any(|(digest, outcome)| {
+                from_another_node(operation_intents, digest, outcome, &writers)
+            })
         });
         if from_another_node {
             push(
@@ -927,23 +996,19 @@ pub fn reconcile(
                     .collect(),
             );
         }
-        let due = operation_intents
-            .values()
-            .map(|intent| intent.call_deadline)
-            .max()
-            .map(|deadline| deadline.plus(INTENT_WITHOUT_OUTCOME_AFTER));
-        let overdue = due.is_some_and(|due| now >= due);
-        if !standing.contains_key(operation_id) && overdue {
+        let open = open_intents(operation_intents, standing.get(operation_id), &writers);
+        let unanswered = overdue(&open, now);
+        if !unanswered.is_empty() {
             push(
                 FindingKind::IntentWithoutOutcome,
                 Some(operation_id),
-                digests(operation_intents).collect(),
+                unanswered,
             );
         }
         let high_impact = operation_intents.values().any(|intent| intent.high_impact);
         if let Some(operation_outcomes) = operation_outcomes
             && high_impact
-            && operation_mints.is_none()
+            && !minted_for_the_call(operation_mints)
             && operation_outcomes
                 .values()
                 .any(|outcome| outcome.outcome != Outcome::NotSent)
@@ -1011,22 +1076,25 @@ pub fn reconcile(
     }
 
     for (operation_id, operation_approvals) in &approvals {
-        if standing.contains_key(operation_id) {
-            continue;
-        }
-        let reference = match intents.get(operation_id) {
-            Some(operation_intents) => operation_intents
-                .values()
-                .map(|intent| intent.call_deadline)
-                .max(),
-            None => operation_approvals
-                .values()
-                .map(|approval| approval.time)
-                .max(),
+        let operation_standing = standing.get(operation_id);
+        // The approval was used for a call. With intents on record, it is
+        // accounted for when each of them is closed; with none, when any
+        // outcome stands.
+        let unaccounted = match intents.get(operation_id) {
+            Some(operation_intents) => {
+                let open = open_intents(operation_intents, operation_standing, &writers);
+                !overdue(&open, now).is_empty()
+            }
+            None => {
+                let used = operation_approvals
+                    .values()
+                    .map(|approval| approval.time)
+                    .max();
+                operation_standing.is_none()
+                    && used.is_some_and(|used| now >= used.plus(INTENT_WITHOUT_OUTCOME_AFTER))
+            }
         };
-        let overdue =
-            reference.is_some_and(|reference| now >= reference.plus(INTENT_WITHOUT_OUTCOME_AFTER));
-        if overdue {
+        if unaccounted {
             push(
                 FindingKind::ApprovalUseWithoutOutcome,
                 Some(operation_id),

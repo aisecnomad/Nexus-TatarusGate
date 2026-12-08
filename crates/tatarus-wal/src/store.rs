@@ -21,7 +21,7 @@
 //! store is opened. They are a convenience for reading: a lookup that
 //! misses means "not on this replica", and the log is the truth.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -65,6 +65,12 @@ pub enum StoreError {
     /// it later.
     #[error("the record carries no certificate chain")]
     NoChain,
+    /// The chain the record carries names another writer than the key the
+    /// record was verified under. The chain is what goes to disk, and it is
+    /// all a restart has to say who wrote the record, so it must name the
+    /// writer the signature proved.
+    #[error("the record's chain names another writer than the key it was verified under")]
+    ChainOfAnotherWriter,
     /// The record and its chain are larger than an entry may be.
     #[error("the record and its chain are larger than an entry may be")]
     TooLarge,
@@ -110,7 +116,7 @@ impl StoreError {
         match self {
             Self::Log(LogError::Busy) => Reason::Overloaded,
             Self::Log(LogError::RecordTooLarge { .. }) | Self::TooLarge => Reason::TooLarge,
-            Self::NoChain => Reason::MalformedRequest,
+            Self::NoChain | Self::ChainOfAnotherWriter => Reason::MalformedRequest,
             // The list of reasons has none for a contradiction. A rule of the
             // log forbids the statement, which is what `PolicyDenied` says.
             Self::Conflict { .. } | Self::OtherWriter { .. } => Reason::PolicyDenied,
@@ -145,8 +151,10 @@ pub struct StoreOpenReport {
     pub repeated_entries: u64,
     /// How many entries contradicted an earlier entry: a different statement
     /// for the same subject, or an intent or an outcome of an operation that
-    /// another instance than the one that dispatched it wrote. A store never
-    /// writes one. Both are kept and both are indexed, so that
+    /// another instance than the one that dispatched it wrote. A store
+    /// writes neither. The count is nonzero for a log that something else
+    /// wrote to, and for one written before the store held an operation to
+    /// one instance. Both entries are kept and both are indexed, so that
     /// reconciliation reports the contradiction.
     pub conflicting_entries: u64,
 }
@@ -184,13 +192,17 @@ impl Page {
 /// The first statement the store took for a subject, and who signed it.
 struct Claim {
     digest: Sha256Digest,
-    writer: Writer,
+    writer: Arc<Writer>,
 }
 
 #[derive(Default)]
 struct Index {
     slots: HashMap<Sha256Digest, Arc<OnceCell<u64>>>,
     claims: HashMap<StatementKey, Claim>,
+    /// Every writer a claim names, once. The index is never pruned and a
+    /// replica has few writers and many statements, so a claim shares its
+    /// writer and does not hold a copy.
+    writers: HashSet<Arc<Writer>>,
     by_operation: HashMap<OperationId, Vec<u64>>,
     by_jti: HashMap<Jti, Vec<u64>>,
 }
@@ -240,8 +252,18 @@ impl Index {
             dispatch_keys(operation_id)
                 .iter()
                 .filter_map(|key| self.claims.get(key))
-                .any(|held| held.writer != *writer)
+                .any(|held| *held.writer != *writer)
         })
+    }
+
+    /// The one shared value of `writer`.
+    fn shared(&mut self, writer: &Writer) -> Arc<Writer> {
+        if let Some(held) = self.writers.get(writer) {
+            return Arc::clone(held);
+        }
+        let held = Arc::new(writer.clone());
+        self.writers.insert(Arc::clone(&held));
+        held
     }
 
     fn note(&mut self, position: u64, statement: &Statement) {
@@ -370,6 +392,7 @@ impl WalStore {
                         if contradicts {
                             conflicting = conflicting.saturating_add(1);
                         }
+                        let writer = index.shared(&writer);
                         index.claims.entry(key).or_insert(Claim { digest, writer });
                     } else {
                         repeated = repeated.saturating_add(1);
@@ -408,8 +431,9 @@ impl WalStore {
     /// retry would append it a second time.
     ///
     /// # Errors
-    /// Returns [`StoreError`] when the record has no chain, is too large, or
-    /// the log fails. After a failure of the disk the store refuses new
+    /// Returns [`StoreError`] when the record has no chain or the chain of
+    /// another writer, contradicts a statement the store holds, is too
+    /// large, or the log fails. After a failure of the disk the store refuses new
     /// records until it is reopened; records it already holds are still
     /// acknowledged as duplicates, because they are durable.
     pub async fn append(&self, record: &VerifiedRecord) -> Result<Appended, StoreError> {
@@ -423,6 +447,15 @@ impl WalStore {
     }
 
     async fn write_once(&self, record: &VerifiedRecord) -> Result<Appended, StoreError> {
+        // The chain goes to disk beside the record, and on a restart it is
+        // read back, and not judged again, to say who wrote the record. So
+        // it must name the writer the record was verified for: a record can
+        // be verified under one key while it carries the chain of another
+        // ([`WalRecord::verify`]).
+        let chain = record.record().chain().ok_or(StoreError::NoChain)?;
+        if record.record().stored_writer().as_ref() != Some(record.writer()) {
+            return Err(StoreError::ChainOfAnotherWriter);
+        }
         let digest = record.digest();
         let key = record.statement().key();
         let cell = {
@@ -449,13 +482,8 @@ impl WalStore {
                             kind: record.statement().kind(),
                         });
                     }
-                    index.claims.insert(
-                        key.clone(),
-                        Claim {
-                            digest,
-                            writer: record.writer().clone(),
-                        },
-                    );
+                    let writer = index.shared(record.writer());
+                    index.claims.insert(key.clone(), Claim { digest, writer });
                 }
             }
             index.slots.entry(digest).or_default().clone()
@@ -463,7 +491,6 @@ impl WalStore {
         let wrote = AtomicBool::new(false);
         let outcome = cell
             .get_or_try_init(|| async {
-                let chain = record.record().chain().ok_or(StoreError::NoChain)?;
                 let bytes = encode_entry(record.record().envelope(), chain)?;
                 let position = self.log.append(bytes).await?;
                 lock(&self.index).note(position, record.statement());

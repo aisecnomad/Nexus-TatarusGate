@@ -425,7 +425,16 @@ impl QuorumTally {
 /// The fields are private and there is no constructor: a value of this type
 /// exists only because [`WalClient::append`] counted a quorum of
 /// acknowledgements for the record inside the deadline. Code that asks for a
-/// `Durable` before it acts cannot be handed one that was written by hand:
+/// `Durable` before it acts cannot be handed one that was written by hand.
+///
+/// What the value proves is what the client's [`Transport`] proved. A client
+/// is built over any transport its caller gives it, and an acknowledgement
+/// is as good as that transport: [`MtlsTransport`] returns one only from a
+/// replica that proved its identity. So the type stops code from acting
+/// without having asked, and does not stop a caller that builds its own
+/// transport. Build the client once, from the deployment's configuration.
+///
+/// The literal does not compile:
 ///
 /// ```compile_fail
 /// use tatarus_core::Sha256Digest;
