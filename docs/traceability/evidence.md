@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 343 of 3,889 requirements have an entry (304 of 2,757 security-critical): 4 full and 339 partial, over 571 named tests.
+Branch `main`. 344 of 3,889 requirements have an entry (305 of 2,757 security-critical): 4 full and 340 partial, over 579 named tests.
 
 ## By section
 
@@ -20,7 +20,7 @@ Branch `main`. 343 of 3,889 requirements have an entry (304 of 2,757 security-cr
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
 | Enforcement modes | MODE | 182 | 0 | 27 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
-| Identity and trust | IDN | 152 | 0 | 20 |
+| Identity and trust | IDN | 152 | 0 | 21 |
 | Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
@@ -1034,6 +1034,18 @@ Tests:
 - `tatarus-edge-auth::suite::register::idn_101_the_token_must_name_this_resource`
 - `tatarus-edge-auth::suite::access::the_audience_is_this_resource_alone`
 
+### IDN-128: Credential injection runs with redirects disabled
+
+Partial; security-critical; components at level library.
+
+**Shows.** A request into which the egress gateway injected a brokered credential follows no redirect, not even one back to its own pinned origin: `validate_redirect_target` refuses it as `RedirectAfterCredentialInjection` once the origin checks pass, and a cross-origin target is still refused as `CrossOriginRedirectForbidden`. The approval records the injection itself, so `validate_redirect_target_with_ips` refuses a redirect of a credentialed approval even when the transport reports no credential; the flag can only add the refusal. An approval with no credential may still be redirected to its own origin, and is refused when the transport reports a credential.
+
+**Does not show.** A transport that follows redirects. The gateway decides whether a redirect hop may be dialled; the HTTP client that would issue the second request, and the 302 fixture the requirement names, are not built here.
+
+Tests:
+- `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+- `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
+
 ### IDN-139: The receipt records how long the provider will honour a brokered credential
 
 Partial; not security-critical; components at level library.
@@ -1738,12 +1750,14 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** EgressGateway refuses model and agent routes targeting any server not registered as agentic.
+**Shows.** EgressGateway refuses a server not registered as agentic on a route registered as a model or an agent, whatever kind the request declares; the declared kind can add the check to a tool route but never lift it. A server registered as agentic is allowed on every route, and is refused again once the registration is withdrawn. Registering an origin again cannot change its recorded kind without `remove_route`, and `register_route` returns that refusal to its caller instead of dropping it.
 
-**Does not show.** Live Registry sync and HTTP proxy wiring on a deployed cluster.
+**Does not show.** Live Registry sync and HTTP proxy wiring on a deployed cluster. The route kind and the agentic registration are inputs to the gateway; nothing here reads them from a Registry entry.
 
 Tests:
 - `tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration`
+- `tatarus-egress::egress_security::a_model_or_agent_route_refuses_a_non_agentic_caller_whatever_kind_the_request_declares`
+- `tatarus-egress::egress_security::registering_a_route_again_cannot_change_its_registered_kind`
 
 ### DEL-084: Two reviewers sign stateIsolation with the entry's grants
 
@@ -2812,12 +2826,16 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin redirects are refused.
+**Shows.** Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin redirects are refused. An allowed request to an external route carries, as `vetted_ips`, exactly the addresses the SSRF check passed, in order; `check_dial` refuses any other address (including another lookup of the pinned host and the IPv4-mapped form of a vetted address) and a vetted address on another port, and the `host` header stays the pinned host. An empty or partly non-global set is never approved on an external route. An internal route takes private addresses, but an empty set, or one holding a loopback, unspecified, link-local, multicast or cloud-metadata address (169.254.169.254, ::1, fe80::/10, fd00:ec2::254, 100.100.100.200, 224.0.0.0/3, ff00::/8, and their IPv4-mapped, IPv4-compatible and NAT64 forms, and the NAT64 local-use prefix), is refused there too, on the first hop and on a redirect. A same-origin redirect whose host is resolved again is a new hop: the workload and tree kills, the untrusted-tier pool rule and the agentic registration are checked again as they stand then, its addresses are checked the same way, and it gets its own `DialPermit`. The redirect takes the first hop's approval, not a request, and is checked for the workload, tree, traffic kind and origin that approval was given for: an approval whose workload or tree was killed after the first hop, or whose caller declared a model call and lost its agentic registration, gets no permit.
 
-**Does not show.** Live reverse proxy TLS transport and Registry origin sync.
+**Does not show.** Live reverse proxy TLS transport and Registry origin sync. The crate has no resolver and no transport, so that a transport dials only `vetted_ips`, calls `check_dial` before connecting and sends the pinned host as SNI is a documented duty on `ApprovedEgressRequest`, not shown.
 
 Tests:
 - `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+- `tatarus-egress::egress_security::an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial`
+- `tatarus-egress::egress_security::an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopback_or_link_local`
+- `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
+- `tatarus-egress::egress_security::a_redirect_is_admitted_for_the_identity_its_approval_was_given_for`
 
 ### SUP-108: The Registry stores the scheme's name beside every digest
 
@@ -3474,12 +3492,13 @@ Tests:
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** An egress point in EgressPool::UntrustedTier refuses requests targeting DestinationClass::InternalBackend.
+**Shows.** An egress gateway built for EgressPool::UntrustedTier (trust tier 3) refuses every request to a DestinationClass::InternalBackend route, whatever its kind and under break-glass. The pool is fixed when the gateway is built and a request carries none. The same gateway reaches an external route, and a gateway built for tier 2 reaches the internal backend.
 
 **Does not show.** Kubernetes NetworkPolicy enforcement between trust-tier pods.
 
 Tests:
 - `tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration`
+- `tatarus-egress::egress_security::an_untrusted_tier_gateway_refuses_every_request_to_an_internal_backend`
 
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
@@ -4304,12 +4323,13 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification rejects missing, tampered, expired, untrusted-key, and replayed signatures.
+**Shows.** Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification rejects missing, tampered, expired, untrusted-key, and replayed signatures. Registering a partner origin again with another `partner_id` is refused with `PartnerIdChange` and the route keeps signing as the registered partner; an exact duplicate is accepted, and only `remove_route` lets the origin sign as another partner.
 
 **Does not show.** Live multi-cluster HTTP transport between two partner deployments.
 
 Tests:
 - `tatarus-egress::egress_security::partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper_rejection`
+- `tatarus-egress::egress_security::register_route_returns_the_refusal_to_change_an_existing_partner_routes_partner_id`
 - `tatarus-egress::property_invariants::any_body_mutation_breaks_partner_message_verification`
 
 ### RMP-056: Phase 2 delivers the differential replay across data planes
