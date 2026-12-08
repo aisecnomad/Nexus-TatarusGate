@@ -16,7 +16,10 @@
 //!    marking late checkpoints (`OBS-085`), raising lag alerts past 30 seconds (`OBS-086`), and
 //!    countersigning verified checkpoints with [`tatarus_crypto::RootKeyClass::LedgerCheckpoint`]
 //!    inside the Key Manager (`OBS-075`) while queueing pending checkpoints cleanly if the Key
-//!    Manager is temporarily unavailable.
+//!    Manager is temporarily unavailable. The countersignature is a statement of the ledger's own
+//!    ([`LedgerCountersignaturePayload`]) that binds the node's checkpoint and signature together
+//!    with the arrival time, the late-arrival mark and the signing instant, so the stored record
+//!    and the exported evidence pack carry tamper-evident arrival evidence.
 //! 4. **Records unflushed stream disconnects as explicit chain gaps** (`OBS-065`), lists every gap
 //!    in exported evidence packs (`OBS-066`), and closes gaps from recovered spool receipts **only**
 //!    when they verify against both the node's hash chain and its signed Merkle checkpoints
@@ -25,6 +28,12 @@
 //!    dispatch intents** ([`reconcile_bridge`], `OBS-051`, `OBS-076..081`), delegating operation
 //!    joins to [`tatarus_wal::reconcile()`] and raising structured alerts for unexplained tokens,
 //!    unreceipted requests, unclosed intents, and unverified records.
+//! 6. **Bounds what one replica may hold** ([`ReplicaLimits`], `CCA-050`): receipts and
+//!    checkpoints are counted per replica, a checkpoint may run only so far ahead of the receipts
+//!    the ledger has stored and only so many may wait for them, and an operator can set aside
+//!    ([`AuditLedger::quarantine_checkpoints`]) named checkpoints whose receipts never verified,
+//!    under a ledger-signed statement that records who ordered it and when, keeping them as
+//!    evidence in the [`EvidencePack`] while the chain goes on.
 //!
 //! # Security Invariants
 //!
@@ -40,9 +49,13 @@ pub mod merkle;
 pub mod reconcile_bridge;
 
 pub use chain::{
-    AuditLedger, ChainGap, CheckpointPayload, CheckpointStatus, CountersignedCheckpoint,
-    EvidencePack, GapStatus, LagAlert, LedgerError, NodeInstanceId, NodeStreamState, ReceiptBody,
-    ReceiptDecision, ReceiptEnvelopePayload, SignedCheckpoint, SignedReceipt,
+    AuditLedger, CHECKPOINT_SCHEMA, ChainGap, CheckpointPayload, CheckpointStatus,
+    CountersignedCheckpoint, EvidencePack, GapStatus, LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE,
+    LEDGER_COUNTERSIGNATURE_SCHEMA, LEDGER_QUARANTINE_PAYLOAD_TYPE, LEDGER_QUARANTINE_SCHEMA,
+    LagAlert, LedgerCountersignaturePayload, LedgerError, LedgerQuarantinePayload,
+    MAX_RECEIPT_CLOCK_SKEW, NodeInstanceId, NodeStreamState, QuarantineRefusal,
+    QuarantinedCheckpoint, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload, ReplicaLimits,
+    SignedCheckpoint, SignedReceipt,
 };
 pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,
