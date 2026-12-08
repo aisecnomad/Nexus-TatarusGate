@@ -9,6 +9,7 @@ use tatarus_core::{
     ActionClass, ActionClasses, Effect, OperationId, Outcome, Reason, Refusal, ResourceUri,
     RouteId, Sha256Digest, SpiffeId, Stage, Subject, TicketId, TraceId, Txn,
 };
+use tatarus_envoy::config::{ExtProcHeaderMode, ProcessingMode};
 use tatarus_envoy::{
     ConfigViolation, EnvoyRuntimeConfig, EnvoyVersion, ExchangeBinding, ExchangedCredential,
     ExtAuthzConfig, ExtProcBodyMode, ExtProcConfig, ExtProcRequestOutcome, ExtProcResponseOutcome,
@@ -166,7 +167,7 @@ impl TokenExchangePort for CountingExchange {
 
 fn valid_stream_settings() -> StreamSettings {
     StreamSettings {
-        body_mode: ExtProcBodyMode::Buffered,
+        processing_mode: ProcessingMode::buffered(),
         observability_mode: false,
         allow_mode_override: false,
         failure_mode_allow: false,
@@ -575,7 +576,7 @@ fn differential_conformance_matrix_matches_native_pep_across_all_scenarios() {
 fn misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service() {
     let call = sample_call(Some("tok"), true, true);
     let mut bad_stream = valid_stream_settings();
-    bad_stream.body_mode = ExtProcBodyMode::Streamed;
+    bad_stream.processing_mode.request_body_mode = ExtProcBodyMode::Streamed;
     bad_stream.allow_mode_override = true;
     bad_stream.inbound_authorization_stripped = false;
 
@@ -605,6 +606,54 @@ fn misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_ser
         | ExtProcRequestOutcome::Deny { .. }
         | ExtProcRequestOutcome::TokenExchangeFailed { .. } => {
             panic!("expected MisconfiguredStream, got {outcome:?}")
+        }
+    }
+}
+
+/// CC-SWARM-004: a stream on which Envoy would never hand the tool server's
+/// response to `ext_proc` (so Gate 8 cannot run) is refused before the Engine
+/// or the Token Service is consulted (`MODE-076`, `MODE-084`).
+#[test]
+fn stream_that_skips_the_response_is_refused_before_any_credential_is_minted() {
+    let call = sample_call(Some("tok"), true, true);
+    let binding = sample_binding();
+    let skips: [fn(&mut ProcessingMode); 4] = [
+        |m| m.response_header_mode = ExtProcHeaderMode::Skip,
+        |m| m.response_body_mode = ExtProcBodyMode::None,
+        |m| m.response_body_mode = ExtProcBodyMode::Streamed,
+        |m| m.response_trailer_mode = ExtProcHeaderMode::Skip,
+    ];
+    for skip in skips {
+        let mut stream = valid_stream_settings();
+        skip(&mut stream.processing_mode);
+        let mut ports = base_ports(true);
+        let mut exchange = CountingExchange::ok("must-never-be-minted");
+        let outcome = run_envoy_request_path(&call, &stream, &binding, &mut ports, &mut exchange);
+        assert_eq!(exchange.calls, 0);
+        match outcome {
+            ExtProcRequestOutcome::MisconfiguredStream {
+                violations,
+                response,
+                orphan,
+            } => {
+                assert_eq!(
+                    violations,
+                    vec![ConfigViolation::ResponseNotProcessed {
+                        header_mode: stream.processing_mode.response_header_mode,
+                        body_mode: stream.processing_mode.response_body_mode,
+                        trailer_mode: stream.processing_mode.response_trailer_mode,
+                    }]
+                );
+                assert_eq!(response.http_status, 403);
+                assert_eq!(response.refusal.reason, Reason::PolicyError);
+                assert_eq!(orphan.budget(), Budget::Release(Reservation(7)));
+            }
+            ExtProcRequestOutcome::Forward(_)
+            | ExtProcRequestOutcome::Pause { .. }
+            | ExtProcRequestOutcome::Deny { .. }
+            | ExtProcRequestOutcome::TokenExchangeFailed { .. } => {
+                panic!("expected MisconfiguredStream for {stream:?}, got {outcome:?}")
+            }
         }
     }
 }
@@ -786,11 +835,12 @@ fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() 
         },
         ext_authz: ExtAuthzConfig {
             failure_mode_allow: false,
+            status_on_error: Some(503),
             disabled_route_overrides: Vec::new(),
         },
         ext_proc: ExtProcConfig {
             failure_mode_allow: false,
-            body_mode: ExtProcBodyMode::Buffered,
+            processing_mode: ProcessingMode::buffered(),
             observability_mode: false,
             allow_mode_override: false,
             message_timeout: Some(Duration::from_millis(250)),
@@ -798,6 +848,7 @@ fn gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec() 
             route_uses_hold_mode: false,
             envoy_strips_inbound_authorization: true,
             disabled_route_overrides: Vec::new(),
+            route_overrides: Vec::new(),
         },
     };
     let errs = audit_envoy_config(&cfg).unwrap_err();
