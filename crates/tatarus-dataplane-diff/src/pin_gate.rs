@@ -1,15 +1,21 @@
 //! Gateway pin-drift mediation for `tools/list` and `tools/call` (`RMP-063`).
 //!
-//! Combines [`tatarus_registry::Registry::check_tools_list`] (`rfc8785-jcs-v2` pin check over the
-//! seven covered tool-definition members) with [`tatarus_mcp::filter_tools_list`] and
-//! pre-dispatch `tools/call` verification so that any server-side change to a pinned tool's
-//! definition is caught, hidden from `tools/list`, and refused on `tools/call`.
+//! Combines [`tatarus_registry::Registry::check_tools_list_at`] (`rfc8785-jcs-v2` pin check over
+//! the seven covered tool-definition members, and the review quarantine) with
+//! [`tatarus_mcp::filter_tools_list`] and pre-dispatch `tools/call` verification so that any
+//! server-side change to a pinned tool's definition is caught, hidden from `tools/list`, and
+//! refused on `tools/call`.
+//!
+//! Both gates take the time of the question. A backend whose review has lapsed is quarantined
+//! (`MED-026`, `MED-027`): its tools are hidden and denied even when every definition it serves
+//! still matches its pin, because the pin says what the reviewers approved and the review says
+//! whether that approval still stands.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::Value;
-use tatarus_core::{BackendName, Reason, Refusal, Stage, ToolName, TraceId};
+use tatarus_core::{BackendName, Reason, Refusal, Stage, ToolName, TraceId, UnixMillis};
 use tatarus_mcp::{Era, FilteredToolsList, HeaderBindings, ToolsListError, filter_tools_list};
 use tatarus_registry::{Registry, ToolEntry, ToolVerdict};
 
@@ -25,6 +31,9 @@ pub enum DriftKind {
     MalformedOrDuplicate,
     /// Registered tool was omitted from the server's `tools/list` response.
     MissingRegisteredTool,
+    /// The backend's review schedule has quarantined it (`MED-026`, `MED-027`), so this tool
+    /// is hidden and denied whatever its definition says.
+    BackendQuarantined,
 }
 
 /// Structured finding recorded whenever an MCP server's `tools/list` diverges from [`Registry`].
@@ -77,6 +86,10 @@ pub enum PinGateError {
 /// recorded in [`MediatedToolsList::findings`], and is excluded from the [`FilteredToolsList`]
 /// served to the caller.
 ///
+/// A backend that the review schedule has quarantined at `now` (`MED-026`, `MED-027`) serves
+/// nothing: every tool it offered is recorded as [`DriftKind::BackendQuarantined`] and the
+/// filtered list is empty, however well the definitions match their pins.
+///
 /// # Errors
 /// Returns [`PinGateError::InvalidToolsList`] if `served_result` is not an object with a `tools` array.
 pub fn mediate_tools_list(
@@ -85,6 +98,7 @@ pub fn mediate_tools_list(
     served_result: &Value,
     caller_allowed: Option<&BTreeSet<ToolName>>,
     era: Era,
+    now: UnixMillis,
 ) -> Result<MediatedToolsList, PinGateError> {
     let Value::Object(obj) = served_result else {
         return Err(PinGateError::InvalidToolsList(ToolsListError::NotAToolList));
@@ -93,12 +107,22 @@ pub fn mediate_tools_list(
         return Err(PinGateError::InvalidToolsList(ToolsListError::NotAToolList));
     };
 
-    let list_verdict = registry.check_tools_list(backend, raw_tools);
+    let list_verdict = registry.check_tools_list_at(backend, raw_tools, now);
+    let quarantined = list_verdict.quarantined();
     let mut approved_visible = BTreeSet::new();
     let mut findings = Vec::new();
 
     for entry in list_verdict.served() {
         match entry.verdict {
+            ToolVerdict::Visible if quarantined => {
+                // Not reachable while `check_tools_list_at` hides every tool of a quarantined
+                // backend. If that ever changed, the gate still serves nothing.
+                findings.push(DriftFinding {
+                    backend: backend.clone(),
+                    tool: entry.name.clone(),
+                    kind: DriftKind::BackendQuarantined,
+                });
+            }
             ToolVerdict::Visible => {
                 if let Some(name) = &entry.name {
                     let invalid_modern_header_binding = era == Era::Modern
@@ -136,7 +160,11 @@ pub fn mediate_tools_list(
                 findings.push(DriftFinding {
                     backend: backend.clone(),
                     tool: entry.name.clone(),
-                    kind: DriftKind::UnregisteredAtBackend,
+                    kind: if quarantined {
+                        DriftKind::BackendQuarantined
+                    } else {
+                        DriftKind::UnregisteredAtBackend
+                    },
                 });
             }
             ToolVerdict::HiddenInvalid(_) => {
@@ -170,20 +198,22 @@ pub fn mediate_tools_list(
 ///
 /// Fails closed with [`Reason::ToolUnavailable`] (`Stage::Validate`) whenever:
 /// 1. `(backend, tool)` is not registered in `registry`, OR
-/// 2. `live_served_tools` is empty/missing `tool`, OR
-/// 3. `tool`'s live descriptor on the server differs from its pinned `rfc8785-jcs-v2` form, OR
-/// 4. `tool`'s pinned `inputSchema` carries malformed, duplicate, or unreachable `x-mcp-header`
+/// 2. the review schedule has quarantined `backend` at `now` (`MED-026`, `MED-027`), OR
+/// 3. `live_served_tools` is empty/missing `tool`, OR
+/// 4. `tool`'s live descriptor on the server differs from its pinned `rfc8785-jcs-v2` form, OR
+/// 5. `tool`'s pinned `inputSchema` carries malformed, duplicate, or unreachable `x-mcp-header`
 ///    bindings (`NTG-SWARM-017`).
 ///
 /// # Errors
 /// Returns [`PinGateError::ToolNotApprovedOrDrifted`] when the tool is unregistered, missing,
-/// drifted, or carries invalid `x-mcp-header` schema bindings.
+/// drifted, quarantined with its backend, or carries invalid `x-mcp-header` schema bindings.
 pub fn mediate_tool_call<'a>(
     registry: &'a Registry,
     backend: &BackendName,
     tool: &ToolName,
     live_served_tools: &[Value],
     trace_id: &TraceId,
+    now: UnixMillis,
 ) -> Result<&'a ToolEntry, PinGateError> {
     let deny = || PinGateError::ToolNotApprovedOrDrifted {
         backend: backend.clone(),
@@ -206,7 +236,10 @@ pub fn mediate_tool_call<'a>(
         return Err(deny());
     }
 
-    let verdict = registry.check_tools_list(backend, live_served_tools);
+    let verdict = registry.check_tools_list_at(backend, live_served_tools, now);
+    if verdict.quarantined() {
+        return Err(deny());
+    }
     let is_live_and_unmodified = verdict
         .served()
         .iter()
@@ -337,7 +370,7 @@ mod tests {
             )
             .unwrap();
         let valid_list = Value::Object(valid_obj);
-        let mediated = mediate_tools_list(&reg_ok, &backend, &valid_list, None, Era::Modern)
+        let mediated = mediate_tools_list(&reg_ok, &backend, &valid_list, None, Era::Modern, T0)
             .expect("valid x-mcp-header tool must pass Modern tools/list");
         assert!(mediated.approved_visible_tools.contains(&tool));
         assert!(
@@ -346,7 +379,8 @@ mod tests {
                 &backend,
                 &tool,
                 std::slice::from_ref(&valid_def),
-                &trace_id
+                &trace_id,
+                T0
             )
             .is_ok()
         );
@@ -419,8 +453,10 @@ mod tests {
                 )
                 .unwrap();
             let bad_list = Value::Object(bad_obj);
-            let bad_mediated = mediate_tools_list(&reg_bad, &backend, &bad_list, None, Era::Modern)
-                .expect("Modern mediate_tools_list hides defective tool while keeping page valid");
+            let bad_mediated =
+                mediate_tools_list(&reg_bad, &backend, &bad_list, None, Era::Modern, T0).expect(
+                    "Modern mediate_tools_list hides defective tool while keeping page valid",
+                );
             assert_eq!(bad_mediated.filtered.kept(), 0);
             assert_eq!(bad_mediated.filtered.hidden(), 1);
             assert!(!bad_mediated.approved_visible_tools.contains(&tool));
@@ -435,6 +471,7 @@ mod tests {
                         &tool,
                         std::slice::from_ref(&bad_def),
                         &trace_id,
+                        T0,
                     ),
                     Err(PinGateError::ToolNotApprovedOrDrifted { .. })
                 ),
