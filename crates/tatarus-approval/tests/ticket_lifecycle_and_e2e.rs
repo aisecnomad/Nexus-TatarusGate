@@ -40,7 +40,7 @@ fn verify_for_person(
     rule_id: &tatarus_core::RuleId,
     at: tatarus_core::UnixMillis,
 ) -> tatarus_approval::VerifiedAssertion {
-    let (challenge_id, _) = ticket.issue_challenge(at).unwrap();
+    let (challenge_id, _) = ticket.issue_challenge(rule_id, at).unwrap();
     verify_with_challenge(
         world,
         person_id,
@@ -339,7 +339,7 @@ fn challenge_single_use_and_five_minute_boundary_are_enforced() {
     assert_eq!(ticket.code_mode(), CodeMode::Compare);
 
     // Challenge expired by 1 ms (`5m + 1ms`) is rejected.
-    let (ch_expired, _) = ticket.issue_challenge(T0).unwrap();
+    let (ch_expired, _) = ticket.issue_challenge(&rule_id, T0).unwrap();
     let va_late = verify_with_challenge(
         &world,
         "person:requester",
@@ -362,7 +362,7 @@ fn challenge_single_use_and_five_minute_boundary_are_enforced() {
     );
 
     // Exact 5m boundary succeeds, and fast-decision flag is checked separately below.
-    let (ch_exact, _) = ticket.issue_challenge(T0).unwrap();
+    let (ch_exact, _) = ticket.issue_challenge(&rule_id, T0).unwrap();
     let va_exact = verify_with_challenge(
         &world,
         "person:requester",
@@ -393,9 +393,9 @@ fn challenge_single_use_and_five_minute_boundary_are_enforced() {
     spec2.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
     spec2.effect = Effect::Additive;
     let mut t2 = Ticket::register(spec2, &world.registry, &exclusions).unwrap();
-    let (ch_once, _) = t2.issue_challenge(T0).unwrap();
     let r1 = tatarus_core::RuleId::parse("finance::r1").unwrap();
     let r2 = tatarus_core::RuleId::parse("finance::r2").unwrap();
+    let (ch_once, _) = t2.issue_challenge(&r1, T0).unwrap();
     let va_r1 = verify_with_challenge(
         &world,
         "person:requester",

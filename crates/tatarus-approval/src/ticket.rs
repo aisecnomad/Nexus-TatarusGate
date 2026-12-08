@@ -35,6 +35,10 @@ pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Default wrong entry-code attempts before a ticket is permanently voided (`APR-Q3`).
 pub const MAX_WRONG_CODE_ATTEMPTS: u8 = 3;
 
+/// Default for [`TicketSpec::distinct_person_across_rules`]: one person may satisfy at
+/// most one holding rule of a ticket (`ADR 0012`, "two approvers are two distinct people").
+pub const DEFAULT_DISTINCT_PERSON_ACROSS_RULES: bool = true;
+
 /// Default minimum human reading duration below which a decision is flagged (`3 seconds`, `APR-118`).
 pub const DEFAULT_MIN_READ_DURATION: Duration = Duration::from_secs(3);
 
@@ -353,6 +357,14 @@ pub struct TicketSpec {
     pub max_wrong_code_attempts: u8,
     /// Minimum reading duration before flagging a rubber-stamp decision (`APR-118`).
     pub min_read_duration: Duration,
+    /// Whether one person may satisfy at most one holding rule of this ticket
+    /// (defaults to [`DEFAULT_DISTINCT_PERSON_ACROSS_RULES`], `true`). When `true`, a person
+    /// who already approved one group rule is refused with
+    /// [`ApprovalError::DuplicateApproverAcrossRules`] on any other group rule, so a ticket
+    /// with several group rules needs several distinct humans. `SelfUser` rules are not
+    /// affected: their only eligible approver is the user in `sub`. Set `false` only when
+    /// policy accepts one person covering several group rules.
+    pub distinct_person_across_rules: bool,
 }
 
 impl TicketSpec {
@@ -384,6 +396,8 @@ impl TicketSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IssuedChallenge {
+    /// Holding rule this challenge was issued for; only an assertion for that rule may use it.
+    rule: RuleId,
     issued_at: UnixMillis,
     used: bool,
 }
@@ -403,6 +417,7 @@ pub struct Ticket {
     wrong_code_attempts: u8,
     max_wrong_code_attempts: u8,
     min_read_duration: Duration,
+    distinct_person_across_rules: bool,
     fast_decision_flagged: bool,
     state: TicketState,
 }
@@ -508,6 +523,7 @@ impl Ticket {
             wrong_code_attempts: 0,
             max_wrong_code_attempts: spec.max_wrong_code_attempts,
             min_read_duration: spec.min_read_duration,
+            distinct_person_across_rules: spec.distinct_person_across_rules,
             fast_decision_flagged: false,
             state: TicketState::Pending,
         })
@@ -602,18 +618,28 @@ impl Ticket {
     /// Mints a fresh single-use WebAuthn challenge (`CHALLENGE_TTL = 5 minutes`) when
     /// the signing page loads (`ADR 0012`, `APR-032`, `APR-088`).
     ///
+    /// The challenge is stored with `rule`, the holding rule the signing page is
+    /// collecting an approval for, and [`Ticket::record_assertion`] accepts it only
+    /// for an assertion naming that rule. The rule is not part of the challenge
+    /// preimage, so the signed bytes are unchanged.
+    ///
     /// Returns `(challenge_id, base64url_challenge)`.
     ///
     /// # Errors
     /// Returns [`ApprovalError`] if the ticket is not `Pending`, has expired,
+    /// `rule` does not hold this ticket ([`ApprovalError::UnknownHoldingRule`]),
     /// or the random source fails.
     pub fn issue_challenge(
         &mut self,
+        rule: &RuleId,
         now: UnixMillis,
     ) -> Result<(ChallengeId, String), ApprovalError> {
         self.refresh_expiry(now)?;
         if !matches!(self.state, TicketState::Pending) {
             return Err(ApprovalError::NotPending);
+        }
+        if !self.holds.contains_key(rule) {
+            return Err(ApprovalError::UnknownHoldingRule);
         }
         // Evict expired unused challenges so page reloads cannot exhaust memory.
         self.challenges.retain(|_, ch| {
@@ -630,6 +656,7 @@ impl Ticket {
         self.challenges.insert(
             id,
             IssuedChallenge {
+                rule: rule.clone(),
                 issued_at: now,
                 used: false,
             },
@@ -639,9 +666,11 @@ impl Ticket {
 
     /// Records a cryptographically verified WebAuthn assertion toward one holding rule.
     ///
-    /// Enforces challenge single-use & 5-minute TTL, constant-time `H` equality,
-    /// entry-code verification with brute-force voiding, separation-of-duties
-    /// eligibility, and distinct-person two-approver thresholds.
+    /// Enforces challenge single-use & 5-minute TTL, that the challenge was issued for
+    /// the rule the assertion names, constant-time `H` equality, entry-code
+    /// verification with brute-force voiding, separation-of-duties eligibility, and
+    /// distinct-person two-approver thresholds (across rules too, unless the ticket
+    /// sets [`TicketSpec::distinct_person_across_rules`] to `false`).
     ///
     /// # Errors
     /// Returns [`ApprovalError`] on any violation; voids the ticket on `H` mismatch
@@ -673,6 +702,11 @@ impl Ticket {
                 return Err(ApprovalError::ChallengeInvalid);
             };
             if ch.used || now < ch.issued_at || now.since(ch.issued_at) > CHALLENGE_TTL {
+                return Err(ApprovalError::ChallengeInvalid);
+            }
+            // The challenge was issued for one holding rule; the rule named by the
+            // assertion is caller-supplied, so it must match the stored one.
+            if &ch.rule != verified.rule_id() {
                 return Err(ApprovalError::ChallengeInvalid);
             }
             ch.issued_at
@@ -715,6 +749,19 @@ impl Ticket {
             .is_some_and(|m| m.contains_key(verified.person()))
         {
             return Err(ApprovalError::DuplicateApproverForRule);
+        }
+        // Refused before the challenge is consumed, like the same-rule duplicate above.
+        // Only group holds compete: the sole person eligible for a `SelfUser` hold is the
+        // user in `sub`, whom every group hold excludes, so one user satisfying several
+        // self-approval rules is one consent to one `H`, not a shortage of people.
+        if self.distinct_person_across_rules
+            && matches!(hold.approvers, Approvers::Group { .. })
+            && self
+                .approvals_by_rule
+                .values()
+                .any(|m| m.contains_key(verified.person()))
+        {
+            return Err(ApprovalError::DuplicateApproverAcrossRules);
         }
 
         // Consume the single-use WebAuthn challenge now that a verified, eligible

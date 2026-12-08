@@ -23,7 +23,9 @@ and a short code that defeats a signing page that lies.
   and compare. None takes another's H on trust.
 - **The challenge** is `SHA-256(domain tag ‖ 0x00 ‖ fresh random ‖ H)`. The
   Token Service keeps the random value and refuses a challenge older than
-  five minutes.
+  five minutes. The ticket also stores the holding rule each challenge was
+  issued for, outside the signed bytes, and refuses an assertion that names a
+  different rule.
 - **The assertion** is verified as WebAuthn Level 2 prescribes, with nothing
   optional: type `webauthn.get`, the exact approval origin, no cross-origin
   or framed use, the relying-party ID hash, user presence **and** user
@@ -36,7 +38,14 @@ and a short code that defeats a signing page that lies.
   and whenever a second approver is needed.
 - **Eligibility.** A group approver may not be the requesting user, nor the
   owner of any agent in the actor chain, nor either of those for a linked
-  tree. Two approvers are two distinct people.
+  tree. Two approvers are two distinct people, and that holds across the
+  group rules of one ticket: a person who approved one group rule cannot
+  approve another, unless the ticket is registered with
+  `distinct_person_across_rules` set to false. A user approving several
+  self-approval rules is one consent and is not affected. At redemption the
+  Registry must still bind the credential that signed to the same unrevoked
+  person and key. An approval whose credential was removed, re-enrolled to
+  someone else or re-keyed is withdrawn and the ticket returns to Pending.
 - **Single use.** A ticket moves Pending → Approved → Redeemed, and is
   marked redeemed in the same transaction that mints the token carrying H.
   Nothing leads out of Redeemed, Denied, Expired or Void.

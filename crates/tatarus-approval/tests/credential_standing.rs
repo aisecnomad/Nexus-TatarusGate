@@ -44,7 +44,7 @@ fn approve(
     now: UnixMillis,
 ) -> Result<TicketProgress, ApprovalError> {
     let rule = RuleId::parse(RULE).unwrap();
-    let (challenge_id, _) = ticket.issue_challenge(now).unwrap();
+    let (challenge_id, _) = ticket.issue_challenge(&rule, now).unwrap();
     let entry = world.registry.approver_by_person(&person(who)).unwrap();
     let cred = &entry.credentials[cred_idx];
     let built = build_es256_assertion(&world.rp, key, &challenge_id, ticket.h(), UP_UV, 1);
@@ -221,7 +221,7 @@ fn withdrawn_approval_can_be_replaced_through_a_remaining_credential() {
 
     // Alice signs again with her surviving credential against the successor Registry.
     let rule = RuleId::parse(RULE).unwrap();
-    let (challenge_id, _) = ticket.issue_challenge(at(70)).unwrap();
+    let (challenge_id, _) = ticket.issue_challenge(&rule, at(70)).unwrap();
     let entry = after.approver_by_person(&person("person:alice")).unwrap();
     let cred = &entry.credentials[0];
     let built = build_es256_assertion(

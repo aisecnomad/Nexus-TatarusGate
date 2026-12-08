@@ -439,6 +439,7 @@ impl TestWorld {
             async_ttl: None,
             max_wrong_code_attempts: 3,
             min_read_duration: Duration::from_secs(3),
+            distinct_person_across_rules: true,
         }
     }
 }
