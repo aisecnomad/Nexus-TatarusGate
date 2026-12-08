@@ -101,6 +101,12 @@ pub enum PartitionModeError {
     /// The cluster is not in partition mode, so there is nothing to end.
     #[error("the cluster is not in partition mode")]
     NotInPartitionMode,
+    /// An earlier use of partition mode for this cluster has ended without a
+    /// complete review, and the declaration is dated after the cluster's
+    /// latest use ended, so it does not renew that use (`OPS-121`,
+    /// `CCA-022`).
+    #[error("an earlier use of partition mode for this cluster has not been reviewed")]
+    PriorReviewOutstanding,
 }
 
 /// Partition-mode declaration signed by two distinct authorized operators (`OBS-161`).
@@ -286,14 +292,17 @@ impl PartitionReviewRecord {
 /// it on its own once the cluster has completed a full sync after the mode was
 /// activated ([`crate::ClusterRevocationNode::admit`]).
 ///
-/// A new activation is not held back by an outstanding review. The mode is
-/// renewed during a long partition by a new declaration, and the reconciliation
-/// report a review cites exists only once contact has returned, so such a gate
-/// would block the renewal the specification allows. A review is refused
-/// while the cluster is in partition mode, under this declaration or a renewal,
-/// and outstanding reviews are listed by [`Self::outstanding_reviews`]
-/// (`CCA-022`). That the cited report exists and covers the use is for the
-/// caller to check: this controller holds only its digest.
+/// A declaration dated at or before the end of the cluster's latest use
+/// renews that use: the mode is renewed during a long partition by a new
+/// declaration, and the reconciliation report a review cites exists only once
+/// contact has returned, so a renewal is never held back by a review. A
+/// declaration dated after the latest use ended starts a new use, and is
+/// refused while any earlier use for that cluster has not been reviewed
+/// (`OPS-121`, `CCA-022`). A review is refused while the cluster is in
+/// partition mode, under this declaration or a renewal, and outstanding
+/// reviews are listed by [`Self::outstanding_reviews`] (`CCA-022`). That the
+/// cited report exists and covers the use is for the caller to check: this
+/// controller holds only its digest.
 #[derive(Debug, Default)]
 pub struct PartitionModeController {
     authorized_operators: BTreeMap<PersonId, PublicKey>,
@@ -345,7 +354,9 @@ impl PartitionModeController {
     /// # Errors
     /// Returns [`PartitionModeError`] if metadata/TTL is invalid, any signature
     /// fails verification, or fewer than 2 distinct `PersonId`s with distinct
-    /// keys signed.
+    /// keys signed. Returns [`PartitionModeError::PriorReviewOutstanding`] if
+    /// the declaration is dated after the cluster's latest use of partition
+    /// mode ended and an earlier use for the cluster has not been reviewed.
     pub fn activate_partition_mode(
         &mut self,
         declaration: PartitionDeclaration,
@@ -394,6 +405,9 @@ impl PartitionModeController {
         {
             return Err(PartitionModeError::PartitionAlreadyActive);
         }
+        if self.starts_unreviewed_use(&declaration) {
+            return Err(PartitionModeError::PriorReviewOutstanding);
+        }
 
         let record = PartitionReviewRecord {
             incident_id: declaration.incident_id.clone(),
@@ -414,10 +428,29 @@ impl PartitionModeController {
         Ok(())
     }
 
+    /// Whether `declaration` starts a new use of partition mode for its
+    /// cluster while an earlier use there has not been reviewed (`OPS-121`,
+    /// `CCA-022`).
+    ///
+    /// A declaration dated at or before the end of the cluster's latest use
+    /// renews it, and none of the uses it continues can be reviewed until
+    /// contact returns. One dated later follows a time when the cluster was out
+    /// of partition mode, so every earlier use has ended before it.
+    fn starts_unreviewed_use(&self, declaration: &PartitionDeclaration) -> bool {
+        let mut uses = self
+            .review_log
+            .values()
+            .filter(|rec| rec.cluster_id == declaration.cluster_id);
+        let renews = uses
+            .clone()
+            .any(|rec| declaration.declared_at.0 <= rec.mode_ended_at().0);
+        !renews && uses.any(|rec| !rec.is_review_complete())
+    }
+
     /// Ends `cluster_id`'s partition mode at `now` because contact with the
     /// global tier has returned. The record keeps `now` as the end, so the
-    /// post-use review can follow, and a new declaration is needed for the
-    /// next partition.
+    /// post-use review can follow. The next partition needs a new
+    /// declaration, which is accepted once this use has been reviewed.
     ///
     /// # Errors
     /// Returns [`PartitionModeError::NotInPartitionMode`] if the cluster is not
@@ -576,7 +609,9 @@ impl PartitionModeController {
     }
 
     /// Partition-mode uses that have ended without a complete review
-    /// (`OPS-121`, `CCA-022`): what operations must chase.
+    /// (`OPS-121`, `CCA-022`): what operations must chase. Until a cluster's
+    /// uses are reviewed, its next use can only be a renewal
+    /// ([`Self::activate_partition_mode`]).
     #[must_use]
     pub fn outstanding_reviews(&self, now: UnixMillis) -> Vec<&PartitionReviewRecord> {
         self.review_log

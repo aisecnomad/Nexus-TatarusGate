@@ -95,6 +95,14 @@ impl Desk {
         }
     }
 
+    /// Alice's and Bob's signatures over `decl`.
+    fn signed(&self, decl: &PartitionDeclaration) -> [PartitionSignature; 2] {
+        [
+            sign_partition_declaration(self.alice.0.clone(), &self.alice.1, decl).unwrap(),
+            sign_partition_declaration(self.bob.0.clone(), &self.bob.1, decl).unwrap(),
+        ]
+    }
+
     /// Alice and Bob declare [`declaration`].
     fn declared() -> Self {
         let mut desk = Self::new();
@@ -850,7 +858,8 @@ fn a_use_ended_when_contact_returned_is_reviewed_from_that_end() {
         Err(PartitionModeError::NotInPartitionMode)
     );
 
-    // A new declaration is accepted at once for the next cut.
+    // The next cut waits for the review of this use, which can be recorded
+    // as soon as the mode has ended.
     let next = PartitionDeclaration {
         incident_id: "INC-2026-302".to_owned(),
         declared_at: at(900),
@@ -861,6 +870,17 @@ fn a_use_ended_when_contact_returned_is_reviewed_from_that_end() {
         sign_partition_declaration(desk.alice.0.clone(), &desk.alice.1, &next).unwrap(),
         sign_partition_declaration(desk.bob.0.clone(), &desk.bob.1, &next).unwrap(),
     ];
+    assert_eq!(
+        desk.ctrl
+            .activate_partition_mode(next.clone(), &signatures, at(900)),
+        Err(PartitionModeError::PriorReviewOutstanding)
+    );
+    assert!(
+        desk.ctrl
+            .record_post_use_review(INCIDENT, &ic, &sec, at(900))
+            .unwrap()
+            .is_review_complete()
+    );
     desk.ctrl
         .activate_partition_mode(next, &signatures, at(900))
         .unwrap();
@@ -868,26 +888,134 @@ fn a_use_ended_when_contact_returned_is_reviewed_from_that_end() {
         desk.ctrl.end_partition_mode("cluster-eu", at(900)),
         Err(PartitionModeError::NotInPartitionMode)
     );
-
-    // The review signed between the two cuts is not recorded during the
-    // second, but is once it ends.
-    assert_eq!(
-        desk.ctrl
-            .record_post_use_review(INCIDENT, &ic, &sec, at(1_000)),
-        Err(PartitionModeError::ReviewNotAfterModeEnded)
-    );
     desk.ctrl
         .end_partition_mode("cluster-ap", at(1_200))
         .unwrap();
-    assert!(
-        desk.ctrl
-            .record_post_use_review(INCIDENT, &ic, &sec, at(1_200))
-            .unwrap()
-            .is_review_complete()
-    );
     let outstanding = desk.ctrl.outstanding_reviews(at(1_200));
     assert_eq!(outstanding.len(), 1);
     assert_eq!(outstanding[0].incident_id, "INC-2026-302");
+}
+
+#[test]
+fn a_new_use_waits_for_the_review_of_an_earlier_use_that_has_ended() {
+    let mut desk = Desk::declared();
+    let contact = at(600);
+    desk.ctrl.end_partition_mode("cluster-ap", contact).unwrap();
+
+    // The review's case: contact returned, the cluster is cut again, and the
+    // first use has not been reviewed.
+    let next = PartitionDeclaration {
+        incident_id: "INC-2026-303".to_owned(),
+        declared_at: at(700),
+        expires_at: at(4_300),
+        ..declaration()
+    };
+    let signatures = desk.signed(&next);
+    assert_eq!(
+        desk.ctrl
+            .activate_partition_mode(next.clone(), &signatures, at(700)),
+        Err(PartitionModeError::PriorReviewOutstanding)
+    );
+    assert!(!desk.ctrl.is_in_partition_mode("cluster-ap", at(700)));
+    assert_eq!(desk.ctrl.review_records().len(), 1);
+    assert_eq!(desk.ctrl.outstanding_reviews(at(700)).len(), 1);
+
+    // Another cluster is not held back by this cluster's review.
+    let elsewhere = PartitionDeclaration {
+        incident_id: "INC-2026-304".to_owned(),
+        cluster_id: "cluster-eu".to_owned(),
+        ..next.clone()
+    };
+    let elsewhere_signatures = desk.signed(&elsewhere);
+    desk.ctrl
+        .activate_partition_mode(elsewhere, &elsewhere_signatures, at(700))
+        .unwrap();
+
+    // Once the first use is reviewed, the same declaration is accepted.
+    let ic = review(
+        &desk.ic.0,
+        &desk.ic.1,
+        ReviewRole::IncidentCommander,
+        contact,
+        REPORT,
+    );
+    let sec = review(
+        &desk.sec.0,
+        &desk.sec.1,
+        ReviewRole::SecurityReviewer,
+        contact,
+        REPORT,
+    );
+    desk.ctrl
+        .record_post_use_review(INCIDENT, &ic, &sec, at(700))
+        .unwrap();
+    desk.ctrl
+        .activate_partition_mode(next, &signatures, at(700))
+        .unwrap();
+    assert!(desk.ctrl.is_in_partition_mode("cluster-ap", at(700)));
+}
+
+#[test]
+fn renewals_continue_a_use_and_a_declaration_after_it_ended_waits_for_its_review() {
+    let mut desk = Desk::declared();
+    let first_end = declaration().expires_at;
+
+    // A declaration dated one millisecond after the first use expired starts
+    // a new use, so it waits for the first use's review.
+    let late_start = first_end.plus(Duration::from_millis(1));
+    let late = PartitionDeclaration {
+        incident_id: "INC-2026-305".to_owned(),
+        declared_at: late_start,
+        expires_at: at(7_200),
+        ..declaration()
+    };
+    let signatures = desk.signed(&late);
+    assert_eq!(
+        desk.ctrl
+            .activate_partition_mode(late, &signatures, late_start),
+        Err(PartitionModeError::PriorReviewOutstanding)
+    );
+
+    // Renewals signed while the mode is in force continue it, however many
+    // there are, although none of the earlier uses can be reviewed yet.
+    let second = PartitionDeclaration {
+        incident_id: "INC-2026-306".to_owned(),
+        declared_at: at(3_000),
+        expires_at: at(7_200),
+        ..declaration()
+    };
+    let signatures = desk.signed(&second);
+    desk.ctrl
+        .activate_partition_mode(second, &signatures, at(3_605))
+        .unwrap();
+    let third = PartitionDeclaration {
+        incident_id: "INC-2026-307".to_owned(),
+        declared_at: at(7_000),
+        expires_at: at(10_800),
+        ..declaration()
+    };
+    let signatures = desk.signed(&third);
+    desk.ctrl
+        .activate_partition_mode(third, &signatures, at(7_205))
+        .unwrap();
+    assert!(desk.ctrl.is_in_partition_mode("cluster-ap", at(7_205)));
+
+    // Contact returns: the next cut waits for all three reviews.
+    let contact = at(8_000);
+    desk.ctrl.end_partition_mode("cluster-ap", contact).unwrap();
+    assert_eq!(desk.ctrl.outstanding_reviews(contact).len(), 3);
+    let next = PartitionDeclaration {
+        incident_id: "INC-2026-308".to_owned(),
+        declared_at: at(8_100),
+        expires_at: at(11_700),
+        ..declaration()
+    };
+    let signatures = desk.signed(&next);
+    assert_eq!(
+        desk.ctrl
+            .activate_partition_mode(next, &signatures, at(8_100)),
+        Err(PartitionModeError::PriorReviewOutstanding)
+    );
 }
 
 // ---------------------------------------------------------------- F109-3
