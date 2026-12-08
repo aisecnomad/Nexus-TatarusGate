@@ -321,15 +321,24 @@ pub enum EgressDialError {
 }
 
 /// The addresses a transport may connect to for one approved hop to a pinned
-/// origin (`SUP-056`, SSRF defense).
+/// origin (`SUP-056`, SSRF defense), and the identity the hop was admitted for.
 ///
 /// Only [`EgressGateway`] builds one, and only after the hop has passed the
 /// kill, allowlist, pool and agentic checks:
 /// [`EgressGateway::prepare_outbound`] puts one in every
 /// [`ApprovedEgressRequest`], and
 /// [`EgressGateway::validate_redirect_target_with_ips`] returns one for a
-/// redirect hop of an approved request. The addresses are the ones the gateway was shown, in the
-/// order it was shown them:
+/// redirect hop of an approved request.
+///
+/// The identity is every field of the request those checks read: the
+/// [`workload`](Self::workload), the [`txn`](Self::txn), the
+/// [`traffic_kind`](Self::traffic_kind) and the
+/// [`pinned_origin`](Self::pinned_origin). A redirect hop is admitted again for
+/// the identity of the approval it follows, and its permit carries the same
+/// identity.
+///
+/// The addresses are the ones the gateway was shown, in the order it was
+/// shown them:
 ///
 /// - On an external route (`ExternalRemoteSaas`, `ExternalPartner`) they are
 ///   exactly the addresses that passed [`validate_resolved_ips`]. The set is
@@ -347,15 +356,42 @@ pub enum EgressDialError {
 /// pinned host, [`pinned_origin`](Self::pinned_origin), never an address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialPermit {
-    origin: PinnedOrigin,
+    hop: HopIdentity,
     ips: Vec<IpAddr>,
 }
 
+/// Every field of a request that hop admission reads
+/// ([`EgressGateway::admit_hop`]): the kills read the workload and the tree,
+/// the allowlist and the pool rule read the origin, and the agentic check
+/// reads the workload, the origin's route and the traffic kind.
+///
+/// [`EgressGateway::prepare_outbound`] admits a request for this identity and
+/// stores the same value in the approval's [`DialPermit`], so a redirect hop
+/// is admitted for exactly what the first hop was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HopIdentity {
+    workload: SpiffeId,
+    txn: Txn,
+    traffic_kind: EgressTrafficKind,
+    origin: PinnedOrigin,
+}
+
+impl HopIdentity {
+    fn of(req: &EgressRequest<'_>) -> Self {
+        Self {
+            workload: req.workload.clone(),
+            txn: req.txn.clone(),
+            traffic_kind: req.traffic_kind,
+            origin: req.destination.clone(),
+        }
+    }
+}
+
 impl DialPermit {
-    /// Checks `resolved_ips` for a route of class `class` to `origin`, and binds
-    /// them as the only addresses a transport may dial.
+    /// Checks `resolved_ips` for a route of class `class` to `hop`'s origin,
+    /// and binds them as the only addresses a transport may dial for `hop`.
     fn vet(
-        origin: &PinnedOrigin,
+        hop: HopIdentity,
         class: DestinationClass,
         resolved_ips: &[IpAddr],
     ) -> Result<Self, OriginError> {
@@ -366,7 +402,7 @@ impl DialPermit {
             DestinationClass::InternalBackend => {}
         }
         Ok(Self {
-            origin: origin.clone(),
+            hop,
             ips: resolved_ips.to_vec(),
         })
     }
@@ -375,7 +411,25 @@ impl DialPermit {
     /// and the `host` header; its port is the only port a transport may dial.
     #[must_use]
     pub const fn pinned_origin(&self) -> &PinnedOrigin {
-        &self.origin
+        &self.hop.origin
+    }
+
+    /// The calling workload the hop was admitted for.
+    #[must_use]
+    pub const fn workload(&self) -> &SpiffeId {
+        &self.hop.workload
+    }
+
+    /// The delegation tree the hop was admitted for.
+    #[must_use]
+    pub const fn txn(&self) -> &Txn {
+        &self.hop.txn
+    }
+
+    /// The traffic kind the data plane declared for the hop (`DEL-080`).
+    #[must_use]
+    pub const fn traffic_kind(&self) -> EgressTrafficKind {
+        self.hop.traffic_kind
     }
 
     /// The only addresses a transport may dial.
@@ -396,9 +450,9 @@ impl DialPermit {
         if !self.ips.contains(&addr.ip()) {
             return Err(EgressDialError::AddressNotVetted(addr.ip()));
         }
-        if addr.port() != self.origin.port() {
+        if addr.port() != self.hop.origin.port() {
             return Err(EgressDialError::PortNotPinned {
-                pinned: self.origin.port(),
+                pinned: self.hop.origin.port(),
                 attempted: addr.port(),
             });
         }
@@ -421,8 +475,8 @@ impl DialPermit {
 /// `destination` is a public field and changing it after approval changes
 /// neither the permit nor the `host` header. A redirect is followed only after
 /// [`EgressGateway::validate_redirect_target`], dialing these same addresses,
-/// or [`EgressGateway::validate_redirect_target_with_ips`], dialing only the
-/// addresses of the [`DialPermit`] it returns.
+/// or [`EgressGateway::validate_redirect_target_with_ips`] on this approval,
+/// dialing only the addresses of the [`DialPermit`] it returns.
 pub struct ApprovedEgressRequest {
     /// Target origin.
     pub destination: PinnedOrigin,
@@ -755,18 +809,22 @@ impl EgressGateway {
         Ok(())
     }
 
-    /// Evaluates an HTTP redirect of `original`, the request the first hop
-    /// was approved for, and re-validates the redirect target's freshly
-    /// resolved IP addresses against DNS-rebinding / SSRF when the route is
-    /// external (`SUP-056`, `OPS-030`).
+    /// Evaluates an HTTP redirect of `approved`, the approval the first hop
+    /// was given, and re-validates the redirect target's freshly resolved IP
+    /// addresses against DNS-rebinding / SSRF when the route is external
+    /// (`SUP-056`, `OPS-030`).
     ///
-    /// The redirect is a new hop. It must stay on `original`'s pinned origin,
-    /// and steps 1 to 5 of [`prepare_outbound`](Self::prepare_outbound) run
-    /// again on `original` as the gateway stands now: workload and tree kills,
-    /// the allowlist, the pool and the agentic registration. A tree killed
-    /// between the hops gets no permit. Then the same address rule applies:
-    /// the returned [`DialPermit`] holds the addresses that passed, and the
-    /// transport MUST dial only those for the redirect hop.
+    /// The redirect is a new hop of the same request. It takes no request of
+    /// its own: the workload, tree, traffic kind and origin are the ones
+    /// `approved` was admitted for (see [`DialPermit`]), so no other identity
+    /// can be put in their place. The redirect must stay on that pinned
+    /// origin, and steps 1 to 5 of [`prepare_outbound`](Self::prepare_outbound)
+    /// run again for that identity as the gateway stands now: workload and
+    /// tree kills, the allowlist, the pool and the agentic registration. A
+    /// workload or tree killed between the hops gets no permit. Then the same
+    /// address rule applies: the returned [`DialPermit`] holds the addresses
+    /// that passed and the same identity, and the transport MUST dial only
+    /// those addresses for the redirect hop.
     ///
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin
@@ -775,41 +833,39 @@ impl EgressGateway {
     /// non-globally-routable IP set.
     pub fn validate_redirect_target_with_ips(
         &self,
-        original: &EgressRequest<'_>,
+        approved: &ApprovedEgressRequest,
         redirect_raw_origin: &str,
         resolved_ips: &[IpAddr],
         credential_was_injected: bool,
     ) -> Result<DialPermit, EgressDenyReason> {
-        self.validate_redirect_target(
-            original.destination,
-            redirect_raw_origin,
-            credential_was_injected,
-        )?;
-        let route = self.admit_hop(original).map_err(|(_, detail)| detail)?;
-        DialPermit::vet(original.destination, route.class, resolved_ips)
+        let hop = &approved.dial.hop;
+        self.validate_redirect_target(&hop.origin, redirect_raw_origin, credential_was_injected)?;
+        let route = self.admit_hop(hop).map_err(|(_, detail)| detail)?;
+        DialPermit::vet(hop.clone(), route.class, resolved_ips)
             .map_err(EgressDenyReason::SsrfBlocked)
     }
 
-    /// Steps 1 to 5 of [`Self::prepare_outbound`] for one hop of `req`, as the
-    /// gateway's state stands now. Every hop runs them, a redirect hop included
-    /// ([`Self::validate_redirect_target_with_ips`]), so a kill or a change of
-    /// registration between hops applies to the next one.
+    /// Steps 1 to 5 of [`Self::prepare_outbound`] for one hop admitted for
+    /// `hop`, as the gateway's state stands now. Every hop runs them, a
+    /// redirect hop included ([`Self::validate_redirect_target_with_ips`]),
+    /// so a kill or a change of registration between hops applies to the next
+    /// one.
     fn admit_hop(
         &self,
-        req: &EgressRequest<'_>,
+        hop: &HopIdentity,
     ) -> Result<&EgressRoutePolicy, (Reason, EgressDenyReason)> {
         // 1. Workload kill blocks at egress immediately, even with no token (`REV-032`).
-        if self.killed_workloads.contains(req.workload.as_str()) {
+        if self.killed_workloads.contains(hop.workload.as_str()) {
             return Err((Reason::Revoked, EgressDenyReason::WorkloadKilled));
         }
 
         // 2. Tree kill stops brokered credential use immediately (`IDN-140`).
-        if self.killed_trees.contains(req.txn.as_str()) {
+        if self.killed_trees.contains(hop.txn.as_str()) {
             return Err((Reason::Revoked, EgressDenyReason::TreeKilled));
         }
 
         // 3. Default-deny destination allowlist (`REL-074`).
-        let Some(route) = self.routes.get(req.destination) else {
+        let Some(route) = self.routes.get(&hop.origin) else {
             return Err((
                 Reason::PolicyDenied,
                 EgressDenyReason::DestinationNotAllowlisted,
@@ -830,8 +886,8 @@ impl EgressGateway {
         // 5. Model and agent routes require a server registered as agentic (`DEL-080`).
         //    The kind the Registry recorded for the route decides; the data plane's
         //    classification of the call can add the check but never lift it.
-        if (route.kind.needs_agentic_caller() || req.traffic_kind.needs_agentic_caller())
-            && !self.agentic_callers.contains(req.workload)
+        if (route.kind.needs_agentic_caller() || hop.traffic_kind.needs_agentic_caller())
+            && !self.agentic_callers.contains(&hop.workload)
         {
             return Err((
                 Reason::PolicyDenied,
@@ -864,8 +920,10 @@ impl EgressGateway {
         partner_signer: Option<&dyn Signer>,
         now: UnixMillis,
     ) -> EgressOutcome {
-        // Steps 1 to 5: kills, allowlist, pool and agentic registration.
-        let route = match self.admit_hop(req) {
+        // Steps 1 to 5: kills, allowlist, pool and agentic registration. The
+        // identity admitted here is the one the approval keeps for a redirect.
+        let hop = HopIdentity::of(req);
+        let route = match self.admit_hop(&hop) {
             Ok(route) => route,
             Err((reason, detail)) => {
                 return EgressOutcome::Deny {
@@ -891,7 +949,7 @@ impl EgressGateway {
             route.class,
             DestinationClass::ExternalRemoteSaas | DestinationClass::ExternalPartner
         );
-        let dial = match DialPermit::vet(req.destination, route.class, req.resolved_ips) {
+        let dial = match DialPermit::vet(hop, route.class, req.resolved_ips) {
             Ok(dial) => dial,
             Err(e) => {
                 return EgressOutcome::Deny {
