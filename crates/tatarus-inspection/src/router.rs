@@ -7,7 +7,7 @@
 //! (`INS-172..183`), and ensures a high-impact action is **never** passed
 //! unaudited when the deep path is down (`INS-184..186`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -569,9 +569,9 @@ pub fn verify_distinct_model_family(
     agent_family: &str,
     auditor_family: &str,
 ) -> Result<(), RouterError> {
-    let a = canonical_model_family(agent_family).ok_or(RouterError::EmptyModelFamily)?;
-    let b = canonical_model_family(auditor_family).ok_or(RouterError::EmptyModelFamily)?;
-    if a == b {
+    let a = canonical_model_families(agent_family).ok_or(RouterError::EmptyModelFamily)?;
+    let b = canonical_model_families(auditor_family).ok_or(RouterError::EmptyModelFamily)?;
+    if !a.is_disjoint(&b) {
         return Err(RouterError::SameModelFamily {
             agent_family: agent_family.to_owned(),
             auditor_family: auditor_family.to_owned(),
@@ -580,7 +580,7 @@ pub fn verify_distinct_model_family(
     Ok(())
 }
 
-fn canonical_model_family(raw: &str) -> Option<String> {
+fn canonical_model_families(raw: &str) -> Option<BTreeSet<String>> {
     let norm = normalize_for_screening(raw).text;
     let segments: Vec<&str> = norm
         .split(|c: char| !c.is_alphanumeric())
@@ -590,26 +590,27 @@ fn canonical_model_family(raw: &str) -> Option<String> {
         return None;
     }
 
+    let mut families = BTreeSet::new();
     for &seg in &segments {
         if seg == "anthropic" || seg.starts_with("claude") {
-            return Some("anthropic-claude".to_owned());
+            families.insert("anthropic-claude".to_owned());
         }
         if seg == "openai"
             || seg.starts_with("gpt")
             || seg.starts_with("chatgpt")
             || matches!(seg, "o1" | "o3" | "o4")
         {
-            return Some("openai-gpt".to_owned());
+            families.insert("openai-gpt".to_owned());
         }
         if seg == "google"
             || seg.starts_with("gemini")
             || seg.starts_with("gemma")
             || seg.starts_with("palm")
         {
-            return Some("google-gemini".to_owned());
+            families.insert("google-gemini".to_owned());
         }
         if seg == "meta" || seg.starts_with("llama") || seg.starts_with("codellama") {
-            return Some("meta-llama".to_owned());
+            families.insert("meta-llama".to_owned());
         }
         if seg.starts_with("mistral")
             || seg.starts_with("mixtral")
@@ -617,26 +618,29 @@ fn canonical_model_family(raw: &str) -> Option<String> {
             || seg.starts_with("pixtral")
             || seg.starts_with("ministral")
         {
-            return Some("mistral".to_owned());
+            families.insert("mistral".to_owned());
         }
         if seg == "alibaba" || seg.starts_with("qwen") || seg.starts_with("qwq") {
-            return Some("alibaba-qwen".to_owned());
+            families.insert("alibaba-qwen".to_owned());
         }
         if seg.starts_with("deepseek") {
-            return Some("deepseek".to_owned());
+            families.insert("deepseek".to_owned());
         }
         if seg == "xai" || seg.starts_with("grok") {
-            return Some("xai-grok".to_owned());
+            families.insert("xai-grok".to_owned());
         }
         if seg == "cohere" || seg.starts_with("command") {
-            return Some("cohere-command".to_owned());
+            families.insert("cohere-command".to_owned());
         }
         if seg == "ibm" || seg.starts_with("granite") {
-            return Some("ibm-granite".to_owned());
+            families.insert("ibm-granite".to_owned());
         }
         if seg.starts_with("nova") || seg.starts_with("titan") {
-            return Some("amazon-bedrock".to_owned());
+            families.insert("amazon-bedrock".to_owned());
         }
+    }
+    if !families.is_empty() {
+        return Some(families);
     }
 
     // Generic/custom family identifiers: strip version/size/tier suffixes (`v1`,
@@ -657,7 +661,7 @@ fn canonical_model_family(raw: &str) -> Option<String> {
     if roots.is_empty() {
         None
     } else {
-        Some(roots.join("-"))
+        Some(BTreeSet::from([roots.join("-")]))
     }
 }
 

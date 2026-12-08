@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/ed25519util"
 	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/jcs"
 )
 
@@ -19,7 +20,7 @@ const (
 	// MaxSignatures bounds the work a single envelope can demand.
 	MaxSignatures = 16
 	// MaxEncodedPayloadBytes bounds the base64 payload accepted for decoding.
-	MaxEncodedPayloadBytes = 8 << 20
+	MaxEncodedPayloadBytes = 1 << 20
 	// MaxPayloadTypeLen matches tatarus-crypto::dsse::MAX_PAYLOAD_TYPE_LEN (256 B).
 	MaxPayloadTypeLen = 256
 	// MaxEnvelopeBytes bounds the serialized JSON envelope read by ParseEnvelope.
@@ -139,81 +140,8 @@ func PAE(payloadType string, payload []byte) []byte {
 	return out
 }
 
-// ed25519FieldPrime is 2^255 - 19 in little-endian RFC 8032 encoding.
-var ed25519FieldPrime = [ed25519.PublicKeySize]byte{
-	0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-}
-
-var smallOrderEd25519 = [7][ed25519.PublicKeySize]byte{
-	{
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	},
-	{
-		0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	},
-	{
-		0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
-		0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
-	},
-	{
-		0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
-		0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
-	},
-	{
-		0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-	},
-	{
-		0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-	},
-	{
-		0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-	},
-}
-
-func isCanonicalEd25519(key [ed25519.PublicKeySize]byte) bool {
-	key[ed25519.PublicKeySize-1] &= 0x7f
-	for i := ed25519.PublicKeySize - 1; i >= 0; i-- {
-		if key[i] < ed25519FieldPrime[i] {
-			return true
-		}
-		if key[i] > ed25519FieldPrime[i] {
-			return false
-		}
-	}
-	return false
-}
-
-func isSmallOrderEd25519(pub ed25519.PublicKey) bool {
-	if len(pub) != ed25519.PublicKeySize {
-		return false
-	}
-	var masked [ed25519.PublicKeySize]byte
-	copy(masked[:], pub)
-	masked[31] &= 0x7f
-	for _, weak := range smallOrderEd25519 {
-		if masked == weak {
-			return true
-		}
-	}
-	return false
-}
-
 func canonicalEd25519Key(pub ed25519.PublicKey) ([ed25519.PublicKeySize]byte, bool) {
-	var canonical [ed25519.PublicKeySize]byte
-	if len(pub) != ed25519.PublicKeySize {
-		return canonical, false
-	}
-	copy(canonical[:], pub)
-	if !isCanonicalEd25519(canonical) || isSmallOrderEd25519(pub) {
-		return canonical, false
-	}
-	return canonical, true
+	return ed25519util.CanonicalKey(pub)
 }
 
 func decodeBase64Strict(encoded string) ([]byte, bool) {
@@ -233,10 +161,13 @@ func decodeBase64Strict(encoded string) ([]byte, bool) {
 }
 
 // Verify checks env against trustedKeys and returns the decoded payload and the
-// sorted key IDs that verified. A public key counts once across all of its trusted aliases,
-// and minSigners must be at least 1: a verifier that accepts zero signers
-// accepts unsigned payloads. Callers expecting a specific payload type should
-// use VerifyWithPayloadType.
+// sorted key IDs that verified. Signatures are checked in envelope order until
+// minSigners distinct public keys have verified; the entries after that are not
+// examined, so the returned list is the signers that met the threshold, not
+// every valid signature in the envelope. A public key counts once across all of
+// its trusted aliases, and minSigners must be at least 1: a verifier that
+// accepts zero signers accepts unsigned payloads. Callers expecting a specific
+// payload type should use VerifyWithPayloadType.
 func Verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners int) ([]byte, []string, error) {
 	if minSigners < 1 {
 		return nil, nil, fmt.Errorf("%w: minSigners must be at least 1", ErrInvalid)
@@ -275,6 +206,9 @@ func Verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners 
 		if ed25519.Verify(pub, pae, sig) {
 			if current, exists := signers[canonicalKey]; !exists || s.KeyID < current {
 				signers[canonicalKey] = s.KeyID
+			}
+			if len(signers) >= minSigners {
+				break
 			}
 		}
 	}

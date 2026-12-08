@@ -395,7 +395,9 @@ pub enum Resolution {
     Resend,
     /// The backend was asked what became of the idempotency key.
     StatusLookup,
-    /// A person decided, with the receipt in hand.
+    /// A person decided, with the receipt in hand. The statement is
+    /// written by a workload that may record a person's decision, and not
+    /// by an enforcement point.
     Person,
 }
 
@@ -406,7 +408,9 @@ pub enum Resolution {
 pub struct DispatchOutcome {
     /// The intent this closes.
     pub operation_id: OperationId,
-    /// The enforcement point that writes the outcome.
+    /// The workload that writes the outcome: the enforcement point that
+    /// dispatched the call, or for a person's decision the workload that
+    /// records it.
     pub node: SpiffeId,
     /// When the outcome was recorded.
     pub time: UnixMillis,
@@ -423,6 +427,22 @@ pub struct DispatchOutcome {
     /// resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<Resolution>,
+}
+
+impl DispatchOutcome {
+    /// Whether the statement records what a person decided became of the
+    /// call, and not what an enforcement point saw.
+    ///
+    /// The difference is who may say it. An enforcement point says what
+    /// became of a call it dispatched: how the dispatch ended, and what a
+    /// re-send or a status call found (Architecture specification,
+    /// "Resolving an unknown outcome"). A person's decision is recorded,
+    /// for any operation, by a workload that is granted to record one
+    /// ([`crate::WalAccess::allow_resolver`]).
+    #[must_use]
+    pub const fn is_persons_decision(&self) -> bool {
+        matches!(self.resolved_by, Some(Resolution::Person))
+    }
 }
 
 /// The kind of mint a [`MintRecord`] records.
@@ -549,14 +569,15 @@ pub struct RevocationAccepted {
 pub enum StatementKey {
     /// The dispatch intent of an operation.
     Intent(OperationId),
-    /// The outcome of an operation. The outcome that resolves an earlier
-    /// `unknown` is a second statement for the same operation and has its
-    /// own key.
+    /// An outcome of an operation: the one its dispatch ended with, or one
+    /// that resolves an earlier `unknown`. There are three ways to resolve
+    /// one and they are tried in order, so each has its own key: a re-send
+    /// that itself ends `unknown` does not stop a person from deciding.
     Outcome {
         /// The operation.
         operation_id: OperationId,
-        /// Whether the statement resolves an earlier outcome.
-        resolution: bool,
+        /// How the statement resolves an earlier outcome, if it does.
+        resolved_by: Option<Resolution>,
     },
     /// The mint of one token.
     Mint(Jti),
@@ -684,7 +705,7 @@ impl Statement {
             Self::Intent(s) => StatementKey::Intent(s.operation_id.clone()),
             Self::Outcome(s) => StatementKey::Outcome {
                 operation_id: s.operation_id.clone(),
-                resolution: s.resolved_by.is_some(),
+                resolved_by: s.resolved_by,
             },
             Self::Mint(s) => StatementKey::Mint(s.jti.clone()),
             Self::ApprovalUse(s) => StatementKey::ApprovalUse(s.operation_id.clone()),
