@@ -128,6 +128,10 @@ def cargo_args(package: str, target: str) -> list[str]:
     return ["cargo", "test", "--locked", "-p", package, *selector]
 
 
+def _parse_test_list(stdout: str) -> set[str]:
+    return {line[: -len(": test")] for line in stdout.splitlines() if line.endswith(": test")}
+
+
 def listed(package: str, target: str) -> set[str]:
     run = subprocess.run(
         [*cargo_args(package, target), "--", "--list"],
@@ -135,20 +139,35 @@ def listed(package: str, target: str) -> set[str]:
     )
     if run.returncode != 0:
         raise RuntimeError(f"cargo could not list {package}::{target}:\n{run.stderr[-800:]}")
-    return {line[: -len(": test")] for line in run.stdout.splitlines() if line.endswith(": test")}
+    return _parse_test_list(run.stdout)
 
 
-def check_exist(groups: dict[tuple[str, str], list[str]], lister=listed) -> list[str]:
+def listed_ignored(package: str, target: str) -> set[str]:
+    run = subprocess.run(
+        [*cargo_args(package, target), "--", "--list", "--ignored"],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    if run.returncode != 0:
+        raise RuntimeError(f"cargo could not list ignored tests for {package}::{target}:\n{run.stderr[-800:]}")
+    return _parse_test_list(run.stdout)
+
+
+def check_exist(groups: dict[tuple[str, str], list[str]], lister=listed, ignored_lister=None) -> list[str]:
+    if ignored_lister is None:
+        ignored_lister = listed_ignored if lister is listed else (lambda _package, _target: set())
     errors = []
     for (package, target), paths in sorted(groups.items()):
         try:
             have = lister(package, target)
+            ignored = ignored_lister(package, target)
         except RuntimeError as err:
             errors.append(str(err))
             continue
         for path in paths:
             if path not in have:
                 errors.append(f"{package}::{target}::{path}: no such test")
+            elif path in ignored:
+                errors.append(f"{package}::{target}::{path}: test is #[ignore]")
     return errors
 
 

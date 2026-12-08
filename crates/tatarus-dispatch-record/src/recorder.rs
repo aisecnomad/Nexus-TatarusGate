@@ -1,9 +1,9 @@
 //! The recorder: intent before payload, outcome after the call.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
-use tatarus_core::{Clock, OperationId, Outcome, Reason, Refusal, Stage, UnixMillis};
+use tatarus_core::{Clock, OperationId, Outcome, Reason, Refusal, SpiffeId, Stage, UnixMillis};
 use tatarus_crypto::sha256;
 use tatarus_pep::{
     Answered, Budget, CallTag, Completion, Dispatched, Forward, Orphan, Port, Refused,
@@ -18,7 +18,8 @@ use crate::facts::{IntentFacts, RecorderConfig};
 
 struct Inner {
     wal: WalClient,
-    signer: NodeSigner,
+    subject: SpiffeId,
+    signer: RwLock<Arc<NodeSigner>>,
     clock: Arc<dyn Clock>,
     config: RecorderConfig,
 }
@@ -36,7 +37,7 @@ pub struct DispatchRecorder {
 impl fmt::Debug for DispatchRecorder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DispatchRecorder")
-            .field("node", self.inner.signer.subject())
+            .field("node", &self.inner.subject)
             .field("wal", &self.inner.wal)
             .field("config", &self.inner.config)
             .finish_non_exhaustive()
@@ -53,10 +54,12 @@ impl DispatchRecorder {
         clock: Arc<dyn Clock>,
         config: RecorderConfig,
     ) -> Self {
+        let subject = signer.subject().clone();
         Self {
             inner: Arc::new(Inner {
                 wal,
-                signer,
+                subject,
+                signer: RwLock::new(Arc::new(signer)),
                 clock,
                 config,
             }),
@@ -65,8 +68,46 @@ impl DispatchRecorder {
 
     /// The enforcement point whose key signs the records.
     #[must_use]
-    pub fn node(&self) -> &tatarus_core::SpiffeId {
-        self.inner.signer.subject()
+    pub fn node(&self) -> &SpiffeId {
+        &self.inner.subject
+    }
+
+    /// Rotates the active [`NodeSigner`] in place so new intents and already-open
+    /// in-flight outcomes sign under the renewed node audit key without interrupting
+    /// outcome recording (`NTG-SWARM-045`).
+    ///
+    /// # Errors
+    /// Returns [`SignerError::NodeMismatch`] if `next` belongs to a different node identity, or
+    /// [`SignerError::KeyNotInForce`] if `next` is not valid at the current clock or does not
+    /// extend key validity relative to the current signer.
+    pub fn rotate_signer(&self, next: NodeSigner) -> Result<(), SignerError> {
+        if next.subject() != &self.inner.subject {
+            return Err(SignerError::NodeMismatch);
+        }
+        let now = self.inner.clock.now();
+        if !next.is_valid_at(now) {
+            return Err(SignerError::KeyNotInForce);
+        }
+        let mut guard = self
+            .inner
+            .signer
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if next.not_after() < guard.not_after() {
+            return Err(SignerError::KeyNotInForce);
+        }
+        *guard = Arc::new(next);
+        Ok(())
+    }
+
+    fn current_signer(&self) -> Arc<NodeSigner> {
+        Arc::clone(
+            &*self
+                .inner
+                .signer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// The configuration in force.
@@ -119,11 +160,8 @@ impl DispatchRecorder {
                 return Err(RecordRefused::new(dispatched, reason, None));
             }
         };
-        let record = match self
-            .inner
-            .signer
-            .sign(&Statement::Intent(intent), self.inner.clock.as_ref())
-        {
+        let signer = self.current_signer();
+        let record = match signer.sign(&Statement::Intent(intent), self.inner.clock.as_ref()) {
             Ok(record) => record,
             Err(error) => {
                 drop(payload);
@@ -240,11 +278,8 @@ impl DispatchRecorder {
             response_withheld,
             resolved_by: None,
         });
-        match self
-            .inner
-            .signer
-            .sign(&statement, self.inner.clock.as_ref())
-        {
+        let signer = self.current_signer();
+        match signer.sign(&statement, self.inner.clock.as_ref()) {
             Ok(record) => PendingOutcome {
                 operation: operation.clone(),
                 node: self.node().clone(),

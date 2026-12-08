@@ -375,6 +375,18 @@ pub(crate) fn mint(
     }
 }
 
+pub(crate) fn approved_mint(
+    node: &SpiffeId,
+    token: u8,
+    operation: u8,
+    time: UnixMillis,
+) -> MintRecord {
+    MintRecord {
+        approval_h: Some(digest(operation.wrapping_add(200))),
+        ..mint(node, token, Some(operation), time)
+    }
+}
+
 pub(crate) fn approval_use(n: u8, time: UnixMillis, key_id: tatarus_core::KeyId) -> ApprovalUse {
     ApprovalUse {
         ticket_id: TicketId::parse("apr-7d4f9c40-83a0-4f31-8e4d-9a5b3c7d0001").unwrap(),

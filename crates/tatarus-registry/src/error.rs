@@ -469,6 +469,17 @@ pub enum ValidationError {
         /// The tool name.
         tool: String,
     },
+    /// An entry's `review.review_due_at` exceeds [`crate::MAX_REVIEW_WINDOW_DAYS`] past
+    /// `generated_at` (`AG-AUD-007`).
+    #[error("{kind} {name}: review_due_at exceeds maximum review window of {max_days} days")]
+    ReviewWindowTooLong {
+        /// The kind of entry.
+        kind: EntryKind,
+        /// The entry name.
+        name: String,
+        /// Maximum allowed horizon in days.
+        max_days: u64,
+    },
 }
 
 /// Why a Registry file was not loaded. Every variant is a refusal: nothing is partly

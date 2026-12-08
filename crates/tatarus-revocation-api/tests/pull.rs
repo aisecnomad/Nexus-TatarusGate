@@ -293,7 +293,6 @@ async fn subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown() 
         rig.replica.check(
             std::slice::from_ref(&target),
             Operation::HighImpact,
-            true,
             Instant::now()
         ),
         Ok(()),
@@ -312,7 +311,7 @@ async fn subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown() 
     rig.replica.apply_entry(&pushed).unwrap();
     assert_eq!(
         rig.replica
-            .check(&[target], Operation::HighImpact, true, Instant::now()),
+            .check(&[target], Operation::HighImpact, Instant::now()),
         Err(Block::Revoked)
     );
 

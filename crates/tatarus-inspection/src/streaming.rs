@@ -44,6 +44,20 @@ pub const DEFAULT_POLICY_NOTICE: &str =
 /// Maximum cross-chunk link-parser lookback bytes.
 const LINK_TAIL_MAX_BYTES: usize = 2_048;
 
+/// Overlap bytes retained across incremental prose scans so multi-kilobyte
+/// secrets (compact JWTs, PEM blocks) spanning chunk boundaries are always
+/// caught (`TG-AUD-028`, `TG-AUD-030`, `AG-AUD-012`).
+const SCAN_OVERLAP_BYTES: usize = 8_192;
+
+/// Minimum newly buffered bytes before running an incremental batch scan when
+/// `streaming_enabled == false`, guaranteeing strict O(N) CPU even on 4-byte
+/// delta streams (`TG-AUD-030`).
+const BUFFERED_SCAN_BATCH_BYTES: usize = 4_096;
+
+/// Upper bound on dynamic hold-back extension when an unclosed high-confidence
+/// secret prefix (`eyJ...` or `-----BEGIN ...`) is in flight (`TG-AUD-028`).
+const MAX_DYNAMIC_SECRET_HOLDBACK_BYTES: usize = 16_384;
+
 /// Kind of finding detected inside a stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,8 +72,8 @@ pub enum StreamFindingKind {
         /// Rule identifier (never the raw PII).
         detector_id: String,
     },
-    /// Markdown or HTML link pointing to a host outside the route's allowlist
-    /// (`INS-240`).
+    /// Markdown, HTML, or CSS link pointing to a host outside the route's
+    /// allowlist (`INS-240`).
     DisallowedLink {
         /// Lowercase host (or scheme) that failed the allowlist check; query
         /// string and path are omitted to avoid leaking exfiltrated data into
@@ -79,7 +93,7 @@ pub struct StreamFilterConfig {
     /// Whether this route is high-impact (selects `BlockAndReset` + void +
     /// taint vs `WithholdAndNotice` per `INS-242..245`).
     pub high_impact_route: bool,
-    /// Whether cross-chunk Markdown/HTML link tracking is enabled (default
+    /// Whether cross-chunk Markdown/HTML/CSS link tracking is enabled (default
     /// `true` per `INS-240`).
     pub link_tracking: bool,
     /// Lowercase hostnames permitted in links when `link_tracking` is enabled.
@@ -137,6 +151,9 @@ pub enum StreamAction {
 pub struct StreamFilter {
     config: StreamFilterConfig,
     pending: String,
+    scanned_up_to: usize,
+    link_scanned_up_to: usize,
+    emitted_tail: String,
     link_tail: String,
     terminated: Option<StreamFindingKind>,
 }
@@ -148,6 +165,9 @@ impl StreamFilter {
         Self {
             config,
             pending: String::new(),
+            scanned_up_to: 0,
+            link_scanned_up_to: 0,
+            emitted_tail: String::new(),
             link_tail: String::new(),
             terminated: None,
         }
@@ -167,6 +187,34 @@ impl StreamFilter {
 
         self.pending.push_str(chunk);
 
+        if !self.config.streaming_enabled {
+            // In buffered mode no byte is emitted until `finish()`. Run incremental
+            // link and DLP sweeps in amortized `BUFFERED_SCAN_BATCH_BYTES` batches
+            // so 4 MiB of 4-byte chunks finishes in strict O(N) time (`TG-AUD-030`).
+            let unscanned = self.pending.len().saturating_sub(self.scanned_up_to);
+            if unscanned >= BUFFERED_SCAN_BATCH_BYTES {
+                if self.config.link_tracking {
+                    let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
+                    if let Some(finding) = check_link_chunk(
+                        &mut self.link_tail,
+                        link_slice,
+                        &self.config.allowed_link_hosts,
+                    ) {
+                        self.pending.clear();
+                        self.terminated = Some(finding.clone());
+                        return self.terminal_action(finding);
+                    }
+                    self.link_scanned_up_to = self.pending.len();
+                }
+                if let Some(finding) = self.scan_incremental_pending() {
+                    self.pending.clear();
+                    self.terminated = Some(finding.clone());
+                    return self.terminal_action(finding);
+                }
+            }
+            return StreamAction::Emit(String::new());
+        }
+
         if self.config.link_tracking
             && let Some(finding) =
                 check_link_chunk(&mut self.link_tail, chunk, &self.config.allowed_link_hosts)
@@ -176,27 +224,27 @@ impl StreamFilter {
             return self.terminal_action(finding);
         }
 
-        if let Some(finding) = scan_prose_for_findings(&self.pending) {
+        if let Some(finding) = self.scan_incremental_pending() {
             self.pending.clear();
             self.terminated = Some(finding.clone());
             return self.terminal_action(finding);
         }
 
-        if !self.config.streaming_enabled {
+        let effective_hold_back = self.effective_hold_back_bytes();
+        if self.pending.len() <= effective_hold_back {
             return StreamAction::Emit(String::new());
         }
 
-        if self.pending.len() <= self.config.hold_back_bytes {
-            return StreamAction::Emit(String::new());
-        }
-
-        let desired_emit = self
-            .pending
-            .len()
-            .saturating_sub(self.config.hold_back_bytes);
+        let desired_emit = self.pending.len().saturating_sub(effective_hold_back);
         let split_at = floor_char_boundary_index(&self.pending, desired_emit);
+        if split_at == 0 {
+            return StreamAction::Emit(String::new());
+        }
         let remainder = self.pending.split_off(split_at);
         let emitted = std::mem::replace(&mut self.pending, remainder);
+        self.scanned_up_to = self.scanned_up_to.saturating_sub(split_at);
+        self.emitted_tail.push_str(&emitted);
+        trim_front_to_max(&mut self.emitted_tail, SCAN_OVERLAP_BYTES);
         StreamAction::Emit(emitted)
     }
 
@@ -206,21 +254,76 @@ impl StreamFilter {
         if let Some(ref existing) = self.terminated {
             return self.terminal_action(existing.clone());
         }
-        if self.config.link_tracking
-            && let Some(finding) =
+        if self.config.link_tracking {
+            if !self.config.streaming_enabled && self.link_scanned_up_to < self.pending.len() {
+                let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
+                if let Some(finding) = check_link_chunk(
+                    &mut self.link_tail,
+                    link_slice,
+                    &self.config.allowed_link_hosts,
+                ) {
+                    self.pending.clear();
+                    self.terminated = Some(finding.clone());
+                    return self.terminal_action(finding);
+                }
+                self.link_scanned_up_to = self.pending.len();
+            }
+            if let Some(finding) =
                 link_finding(&self.link_tail, &self.config.allowed_link_hosts, true)
-        {
-            self.pending.clear();
-            self.terminated = Some(finding.clone());
-            return self.terminal_action(finding);
+            {
+                self.pending.clear();
+                self.terminated = Some(finding.clone());
+                return self.terminal_action(finding);
+            }
         }
-        if let Some(finding) = scan_prose_for_findings(&self.pending) {
+        if let Some(finding) = self.scan_incremental_pending() {
             self.pending.clear();
             self.terminated = Some(finding.clone());
             return self.terminal_action(finding);
         }
         let final_bytes = std::mem::take(&mut self.pending);
+        self.scanned_up_to = 0;
+        self.link_scanned_up_to = 0;
         StreamAction::Emit(final_bytes)
+    }
+
+    fn scan_incremental_pending(&mut self) -> Option<StreamFindingKind> {
+        let start = floor_char_boundary_index(
+            &self.pending,
+            self.scanned_up_to.saturating_sub(SCAN_OVERLAP_BYTES),
+        );
+        let window = self.pending.get(start..).unwrap_or("");
+        let finding = if start == 0 && !self.emitted_tail.is_empty() {
+            let mut combined =
+                String::with_capacity(self.emitted_tail.len().saturating_add(window.len()));
+            combined.push_str(&self.emitted_tail);
+            combined.push_str(window);
+            scan_prose_for_findings(&combined)
+        } else {
+            scan_prose_for_findings(window)
+        };
+        self.scanned_up_to = self.pending.len();
+        finding
+    }
+
+    /// Computes the active hold-back requirement, dynamically extending up to
+    /// `MAX_DYNAMIC_SECRET_HOLDBACK_BYTES` for in-flight compact JWT/PEM blocks
+    /// (`TG-AUD-028`, `AG-AUD-012`) and up to `LINK_TAIL_MAX_BYTES` for unclosed
+    /// link/URI markup whose destination host has not yet been validated
+    /// (`NTG-SWARM-013`).
+    fn effective_hold_back_bytes(&self) -> usize {
+        let mut hold = self.config.hold_back_bytes;
+        if let Some(secret_start) = unclosed_secret_prefix_offset(&self.pending) {
+            let needed = self.pending.len().saturating_sub(secret_start);
+            hold = hold.max(needed.min(MAX_DYNAMIC_SECRET_HOLDBACK_BYTES));
+        }
+        if self.config.link_tracking
+            && let Some(link_start) = unclosed_link_prefix_offset(&self.pending)
+        {
+            let needed = self.pending.len().saturating_sub(link_start);
+            hold = hold.max(needed.min(LINK_TAIL_MAX_BYTES));
+        }
+        hold
     }
 
     fn terminal_action(&self, finding: StreamFindingKind) -> StreamAction {
@@ -252,6 +355,144 @@ impl StreamFilter {
     }
 }
 
+/// Returns the earliest byte offset inside the last
+/// `MAX_DYNAMIC_SECRET_HOLDBACK_BYTES` of `pending` where an in-flight compact
+/// JWT (`eyJ[A-Za-z0-9_.-]*` with `<= 2` dots reaching EOF) or incomplete PEM
+/// private key (`-----BEGIN ...` without `PRIVATE KEY-----` yet) starts.
+fn unclosed_secret_prefix_offset(pending: &str) -> Option<usize> {
+    let tail_start = floor_char_boundary_index(
+        pending,
+        pending
+            .len()
+            .saturating_sub(MAX_DYNAMIC_SECRET_HOLDBACK_BYTES),
+    );
+    let tail = pending.get(tail_start..).unwrap_or("");
+    let mut earliest: Option<usize> = None;
+
+    // 1. In-flight compact JWT reaching the current end of `pending`.
+    for (rel, _) in tail.match_indices("eyJ") {
+        let abs = tail_start.saturating_add(rel);
+        let left_ok = abs == 0
+            || !pending
+                .as_bytes()
+                .get(abs.saturating_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'));
+        if !left_ok {
+            continue;
+        }
+        let candidate = tail.get(rel..).unwrap_or("");
+        let mut dots = 0usize;
+        let all_jwt_chars = candidate.bytes().all(|b| {
+            if b == b'.' {
+                dots = dots.saturating_add(1);
+                true
+            } else {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+            }
+        });
+        if all_jwt_chars && dots <= 2 {
+            earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+            break;
+        }
+    }
+
+    // 2. Partial trailing `"e"` or `"ey"` right at EOF (important when configured
+    //    `hold_back_bytes < 3`).
+    for partial in ["ey", "e"] {
+        if tail.ends_with(partial) {
+            let abs = pending.len().saturating_sub(partial.len());
+            let left_ok = abs == 0
+                || !pending
+                    .as_bytes()
+                    .get(abs.saturating_sub(1))
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'));
+            if left_ok {
+                earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+            }
+        }
+    }
+
+    // 3. In-flight PEM private key header (`-----BEGIN ` before closing `-----`).
+    if let Some(rel) = tail.rfind("-----BEGIN ") {
+        let rest = tail.get(rel..).unwrap_or("");
+        if rest.len() <= 96 && !rest.get(11..).unwrap_or("").contains("-----") {
+            let abs = tail_start.saturating_add(rel);
+            earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+        }
+    } else {
+        const PEM_OPEN: &str = "-----BEGIN ";
+        for prefix_len in (1..PEM_OPEN.len()).rev() {
+            let pat = PEM_OPEN.get(..prefix_len).unwrap_or("");
+            if !pat.is_empty() && tail.ends_with(pat) {
+                let abs = pending.len().saturating_sub(prefix_len);
+                earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+                break;
+            }
+        }
+    }
+
+    earliest
+}
+
+/// Returns the earliest byte offset inside the last `LINK_TAIL_MAX_BYTES` of
+/// `pending` where an unclosed link/URI opener or an unclosed destination whose
+/// scheme/authority is not yet finalized begins (`NTG-SWARM-013`).
+fn unclosed_link_prefix_offset(pending: &str) -> Option<usize> {
+    let tail_start =
+        floor_char_boundary_index(pending, pending.len().saturating_sub(LINK_TAIL_MAX_BYTES));
+    let tail = pending.get(tail_start..).unwrap_or("");
+    let mut earliest: Option<usize> = None;
+
+    for candidate in link_candidates(tail) {
+        if candidate.complete {
+            continue;
+        }
+        let stable = stable_url_prefix(candidate.value, candidate.syntax);
+        let spellings = candidate_spellings(stable, candidate.syntax);
+        let all_ready =
+            !spellings.is_empty() && spellings.iter().all(|u| partial_ready_for_check(u));
+        if !all_ready {
+            let abs = tail_start.saturating_add(candidate.hold_start);
+            earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+        }
+    }
+
+    // Unclosed HTML open tag `<tag ...` or `<autolink...` at the end of `tail`.
+    if let Some(last_lt) = tail.rfind('<') {
+        let tag_tail = tail.get(last_lt..).unwrap_or("");
+        let is_tag_or_autolink = tag_tail.len() == 1
+            || tag_tail
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_alphabetic);
+        if is_tag_or_autolink && !tag_tail.contains('>') {
+            let abs = tail_start.saturating_add(last_lt);
+            earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+        }
+    }
+
+    // Trailing `]` that may become `](` or `]:` on the next chunk.
+    if tail.ends_with(']') {
+        let abs = pending.len().saturating_sub(1);
+        earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+    }
+
+    // Case-insensitive partial CSS `url(` or `@import` opener at EOF.
+    let lower_tail = tail.to_ascii_lowercase();
+    for opener in ["url(", "@import"] {
+        for prefix_len in (1..opener.len()).rev() {
+            let pat = opener.get(..prefix_len).unwrap_or("");
+            if !pat.is_empty() && lower_tail.ends_with(pat) {
+                let abs = pending.len().saturating_sub(prefix_len);
+                earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+                break;
+            }
+        }
+    }
+
+    earliest
+}
+
 /// Scans a whole tool result before any byte is released to the agent
 /// (`INS-246`).
 #[must_use]
@@ -281,12 +522,22 @@ fn scan_prose_for_findings(text: &str) -> Option<StreamFindingKind> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkSyntax {
+    HtmlAttr,
+    MarkdownDest,
+    Autolink,
+    CssUrl,
+}
+
 /// A destination and the offset of the markup that introduced it. An unfinished
 /// destination still matters when it is empty (e.g. whitespace after an opener).
 struct LinkCandidate<'a> {
     start: usize,
+    hold_start: usize,
     value: &'a str,
     complete: bool,
+    syntax: LinkSyntax,
 }
 
 fn markdown_destination(text: &str) -> (&str, bool) {
@@ -302,17 +553,106 @@ fn markdown_destination(text: &str) -> (&str, bool) {
     }
 }
 
+fn enclosing_html_open_tag(text: &str, pos: usize) -> Option<usize> {
+    let prefix = text.get(..pos).unwrap_or("");
+    let last_lt = prefix.rfind('<')?;
+    let tag_body = prefix.get(last_lt..).unwrap_or("");
+    if tag_body.contains('>') {
+        return None;
+    }
+    tag_body
+        .as_bytes()
+        .get(1)
+        .is_some_and(u8::is_ascii_alphabetic)
+        .then_some(last_lt)
+}
+
+fn push_srcset_candidates<'a>(
+    candidates: &mut Vec<LinkCandidate<'a>>,
+    attr_start: usize,
+    hold_start: usize,
+    value_offset: usize,
+    raw_value: &'a str,
+    attr_complete: bool,
+) {
+    let parts: Vec<&'a str> = raw_value.split(',').collect();
+    let last_idx = parts.len().saturating_sub(1);
+    let mut cursor = value_offset;
+    for (idx, part) in parts.into_iter().enumerate() {
+        let part_start = cursor;
+        cursor = cursor.saturating_add(part.len()).saturating_add(1);
+        let trimmed = part.trim_start();
+        let leading_ws = part.len().saturating_sub(trimmed.len());
+        let item_start = part_start.saturating_add(leading_ws);
+        let is_last = idx == last_idx;
+        if trimmed.is_empty() {
+            if is_last && !attr_complete {
+                candidates.push(LinkCandidate {
+                    start: attr_start,
+                    hold_start: hold_start.min(part_start),
+                    value: "",
+                    complete: false,
+                    syntax: LinkSyntax::HtmlAttr,
+                });
+            }
+            continue;
+        }
+        match trimmed.find(char::is_whitespace) {
+            Some(ws_pos) => {
+                candidates.push(LinkCandidate {
+                    start: item_start,
+                    hold_start: item_start,
+                    value: trimmed.get(..ws_pos).unwrap_or(""),
+                    complete: true,
+                    syntax: LinkSyntax::HtmlAttr,
+                });
+            }
+            None => {
+                candidates.push(LinkCandidate {
+                    start: item_start,
+                    hold_start: if idx == 0 { hold_start } else { item_start },
+                    value: trimmed,
+                    complete: !is_last || attr_complete,
+                    syntax: LinkSyntax::HtmlAttr,
+                });
+            }
+        }
+    }
+}
+
 fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
+    const HTML_URL_ATTRIBUTES: &[&str] = &[
+        "xlink:href",
+        "formaction",
+        "background",
+        "manifest",
+        "srcset",
+        "poster",
+        "action",
+        "href",
+        "src",
+        "data",
+        "cite",
+        "ping",
+    ];
+
     let mut candidates = Vec::new();
     for marker in ["](", "]:"] {
         for (start, _) in text.match_indices(marker) {
             // The reference's destination may start on the following line.
             let tail = text.get(start.saturating_add(marker.len())..).unwrap_or("");
             let (value, complete) = markdown_destination(tail);
+            let hold_start = text
+                .get(..start)
+                .and_then(|p| p.rfind('['))
+                .filter(|&open_b| !text.get(open_b..start).unwrap_or("").contains(['\n', '\r']))
+                .unwrap_or(start);
             candidates.push(LinkCandidate {
                 start,
+                hold_start,
                 value,
                 complete,
+                syntax: LinkSyntax::MarkdownDest,
             });
         }
     }
@@ -326,15 +666,20 @@ fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
         if url_scheme(value).is_some() {
             candidates.push(LinkCandidate {
                 start,
+                hold_start: start,
                 value,
                 complete: end.is_some(),
+                syntax: LinkSyntax::Autolink,
             });
         }
     }
 
     let lower = text.to_ascii_lowercase();
-    for attribute in ["href", "src"] {
+    for &attribute in HTML_URL_ATTRIBUTES {
         for (start, _) in lower.match_indices(attribute) {
+            let Some(tag_lt) = enclosing_html_open_tag(text, start) else {
+                continue;
+            };
             if text
                 .get(..start)
                 .and_then(|prefix| prefix.chars().next_back())
@@ -342,23 +687,32 @@ fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
             {
                 continue;
             }
-            let tail = text
-                .get(start.saturating_add(attribute.len())..)
-                .unwrap_or("");
-            let Some(after_equals) = tail.trim_start().strip_prefix('=') else {
+            let after_attr_pos = start.saturating_add(attribute.len());
+            let tail = text.get(after_attr_pos..).unwrap_or("");
+            let trimmed_tail = tail.trim_start();
+            let ws_before_eq = tail.len().saturating_sub(trimmed_tail.len());
+            let Some(after_equals) = trimmed_tail.strip_prefix('=') else {
                 // Bound whitespace before '=' just like whitespace after '='.
-                if tail.trim_start().is_empty() {
+                if trimmed_tail.is_empty() {
                     candidates.push(LinkCandidate {
                         start,
+                        hold_start: tag_lt,
                         value: "",
                         complete: false,
+                        syntax: LinkSyntax::HtmlAttr,
                     });
                 }
                 continue;
             };
             let attr_value = after_equals.trim_start();
+            let ws_after_eq = after_equals.len().saturating_sub(attr_value.len());
+            let mut value_offset = after_attr_pos
+                .saturating_add(ws_before_eq)
+                .saturating_add(1)
+                .saturating_add(ws_after_eq);
             let (value, end) = match attr_value.chars().next() {
                 Some(quote @ ('\'' | '"')) => {
+                    value_offset = value_offset.saturating_add(1);
                     let quoted = attr_value.get(1..).unwrap_or("");
                     (quoted, quoted.find(quote))
                 }
@@ -367,13 +721,122 @@ fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
                     attr_value.find(|c: char| c.is_whitespace() || c == '>'),
                 ),
             };
+            let extracted = value.get(..end.unwrap_or(value.len())).unwrap_or("");
+            let complete = end.is_some();
+            if attribute == "srcset" {
+                push_srcset_candidates(
+                    &mut candidates,
+                    start,
+                    tag_lt,
+                    value_offset,
+                    extracted,
+                    complete,
+                );
+            } else if attribute == "ping" {
+                // HTML `ping` carries space-separated URLs.
+                let mut cursor = 0usize;
+                let mut pushed = false;
+                while cursor < extracted.len() {
+                    let rem = extracted.get(cursor..).unwrap_or("");
+                    let trimmed = rem.trim_start();
+                    let ws_len = rem.len().saturating_sub(trimmed.len());
+                    cursor = cursor.saturating_add(ws_len);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    let item_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+                    let item = trimmed.get(..item_len).unwrap_or("");
+                    let item_offset = value_offset.saturating_add(cursor);
+                    cursor = cursor.saturating_add(item_len);
+                    let at_end = extracted.get(cursor..).unwrap_or("").is_empty();
+                    candidates.push(LinkCandidate {
+                        start: item_offset,
+                        hold_start: if !pushed { tag_lt } else { item_offset },
+                        value: item,
+                        complete: !at_end || complete,
+                        syntax: LinkSyntax::HtmlAttr,
+                    });
+                    pushed = true;
+                }
+                if !pushed && !complete {
+                    candidates.push(LinkCandidate {
+                        start,
+                        hold_start: tag_lt,
+                        value: "",
+                        complete: false,
+                        syntax: LinkSyntax::HtmlAttr,
+                    });
+                }
+            } else {
+                candidates.push(LinkCandidate {
+                    start,
+                    hold_start: tag_lt,
+                    value: extracted,
+                    complete,
+                    syntax: LinkSyntax::HtmlAttr,
+                });
+            }
+        }
+    }
+
+    // CSS `url(...)` exfiltration vectors (`style="background:url(...)"`, `<style>`).
+    for (start, _) in lower.match_indices("url(") {
+        if text
+            .get(..start)
+            .and_then(|prefix| prefix.chars().next_back())
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            continue;
+        }
+        let inner = text
+            .get(start.saturating_add(4)..)
+            .unwrap_or("")
+            .trim_start();
+        let (value, end) = match inner.chars().next() {
+            Some(quote @ ('\'' | '"')) => {
+                let quoted = inner.get(1..).unwrap_or("");
+                (quoted, quoted.find(quote))
+            }
+            _ => (inner, find_unquoted_css_url_end(inner)),
+        };
+        let hold_start = enclosing_html_open_tag(text, start).unwrap_or(start);
+        candidates.push(LinkCandidate {
+            start,
+            hold_start,
+            value: value.get(..end.unwrap_or(value.len())).unwrap_or(""),
+            complete: end.is_some(),
+            syntax: LinkSyntax::CssUrl,
+        });
+    }
+
+    // CSS `@import "..."` / `@import '...'` vectors (`@import url(...)` is caught above).
+    for (start, _) in lower.match_indices("@import") {
+        let after = text.get(start.saturating_add(7)..).unwrap_or("");
+        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let trimmed = after.trim_start();
+        if let Some(quote @ ('\'' | '"')) = trimmed.chars().next() {
+            let quoted = trimmed.get(1..).unwrap_or("");
+            let end = quoted.find(quote);
             candidates.push(LinkCandidate {
                 start,
-                value: value.get(..end.unwrap_or(value.len())).unwrap_or(""),
+                hold_start: start,
+                value: quoted.get(..end.unwrap_or(quoted.len())).unwrap_or(""),
                 complete: end.is_some(),
+                syntax: LinkSyntax::CssUrl,
+            });
+        } else if trimmed.is_empty() {
+            candidates.push(LinkCandidate {
+                start,
+                hold_start: start,
+                value: "",
+                complete: false,
+                syntax: LinkSyntax::CssUrl,
             });
         }
     }
+
     candidates
 }
 
@@ -423,6 +886,112 @@ fn html_reference(tail: &str) -> Option<(char, &str)> {
     .find_map(|(name, ch)| tail.strip_prefix(name).map(|rest| (*ch, rest)))
 }
 
+/// Unescapes CommonMark §2.4 backslash-escaped ASCII punctuation (`\.` -> `.`).
+fn unescape_commonmark_backslash(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_punctuation()
+        {
+            out.push(next);
+            let _ = chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Finds the terminating unescaped whitespace or `')'` of an unquoted CSS
+/// `url(...)` token while consuming CSS Syntax §4.3.7 backslash escapes
+/// (including the single optional whitespace following `\<1-6 hex digits>`).
+fn find_unquoted_css_url_end(inner: &str) -> Option<usize> {
+    let mut idx = 0usize;
+    while let Some(c) = inner.get(idx..).and_then(|s| s.chars().next()) {
+        if c == ')' || c.is_whitespace() {
+            return Some(idx);
+        }
+        idx = idx.saturating_add(c.len_utf8());
+        if c == '\\' {
+            let after_bs = inner.get(idx..).unwrap_or("");
+            let first = after_bs.chars().next()?;
+            if matches!(first, '\n' | '\r' | '\u{000C}') {
+                continue;
+            }
+            if first.is_ascii_hexdigit() {
+                let mut hex_bytes = 0usize;
+                for ch in after_bs.chars().take(6) {
+                    if ch.is_ascii_hexdigit() {
+                        hex_bytes = hex_bytes.saturating_add(ch.len_utf8());
+                    } else {
+                        break;
+                    }
+                }
+                idx = idx.saturating_add(hex_bytes);
+                let after_hex = inner.get(idx..).unwrap_or("");
+                if after_hex.starts_with("\r\n") {
+                    idx = idx.saturating_add(2);
+                } else if after_hex.starts_with([' ', '\t', '\n', '\r', '\u{000C}']) {
+                    idx = idx.saturating_add(1);
+                }
+            } else {
+                idx = idx.saturating_add(first.len_utf8());
+            }
+        }
+    }
+    None
+}
+
+/// Unescapes CSS Syntax §4.3.7 backslash escapes (`\2e ` -> `.`, `\.` -> `.`).
+fn unescape_css_backslash(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        rest = rest.get(c.len_utf8()..).unwrap_or("");
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(first) = rest.chars().next() else {
+            out.push('\\');
+            break;
+        };
+        if matches!(first, '\n' | '\r' | '\u{000C}') {
+            out.push('\\');
+            continue;
+        }
+        if first.is_ascii_hexdigit() {
+            let mut hex_bytes = 0usize;
+            for ch in rest.chars().take(6) {
+                if ch.is_ascii_hexdigit() {
+                    hex_bytes = hex_bytes.saturating_add(ch.len_utf8());
+                } else {
+                    break;
+                }
+            }
+            let hex_slice = rest.get(..hex_bytes).unwrap_or("");
+            let decoded = u32::from_str_radix(hex_slice, 16)
+                .ok()
+                .filter(|&cp| cp != 0)
+                .and_then(char::from_u32)
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            out.push(decoded);
+            rest = rest.get(hex_bytes..).unwrap_or("");
+            if rest.starts_with("\r\n") {
+                rest = rest.get(2..).unwrap_or("");
+            } else if rest.starts_with([' ', '\t', '\n', '\r', '\u{000C}']) {
+                rest = rest.get(1..).unwrap_or("");
+            }
+        } else {
+            out.push(first);
+            rest = rest.get(first.len_utf8()..).unwrap_or("");
+        }
+    }
+    out
+}
+
 fn link_spelling(value: &str) -> String {
     let mut url = String::with_capacity(value.len());
     let mut rest = value;
@@ -445,10 +1014,59 @@ fn link_spelling(value: &str) -> String {
     url
 }
 
-// An unfinished numeric reference can gain another digit in the next chunk.
-// Only use characters whose interpretation is already stable to accept a host.
-fn stable_url_prefix(raw: &str) -> &str {
-    if let Some((prefix, after_amp)) = raw.rsplit_once('&')
+/// Produces all renderer-plausible URL spellings for `value` under `syntax`.
+///
+/// For Markdown and CSS destinations containing `'\\'`, returns both the
+/// backslash-unescaped interpretation (CommonMark §2.4 / CSS §4.3.7) and the
+/// literal WHATWG `\` -> `/` interpretation so parser differentials between
+/// renderers cannot evade `allowed_link_hosts` (`NTG-SWARM-013`).
+fn candidate_spellings(value: &str, syntax: LinkSyntax) -> Vec<String> {
+    let whatwg = link_spelling(value);
+    if !value.contains('\\') {
+        return vec![whatwg];
+    }
+    let unescaped = match syntax {
+        LinkSyntax::MarkdownDest => Some(link_spelling(&unescape_commonmark_backslash(value))),
+        LinkSyntax::CssUrl => Some(link_spelling(&unescape_css_backslash(value))),
+        LinkSyntax::HtmlAttr | LinkSyntax::Autolink => None,
+    };
+    match unescaped {
+        Some(u) if u != whatwg => vec![u, whatwg],
+        _ => vec![whatwg],
+    }
+}
+
+// An unfinished numeric reference or trailing backslash escape can gain
+// another character in the next chunk. Only use characters whose
+// interpretation is already stable to accept a host.
+fn stable_url_prefix(raw: &str, syntax: LinkSyntax) -> &str {
+    let mut trimmed = raw;
+    if matches!(syntax, LinkSyntax::MarkdownDest | LinkSyntax::CssUrl)
+        && let Some(bs_pos) = trimmed.rfind('\\')
+    {
+        let after_bs = trimmed.get(bs_pos.saturating_add(1)..).unwrap_or("");
+        let trailing_bs_count = trimmed
+            .get(..=bs_pos)
+            .unwrap_or("")
+            .chars()
+            .rev()
+            .take_while(|&c| c == '\\')
+            .count();
+        let is_odd_bs = trailing_bs_count % 2 == 1;
+        let unstable_escape = match syntax {
+            LinkSyntax::MarkdownDest => is_odd_bs && after_bs.is_empty(),
+            LinkSyntax::CssUrl => {
+                is_odd_bs
+                    && (after_bs.is_empty()
+                        || (after_bs.len() <= 6 && after_bs.chars().all(|c| c.is_ascii_hexdigit())))
+            }
+            LinkSyntax::HtmlAttr | LinkSyntax::Autolink => false,
+        };
+        if unstable_escape {
+            trimmed = trimmed.get(..bs_pos).unwrap_or("");
+        }
+    }
+    if let Some((prefix, after_amp)) = trimmed.rsplit_once('&')
         && (after_amp.is_empty()
             || after_amp.starts_with('#')
             || after_amp.starts_with(|c: char| c.is_ascii_alphabetic()))
@@ -456,7 +1074,7 @@ fn stable_url_prefix(raw: &str) -> &str {
     {
         return prefix;
     }
-    raw
+    trimmed
 }
 
 fn partial_ready_for_check(url: &str) -> bool {
@@ -467,7 +1085,10 @@ fn partial_ready_for_check(url: &str) -> bool {
     {
         return authority.contains(['/', '?', '#']);
     }
-    matches!(url_scheme(url), Some("javascript" | "vbscript" | "data"))
+    if let Some(scheme) = url_scheme(url) {
+        return !matches!(scheme, "http" | "https");
+    }
+    false
 }
 
 fn link_finding(
@@ -480,19 +1101,24 @@ fn link_finding(
         let value = if candidate.complete || is_eof {
             candidate.value
         } else {
-            stable_url_prefix(candidate.value)
+            stable_url_prefix(candidate.value, candidate.syntax)
         };
-        let url = link_spelling(value);
-        let refused = if candidate.complete || is_eof || partial_ready_for_check(&url) {
-            classify_disallowed_url(&url, allowed_hosts)
-        } else if candidate.start < drop_before {
+        let spellings = candidate_spellings(value, candidate.syntax);
+        let mut any_unchecked = false;
+        for url in &spellings {
+            if candidate.complete || is_eof || partial_ready_for_check(url) {
+                if let Some(host_or_scheme) = classify_disallowed_url(url, allowed_hosts) {
+                    return Some(StreamFindingKind::DisallowedLink { host_or_scheme });
+                }
+            } else {
+                any_unchecked = true;
+            }
+        }
+        if any_unchecked && candidate.start < drop_before {
             // Dropping the opener would lose the ability to inspect subsequent chunks.
-            Some("oversized_unclosed_link".to_owned())
-        } else {
-            None
-        };
-        if let Some(host_or_scheme) = refused {
-            return Some(StreamFindingKind::DisallowedLink { host_or_scheme });
+            return Some(StreamFindingKind::DisallowedLink {
+                host_or_scheme: "oversized_unclosed_link".to_owned(),
+            });
         }
     }
     None
@@ -564,8 +1190,9 @@ pub enum ToolDeltaError {
         /// Configured byte cap.
         max_bytes: usize,
     },
-    /// Completed tool-call payload is not valid JSON.
-    #[error("completed tool-call payload is not valid JSON")]
+    /// Completed tool-call payload is not valid strict JSON (or contains
+    /// duplicate object keys, precision-loss numbers, or trailing bytes).
+    #[error("completed tool-call payload is not valid strict JSON")]
     InvalidJson,
 }
 
@@ -602,15 +1229,21 @@ impl ToolCallDeltaBuffer {
         Ok(())
     }
 
-    /// Finalises the buffered tool call, verifying that it parses as complete
-    /// JSON before returning the whole payload (`INS-241`).
+    /// Finalises the buffered tool call, verifying via [`tatarus_canon::parse`]
+    /// that it parses as complete strict JSON with zero duplicate keys, zero
+    /// trailing bytes, and RFC 8785 safe numbers before returning the payload
+    /// (`INS-241`, `TG-AUD-089`).
     ///
     /// # Errors
     /// Returns [`ToolDeltaError::InvalidJson`] if the accumulated deltas do
-    /// not form a valid JSON value.
+    /// not form a valid strict JSON object/value.
     pub fn complete(self) -> Result<String, ToolDeltaError> {
-        let _: serde_json::Value =
-            serde_json::from_str(&self.buffer).map_err(|_| ToolDeltaError::InvalidJson)?;
+        let limits = tatarus_canon::Limits {
+            max_bytes: self.max_bytes,
+            ..tatarus_canon::Limits::DEFAULT
+        };
+        let _ = tatarus_canon::parse(self.buffer.as_bytes(), &limits)
+            .map_err(|_| ToolDeltaError::InvalidJson)?;
         Ok(self.buffer)
     }
 }

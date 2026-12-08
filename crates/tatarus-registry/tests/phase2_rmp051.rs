@@ -20,10 +20,12 @@ use tatarus_core::{
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, keymanager::RootKeyClass, sha256};
 use tatarus_registry::pin::{Pin, pin_tool_definition};
 use tatarus_registry::{
-    AgentEntry, Audience, BackendEntry, EntryKind, IMAGE_DIGEST_SELECTOR_PREFIX, PAYLOAD_TYPE,
-    Registry, RegistryError, RegistryFile, RemoteSaasMcpEntry, ReviewPolicy, ReviewRenewalError,
-    ReviewRenewalPayload, ReviewStatus, SourceLabels, SpireRegistrationError, ToolEntry,
-    ValidationError, sign_registry, validate, verify_review_renewal,
+    AgentEntry, Audience, BackendEntry, EntryKind, FindingCode, Grant,
+    IMAGE_DIGEST_SELECTOR_PREFIX, MAX_REVIEW_WINDOW_DAYS, PAYLOAD_TYPE,
+    REVIEW_RENEWAL_PAYLOAD_TYPE, Registry, RegistryError, RegistryFile, RemoteSaasMcpEntry,
+    ReviewPolicy, ReviewRenewalError, ReviewRenewalPayload, ReviewStatus, RouteEntry,
+    SERVICE_ACCOUNT_SELECTOR_PREFIX, SourceLabels, SpireRegistrationError, ToolEntry, ToolVerdict,
+    ValidationError, lint, sign_registry, validate, verify_review_renewal,
 };
 use tatarus_trust::{
     Role, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard, sign_statement,
@@ -175,12 +177,37 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
         )
         .expect("remote tool indexed");
     assert_eq!(remote.effective_output_zone(tool), DataZone::Zone3);
+    // AG-AUD-008: generic Registry::tool / tools_in_scope / scope_of / check_tools_list resolve remote_saas_mcp too.
+    assert!(
+        registry
+            .tool(
+                &BackendName::parse("saas-crm").unwrap(),
+                &ToolName::parse("crm.search").unwrap()
+            )
+            .is_some()
+    );
+    assert_eq!(
+        registry
+            .tools_in_scope(
+                &BackendName::parse("saas-crm").unwrap(),
+                &ScopeName::parse("crm:read").unwrap()
+            )
+            .len(),
+        1
+    );
+    let verdict = registry.check_tools_list_at(
+        &BackendName::parse("saas-crm").unwrap(),
+        std::slice::from_ref(&tool.definition),
+        NOW,
+    );
+    assert_eq!(verdict.verdict(0), Some(ToolVerdict::Visible));
     assert!(matches!(
         registry.entry_by_resource(&ResourceUri::parse("https://mcp.saas-crm.example/v1").unwrap()),
         Some(Audience::RemoteSaasMcp(r)) if r.name.as_str() == "saas-crm"
     ));
 
     // OAuth-issuer-only pin (without TLS SPKI) is also accepted per SUP-046.
+    // Note: without `review`, its runtime `review_status` fails closed to `Quarantined` (Grok-5 / TG-AUD-101).
     let mut oauth_only = RemoteSaasMcpEntry::new(
         BackendName::parse("saas-docs").unwrap(),
         Namespace::parse("sales").unwrap(),
@@ -195,8 +222,60 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
         Effect::ReadOnly,
         DataZone::Zone3,
     ));
+    assert_eq!(oauth_only.review_status(NOW), ReviewStatus::Quarantined);
+    let reg_unreviewed = reviewers
+        .load(&RegistryFile::new(1, domain(), NOW).with_remote_saas_mcp(oauth_only.clone()))
+        .unwrap();
+    let quarantined_verdict = reg_unreviewed.check_tools_list_at(
+        &BackendName::parse("saas-docs").unwrap(),
+        std::slice::from_ref(&oauth_only.tools[0].definition),
+        NOW,
+    );
+    assert_eq!(
+        quarantined_verdict.verdict(0),
+        Some(ToolVerdict::HiddenUnregistered),
+        "quarantined remote_saas_mcp must hide all served tools"
+    );
+
+    // Agent grants and routes targeting remote_saas_mcp are resolved cleanly (AG-AUD-008).
+    let mut sales_agent = AgentEntry::new(
+        BackendName::parse("sales-bot").unwrap(),
+        spiffe("sales", "sales-bot"),
+        ResourceUri::parse("https://agents.eval.example/sales-bot").unwrap(),
+        person("person:alice"),
+    )
+    .with_trust_tier(TrustTier::new(1).unwrap());
+    sales_agent.grants.push(Grant {
+        backend: BackendName::parse("saas-crm").unwrap(),
+        scopes: vec![ScopeName::parse("crm:read").unwrap()],
+    });
+    let sales_route = RouteEntry {
+        id: tatarus_core::RouteId::parse("saas-crm-route").unwrap(),
+        namespace: Namespace::parse("sales").unwrap(),
+        backend: BackendName::parse("saas-crm").unwrap(),
+        asynchronous: false,
+        rate_per_minute: Some(120),
+    };
+    let full_remote_file = RegistryFile::new(1, domain(), NOW)
+        .with_remote_saas_mcp(valid_remote_entry())
+        .with_agent(sales_agent)
+        .with_route(sales_route);
+    assert!(validate(&full_remote_file).is_ok());
+
+    // Lint checks remote_saas_mcp tools too (AG-AUD-008).
+    let mut unlabelled_remote = valid_remote_entry();
+    unlabelled_remote.tools[0] = unlabelled_remote.tools[0]
+        .clone()
+        .with_source_labels(SourceLabels::new(false, false));
+    let findings = lint(
+        &RegistryFile::new(1, domain(), NOW).with_remote_saas_mcp(unlabelled_remote),
+        NOW,
+    );
     assert!(
-        validate(&RegistryFile::new(1, domain(), NOW).with_remote_saas_mcp(oauth_only)).is_ok()
+        findings
+            .iter()
+            .any(|f| f.code == FindingCode::UntrustedSourceUnlabelled
+                && f.subject == "saas-crm/crm.search")
     );
 
     // 1. Missing both TLS SPKI pin and OAuth issuer -> refused (SUP-046).
@@ -208,13 +287,17 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
         Err(ValidationError::RemotePinMissing { .. })
     ));
 
-    // 2. Bad origins (HTTP, IPv4, hex IP, path, userinfo) -> refused (SUP-046).
+    // 2. Bad origins (HTTP, IPv4, hex IP, path, userinfo, single-label localhost, .local, .internal) -> refused (SUP-046, TG-AUD-100).
     for bad_origin in [
         "http://mcp.saas-crm.example",
         "https://169.254.169.254",
         "https://0xa9fea9fe",
         "https://mcp.saas-crm.example/path",
         "https://user@mcp.saas-crm.example",
+        "https://localhost",
+        "https://localhost:8443",
+        "https://kubernetes.default.svc.cluster.local",
+        "https://mcp.internal",
     ] {
         let mut bad = valid_remote_entry();
         bad.origin = bad_origin.to_owned();
@@ -314,6 +397,16 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
         validate(&RegistryFile::new(1, domain(), NOW).with_remote_saas_mcp(mutating_helper)),
         Err(ValidationError::HelperToolNotReadOnly { .. })
     ));
+
+    // 9. Review schedule exceeding MAX_REVIEW_WINDOW_DAYS (366 days) is refused at validate (AG-AUD-007).
+    let decadal_review = valid_remote_entry().with_review(ReviewPolicy::new(
+        person("person:alice"),
+        NOW.plus(DAY.saturating_mul(u32::try_from(MAX_REVIEW_WINDOW_DAYS + 1).unwrap())),
+    ));
+    assert!(matches!(
+        validate(&RegistryFile::new(1, domain(), NOW).with_remote_saas_mcp(decadal_review)),
+        Err(ValidationError::ReviewWindowTooLong { .. })
+    ));
 }
 
 #[test]
@@ -358,6 +451,7 @@ fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_de
     let registry = reviewers.load(&file).unwrap();
 
     // Only workload entries emit SPIRE registrations; remote_saas_mcp is excluded (SUP-047/048).
+    // TG-AUD-069: Both `k8s:ns:<ns>` AND `k8s:sa:<sa>` are emitted alongside `k8s:pod-image-digest:...`.
     let regs = registry.spire_registrations().unwrap();
     assert_eq!(regs.len(), 2);
     assert_eq!(regs[0].entry_kind, EntryKind::Agent);
@@ -367,15 +461,38 @@ fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_de
         agent_digest.to_prefixed()
     )));
     assert!(regs[0].selectors.contains(&"k8s:ns:finance".to_owned()));
+    assert!(
+        regs[0]
+            .selectors
+            .contains(&format!("{SERVICE_ACCOUNT_SELECTOR_PREFIX}planner"))
+    );
     assert_eq!(regs[1].entry_kind, EntryKind::Backend);
     assert_eq!(regs[1].image_digest, backend_digest);
     assert!(regs[1].selectors.contains(&format!(
         "{IMAGE_DIGEST_SELECTOR_PREFIX}{}",
         backend_digest.to_prefixed()
     )));
+    assert!(
+        regs[1]
+            .selectors
+            .contains(&format!("{SERVICE_ACCOUNT_SELECTOR_PREFIX}ledger"))
+    );
 
-    // MED-023: deployment/upgrade allowed 1 day before review date, blocked on review date.
+    // MED-023 & TG-AUD-031: deployment/upgrade allowed 1 day before review date, blocked on review date.
     let one_day_before = review_due.minus(DAY);
+    assert_eq!(
+        registry
+            .spire_registrations_at(one_day_before)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        registry
+            .spire_registrations_at(review_due)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         registry
             .spire_registration_for(&spiffe("finance", "planner"), one_day_before)
@@ -482,9 +599,11 @@ fn gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner
         ReviewStatus::DeploymentsBlocked
     );
 
-    // MED-025: renewal requires owner + one other distinct person.
+    // MED-025 + M-141-1 + AG-AUD-007: renewal requires REVIEW_RENEWAL_PAYLOAD_TYPE, matching trust_domain,
+    // owner + one other distinct person, and <= MAX_REVIEW_WINDOW_DAYS horizon.
     let entry_name = BackendName::parse("planner").unwrap();
     let renewal = ReviewRenewalPayload {
+        trust_domain: domain(),
         entry_name: entry_name.clone(),
         owner: person("person:alice"),
         previous_review_due_at: due,
@@ -492,8 +611,76 @@ fn gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner
     };
     let renewal_bytes = canonical_bytes_of(&renewal).unwrap();
 
+    // Full-registry PAYLOAD_TYPE domain confusion -> refused (M-141-1).
+    let wrong_type_env = sign_statement(
+        PAYLOAD_TYPE,
+        &renewal_bytes,
+        &[&reviewers.alice, &reviewers.bob],
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_review_renewal(
+            &entry_name,
+            &policy,
+            &wrong_type_env,
+            &reviewers.roots,
+            one_sec_past
+        ),
+        Err(ReviewRenewalError::Statement(_))
+    ));
+
+    // Wrong trust_domain -> refused (M-141-1).
+    let foreign_domain = ReviewRenewalPayload {
+        trust_domain: TrustDomain::parse("other.example").unwrap(),
+        ..renewal.clone()
+    };
+    let foreign_env = sign_statement(
+        REVIEW_RENEWAL_PAYLOAD_TYPE,
+        &canonical_bytes_of(&foreign_domain).unwrap(),
+        &[&reviewers.alice, &reviewers.bob],
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_review_renewal(
+            &entry_name,
+            &policy,
+            &foreign_env,
+            &reviewers.roots,
+            one_sec_past
+        ),
+        Err(ReviewRenewalError::TrustDomainMismatch)
+    ));
+
+    // Excessive extension window (> 366 days from `now`) -> refused (AG-AUD-007).
+    let excessive_window = ReviewRenewalPayload {
+        new_review_due_at: one_sec_past
+            .plus(DAY.saturating_mul(u32::try_from(MAX_REVIEW_WINDOW_DAYS + 1).unwrap())),
+        ..renewal.clone()
+    };
+    let excessive_env = sign_statement(
+        REVIEW_RENEWAL_PAYLOAD_TYPE,
+        &canonical_bytes_of(&excessive_window).unwrap(),
+        &[&reviewers.alice, &reviewers.bob],
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_review_renewal(
+            &entry_name,
+            &policy,
+            &excessive_env,
+            &reviewers.roots,
+            one_sec_past
+        ),
+        Err(ReviewRenewalError::WindowTooLong { .. })
+    ));
+
     // Owner alone -> refused.
-    let owner_only = sign_statement(PAYLOAD_TYPE, &renewal_bytes, &[&reviewers.alice]).unwrap();
+    let owner_only = sign_statement(
+        REVIEW_RENEWAL_PAYLOAD_TYPE,
+        &renewal_bytes,
+        &[&reviewers.alice],
+    )
+    .unwrap();
     assert!(matches!(
         verify_review_renewal(
             &entry_name,
@@ -507,7 +694,7 @@ fn gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner
 
     // Two people neither of whom is owner (bob + carol) -> refused.
     let non_owners = sign_statement(
-        PAYLOAD_TYPE,
+        REVIEW_RENEWAL_PAYLOAD_TYPE,
         &renewal_bytes,
         &[&reviewers.bob, &reviewers.carol],
     )
@@ -529,7 +716,7 @@ fn gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner
         ..renewal.clone()
     };
     let stale_env = sign_statement(
-        PAYLOAD_TYPE,
+        REVIEW_RENEWAL_PAYLOAD_TYPE,
         &canonical_bytes_of(&stale_renewal).unwrap(),
         &[&reviewers.alice, &reviewers.bob],
     )
@@ -547,7 +734,7 @@ fn gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner
 
     // Owner (alice) + second person (bob) with advancing date -> accepted!
     let valid_env = sign_statement(
-        PAYLOAD_TYPE,
+        REVIEW_RENEWAL_PAYLOAD_TYPE,
         &renewal_bytes,
         &[&reviewers.alice, &reviewers.bob],
     )

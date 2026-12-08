@@ -37,6 +37,10 @@ const TEN_POW_21: f64 = 1e21;
 /// the same rule does, so that both refuse the same documents.
 const MAX_LARGE_SPELLING: usize = 64;
 
+/// The longest spelling, in bytes/characters, that any JSON number token may
+/// have (`TG-AUD-050`), matching the Python and Go JCS contract oracles.
+pub(crate) const MAX_NUMBER_SPELLING: usize = 4096;
+
 /// The member name under which `serde_json` hands a number to a visitor when
 /// its `arbitrary_precision` feature is on.
 ///
@@ -174,10 +178,27 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Enforces [`MAX_NUMBER_SPELLING`] across all JSON numbers when reading
+    /// from [`Source::TrackedText`].
+    fn check_tracked_number_len<E: DeError>(&self) -> Result<(), E> {
+        if let Source::TrackedText { input, consumed } = self.source
+            && consumed.get() > MAX_NUMBER_SPELLING
+        {
+            let Some(token) = last_number_token(input, consumed.get()) else {
+                return Err(self.fail(Failure::TokenMismatch));
+            };
+            if token.len() > MAX_NUMBER_SPELLING {
+                return Err(self.fail(Failure::NumberOutOfRange));
+            }
+        }
+        Ok(())
+    }
+
     /// A number the tokenizer reported as an unsigned integer. It has no
     /// fraction and no exponent, and JSON allows neither a leading zero nor
     /// a plus sign, so the digits of `n` are the spelling.
     fn number_from_u64<E: DeError>(&self, n: u64) -> Result<Number, E> {
+        self.check_tracked_number_len()?;
         match Number::from_u64(n) {
             Ok(number) => Ok(number),
             Err(_) => self.large(Reported::Unsigned(n)),
@@ -186,6 +207,7 @@ impl<'a> Session<'a> {
 
     /// As [`Session::number_from_u64`], for a negative number.
     fn number_from_i64<E: DeError>(&self, n: i64) -> Result<Number, E> {
+        self.check_tracked_number_len()?;
         match Number::from_i64(n) {
             Ok(number) => Ok(number),
             Err(_) => self.large(Reported::Signed(n)),
@@ -193,6 +215,7 @@ impl<'a> Session<'a> {
     }
 
     fn number_from_f64<E: DeError>(&self, x: f64) -> Result<Number, E> {
+        self.check_tracked_number_len()?;
         // Written so that NaN takes the careful path, although a tokenizer
         // reading JSON text never reports one.
         if x.abs() < TWO_POW_53 {

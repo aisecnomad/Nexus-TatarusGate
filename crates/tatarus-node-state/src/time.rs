@@ -118,8 +118,11 @@ pub fn sign_freshness_statement(
 pub struct AuthenticatedTimeGuard {
     cluster: String,
     max_skew: Duration,
+    trusted_nts_keys: std::collections::BTreeSet<KeyId>,
+    last_authority_at: Option<UnixMillis>,
     last_verified_at: Option<UnixMillis>,
     last_revocation_seq: u64,
+    last_bundle_version: u64,
 }
 
 impl AuthenticatedTimeGuard {
@@ -129,24 +132,31 @@ impl AuthenticatedTimeGuard {
         Self {
             cluster: cluster.into(),
             max_skew,
+            trusted_nts_keys: std::collections::BTreeSet::new(),
+            last_authority_at: None,
             last_verified_at: None,
             last_revocation_seq: 0,
+            last_bundle_version: 0,
         }
+    }
+
+    /// Registers a trusted RFC 8915 NTS server key ID (`NTG-SWARM-044`).
+    pub fn register_nts_key(&mut self, key_id: KeyId) {
+        self.trusted_nts_keys.insert(key_id);
     }
 
     /// Validates an offered time sample against authentication, skew, and monotonicity rules.
     ///
     /// # Errors
-    /// Refuses unauthenticated sources, excessive skew, or backward time jumps.
+    /// Refuses unauthenticated sources, unregistered NTS keys, excessive skew, or backward time jumps.
     pub fn accept_time_sample(
         &mut self,
         kind: &TimeSourceKind,
         sample_time: UnixMillis,
         local_now: UnixMillis,
     ) -> Result<UnixMillis, TimeError> {
-        match kind {
-            TimeSourceKind::UnauthenticatedNtp => return Err(TimeError::UnauthenticatedSource),
-            TimeSourceKind::AuthenticatedNts { .. } | TimeSourceKind::SignedFreshnessStatement => {}
+        if matches!(kind, TimeSourceKind::UnauthenticatedNtp) {
+            return Err(TimeError::UnauthenticatedSource);
         }
         let skew = sample_time.abs_diff(local_now);
         if skew > self.max_skew {
@@ -155,11 +165,19 @@ impl AuthenticatedTimeGuard {
                 max_ms: self.max_skew.as_millis(),
             });
         }
-        if let Some(last) = self.last_verified_at
-            && sample_time < last
+        if let TimeSourceKind::AuthenticatedNts { server_key_id } = kind
+            && !self.trusted_nts_keys.contains(server_key_id)
+        {
+            return Err(TimeError::UnauthenticatedSource);
+        }
+        if self
+            .last_authority_at
+            .is_some_and(|last| sample_time < last)
+            || self.last_verified_at.is_some_and(|last| sample_time < last)
         {
             return Err(TimeError::Rollback);
         }
+        self.last_authority_at = Some(sample_time);
         Ok(sample_time)
     }
 
@@ -168,7 +186,7 @@ impl AuthenticatedTimeGuard {
     ///
     /// # Errors
     /// Fails closed on bad signature, wrong cluster, unauthenticated `time_source`,
-    /// excessive skew, or sequence/time rollback.
+    /// excessive skew, or sequence/bundle/time rollback (`TG-AUD-074`).
     pub fn accept_freshness_statement(
         &mut self,
         envelope: &Envelope,
@@ -205,16 +223,27 @@ impl AuthenticatedTimeGuard {
         if !ALLOWED_TIME_SOURCES.contains(&statement.time_source.as_str()) {
             return Err(TimeError::UnauthenticatedSource);
         }
+        if !roots
+            .roots_for(RootKeyClass::Freshness, statement.authenticated_at)
+            .into_iter()
+            .any(|root| root.key.key_id() == expected_kid)
+        {
+            return Err(TimeError::Signature);
+        }
+        if statement.revocation_seq < self.last_revocation_seq
+            || statement.bundle_version < self.last_bundle_version
+        {
+            return Err(TimeError::Rollback);
+        }
         let _ = self.accept_time_sample(
             &TimeSourceKind::SignedFreshnessStatement,
             statement.authenticated_at,
             local_now,
         )?;
-        if statement.revocation_seq < self.last_revocation_seq {
-            return Err(TimeError::Rollback);
-        }
-        self.last_verified_at = Some(statement.authenticated_at);
+        let floor = statement.authenticated_at.min(local_now);
+        self.last_verified_at = Some(self.last_verified_at.map_or(floor, |prev| prev.max(floor)));
         self.last_revocation_seq = statement.revocation_seq;
+        self.last_bundle_version = statement.bundle_version;
         Ok(statement)
     }
 
@@ -245,5 +274,11 @@ impl AuthenticatedTimeGuard {
     #[must_use]
     pub const fn last_revocation_seq(&self) -> u64 {
         self.last_revocation_seq
+    }
+
+    /// Last verified policy bundle version (`TG-AUD-074`).
+    #[must_use]
+    pub const fn last_bundle_version(&self) -> u64 {
+        self.last_bundle_version
     }
 }

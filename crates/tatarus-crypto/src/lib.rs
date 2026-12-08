@@ -36,10 +36,9 @@
 //!   `Display` and no `Serialize`, and is erased when dropped where the
 //!   library allows it.
 //! * **A verified value has its own type.** [`dsse::verify`] returns a
-//!   [`dsse::VerifiedEnvelope`], and [`jws::verify_compact`],
-//!   [`jws::verify_compact_pinned`] and [`jws::verify_compact_rs256_pinned`]
-//!   return a [`jws::VerifiedCompact`]; a payload cannot be read as trusted
-//!   without one.
+//!   [`dsse::VerifiedEnvelope`], and [`jws::verify_compact_pinned`] and
+//!   [`jws::verify_compact_rs256_pinned`] return a [`jws::VerifiedCompact`]; a
+//!   payload cannot be read as trusted without one.
 //!
 //! # ECDSA signatures are not identifiers
 //!
