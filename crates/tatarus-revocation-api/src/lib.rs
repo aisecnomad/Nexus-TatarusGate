@@ -197,6 +197,15 @@ async fn read_json<T: DeserializeOwned>(
     parse_as(&body, &REQUEST_LIMITS).map_err(|_| (Reason::MalformedRequest, Stage::Validate))
 }
 
+/// Acquires the revocation authority mutex, recovering from poisoning rather
+/// than permanently blackholing distribution reads/streams.
+///
+/// # Invariants
+/// `Authority::commit_entry` durably appends to the signed revocation journal
+/// before performing only panic-free in-memory updates (`saturating_add`,
+/// `BTreeMap::insert`, `Vec::push`), and revocations are strictly append-only
+/// and monotonic. Recovering a poisoned guard preserves fail-closed serving
+/// from consistent `entries`/`revoked` state.
 pub(crate) fn lock_authority(authority: &Mutex<Authority>) -> MutexGuard<'_, Authority> {
     authority.lock().unwrap_or_else(PoisonError::into_inner)
 }

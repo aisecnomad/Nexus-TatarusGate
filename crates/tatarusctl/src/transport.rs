@@ -275,6 +275,16 @@ fn retryable_accept_error(error: &std::io::Error) -> bool {
     )
 }
 
+/// Acquires the revocation authority mutex, recovering from poisoning rather
+/// than terminating the operator listener.
+///
+/// # Invariants
+/// `Authority::commit_entry` durably appends to the signed revocation journal
+/// first and performs only panic-free in-memory bookkeeping afterwards
+/// (`saturating_add`, `BTreeMap::insert`, `Vec::push`), and entries are
+/// strictly append-only/monotonic. Recovering a poisoned guard therefore keeps
+/// `entries`/`revoked` coherent with the journal without dropping revocations,
+/// whereas dropping the listener would block emergency kill submissions.
 fn lock_authority(state: &Mutex<Authority>) -> MutexGuard<'_, Authority> {
     match state.lock() {
         Ok(guard) => guard,
@@ -285,13 +295,17 @@ fn lock_authority(state: &Mutex<Authority>) -> MutexGuard<'_, Authority> {
     }
 }
 
+const fn operator_uid_allowed(peer_uid: u32, expected_uid: u32) -> bool {
+    peer_uid == expected_uid || peer_uid == 0
+}
+
 fn verify_operator_peer_cred(stream: &UnixStream, expected_uid: u32) -> Result<()> {
     let cred = stream
         .peer_cred()
         .context("inspect operator socket peer credentials")?;
     ensure!(
-        cred.uid() == expected_uid,
-        "operator socket peer uid {} does not match authority uid {}",
+        operator_uid_allowed(cred.uid(), expected_uid),
+        "operator socket peer uid {} does not match authority uid {} or root (0)",
         cred.uid(),
         expected_uid
     );
@@ -527,7 +541,13 @@ mod tests {
         let (_client, server) = UnixStream::pair()?;
         let own_uid = geteuid().as_raw();
         verify_operator_peer_cred(&server, own_uid)?;
-        assert!(verify_operator_peer_cred(&server, own_uid.wrapping_add(1)).is_err());
+        let wrong_uid = if own_uid == u32::MAX { 1 } else { own_uid + 1 };
+        if own_uid != 0 {
+            assert!(verify_operator_peer_cred(&server, wrong_uid).is_err());
+        }
+        assert!(operator_uid_allowed(1000, 1000));
+        assert!(operator_uid_allowed(0, 1000));
+        assert!(!operator_uid_allowed(1001, 1000));
         Ok(())
     }
 }
