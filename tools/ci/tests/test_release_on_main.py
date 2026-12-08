@@ -233,6 +233,18 @@ class TheWorkflowCallsTheScript(unittest.TestCase):
         for later in ("      - name: Install the pinned slsa-verifier", "      - name: Gate, first check"):
             self.assertLess(condition, text.index(later), later)
 
+    def test_the_build_preflight_refuses_an_off_main_tag_before_provenance_signs(self):
+        step = workflow_step("Preflight — refuse a tag off main before signing provenance")
+        self.assertIn("IS_TAG: ${{ github.ref_type == 'tag' }}", step)
+        calls = [line.strip() for line in step.splitlines() if "release_on_main.sh" in line]
+        self.assertEqual(calls, ['tools/ci/release_on_main.sh "$GITHUB_SHA" "$IS_TAG"'])
+        for weakening in ("\n        if:", "continue-on-error", "|| true", "set +e"):
+            self.assertNotIn(weakening, "\n" + step, weakening)
+        text = WORKFLOW.read_text(encoding="utf-8")
+        preflight = text.index("      - name: Preflight — refuse a tag off main before signing provenance")
+        for later in ("      - name: Archive the source", "  provenance:"):
+            self.assertLess(preflight, text.index(later), later)
+
 
 def code_lines(text):
     """Lines without blank lines and comment lines, read the way bash and the
@@ -426,6 +438,14 @@ BUILD_AND_PROVENANCE_JOBS = [
     '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
     '        with:',
     '          persist-credentials: false',
+    '          fetch-depth: 0',
+    '      - name: Preflight — refuse a tag off main before signing provenance',
+    '        env:',
+    "          IS_TAG: ${{ github.ref_type == 'tag' }}",
+    '        run: |',
+    '          set -euo pipefail',
+    '          git fetch --no-tags --quiet origin main',
+    '          tools/ci/release_on_main.sh "$GITHUB_SHA" "$IS_TAG"',
     '      - name: Archive the source',
     '        run: git archive --format=tar.gz --output "$RUNNER_TEMP/source.tar.gz" HEAD',
     '      - name: Hash the archive',
