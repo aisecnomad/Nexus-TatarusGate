@@ -377,12 +377,36 @@ fn fill(authority: &mut Authority, tenant: &str) -> usize {
         .count()
 }
 
-/// `CC-SWARM-013`: tenants that each stay within their own cap do not take the whole automated
-/// pool. A tenant is admitted while it holds fewer automated entries than the pool has free, so
-/// the last of the pool goes to the tenants that hold least, and one that has written nothing is
-/// admitted for as long as a slot is free.
+fn operator(n: usize) -> Kill {
+    Kill::operator(
+        workload_selector("ops", &format!("w{n}")),
+        "operator:alice",
+        "manual_kill",
+    )
+}
+
+/// How many automated writes each tenant name gets when one name after another writes until it
+/// is refused, by the rule alone: under its cap, and holding fewer than are free. The names
+/// that got none are left out.
+fn fills_by_the_rule(mut free: usize, cap: usize) -> Vec<usize> {
+    let mut fills = Vec::new();
+    while free > 0 {
+        let mut held = 0;
+        while held < cap && held < free {
+            held = held.saturating_add(1);
+            free = free.saturating_sub(1);
+        }
+        fills.push(held);
+    }
+    fills
+}
+
+/// `CC-SWARM-013`: the tenants that hold entries do not take the whole automated pool between
+/// them. A tenant is admitted while it holds fewer automated entries than the pool has free, so
+/// the last of the pool goes to the tenants that hold least, and one that has written nothing
+/// is admitted while a slot is free. Each new name halves what is left, until nothing is.
 #[test]
-fn tenants_within_their_caps_do_not_take_the_pool_from_a_tenant_that_holds_nothing() -> Result<()> {
+fn the_last_of_the_pool_goes_to_the_tenants_that_hold_least() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("revocations.jsonl");
     Authority::initialize(&path)?;
@@ -404,17 +428,24 @@ fn tenants_within_their_caps_do_not_take_the_pool_from_a_tenant_that_holds_nothi
         0
     );
 
+    // A revocation it already made is still answered, with the record it was given then:
+    // a refused tenant can send again what it sent before.
+    let room = authority.remaining_operator_slots();
+    let again = authority.kill(automated("tenant-7", 0))?;
+    assert_eq!(again.body.payload.selector, user_selector("tenant-7", "u0"));
+    assert_eq!(authority.remaining_operator_slots(), room);
+
     // A tenant that has written nothing still has room, and its deactivations land: as many
     // as it was told.
     assert_eq!(authority.remaining_automated_slots_for_tenant("victim"), 3);
     assert_eq!(fill(&mut authority, "victim"), 3);
-    // So does the next one, for as long as a slot is free.
+    // So does the next one, while a slot is free. Each takes half of what is left, and the
+    // one that comes when nothing is left gets nothing: the rule is no floor for a tenant.
     assert_eq!(fill(&mut authority, "late"), 1);
     assert_eq!(fill(&mut authority, "later"), 1);
-    assert_eq!(fill(&mut authority, "last"), 0);
-
-    // The count a caller is told is the count it gets.
+    assert_eq!(authority.remaining_automated_pool_slots(), 0);
     assert_eq!(authority.remaining_automated_slots_for_tenant("last"), 0);
+    assert_eq!(fill(&mut authority, "last"), 0);
 
     // The rule holds after a restart: it reads only what the journal holds.
     drop(authority);
@@ -461,8 +492,17 @@ fn the_fair_share_rule_holds_for_any_order_of_writes() -> Result<()> {
         let name = format!("tenant-{tenant}");
         let free = pool - total;
         let expected = held[tenant] < cap.per_tenant_automated_cap && held[tenant] < free;
+        // What the tenant is told is how far it would get alone: each of its writes adds
+        // one to what it holds and takes one from what is free.
+        let alone = (0..)
+            .take_while(|more| {
+                held[tenant] + more < cap.per_tenant_automated_cap
+                    && held[tenant] + more < free - more
+            })
+            .count();
+        assert_eq!(alone > 0, expected, "write {write}, {name}");
         let told = authority.remaining_automated_slots_for_tenant(&name);
-        assert_eq!(told > 0, expected, "write {write}, {name}");
+        assert_eq!(told, alone, "write {write}, {name}");
         let landed = authority.kill(automated(&name, write)).is_ok();
         assert_eq!(landed, expected, "write {write}, {name}");
         if landed {
@@ -491,5 +531,130 @@ fn the_fair_share_rule_holds_for_any_order_of_writes() -> Result<()> {
     // The operator reserve was never touched.
     assert_eq!(authority.remaining_operator_slots(), 240 - total - told);
     assert!(authority.remaining_operator_slots() >= 40);
+    Ok(())
+}
+
+/// What the rule does not give. A tenant that has written nothing may take half of what is
+/// free, so enough tenant names use up the pool, and the one after them is refused its first
+/// revocation: fourteen names here, seventeen with the default numbers, where the cap alone
+/// allowed it with eight. The authority is not told which tenants exist.
+#[test]
+fn enough_tenant_names_use_up_the_pool() -> Result<()> {
+    // The default numbers, by the rule alone: seven tenants at their cap, then halves.
+    let default = AuthorityCapacity::DEFAULT;
+    let by_default = fills_by_the_rule(
+        default.automated_pool_limit(),
+        default.per_tenant_automated_cap,
+    );
+    assert_eq!(
+        by_default,
+        [
+            1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 500, 250, 125, 63, 31, 16, 8, 4, 2, 1
+        ]
+    );
+    assert_eq!(by_default.len(), 17);
+
+    // The same shape at a tenth of the size, written to a journal.
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+    let cap = AuthorityCapacity::new(1_000, 200, 100)?;
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+    let expected = fills_by_the_rule(cap.automated_pool_limit(), cap.per_tenant_automated_cap);
+    assert_eq!(
+        expected,
+        [100, 100, 100, 100, 100, 100, 100, 50, 25, 13, 6, 3, 2, 1]
+    );
+    for (name, fills) in expected.iter().enumerate() {
+        assert_eq!(fill(&mut authority, &format!("name-{name}")), *fills);
+    }
+    assert_eq!(authority.remaining_automated_pool_slots(), 0);
+
+    // The tenant after them has never written, and its first revocation is refused, also
+    // after a restart. Nothing is released, so it stays refused.
+    let refused = authority.kill(automated("victim", 0)).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("automated revocation pool exhausted"),
+        "{refused}"
+    );
+    drop(authority);
+    let (mut reopened, _, _) = open_with_cap(&path, cap)?;
+    assert!(reopened.kill(automated("victim", 0)).is_err());
+    // An operator's kill for that tenant still lands, from the reserve.
+    reopened.kill(Kill::operator(
+        user_selector("victim", "u0"),
+        "operator:alice",
+        "manual_kill",
+    ))?;
+    Ok(())
+}
+
+/// The reserve is a number of operator kills, not a part of the journal that stays free.
+/// Operator kills past the reserve take from what automated writes could have had, and the
+/// rule then shares what is left of the journal. Once operators have used the reserve and
+/// automated writes the rest, the journal is full for everyone.
+#[test]
+fn operator_kills_past_the_reserve_leave_less_for_automated_writes() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+    let cap = AuthorityCapacity::new(100, 20, 10)?;
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+
+    // Sixty operator kills: forty more than the reserve. Forty slots are left, not eighty.
+    for n in 0..60 {
+        authority.kill(operator(n))?;
+    }
+    assert_eq!(authority.remaining_operator_slots(), 40);
+    assert_eq!(authority.remaining_automated_pool_slots(), 40);
+    assert_eq!(
+        authority.remaining_automated_slots_for_tenant("tenant-0"),
+        10
+    );
+
+    let fills: Vec<usize> = (0..7)
+        .map(|t| fill(&mut authority, &format!("tenant-{t}")))
+        .collect();
+    assert_eq!(fills, fills_by_the_rule(40, 10));
+    assert_eq!(fills, [10, 10, 10, 5, 3, 1, 1]);
+    assert_eq!(fill(&mut authority, "tenant-7"), 0);
+
+    // The journal is full: an operator's kill is refused too.
+    assert_eq!(authority.remaining_operator_slots(), 0);
+    let refused = authority.kill(operator(60)).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("revocation journal capacity exhausted"),
+        "{refused}"
+    );
+    Ok(())
+}
+
+/// Automated writes never take a slot of the reserve, so operators always get as many kills
+/// as the reserve over the life of a journal, and no more once automated writes have the rest.
+#[test]
+fn the_reserve_is_the_operator_kills_a_journal_is_sure_to_take() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+    let cap = AuthorityCapacity::new(100, 20, 10)?;
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+
+    // Automated writes take their whole pool first.
+    let taken: usize = (0..)
+        .map(|t| fill(&mut authority, &format!("tenant-{t}")))
+        .take_while(|fills| *fills > 0)
+        .sum();
+    assert_eq!(taken, cap.automated_pool_limit());
+    assert_eq!(authority.remaining_operator_slots(), 20);
+
+    // The reserve is still there, whole, and it is all there is.
+    for n in 0..20 {
+        authority.kill(operator(n))?;
+    }
+    assert!(authority.kill(operator(20)).is_err());
     Ok(())
 }

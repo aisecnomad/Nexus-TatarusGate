@@ -40,7 +40,8 @@ pub struct AuthorityCapacity {
     /// Entries reserved exclusively for [`KillOrigin::Operator`] kills (`<= max_entries`).
     pub operator_reserve: usize,
     /// Maximum [`KillOrigin::Automated`] entries any single tenant may occupy. A tenant
-    /// reaches it only while the automated pool has more than that free: see
+    /// reaches it only where the automated pool still has that many free before the tenant's
+    /// last write, and never holds more than half the pool, rounded up: see
     /// [`Authority::kill`].
     pub per_tenant_automated_cap: usize,
 }
@@ -672,8 +673,10 @@ impl Authority {
     /// Return the automated slots that are free: what is left of the automated pool, or of the
     /// journal where operator kills have taken more than their reserve.
     ///
-    /// An operator's gauge: no automated revocation lands once this is zero, and the entries of
-    /// a journal are not released.
+    /// An operator's gauge. A tenant is refused once it holds as many automated entries as
+    /// this, so the tenant that holds most is refused first: no tenant is refused for the pool
+    /// while this is above [`AuthorityCapacity::per_tenant_automated_cap`]. No automated
+    /// revocation lands once it is zero, and the entries of a journal are not released.
     #[must_use]
     pub fn remaining_automated_pool_slots(&self) -> usize {
         let journal = self.capacity.max_entries.saturating_sub(self.entries.len());
@@ -684,8 +687,9 @@ impl Authority {
         journal.min(pool)
     }
 
-    /// Return how many more automated writes `tenant` would be admitted for, with no other
-    /// tenant writing in between (see [`Self::kill`] for the rule).
+    /// Return how many more automated writes `tenant` would be admitted for, with nobody
+    /// else writing in between: no other tenant, and no operator past the reserve (see
+    /// [`Self::kill`] for the rule).
     #[must_use]
     pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
         let used = self.automated_by_tenant.get(tenant).copied().unwrap_or(0);
@@ -721,10 +725,10 @@ impl Authority {
                     tenant_used < self.capacity.per_tenant_automated_cap,
                     "per-tenant automated revocation capacity exhausted"
                 );
-                // The cap alone isolates tenants only while there are few of them: enough
-                // tenants, each within its cap, are the whole pool. So a tenant also holds
-                // fewer than are free. The last of the pool then goes to the tenants that hold
-                // least, and one that holds nothing is admitted while a slot is free.
+                // The cap alone keeps tenants apart only while the pool has room for every
+                // cap. So a tenant also holds fewer than are free: the last of the pool then
+                // goes to the tenants that hold least. It does not bound how many tenants
+                // there are, and each new one may take half of what is left.
                 ensure!(
                     tenant_used < free,
                     "tenant holds as many automated revocations as the pool has free; the rest is kept for tenants that hold fewer"
@@ -742,9 +746,19 @@ impl Authority {
     /// An operator kill is admitted while the journal has room. An automated write is admitted
     /// while the automated pool has a free slot, its tenant is under
     /// [`AuthorityCapacity::per_tenant_automated_cap`], and its tenant holds fewer automated
-    /// entries than the pool has free. The last rule is what keeps tenants apart when there are
-    /// many: no tenant is refused while it holds less than is left, so tenants within their caps
-    /// cannot leave nothing for one that has written nothing.
+    /// entries than the pool has free.
+    ///
+    /// What the last rule gives: the last `k` free slots go only to tenants that hold fewer
+    /// than `k`, a tenant that holds nothing is admitted while one slot is free, and the
+    /// tenants that already hold entries cannot use up the pool between them. What it costs:
+    /// a tenant is refused while slots are free, once it holds as many as are left.
+    ///
+    /// What it does not give: a floor for a tenant. The authority is not told which tenants
+    /// exist, and takes the tenant and the origin of a write from its caller. Each tenant
+    /// name that has written nothing may take half of what is free, rounded up, so enough
+    /// names use up the pool: seventeen with the default numbers, where the cap alone allowed
+    /// it with eight. Entries are not released, so after that no automated write lands for
+    /// anyone.
     pub fn kill(&mut self, kill: Kill) -> Result<Record<Kill>> {
         self.commit_entry(kill, false).map(|(record, _)| record)
     }
