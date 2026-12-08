@@ -12,6 +12,7 @@ package jcs
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +37,8 @@ const (
 	LimitLLMTextRequestBytes       = 16 << 20 // 16 MiB
 	LimitLLMMultimodalRequestBytes = 32 << 20 // 32 MiB
 	DefaultMaxDepth                = 64
+	DefaultMaxNodes                = 200_000
+	MaxNumberSpelling              = 4096
 
 	ToolDefinitionHashScheme = "rfc8785-jcs-v2"
 )
@@ -42,6 +46,7 @@ const (
 var (
 	ErrPayloadTooLarge = errors.New("jcs: payload exceeds route size limit")
 	ErrDepthExceeded   = errors.New("jcs: json nesting depth exceeded")
+	ErrTooManyNodes    = errors.New("jcs: json node count exceeded")
 	ErrDuplicateKey    = errors.New("jcs: duplicate object key rejected")
 	ErrMalformedJSON   = errors.New("jcs: malformed json")
 	ErrNonFiniteNumber = errors.New("jcs: non-finite float cannot be canonicalized")
@@ -59,11 +64,12 @@ const MaxSafeInteger = 1<<53 - 1
 type ParseOptions struct {
 	MaxBytes int
 	MaxDepth int
+	MaxNodes int
 }
 
 // ParseStrict parses JSON bytes while enforcing byte-size limits BEFORE parsing,
-// maximum nesting depth, strict UTF-8 validity, duplicate-key rejection at every
-// nesting level, and zero trailing tokens.
+// maximum nesting depth, maximum JSON node count, strict UTF-8 validity,
+// duplicate-key rejection at every nesting level, and zero trailing tokens.
 func ParseStrict(data []byte, opts ParseOptions) (any, error) {
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
@@ -72,6 +78,10 @@ func ParseStrict(data []byte, opts ParseOptions) (any, error) {
 	maxDepth := opts.MaxDepth
 	if maxDepth <= 0 {
 		maxDepth = DefaultMaxDepth
+	}
+	maxNodes := opts.MaxNodes
+	if maxNodes <= 0 {
+		maxNodes = DefaultMaxNodes
 	}
 	if len(data) > maxBytes {
 		return nil, fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(data), maxBytes)
@@ -85,9 +95,10 @@ func ParseStrict(data []byte, opts ParseOptions) (any, error) {
 		return nil, err
 	}
 
+	nodes := 0
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	val, err := parseValue(dec, 0, maxDepth)
+	val, err := parseValue(dec, 0, maxDepth, &nodes, maxNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -98,18 +109,22 @@ func ParseStrict(data []byte, opts ParseOptions) (any, error) {
 	return val, nil
 }
 
-func parseValue(dec *json.Decoder, depth, maxDepth int) (any, error) {
+func parseValue(dec *json.Decoder, depth, maxDepth int, nodes *int, maxNodes int) (any, error) {
 	if depth > maxDepth {
 		return nil, fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
+	}
+	*nodes++
+	if *nodes > maxNodes {
+		return nil, fmt.Errorf("%w: > %d", ErrTooManyNodes, maxNodes)
 	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMalformedJSON, err)
 	}
-	return parseToken(dec, tok, depth, maxDepth)
+	return parseToken(dec, tok, depth, maxDepth, nodes, maxNodes)
 }
 
-func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) (any, error) {
+func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int, nodes *int, maxNodes int) (any, error) {
 	switch t := tok.(type) {
 	case json.Delim:
 		switch t {
@@ -130,7 +145,7 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) (any, er
 				if _, exists := obj[key]; exists {
 					return nil, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
 				}
-				val, err := parseValue(dec, depth+1, maxDepth)
+				val, err := parseValue(dec, depth+1, maxDepth, nodes, maxNodes)
 				if err != nil {
 					return nil, err
 				}
@@ -147,7 +162,7 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) (any, er
 			}
 			arr := make([]any, 0)
 			for dec.More() {
-				val, err := parseValue(dec, depth+1, maxDepth)
+				val, err := parseValue(dec, depth+1, maxDepth, nodes, maxNodes)
 				if err != nil {
 					return nil, err
 				}
@@ -177,7 +192,8 @@ func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) (any, er
 // RFC 8785 JSON Canonicalization Scheme (JCS) bytes.
 func Canonicalize(v any) ([]byte, error) {
 	// If v is already a primitive/map/slice produced by ParseStrict, serialize directly;
-	// otherwise marshal to JSON first so structs respect their json tags.
+	// otherwise validate UTF-8 across reflected Go types before marshaling so
+	// encoding/json cannot silently replace invalid UTF-8 with U+FFFD.
 	switch v.(type) {
 	case nil, bool, string, json.Number, float64, float32, int, int64, int32, uint, uint64, uint32, []any, map[string]any:
 		var buf bytes.Buffer
@@ -186,6 +202,9 @@ func Canonicalize(v any) ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	default:
+		if err := validateReflectUTF8(v); err != nil {
+			return nil, err
+		}
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return nil, err
@@ -276,6 +295,9 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 	case map[string]any:
 		keys := make([]string, 0, len(val))
 		for k := range val {
+			if !utf8.ValidString(k) {
+				return ErrInvalidUTF8
+			}
 			keys = append(keys, k)
 		}
 		// RFC 8785 §3.2.3: sort property names by UTF-16 code units.
@@ -287,9 +309,6 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			if !utf8.ValidString(k) {
-				return ErrInvalidUTF8
-			}
 			writeCanonicalString(buf, k)
 			buf.WriteByte(':')
 			if err := writeCanonical(buf, val[k]); err != nil {
@@ -298,6 +317,9 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		}
 		buf.WriteByte('}')
 	default:
+		if err := validateReflectUTF8(v); err != nil {
+			return err
+		}
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return fmt.Errorf("jcs: unsupported value type %T: %w", v, err)
@@ -309,6 +331,227 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		return writeCanonical(buf, parsed)
 	}
 	return nil
+}
+
+var (
+	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+)
+
+type visitKey struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
+func validateReflectUTF8(v any) error {
+	if v == nil {
+		return nil
+	}
+	seen := make(map[visitKey]struct{})
+	return validateReflectValue(reflect.ValueOf(v), seen)
+}
+
+func validateReflectValue(rv reflect.Value, seen map[visitKey]struct{}) error {
+	for rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return nil
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return nil
+	}
+	if rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return nil
+	}
+	if m, ok := asJSONMarshaler(rv); ok {
+		b, err := m.MarshalJSON()
+		if err == nil && !utf8.Valid(b) {
+			return ErrInvalidUTF8
+		}
+		return nil
+	}
+	if tm, ok := asTextMarshaler(rv); ok {
+		b, err := tm.MarshalText()
+		if err == nil && !utf8.Valid(b) {
+			return ErrInvalidUTF8
+		}
+		return nil
+	}
+
+	switch rv.Kind() {
+	case reflect.String:
+		if !utf8.ValidString(rv.String()) {
+			return ErrInvalidUTF8
+		}
+		return nil
+	case reflect.Ptr:
+		key := visitKey{typ: rv.Type(), ptr: rv.Pointer()}
+		if _, active := seen[key]; active {
+			return nil
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		return validateReflectValue(rv.Elem(), seen)
+	case reflect.Slice:
+		if rv.IsNil() || rv.Len() == 0 {
+			return nil
+		}
+		if elem := rv.Type().Elem(); elem.Kind() == reflect.Uint8 &&
+			!elem.Implements(jsonMarshalerType) &&
+			!elem.Implements(textMarshalerType) {
+			return nil
+		}
+		key := visitKey{typ: rv.Type(), ptr: rv.Pointer(), len: rv.Len()}
+		if _, active := seen[key]; active {
+			return nil
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		for i := 0; i < rv.Len(); i++ {
+			if err := validateReflectValue(rv.Index(i), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Array:
+		if elem := rv.Type().Elem(); elem.Kind() == reflect.Uint8 &&
+			!elem.Implements(jsonMarshalerType) &&
+			!elem.Implements(textMarshalerType) {
+			return nil
+		}
+		for i := 0; i < rv.Len(); i++ {
+			if err := validateReflectValue(rv.Index(i), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+		key := visitKey{typ: rv.Type(), ptr: rv.Pointer()}
+		if _, active := seen[key]; active {
+			return nil
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		iter := rv.MapRange()
+		for iter.Next() {
+			if err := validateReflectMapKey(iter.Key()); err != nil {
+				return err
+			}
+			if err := validateReflectValue(iter.Value(), seen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Struct:
+		return validateStructFields(rv, seen)
+	default:
+		return nil
+	}
+}
+
+func jsonTagName(tag string) string {
+	name, _, _ := strings.Cut(tag, ",")
+	return name
+}
+
+func validateStructFields(rv reflect.Value, seen map[visitKey]struct{}) error {
+	t := rv.Type()
+	for i := 0; i < rv.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.IsExported() && !(sf.Anonymous && isEmbeddedStruct(sf.Type)) {
+			continue
+		}
+		if sf.Tag.Get("json") == "-" {
+			continue
+		}
+		fv := rv.Field(i)
+		if sf.Anonymous && jsonTagName(sf.Tag.Get("json")) == "" {
+			handled, err := validateAnonymousEmbeddedField(sf, fv, seen)
+			if err != nil {
+				return err
+			}
+			if handled {
+				continue
+			}
+		}
+		if err := validateReflectValue(fv, seen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAnonymousEmbeddedField(sf reflect.StructField, fv reflect.Value, seen map[visitKey]struct{}) (bool, error) {
+	ft := sf.Type
+	if ft.Kind() == reflect.Ptr && ft.Name() == "" && ft.Elem().Kind() == reflect.Struct {
+		if fv.IsNil() {
+			return true, nil
+		}
+		key := visitKey{typ: fv.Type(), ptr: fv.Pointer()}
+		if _, active := seen[key]; active {
+			return true, nil
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		return true, validateStructFields(fv.Elem(), seen)
+	}
+	if ft.Kind() == reflect.Struct {
+		return true, validateStructFields(fv, seen)
+	}
+	return false, nil
+}
+
+func validateReflectMapKey(rv reflect.Value) error {
+	if !rv.IsValid() {
+		return nil
+	}
+	if tm, ok := asTextMarshaler(rv); ok {
+		b, err := tm.MarshalText()
+		if err == nil && !utf8.Valid(b) {
+			return ErrInvalidUTF8
+		}
+		return nil
+	}
+	if rv.Kind() == reflect.String && !utf8.ValidString(rv.String()) {
+		return ErrInvalidUTF8
+	}
+	return nil
+}
+
+func asJSONMarshaler(rv reflect.Value) (json.Marshaler, bool) {
+	if rv.CanInterface() && rv.Type().Implements(jsonMarshalerType) {
+		m, ok := rv.Interface().(json.Marshaler)
+		return m, ok
+	}
+	if rv.CanAddr() && rv.Addr().CanInterface() && rv.Addr().Type().Implements(jsonMarshalerType) {
+		m, ok := rv.Addr().Interface().(json.Marshaler)
+		return m, ok
+	}
+	return nil, false
+}
+
+func asTextMarshaler(rv reflect.Value) (encoding.TextMarshaler, bool) {
+	if rv.CanInterface() && rv.Type().Implements(textMarshalerType) {
+		m, ok := rv.Interface().(encoding.TextMarshaler)
+		return m, ok
+	}
+	if rv.CanAddr() && rv.Addr().CanInterface() && rv.Addr().Type().Implements(textMarshalerType) {
+		m, ok := rv.Addr().Interface().(encoding.TextMarshaler)
+		return m, ok
+	}
+	return nil, false
+}
+
+func isEmbeddedStruct(t reflect.Type) bool {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct
 }
 
 func writeSafeInt(buf *bytes.Buffer, v int64) error {
@@ -328,10 +571,14 @@ func writeSafeUint(buf *bytes.Buffer, v uint64) error {
 }
 
 // parseSafeNumber applies the V9 Range profile before a token loses its
-// spelling. Values below 2^53 use binary64. The interval [2^53, 1e21)
+// spelling. Number literals exceeding MaxNumberSpelling (4096 bytes) are
+// refused. Values below 2^53 use binary64. The interval [2^53, 1e21)
 // in absolute value is refused. Larger values must denote precisely the
 // decimal value of the canonical spelling, with a 64-character limit.
 func parseSafeNumber(s string) (float64, error) {
+	if len(s) > MaxNumberSpelling {
+		return 0, fmt.Errorf("%w: number literal exceeds %d bytes", ErrUnsafeInteger, MaxNumberSpelling)
+	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, fmt.Errorf("%w: invalid number %q", ErrMalformedJSON, s)

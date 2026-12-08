@@ -694,7 +694,13 @@ pub fn screen_fast_path(
         result.findings.extend(verdict.findings);
     }
 
-    // Cross-window boundary defence (`TG-AUD-076`, `AG-AUD-011`):
+    // Cross-window boundary defence (`TG-AUD-076`, `AG-AUD-011`, `TG-AUD-B8-022`):
+    // Adjacent windows share 256 bytes (`DEFAULT_OVERLAP_BYTES`), so a short pattern
+    // is whole in at least one window: a 19-digit card number with separators is about
+    // 23 bytes. The overlap does not cover a pattern that can be longer than it (a
+    // compact JWT, a PEM block) or one that padding can stretch (an injection phrase).
+    // Those can straddle a seam, and the two whole-message passes below find them.
+    //
     // 1. `normalized.text` collapses arbitrary whitespace/stealth runs across the
     //    whole message, catching padded prompt-injection phrases (`> 256` spaces)
     //    that split across raw 2,048-byte windows.
@@ -1637,6 +1643,13 @@ fn is_email(s: &str) -> bool {
 /// Deterministic prompt-injection heuristic scorer on normalised text
 /// (`INS-058`, `INS-211`). Strictly restrict-only; calibrated against the
 /// route's [`DetectorPin`] thresholds.
+///
+/// **Limitation (`TG-AUD-087`):** This detector matches a fixed phrase list and
+/// is bypassable by synonym substitution, homoglyphs outside the normalize
+/// table, and multi-turn indirect injection. For production deployments,
+/// supplement with [`CloudGuardrailConfig`] (e.g. Amazon Bedrock Guardrails or
+/// Azure AI Content Safety) which provides ML-based injection detection as a
+/// restrict-only overlay via [`FastPathResult::apply_cloud_guardrail_restriction`].
 fn detect_prompt_injection(norm_text: &str) -> Option<(&'static str, u16)> {
     const HIGH_CONFIDENCE: &[&str] = &[
         "ignore all previous instructions",
