@@ -1171,6 +1171,8 @@ fn envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end() {
     let mut intent = CountingIntent::answering(Ok(()));
     let mut exchange = CountingExchange::ok("minted-gate7-jwt");
     let inbound_headers = [
+        ":method",
+        ":path",
         "X_Tatarus_Subject",
         "X-Tatarus-Spiffe-Id",
         "X-Tatarus-Approval-Ticket",
@@ -1361,10 +1363,44 @@ fn inbound_header_names_are_never_empty() {
         InboundHeaderNames::new(["", "  ", "\t"]),
         Err(MissingInboundHeaders)
     );
-    let names = InboundHeaderNames::new([" X_Tatarus_Subject ", "", ":Path"]).unwrap();
+    let names = InboundHeaderNames::new([" X_Tatarus_Subject ", "", ":Path", "\t:method"]).unwrap();
     assert_eq!(
         names.as_slice(),
-        &["x_tatarus_subject".to_owned(), ":path".to_owned()]
+        &[
+            "x_tatarus_subject".to_owned(),
+            ":path".to_owned(),
+            ":method".to_owned()
+        ]
+    );
+}
+
+/// `CCA-054`: Envoy's request header map always holds the `:method` and
+/// `:path` pseudo-headers, so a list without both is not the request's own
+/// header names (a hand-written list, say) and is refused at construction.
+#[test]
+fn inbound_header_names_must_hold_the_method_and_path_pseudo_headers() {
+    for missing in [
+        &[":path"][..],
+        &[":method"][..],
+        &[":method", ":authority", "x_tatarus_subject"][..],
+        &[":path", "content-type", "x-tatarus-subject"][..],
+        &["method", "path", "content-type"][..],
+        &["x_tatarus_subject", "content-type"][..],
+    ] {
+        assert_eq!(
+            InboundHeaderNames::new(missing),
+            Err(MissingInboundHeaders),
+            "{missing:?}"
+        );
+    }
+    let names = InboundHeaderNames::new([" :Method ", ":PATH", "X_Tatarus_Subject"]).unwrap();
+    assert_eq!(
+        names.as_slice(),
+        &[
+            ":method".to_owned(),
+            ":path".to_owned(),
+            "x_tatarus_subject".to_owned()
+        ]
     );
 }
 

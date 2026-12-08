@@ -128,10 +128,15 @@ fn is_untrusted_inbound_header(name: &str) -> bool {
 /// (the [`STRIPPED_UNTRUSTED_PREFIXES`], and names that differ from a
 /// stripped one only in their separators or a CGI `HTTP_` prefix, such as
 /// `X_Tatarus_Subject`, `X.Tatarus.Subject` or `HTTP_X_TATARUS_SUBJECT`) are
-/// always stripped. It is never empty. Envoy's
-/// request header map always holds the `:method` and `:path`
-/// pseudo-headers, so an empty list can only mean the adapter did not pass
-/// the names.
+/// always stripped.
+///
+/// It always holds the `:method` and `:path` pseudo-headers, which Envoy's
+/// request header map carries on every request this crate mediates. A list
+/// without both, such as an empty one or a hand-written list of the names the
+/// adapter expects, is not the request's own, and could leave out exactly
+/// the names that must be stripped, so it is refused at construction. An
+/// HTTP/2 `CONNECT` request has no `:path` (RFC 9113, section 8.5) and is
+/// therefore refused too; this crate does not mediate tunnels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundHeaderNames(Vec<String>);
 
@@ -139,8 +144,8 @@ impl InboundHeaderNames {
     /// Takes the inbound request's header names, trimmed and lowercased.
     ///
     /// # Errors
-    /// Returns [`MissingInboundHeaders`] if no name is left once blank names
-    /// are dropped.
+    /// Returns [`MissingInboundHeaders`] unless, once blank names are
+    /// dropped, the names include both `:method` and `:path`.
     pub fn new<I, S>(names: I) -> Result<Self, MissingInboundHeaders>
     where
         I: IntoIterator<Item = S>,
@@ -151,7 +156,8 @@ impl InboundHeaderNames {
             .map(|name| name.as_ref().trim().to_ascii_lowercase())
             .filter(|name| !name.is_empty())
             .collect();
-        if names.is_empty() {
+        let holds = |pseudo: &str| names.iter().any(|name| name == pseudo);
+        if !(holds(":method") && holds(":path")) {
             return Err(MissingInboundHeaders);
         }
         Ok(Self(names))
@@ -164,9 +170,13 @@ impl InboundHeaderNames {
     }
 }
 
-/// Error returned when [`InboundHeaderNames::new`] is given no header name.
+/// Error returned when [`InboundHeaderNames::new`] is given names that are not
+/// the inbound request's own: no names at all, or a list without both the
+/// `:method` and `:path` pseudo-headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("the inbound request's header names were not supplied")]
+#[error(
+    "the inbound request's header names were not supplied (the `:method` and `:path` pseudo-headers are missing)"
+)]
 pub struct MissingInboundHeaders;
 
 /// Error returned when constructing an [`ExchangedCredential`] from an invalid
