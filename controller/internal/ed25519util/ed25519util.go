@@ -34,6 +34,18 @@ var smallOrder = [7][ed25519.PublicKeySize]byte{
 	},
 }
 
+// fieldPrime is 2^255 - 19 in little-endian RFC 8032 encoding.
+var fieldPrime = [ed25519.PublicKeySize]byte{
+	0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+}
+
+// FieldPrime returns the Ed25519 field prime (2^255 - 19) in little-endian
+// RFC 8032 encoding, for tests that must construct non-canonical points.
+func FieldPrime() [ed25519.PublicKeySize]byte {
+	return fieldPrime
+}
+
 // SmallOrderPoints returns the seven small-order Ed25519 points used by
 // [IsSmallOrder], for tests that must iterate over them.
 func SmallOrderPoints() [7][ed25519.PublicKeySize]byte {
@@ -56,4 +68,36 @@ func IsSmallOrder(pub ed25519.PublicKey) bool {
 		}
 	}
 	return false
+}
+
+// IsCanonical reports whether the y-coordinate encoding in key is strictly
+// less than the field prime 2^255 - 19. The high (sign) bit is masked before
+// the comparison so that the check is on the y-coordinate alone.
+func IsCanonical(key [ed25519.PublicKeySize]byte) bool {
+	key[ed25519.PublicKeySize-1] &= 0x7f
+	for i := ed25519.PublicKeySize - 1; i >= 0; i-- {
+		if key[i] < fieldPrime[i] {
+			return true
+		}
+		if key[i] > fieldPrime[i] {
+			return false
+		}
+	}
+	return false
+}
+
+// CanonicalKey validates an Ed25519 public key, rejecting keys that are
+// the wrong length, have a non-canonical y-coordinate encoding, or are one
+// of the seven small-order points. On success it returns the key as a
+// fixed-size array suitable for deduplication.
+func CanonicalKey(pub ed25519.PublicKey) ([ed25519.PublicKeySize]byte, bool) {
+	var canonical [ed25519.PublicKeySize]byte
+	if len(pub) != ed25519.PublicKeySize {
+		return canonical, false
+	}
+	copy(canonical[:], pub)
+	if !IsCanonical(canonical) || IsSmallOrder(pub) {
+		return canonical, false
+	}
+	return canonical, true
 }

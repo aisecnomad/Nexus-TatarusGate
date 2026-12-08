@@ -129,35 +129,8 @@ func VerifyChain(input io.Reader, key ed25519.PublicKey, expected *Head) (Head, 
 	return head, nil
 }
 
-// ed25519FieldPrime is 2^255 - 19 in little-endian RFC 8032 encoding.
-var ed25519FieldPrime = [ed25519.PublicKeySize]byte{
-	0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-}
-
-func isCanonicalEd25519(key [ed25519.PublicKeySize]byte) bool {
-	key[ed25519.PublicKeySize-1] &= 0x7f
-	for i := ed25519.PublicKeySize - 1; i >= 0; i-- {
-		if key[i] < ed25519FieldPrime[i] {
-			return true
-		}
-		if key[i] > ed25519FieldPrime[i] {
-			return false
-		}
-	}
-	return false
-}
-
 func canonicalEd25519Key(pub ed25519.PublicKey) ([ed25519.PublicKeySize]byte, bool) {
-	var canonical [ed25519.PublicKeySize]byte
-	if len(pub) != ed25519.PublicKeySize {
-		return canonical, false
-	}
-	copy(canonical[:], pub)
-	if !isCanonicalEd25519(canonical) || ed25519util.IsSmallOrder(pub) {
-		return canonical, false
-	}
-	return canonical, true
+	return ed25519util.CanonicalKey(pub)
 }
 
 func signingKeyID(key ed25519.PublicKey) (string, error) {

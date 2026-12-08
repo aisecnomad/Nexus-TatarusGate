@@ -155,7 +155,8 @@ func TestRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
 	for _, low := range offsets {
 		for _, signBit := range []byte{0x00, 0x80} {
 			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
-			copy(pub, ed25519FieldPrime[:])
+			fp := ed25519util.FieldPrime()
+			copy(pub, fp[:])
 			pub[0] = low
 			pub[31] |= signBit
 
