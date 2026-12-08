@@ -1119,8 +1119,7 @@ impl Replica {
     ) -> Result<RevocationView, Block> {
         let listed = self.listed_at(selectors, tree_started_unix_ms)?;
         let freshness = self.freshness(now);
-        let tree_predates_heartbeat =
-            self.tree_predates_heartbeat(tree_started_unix_ms, freshness);
+        let tree_predates_heartbeat = self.tree_predates_heartbeat(tree_started_unix_ms, freshness);
         Ok(RevocationView {
             listed,
             freshness,

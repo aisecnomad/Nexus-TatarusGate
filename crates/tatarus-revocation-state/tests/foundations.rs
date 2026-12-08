@@ -353,11 +353,7 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
     replica.apply_heartbeat(&recovered.heartbeat(TIME)?, TIME, now)?;
     assert_eq!(replica.freshness(now), Freshness::Fresh);
     assert_eq!(
-        replica.check(
-            std::slice::from_ref(&target),
-            Operation::ReadOnly,
-            now
-        ),
+        replica.check(std::slice::from_ref(&target), Operation::ReadOnly, now),
         Err(Block::Revoked)
     );
     let known_head = replica.head().clone();
@@ -365,11 +361,7 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
     assert_eq!(replica.head(), &known_head);
     assert_eq!(replica.freshness(now), Freshness::Unverified);
     assert_eq!(
-        replica.check(
-            std::slice::from_ref(&target),
-            Operation::HighImpact,
-            now
-        ),
+        replica.check(std::slice::from_ref(&target), Operation::HighImpact, now),
         Err(Block::Revoked)
     );
     assert!(
@@ -412,19 +404,11 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
             .is_err()
     );
     assert_eq!(
-        guarded.check(
-            std::slice::from_ref(&target),
-            Operation::HighImpact,
-            now
-        ),
+        guarded.check(std::slice::from_ref(&target), Operation::HighImpact, now),
         Err(Block::Unavailable)
     );
     assert_eq!(
-        guarded.check(
-            &[first.body.payload.selector],
-            Operation::ReadOnly,
-            now
-        ),
+        guarded.check(&[first.body.payload.selector], Operation::ReadOnly, now),
         Err(Block::Revoked)
     );
 
@@ -647,11 +631,7 @@ fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
             .is_ok()
     );
     assert_eq!(
-        replica.check(
-            &target,
-            Operation::ReadOnly,
-            now + Duration::from_secs(5)
-        ),
+        replica.check(&target, Operation::ReadOnly, now + Duration::from_secs(5)),
         Err(Block::Unavailable)
     );
     Ok(())
@@ -677,23 +657,13 @@ fn check_with_tree_start_refuses_a_stale_tree_without_a_caller_claim() -> Result
     assert_eq!(replica.freshness(restricted), Freshness::Restricted);
     // Tree started before the heartbeat: live, so a read is permitted.
     assert_eq!(
-        replica.check_with_tree_start(
-            &target,
-            Some(TIME - 1),
-            Operation::ReadOnly,
-            restricted
-        ),
+        replica.check_with_tree_start(&target, Some(TIME - 1), Operation::ReadOnly, restricted),
         Ok(())
     );
     // Tree started after the heartbeat: stale, so the same read is refused.
     // Before this fix a caller passing `live_tree = true` got `Ok(())` here.
     assert_eq!(
-        replica.check_with_tree_start(
-            &target,
-            Some(TIME + 1),
-            Operation::ReadOnly,
-            restricted
-        ),
+        replica.check_with_tree_start(&target, Some(TIME + 1), Operation::ReadOnly, restricted),
         Err(Block::Unavailable)
     );
     // No tree start at all: liveness cannot be established, same refusal.
