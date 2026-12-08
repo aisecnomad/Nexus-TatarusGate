@@ -804,6 +804,11 @@ fn the_defaults_bound_what_one_peer_can_hold() {
     // Workload certificates last an hour in the specification.
     assert!(limits.max_connection_age <= Duration::from_secs(60 * 60));
     assert_eq!(limits.handshake_budget(), 256);
+    assert!(limits.max_handshakes_per_remote > 0);
+    assert!(
+        limits.max_handshakes_per_remote.saturating_mul(4) <= limits.handshake_budget(),
+        "one remote may not hold more than a quarter of the handshake budget"
+    );
 }
 
 #[tokio::test]
@@ -870,7 +875,8 @@ async fn one_remote_address_cannot_fill_the_pre_handshake_budget_and_starve_new_
     let addr = bench.server.addr;
 
     // One host opens as many silent TCP connections as the whole budget and
-    // sends nothing.
+    // sends nothing. Its per-remote cap admits only a few of them to the
+    // budget; the rest are closed at accept, so this host cannot fill it.
     let mut silent = Vec::new();
     for _ in 0..limits.handshake_budget() {
         silent.push(TcpStream::connect(addr).await.unwrap());
@@ -880,6 +886,8 @@ async fn one_remote_address_cannot_fill_the_pre_handshake_budget_and_starve_new_
 
     // A legitimate peer on another address still completes its handshake and
     // is served, although the silent sockets are still open.
+    // 127.0.0.2 is on the loopback /8, which Linux routes to `lo` by default.
+    // macOS configures only 127.0.0.1 unless the alias is added first.
     let other = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind(other).unwrap();

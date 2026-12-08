@@ -113,10 +113,23 @@ pub struct ServerLimits {
     /// that can hold an unauthenticated host to a share of
     /// [`handshake_budget`](ServerLimits::handshake_budget). Without it one
     /// host that opens silent connections fills the whole budget and every
-    /// new peer is refused until they time out. An IPv4 address counts alone
-    /// and an IPv6 address by its /64 prefix, which is what one subscriber
-    /// holds; a connection over the cap is closed as soon as it is accepted.
-    /// Connections that have finished the handshake do not count.
+    /// new peer is refused until they time out. An IPv4 address counts alone.
+    /// An IPv6 address counts by its /64 prefix, the smallest subnet a host
+    /// normally holds, so one host cannot escape the cap by changing its
+    /// address within that prefix. A wider delegation, such as a /56 or a /48
+    /// given to one subscriber, holds one cap per /64 inside it, so the cap
+    /// bounds each host, not the whole subscriber.
+    ///
+    /// The cap applies even when the budget has room: with the default of 8,
+    /// a ninth concurrent handshake from one address is refused on an
+    /// otherwise idle listener.
+    ///
+    /// Clients that share an address share this cap: a NAT, a load balancer
+    /// or a Kubernetes SNAT hides many clients behind one IP. A connection
+    /// over the cap is closed as soon as it is accepted, with no TLS alert and
+    /// no log line of its own; each such close is counted in the
+    /// `handshake_remote_limit` field of the periodic warning about refused
+    /// connections. Connections that have finished the handshake do not count.
     pub max_handshakes_per_remote: usize,
     /// How many requests one HTTP/2 connection may have in flight.
     pub max_concurrent_streams: u32,
@@ -471,7 +484,9 @@ impl RemoteKey {
 ///
 /// The map has an entry only for an address that holds at least one slot, and
 /// every slot sits beside a handshake permit, so it never has more entries
-/// than [`ServerLimits::handshake_budget`].
+/// than [`ServerLimits::handshake_budget`]. That is why `admit_tls` takes the
+/// permit first: the map never records a slot with no permit beside it, not
+/// even for a moment.
 struct HandshakeLimiter {
     max: usize,
     held: Mutex<HashMap<RemoteKey, usize>>,
@@ -605,12 +620,14 @@ impl Connections {
     /// the remaining `max_connections` slots for established mTLS sessions
     /// and the remaining handshake budget for other addresses.
     pub(crate) fn admit_tls(&self, remote: IpAddr) -> Option<(Admission, HandshakeSlot)> {
-        let Some(remote_slot) = self.handshakes.acquire(RemoteKey::of(remote)) else {
-            self.refusals.note(Refusal::HandshakeRemoteLimit);
-            return None;
-        };
+        // The shared permit comes first, so a remote's slot is never recorded
+        // without one beside it (see `HandshakeLimiter`).
         let Ok(budget) = self.handshake_permits.clone().try_acquire_owned() else {
             self.refusals.note(Refusal::HandshakeLimit);
+            return None;
+        };
+        let Some(remote_slot) = self.handshakes.acquire(RemoteKey::of(remote)) else {
+            self.refusals.note(Refusal::HandshakeRemoteLimit);
             return None;
         };
         let admission = self.admit()?;
@@ -1488,8 +1505,8 @@ mod tests {
         for _ in 0..3 {
             held.push(connections.admit_tls(attacker).unwrap());
         }
-        // Two hundred and fifty-six attempts later it still has three, and
-        // the budget has room for everyone else.
+        // Another budget's worth of attempts are all refused: the attacker
+        // still holds three, and the budget has room for everyone else.
         for _ in 0..limits.handshake_budget() {
             assert!(connections.admit_tls(attacker).is_none());
         }
