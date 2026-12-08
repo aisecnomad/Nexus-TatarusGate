@@ -11,6 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 serde.workspace = true

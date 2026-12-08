@@ -33,6 +33,18 @@ pub struct BudgetKey {
     pub pod: Option<PodUid>,
 }
 
+impl BudgetKey {
+    /// Returns the pod-agnostic identity key `(tenant_id, subject, None)` (`NTG-SWARM-028`).
+    #[must_use]
+    pub fn identity_scope(&self) -> Self {
+        Self {
+            tenant_id: self.tenant_id.clone(),
+            subject: self.subject.clone(),
+            pod: None,
+        }
+    }
+}
+
 /// Configured budget limits for a single identity (`RMP-053`, `DEP-246`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetPolicy {
@@ -156,12 +168,17 @@ pub enum BudgetStateError {
     /// Cryptographic signature did not verify.
     #[error("budget state signature invalid")]
     InvalidSignature,
-    /// Reset timestamp is not strictly newer than an already-applied reset, or consume event was already applied.
+    /// Reset timestamp is not strictly newer than an already-applied reset, future-dated past
+    /// allowed clock skew, or consume event was already applied.
     #[error("budget state event is stale or replayed")]
     StaleOrReplayedEvent,
 }
 
-const MAX_SEEN_CONSUME_EVENTS: usize = 65_536;
+const MAX_SEEN_CONSUME_EVENTS_PER_NODE: usize = 8_192;
+
+/// Maximum future clock skew (`30 s`) accepted on authenticated signed budget consume
+/// timestamps (`AG-AUD-030`, `TG-AUD-023`).
+pub const MAX_CONSUME_FUTURE_SKEW_MS: i64 = 30_000;
 
 /// Signed restrictive event: any enrolled node may consume budget (`KEY-101`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +189,9 @@ pub struct SignedConsumeEvent {
     pub delta_units: u64,
     /// Timestamp of consumption.
     pub recorded_at: UnixMillis,
+    /// Unique 128-bit event identifier distinguishing sub-millisecond calls on the same node
+    /// (`TG-AUD-059`).
+    pub event_id: [u8; 16],
     /// Key ID of the enrolled node that signed this restrictive record.
     pub signer_key_id: KeyId,
     /// Signature bytes over framed fields.
@@ -191,7 +211,12 @@ pub struct SignedWindowResetEvent {
     pub signature: Vec<u8>,
 }
 
-fn consume_transcript(key: &BudgetKey, delta_units: u64, recorded_at: UnixMillis) -> Vec<u8> {
+fn consume_transcript(
+    key: &BudgetKey,
+    delta_units: u64,
+    recorded_at: UnixMillis,
+    event_id: &[u8; 16],
+) -> Vec<u8> {
     let pod_bytes = key.pod.as_ref().map_or(&[][..], |p| p.as_str().as_bytes());
     frame_fields(&[
         RESTRICTIVE_CONSUME_DOMAIN,
@@ -200,6 +225,7 @@ fn consume_transcript(key: &BudgetKey, delta_units: u64, recorded_at: UnixMillis
         pod_bytes,
         &delta_units.to_be_bytes(),
         &recorded_at.0.to_be_bytes(),
+        event_id,
     ])
 }
 
@@ -216,6 +242,10 @@ fn reset_transcript(key: &BudgetKey, new_window_start: UnixMillis) -> Vec<u8> {
 
 /// Signs a restrictive budget-consumption record using an enrolled node key (`KEY-101`).
 ///
+/// Uses the zero `event_id` (`[0; 16]`); callers emitting multiple sub-millisecond
+/// events with identical `(key, delta_units, recorded_at)` should call
+/// [`sign_consume_event_with_id`] (`TG-AUD-059`).
+///
 /// # Errors
 /// Returns [`BudgetStateError::Sign`] if signing fails.
 pub fn sign_consume_event(
@@ -224,12 +254,28 @@ pub fn sign_consume_event(
     delta_units: u64,
     recorded_at: UnixMillis,
 ) -> Result<SignedConsumeEvent, BudgetStateError> {
-    let transcript = consume_transcript(&key, delta_units, recorded_at);
+    sign_consume_event_with_id(node_signer, key, delta_units, recorded_at, [0_u8; 16])
+}
+
+/// Signs a restrictive budget-consumption record with an explicit 128-bit `event_id`
+/// (`KEY-101`, `TG-AUD-059`).
+///
+/// # Errors
+/// Returns [`BudgetStateError::Sign`] if signing fails.
+pub fn sign_consume_event_with_id(
+    node_signer: &dyn Signer,
+    key: BudgetKey,
+    delta_units: u64,
+    recorded_at: UnixMillis,
+    event_id: [u8; 16],
+) -> Result<SignedConsumeEvent, BudgetStateError> {
+    let transcript = consume_transcript(&key, delta_units, recorded_at, &event_id);
     let signature = node_signer.sign(&transcript)?;
     Ok(SignedConsumeEvent {
         key,
         delta_units,
         recorded_at,
+        event_id,
         signer_key_id: node_signer.key_id(),
         signature,
     })
@@ -270,6 +316,12 @@ struct ActiveReservation {
     reserved_units: u64,
 }
 
+#[derive(Debug, Default)]
+struct NodeConsumeWindow {
+    seen: BTreeSet<(UnixMillis, Sha256Digest)>,
+    evicted_before: Option<UnixMillis>,
+}
+
 /// Multi-tenant, identity-keyed budget ledger (`RMP-053`, `DEP-031`, `DEP-154`,
 /// `DEP-246`, `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`, `KEY-101..114`).
 #[derive(Debug)]
@@ -283,8 +335,7 @@ pub struct BudgetLedger {
     authority_key: Option<PublicKey>,
     enrolled_nodes: BTreeMap<KeyId, PublicKey>,
     revoked_nodes: BTreeSet<KeyId>,
-    seen_consumes: BTreeSet<(UnixMillis, Sha256Digest)>,
-    consume_evicted_before: Option<UnixMillis>,
+    node_consume_windows: BTreeMap<KeyId, NodeConsumeWindow>,
 }
 
 impl Default for BudgetLedger {
@@ -307,8 +358,7 @@ impl BudgetLedger {
             authority_key: None,
             enrolled_nodes: BTreeMap::new(),
             revoked_nodes: BTreeSet::new(),
-            seen_consumes: BTreeSet::new(),
-            consume_evicted_before: None,
+            node_consume_windows: BTreeMap::new(),
         }
     }
 
@@ -335,18 +385,42 @@ impl BudgetLedger {
     }
 
     fn policy_for(&self, key: &BudgetKey) -> BudgetPolicy {
-        self.overrides
-            .get(key)
-            .copied()
-            .unwrap_or(self.default_policy)
+        if let Some(policy) = self.overrides.get(key) {
+            return *policy;
+        }
+        if key.pod.is_some()
+            && let Some(identity_policy) = self.overrides.get(&key.identity_scope())
+        {
+            return *identity_policy;
+        }
+        self.default_policy
+    }
+
+    fn aggregate_identity_used(&self, tenant_id: &str, subject: &Subject) -> Option<u64> {
+        let mut sum: u64 = 0;
+        for (k, ledger) in &self.identities {
+            if k.tenant_id == tenant_id && &k.subject == subject {
+                let entry_used = ledger.settled_units.checked_add(ledger.reserved_units)?;
+                sum = sum.checked_add(entry_used)?;
+            }
+        }
+        Some(sum)
     }
 
     /// Total settled + currently reserved units for `key`.
+    ///
+    /// When `key.pod` is `None`, returns aggregate usage across the identity and all
+    /// of its pod-scoped replicas in `key.tenant_id` (`NTG-SWARM-028`).
     #[must_use]
     pub fn total_used(&self, key: &BudgetKey) -> u64 {
-        self.identities
-            .get(key)
-            .map_or(0, |l| l.settled_units.saturating_add(l.reserved_units))
+        if key.pod.is_none() {
+            self.aggregate_identity_used(&key.tenant_id, &key.subject)
+                .unwrap_or(u64::MAX)
+        } else {
+            self.identities
+                .get(key)
+                .map_or(0, |l| l.settled_units.saturating_add(l.reserved_units))
+        }
     }
 
     /// Calls counted so far for `(tenant_id, txn)`.
@@ -372,8 +446,11 @@ impl BudgetLedger {
         now: UnixMillis,
     ) -> Result<Reservation, BudgetDenyReason> {
         let policy = self.policy_for(key);
+        let identity_policy = self.policy_for(&key.identity_scope());
         let eff_unit_cap = outage.effective_cap(policy.unit_cap);
-        let eff_call_cap = outage.effective_cap(policy.txn_call_cap);
+        let eff_identity_cap = outage.effective_cap(identity_policy.unit_cap);
+        let eff_call_cap =
+            outage.effective_cap(policy.txn_call_cap.min(identity_policy.txn_call_cap));
 
         let txn_key = (key.tenant_id.clone(), txn.as_str().to_owned());
         let current_calls = self.txn_calls.get(&txn_key).copied().unwrap_or(0);
@@ -382,6 +459,8 @@ impl BudgetLedger {
                 retry_after_secs: policy.window_secs.max(1),
             });
         }
+
+        let agg_before = self.aggregate_identity_used(&key.tenant_id, &key.subject);
 
         let ledger = self
             .identities
@@ -413,7 +492,13 @@ impl BudgetLedger {
                 retry_after_secs: retry_after,
             });
         };
-        if projected > eff_unit_cap {
+        let Some(projected_identity) = agg_before.and_then(|sum| sum.checked_add(estimated_units))
+        else {
+            return Err(BudgetDenyReason::IdentityBudgetExhausted {
+                retry_after_secs: retry_after,
+            });
+        };
+        if projected > eff_unit_cap || projected_identity > eff_identity_cap {
             return Err(BudgetDenyReason::IdentityBudgetExhausted {
                 retry_after_secs: retry_after,
             });
@@ -445,23 +530,51 @@ impl BudgetLedger {
         if let Some(ledger) = self.identities.get_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
         }
-        if let Some(calls) = self.txn_calls.get_mut(&active.txn_key) {
+        let remove_txn = if let Some(calls) = self.txn_calls.get_mut(&active.txn_key) {
             *calls = calls.saturating_sub(1);
+            *calls == 0
+        } else {
+            false
+        };
+        if remove_txn {
+            self.txn_calls.remove(&active.txn_key);
         }
         true
     }
 
     /// Settles exact usage at Gate 8 (`MED-167`), replacing the reservation with
     /// the exact settled cost.
+    ///
+    /// Refuses zero-unit settlement on a non-zero reservation (`AG-AUD-013`; unsent
+    /// calls must call [`Self::release`]). If `actual_units` exceeds the identity's
+    /// configured cap (`F106-1`), the full spend is still debited fail-closed so
+    /// subsequent calls are blocked, and `false` is returned to signal cap breach.
     pub fn settle(&mut self, reservation: Reservation, actual_units: u64) -> bool {
+        let Some(peek) = self.reservations.get(&reservation.0) else {
+            return false;
+        };
+        if peek.reserved_units > 0 && actual_units == 0 {
+            return false;
+        }
         let Some(active) = self.reservations.remove(&reservation.0) else {
             return false;
         };
+        let policy = self.policy_for(&active.key);
+        let identity_policy = self.policy_for(&active.key.identity_scope());
+        let mut within_key_cap = true;
         if let Some(ledger) = self.identities.get_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
+            within_key_cap = ledger
+                .settled_units
+                .checked_add(actual_units)
+                .and_then(|s| s.checked_add(ledger.reserved_units))
+                .is_some_and(|total| total <= policy.unit_cap);
             ledger.settled_units = ledger.settled_units.saturating_add(actual_units);
         }
-        true
+        let within_identity_cap = self
+            .aggregate_identity_used(&active.key.tenant_id, &active.key.subject)
+            .is_some_and(|agg| agg <= identity_policy.unit_cap);
+        within_key_cap && within_identity_cap
     }
 
     /// Checks whether a live response stream's `cumulative_stream_units` crosses
@@ -480,11 +593,13 @@ impl BudgetLedger {
             };
         };
         let policy = self.policy_for(&active.key);
-        let cap = outage.effective_cap(policy.unit_cap);
-        let base_without_this = self.identities.get(&active.key).map_or(0, |l| {
-            l.settled_units
-                .saturating_add(l.reserved_units.saturating_sub(active.reserved_units))
-        });
+        let identity_policy = self.policy_for(&active.key.identity_scope());
+        let cap = outage
+            .effective_cap(policy.unit_cap)
+            .min(outage.effective_cap(identity_policy.unit_cap));
+        let base_without_this = self
+            .aggregate_identity_used(&active.key.tenant_id, &active.key.subject)
+            .map_or(u64::MAX, |agg| agg.saturating_sub(active.reserved_units));
         let total = base_without_this.saturating_add(cumulative_stream_units);
         if total > cap {
             StreamBudgetVerdict::Cut {
@@ -501,11 +616,34 @@ impl BudgetLedger {
     ///
     /// # Errors
     /// Returns [`BudgetStateError`] if the signer is unknown or revoked, the
-    /// signature fails, the event predates a window reset or eviction watermark,
-    /// or the signed event was already applied.
+    /// signature fails, the event predates a window reset or the signer's own
+    /// eviction watermark, or the signed event was already applied.
     pub fn apply_signed_consume(
         &mut self,
         event: &SignedConsumeEvent,
+    ) -> Result<(), BudgetStateError> {
+        self.apply_signed_consume_inner(event, None)
+    }
+
+    /// Applies a signed restrictive budget consumption record while enforcing
+    /// [`MAX_CONSUME_FUTURE_SKEW_MS`] against the authenticated local clock `now`
+    /// (`AG-AUD-030`, `TG-AUD-023`).
+    ///
+    /// # Errors
+    /// Returns [`BudgetStateError`] if `event.recorded_at` exceeds
+    /// `now + MAX_CONSUME_FUTURE_SKEW_MS` or any [`Self::apply_signed_consume`] check fails.
+    pub fn apply_signed_consume_at(
+        &mut self,
+        event: &SignedConsumeEvent,
+        now: UnixMillis,
+    ) -> Result<(), BudgetStateError> {
+        self.apply_signed_consume_inner(event, Some(now))
+    }
+
+    fn apply_signed_consume_inner(
+        &mut self,
+        event: &SignedConsumeEvent,
+        now: Option<UnixMillis>,
     ) -> Result<(), BudgetStateError> {
         if self.revoked_nodes.contains(&event.signer_key_id) {
             return Err(BudgetStateError::UntrustedSigner);
@@ -513,20 +651,47 @@ impl BudgetLedger {
         let Some(pk) = self.enrolled_nodes.get(&event.signer_key_id) else {
             return Err(BudgetStateError::UntrustedSigner);
         };
-        let transcript = consume_transcript(&event.key, event.delta_units, event.recorded_at);
+        let transcript = consume_transcript(
+            &event.key,
+            event.delta_units,
+            event.recorded_at,
+            &event.event_id,
+        );
         pk.verify(&transcript, &event.signature)
             .map_err(|_| BudgetStateError::InvalidSignature)?;
 
-        if self
-            .consume_evicted_before
-            .is_some_and(|wm| event.recorded_at <= wm)
+        if let Some(clock_now) = now
+            && event.recorded_at.0 > clock_now.0.saturating_add(MAX_CONSUME_FUTURE_SKEW_MS)
         {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
+
         if let Some(existing) = self.identities.get(&event.key)
             && existing
                 .last_reset_at
                 .is_some_and(|reset_at| event.recorded_at < reset_at)
+        {
+            return Err(BudgetStateError::StaleOrReplayedEvent);
+        }
+        if event.key.pod.is_some()
+            && let Some(identity_existing) = self.identities.get(&event.key.identity_scope())
+            && identity_existing
+                .last_reset_at
+                .is_some_and(|reset_at| event.recorded_at < reset_at)
+        {
+            return Err(BudgetStateError::StaleOrReplayedEvent);
+        }
+
+        // Partition replay windows and eviction watermarks strictly per `signer_key_id`
+        // (`AG-AUD-030`, `TG-AUD-023`) so one flooded/compromised node can never advance
+        // another healthy node's eviction watermark.
+        let window = self
+            .node_consume_windows
+            .entry(event.signer_key_id.clone())
+            .or_default();
+        if window
+            .evicted_before
+            .is_some_and(|wm| event.recorded_at <= wm)
         {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
@@ -538,18 +703,19 @@ impl BudgetLedger {
             event.signer_key_id.as_str().as_bytes(),
         ]));
         let replay_key = (event.recorded_at, event_digest);
-        if self.seen_consumes.contains(&replay_key) {
+        if window.seen.contains(&replay_key) {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
-        while self.seen_consumes.len() >= MAX_SEEN_CONSUME_EVENTS {
-            if let Some((evicted_ts, _)) = self.seen_consumes.pop_first() {
-                self.consume_evicted_before = Some(
-                    self.consume_evicted_before
+        while window.seen.len() >= MAX_SEEN_CONSUME_EVENTS_PER_NODE {
+            if let Some((evicted_ts, _)) = window.seen.pop_first() {
+                window.evicted_before = Some(
+                    window
+                        .evicted_before
                         .map_or(evicted_ts, |prev| prev.max(evicted_ts)),
                 );
             }
         }
-        self.seen_consumes.insert(replay_key);
+        window.seen.insert(replay_key);
 
         let ledger = self
             .identities
@@ -595,6 +761,22 @@ impl BudgetLedger {
                 .is_some_and(|prev| event.new_window_start.0 <= prev.0)
         {
             return Err(BudgetStateError::StaleOrReplayedEvent);
+        }
+
+        if event.key.pod.is_none() {
+            for (k, pod_ledger) in &mut self.identities {
+                if k.tenant_id == event.key.tenant_id
+                    && k.subject == event.key.subject
+                    && k.pod.is_some()
+                    && pod_ledger
+                        .last_reset_at
+                        .is_none_or(|prev| prev.0 < event.new_window_start.0)
+                {
+                    pod_ledger.settled_units = 0;
+                    pod_ledger.window_start = event.new_window_start;
+                    pod_ledger.last_reset_at = Some(event.new_window_start);
+                }
+            }
         }
 
         let ledger = self

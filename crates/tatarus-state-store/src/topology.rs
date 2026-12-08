@@ -65,16 +65,84 @@ pub enum TopologyError {
         /// Name of the store with missing endpoint.
         store: String,
     },
+    /// Valkey endpoint URL or host:port specification is malformed (`AG-AUD-062`).
+    #[error("store `{store}` has an invalid Valkey endpoint")]
+    InvalidEndpoint {
+        /// Name of the store with invalid endpoint.
+        store: String,
+    },
+}
+
+fn canonical_valkey_host_port(endpoint: &str) -> Option<(String, u16)> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "redis" | "rediss" | "valkey" | "valkeys"
+        ) {
+            return None;
+        }
+        rest
+    } else {
+        trimmed
+    };
+
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (raw_ip, rest) = after_open.split_once(']')?;
+        let port = if rest.is_empty() {
+            6379
+        } else {
+            let port_str = rest.strip_prefix(':')?;
+            let parsed: u16 = port_str.parse().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            parsed
+        };
+        let ipv6: std::net::Ipv6Addr = raw_ip.trim().parse().ok()?;
+        (ipv6.to_string(), port)
+    } else if let Some((raw_host, port_str)) = authority.rsplit_once(':') {
+        if raw_host.contains(':') {
+            return None;
+        }
+        let parsed: u16 = port_str.parse().ok()?;
+        if parsed == 0 {
+            return None;
+        }
+        let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.contains([':', '[', ']']) {
+            return None;
+        }
+        (host, parsed)
+    } else {
+        let host = authority.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.contains([':', '[', ']']) {
+            return None;
+        }
+        (host, 6379)
+    };
+
+    Some((host, port))
 }
 
 impl StoreDeploymentConfig {
     /// Validates every Phase 1 deployment security invariant fail-closed
-    /// (`RMP-041`, `RMP-042`, `DEP-063`).
+    /// (`RMP-041`, `RMP-042`, `DEP-063`, `AG-AUD-062`).
     ///
     /// # Errors
     /// Returns [`TopologyError`] if ANY store lacks encryption at rest or TLS
-    /// in transit, PostgreSQL spans fewer than 3 distinct zones, or Valkey
-    /// security and volatile instances share an endpoint.
+    /// in transit, PostgreSQL spans fewer than 3 distinct zones, a Valkey
+    /// endpoint is malformed, or Valkey security and volatile instances resolve
+    /// to the same `(host, port)`.
     pub fn validate(&self) -> Result<(), TopologyError> {
         for cfg in [
             &self.postgres,
@@ -106,12 +174,19 @@ impl StoreDeploymentConfig {
             });
         }
 
-        if self
-            .valkey_security
-            .endpoint
-            .trim()
-            .eq_ignore_ascii_case(self.valkey_volatile.endpoint.trim())
-        {
+        let sec_ep =
+            canonical_valkey_host_port(&self.valkey_security.endpoint).ok_or_else(|| {
+                TopologyError::InvalidEndpoint {
+                    store: self.valkey_security.store_name.clone(),
+                }
+            })?;
+        let vol_ep =
+            canonical_valkey_host_port(&self.valkey_volatile.endpoint).ok_or_else(|| {
+                TopologyError::InvalidEndpoint {
+                    store: self.valkey_volatile.store_name.clone(),
+                }
+            })?;
+        if sec_ep == vol_ep {
             return Err(TopologyError::SharedValkeyInstance);
         }
 

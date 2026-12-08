@@ -22,8 +22,9 @@ use tatarus_core::{DataZone, Sha256Digest, TaintFlags};
 use tatarus_crypto::{HmacKey, hmac_sha256_fields};
 
 use crate::normalize::{
-    MAX_NORMALIZE_BYTES, normalize_for_screening, normalize_identifier, normalize_path,
-    normalize_url,
+    MAX_NORMALIZE_BYTES, has_stealth_chars, normalize_for_block_provenance,
+    normalize_for_screening, normalize_generic_strict, normalize_identifier,
+    normalize_identifier_strict, normalize_path, normalize_path_strict, normalize_url,
 };
 
 /// Default cap on tracked cross-turn content blocks per delegation tree.
@@ -251,6 +252,7 @@ pub struct BlockProvenanceTracker {
     max_blocks: usize,
     least_trusted_seen: DataZone,
     blocks: HashMap<[u8; 32], BlockOrigin>,
+    block_skeletons: HashSet<[u8; 32]>,
 }
 
 impl fmt::Debug for BlockProvenanceTracker {
@@ -280,6 +282,7 @@ impl BlockProvenanceTracker {
             max_blocks,
             least_trusted_seen: DataZone::Zone1,
             blocks: HashMap::new(),
+            block_skeletons: HashSet::new(),
         }
     }
 
@@ -314,10 +317,9 @@ impl BlockProvenanceTracker {
         from_pasted_or_unattested: bool,
     ) -> bool {
         self.least_trusted_seen = self.least_trusted_seen.combine(zone);
-        if content.len() > MAX_NORMALIZE_BYTES {
+        let Some(digest) = keyed_block_digest(key, content) else {
             return false;
-        }
-        let digest = keyed_block_digest(key, content);
+        };
         if let Some(existing) = self.blocks.get_mut(&digest) {
             existing.zone = existing.zone.combine(zone);
             existing.from_pasted_or_unattested |= from_pasted_or_unattested;
@@ -325,6 +327,11 @@ impl BlockProvenanceTracker {
         }
         if self.blocks.len() >= self.max_blocks {
             return false;
+        }
+        if self.block_skeletons.len() < self.max_blocks
+            && let Some(skel) = keyed_block_skeleton_digest(key, content)
+        {
+            self.block_skeletons.insert(skel);
         }
         self.blocks.insert(
             digest,
@@ -340,22 +347,24 @@ impl BlockProvenanceTracker {
 
     /// Attributes a block presented in a model request (`INS-041..043`).
     ///
-    /// * Exact match against a recorded normalised digest -> returns the
+    /// * Exact match against a recorded strict provenance digest -> returns the
     ///   recorded zone and origin.
-    /// * Altered or unattributed block -> [`DataZone::Zone3`], unless the
+    /// * Oversized block, stealth/tag/bidi/invisible-tainted block, or
+    ///   confusable/homoglyph-tampered mutation of a recorded block ->
+    ///   unconditionally [`DataZone::Zone3`] (`TG-AUD-026`).
+    /// * Unattributed novel clean block -> [`DataZone::Zone3`], unless the
     ///   workload is `fully_mediated` AND [`WorkloadIsolation::Ephemeral`], in
     ///   which case it takes `least_trusted_seen.combine(DataZone::Zone2)`
     ///   (never `Zone1`).
     #[must_use]
     pub fn attribute_block(&self, key: &HmacKey, content: &str) -> BlockAttribution {
-        if content.len() > MAX_NORMALIZE_BYTES {
+        let Some(digest) = keyed_block_digest(key, content) else {
             return BlockAttribution {
                 zone: DataZone::Zone3,
                 matched_origin: false,
                 origin: None,
             };
-        }
-        let digest = keyed_block_digest(key, content);
+        };
         if let Some(origin) = self.blocks.get(&digest) {
             return BlockAttribution {
                 zone: origin.zone,
@@ -363,7 +372,12 @@ impl BlockProvenanceTracker {
                 origin: Some(origin.clone()),
             };
         }
-        let fallback_zone = if self.fully_mediated && !self.isolation.retains_cross_tree_state() {
+        let confusable_tamper = keyed_block_skeleton_digest(key, content)
+            .is_some_and(|skel| self.block_skeletons.contains(&skel));
+        let fallback_zone = if !confusable_tamper
+            && self.fully_mediated
+            && !self.isolation.retains_cross_tree_state()
+        {
             self.least_trusted_seen.combine(DataZone::Zone2)
         } else {
             DataZone::Zone3
@@ -376,23 +390,37 @@ impl BlockProvenanceTracker {
     }
 }
 
-fn keyed_block_digest(key: &HmacKey, content: &str) -> [u8; 32] {
-    let norm = normalize_for_screening(content);
-    hmac_sha256_fields(key, &[BLOCK_DIGEST_DOMAIN, norm.text.as_bytes()])
+fn keyed_block_digest(key: &HmacKey, content: &str) -> Option<[u8; 32]> {
+    let norm = normalize_for_block_provenance(content)?;
+    Some(hmac_sha256_fields(
+        key,
+        &[BLOCK_DIGEST_DOMAIN, norm.as_bytes()],
+    ))
+}
+
+fn keyed_block_skeleton_digest(key: &HmacKey, content: &str) -> Option<[u8; 32]> {
+    if content.len() > MAX_NORMALIZE_BYTES {
+        return None;
+    }
+    let skel = normalize_for_screening(content).text;
+    Some(hmac_sha256_fields(
+        key,
+        &[BLOCK_DIGEST_DOMAIN, b"skeleton", skel.as_bytes()],
+    ))
 }
 
 /// Kind of identifier extracted for `arg_zones` normalisation (`INS-090`, `INS-091`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValueKind {
-    /// Generic string/token (screen-normalised).
+    /// Generic string/token (strict NFC + ASCII-whitespace canonicalised).
     Generic,
     /// Structured identifier such as IBAN, payment card, account or phone
-    /// number (separators stripped).
+    /// number (declared ASCII separators stripped + ASCII-lowercased).
     Identifier,
-    /// URL (scheme/host/default-port/path canonicalised).
+    /// URL (scheme/ASCII-host/default-port/unreserved-percent/path canonicalised).
     Url,
-    /// Filesystem path (lexically canonicalised).
+    /// Filesystem path (lexically canonicalised without stealth-char stripping).
     Path,
 }
 
@@ -413,6 +441,11 @@ pub struct ArgZoneResolution {
     /// Whether trust inheritance was blocked by anti-laundering guards
     /// (`INS-092..094`).
     pub ineligible_for_trust_inheritance: bool,
+    /// Whether the argument's confusable/case/stealth-folded skeleton matched a
+    /// Zone 1 or Zone 2 value without matching its strict canonical key,
+    /// forcing Zone 3 and flagging look-alike spoofing for the signing page
+    /// (`TG-AUD-001`).
+    pub confusable_of_trusted_value: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -424,13 +457,15 @@ struct IndexedEntry {
 /// Keyed-HMAC argument-origin index for one delegation tree (`INS-077..095`).
 ///
 /// Stores only 32-byte HMAC-SHA-256 digests of normalised values — never
-/// plaintext values (`INS-088`) — and enforces all anti-laundering and
-/// bounded-capacity invariants.
+/// plaintext values (`INS-088`) — and enforces all anti-laundering,
+/// confusable-spoof detection, and bounded-capacity invariants.
 pub struct ArgZoneIndex {
     isolation: WorkloadIsolation,
     max_entries: usize,
     least_trusted_tree_zone: DataZone,
     entries: HashMap<[u8; 32], IndexedEntry>,
+    trusted_skeletons: HashSet<[u8; 32]>,
+    untrusted_skeletons: HashMap<[u8; 32], bool>,
     schema_or_prompt_literals: HashSet<[u8; 32]>,
     tenant_forced_zone3: HashSet<[u8; 32]>,
 }
@@ -442,6 +477,7 @@ impl fmt::Debug for ArgZoneIndex {
             .field("max_entries", &self.max_entries)
             .field("least_trusted_tree_zone", &self.least_trusted_tree_zone)
             .field("indexed_count", &self.entries.len())
+            .field("trusted_skeletons", &self.trusted_skeletons.len())
             .field("excluded_literals", &self.schema_or_prompt_literals.len())
             .field("forced_zone3_count", &self.tenant_forced_zone3.len())
             .finish()
@@ -457,6 +493,8 @@ impl ArgZoneIndex {
             max_entries,
             least_trusted_tree_zone: DataZone::Zone1,
             entries: HashMap::new(),
+            trusted_skeletons: HashSet::new(),
+            untrusted_skeletons: HashMap::new(),
             schema_or_prompt_literals: HashSet::new(),
             tenant_forced_zone3: HashSet::new(),
         }
@@ -480,29 +518,45 @@ impl ArgZoneIndex {
     }
 
     /// Registers a literal extracted from a pinned system prompt or tool
-    /// description/schema so that matching it can NEVER confer Zone 1 or
-    /// Zone 2 standing (`INS-094`).
+    /// description/schema so that matching it (or any confusable/case variant)
+    /// can NEVER confer Zone 1 or Zone 2 standing (`INS-094`).
     pub fn register_schema_or_prompt_literal(&mut self, key: &HmacKey, raw: &str, kind: ValueKind) {
-        let norm = normalize_for_index(raw, kind);
-        if !norm.is_empty() {
+        if let Some(strict) = normalize_for_trust_index(raw, kind)
+            && !strict.is_empty()
+        {
             self.schema_or_prompt_literals
-                .insert(keyed_arg_digest(key, &norm));
+                .insert(keyed_arg_digest(key, &strict));
+        }
+        let skel = normalize_for_skeleton(raw, kind);
+        if !skel.is_empty() {
+            self.schema_or_prompt_literals
+                .insert(keyed_arg_digest(key, &skel));
         }
     }
 
     /// Registers a value on the tenant's forced-Zone-3 list (`INS-081`).
+    ///
+    /// Indexes both the strict canonical form and the confusable-folded skeleton
+    /// so homoglyph, case, or stealth-char variants cannot evade forced Zone 3.
     pub fn register_tenant_forced_zone3(&mut self, key: &HmacKey, raw: &str, kind: ValueKind) {
-        let norm = normalize_for_index(raw, kind);
-        if !norm.is_empty() {
+        if let Some(strict) = normalize_for_trust_index(raw, kind)
+            && !strict.is_empty()
+        {
             self.tenant_forced_zone3
-                .insert(keyed_arg_digest(key, &norm));
+                .insert(keyed_arg_digest(key, &strict));
+        }
+        let skel = normalize_for_skeleton(raw, kind);
+        if !skel.is_empty() {
+            self.tenant_forced_zone3
+                .insert(keyed_arg_digest(key, &skel));
         }
     }
 
     /// Indexes an identifier observed in content of `zone` (`INS-088`, `INS-089`).
     ///
     /// Returns `false` if the index is already at `max_entries` and `raw` is a
-    /// new value (which is dropped and will count as unmatched on resolution).
+    /// new value (which is dropped and will count as unmatched on resolution),
+    /// or if `raw` fails strict canonicalisation for `Zone1`/`Zone2`.
     pub fn index_value(
         &mut self,
         key: &HmacKey,
@@ -512,11 +566,40 @@ impl ArgZoneIndex {
         from_pasted_or_unattested: bool,
     ) -> bool {
         self.observe_tree_zone(zone);
-        let norm = normalize_for_index(raw, kind);
+        if raw.len() > MAX_NORMALIZE_BYTES {
+            return false;
+        }
+
+        // Record Zone 3 confusable skeletons so stealth/homoglyph Zone 3 sightings
+        // are reflected in `all_seen_zones` even when strict canonicalisation rejects.
+        let skel = normalize_for_skeleton(raw, kind);
+        let skel_digest = (!skel.is_empty()).then(|| keyed_arg_digest(key, &skel));
+        if let Some(sd) = skel_digest
+            && zone == DataZone::Zone3
+            && (self.untrusted_skeletons.len() < self.max_entries
+                || self.untrusted_skeletons.contains_key(&sd))
+        {
+            let entry = self.untrusted_skeletons.entry(sd).or_insert(false);
+            *entry |= from_pasted_or_unattested;
+        }
+
+        let Some(norm) = normalize_for_trust_index(raw, kind) else {
+            return false;
+        };
         if norm.is_empty() {
             return false;
         }
         let digest = keyed_arg_digest(key, &norm);
+        if matches!(zone, DataZone::Zone1 | DataZone::Zone2)
+            && let Some(sd) = skel_digest
+            && self.trusted_skeletons.len() < self.max_entries
+            && !is_too_short_for_trust(raw, &norm)
+            && !is_low_entropy_scalar(raw, &norm)
+            && !self.schema_or_prompt_literals.contains(&digest)
+            && !self.schema_or_prompt_literals.contains(&sd)
+        {
+            self.trusted_skeletons.insert(sd);
+        }
         if let Some(existing) = self.entries.get_mut(&digest) {
             existing.zones.insert(zone);
             existing.from_pasted_or_unattested |= from_pasted_or_unattested;
@@ -540,51 +623,100 @@ impl ArgZoneIndex {
     /// Resolves the [`ArgZoneResolution`] of a tool-call argument (`INS-078..095`).
     #[must_use]
     pub fn resolve(&self, key: &HmacKey, raw: &str, kind: ValueKind) -> ArgZoneResolution {
-        let norm = normalize_for_index(raw, kind);
-        let digest = keyed_arg_digest(key, &norm);
+        let strict_norm = normalize_for_trust_index(raw, kind);
+        let skel = normalize_for_skeleton(raw, kind);
+        let skel_digest = (!skel.is_empty()).then(|| keyed_arg_digest(key, &skel));
+        let strict_digest = strict_norm
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| keyed_arg_digest(key, s));
         let fallback_zone = self.unmatched_zone();
 
-        let (all_seen_zones, from_pasted) = match self.entries.get(&digest) {
-            Some(entry) => (entry.zones.clone(), entry.from_pasted_or_unattested),
-            None => (BTreeSet::new(), false),
-        };
+        let (mut all_seen_zones, mut from_pasted) =
+            match strict_digest.as_ref().and_then(|d| self.entries.get(d)) {
+                Some(entry) => (entry.zones.clone(), entry.from_pasted_or_unattested),
+                None => (BTreeSet::new(), false),
+            };
+        if let Some(sd) = skel_digest.as_ref()
+            && let Some(&pasted) = self.untrusted_skeletons.get(sd)
+        {
+            all_seen_zones.insert(DataZone::Zone3);
+            from_pasted |= pasted;
+        }
 
-        // Rule INS-081: tenant forced Zone-3 list overrides everything.
-        if self.tenant_forced_zone3.contains(&digest) {
+        // Rule INS-081: tenant forced Zone-3 list overrides everything (checked on
+        // both strict and confusable-skeleton digests).
+        let is_forced_zone3 = strict_digest
+            .as_ref()
+            .is_some_and(|d| self.tenant_forced_zone3.contains(d))
+            || skel_digest
+                .as_ref()
+                .is_some_and(|d| self.tenant_forced_zone3.contains(d));
+        if is_forced_zone3 {
             return ArgZoneResolution {
                 effective_zone: DataZone::Zone3,
                 all_seen_zones,
                 from_pasted_or_unattested: from_pasted,
                 forced_zone3: true,
                 ineligible_for_trust_inheritance: false,
+                confusable_of_trusted_value: false,
             };
         }
 
-        // Anti-laundering rules INS-092, INS-093, INS-094.
+        let is_schema_literal = strict_digest
+            .as_ref()
+            .is_some_and(|d| self.schema_or_prompt_literals.contains(d))
+            || skel_digest
+                .as_ref()
+                .is_some_and(|d| self.schema_or_prompt_literals.contains(d));
+        let has_trusted_exact_match = all_seen_zones
+            .first()
+            .is_some_and(|&z| matches!(z, DataZone::Zone1 | DataZone::Zone2));
+        let confusable_of_trusted = !has_trusted_exact_match
+            && !is_schema_literal
+            && skel_digest
+                .as_ref()
+                .is_some_and(|sd| self.trusted_skeletons.contains(sd));
+
+        // Confusable / case-variant / stealth-suffixed look-alike of an eligible
+        // trusted Zone 1/2 value: force Zone 3 and flag for signing-page warning (`TG-AUD-001`).
+        if confusable_of_trusted {
+            return ArgZoneResolution {
+                effective_zone: DataZone::Zone3,
+                all_seen_zones,
+                from_pasted_or_unattested: from_pasted,
+                forced_zone3: false,
+                ineligible_for_trust_inheritance: has_stealth_chars(raw) || strict_norm.is_none(),
+                confusable_of_trusted_value: true,
+            };
+        }
+
+        // Anti-laundering rules INS-092, INS-093, INS-094 + strict canonicalisation
+        // eligibility (`#87-M1`: ineligible values ALWAYS resolve to Zone 3, never
+        // fallback_zone Zone 1/2).
         let ineligible = raw.len() > MAX_NORMALIZE_BYTES
-            || is_too_short_for_trust(raw, &norm)
-            || is_low_entropy_scalar(raw, &norm)
-            || self.schema_or_prompt_literals.contains(&digest);
+            || has_stealth_chars(raw)
+            || is_schema_literal
+            || match strict_norm.as_deref() {
+                None => true,
+                Some(norm) => is_too_short_for_trust(raw, norm) || is_low_entropy_scalar(raw, norm),
+            };
 
         if ineligible {
-            // Never gain Zone 1 or Zone 2 standing from a match; fall back to
-            // the unmatched zone (or Zone 3 if seen in Zone 3).
-            let zone = if all_seen_zones.contains(&DataZone::Zone3) {
-                DataZone::Zone3
-            } else {
-                fallback_zone
-            };
             return ArgZoneResolution {
-                effective_zone: zone,
+                effective_zone: DataZone::Zone3,
                 all_seen_zones,
                 from_pasted_or_unattested: from_pasted,
                 forced_zone3: false,
                 ineligible_for_trust_inheritance: true,
+                confusable_of_trusted_value: false,
             };
         }
 
-        // Rule INS-078: most trusted zone where the value was observed (`min`
-        // since Zone1 < Zone2 < Zone3). Unmatched takes fallback (`INS-079`/`080`).
+        // Rule INS-078: most trusted zone where the exact canonical value was
+        // observed (`min` since Zone1 < Zone2 < Zone3). Note: if `all_seen_zones`
+        // only has Zone 3 via skeleton match (not exact match), `all_seen_zones`
+        // already resolves to `Zone3`. Unmatched takes `fallback_zone` (`INS-079`/`080`).
         let effective_zone = all_seen_zones.first().copied().unwrap_or(fallback_zone);
 
         ArgZoneResolution {
@@ -593,16 +725,25 @@ impl ArgZoneIndex {
             from_pasted_or_unattested: from_pasted,
             forced_zone3: false,
             ineligible_for_trust_inheritance: false,
+            confusable_of_trusted_value: false,
         }
     }
 
-    /// Zone assigned to any argument not matched in the index (`INS-079`, `INS-080`).
+    /// Zone assigned to any eligible argument not matched in the index
+    /// (`INS-079`, `INS-080`, `INS-Q16`).
+    ///
+    /// Even on an [`WorkloadIsolation::Ephemeral`] workload that has only
+    /// observed a Zone 1 system prompt, an unindexed argument never receives
+    /// `Zone1` system-prompt standing (clamped to at least [`DataZone::Zone2`]).
     #[must_use]
     pub const fn unmatched_zone(&self) -> DataZone {
         if self.isolation.retains_cross_tree_state() {
             DataZone::Zone3
         } else {
-            self.least_trusted_tree_zone
+            match self.least_trusted_tree_zone {
+                DataZone::Zone1 | DataZone::Zone2 => DataZone::Zone2,
+                DataZone::Zone3 => DataZone::Zone3,
+            }
         }
     }
 
@@ -639,12 +780,37 @@ pub fn classify_uploaded_file(
     }
 }
 
-fn normalize_for_index(raw: &str, kind: ValueKind) -> String {
+fn normalize_for_trust_index(raw: &str, kind: ValueKind) -> Option<String> {
     match kind {
-        ValueKind::Generic => normalize_for_screening(raw).text,
-        ValueKind::Identifier => normalize_identifier(raw),
-        ValueKind::Path => normalize_path(raw),
-        ValueKind::Url => normalize_url(raw).unwrap_or_else(|_| normalize_for_screening(raw).text),
+        ValueKind::Generic => normalize_generic_strict(raw),
+        ValueKind::Identifier => normalize_identifier_strict(raw),
+        ValueKind::Path => normalize_path_strict(raw),
+        ValueKind::Url => {
+            if raw.len() > MAX_NORMALIZE_BYTES || has_stealth_chars(raw) {
+                None
+            } else {
+                normalize_url(raw).ok()
+            }
+        }
+    }
+}
+
+fn normalize_for_skeleton(raw: &str, kind: ValueKind) -> String {
+    let bounded = if raw.len() > MAX_NORMALIZE_BYTES {
+        crate::normalize::floor_char_boundary(raw, MAX_NORMALIZE_BYTES)
+    } else {
+        raw
+    };
+    match kind {
+        ValueKind::Generic => normalize_for_screening(bounded).text,
+        ValueKind::Identifier => normalize_identifier(bounded),
+        ValueKind::Path => {
+            let screen = normalize_for_screening(bounded).text;
+            normalize_path(&screen)
+        }
+        ValueKind::Url => {
+            normalize_url(bounded).unwrap_or_else(|_| normalize_for_screening(bounded).text)
+        }
     }
 }
 

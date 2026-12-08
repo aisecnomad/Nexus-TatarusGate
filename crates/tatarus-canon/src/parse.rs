@@ -7,7 +7,7 @@ use serde::de::DeserializeSeed as _;
 use crate::limits::Limits;
 use crate::track::TrackedReader;
 use crate::value::Value;
-use crate::visit::{Failure, Session, Source, ValueSeed};
+use crate::visit::{Failure, MAX_NUMBER_SPELLING, Session, Source, ValueSeed};
 
 /// The UTF-8 encoding of U+FEFF, the byte order mark.
 const BYTE_ORDER_MARK: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -57,7 +57,8 @@ pub enum ParseError {
         /// The column the parser had reached, counted from 1.
         column: usize,
     },
-    /// A number is too large for a double, is from 2^53 up to 10^21 in
+    /// A number is too large for a double, exceeds the 4,096-character literal
+    /// cap, is from 2^53 up to 10^21 in
     /// magnitude (refused however it is written), or is 10^21 or more and
     /// written so that its meaning is not the meaning of its canonical form.
     /// `9007199254740992` is refused because a reader that keeps integers
@@ -115,7 +116,9 @@ pub enum ParseError {
 ///   does not hide a duplicate.
 /// - Nesting is at most [`Limits::max_depth`], and the document has at most
 ///   [`Limits::max_nodes`] values.
-/// - Every number denotes a finite double. A number whose value is an
+/// - Every number literal is at most 4,096 characters long (`TG-AUD-050`),
+///   matching the JCS contract oracles, and denotes a finite double. A number
+///   whose value is an
 ///   integer between `-(2^53 - 1)` and `2^53 - 1` is held as that integer
 ///   whatever its spelling, so `1`, `1.0` and `1e0` are equal and `-0` is
 ///   `0`. Below 2^53 in magnitude a number is read as the double nearest to
@@ -181,40 +184,71 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Value, ParseError> {
         offset: error.valid_up_to(),
     })?;
 
-    // First reading: the tokenizer's string reader, which is the fast one
-    // but cannot show how a number was spelled.
-    let session = Session::new(limits.effective_depth(), limits.max_nodes, Source::Text);
-    match read_document(serde_json::Deserializer::from_str(text), &session, limits) {
-        Reading::Done(result) => result,
-        Reading::NeedsTokenText => {
-            // The document has a number at or above 2^53 in magnitude, which
-            // the tokenizer reported as a double or as an integer beyond
-            // 2^53 - 1. Whether it is acceptable depends on its spelling, so
-            // the document is read again from the start through a reader that
-            // knows where the tokenizer stands. Nothing of the first reading
-            // is kept.
-            let consumed = Cell::new(0);
-            let session = Session::new(
-                limits.effective_depth(),
-                limits.max_nodes,
-                Source::TrackedText {
-                    input: text,
-                    consumed: &consumed,
-                },
-            );
-            let reader = TrackedReader::new(text.as_bytes(), &consumed);
-            match read_document(
-                serde_json::Deserializer::from_reader(reader),
-                &session,
-                limits,
-            ) {
-                Reading::Done(result) => result,
-                // The second reading has the spelling, so it cannot ask for
-                // it. If it did, the document is refused.
-                Reading::NeedsTokenText => Err(ParseError::Syntax { line: 0, column: 0 }),
-            }
+    if !has_oversized_unquoted_number_run(text) {
+        // First reading: the tokenizer's string reader, which is the fast one
+        // but cannot show how a number was spelled.
+        let session = Session::new(limits.effective_depth(), limits.max_nodes, Source::Text);
+        if let Reading::Done(result) =
+            read_document(serde_json::Deserializer::from_str(text), &session, limits)
+        {
+            return result;
         }
     }
+
+    // The document either has a number at or above 2^53 in magnitude or an
+    // unquoted number token exceeding MAX_NUMBER_SPELLING (4,096 bytes), so it
+    // is read from the start through a reader that tracks the exact token span.
+    let consumed = Cell::new(0);
+    let session = Session::new(
+        limits.effective_depth(),
+        limits.max_nodes,
+        Source::TrackedText {
+            input: text,
+            consumed: &consumed,
+        },
+    );
+    let reader = TrackedReader::new(text.as_bytes(), &consumed);
+    match read_document(
+        serde_json::Deserializer::from_reader(reader),
+        &session,
+        limits,
+    ) {
+        Reading::Done(result) => result,
+        Reading::NeedsTokenText => Err(ParseError::Syntax { line: 0, column: 0 }),
+    }
+}
+
+fn has_oversized_unquoted_number_run(text: &str) -> bool {
+    if text.len() <= MAX_NUMBER_SPELLING {
+        return false;
+    }
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut run = 0usize;
+    for byte in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            run = 0;
+        } else if byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E') {
+            run = run.saturating_add(1);
+            if run > MAX_NUMBER_SPELLING {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
 }
 
 /// How one reading of a document ended.

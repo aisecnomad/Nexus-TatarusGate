@@ -677,6 +677,9 @@ func (c *Controller) ControlIDs() []string {
 	return ids
 }
 
+// MaxControlSpecBytes bounds serialized ControlSpec JSON payloads to 64 KiB.
+const MaxControlSpecBytes = 64 * 1024
+
 // ControlSpec is the strict JSON configuration schema for declaring a new
 // tunable control in control-plane manifests.
 type ControlSpec struct {
@@ -687,25 +690,96 @@ type ControlSpec struct {
 }
 
 // ParseControlSpecStrictly decodes and validates a single JSON ControlSpec,
-// rejecting non-object/null inputs, unknown fields, trailing JSON tokens,
-// Phase 0 foundation IDs, initial stages other than StageOff, and audit
-// windows outside [14, MaxAuditPeriodDays] days.
+// rejecting payloads exceeding MaxControlSpecBytes, invalid UTF-8, BOM, lone
+// surrogate escapes, non-JSON whitespace, duplicate keys, unknown or
+// case-folded fields, fractional/exponent numbers, trailing JSON tokens, Phase 0
+// foundation IDs, initial stages other than StageOff, and audit windows
+// outside [14, MaxAuditPeriodDays] days.
 func ParseControlSpecStrictly(raw []byte) (ControlSpec, error) {
-	trimmed := bytes.TrimSpace(raw)
+	if len(raw) > MaxControlSpecBytes {
+		return ControlSpec{}, fmt.Errorf("%w: control spec exceeds %d bytes", ErrInvalidConfig, MaxControlSpecBytes)
+	}
+	if !isStrictJSONUTF8(raw) || hasLoneSurrogateEscape(raw) {
+		return ControlSpec{}, fmt.Errorf("%w: invalid UTF-8, BOM, or lone surrogate", ErrInvalidConfig)
+	}
+	trimmed := trimJSONSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return ControlSpec{}, fmt.Errorf("%w: expected JSON object", ErrInvalidConfig)
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	var spec ControlSpec
-	if err := dec.Decode(&spec); err != nil {
-		return ControlSpec{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	dec.UseNumber()
+
+	openTok, err := dec.Token()
+	if err != nil || openTok != json.Delim('{') {
+		return ControlSpec{}, fmt.Errorf("%w: expected JSON object", ErrInvalidConfig)
 	}
-	// Reject trailing garbage after the first JSON value.
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
+
+	var spec ControlSpec
+	seen := make(map[string]bool, 4)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ControlSpec{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ControlSpec{}, fmt.Errorf("%w: expected string key", ErrInvalidConfig)
+		}
+		if seen[key] {
+			return ControlSpec{}, fmt.Errorf("%w: duplicate field %q", ErrInvalidConfig, key)
+		}
+		seen[key] = true
+
+		valTok, err := dec.Token()
+		if err != nil {
+			return ControlSpec{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+		if _, isDelim := valTok.(json.Delim); isDelim {
+			return ControlSpec{}, fmt.Errorf("%w: unexpected nested container for field %q", ErrInvalidConfig, key)
+		}
+
+		switch key {
+		case "id":
+			s, ok := valTok.(string)
+			if !ok {
+				return ControlSpec{}, fmt.Errorf("%w: field %q must be string", ErrInvalidConfig, key)
+			}
+			spec.ID = s
+		case "initial_stage":
+			s, ok := valTok.(string)
+			if !ok {
+				return ControlSpec{}, fmt.Errorf("%w: field %q must be string", ErrInvalidConfig, key)
+			}
+			spec.InitialStage = Stage(s)
+		case "rollback_target":
+			s, ok := valTok.(string)
+			if !ok {
+				return ControlSpec{}, fmt.Errorf("%w: field %q must be string", ErrInvalidConfig, key)
+			}
+			spec.RollbackTarget = Stage(s)
+		case "audit_period_days":
+			num, ok := valTok.(json.Number)
+			if !ok {
+				return ControlSpec{}, fmt.Errorf("%w: field %q must be an integer", ErrInvalidConfig, key)
+			}
+			days, daysErr := parseStrictIntDays(num.String())
+			if daysErr != nil {
+				return ControlSpec{}, daysErr
+			}
+			spec.AuditPeriodDays = days
+		default:
+			return ControlSpec{}, fmt.Errorf("%w: unknown field %q", ErrInvalidConfig, key)
+		}
+	}
+
+	closeTok, err := dec.Token()
+	if err != nil || closeTok != json.Delim('}') {
+		return ControlSpec{}, fmt.Errorf("%w: expected closing brace", ErrInvalidConfig)
+	}
+	if _, err := dec.Token(); err != io.EOF {
 		return ControlSpec{}, fmt.Errorf("%w: trailing data after JSON object", ErrInvalidConfig)
 	}
+
 	if err := validateControlID(spec.ID); err != nil {
 		return ControlSpec{}, err
 	}
@@ -728,6 +802,179 @@ func ParseControlSpecStrictly(raw []byte) (ControlSpec, error) {
 		return ControlSpec{}, ErrInvalidRollbackTarget
 	}
 	return spec, nil
+}
+
+func trimJSONSpace(b []byte) []byte {
+	isWS := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+	}
+	start := 0
+	for start < len(b) && isWS(b[start]) {
+		start++
+	}
+	end := len(b)
+	for end > start && isWS(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
+func parseStrictIntDays(raw string) (int, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("%w: empty integer", ErrInvalidConfig)
+	}
+	negative := false
+	digits := raw
+	if raw[0] == '-' {
+		negative = true
+		digits = raw[1:]
+		if digits == "" {
+			return 0, fmt.Errorf("%w: malformed negative integer", ErrInvalidConfig)
+		}
+	}
+	if len(digits) > 1 && digits[0] == '0' {
+		return 0, fmt.Errorf("%w: leading zero in integer", ErrInvalidConfig)
+	}
+	val := 0
+	exceeded := false
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("%w: non-integer audit_period_days %q", ErrInvalidConfig, raw)
+		}
+		if !exceeded {
+			val = val*10 + int(c-'0')
+			if val > MaxAuditPeriodDays {
+				exceeded = true
+			}
+		}
+	}
+	if negative {
+		if val == 0 {
+			return 0, nil
+		}
+		return 0, ErrAuditPeriodTooShort
+	}
+	if exceeded {
+		return 0, ErrAuditPeriodTooLong
+	}
+	return val, nil
+}
+
+func isStrictJSONUTF8(data []byte) bool {
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		return false
+	}
+	for i := 0; i < len(data); {
+		b := data[i]
+		switch {
+		case b < 0x80:
+			i++
+		case b >= 0xC2 && b <= 0xDF:
+			if i+1 >= len(data) || data[i+1] < 0x80 || data[i+1] > 0xBF {
+				return false
+			}
+			i += 2
+		case b == 0xE0:
+			if i+2 >= len(data) || data[i+1] < 0xA0 || data[i+1] > 0xBF || data[i+2] < 0x80 || data[i+2] > 0xBF {
+				return false
+			}
+			i += 3
+		case (b >= 0xE1 && b <= 0xEC) || b == 0xEE || b == 0xEF:
+			if i+2 >= len(data) || data[i+1] < 0x80 || data[i+1] > 0xBF || data[i+2] < 0x80 || data[i+2] > 0xBF {
+				return false
+			}
+			i += 3
+		case b == 0xED:
+			if i+2 >= len(data) || data[i+1] < 0x80 || data[i+1] > 0x9F || data[i+2] < 0x80 || data[i+2] > 0xBF {
+				return false
+			}
+			i += 3
+		case b == 0xF0:
+			if i+3 >= len(data) || data[i+1] < 0x90 || data[i+1] > 0xBF || data[i+2] < 0x80 || data[i+2] > 0xBF || data[i+3] < 0x80 || data[i+3] > 0xBF {
+				return false
+			}
+			i += 4
+		case b >= 0xF1 && b <= 0xF3:
+			if i+3 >= len(data) || data[i+1] < 0x80 || data[i+1] > 0xBF || data[i+2] < 0x80 || data[i+2] > 0xBF || data[i+3] < 0x80 || data[i+3] > 0xBF {
+				return false
+			}
+			i += 4
+		case b == 0xF4:
+			if i+3 >= len(data) || data[i+1] < 0x80 || data[i+1] > 0x8F || data[i+2] < 0x80 || data[i+2] > 0xBF || data[i+3] < 0x80 || data[i+3] > 0xBF {
+				return false
+			}
+			i += 4
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func hasLoneSurrogateEscape(data []byte) bool {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= len(data) {
+			return false
+		}
+		if data[i+1] != 'u' {
+			i++
+			continue
+		}
+		unit, ok := parseHex4(data, i+2)
+		if !ok {
+			return false
+		}
+		if unit >= 0xD800 && unit <= 0xDBFF {
+			if i+11 < len(data) && data[i+6] == '\\' && data[i+7] == 'u' {
+				if low, ok := parseHex4(data, i+8); ok && low >= 0xDC00 && low <= 0xDFFF {
+					i += 11
+					continue
+				}
+			}
+			return true
+		}
+		if unit >= 0xDC00 && unit <= 0xDFFF {
+			return true
+		}
+		i += 5
+	}
+	return false
+}
+
+func parseHex4(data []byte, at int) (rune, bool) {
+	if at+4 > len(data) {
+		return 0, false
+	}
+	var value rune
+	for _, c := range data[at : at+4] {
+		switch {
+		case c >= '0' && c <= '9':
+			value = value<<4 | rune(c-'0')
+		case c >= 'a' && c <= 'f':
+			value = value<<4 | rune(c-'a'+10)
+		case c >= 'A' && c <= 'F':
+			value = value<<4 | rune(c-'A'+10)
+		default:
+			return 0, false
+		}
+	}
+	return value, true
 }
 
 func validateControlID(id string) error {

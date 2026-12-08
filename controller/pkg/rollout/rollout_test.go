@@ -393,3 +393,69 @@ func TestAuditPeriodUpperBoundAndNullJSONRefused(t *testing.T) {
 		t.Fatalf("RegisterTunable(MaxAuditPeriod) unexpected error: %v", err)
 	}
 }
+
+func TestParseControlSpecStrictlyRejectsSmugglingAndMalformedInputs(t *testing.T) {
+	pad := make([]byte, MaxControlSpecBytes)
+	for i := range pad {
+		pad[i] = 'a'
+	}
+	tooLarge := `{"id":"` + string(pad) + `","initial_stage":"off","audit_period_days":14}`
+	cases := []struct {
+		name string
+		raw  []byte
+		want error
+	}{
+		{
+			name: "duplicate_key",
+			raw:  []byte(`{"id":"ctrl_a","id":"ctrl_b","initial_stage":"off","audit_period_days":14}`),
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "duplicate_escaped_key",
+			raw:  []byte(`{"id":"ctrl_a","\u0069d":"ctrl_b","initial_stage":"off","audit_period_days":14}`),
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "case_folded_field",
+			raw:  []byte(`{"id":"ctrl_a","INITIAL_STAGE":"off","audit_period_days":14}`),
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "fractional_days",
+			raw:  []byte(`{"id":"ctrl_a","initial_stage":"off","audit_period_days":14.0}`),
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "exponent_days",
+			raw:  []byte(`{"id":"ctrl_a","initial_stage":"off","audit_period_days":1.4e1}`),
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "invalid_utf8",
+			raw:  []byte("{\"id\":\"ctrl_\xff\",\"initial_stage\":\"off\",\"audit_period_days\":14}"),
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "lone_surrogate",
+			raw:  []byte(`{"id":"ctrl_\ud800","initial_stage":"off","audit_period_days":14}`),
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "non_json_formfeed_whitespace",
+			raw:  []byte("\f{\"id\":\"ctrl_a\",\"initial_stage\":\"off\",\"audit_period_days\":14}"),
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "oversized_payload",
+			raw:  []byte(tooLarge),
+			want: ErrInvalidConfig,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseControlSpecStrictly(tc.raw); !errors.Is(err, tc.want) {
+				t.Fatalf("ParseControlSpecStrictly(%s) = %v, want %v", tc.name, err, tc.want)
+			}
+		})
+	}
+}

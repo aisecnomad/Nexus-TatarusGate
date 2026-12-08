@@ -73,4 +73,4 @@ The commit under release supplies the lock, gate code and verifier pin. The trus
 
 ## Repository settings this policy does not change
 
-Branch protection, rulesets, secret scanning, and push protection are repository settings. This change does not modify them. The recommended ruleset, including the empty target list on the existing ruleset named `main`, is written down in [docs/governance/branch-protection.md](docs/governance/branch-protection.md). Enabling GitHub secret scanning and push protection is an owner action recorded in that document.
+Branch protection, rulesets, secret scanning, and push protection are repository settings. This change does not modify them. The active `main` branch ruleset and recommended governance settings are recorded in [docs/governance/branch-protection.md](docs/governance/branch-protection.md). Enabling GitHub secret scanning and push protection is an owner action recorded in that document.

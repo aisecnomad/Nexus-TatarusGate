@@ -494,6 +494,12 @@ impl NodeSigner {
         self.certified.not_after()
     }
 
+    /// Whether the certified key is valid at `at`.
+    #[must_use]
+    pub fn is_valid_at(&self, at: UnixMillis) -> bool {
+        self.certified.is_valid_at(at)
+    }
+
     /// Signs `statement`, which must be one a replica would accept from this
     /// node now. The record carries the node's chain.
     ///

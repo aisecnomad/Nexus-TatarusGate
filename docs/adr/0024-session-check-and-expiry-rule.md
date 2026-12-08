@@ -25,8 +25,10 @@ under the expiry rule ("An attacker who can make introspection time out
 controls which rule applies"); and nothing says what an `inactive` answer
 does beyond ending trees.
 
-The rules belong to the Token Service, whose crate (`tatarus-token`) is on
-another branch. They are built here as a library it calls, `tatarus-idp-session`,
+The rules belong to the Token Service, whose crate (`tatarus-token`) was on
+another branch when this record was drafted [since merged onto `main` in PR #115
+alongside `tatarus-token-service` in PR #118; networked service binary wiring
+remains open]. They are built here as a library it calls, `tatarus-idp-session`,
 with the network and the signing key behind ports.
 
 ## Decision
