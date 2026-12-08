@@ -42,11 +42,11 @@ use tatarus_net::{IdentitySource, PeerIdentity};
 use tatarus_registry::StateIsolation;
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
-    DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, Limit,
-    Lineage, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TARGETS, MintEntry, MintError as CoreMintError,
-    MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend, Standing, Stored,
-    Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError, TreeRecord, TreeSpec,
-    Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
+    DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, IntentField,
+    Limit, Lineage, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TARGETS, MintEntry,
+    MintError as CoreMintError, MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend,
+    Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError, TreeRecord,
+    TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
 };
 use tatarus_trust::{
     CertificateError, CertificateRequest, TrustRoots, WorkingKeyClass, issue_key_certificate,
@@ -1593,6 +1593,43 @@ impl TokenService {
             high_assurance: effective_high_assurance,
             external_sink: false,
         };
+        // F118-1: an operation-bound exchange is for a high-impact call, so it
+        // must bind the durable dispatch intent registered via
+        // `register_durable_intent` — the same field checks `Plan::bind`
+        // (`tatarus-token/src/mint.rs`) performs for limit-bound mints.
+        // `MintInputs` below still carries no limits/spend: the exchange
+        // request carries no canonical request bytes to read a spend amount
+        // from, and the catalog carries no per-tool cumulative limit, so no
+        // reservation can be constructed on this path yet. Without this
+        // check `core_mint` never consulted the intent at all (`Plan::new`
+        // returns `None` for empty limits), and a token minted with no
+        // intent binding — `register_durable_intent` was write-only for the
+        // service path. Fail closed on a missing or mismatched intent.
+        if let Some((operation, request_digest)) = &req.operation_binding {
+            let intent = self
+                .store
+                .intents
+                .get(operation)
+                .cloned()
+                .ok_or(MintError::CoreMint(CoreMintError::NoIntent))?;
+            if intent.operation != *operation {
+                return Err(MintError::CoreMint(CoreMintError::Unavailable(
+                    tatarus_token::Step::Intent,
+                )));
+            }
+            let holds = [
+                (intent.txn == parent.txn, IntentField::Txn),
+                (intent.sub == parent.sub, IntentField::Sub),
+                (intent.actor == *actor_spiffe, IntentField::Actor),
+                (intent.target == target_uri, IntentField::Target),
+                (intent.request == *request_digest, IntentField::Request),
+                (intent.high_impact, IntentField::HighImpact),
+                (now < intent.call_deadline, IntentField::Deadline),
+            ];
+            if let Some((_, field)) = holds.into_iter().find(|(holds, _)| !holds) {
+                return Err(MintError::CoreMint(CoreMintError::IntentMismatch(field)));
+            }
+        }
         let core_req = CoreExchangeRequest {
             resources: vec![target_uri.as_str().to_owned()],
             scope: Some(requested_scope.to_claim()),
