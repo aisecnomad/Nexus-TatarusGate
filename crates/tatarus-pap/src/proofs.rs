@@ -28,9 +28,9 @@ use tatarus_core::{
     TrustTier,
 };
 use tatarus_policy::{
-    ANNOTATION_SEMANTICS, ApproverCount, BundleOwner, BundleSource, BundleVersion, CallContext,
-    CodeMode, Decision, DecisionInput, FindingKind, Hold, LoadError, MAX_POLICY_DEPTH,
-    PlatformFloor, PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
+    ANNOTATION_SEMANTICS, ApproverCount, BundleOwner, BundleSource, BundleVersion, CEDAR_NAMESPACE,
+    CallContext, CodeMode, Decision, DecisionInput, FindingKind, Hold, LoadError, MAX_POLICY_DEPTH,
+    PlatformFloor, PolicyAction, PolicyRef, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
     VerifiedApprovals, evaluate, lint,
 };
 use tatarus_registry::{BackendEntry, Registry, RemoteSaasMcpEntry, ToolEntry};
@@ -2056,6 +2056,7 @@ pub(crate) fn prove_floor_monotonicity(
     let cand_set = PolicySet::from_str_with_depth_limit(candidate_floor_cedar, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
 
+    let never_apply = rules_that_never_apply(candidate_floor_cedar, candidate_schema);
     let mut cand_rules: Vec<(RuleId, &Policy, Value)> = Vec::new();
     for cp in cand_set.policies() {
         let raw_id = cp
@@ -2063,6 +2064,9 @@ pub(crate) fn prove_floor_monotonicity(
             .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
         let rid = RuleId::parse(&qualify_id(&BundleOwner::Platform, raw_id))
             .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        if never_apply.contains(&rid) {
+            continue;
+        }
         let json_ast = cp
             .to_json()
             .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
@@ -2135,15 +2139,24 @@ pub(crate) fn compute_weakened_or_removed_floor_rules(
     prev_floor_cedar: &str,
     prev_schema: &PolicySchema,
     candidate_floor_cedar: &str,
-    _candidate_schema: &PolicySchema,
+    candidate_schema: &PolicySchema,
 ) -> Result<Vec<RuleId>, ProofError> {
     let prev_set = PolicySet::from_str_with_depth_limit(prev_floor_cedar, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
     let cand_set = PolicySet::from_str_with_depth_limit(candidate_floor_cedar, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
 
+    let never_apply = rules_that_never_apply(candidate_floor_cedar, candidate_schema);
     let mut cand_rules: Vec<(&Policy, Value)> = Vec::new();
     for cp in cand_set.policies() {
+        let raw_id = cp
+            .annotation("id")
+            .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
+        let rid = RuleId::parse(&qualify_id(&BundleOwner::Platform, raw_id))
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        if never_apply.contains(&rid) {
+            continue;
+        }
         let json_ast = cp
             .to_json()
             .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
@@ -2168,6 +2181,29 @@ pub(crate) fn compute_weakened_or_removed_floor_rules(
         }
     }
     Ok(exceptions.into_iter().collect())
+}
+
+/// The rules of a candidate floor that the validator warns about. Cedar warns
+/// that a rule can never apply (`ImpossiblePolicy`, `InvalidActionApplication`),
+/// and a rule that never applies stops nothing, so it must never count as
+/// covering a rule of the previous floor: `forbid (principal is Tatarus::Tool,
+/// ...)` loads with a warning, and before this it passed Layer B in place of
+/// the forbid it replaced (CC-SWARM-005). A rule with any other warning is left
+/// out too, which can only make the proof stricter.
+fn rules_that_never_apply(floor_cedar: &str, schema: &PolicySchema) -> BTreeSet<RuleId> {
+    let source = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: BundleVersion(2),
+        schema,
+        policies: floor_cedar,
+    };
+    lint(&BundleOwner::Platform, &source)
+        .into_iter()
+        .filter_map(|finding| match (finding.policy, finding.kind) {
+            (Some(PolicyRef::Rule(rule)), FindingKind::ValidationWarning(_)) => Some(rule),
+            _ => None,
+        })
+        .collect()
 }
 
 fn filter_floor_cedar_excluding(
@@ -2317,9 +2353,20 @@ fn policy_subsumes(
     true
 }
 
+/// Whether `name` is `Tatarus::<basename>`, the one entity type that requests
+/// build for a principal (`Agent`) or for a resource (`Tool`).
+fn is_request_type(name: &cedar_policy::EntityTypeName, basename: &str) -> bool {
+    name.to_string() == format!("{CEDAR_NAMESPACE}::{basename}")
+}
+
+/// Every principal of a request is a `Tatarus::Agent`, so `principal is
+/// Tatarus::Agent` covers every principal and `principal is` any other type
+/// covers none: such a scope must never stand in for a broader one
+/// (CC-SWARM-005).
 fn principal_subsumes(broad: PrincipalConstraint, narrow: PrincipalConstraint) -> bool {
     match broad {
-        PrincipalConstraint::Any | PrincipalConstraint::Is(_) => true,
+        PrincipalConstraint::Any => true,
+        PrincipalConstraint::Is(name) => is_request_type(&name, "Agent"),
         PrincipalConstraint::Eq(_) | PrincipalConstraint::In(_) | PrincipalConstraint::IsIn(..) => {
             broad == narrow
         }
@@ -2349,9 +2396,12 @@ fn action_subsumes(broad: &ActionConstraint, narrow: &ActionConstraint) -> bool 
     }
 }
 
+/// As [`principal_subsumes`], for the resource, which is always a
+/// `Tatarus::Tool`.
 fn resource_subsumes(broad: ResourceConstraint, narrow: ResourceConstraint) -> bool {
     match broad {
-        ResourceConstraint::Any | ResourceConstraint::Is(_) => true,
+        ResourceConstraint::Any => true,
+        ResourceConstraint::Is(name) => is_request_type(&name, "Tool"),
         ResourceConstraint::Eq(_) | ResourceConstraint::In(_) | ResourceConstraint::IsIn(..) => {
             broad == narrow
         }
