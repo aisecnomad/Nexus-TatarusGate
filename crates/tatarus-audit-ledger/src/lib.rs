@@ -28,6 +28,11 @@
 //!    dispatch intents** ([`reconcile_bridge`], `OBS-051`, `OBS-076..081`), delegating operation
 //!    joins to [`tatarus_wal::reconcile()`] and raising structured alerts for unexplained tokens,
 //!    unreceipted requests, unclosed intents, and unverified records.
+//! 6. **Bounds what one replica may hold** ([`ReplicaLimits`], `CCA-050`): receipts and
+//!    checkpoints are counted per replica, a checkpoint may run only so far ahead of the receipts
+//!    the ledger has stored and only so many may wait for them, and an operator can set aside
+//!    ([`AuditLedger::quarantine_pending_checkpoints`]) a checkpoint whose receipts never
+//!    verified, keeping it as evidence in the [`EvidencePack`] while the chain goes on.
 //!
 //! # Security Invariants
 //!
@@ -46,8 +51,8 @@ pub use chain::{
     AuditLedger, CHECKPOINT_SCHEMA, ChainGap, CheckpointPayload, CheckpointStatus,
     CountersignedCheckpoint, EvidencePack, GapStatus, LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE,
     LEDGER_COUNTERSIGNATURE_SCHEMA, LagAlert, LedgerCountersignaturePayload, LedgerError,
-    MAX_RECEIPT_CLOCK_SKEW, NodeInstanceId, NodeStreamState, ReceiptBody, ReceiptDecision,
-    ReceiptEnvelopePayload, SignedCheckpoint, SignedReceipt,
+    MAX_RECEIPT_CLOCK_SKEW, NodeInstanceId, NodeStreamState, QuarantinedCheckpoint, ReceiptBody,
+    ReceiptDecision, ReceiptEnvelopePayload, ReplicaLimits, SignedCheckpoint, SignedReceipt,
 };
 pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,

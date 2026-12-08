@@ -1,6 +1,12 @@
 //! Per-instance receipt chains, RFC 6962 Merkle checkpoints, Key-Manager countersigning,
 //! stream gap tracking, spool recovery, and evidence-pack export (`RMP-036`, `OBS-037..040`,
 //! `OBS-064..068`, `OBS-072..075`, `OBS-084..087`).
+//!
+//! What one replica may hold is bounded ([`ReplicaLimits`], `CCA-050`): a node's own signatures
+//! admit its records, so the ledger counts receipts and checkpoints per replica, lets a checkpoint
+//! run only so far ahead of the receipts it has stored, and lets an operator set aside
+//! ([`AuditLedger::quarantine_pending_checkpoints`]) a checkpoint whose receipts never verified,
+//! so that one bad checkpoint cannot wedge a replica's chain for good.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -680,7 +686,130 @@ pub struct EvidencePack {
     pub checkpoints_by_instance: BTreeMap<NodeInstanceId, Vec<CountersignedCheckpoint>>,
     /// Every [`ChainGap`] recorded for any replica up through `window_end` (`OBS-066`).
     pub gaps: Vec<ChainGap>,
+    /// Every checkpoint an operator set aside, for any replica, up through `window_end`
+    /// (`CCA-050`). Empty in packs exported before any quarantine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined_checkpoints: Vec<QuarantinedCheckpoint>,
 }
+
+/// A node-signed checkpoint an operator set aside because the receipts it claims never arrived
+/// or never verified (`CCA-050`).
+///
+/// The ledger keeps it as evidence: the node signed a claim about receipts
+/// `chain_len_at_quarantine + 1..=tree_size` that the ledger could not check. It no longer
+/// pins the chain, so the receipts the node sends after it are judged on the hash chain alone,
+/// and it is never countersigned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedCheckpoint {
+    /// The checkpoint as the ledger stored it, still
+    /// [`CheckpointStatus::PendingReceiptVerification`].
+    pub checkpoint: CountersignedCheckpoint,
+    /// Receipts the ledger held for the replica when the checkpoint was set aside.
+    pub chain_len_at_quarantine: u64,
+    /// When the operator set it aside.
+    pub quarantined_at: UnixMillis,
+}
+
+impl QuarantinedCheckpoint {
+    /// Returns the [`NodeInstanceId`] of the replica whose checkpoint was set aside.
+    #[must_use]
+    pub fn instance_id(&self) -> NodeInstanceId {
+        self.checkpoint.payload.instance_id()
+    }
+}
+
+/// Bounds on what the ledger holds for one `(node_id, pod_uid)` replica (`CCA-050`).
+///
+/// A node's own signatures admit its receipts and checkpoints, so without a bound one replica
+/// could grow the ledger without end, and a checkpoint that claims receipts the ledger has not
+/// seen could run arbitrarily far ahead of the chain and block every smaller checkpoint after it.
+/// Each limit is compared before anything is stored; a refused record leaves the chain as it was,
+/// and the node resends it once the condition has cleared or re-enrols as a new replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaLimits {
+    max_receipts: usize,
+    max_checkpoints: usize,
+    max_pending_checkpoints: usize,
+    max_pending_distance: u64,
+}
+
+impl ReplicaLimits {
+    /// The limits [`AuditLedger::new`] applies.
+    ///
+    /// - 16,777,216 receipts and 1,048,576 checkpoints per replica: at one checkpoint per
+    ///   [`CHECKPOINT_INTERVAL`] that is 121 days of checkpoints, longer than any pod lives.
+    /// - Three checkpoints awaiting receipts: one per interval inside [`CHECKPOINT_LAG_ALERT`];
+    ///   more means the receipts are further behind their checkpoints than the lag alert allows.
+    /// - A checkpoint may claim at most 65,536 receipts the ledger has not stored: receipts and
+    ///   checkpoints leave a node in order, so a legitimate checkpoint runs ahead only by what is
+    ///   in flight or spooled.
+    pub const DEFAULT: Self = Self {
+        max_receipts: 1 << 24,
+        max_checkpoints: 1 << 20,
+        max_pending_checkpoints: 3,
+        max_pending_distance: 1 << 16,
+    };
+
+    /// Builds limits for a deployment with other sizes.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError::InvalidReplicaLimits`] if `max_receipts` or `max_checkpoints` is
+    /// zero, which would refuse every record. `max_pending_checkpoints` may be zero: the ledger
+    /// then refuses every checkpoint until the receipts it covers have arrived.
+    pub const fn new(
+        max_receipts: usize,
+        max_checkpoints: usize,
+        max_pending_checkpoints: usize,
+        max_pending_distance: u64,
+    ) -> Result<Self, LedgerError> {
+        if max_receipts == 0 || max_checkpoints == 0 {
+            return Err(LedgerError::InvalidReplicaLimits);
+        }
+        Ok(Self {
+            max_receipts,
+            max_checkpoints,
+            max_pending_checkpoints,
+            max_pending_distance,
+        })
+    }
+
+    /// Receipts the ledger stores for one replica before it refuses more.
+    #[must_use]
+    pub const fn max_receipts(&self) -> usize {
+        self.max_receipts
+    }
+
+    /// Checkpoints, stored and quarantined together, the ledger holds for one replica.
+    #[must_use]
+    pub const fn max_checkpoints(&self) -> usize {
+        self.max_checkpoints
+    }
+
+    /// Checkpoints that may await receipts the ledger has not stored, at one time.
+    #[must_use]
+    pub const fn max_pending_checkpoints(&self) -> usize {
+        self.max_pending_checkpoints
+    }
+
+    /// Receipts a checkpoint's `tree_size` may exceed the stored chain by.
+    #[must_use]
+    pub const fn max_pending_distance(&self) -> u64 {
+        self.max_pending_distance
+    }
+}
+
+impl Default for ReplicaLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+const _: () = assert!(ReplicaLimits::DEFAULT.max_receipts > 0);
+const _: () = assert!(ReplicaLimits::DEFAULT.max_checkpoints > 0);
+const _: () = assert!(
+    ReplicaLimits::DEFAULT.max_pending_checkpoints as u128
+        == CHECKPOINT_LAG_ALERT.as_millis() / CHECKPOINT_INTERVAL.as_millis()
+);
 
 /// Errors returned by [`AuditLedger`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -780,6 +909,56 @@ pub enum LedgerError {
     /// Replica stream is closed after clean flush and refuses further live appends or checkpoints (`OBS-064`).
     #[error("node `{0}` stream is closed after flush")]
     StreamClosed(SpiffeId),
+    /// The replica holds as many receipts as the ledger keeps for one replica (`CCA-050`).
+    #[error(
+        "replica `{node_id}` holds {capacity} receipts, the most the ledger keeps for one replica"
+    )]
+    ReceiptCapacityExhausted {
+        /// Node identity.
+        node_id: SpiffeId,
+        /// The limit that was reached.
+        capacity: usize,
+    },
+    /// The replica holds as many checkpoints, stored and quarantined, as the ledger keeps for one
+    /// replica (`CCA-050`).
+    #[error(
+        "replica `{node_id}` holds {capacity} checkpoints, the most the ledger keeps for one replica"
+    )]
+    CheckpointCapacityExhausted {
+        /// Node identity.
+        node_id: SpiffeId,
+        /// The limit that was reached.
+        capacity: usize,
+    },
+    /// A checkpoint claims more receipts beyond the stored chain than the ledger holds unverified
+    /// (`CCA-050`). The node resends it once those receipts have arrived.
+    #[error(
+        "checkpoint for `{node_id}` claims tree_size {tree_size} while the ledger holds {chain_len} receipts; at most {max_ahead} may be outstanding"
+    )]
+    CheckpointTooFarAhead {
+        /// Node identity.
+        node_id: SpiffeId,
+        /// Tree size claimed by the checkpoint.
+        tree_size: u64,
+        /// Receipts the ledger holds for the replica.
+        chain_len: u64,
+        /// The most a checkpoint may run ahead of them.
+        max_ahead: u64,
+    },
+    /// The replica already has as many checkpoints awaiting receipts as the ledger holds at one
+    /// time (`CCA-050`). The node resends it once those receipts have arrived.
+    #[error(
+        "replica `{node_id}` has {pending} checkpoints awaiting receipts, the most the ledger holds unverified"
+    )]
+    TooManyPendingCheckpoints {
+        /// Node identity.
+        node_id: SpiffeId,
+        /// Checkpoints awaiting receipts.
+        pending: usize,
+    },
+    /// [`ReplicaLimits::new`] was given a zero receipt or checkpoint capacity.
+    #[error("replica limits must keep at least one receipt and one checkpoint")]
+    InvalidReplicaLimits,
     /// Underlying RFC 6962 Merkle proof error.
     #[error(transparent)]
     Merkle(#[from] MerkleError),
@@ -818,7 +997,29 @@ struct NodeLedgerState {
     receipts: Vec<VerifiedStoredReceipt>,
     merkle: MerkleTree,
     checkpoints: Vec<CountersignedCheckpoint>,
+    quarantined_checkpoints: Vec<QuarantinedCheckpoint>,
     gaps: Vec<ChainGap>,
+}
+
+impl NodeLedgerState {
+    /// Checkpoints the replica has presented, stored and quarantined together: the node's next
+    /// `checkpoint_seq` is one past this.
+    fn checkpoints_presented(&self) -> usize {
+        self.checkpoints
+            .len()
+            .saturating_add(self.quarantined_checkpoints.len())
+    }
+
+    fn pending_checkpoints(&self) -> usize {
+        self.checkpoints
+            .iter()
+            .filter(|cp| cp.status == CheckpointStatus::PendingReceiptVerification)
+            .count()
+    }
+
+    fn chain_len(&self) -> u64 {
+        u64::try_from(self.receipts.len()).unwrap_or(u64::MAX)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -837,17 +1038,32 @@ enum KeyUsageMode {
 pub struct AuditLedger {
     ledger_identity: SpiffeId,
     nodes: BTreeMap<NodeInstanceId, NodeLedgerState>,
+    limits: ReplicaLimits,
 }
 
 impl AuditLedger {
     /// Creates an empty [`AuditLedger`] running under `ledger_identity` (used as the caller for
-    /// [`RootKeyClass::LedgerCheckpoint`] in [`KeyManager`]).
+    /// [`RootKeyClass::LedgerCheckpoint`] in [`KeyManager`]), holding each replica to
+    /// [`ReplicaLimits::DEFAULT`].
     #[must_use]
     pub fn new(ledger_identity: SpiffeId) -> Self {
+        Self::with_limits(ledger_identity, ReplicaLimits::DEFAULT)
+    }
+
+    /// Creates an empty [`AuditLedger`] that holds each replica to `limits` (`CCA-050`).
+    #[must_use]
+    pub fn with_limits(ledger_identity: SpiffeId, limits: ReplicaLimits) -> Self {
         Self {
             ledger_identity,
             nodes: BTreeMap::new(),
+            limits,
         }
+    }
+
+    /// The bounds this ledger holds each replica to.
+    #[must_use]
+    pub const fn limits(&self) -> ReplicaLimits {
+        self.limits
     }
 
     /// Registers an initial [`NodeChain`] for a `(SpiffeId, Option<PodUid>)` replica, or rotates
@@ -927,6 +1143,7 @@ impl AuditLedger {
                         receipts: Vec::new(),
                         merkle: MerkleTree::new(),
                         checkpoints: Vec::new(),
+                        quarantined_checkpoints: Vec::new(),
                         gaps: Vec::new(),
                     },
                 );
@@ -972,6 +1189,7 @@ impl AuditLedger {
         )?;
         let instance = parsed.payload.body.instance_id();
         let node_id = instance.node_id.clone();
+        let limits = self.limits;
 
         let state = self
             .nodes
@@ -985,10 +1203,14 @@ impl AuditLedger {
         {
             return Err(LedgerError::OpenGapBlocksLiveAppend(node_id));
         }
+        if state.receipts.len() >= limits.max_receipts {
+            return Err(LedgerError::ReceiptCapacityExhausted {
+                node_id,
+                capacity: limits.max_receipts,
+            });
+        }
 
-        let expected_seq = u64::try_from(state.receipts.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
+        let expected_seq = state.chain_len().saturating_add(1);
         if parsed.payload.body.seq != expected_seq {
             return Err(LedgerError::InvalidSequence {
                 expected: expected_seq,
@@ -1173,6 +1395,7 @@ impl AuditLedger {
         }
         let instance = parsed.instance_id();
         let node_id = instance.node_id.clone();
+        let limits = self.limits;
 
         let state = self
             .nodes
@@ -1226,13 +1449,21 @@ impl AuditLedger {
         }
         let _ = verify_node_chain(&entry.chain, roots, parsed.signed_at)?;
 
-        let expected_cp_seq = u64::try_from(state.checkpoints.len())
+        // A quarantined checkpoint keeps its place in the node's numbering (`CCA-050`).
+        let presented = state.checkpoints_presented();
+        let expected_cp_seq = u64::try_from(presented)
             .unwrap_or(u64::MAX)
             .saturating_add(1);
         if parsed.checkpoint_seq != expected_cp_seq {
             return Err(LedgerError::InvalidCheckpointSequence {
                 expected: expected_cp_seq,
                 got: parsed.checkpoint_seq,
+            });
+        }
+        if presented >= limits.max_checkpoints {
+            return Err(LedgerError::CheckpointCapacityExhausted {
+                node_id,
+                capacity: limits.max_checkpoints,
             });
         }
 
@@ -1293,6 +1524,24 @@ impl AuditLedger {
                 tree_size: parsed.tree_size,
             });
         } else {
+            // The checkpoint claims receipts the ledger has not stored. Until they arrive it can
+            // be neither verified nor refuted, yet it pins the receipts at its size and no later
+            // checkpoint may be smaller, so the ledger holds only so many, only so far ahead
+            // (`CCA-050`). A refused checkpoint is resent once the receipts have landed.
+            let chain_len = state.chain_len();
+            let ahead = parsed.tree_size.saturating_sub(chain_len);
+            if ahead > limits.max_pending_distance {
+                return Err(LedgerError::CheckpointTooFarAhead {
+                    node_id,
+                    tree_size: parsed.tree_size,
+                    chain_len,
+                    max_ahead: limits.max_pending_distance,
+                });
+            }
+            let pending = state.pending_checkpoints();
+            if pending >= limits.max_pending_checkpoints {
+                return Err(LedgerError::TooManyPendingCheckpoints { node_id, pending });
+            }
             CheckpointStatus::PendingReceiptVerification
         };
 
@@ -1333,12 +1582,15 @@ impl AuditLedger {
                 got: 0,
             });
         }
-        let idx = usize::try_from(checkpoint_seq.saturating_sub(1)).unwrap_or(usize::MAX);
+        // Stored checkpoints keep increasing `checkpoint_seq`, with holes where the operator
+        // quarantined one, so the sequence number is looked up rather than used as an index.
         let cp = state
             .checkpoints
-            .get(idx)
+            .binary_search_by_key(&checkpoint_seq, |cp| cp.payload.checkpoint_seq)
+            .ok()
+            .and_then(|idx| state.checkpoints.get(idx))
             .ok_or(LedgerError::InvalidCheckpointSequence {
-                expected: u64::try_from(state.checkpoints.len()).unwrap_or(u64::MAX),
+                expected: u64::try_from(state.checkpoints_presented()).unwrap_or(u64::MAX),
                 got: checkpoint_seq,
             })?;
         let [only_sig] = cp.node_envelope.signatures.as_slice() else {
@@ -1570,6 +1822,7 @@ impl AuditLedger {
             });
         }
 
+        let limits = self.limits;
         let mut verified_batch = Vec::with_capacity(recovered_receipts.len());
         for signed in recovered_receipts {
             let parsed = self.verify_receipt_against_enrolled_instance(
@@ -1600,9 +1853,14 @@ impl AuditLedger {
             return Err(LedgerError::NoOpenGap(instance.node_id.clone()));
         }
 
-        let mut next_seq = u64::try_from(state.receipts.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
+        if state.receipts.len().saturating_add(verified_batch.len()) > limits.max_receipts {
+            return Err(LedgerError::ReceiptCapacityExhausted {
+                node_id: instance.node_id.clone(),
+                capacity: limits.max_receipts,
+            });
+        }
+
+        let mut next_seq = state.chain_len().saturating_add(1);
         let mut prev_link = state.receipts.last().map(|r| r.link_hash);
         let mut candidate_tree = state.merkle.clone();
 
@@ -1805,6 +2063,7 @@ impl AuditLedger {
         let mut receipts_by_instance = BTreeMap::new();
         let mut checkpoints_by_instance = BTreeMap::new();
         let mut gaps = Vec::new();
+        let mut quarantined_checkpoints = Vec::new();
 
         for (instance, state) in &self.nodes {
             let matching_receipts: Vec<ReceiptEnvelopePayload> = state
@@ -1835,6 +2094,11 @@ impl AuditLedger {
                     gaps.push(gap.clone());
                 }
             }
+            for set_aside in &state.quarantined_checkpoints {
+                if set_aside.quarantined_at <= window_end {
+                    quarantined_checkpoints.push(set_aside.clone());
+                }
+            }
         }
 
         EvidencePack {
@@ -1843,6 +2107,7 @@ impl AuditLedger {
             receipts_by_instance,
             checkpoints_by_instance,
             gaps,
+            quarantined_checkpoints,
         }
     }
 
@@ -1963,6 +2228,64 @@ impl AuditLedger {
             Ok(inst) => self.checkpoints_for_instance(&inst),
             Err(_) => &[],
         }
+    }
+
+    /// Returns every checkpoint of `instance` an operator set aside, oldest first (`CCA-050`).
+    #[must_use]
+    pub fn quarantined_checkpoints_for_instance(
+        &self,
+        instance: &NodeInstanceId,
+    ) -> &[QuarantinedCheckpoint] {
+        self.nodes
+            .get(instance)
+            .map_or(&[], |s| s.quarantined_checkpoints.as_slice())
+    }
+
+    /// Sets aside every checkpoint of `instance` that still awaits receipts the ledger has not
+    /// stored (`CCA-050`), and returns them.
+    ///
+    /// A node-signed checkpoint whose `tree_size` runs ahead of the chain pins the receipts at
+    /// that size until they arrive. When the receipt that arrives disagrees with it, the ledger
+    /// refuses the receipt ([`LedgerError::CheckpointRootMismatch`]), as it must: the checkpoint
+    /// left the node first, so it is the receipt that may have been altered inside the tamper
+    /// window. The ledger cannot tell which of the two node-signed records is the lie, so it
+    /// decides nothing by itself; the operator, having looked, calls this to let the chain take
+    /// the receipts the node now sends. The set-aside checkpoints stay as evidence, in
+    /// [`Self::quarantined_checkpoints_for_instance`] and in every later
+    /// [`EvidencePack`], and keep their place in the node's `checkpoint_seq` numbering. They
+    /// are never countersigned and no longer constrain later checkpoints. Verified and
+    /// countersigned checkpoints are never set aside.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError::UnenrolledNode`] if `instance` is unknown. With nothing pending it
+    /// returns an empty list and changes nothing.
+    pub fn quarantine_pending_checkpoints(
+        &mut self,
+        instance: &NodeInstanceId,
+        quarantined_at: UnixMillis,
+    ) -> Result<Vec<QuarantinedCheckpoint>, LedgerError> {
+        let state = self
+            .nodes
+            .get_mut(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
+        let chain_len_at_quarantine = state.chain_len();
+        let (kept, set_aside): (Vec<_>, Vec<_>) = state
+            .checkpoints
+            .drain(..)
+            .partition(|cp| cp.status != CheckpointStatus::PendingReceiptVerification);
+        state.checkpoints = kept;
+        let set_aside: Vec<QuarantinedCheckpoint> = set_aside
+            .into_iter()
+            .map(|checkpoint| QuarantinedCheckpoint {
+                checkpoint,
+                chain_len_at_quarantine,
+                quarantined_at,
+            })
+            .collect();
+        state
+            .quarantined_checkpoints
+            .extend(set_aside.iter().cloned());
+        Ok(set_aside)
     }
 
     /// Returns all recorded gaps for `instance`.
