@@ -281,12 +281,12 @@ fn durable_nonce_consumption() {
     );
     // Once a nonce has expired on the database clock, collection removes it and a clock
     // rollback cannot make its proof usable again.
-    let short = "'33333333-3333-4333-8333-333333333333'::uuid";
+    let short = drawn_nonce_id(&db);
     let short_expiry = db.must_sql(&format!("SELECT {DB_NOW_MS} + 1500;"));
-    assert_eq!(stdout(&consume_as_writer(&db, short, &short_expiry)), "t");
+    assert_eq!(stdout(&consume_as_writer(&db, &short, &short_expiry)), "t");
     db.must_sql("SELECT pg_sleep(2);");
     assert_eq!(stdout(&collect_as_collector(&db, DB_NOW_MS)), "1");
-    let rolled_back = consume_as_writer(&db, short, &short_expiry);
+    let rolled_back = consume_as_writer(&db, &short, &short_expiry);
     assert!(!rolled_back.status.success());
     assert!(
         stderr(&rolled_back).contains("proof precedes the collection watermark"),
@@ -392,14 +392,24 @@ fn caller_expiry_cannot_steer_the_collection_cutoff() {
 /// The database clock in Unix milliseconds, as an SQL expression.
 const DB_NOW_MS: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint";
 
-fn consume_as_writer(db: &Database, nonce: &str, expiry: &str) -> Output {
+/// Calls `tatarus_proof.consume` as `proof_writer`. Both arguments are SQL text and are named
+/// after the function's parameters: `nonce_id` is a `uuid` expression, `expiry` a `bigint` one.
+fn consume_as_writer(db: &Database, nonce_id: &str, expiry: &str) -> Output {
     db.sql(
         &format!(
             "SET ROLE proof_writer;
-            SELECT tatarus_proof.consume('issuer', {nonce}, {expiry});"
+            SELECT tatarus_proof.consume('issuer', {nonce_id}, {expiry});"
         ),
         &[],
     )
+}
+
+/// The identifier of a proof that a test presents more than once, as a `uuid` expression. It
+/// is drawn per run from the database's random source, as a signer draws a `jti`, so no test
+/// replays a constant identifier.
+fn drawn_nonce_id(db: &Database) -> String {
+    let jti = Jti::parse(&db.must_sql("SELECT gen_random_uuid();")).unwrap();
+    format!("'{jti}'::uuid")
 }
 
 fn collect_as_collector(db: &Database, cutoff: &str) -> Output {
@@ -462,8 +472,8 @@ fn collector_clock_cannot_move_the_watermark_past_the_database_clock() {
     let rows = || db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;");
 
     // A live nonce, and the expiry of a proof issued 2 s ago (it lives 58 s more).
-    let live = "'11111111-1111-4111-8111-111111111111'::uuid";
-    let admitted = consume_as_writer(&db, live, &format!("{DB_NOW_MS} + 30000"));
+    let live = drawn_nonce_id(&db);
+    let admitted = consume_as_writer(&db, &live, &format!("{DB_NOW_MS} + 30000"));
     assert_eq!(stdout(&admitted), "t", "{}", stderr(&admitted));
 
     // A collector up to the permitted 60 s fast neither moves the watermark past the present
@@ -476,7 +486,7 @@ fn collector_clock_cannot_move_the_watermark_past_the_database_clock() {
         "the watermark ran ahead of the database clock"
     );
     assert_eq!(rows(), "1");
-    let replay = consume_as_writer(&db, live, &format!("{DB_NOW_MS} + 30000"));
+    let replay = consume_as_writer(&db, &live, &format!("{DB_NOW_MS} + 30000"));
     assert_eq!(stdout(&replay), "f", "{}", stderr(&replay));
 
     // So every in-flight proof is still admitted.
@@ -523,12 +533,12 @@ fn collector_clock_cannot_move_the_watermark_past_the_database_clock() {
 fn a_collected_nonce_cannot_be_replayed() {
     let db = Database::start();
     install(&db);
-    let nonce = "'22222222-2222-4222-8222-222222222222'::uuid";
+    let nonce = drawn_nonce_id(&db);
     // Lives 1.5 s, then expires on the database clock.
     let expiry = db.must_sql(&format!("SELECT {DB_NOW_MS} + 1500;"));
-    let first = consume_as_writer(&db, nonce, &expiry);
+    let first = consume_as_writer(&db, &nonce, &expiry);
     assert_eq!(stdout(&first), "t", "{}", stderr(&first));
-    let duplicate = consume_as_writer(&db, nonce, &expiry);
+    let duplicate = consume_as_writer(&db, &nonce, &expiry);
     assert_eq!(stdout(&duplicate), "f", "{}", stderr(&duplicate));
     db.must_sql("SELECT pg_sleep(2);");
 
@@ -542,7 +552,7 @@ fn a_collected_nonce_cannot_be_replayed() {
     assert!(watermark_is_at_most(&db, DB_NOW_MS));
 
     // The replay is refused by the watermark although the row is gone.
-    let replay = consume_as_writer(&db, nonce, &expiry);
+    let replay = consume_as_writer(&db, &nonce, &expiry);
     assert!(!replay.status.success(), "a collected nonce was replayed");
     assert!(
         stderr(&replay).contains("proof precedes the collection watermark"),
