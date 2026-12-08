@@ -678,52 +678,12 @@ fn rejecting_adapters_at_gates_1_to_3_and_stale_dispatch_revocation_fail_closed(
 }
 
 #[test]
-fn benign_pre_validation_target_cannot_bypass_gate7_freshness_ladder_for_high_impact_tool() {
-    // CC-SWARM-006: Even when the adapter's pre-validation `Call.target` is benign
-    // (`InternalRecord` / `ReadOnly`), the Engine derives the authoritative
-    // `FinancialTransaction` / `Additive` target from the Registry `Tool`, so
-    // Gate 7 refuses under `Freshness::Restricted` with `StaleFreshness`.
-    let schema = schema();
-    let mut benign_call = call();
-    benign_call.target = Target {
-        kind: TargetKind::Tool,
-        classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
-        effect: Effect::ReadOnly,
-    };
-    let mut s = slice(&schema, br#"{"amount_usd": 50.00}"#);
-    // Gate 2 sees Restricted freshness on the benign pre-validation target (permitted for ReadOnly),
-    // then Gate 5 resolves the high-impact tool target, and Gate 7 refuses StaleFreshness!
-    s.revocation_view = Some(Ok(RevocationView {
-        listed: false,
-        freshness: Freshness::Restricted,
-        tree_predates_heartbeat: true,
-    }));
-    s.dispatch_revocation = Some(Ok(RevocationView {
-        listed: false,
-        freshness: Freshness::Restricted,
-        tree_predates_heartbeat: true,
-    }));
-    drive_call(
-        &benign_call,
-        &mut s,
-        Expect::Refused {
-            reason: Reason::StaleFreshness,
-            stage: Stage::Dispatch,
-        },
-    );
-    assert_eq!(s.outcome, Some(RecordedOutcome::Allow));
-    let key = tatarus_engine::BudgetKey {
-        tenant_id: "tenant-a".to_owned(),
-        subject: Subject::parse("usr_0000000000000001").unwrap(),
-        pod: None,
-    };
-    assert_eq!(s.engine.budgets().total_used(&key), 0);
-}
-
-#[test]
 fn under_classified_target_refuses_before_restricted_freshness_dispatch_cc_swarm_006() {
     let schema = schema();
     let mut s = slice(&schema, br#"{"amount_usd": 50.00}"#);
+    // Restricted freshness permits ReadOnly/InternalRecord calls on Gate 2,
+    // which previously let a spoofed benign `EngineCallRequest.target` slip
+    // past Gate 7 for a FinancialTransaction/Additive Registry tool.
     let benign_target = Target {
         kind: TargetKind::Tool,
         classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),

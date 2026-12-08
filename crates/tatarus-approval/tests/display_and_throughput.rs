@@ -765,7 +765,10 @@ fn tree_suspension_voids_remaining_tickets_and_expired_pending_entries_do_not_le
         &TicketState::Void(VoidReason::ExplicitlyVoided)
     );
     assert_eq!(
-        survivor.issue_challenge(T0.plus(Duration::from_secs(12))),
+        survivor.issue_challenge(
+            &tatarus_core::RuleId::parse("finance::grp").unwrap(),
+            T0.plus(Duration::from_secs(12))
+        ),
         Err(ApprovalError::Void(VoidReason::ExplicitlyVoided))
     );
 
