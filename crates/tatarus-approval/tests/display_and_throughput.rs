@@ -1326,3 +1326,138 @@ fn denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emer
     ));
     assert_eq!(lane_gov.map_sizes().pending, MAX_PENDING_TICKETS);
 }
+
+#[test]
+fn resolve_at_expiry_preserves_denial_and_alerts_and_shared_agent_attributes_dominant_sub() {
+    use tatarus_approval::{
+        ApprovalError, ApprovalRequest, PressureKind, ProtocolSurface, ResolutionKind,
+        ThroughputLimits, pause_signal_for_ticket,
+    };
+
+    let group = GroupName::parse("ops").unwrap();
+    let team = Namespace::parse("ops").unwrap();
+    let shared_agent = SpiffeId::parse("spiffe://prod.example/ns/ops/sa/shared-runner").unwrap();
+    let bystander = Subject::User(UserHandle::from_bytes([0xb1; 8]));
+    let flooder = Subject::User(UserHandle::from_bytes([0xe1; 8]));
+
+    // 1. Resolve(Denied) at `now == expires_at` must NOT be dropped by pre-pruning (`H2`).
+    let mut gov = ThroughputGovernor::new(ThroughputLimits {
+        denials_to_suspend_tree: 1,
+        expired_shed_min_resolved: 1,
+        expired_shed_alert_pct: 100,
+        group_hourly_arrival_band_max: 2,
+        ..ThroughputLimits::default()
+    });
+    let txn = Txn::from_random([0xa1; 16]);
+    let tid = TicketId::from_random([0xa2; 16]);
+    let exp = T0.plus(Duration::from_secs(60));
+    assert!(matches!(
+        gov.admit_with_expiry(
+            ApprovalRequest {
+                ticket_id: tid.clone(),
+                request_key: sha256(b"late-denial"),
+                txn: txn.clone(),
+                agent: shared_agent.clone(),
+                sub: bystander.clone(),
+                team: team.clone(),
+                group: Some(group.clone()),
+                lane: Lane::Batch,
+            },
+            exp,
+            T0,
+        ),
+        AdmissionOutcome::Admitted { .. }
+    ));
+    let _ = gov.resolve(&tid, ResolutionKind::Denied, exp);
+    assert!(
+        gov.is_tree_suspended(&txn),
+        "denial reported at exact expires_at must still suspend tree"
+    );
+
+    // 2. Already-expired request (`expires_at <= now`) is refused instead of extended (`M2`).
+    let refused_expired = gov.admit_with_expiry(
+        ApprovalRequest {
+            ticket_id: TicketId::from_random([0xa3; 16]),
+            request_key: sha256(b"already-expired"),
+            txn: Txn::from_random([0xa4; 16]),
+            agent: shared_agent.clone(),
+            sub: flooder.clone(),
+            team: team.clone(),
+            group: Some(group.clone()),
+            lane: Lane::Batch,
+        },
+        T0,
+        T0,
+    );
+    assert!(matches!(refused_expired, AdmissionOutcome::Refused { .. }));
+
+    // 3. Shared agent with 1 early bystander request + 3 flooder requests blames flooder (`M4`).
+    let mut attr_gov = ThroughputGovernor::new(ThroughputLimits {
+        group_hourly_arrival_band_max: 3,
+        per_group_pending: 10,
+        per_agent_hour: 50,
+        per_user_hour: 50,
+        per_team_hour: 50,
+        ..ThroughputLimits::default()
+    });
+    let _ = attr_gov.admit(
+        ApprovalRequest {
+            ticket_id: TicketId::from_random([0xb0; 16]),
+            request_key: sha256(b"bystander-1"),
+            txn: Txn::from_random([0xb0; 16]),
+            agent: shared_agent.clone(),
+            sub: bystander,
+            team: team.clone(),
+            group: Some(group.clone()),
+            lane: Lane::Batch,
+        },
+        T0,
+    );
+    let mut last_alerts = Vec::new();
+    for i in 1_u8..=3 {
+        let out = attr_gov.admit(
+            ApprovalRequest {
+                ticket_id: TicketId::from_random([0xc0 + i; 16]),
+                request_key: sha256(&[0xc0 + i]),
+                txn: Txn::from_random([0xc0 + i; 16]),
+                agent: shared_agent.clone(),
+                sub: flooder.clone(),
+                team: team.clone(),
+                group: Some(group.clone()),
+                lane: Lane::Batch,
+            },
+            T0.plus(Duration::from_secs(u64::from(i))),
+        );
+        if let AdmissionOutcome::Admitted { alerts, .. } = out {
+            last_alerts = alerts;
+        }
+    }
+    let band_alert = last_alerts
+        .iter()
+        .find(|a| a.kind == PressureKind::ArrivalBandExceeded)
+        .expect("expected ArrivalBandExceeded alert");
+    assert_eq!(band_alert.source_agent, shared_agent);
+    assert_eq!(band_alert.source_sub, flooder);
+
+    // 4. Malformed HTTPS origins (:+443, :00, leading/trailing hyphens) rejected (`L1`).
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let hold = self_hold("finance::own", CodeMode::Compare);
+    let spec = world.default_spec(vec![hold]);
+    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    for bad_origin in [
+        "https://approve.corp.example:+443",
+        "https://approve.corp.example:00",
+        "https://approve.corp.example:0443",
+        "https://-bad.corp.example",
+        "https://bad-.corp.example",
+    ] {
+        assert!(
+            matches!(
+                pause_signal_for_ticket(&ticket, ProtocolSurface::Mcp2026_07_28, bad_origin, 500),
+                Err(ApprovalError::Invalid(_))
+            ),
+            "bad verifier_origin accepted: {bad_origin}"
+        );
+    }
+}

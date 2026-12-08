@@ -1368,17 +1368,22 @@ fn is_valid_https_origin(origin: &str) -> bool {
         None => (authority, None),
     };
     if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
     {
         return false;
     }
     if let Some(port) = port_opt
-        && (port.is_empty() || port.parse::<u16>().is_err() || port == "0")
+        && (port.is_empty()
+            || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
     {
         return false;
     }

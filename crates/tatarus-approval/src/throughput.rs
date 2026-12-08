@@ -23,6 +23,10 @@ pub const MAX_PENDING_TICKETS: usize = 4_096;
 /// Maximum distinct identities, trees, denial-memory entries, or groups tracked per map (`AG-AUD-059`).
 pub const MAX_TRACKED_KEYS: usize = 4_096;
 
+/// Maximum per-group arrival samples retained in the 1-hour pressure attribution window,
+/// bounding both RAM and `top_arrival_source` scan cost to O(1) under refusal floods.
+pub const MAX_GROUP_ARRIVAL_SAMPLES: usize = 4_096;
+
 /// Minimum elapsed time between background map cleanup sweeps (`AG-AUD-059`).
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -544,9 +548,12 @@ impl ThroughputGovernor {
             };
         }
 
-        // 5. Global pending cap check before group accounting when no group can shed.
-        if self.pending.len() >= MAX_PENDING_TICKETS {
-            let _ = self.prune_expired_pending(now);
+        // 5. Refuse already-expired requests before touching group queues or shedding lower lanes.
+        if expires_at <= now {
+            return AdmissionOutcome::Refused {
+                refusal: ThroughputRefusal::TreePendingCap,
+                alerts: Vec::new(),
+            };
         }
 
         // 6. Approver group queue cap & priority-lane eviction (`APR-107..109`).
@@ -646,11 +653,6 @@ impl ThroughputGovernor {
         let group_opt = req.group.clone();
         let source_agent = req.agent.clone();
         let source_sub = req.sub.clone();
-        let effective_expiry = if expires_at > now {
-            expires_at
-        } else {
-            now.plus(Duration::from_secs(1))
-        };
 
         self.pending_by_request_key
             .insert(dedup_key, ticket_id.clone());
@@ -665,7 +667,7 @@ impl ThroughputGovernor {
                 group: req.group,
                 lane: req.lane,
                 created_at: now,
-                expires_at: effective_expiry,
+                expires_at,
             },
         );
 
@@ -681,17 +683,23 @@ impl ThroughputGovernor {
         }
     }
 
-    /// Evaluates admission for `req` and, whenever a lower-priority ticket is
-    /// shed to make room, immediately voids that evicted [`crate::Ticket`] in
-    /// `tickets` with [`crate::VoidReason::ExplicitlyVoided`] (`#92-M2`, `APR-108`)
-    /// so shed tickets can never be signed or redeemed afterwards.
+    /// Evaluates admission for `req` (binding pending-slot expiry to the live
+    /// [`crate::Ticket`]'s `expires_at` when present in `tickets`) and, whenever
+    /// a lower-priority ticket is shed to make room, immediately voids that
+    /// evicted ticket in `tickets` with [`crate::VoidReason::ExplicitlyVoided`]
+    /// (`#92-M2`, `APR-108`, `CCA-035`) so shed tickets can never be signed or
+    /// redeemed afterwards.
     pub fn admit_and_void_shed(
         &mut self,
         req: ApprovalRequest,
         tickets: &mut BTreeMap<TicketId, crate::Ticket>,
         now: UnixMillis,
     ) -> AdmissionOutcome {
-        let outcome = self.admit(req, now);
+        let expires_at = tickets.get(&req.ticket_id).map_or_else(
+            || now.plus(self.default_pending_ttl),
+            |t| t.subject().expires_at,
+        );
+        let outcome = self.admit_with_expiry(req, expires_at, now);
         if let AdmissionOutcome::Admitted {
             shed_ticket: Some(ref victim_id),
             ..
@@ -722,15 +730,22 @@ impl ThroughputGovernor {
         kind: ResolutionKind,
         now: UnixMillis,
     ) -> Vec<ApprovalPressureAlert> {
+        // Remove the target entry BEFORE sweeping/pruning expired entries so
+        // resolutions reported at or after `entry.expires_at` (including normal
+        // `ResolutionKind::Expired` alerts and late `Denied` suspensions) are
+        // never silently dropped.
+        let entry = self.pending.remove(ticket_id);
+        if let Some(ref e) = entry {
+            let dedup_key = (e.txn.clone(), e.request_key);
+            if self.pending_by_request_key.get(&dedup_key) == Some(ticket_id) {
+                let _ = self.pending_by_request_key.remove(&dedup_key);
+            }
+        }
         self.maybe_sweep(now);
         let _ = self.prune_expired_pending(now);
-        let Some(entry) = self.pending.remove(ticket_id) else {
+        let Some(entry) = entry else {
             return Vec::new();
         };
-        let dedup_key = (entry.txn.clone(), entry.request_key);
-        if self.pending_by_request_key.get(&dedup_key) == Some(ticket_id) {
-            let _ = self.pending_by_request_key.remove(&dedup_key);
-        }
         let latency_ms = u64::try_from(now.since(entry.created_at).as_millis()).unwrap_or(u64::MAX);
 
         match kind {
@@ -777,7 +792,7 @@ impl ThroughputGovernor {
         }
     }
 
-    /// Resolves `ticket_id` and, if that resolution triggers tree suspension
+    /// Resolves `ticket_id` and, if that denial triggers tree suspension
     /// (`APR-103`), immediately voids every remaining non-terminal [`crate::Ticket`]
     /// belonging to the suspended delegation tree in `tickets` with
     /// [`crate::VoidReason::ExplicitlyVoided`] (`CCA-035`).
@@ -797,7 +812,9 @@ impl ThroughputGovernor {
             .or_else(|| tickets.get(ticket_id).map(|t| t.subject().txn.clone()));
         let alerts = self.resolve(ticket_id, kind, now);
         let voided = match txn {
-            Some(ref tree) if self.is_tree_suspended(tree) => {
+            Some(ref tree)
+                if matches!(kind, ResolutionKind::Denied) && self.is_tree_suspended(tree) =>
+            {
                 self.void_suspended_tree_tickets(tree, tickets)
             }
             _ => Vec::new(),
@@ -1093,15 +1110,21 @@ impl ThroughputGovernor {
 }
 
 fn top_arrival_source(queue: &VecDeque<GroupArrival>) -> Option<(SpiffeId, Subject)> {
-    let mut counts: BTreeMap<&SpiffeId, (usize, &Subject)> = BTreeMap::new();
+    let mut agent_counts: BTreeMap<&SpiffeId, usize> = BTreeMap::new();
     for arrival in queue {
-        let slot = counts.entry(&arrival.agent).or_insert((0, &arrival.sub));
-        slot.0 = slot.0.saturating_add(1);
+        let cnt = agent_counts.entry(&arrival.agent).or_insert(0);
+        *cnt = cnt.saturating_add(1);
     }
-    counts
-        .into_iter()
-        .max_by_key(|(_, (cnt, _))| *cnt)
-        .map(|(agent, (_, sub))| (agent.clone(), sub.clone()))
+    let (&top_agent, _) = agent_counts.iter().max_by_key(|(_, cnt)| **cnt)?;
+    let mut sub_counts: BTreeMap<&Subject, usize> = BTreeMap::new();
+    for arrival in queue {
+        if &arrival.agent == top_agent {
+            let cnt = sub_counts.entry(&arrival.sub).or_insert(0);
+            *cnt = cnt.saturating_add(1);
+        }
+    }
+    let (&top_sub, _) = sub_counts.iter().max_by_key(|(_, cnt)| **cnt)?;
+    Some((top_agent.clone(), top_sub.clone()))
 }
 
 fn group_window_len(
@@ -1148,6 +1171,9 @@ fn record_bounded_group_arrival(
     }
     let queue = map.entry(key).or_default();
     let _ = group_window_len(queue, arrival.at, window);
+    while queue.len() >= MAX_GROUP_ARRIVAL_SAMPLES {
+        let _ = queue.pop_front();
+    }
     queue.push_back(arrival);
 }
 

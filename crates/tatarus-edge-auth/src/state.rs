@@ -799,6 +799,11 @@ impl SessionsState {
 impl MemoryDpopSessions {
     /// A store that holds at most `capacity` live sessions, and at most
     /// [`DEFAULT_SESSIONS_PER_KEY`] attributed to any one key.
+    ///
+    /// Production deployments running an in-memory session store should prefer
+    /// [`Self::with_restart_guard`] seeded with startup time and
+    /// `EdgeConfig::session_hold()` so unknown bearer requests fail closed after
+    /// restart (`CCA-028`).
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -813,17 +818,25 @@ impl MemoryDpopSessions {
     /// observed since `memory_since`, [`DpopSessions::is_held`] returns
     /// `Err(StoreUnavailable)` (HTTP `503`) until `now >= memory_since + hold_window`,
     /// preventing bearer downgrade after an in-memory restart.
+    ///
+    /// A zero `hold_window` is clamped to 1 second so the guard can never silently
+    /// behave as a no-op.
     #[must_use]
     pub fn with_restart_guard(
         capacity: usize,
         memory_since: UnixMillis,
         hold_window: std::time::Duration,
     ) -> Self {
+        let effective_window = if hold_window.is_zero() {
+            std::time::Duration::from_secs(1)
+        } else {
+            hold_window
+        };
         Self {
             state: Mutex::new(SessionsState::default()),
             capacity,
             per_key: DEFAULT_SESSIONS_PER_KEY,
-            restart_guard: Some((memory_since, hold_window)),
+            restart_guard: Some((memory_since, effective_window)),
         }
     }
 
