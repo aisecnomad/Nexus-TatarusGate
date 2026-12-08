@@ -153,7 +153,6 @@ fn assert_durable_user_revocation(token: String, subject: &str, reason: &str) {
             .check(
                 &[user_selector(OKTA_TENANT, user.as_str())],
                 Operation::ReadOnly,
-                true,
                 Instant::now()
             )
             .is_err()
