@@ -513,11 +513,29 @@ func (c *Controller) Disable(id string, now time.Time) error {
 	return nil
 }
 
+// rollbackTelemetryFloor returns the earliest telemetry ObservedAt accepted by
+// CheckRollback. Under a normal monotonic controller clock this is
+// entry.lastTransition so stale or replayed pre-enforcement telemetry cannot
+// downgrade StageEnforce; if the controller's own wall clock stepped backward
+// below lastTransition, the floor tracks the current controller clock so
+// genuine post-step-back telemetry is not wedged while older replays are still
+// refused.
+func (c *Controller) rollbackTelemetryFloor(lastTransition time.Time) time.Time {
+	floor := lastTransition
+	if ctrlUTC := c.now().UTC(); !ctrlUTC.IsZero() && ctrlUTC.Before(floor) {
+		floor = ctrlUTC
+	}
+	return floor
+}
+
 // CheckRollback evaluates an enforcing control's RollbackTrigger against
 // snapshot. The user-supplied RollbackTrigger is invoked outside c.mu so a
 // trigger inspecting Controller state (State, AuditEvents, ControlIDs) cannot
-// deadlock and slow triggers cannot stall concurrent Evaluate calls. Automatic
-// rollback never blocks on prior lastTransition skew (CCA-048).
+// deadlock and slow triggers cannot stall concurrent Evaluate calls. Stale
+// telemetry older than min(lastTransition, controllerClock) is refused with
+// ErrClockRollback so replayed pre-enforcement snapshots cannot downgrade
+// enforcement, while clamped transition timestamps and step-back tolerance
+// prevent CCA-048 wedges.
 func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*RollbackEvent, error) {
 	if snapshot.ObservedAt.IsZero() {
 		return nil, ErrClockRollback
@@ -539,6 +557,10 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 		c.mu.RUnlock()
 		return nil, nil
 	}
+	if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) {
+		c.mu.RUnlock()
+		return nil, ErrClockRollback
+	}
 	trigger := entry.trigger
 	gen := entry.triggerGen
 	c.mu.RUnlock()
@@ -552,6 +574,9 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 		}
 		if entry.stage != StageEnforce || entry.trigger != nil {
 			return nil, nil
+		}
+		if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) {
+			return nil, ErrClockRollback
 		}
 		stamped := c.clampTransitionTime(utc, entry.lastTransition)
 		return c.applyRollbackLocked(entry, "missing rollback trigger", stamped), nil
@@ -574,6 +599,9 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 	}
 	if entry.stage != StageEnforce || entry.triggerGen != gen {
 		return nil, nil
+	}
+	if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) {
+		return nil, ErrClockRollback
 	}
 	stamped := c.clampTransitionTime(utc, entry.lastTransition)
 	return c.applyRollbackLocked(entry, reason, stamped), nil

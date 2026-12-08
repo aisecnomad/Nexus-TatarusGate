@@ -585,13 +585,63 @@ func TestFuturePromotionTimestampCannotWedgeDisableOrCheckRollback(t *testing.T)
 		t.Fatalf("expected StageOff after Disable, got %+v err=%v", st, err)
 	}
 
-	// Automatic CheckRollback at true Controller time (and behind it) MUST succeed.
-	ev, err := c.CheckRollback(ctrlB, TelemetrySnapshot{
+	// Stale pre-enforcement telemetry under a normal controller clock MUST be
+	// refused so replayed historical snapshots cannot downgrade StageEnforce.
+	if ev, err := c.CheckRollback(ctrlB, TelemetrySnapshot{
 		ObservedAt:    tEnforce.Add(-2 * time.Minute),
+		TotalRequests: 100,
+		Errors:        50,
+	}); !errors.Is(err, ErrClockRollback) || ev != nil {
+		t.Fatalf("stale pre-enforcement telemetry must fail closed: ev=%+v err=%v", ev, err)
+	}
+	if st, err := c.State(ctrlB); err != nil || st.Stage != StageEnforce {
+		t.Fatalf("stale telemetry downgraded stage: %+v err=%v", st, err)
+	}
+
+	// Automatic CheckRollback at true Controller time (despite the +30d
+	// PromoteToEnforce caller timestamp) MUST succeed.
+	ev, err := c.CheckRollback(ctrlB, TelemetrySnapshot{
+		ObservedAt:    tEnforce,
 		TotalRequests: 100,
 		Errors:        50,
 	})
 	if err != nil || ev == nil || ev.ToStage != StageAudit {
-		t.Fatalf("CheckRollback(%s) wedged: ev=%+v err=%v", ctrlB, ev, err)
+		t.Fatalf("CheckRollback(%s) wedged at true controller time: ev=%+v err=%v", ctrlB, ev, err)
+	}
+
+	// Verify NTP wall-clock step-back: fresh post-step-back telemetry still
+	// triggers rollback without wedging, while older replays remain refused.
+	const ctrlC = "cca048_stepback_probe"
+	if err := c.RegisterTunable(ctrlC, MinAuditPeriod, StageAudit, tEnforce); err != nil {
+		t.Fatalf("RegisterTunable(%s): %v", ctrlC, err)
+	}
+	if err := c.EnterAudit(ctrlC, tEnforce); err != nil {
+		t.Fatalf("EnterAudit(%s): %v", ctrlC, err)
+	}
+	tEnforceC := tEnforce.Add(MinAuditPeriod)
+	fc.set(tEnforceC)
+	if err := c.PromoteToEnforce(ctrlC, highErrorRateTrigger(100), tEnforceC); err != nil {
+		t.Fatalf("PromoteToEnforce(%s): %v", ctrlC, err)
+	}
+	// Step controller wall clock back 2 minutes.
+	steppedBack := tEnforceC.Add(-2 * time.Minute)
+	fc.set(steppedBack)
+	// Replay older than the stepped-back clock is still refused.
+	if ev, err := c.CheckRollback(ctrlC, TelemetrySnapshot{
+		ObservedAt:    steppedBack.Add(-time.Minute),
+		TotalRequests: 100,
+		Errors:        50,
+	}); !errors.Is(err, ErrClockRollback) || ev != nil {
+		t.Fatalf("replay older than stepped-back clock must fail closed: ev=%+v err=%v", ev, err)
+	}
+	// Fresh telemetry at the stepped-back controller clock succeeds and keeps
+	// LastTransition monotonic.
+	ev, err = c.CheckRollback(ctrlC, TelemetrySnapshot{
+		ObservedAt:    steppedBack,
+		TotalRequests: 100,
+		Errors:        50,
+	})
+	if err != nil || ev == nil || ev.ToStage != StageAudit || !ev.OccurredAt.Equal(tEnforceC) {
+		t.Fatalf("CheckRollback(%s) during step-back failed: ev=%+v err=%v", ctrlC, ev, err)
 	}
 }
