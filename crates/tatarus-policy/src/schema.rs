@@ -9,7 +9,7 @@
 //! Architecture specification, "Rules that hold everywhere": "Policies are
 //! validated against a strict schema".
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use cedar_policy::{
     EntityId, EntityTypeName, EntityUid, PolicySet, Schema, SchemaFragment, ValidationMode,
     Validator,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tatarus_core::limits::MIB;
 use tatarus_core::limits::implementation::JSON_MAX_DEPTH;
 
@@ -221,6 +221,7 @@ pub enum SchemaError {
 struct Inner {
     text: String,
     validator: Validator,
+    declared: Declared,
     agent_type: EntityTypeName,
     tool_type: EntityTypeName,
     tools_call: EntityUid,
@@ -330,12 +331,18 @@ impl PolicySchema {
         if let Some(error) = result.validation_errors().next() {
             return Err(SchemaError::DoesNotCoverBase(sanitize(&error.to_string())));
         }
+        // Read before the shape check takes the document, and used only after
+        // that check has passed, so that a schema of the wrong shape is still
+        // refused for the reason that says so.
+        let declared = Declared::of(&document);
         check_shape(document, base)?;
+        let declared = declared.ok_or(SchemaError::Internal("declared names"))?;
 
         Ok(Self {
             inner: Arc::new(Inner {
                 text: text.to_owned(),
                 validator,
+                declared,
                 agent_type: EntityTypeName::from_str(AGENT_TYPE)
                     .map_err(|_| SchemaError::Internal("agent type name"))?,
                 tool_type: EntityTypeName::from_str(TOOL_TYPE)
@@ -367,6 +374,14 @@ impl PolicySchema {
         &self.inner.validator
     }
 
+    /// Whether the schema declares the attribute that a path from a variable
+    /// names: `["context", "input", "amount_usd"]`, or `["principal",
+    /// "namespace"]`. A `has` test of a name that is not declared is false for
+    /// every request this library builds.
+    pub(crate) fn declares(&self, path: &[String]) -> bool {
+        self.inner.declared.declares(path)
+    }
+
     pub(crate) fn agent_type(&self) -> &EntityTypeName {
         &self.inner.agent_type
     }
@@ -381,6 +396,82 @@ impl PolicySchema {
 
     pub(crate) fn tools_list(&self) -> &EntityUid {
         &self.inner.tools_list
+    }
+}
+
+/// Every name that a policy may test with `has`, as a tree that follows the
+/// schema: the variables `principal`, `action`, `resource` and `context`, then
+/// the attributes of what each one holds, then theirs in turn. A value that is
+/// not a record has no names under it.
+///
+/// It is built from the schema's JSON form, which [`check_shape`] has shown to
+/// be the base schema except for the argument records, so what it follows is
+/// the base schema's own structure and the argument records.
+#[derive(Debug, Default)]
+struct Declared(BTreeMap<String, Declared>);
+
+impl Declared {
+    fn of(document: &Value) -> Option<Self> {
+        let namespace = document.get(CEDAR_NAMESPACE)?;
+        let common = namespace.get("commonTypes")?.as_object()?;
+        let entities = namespace.get("entityTypes")?;
+        let entity = |name: &str| Self::of_type(entities.get(name)?.get("shape")?, common, 0);
+        Some(Self(BTreeMap::from([
+            ("principal".to_owned(), entity("Agent")?),
+            ("action".to_owned(), Self::default()),
+            ("resource".to_owned(), entity("Tool")?),
+            (
+                "context".to_owned(),
+                Self::of_type(common.get(CONTEXT_TYPE)?, common, 0)?,
+            ),
+        ])))
+    }
+
+    /// The names under one type in Cedar's JSON form. A record has a child for
+    /// each attribute. A name that the schema defines as a type, such as `Tree`,
+    /// is followed to its definition. Everything else ends the path: a scalar,
+    /// a set, an extension type, and a kind of type that a later Cedar adds, so
+    /// that a name under one of those is not declared.
+    ///
+    /// `None` when the types nest deeper than a schema that passed
+    /// [`check_shape`] can.
+    fn of_type(declared: &Value, common: &Map<String, Value>, depth: usize) -> Option<Self> {
+        if depth > MAX_SCHEMA_NESTING {
+            return None;
+        }
+        let below = depth.saturating_add(1);
+        let members = declared.as_object()?;
+        match members.get("type")?.as_str()? {
+            "Record" => {
+                let mut names = BTreeMap::new();
+                for (name, attribute) in members.get("attributes")?.as_object()? {
+                    names.insert(name.clone(), Self::of_type(attribute, common, below)?);
+                }
+                Some(Self(names))
+            }
+            "EntityOrCommon" => {
+                match members
+                    .get("name")?
+                    .as_str()
+                    .and_then(|name| common.get(name))
+                {
+                    Some(definition) => Self::of_type(definition, common, below),
+                    None => Some(Self::default()),
+                }
+            }
+            _ => Some(Self::default()),
+        }
+    }
+
+    fn declares(&self, path: &[String]) -> bool {
+        let mut node = self;
+        for name in path {
+            let Some(next) = node.0.get(name) else {
+                return false;
+            };
+            node = next;
+        }
+        true
     }
 }
 

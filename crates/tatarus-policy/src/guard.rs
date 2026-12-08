@@ -269,7 +269,7 @@ impl<'a> Conditions<'a> {
     /// The paths that a `has` test names anywhere in the conditions. An
     /// extended test `x has a.b.c` names `x.a`, `x.a.b` and `x.a.b.c`,
     /// because it is false when any of them is missing.
-    fn tested_paths(&self) -> Result<BTreeSet<Path>, Fault> {
+    pub(crate) fn tested_paths(&self) -> Result<BTreeSet<Path>, Fault> {
         let mut paths = BTreeSet::new();
         // The stack is explicit so that nesting depth costs heap and not call
         // stack. It visits every JSON value, so an operator this code has
