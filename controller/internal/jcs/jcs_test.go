@@ -567,6 +567,45 @@ func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
 	}
 }
 
+// TestNumberSpellingCeilingBoundary pins the exact 4,096-character raw number
+// token ceiling: a token of MaxNumberSpelling characters is accepted and
+// canonicalised, one more character is refused with ErrUnsafeInteger.
+func TestNumberSpellingCeilingBoundary(t *testing.T) {
+	if jcs.MaxNumberSpelling != 4096 {
+		t.Fatalf("MaxNumberSpelling = %d, want 4096", jcs.MaxNumberSpelling)
+	}
+	opts := jcs.ParseOptions{MaxBytes: 1 << 20}
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		fill   int // zeros after the prefix; token length is len(prefix)+fill
+	}{
+		{"positive_fraction", "1.", 4094},
+		{"negative_zero_fraction", "-0.", 4093},
+	} {
+		atCeiling := tc.prefix + strings.Repeat("0", tc.fill)
+		if len(atCeiling) != jcs.MaxNumberSpelling {
+			t.Fatalf("%s: test token length %d, want %d", tc.name, len(atCeiling), jcs.MaxNumberSpelling)
+		}
+		out, err := jcs.CanonicalizeJSON([]byte("["+atCeiling+"]"), opts)
+		if err != nil {
+			t.Fatalf("%s: %d-character token refused: %v", tc.name, len(atCeiling), err)
+		}
+		want := "[1]"
+		if tc.prefix == "-0." {
+			want = "[0]"
+		}
+		if string(out) != want {
+			t.Fatalf("%s: canonical = %q, want %q", tc.name, out, want)
+		}
+
+		overCeiling := atCeiling + "0"
+		if _, err := jcs.CanonicalizeJSON([]byte("["+overCeiling+"]"), opts); !errors.Is(err, jcs.ErrUnsafeInteger) {
+			t.Fatalf("%s: %d-character token error = %v, want ErrUnsafeInteger", tc.name, len(overCeiling), err)
+		}
+	}
+}
+
 func TestSharedVectors(t *testing.T) {
 	vecPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json")
 	raw, err := os.ReadFile(vecPath)
