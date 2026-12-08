@@ -66,7 +66,10 @@
 //! specification); the mint log is the Receipt WAL's mint record, and the
 //! dispatch intent its intent record, both of which `tatarus-wal` defines.
 //! The reader of intents is not built: the WAL's replicas offer no read by
-//! operation yet, and the reader must also verify each intent's signature.
+//! operation yet. What the reader hands over must be verified: the Token
+//! Service takes an intent only as a statement the WAL's reader attested,
+//! signed under a certified node audit key by a workload granted to write
+//! intents.
 //! The revocation list and the tree's taint are read
 //! by the caller before [`mint`] and passed in [`MintInputs`]: reading them
 //! inside the same transaction as the tree's record is not built. Releasing

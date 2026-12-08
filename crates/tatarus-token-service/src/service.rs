@@ -52,7 +52,8 @@ use tatarus_trust::{
     CertificateError, CertificateRequest, TrustRoots, WorkingKeyClass, issue_key_certificate,
     verify_key_certificate,
 };
-use tatarus_wal::statement::{MintKind, MintRecord, Scopes};
+use tatarus_wal::reconcile::Attested;
+use tatarus_wal::statement::{DispatchIntent, MintKind, MintRecord, Scopes};
 
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
 use crate::entry_file::{MinimalAgentEntry, SignedEntryCatalog};
@@ -559,6 +560,10 @@ pub enum MintError {
     /// Transactional [`tatarus_token::mint`] core refusal or dependency outage.
     #[error("transactional mint core error: {0}")]
     CoreMint(CoreMintError),
+    /// A second dispatch intent for an operation says something else than the one held. An
+    /// enforcement point writes one intent for a call, so two that differ are not both true.
+    #[error("another dispatch intent is held for operation `{0}`")]
+    ConflictingIntent(OperationId),
     /// Invalid `client_id` or tree TTL parameter.
     #[error("invalid mint request parameter: {0}")]
     InvalidParameter(&'static str),
@@ -580,6 +585,9 @@ struct TransactionalStore {
     /// tree.
     ends: BTreeSet<(UnixMillis, Txn)>,
     intents: BTreeMap<OperationId, Intent>,
+    /// The intents by the time their calls must have ended, so that those nothing can be
+    /// minted against any more are found without reading every intent.
+    intent_deadlines: BTreeSet<(UnixMillis, OperationId)>,
     totals: BTreeMap<TotalKey, (Vec<Reservation>, Version)>,
     reserved_ops: BTreeSet<OperationId>,
 }
@@ -608,6 +616,38 @@ impl TransactionalStore {
             .or_default()
             .push(jti.clone());
         self.lineages.insert(jti, (lineage, meta));
+    }
+
+    /// Holds `intent` for its operation, after dropping every intent whose call must have ended
+    /// by `now`. A mint is refused once its intent's deadline has passed, so nothing can be
+    /// minted against what is dropped, and the intents held are those of calls still in flight.
+    fn hold_intent(
+        &mut self,
+        intent: Intent,
+        now: UnixMillis,
+    ) -> Result<IntentRegistration, OperationId> {
+        while self
+            .intent_deadlines
+            .first()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            if let Some((_, operation)) = self.intent_deadlines.pop_first() {
+                self.intents.remove(&operation);
+            }
+        }
+        if intent.call_deadline <= now {
+            return Ok(IntentRegistration::Expired);
+        }
+        match self.intents.get(&intent.operation) {
+            Some(held) if *held == intent => Ok(IntentRegistration::AlreadyHeld),
+            Some(_) => Err(intent.operation),
+            None => {
+                self.intent_deadlines
+                    .insert((intent.call_deadline, intent.operation.clone()));
+                self.intents.insert(intent.operation.clone(), intent);
+                Ok(IntentRegistration::Stored)
+            }
+        }
     }
 
     /// Drops every tree that has ended by `now`, with the lineage records of its tokens, and
@@ -793,6 +833,18 @@ impl MintPorts for ActiveMintSession<'_> {
     }
 }
 
+/// What became of a dispatch intent offered to [`TokenService::register_durable_intent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentRegistration {
+    /// The intent is held, and a mint for its operation is checked against it.
+    Stored,
+    /// The same intent was already held. A reader that reads a record twice changes nothing.
+    AlreadyHeld,
+    /// The call's deadline has passed, so nothing may be minted for it and the intent is not
+    /// held. A reader that starts from the beginning of the log meets these.
+    Expired,
+}
+
 /// How much the service holds in memory: for an operator's gauge, and to show what is dropped.
 ///
 /// A mint record is not held: each mint hands its record to the caller in
@@ -803,6 +855,9 @@ pub struct StoreSize {
     pub trees: usize,
     /// Lineage records, one for each token of those trees.
     pub lineages: usize,
+    /// Dispatch intents: those of calls whose deadline has not passed, and the passed ones
+    /// not dropped yet.
+    pub intents: usize,
     /// Pods bound to a tree or to a user. A binding is kept for the life of the process:
     /// dropping one would let a pod that held one tree's state serve another.
     pub pod_bindings: usize,
@@ -1003,6 +1058,7 @@ impl TokenService {
         StoreSize {
             trees: self.store.trees.len(),
             lineages: self.store.lineages.len(),
+            intents: self.store.intents.len(),
             pod_bindings: self.pod_isolation.len(),
         }
     }
@@ -1014,9 +1070,42 @@ impl TokenService {
         self.store.trees.get(txn).map(|(_, _, r)| r)
     }
 
-    /// Records a verified durable [`Intent`] from the Receipt WAL so cumulative-limit mints can bind to it.
-    pub fn register_durable_intent(&mut self, intent: Intent) {
-        self.store.intents.insert(intent.operation.clone(), intent);
+    /// Holds a dispatch intent read from the Receipt WAL, so that a mint for its operation is
+    /// checked against it.
+    ///
+    /// Only an [`Attested`] statement is taken. One exists only as the result of
+    /// [`VerifiedRecords::from_verified`](tatarus_wal::reconcile::VerifiedRecords::from_verified):
+    /// its record verified under a certified node audit key, and the workload that signed it
+    /// holds the Receipt WAL's grant to write dispatch intents. An intent that nobody signed, or
+    /// one signed by a workload that is not an enforcement point, cannot be given to this
+    /// function, whoever calls it.
+    ///
+    /// The first intent for an operation is the one held. The same intent again changes
+    /// nothing, and one whose deadline has passed is not held. Intents whose deadline has
+    /// passed are dropped here, so the service holds those of calls still in flight.
+    ///
+    /// # Errors
+    /// [`MintError::ConflictingIntent`] when another intent is held for the operation. The one
+    /// held stays: a later intent does not replace the request a mint is checked against.
+    pub fn register_durable_intent(
+        &mut self,
+        intent: &Attested<DispatchIntent>,
+        now: UnixMillis,
+    ) -> Result<IntentRegistration, MintError> {
+        let statement = intent.statement();
+        let intent = Intent {
+            operation: statement.operation_id.clone(),
+            txn: statement.txn.clone(),
+            sub: statement.sub.clone(),
+            actor: statement.actor.clone(),
+            target: statement.target.clone(),
+            request: statement.request_digest,
+            high_impact: statement.high_impact,
+            call_deadline: statement.call_deadline,
+        };
+        self.store
+            .hold_intent(intent, now)
+            .map_err(MintError::ConflictingIntent)
     }
 
     /// Derives an opaque, pseudonymous [`UserHandle`] (`usr_<16hex>`) via [`KeyManager::derive`]

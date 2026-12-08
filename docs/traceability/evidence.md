@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 489 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 493 named tests.
 
 ## By section
 
@@ -744,9 +744,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes.
+**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes. The service that composes the mint holds an intent only as a statement the Receipt WAL's reader attested: its record verified under a certified node audit key and its signer holds the grant to write dispatch intents. A record from a workload without that grant is refused by the reader and never reaches the service. The first intent for an operation is the one held, a second that says something else is refused, and an intent is dropped once its call must have ended.
 
-**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The reader of intents is the test's: the WAL's replicas offer no read by operation, and verifying each intent's signature under a certified node audit key, and reading enough replicas to see every intent a quorum acknowledged, are not built. A high-impact call under no cumulative limit is minted without reading its intent, because the mint is not told that the call is high-impact.
+**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The WAL's replicas offer no read by operation, so what feeds the service its attested intents, and reading enough replicas to see every intent a quorum acknowledged, are not built. A high-impact call under no cumulative limit is minted without reading its intent, because the mint is not told that the call is high-impact.
 
 Tests:
 - `tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent`
@@ -754,6 +754,10 @@ Tests:
 - `tatarus-token::running_totals::a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent`
 - `tatarus-token::running_totals::an_operation_with_two_intents_has_none`
 - `tatarus-token::running_totals::the_intent_is_read_once_however_many_attempts_the_mint_takes`
+- `tatarus-token-service::attested_intent::an_intent_an_enforcement_point_signed_is_held`
+- `tatarus-token-service::attested_intent::an_intent_from_a_workload_that_may_not_write_intents_never_reaches_the_service`
+- `tatarus-token-service::attested_intent::the_first_intent_for_an_operation_is_the_one_held`
+- `tatarus-token-service::attested_intent::an_intent_is_held_until_its_call_must_have_ended`
 
 ### LIFE-138: The mint log and the receipt carry the intent's operation ID, so the three records join
 

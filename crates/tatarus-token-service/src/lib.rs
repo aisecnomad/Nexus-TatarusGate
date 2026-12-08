@@ -30,8 +30,8 @@ pub use entry_file::{
     MinimalEntryCatalogDoc, SignedEntryCatalog, sign_minimal_entry_catalog,
 };
 pub use service::{
-    ExchangeCaller, ExchangeRequest, ForwardedProof, HighAssuranceCostSample, MintError,
-    MintedToken, RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest,
+    ExchangeCaller, ExchangeRequest, ForwardedProof, HighAssuranceCostSample, IntentRegistration,
+    MintError, MintedToken, RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest,
     SUPERSEDED_KEY_GRACE, StoreSize, TokenService, TxnRecord, measure_assurance_cost,
 };
 pub use tatarus_token::{ActorChain, Confirmation, IssuerKeys, Scope, VerifiedToken, WorkingKey};
