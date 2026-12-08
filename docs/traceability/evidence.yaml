@@ -2280,7 +2280,7 @@ evidence:
     an agent, whatever kind the request declares; the declared kind can add the check to a tool route but
     never lift it. A server registered as agentic is allowed on every route, and is refused again once
     the registration is withdrawn. Registering an origin again cannot change its recorded kind without
-    `remove_route`.
+    `remove_route`, and `register_route` returns that refusal to its caller instead of dropping it.
 
     '
   not_shown: 'Live Registry sync and HTTP proxy wiring on a deployed cluster. The route kind and the agentic
@@ -3487,9 +3487,22 @@ evidence:
   covers: partial
   tests:
   - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
-  shows: Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin
-    redirects are refused.
-  not_shown: Live reverse proxy TLS transport and Registry origin sync.
+  - tatarus-egress::egress_security::an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial
+  - tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses
+  shows: 'Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin
+    redirects are refused. An allowed request to an external route carries, as `vetted_ips`, exactly the
+    addresses the SSRF check passed, in order; `check_dial` refuses any other address (including another
+    lookup of the pinned host and the IPv4-mapped form of a vetted address) and a vetted address on another
+    port, and the `host` header stays the pinned host. An empty or partly non-global set is never approved
+    on an external route. A same-origin redirect whose host is resolved again is checked the same way and
+    gets its own `DialPermit`.
+
+    '
+  not_shown: 'Live reverse proxy TLS transport and Registry origin sync. The crate has no resolver and no
+    transport, so that a transport dials only `vetted_ips`, calls `check_dial` before connecting and sends
+    the pinned host as SNI is a documented duty on `ApprovedEgressRequest`, not shown.
+
+    '
 - requirement: SUP-108
   covers: partial
   tests:

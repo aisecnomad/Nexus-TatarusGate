@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use http::HeaderName;
@@ -286,7 +286,10 @@ pub struct EgressRequest<'a> {
     pub destination: &'a PinnedOrigin,
     /// Request path and optional query string starting with `'/'`.
     pub path_and_query: &'a str,
-    /// DNS-resolved IP addresses for `destination` checked before connecting.
+    /// DNS-resolved IP addresses for `destination`. On an external route they
+    /// must all be globally routable. On an allow they become the approval's
+    /// [`ApprovedEgressRequest::vetted_ips`], the only addresses a transport may
+    /// dial.
     pub resolved_ips: &'a [IpAddr],
     /// Inbound request headers (will be sanitized: `baggage` and caller `authorization` stripped).
     pub inbound_headers: &'a [(String, String)],
@@ -300,10 +303,122 @@ pub struct EgressRequest<'a> {
     pub break_glass_bypass: bool,
 }
 
+/// Why a dial address was refused by [`DialPermit::check_dial`] or
+/// [`ApprovedEgressRequest::check_dial`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EgressDialError {
+    /// The address is not one of the addresses the gateway approved.
+    #[error("dial address {0} is not one of the approved addresses")]
+    AddressNotVetted(IpAddr),
+    /// The port is not the port of the pinned origin.
+    #[error("dial port {attempted} is not the pinned origin port {pinned}")]
+    PortNotPinned {
+        /// Port of the pinned origin.
+        pinned: u16,
+        /// Port the transport tried to dial.
+        attempted: u16,
+    },
+}
+
+/// The addresses a transport may connect to for one approved hop to a pinned
+/// origin (`SUP-056`, SSRF defense).
+///
+/// Only [`EgressGateway`] builds one: [`EgressGateway::prepare_outbound`] puts
+/// one in every [`ApprovedEgressRequest`], and
+/// [`EgressGateway::validate_redirect_target_with_ips`] returns one for a
+/// redirect hop. The addresses are the ones the gateway was shown, in the
+/// order it was shown them:
+///
+/// - On an external route (`ExternalRemoteSaas`, `ExternalPartner`) they are
+///   exactly the addresses that passed [`validate_resolved_ips`]. The set is
+///   never empty and every address is globally routable.
+/// - On an `InternalBackend` route the resolved-IP check does not apply:
+///   internal backends live on private addresses, and an untrusted-tier gateway
+///   never reaches them (`DEP-035`). The addresses are the ones the request
+///   supplied, bound unchanged and not checked. A request that supplied none
+///   is still allowed, but leaves no address a transport may dial.
+///
+/// A transport MUST dial only [`vetted_ips`](Self::vetted_ips), on the pinned
+/// origin's port, and MUST check every address with
+/// [`check_dial`](Self::check_dial) before connecting. It MUST NOT resolve the
+/// pinned host again. The TLS server name (SNI) and the `host` header stay the
+/// pinned host, [`pinned_origin`](Self::pinned_origin), never an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialPermit {
+    origin: PinnedOrigin,
+    ips: Vec<IpAddr>,
+}
+
+impl DialPermit {
+    /// Checks `resolved_ips` for a route of class `class` to `origin`, and binds
+    /// them as the only addresses a transport may dial.
+    fn vet(
+        origin: &PinnedOrigin,
+        class: DestinationClass,
+        resolved_ips: &[IpAddr],
+    ) -> Result<Self, OriginError> {
+        match class {
+            DestinationClass::ExternalRemoteSaas | DestinationClass::ExternalPartner => {
+                validate_resolved_ips(resolved_ips)?;
+            }
+            DestinationClass::InternalBackend => {}
+        }
+        Ok(Self {
+            origin: origin.clone(),
+            ips: resolved_ips.to_vec(),
+        })
+    }
+
+    /// The pinned origin this permit is for. Its host is the TLS server name
+    /// and the `host` header; its port is the only port a transport may dial.
+    #[must_use]
+    pub const fn pinned_origin(&self) -> &PinnedOrigin {
+        &self.origin
+    }
+
+    /// The only addresses a transport may dial.
+    #[must_use]
+    pub fn vetted_ips(&self) -> &[IpAddr] {
+        &self.ips
+    }
+
+    /// Refuses `addr` unless its IP address is one of
+    /// [`vetted_ips`](Self::vetted_ips), compared exactly, and its port is the
+    /// pinned origin's port. An IPv4 address written as IPv4-mapped IPv6 is a
+    /// different address and is refused.
+    ///
+    /// # Errors
+    /// Returns [`EgressDialError::AddressNotVetted`] for an address outside the
+    /// set and [`EgressDialError::PortNotPinned`] for another port.
+    pub fn check_dial(&self, addr: SocketAddr) -> Result<(), EgressDialError> {
+        if !self.ips.contains(&addr.ip()) {
+            return Err(EgressDialError::AddressNotVetted(addr.ip()));
+        }
+        if addr.port() != self.origin.port() {
+            return Err(EgressDialError::PortNotPinned {
+                pinned: self.origin.port(),
+                attempted: addr.port(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Approved outbound request ready for wire transmission.
 ///
 /// Header values may hold injected credentials, so `Debug` redacts sensitive
 /// header values to prevent accidental logging.
+///
+/// The approval carries the addresses the gateway vetted for this request
+/// (see [`DialPermit`]). This crate has no resolver and no transport. The
+/// transport that sends the request MUST dial only
+/// [`vetted_ips`](Self::vetted_ips), MUST check every address with
+/// [`check_dial`](Self::check_dial) before connecting, and MUST NOT resolve
+/// `destination` again. The TLS server name (SNI) and the `host` header stay
+/// `destination`'s host. A redirect is followed only after
+/// [`EgressGateway::validate_redirect_target`], dialing these same addresses,
+/// or [`EgressGateway::validate_redirect_target_with_ips`], dialing only the
+/// addresses of the [`DialPermit`] it returns.
 pub struct ApprovedEgressRequest {
     /// Target origin.
     pub destination: PinnedOrigin,
@@ -315,6 +430,27 @@ pub struct ApprovedEgressRequest {
     pub injection_receipt: Option<CredentialInjectionReceipt>,
     /// Number of `baggage` headers stripped (`OBS-126`).
     pub stripped_baggage_count: usize,
+    /// The only addresses a transport may dial for this request.
+    dial: DialPermit,
+}
+
+impl ApprovedEgressRequest {
+    /// The only addresses a transport may dial for this request: on an external
+    /// route, exactly the addresses that passed [`validate_resolved_ips`]
+    /// (see [`DialPermit`]).
+    #[must_use]
+    pub fn vetted_ips(&self) -> &[IpAddr] {
+        self.dial.vetted_ips()
+    }
+
+    /// Refuses a dial address outside [`vetted_ips`](Self::vetted_ips) or on
+    /// another port than the pinned origin's (see [`DialPermit::check_dial`]).
+    ///
+    /// # Errors
+    /// Returns [`EgressDialError`] when `addr` may not be dialed.
+    pub fn check_dial(&self, addr: SocketAddr) -> Result<(), EgressDialError> {
+        self.dial.check_dial(addr)
+    }
 }
 
 impl fmt::Debug for ApprovedEgressRequest {
@@ -325,6 +461,7 @@ impl fmt::Debug for ApprovedEgressRequest {
             .field("has_partner_signature", &self.partner_signature.is_some())
             .field("injection_receipt", &self.injection_receipt)
             .field("stripped_baggage_count", &self.stripped_baggage_count)
+            .field("vetted_ips", &self.dial.vetted_ips())
             .finish()
     }
 }
@@ -490,9 +627,22 @@ impl EgressGateway {
     }
 
     /// Registers an explicitly allowlisted destination route (`REL-074`),
-    /// refusing silent security-class downgrades or malformed partner policies (`F104-2`).
-    pub fn register_route(&mut self, policy: EgressRoutePolicy) {
-        drop(self.try_register_route(policy));
+    /// refusing malformed partner policies and any change of an existing
+    /// origin's destination class or route kind (`F104-2`, `DEL-080`).
+    ///
+    /// Runs the same checks as [`try_register_route`](Self::try_register_route)
+    /// and returns its refusal to the caller. A refused policy leaves the
+    /// registered route unchanged. To re-classify an origin, even to a stricter
+    /// class, remove it first with [`remove_route`](Self::remove_route).
+    ///
+    /// # Errors
+    /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID,
+    /// class-immutability or kind-immutability invariants.
+    pub fn register_route(
+        &mut self,
+        policy: EgressRoutePolicy,
+    ) -> Result<(), RouteRegistrationError> {
+        self.try_register_route(policy)
     }
 
     /// Updates caller registration from the trusted Registry snapshot (`DEL-080`).
@@ -539,6 +689,12 @@ impl EgressGateway {
     /// Redirects may only reuse the original allowlisted origin. A different
     /// origin requires a new request through the complete egress policy.
     ///
+    /// This vets no addresses. A transport that follows the redirect after this
+    /// check dials only the original approval's
+    /// [`ApprovedEgressRequest::vetted_ips`]. One that resolves the host again
+    /// uses [`validate_redirect_target_with_ips`](Self::validate_redirect_target_with_ips)
+    /// instead.
+    ///
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on any origin change
     /// or malformed redirect origin.
@@ -564,6 +720,10 @@ impl EgressGateway {
     /// re-validates the redirect target's freshly resolved IP addresses against
     /// DNS-rebinding / SSRF when the route is external (`SUP-056`, `OPS-030`).
     ///
+    /// The same rule as [`prepare_outbound`](Self::prepare_outbound) applies:
+    /// the returned [`DialPermit`] holds the addresses that passed, and the
+    /// transport MUST dial only those for the redirect hop.
+    ///
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin mismatch
     /// and [`EgressDenyReason::SsrfBlocked`] if an external route resolves to a
@@ -574,19 +734,17 @@ impl EgressGateway {
         redirect_raw_origin: &str,
         resolved_ips: &[IpAddr],
         credential_was_injected: bool,
-    ) -> Result<(), EgressDenyReason> {
+    ) -> Result<DialPermit, EgressDenyReason> {
         self.validate_redirect_target(
             original_origin,
             redirect_raw_origin,
             credential_was_injected,
         )?;
-        if let Some(route) = self.routes.get(original_origin)
-            && route.class != DestinationClass::InternalBackend
-            && let Err(err) = validate_resolved_ips(resolved_ips)
-        {
-            return Err(EgressDenyReason::SsrfBlocked(err));
-        }
-        Ok(())
+        let Some(route) = self.routes.get(original_origin) else {
+            return Err(EgressDenyReason::CrossOriginRedirectForbidden);
+        };
+        DialPermit::vet(original_origin, route.class, resolved_ips)
+            .map_err(EgressDenyReason::SsrfBlocked)
     }
 
     /// Enforces all egress invariants and prepares an outbound request.
@@ -598,7 +756,9 @@ impl EgressGateway {
     /// 4. Untrusted-tier pool isolation, on the gateway's own pool (`DEP-035`).
     /// 5. Non-agentic caller refusal on a route registered as a model or an
     ///    agent, or a call the data plane classified as one (`DEL-080`).
-    /// 6. SSRF check on resolved IP addresses for external destinations.
+    /// 6. SSRF check on resolved IP addresses for external destinations. On an
+    ///    allow, the addresses checked are the approval's
+    ///    [`ApprovedEgressRequest::vetted_ips`], the only ones a transport may dial.
     /// 7. Pinned-origin credential verification (`SUP-056`, `OPS-030` — immune to bypass!).
     /// 8. Header sanitization: strip `baggage` on external destinations (`OBS-126`) and
     ///    caller `authorization` when injecting brokered credentials. Pin the authority.
@@ -671,17 +831,22 @@ impl EgressGateway {
         }
 
         // 6. External destinations MUST resolve strictly to globally routable IPs (SSRF defense).
+        //    The addresses checked are bound to the approval as the only ones a
+        //    transport may dial, so no later lookup can swap them.
         let is_external = matches!(
             route.class,
             DestinationClass::ExternalRemoteSaas | DestinationClass::ExternalPartner
         );
-        if is_external && let Err(e) = validate_resolved_ips(req.resolved_ips) {
-            return EgressOutcome::Deny {
-                http_status: 403,
-                reason: Reason::PolicyDenied,
-                detail: EgressDenyReason::SsrfBlocked(e),
-            };
-        }
+        let dial = match DialPermit::vet(req.destination, route.class, req.resolved_ips) {
+            Ok(dial) => dial,
+            Err(e) => {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: EgressDenyReason::SsrfBlocked(e),
+                };
+            }
+        };
 
         // 7. Pinned-origin credential check (`SUP-056`, `OPS-030`).
         //    Notice `req.break_glass_bypass` is deliberately NOT allowed to relax this check!
@@ -846,6 +1011,7 @@ impl EgressGateway {
             partner_signature,
             injection_receipt,
             stripped_baggage_count,
+            dial,
         }))
     }
 }

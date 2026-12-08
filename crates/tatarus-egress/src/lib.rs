@@ -22,9 +22,10 @@ pub mod origin;
 pub mod partner;
 
 pub use gateway::{
-    ApprovedEgressRequest, CredentialInjectionReceipt, DestinationClass, EgressDenyReason,
-    EgressGateway, EgressOutcome, EgressPool, EgressRequest, EgressRoutePolicy, EgressTrafficKind,
-    MAX_IN_MEMORY_RECEIPTS, PinnedCredentialError, PinnedEgressCredential, RouteRegistrationError,
+    ApprovedEgressRequest, CredentialInjectionReceipt, DestinationClass, DialPermit,
+    EgressDenyReason, EgressDialError, EgressGateway, EgressOutcome, EgressPool, EgressRequest,
+    EgressRoutePolicy, EgressTrafficKind, MAX_IN_MEMORY_RECEIPTS, PinnedCredentialError,
+    PinnedEgressCredential, RouteRegistrationError,
 };
 pub use origin::{OriginError, PinnedOrigin, is_globally_routable_ip, validate_resolved_ips};
 pub use partner::{

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 491 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 493 named tests.
 
 ## By section
 
@@ -1712,7 +1712,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** EgressGateway refuses a server not registered as agentic on a route registered as a model or an agent, whatever kind the request declares; the declared kind can add the check to a tool route but never lift it. A server registered as agentic is allowed on every route, and is refused again once the registration is withdrawn. Registering an origin again cannot change its recorded kind without `remove_route`.
+**Shows.** EgressGateway refuses a server not registered as agentic on a route registered as a model or an agent, whatever kind the request declares; the declared kind can add the check to a tool route but never lift it. A server registered as agentic is allowed on every route, and is refused again once the registration is withdrawn. Registering an origin again cannot change its recorded kind without `remove_route`, and `register_route` returns that refusal to its caller instead of dropping it.
 
 **Does not show.** Live Registry sync and HTTP proxy wiring on a deployed cluster. The route kind and the agentic registration are inputs to the gateway; nothing here reads them from a Registry entry.
 
@@ -2771,12 +2771,14 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin redirects are refused.
+**Shows.** Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin redirects are refused. An allowed request to an external route carries, as `vetted_ips`, exactly the addresses the SSRF check passed, in order; `check_dial` refuses any other address (including another lookup of the pinned host and the IPv4-mapped form of a vetted address) and a vetted address on another port, and the `host` header stays the pinned host. An empty or partly non-global set is never approved on an external route. A same-origin redirect whose host is resolved again is checked the same way and gets its own `DialPermit`.
 
-**Does not show.** Live reverse proxy TLS transport and Registry origin sync.
+**Does not show.** Live reverse proxy TLS transport and Registry origin sync. The crate has no resolver and no transport, so that a transport dials only `vetted_ips`, calls `check_dial` before connecting and sends the pinned host as SNI is a documented duty on `ApprovedEgressRequest`, not shown.
 
 Tests:
 - `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+- `tatarus-egress::egress_security::an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial`
+- `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
 
 ### SUP-108: The Registry stores the scheme's name beside every digest
 
