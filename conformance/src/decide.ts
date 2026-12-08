@@ -190,45 +190,51 @@ function argumentsJson(args: Record<string, unknown>): ApprovalSubject["argument
   return out;
 }
 
-function actorChainHasLoneSurrogate(actor: ApprovalSubject["actorChain"] | undefined): boolean {
-  let current = actor;
-  let depth = 0;
-  while (current && depth < 16) {
-    if (typeof current.sub === "string" && !current.sub.isWellFormed()) return true;
-    current = current.act;
-    depth += 1;
+function valueHasLoneSurrogate(value: unknown, seen = new Set<object>()): boolean {
+  if (typeof value === "string") return !value.isWellFormed();
+  if (value === null || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (valueHasLoneSurrogate(item, seen)) return true;
+    }
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (!key.isWellFormed()) return true;
+    const prop = Object.getOwnPropertyDescriptor(value, key)?.value;
+    if (valueHasLoneSurrogate(prop, seen)) return true;
   }
   return false;
 }
 
 function hasLoneSurrogate(call: Call): boolean {
-  for (const key of Object.keys(call.arguments)) {
-    if (!key.isWellFormed()) return true;
-    const value = Object.getOwnPropertyDescriptor(call.arguments, key)?.value;
-    if (typeof value === "string" && !value.isWellFormed()) return true;
+  return valueHasLoneSurrogate(call);
+}
+
+function actorChainsEqual(
+  left: ApprovalSubject["actorChain"] | undefined,
+  right: ApprovalSubject["actorChain"] | undefined,
+): boolean {
+  let a = left;
+  let b = right;
+  const seenA = new Set<object>();
+  const seenB = new Set<object>();
+  while (a !== undefined || b !== undefined) {
+    if (a === undefined || b === undefined) return false;
+    if (seenA.has(a) || seenB.has(b)) return false;
+    seenA.add(a);
+    seenB.add(b);
+    if (a.sub !== b.sub) return false;
+    a = a.act;
+    b = b.act;
   }
-  if (!call.spotlightSeed.isWellFormed()) return true;
-  for (const block of call.zones) {
-    if (!block.text.isWellFormed()) return true;
-  }
-  if (call.approval) {
-    const strings = [
-      call.approval.toolPin,
-      call.approval.idempotencyKey,
-      call.approval.target,
-      call.approval.policyVersion,
-      call.approval.nonce,
-      call.approval.previewDigest,
-      call.approval.presentedDigest,
-      call.approval.code?.key,
-      call.approval.code?.presented,
-    ];
-    for (const s of strings) {
-      if (typeof s === "string" && !s.isWellFormed()) return true;
-    }
-    if (actorChainHasLoneSurrogate(call.approval.actorChain)) return true;
-  }
-  return false;
+  return true;
+}
+
+function safeReceiptString(value: string): string {
+  return value.isWellFormed() ? value : value.toWellFormed();
 }
 
 function criticalInspection(call: Call): boolean {
@@ -258,13 +264,13 @@ export function decide(call: Call): Decision {
   const receiptFor = (decision: Decision["decision"], http: number, reason: string): SealedReceipt =>
     sealReceipt({
       seq: call.seq ?? 1,
-      prev: call.prevHash ?? GENESIS,
+      prev: safeReceiptString(call.prevHash ?? GENESIS),
       time: call.now,
-      traceId: call.traceId,
-      txn: call.txn,
-      sub: call.sub,
-      actor: call.actor,
-      tool: call.tool,
+      traceId: safeReceiptString(call.traceId),
+      txn: safeReceiptString(call.txn),
+      sub: safeReceiptString(call.sub),
+      actor: safeReceiptString(call.actor),
+      tool: safeReceiptString(call.tool),
       decision,
       reason,
       http,
@@ -425,7 +431,9 @@ export function decide(call: Call): Decision {
       (call.approval.actorChain.sub !== call.actor ||
         !call.approval.target ||
         (call.presented !== null && call.approval.target !== call.presented.expectedAud) ||
-        (call.exchange !== undefined && call.approval.target !== call.exchange.newAudience))
+        (call.exchange !== undefined &&
+          (call.approval.target !== call.exchange.newAudience ||
+            !actorChainsEqual(call.approval.actorChain.act, call.exchange.parent.act))))
     ) {
       return finish(7, "stop", "approval_mismatch", "The approval actor chain or target does not match this call.", "deny", 403);
     }
@@ -463,6 +471,10 @@ export function decide(call: Call): Decision {
     notes.push("Approval checked again at the mint. H matches the stored request.");
   }
 
+  if (holds.length === 0 && call.exchange?.approvalDigest !== undefined) {
+    return finish(7, "stop", "approval_mismatch", "An unheld call cannot mint an approval-bound token.", "deny", 403);
+  }
+
   if (holds.length > 0 && call.exchange) {
     if (!call.exchange.approvalDigest || !digest || !constantTimeEqual(call.exchange.approvalDigest, digest)) {
       return finish(7, "stop", "approval_mismatch", "The exchange approval digest does not match H.", "deny", 403);
@@ -474,6 +486,16 @@ export function decide(call: Call): Decision {
   }
 
   if (call.exchange) {
+    if (
+      call.exchange.parent.sub !== call.sub ||
+      call.exchange.tree.sub !== call.sub ||
+      call.exchange.parent.txn !== call.txn ||
+      call.exchange.tree.txn !== call.txn ||
+      call.exchange.now !== call.now ||
+      call.exchange.audienceIdentity !== call.actor
+    ) {
+      return finish(7, "stop", "actor_mismatch", "The exchange subject, delegation tree, clock, or audience identity disagrees with the call.", "deny", 403);
+    }
     const exchanged = exchange(call.exchange);
     if (!exchanged.ok) {
       return finish(7, "stop", exchanged.error, "The token exchange refused. Authority did not narrow.", "deny", exchanged.http);

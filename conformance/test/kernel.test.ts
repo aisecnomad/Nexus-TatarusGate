@@ -559,3 +559,78 @@ test("verifyChain rejects empty chains, bad seq, backwards time, and unhashed ex
   const withExtra = { ...first, extraEvil: true } as unknown as typeof first;
   assert.deepEqual(verifyChain([withExtra]), { ok: false, brokenAt: 0 });
 });
+
+test("decide refuses top-level and deep lone surrogates without crashing receipt sealing, and enforces full Gate 7 call-to-exchange binding", () => {
+  const lone = String.fromCharCode(0xd800);
+
+  // 1. Lone surrogate in top-level traceId / sub / tool on an unauthenticated call (Gate 1)
+  //    or authenticated call (Gate 4) seals a deterministic receipt without throwing CanonicalError.
+  const gate1 = decide(base({ authenticated: false, traceId: `trace-${lone}` }));
+  assert.equal(gate1.decision, "deny");
+  assert.equal(gate1.reason, "unauthenticated");
+
+  const gate4Top = decide(base({ sub: `usr_${lone}` }));
+  assert.equal(gate4Top.decision, "deny");
+  assert.equal(gate4Top.reason, "malformed");
+  assert.equal(gate4Top.http, 400);
+
+  // Deep (>16) actorChain lone surrogate is still caught at Gate 4.
+  let deepChain: { sub: string; act?: { sub: string; act?: unknown } } = { sub: `spiffe://${lone}` };
+  for (let i = 0; i < 20; i++) {
+    deepChain = { sub: FINOPS, act: deepChain };
+  }
+  const gate4Deep = decide(
+    base({
+      approval: {
+        toolPin: "pin-1",
+        target: TOOL,
+        policyVersion: "v1",
+        nonce: "n1",
+        expiry: NOW + 60,
+        used: false,
+        challengeAgeSeconds: 5,
+        actorChain: deepChain as never,
+      },
+    }),
+  );
+  assert.equal(gate4Deep.decision, "deny");
+  assert.equal(gate4Deep.reason, "malformed");
+
+  // 2. Unheld call cannot smuggle an unverified approvalDigest into exchange minting.
+  const unheldForgedApproval = decide(
+    base({
+      newDelegation: true,
+      exchange: exchangeInput({ approvalDigest: "a".repeat(64) }),
+    }),
+  );
+  assert.equal(unheldForgedApproval.decision, "deny");
+  assert.equal(unheldForgedApproval.reason, "approval_mismatch");
+
+  // 3. Exchange context must match call.sub, call.txn, call.now, and call.actor.
+  for (const badExchange of [
+    exchangeInput({ parent: parentToken({ sub: "usr_1111111111111111" }), tree: tree({ sub: "usr_1111111111111111" }) }),
+    exchangeInput({ parent: parentToken({ txn: "del-00000000-0000-4000-8000-000000000000" }), tree: tree({ txn: "del-00000000-0000-4000-8000-000000000000" }) }),
+    exchangeInput({ now: NOW - 1 }),
+    exchangeInput({ exchangerSpiffeId: SIBLING, audienceIdentity: SIBLING }),
+  ]) {
+    const res = decide(base({ newDelegation: true, exchange: badExchange }));
+    assert.equal(res.decision, "deny");
+    assert.equal(res.reason, "actor_mismatch");
+  }
+
+  // 4. Held call with exchange must match full approval.actorChain.act == exchange.parent.act.
+  const paidCall = structuredClone(scenarios.find((s) => s.id === "refund-paid")!.call);
+  const mismatchedParent = parentToken({ act: { sub: SIBLING } });
+  const badAncestorRes = decide({
+    ...paidCall,
+    newDelegation: true,
+    exchange: exchangeInput({
+      parent: mismatchedParent,
+      presenterSpiffeId: SIBLING,
+      approvalDigest: paidCall.approval!.presentedDigest,
+    }),
+  });
+  assert.equal(badAncestorRes.decision, "deny");
+  assert.equal(badAncestorRes.reason, "approval_mismatch");
+});
+

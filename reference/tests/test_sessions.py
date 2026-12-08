@@ -128,3 +128,37 @@ class SessionChecks(unittest.TestCase):
             with patch.object(provider, "request", return_value=(headers, body)):
                 self.assertEqual(self.registry.poll(self.grant, lambda _: provider.document("unused")), "unavailable")
         self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
+
+    def test_http_exception_same_second_refresh_revoked_attach_and_iat_correlation(self):
+        import http.client
+
+        # TG-AUD-035: http.client.HTTPException (e.g. RemoteDisconnected) degrades cleanly to "unavailable".
+        def disconnected(_):
+            raise http.client.RemoteDisconnected("peer closed connection without response")
+
+        self.assertEqual(self.registry.poll(self.grant, disconnected), "unavailable")
+        self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
+
+        # Non-ASCII raw edge token raises clean ValueError instead of UnicodeEncodeError.
+        with self.assertRaisesRegex(ValueError, "non-empty ASCII"):
+            EdgeGrant.verify("token-\u202e-bidi", lambda _: self.claims)
+
+        # Mismatched iat in introspection reply returns "unavailable".
+        bad_iat = {"active": True, **self.claims, "client_id": self.grant.client_id, "iat": self.now - 5}
+        self.assertEqual(self.registry.poll(self.grant, lambda _: bad_iat), "unavailable")
+
+        # L-128-1: Legitimate refresh within the same integer second (iat == self.now, new jti)
+        # is accepted, and replaying the superseded same-second token is refused.
+        refreshed_same_sec = self.new_grant(jti="same-second-refresh", iat=self.now, exp=self.now + 1600)
+        self.registry.attach(refreshed_same_sec, self.txn)
+        self.assertTrue(self.registry.mint(refreshed_same_sec, self.txn, lambda *_: True))
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.registry.attach(self.grant, self.txn)
+
+        # Attaching an already-revoked delegation tree fails closed.
+        revoked_txn = lab.new_txn()
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("INSERT INTO revoked(txn) VALUES (?)", (revoked_txn,))
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            self.registry.attach(refreshed_same_sec, revoked_txn)
+
