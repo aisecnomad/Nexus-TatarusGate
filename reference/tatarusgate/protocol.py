@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import re
 from decimal import Decimal
 
 import rfc8785
@@ -70,14 +69,25 @@ def parse(data):
     if len(data) > MAX_BODY:
         raise Refusal(413, "size_limit")
     depth = 0
-    # Match an entire quoted string before examining structural bytes.
-    for token in re.finditer(rb'"(?:[^"\\]++|\\.)*+"|[{}\[\]]', data):
-        char = token[0]
-        if char in (b"{", b"["):
+    in_string = False
+    escaped = False
+    for byte in data:
+        if escaped:
+            escaped = False
+            continue
+        if in_string:
+            if byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # closing quote
+                in_string = False
+            continue
+        if byte == 0x22:  # opening quote
+            in_string = True
+        elif byte in (0x7B, 0x5B):  # { or [
             depth += 1
             if depth > MAX_DEPTH:
                 raise Refusal(413, "depth_limit")
-        elif char in (b"}", b"]"):
+        elif byte in (0x7D, 0x5D):  # } or ]
             depth -= 1
     try:
         obj = json.loads(

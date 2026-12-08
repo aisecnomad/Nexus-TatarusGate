@@ -355,9 +355,9 @@ pub(crate) fn verify_compact<'a>(
 ///
 /// # Errors
 /// [`JwsError::Signature`] first. Then [`JwsError::Header`] for a header that
-/// is not an object or repeats `alg` or `crit`, [`JwsError::AlgMismatch`] for
-/// an `alg` that is missing, not a string or not this key's, and
-/// [`JwsError::Critical`] for a `crit` member.
+/// is not an object, repeats a parameter or has more than 32 of them,
+/// [`JwsError::AlgMismatch`] for an `alg` that is missing, not a string or
+/// not this key's, and [`JwsError::Critical`] for a `crit` member.
 pub fn verify_compact_pinned<'a>(
     parts: &'a CompactParts,
     key: &PublicKey,
