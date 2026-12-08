@@ -15,7 +15,8 @@ use tatarus_crypto::{frame_fields, sha256};
 
 use crate::types::{
     AuthFlow, ExchangeBootstrap, FederatedIdentity, FederationError, MAX_CREDENTIAL_BYTES,
-    MAX_FEDERATED_LIFETIME_SECS, MAX_REPLAY_ENTRIES, PinnedKeySet, ProviderKind,
+    MAX_FEDERATED_LIFETIME_SECS, MAX_REPLAY_ENTRIES, MAX_REPLAY_ENTRIES_PER_SUBJECT, PinnedKeySet,
+    ProviderKind,
 };
 
 const MAX_CLOCK_SKEW_SECS: i64 = 30;
@@ -347,8 +348,9 @@ fn validate_optional_jti(jti: Option<&str>) -> Result<Option<&str>, FederationEr
 
 #[derive(Debug)]
 struct JtiReplayInner {
-    entries: BTreeMap<Sha256Digest, (UnixMillis, u64)>,
+    entries: BTreeMap<Sha256Digest, (UnixMillis, u64, Sha256Digest)>,
     order: BTreeMap<(UnixMillis, u64), Sha256Digest>,
+    subject_counts: BTreeMap<Sha256Digest, usize>,
     next_seq: u64,
 }
 
@@ -357,7 +359,18 @@ impl JtiReplayInner {
         Self {
             entries: BTreeMap::new(),
             order: BTreeMap::new(),
+            subject_counts: BTreeMap::new(),
             next_seq: 0,
+        }
+    }
+
+    fn decrement_subject(&mut self, subject_key: &Sha256Digest) {
+        if let Some(count) = self.subject_counts.get_mut(subject_key) {
+            if *count <= 1 {
+                let _ = self.subject_counts.remove(subject_key);
+            } else {
+                *count = count.saturating_sub(1);
+            }
         }
     }
 }
@@ -368,10 +381,15 @@ impl JtiReplayInner {
 /// accept, once per clone, a token another clone has already accepted. A
 /// fresh memory is made only by [`JtiReplayGuard::new`], which each
 /// adapter's constructor and `with_replay_capacity` call.
+///
+/// A per-subject cap ([`MAX_REPLAY_ENTRIES_PER_SUBJECT`], clamped to
+/// `max_entries`) prevents any single principal holding valid IdP tokens from
+/// exhausting the shared replay store for other principals.
 #[derive(Debug, Clone)]
 struct JtiReplayGuard {
     inner: Arc<Mutex<JtiReplayInner>>,
     max_entries: usize,
+    max_per_subject: usize,
 }
 
 impl JtiReplayGuard {
@@ -379,7 +397,17 @@ impl JtiReplayGuard {
         Self {
             inner: Arc::new(Mutex::new(JtiReplayInner::new())),
             max_entries,
+            max_per_subject: MAX_REPLAY_ENTRIES_PER_SUBJECT.min(max_entries),
         }
+    }
+
+    fn compute_subject_key(namespace: &Namespace, issuer: &str, principal: &str) -> Sha256Digest {
+        sha256(&frame_fields(&[
+            b"tatarusgate/federation/subject/v1",
+            namespace.as_str().as_bytes(),
+            issuer.as_bytes(),
+            principal.as_bytes(),
+        ]))
     }
 
     fn compute_key(
@@ -411,36 +439,43 @@ impl JtiReplayGuard {
     fn check_and_record(
         &self,
         key: Sha256Digest,
+        subject_key: Sha256Digest,
         expires_at: UnixMillis,
         now: UnixMillis,
     ) -> Result<(), FederationError> {
-        if self.max_entries == 0 {
+        if self.max_entries == 0 || self.max_per_subject == 0 {
             return Err(FederationError::ReplayStoreFull);
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some((&(exp, _), _)) = guard.order.first_key_value() {
             if exp <= now {
-                if let Some((_, expired_key)) = guard.order.pop_first() {
-                    guard.entries.remove(&expired_key);
+                if let Some((_, expired_key)) = guard.order.pop_first()
+                    && let Some((_, _, expired_subject)) = guard.entries.remove(&expired_key)
+                {
+                    guard.decrement_subject(&expired_subject);
                 }
             } else {
                 break;
             }
         }
-        if let Some(&(existing_exp, old_seq)) = guard.entries.get(&key) {
+        if let Some(&(existing_exp, old_seq, old_subject)) = guard.entries.get(&key) {
             if existing_exp > now {
                 return Err(FederationError::ReplayDetected);
             }
             guard.order.remove(&(existing_exp, old_seq));
             guard.entries.remove(&key);
+            guard.decrement_subject(&old_subject);
         }
-        if guard.entries.len() >= self.max_entries {
+        let subject_used = guard.subject_counts.get(&subject_key).copied().unwrap_or(0);
+        if subject_used >= self.max_per_subject || guard.entries.len() >= self.max_entries {
             return Err(FederationError::ReplayStoreFull);
         }
         let seq = guard.next_seq;
         guard.next_seq = guard.next_seq.saturating_add(1);
-        guard.entries.insert(key, (expires_at, seq));
+        guard.entries.insert(key, (expires_at, seq, subject_key));
         guard.order.insert((expires_at, seq), key);
+        let entry = guard.subject_counts.entry(subject_key).or_insert(0);
+        *entry = entry.saturating_add(1);
         Ok(())
     }
 }
@@ -621,7 +656,10 @@ impl EntraAdapter {
             &signing_digest,
             self.require_jti,
         )?;
-        self.replay.check_and_record(replay_key, expires_at, now)?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Entra,
             flow: expected_flow,
@@ -776,7 +814,10 @@ impl OktaAdapter {
             &signing_digest,
             self.require_jti,
         )?;
-        self.replay.check_and_record(replay_key, expires_at, now)?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Okta,
             flow: expected_flow,
@@ -977,7 +1018,10 @@ impl KeycloakAdapter {
             &signing_digest,
             self.require_jti,
         )?;
-        self.replay.check_and_record(replay_key, expires_at, now)?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Keycloak,
             flow: expected_flow,
@@ -1130,7 +1174,10 @@ impl AwsStsAdapter {
             &signing_digest,
             self.require_jti,
         )?;
-        self.replay.check_and_record(replay_key, expires_at, now)?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &claims.arn);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::AwsSts,
             flow: AuthFlow::TwoLegged,
@@ -1270,7 +1317,10 @@ impl GcpStsAdapter {
             &signing_digest,
             self.require_jti,
         )?;
-        self.replay.check_and_record(replay_key, expires_at, now)?;
+        let subject_key =
+            JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &claims.sub);
+        self.replay
+            .check_and_record(replay_key, subject_key, expires_at, now)?;
         Ok(FederatedIdentity {
             provider: ProviderKind::GcpSts,
             flow: AuthFlow::TwoLegged,

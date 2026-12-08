@@ -1569,3 +1569,59 @@ fn pinned_rs256_verification_succeeds_and_rejects_forged_or_alg_confused_tokens(
         FederationError::InvalidSignature
     );
 }
+
+#[test]
+fn single_principal_cannot_exhaust_replay_guard_for_other_principals() {
+    use tatarus_federation::MAX_REPLAY_ENTRIES_PER_SUBJECT;
+
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("k1", key.public_key()).unwrap();
+    let adapter = EntraAdapter::new(EntraConfig {
+        tenant_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+        issuer: "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
+            .to_owned(),
+        audience: "api://tatarus-gateway".to_owned(),
+        allowed_clients: BTreeSet::from(["entra-edge-app".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys,
+    });
+
+    let mint_for = |oid: &str, idx: usize| {
+        sign_jwt(
+            &key,
+            "k1",
+            &json!({
+                "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+                "aud": "api://tatarus-gateway",
+                "tid": "11111111-2222-3333-4444-555555555555",
+                "sub": format!("sub-{oid}"),
+                "oid": oid,
+                "azp": "entra-edge-app",
+                "sid": format!("sid-{oid}"),
+                "jti": format!("jti-{oid}-{idx}"),
+                "iat": NOW.as_secs(),
+                "exp": NOW.as_secs().saturating_add(600),
+            }),
+        )
+    };
+
+    // Noisy/compromised principal fills its per-subject quota.
+    for i in 0..MAX_REPLAY_ENTRIES_PER_SUBJECT {
+        let tok = mint_for("noisy-oid", i);
+        assert!(adapter.verify(&tok, AuthFlow::ThreeLegged, NOW).is_ok());
+    }
+    // The noisy principal's next distinct token is refused (per-subject cap).
+    let overflow = mint_for("noisy-oid", MAX_REPLAY_ENTRIES_PER_SUBJECT);
+    assert_eq!(
+        adapter
+            .verify(&overflow, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::ReplayStoreFull
+    );
+
+    // An honest second principal on the same adapter continues to verify unaffected.
+    let honest = mint_for("honest-oid", 0);
+    assert!(adapter.verify(&honest, AuthFlow::ThreeLegged, NOW).is_ok());
+}

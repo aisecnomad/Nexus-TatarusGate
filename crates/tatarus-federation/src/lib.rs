@@ -28,5 +28,6 @@ pub use adapters::{
 };
 pub use types::{
     AuthFlow, ExchangeBootstrap, FederatedIdentity, FederationError, MAX_CREDENTIAL_BYTES,
-    MAX_FEDERATED_LIFETIME_SECS, MAX_REPLAY_ENTRIES, PinnedKeySet, ProviderKind,
+    MAX_FEDERATED_LIFETIME_SECS, MAX_REPLAY_ENTRIES, MAX_REPLAY_ENTRIES_PER_SUBJECT, PinnedKeySet,
+    ProviderKind,
 };

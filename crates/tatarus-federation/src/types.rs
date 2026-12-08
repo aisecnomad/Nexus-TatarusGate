@@ -17,6 +17,11 @@ pub const MAX_FEDERATED_LIFETIME_SECS: i64 = 3600;
 /// adapter's bounded replay guard.
 pub const MAX_REPLAY_ENTRIES: usize = 16_384;
 
+/// Maximum active replay entries attributable to one `(namespace, issuer, principal)`
+/// so a single principal holding valid IdP tokens cannot exhaust the shared
+/// adapter replay store for other users or workloads.
+pub const MAX_REPLAY_ENTRIES_PER_SUBJECT: usize = 256;
+
 /// Supported federation providers (`RMP-032`, `RMP-034`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProviderKind {

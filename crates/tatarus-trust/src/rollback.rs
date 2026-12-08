@@ -81,7 +81,8 @@ const fn o_nofollow() -> i32 {
         target_os = "visionos",
         target_os = "freebsd",
         target_os = "dragonfly",
-        target_os = "netbsd"
+        target_os = "netbsd",
+        target_os = "openbsd"
     ))]
     {
         0x0100
@@ -121,6 +122,7 @@ const fn o_nofollow() -> i32 {
         target_os = "freebsd",
         target_os = "dragonfly",
         target_os = "netbsd",
+        target_os = "openbsd",
         target_os = "linux",
         target_os = "android"
     )))]
