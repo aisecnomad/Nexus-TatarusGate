@@ -36,7 +36,14 @@ pub const PLATFORM_VERSION_SCOPE: &str = "platform";
 pub const MIN_PLATFORM_SIGNERS: usize = 2;
 
 /// Minimum distinct human [`Role::PolicySigner`] signers required on a standalone team bundle.
-pub const MIN_TEAM_SIGNERS: usize = 1;
+///
+/// The same as [`MIN_PLATFORM_SIGNERS`]. The trust roots give a person
+/// [`Role::PolicySigner`] for the whole platform policy, not for one namespace,
+/// so nothing says which signers speak for a team. A team bundle therefore
+/// needs the authority the platform bundle needs, which can already carry any
+/// team's policy. One signer must not be able to sign for a team alone, or
+/// advance its anti-rollback watermark (`CC-SWARM-022`).
+pub const MIN_TEAM_SIGNERS: usize = MIN_PLATFORM_SIGNERS;
 
 const ENVELOPE_LIMITS: Limits = Limits::new(MAX_STATEMENT_BYTES, 64, 1_000_000);
 
@@ -487,9 +494,9 @@ pub fn rollback_platform_bundle_with_inventory(
 
 /// Verifies a DSSE [`Envelope`] carrying a [`PolicyBundleDocument`] against `roots` (`POL-131`, `MODE-153`, `MODE-157`).
 ///
-/// Enforces `MIN_PLATFORM_SIGNERS` (`2`) when the payload is a `Platform` bundle and
-/// `MIN_TEAM_SIGNERS` (`1`) when it is a standalone `Team` bundle, plus exact canonical
-/// round-trip byte equality and the trust domain pinned by the roots.
+/// Enforces [`MIN_PLATFORM_SIGNERS`] when the payload is a `Platform` bundle and
+/// [`MIN_TEAM_SIGNERS`] when it is a standalone `Team` bundle, both two distinct people,
+/// plus exact canonical round-trip byte equality and the trust domain pinned by the roots.
 ///
 /// # Errors
 /// Returns [`BundleLoadError`] if signatures, signer thresholds, schema tag, version,
@@ -504,7 +511,7 @@ pub fn verify_policy_bundle_envelope(
         roots,
         payload_type::POLICY_BUNDLE,
         Role::PolicySigner,
-        MIN_TEAM_SIGNERS,
+        MIN_PLATFORM_SIGNERS.min(MIN_TEAM_SIGNERS),
         as_of,
     )?;
 
@@ -525,12 +532,14 @@ pub fn verify_policy_bundle_envelope(
         ));
     }
 
-    if matches!(doc.kind, PolicyBundleKind::Platform { .. })
-        && verified.signers().len() < MIN_PLATFORM_SIGNERS
-    {
+    let required = match doc.kind {
+        PolicyBundleKind::Platform { .. } => MIN_PLATFORM_SIGNERS,
+        PolicyBundleKind::Team { .. } => MIN_TEAM_SIGNERS,
+    };
+    if verified.signers().len() < required {
         return Err(BundleLoadError::Statement(
             StatementError::InsufficientSigners {
-                required: MIN_PLATFORM_SIGNERS,
+                required,
                 found: verified.signers().len(),
             },
         ));

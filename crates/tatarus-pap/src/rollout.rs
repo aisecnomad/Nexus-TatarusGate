@@ -336,9 +336,14 @@ impl RolloutPipeline {
     /// deriving `version`, `annotation_semantics`, and `is_rollback` directly from the
     /// two-signer-verified [`crate::bundle::PolicyBundleDocument`] (`F105-4`, `AG-AUD-006`).
     ///
+    /// Only a platform bundle rolls out: Engines load nothing else, and team policy
+    /// ships inside the platform bundle. A standalone team bundle is refused, so it
+    /// can neither advance the rollout's version nor claim a rollback (`CC-SWARM-022`).
+    ///
     /// # Errors
-    /// Returns [`RolloutError::BundleVerification`] on DSSE/signer/schema failure or
-    /// [`RolloutError::CandidateVersionNotHigher`] if `doc.version <= last_published.version`.
+    /// Returns [`RolloutError::BundleVerification`] on DSSE/signer/schema failure or a
+    /// standalone team bundle, or [`RolloutError::CandidateVersionNotHigher`] if
+    /// `doc.version <= last_published.version`.
     pub fn stage_verified_bundle(
         &mut self,
         envelope: &tatarus_crypto::dsse::Envelope,
@@ -347,6 +352,11 @@ impl RolloutPipeline {
     ) -> Result<crate::bundle::PolicyBundleDocument, RolloutError> {
         let (doc, _) = crate::bundle::verify_policy_bundle_envelope(envelope, roots, as_of)
             .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
+        if !matches!(doc.kind, crate::bundle::PolicyBundleKind::Platform { .. }) {
+            return Err(RolloutError::BundleVerification(
+                crate::bundle::BundleLoadError::ExpectedPlatformBundle.to_string(),
+            ));
+        }
         self.stage_candidate(
             BundleVersion(doc.version),
             doc.annotation_semantics,
