@@ -883,13 +883,21 @@ fn time_aware_tool_lookups_fail_closed_under_quarantine_for_internal_and_remote_
             .approved_definition_at(&legacy, &legacy_tool, NOW)
             .is_some()
     );
-    assert_eq!(registry.tools_in_scope_at(&legacy, &legacy_scope, NOW).len(), 1);
+    assert_eq!(
+        registry
+            .tools_in_scope_at(&legacy, &legacy_scope, NOW)
+            .len(),
+        1
+    );
     assert_eq!(
         registry.scope_of_at(&legacy, &legacy_tool, NOW),
         Some(&legacy_scope)
     );
     assert!(registry.tool_at(&saas_crm, &crm_tool, NOW).is_some());
-    assert_eq!(registry.tools_in_scope_at(&saas_crm, &crm_scope, NOW).len(), 1);
+    assert_eq!(
+        registry.tools_in_scope_at(&saas_crm, &crm_scope, NOW).len(),
+        1
+    );
 
     // Unreviewed `remote_saas_mcp` fails closed even at NOW!
     assert_eq!(
@@ -907,7 +915,11 @@ fn time_aware_tool_lookups_fail_closed_under_quarantine_for_internal_and_remote_
             .tools_in_scope_at(&remote_unrev, &remote_scope, NOW)
             .is_empty()
     );
-    assert!(registry.scope_of_at(&remote_unrev, &remote_tool, NOW).is_none());
+    assert!(
+        registry
+            .scope_of_at(&remote_unrev, &remote_tool, NOW)
+            .is_none()
+    );
 
     // One day past `due`: Tier 1 ordinary remains visible (`DeploymentsBlocked`), while
     // temporary-exception Tier 1 and Tier 3 quarantine immediately (`None` / `[]`).
@@ -916,7 +928,11 @@ fn time_aware_tool_lookups_fail_closed_under_quarantine_for_internal_and_remote_
         registry.backend_review_status(&billing, one_day_past),
         Some(ReviewStatus::DeploymentsBlocked)
     );
-    assert!(registry.tool_at(&billing, &billing_tool, one_day_past).is_some());
+    assert!(
+        registry
+            .tool_at(&billing, &billing_tool, one_day_past)
+            .is_some()
+    );
     assert_eq!(
         registry
             .tools_in_scope_at(&billing, &billing_scope, one_day_past)
@@ -932,7 +948,11 @@ fn time_aware_tool_lookups_fail_closed_under_quarantine_for_internal_and_remote_
             registry.backend_review_status(quarantined_backend, one_day_past),
             Some(ReviewStatus::Quarantined)
         );
-        assert!(registry.tool_at(quarantined_backend, tool, one_day_past).is_none());
+        assert!(
+            registry
+                .tool_at(quarantined_backend, tool, one_day_past)
+                .is_none()
+        );
         assert!(
             registry
                 .approved_definition_at(quarantined_backend, tool, one_day_past)
@@ -943,7 +963,11 @@ fn time_aware_tool_lookups_fail_closed_under_quarantine_for_internal_and_remote_
                 .tools_in_scope_at(quarantined_backend, scope, one_day_past)
                 .is_empty()
         );
-        assert!(registry.scope_of_at(quarantined_backend, tool, one_day_past).is_none());
+        assert!(
+            registry
+                .scope_of_at(quarantined_backend, tool, one_day_past)
+                .is_none()
+        );
     }
 
     // Eight days past `due`: Tier 1 ordinary moves to `ApprovalRequiredForWrites` and stays visible.
@@ -962,4 +986,3 @@ fn time_aware_tool_lookups_fail_closed_under_quarantine_for_internal_and_remote_
         Some(&billing_scope)
     );
 }
-
