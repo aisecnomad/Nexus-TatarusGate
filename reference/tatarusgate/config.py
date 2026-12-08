@@ -1,4 +1,13 @@
-"""Review and activate a signed read-only route snapshot."""
+"""Review and activate a signed read-only route snapshot.
+
+Replay protection (TG-AUD H-05): route envelopes carry a monotonic
+``generation`` integer and an ``expires`` timestamp.  ``activate()`` rejects
+rollback (lower generation) and equivocation (same generation, different id).
+This provides adequate replay protection for the reference rig.  A production
+deployment should additionally embed a monotonic wall-clock timestamp and a
+nonce in each signed payload so that two honest signers cannot independently
+produce valid envelopes at the same generation.
+"""
 
 import base64
 import hashlib
