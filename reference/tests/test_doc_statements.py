@@ -56,6 +56,13 @@ class PublishedStatements(unittest.TestCase):
         self.assertNotIn("production_database` with a destructive verb", body)
         self.assertNotIn("The deep-path auditor flags it", body)
 
+    def test_mutation_rule_holds_every_state_changing_call(self):
+        body = read("docs/architecture.md")
+        self.assertNotIn("cannot perform a destructive action without approval", body)
+        self.assertIn("needs approval for every call that changes state", body)
+        self.assertIn("for code execution whatever effect", body)
+        self.assertIn("by an agent at autonomy L3 or above", body)
+
     def test_examples_do_not_claim_the_tatarusgate_dev_domain(self):
         for relative in ("README.md", "SECURITY.md", "docs/getting-started.md", "CONTRIBUTING.md"):
             body = read(relative)

@@ -211,7 +211,7 @@ Two flags travel with the delegation tree:
 Taint is monotonic: once set, it never clears. Two rules gate actions on tainted trees:
 
 - **Exfiltration rule**: a tainted tree with sensitive data cannot reach an external sink without approval
-- **Mutation rule**: a tainted tree cannot perform a destructive action without approval
+- **Mutation rule**: a tree that has taken in Zone 3 content needs approval for every call that changes state, and for code execution whatever effect its Registry entry declares. This covers every destructive call, financial transaction, production filesystem or database write, and state-changing call to an external sink. The one exemption is an additive write to an internal record inside the task's starting record set, by an agent at autonomy L3 or above
 
 ---
 
