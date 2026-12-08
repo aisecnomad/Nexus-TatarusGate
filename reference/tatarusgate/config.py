@@ -1,4 +1,13 @@
-"""Review and activate a signed read-only route snapshot."""
+"""Review and activate a signed read-only route snapshot.
+
+Replay protection (TG-AUD H-05): route envelopes carry a monotonic
+``generation`` integer and an ``expires`` timestamp.  ``activate()`` rejects
+rollback (lower generation) and equivocation (same generation, different id).
+This provides adequate replay protection for the reference rig.  A production
+deployment should additionally embed a monotonic wall-clock timestamp and a
+nonce in each signed payload so that two honest signers cannot independently
+produce valid envelopes at the same generation.
+"""
 
 import base64
 import hashlib
@@ -27,23 +36,30 @@ def sign(payload, key):
 
 
 def verify(envelope, roots, now):
-    if set(envelope) != {"payload", "signatures"}:
+    if not isinstance(envelope, dict) or set(envelope) != {"payload", "signatures"}:
         raise ValueError("invalid route envelope")
     payload = envelope["payload"]
-    if set(payload) != {"route", "generation", "expires", "floor", "team", "pin", "backend"}:
+    if not isinstance(payload, dict) or set(payload) != {"route", "generation", "expires", "floor", "team", "pin", "backend"}:
         raise ValueError("invalid route payload")
     if (payload["route"] != "/mcp/catalog" or type(payload["generation"]) is not int
             or payload["generation"] < 1 or type(payload["expires"]) is not int
             or payload["expires"] <= now or payload["floor"] != digest(FLOOR)
             or not isinstance(payload["team"], str)
+            or not isinstance(payload["pin"], str)
             or not re.fullmatch(r"sha256:[a-f0-9]{64}", payload["pin"])
+            or not isinstance(payload["backend"], str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{43}", payload["backend"])):
         raise ValueError("invalid or expired route")
     signers = {key_id(k): k for k in roots if isinstance(k, Ed25519PublicKey)}
-    if len(signers) != 2 or len(envelope["signatures"]) != 2:
+    signatures = envelope["signatures"]
+    if len(signers) != 2 or not isinstance(signatures, list) or len(signatures) != 2:
         raise ValueError("two independent signatures required")
     message = DOMAIN + rfc8785.dumps(payload)
-    for item in envelope["signatures"]:
+    for item in signatures:
+        if not isinstance(item, dict) or set(item) != {"key", "signature"}:
+            raise ValueError("invalid signature entry")
+        if not isinstance(item["key"], str) or not isinstance(item["signature"], str):
+            raise ValueError("invalid signature entry")
         key = signers.pop(item["key"], None)
         if key is None:
             raise ValueError("untrusted or repeated signer")

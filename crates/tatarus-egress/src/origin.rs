@@ -32,7 +32,14 @@ pub enum OriginError {
 /// Rejects userinfo, paths, queries, fragments, control characters, trailing
 /// dots, literal IP addresses and non-HTTPS schemes at construction time so
 /// pinned-origin equality (`SUP-056`, `OPS-030`) is exact and unambiguous.
+///
+/// [`parse`](Self::parse) is the only constructor. Serialisation goes through
+/// the canonical string in both directions, so a deserialised origin has
+/// passed the same checks as one parsed at runtime: a configuration file or
+/// route store cannot smuggle `localhost`, `169.254.169.254`, a trailing dot or
+/// port `0` into a pinned origin by spelling out the fields (`CC-SWARM-023`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PinnedOrigin {
     host: String,
     port: u16,
@@ -115,6 +122,32 @@ impl fmt::Display for PinnedOrigin {
     }
 }
 
+impl TryFrom<String> for PinnedOrigin {
+    type Error = OriginError;
+
+    /// Parses through [`PinnedOrigin::parse`], so every deserialised origin is
+    /// canonical and SSRF-checked.
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl TryFrom<&str> for PinnedOrigin {
+    type Error = OriginError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+impl From<PinnedOrigin> for String {
+    /// The canonical `https://<host>:<port>` spelling; the form
+    /// [`PinnedOrigin::parse`] accepts back unchanged.
+    fn from(origin: PinnedOrigin) -> Self {
+        origin.canonical_string()
+    }
+}
+
 /// Validates a lowercase DNS hostname and rejects literal IPs, trailing dots,
 /// single-label internal names (like `localhost` or `metadata`), and invalid labels.
 fn is_valid_external_hostname(host: &str) -> bool {
@@ -149,13 +182,27 @@ fn is_valid_external_hostname(host: &str) -> bool {
             return false;
         }
     }
-    // Reject all-numeric final label (catches decimal/octal IPv4 obfuscation).
-    if let Some(tld) = labels.last()
-        && tld.bytes().all(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    true
+    // The last label must start with a letter, as every IANA top-level domain
+    // does, `xn--` included (`CCA-010`). `inet_aton`, and the `getaddrinfo`
+    // built on it, read `0x7f.0x1`, `127.0.0.0x1`, `0177.0.0.01`, `127.1` and
+    // `2130706433.0` as 127.0.0.1 or the metadata address, so a numeric last
+    // label is an address in disguise. The rule also refuses spellings no
+    // resolver reads as an address but no registry issues either
+    // (`127.0.0.1a`, `1e3.1e3`). It is stricter than the predicate
+    // `tatarus_core` applies to a resource URI's host, which refuses the
+    // decimal and `0x` spellings alone: a pinned origin is where a disguised
+    // address would reach the network, so it takes the allowlist.
+    labels
+        .last()
+        .is_some_and(|tld| last_label_names_a_domain(tld.as_bytes()))
+}
+
+/// Whether a lowercase DNS label can be a top-level domain: it starts with an
+/// ASCII letter. Every IANA top-level domain does, the `xn--` punycode labels
+/// included, and no spelling a resolver library reads as an IPv4 part does, so
+/// this one check covers decimal, octal, hexadecimal, short and 32-bit forms.
+const fn last_label_names_a_domain(label: &[u8]) -> bool {
+    matches!(label.first(), Some(b) if b.is_ascii_lowercase())
 }
 
 /// Returns `true` strictly if `ip` is a globally routable unicast address,
@@ -294,6 +341,71 @@ mod tests {
         assert!(PinnedOrigin::parse("https://api.partner.example:0").is_err());
     }
 
+    /// `CC-SWARM-023`: deserialisation must run the same checks as `parse`.
+    /// A struct-shaped document naming the private fields is not an origin at
+    /// all, and a string that `parse` refuses is refused here too.
+    #[test]
+    fn deserialization_goes_through_parse_and_refuses_ssrf_origins() {
+        use serde::Deserialize as _;
+        use serde::de::IntoDeserializer as _;
+        use serde::de::value::{Error as DeError, MapDeserializer, StringDeserializer};
+
+        fn from_string(raw: &str) -> Result<PinnedOrigin, DeError> {
+            PinnedOrigin::deserialize(StringDeserializer::<DeError>::new(raw.to_owned()))
+        }
+
+        let accepted = from_string("HTTPS://API.Partner.Example").unwrap();
+        assert_eq!(
+            accepted,
+            PinnedOrigin::parse("https://api.partner.example").unwrap()
+        );
+        assert_eq!(
+            accepted.canonical_string(),
+            "https://api.partner.example:443"
+        );
+
+        for refused in [
+            "https://localhost",
+            "https://169.254.169.254",
+            "https://metadata.google.internal",
+            "https://[fd00:ec2::254]",
+            "https://api.partner.example.",
+            "https://api.partner.example:0",
+            "http://api.partner.example",
+            "https://allowed.example@evil.example",
+            "",
+        ] {
+            assert!(
+                from_string(refused).is_err(),
+                "deserialising {refused:?} must fail like parse does"
+            );
+        }
+
+        // The field-by-field encoding the derive used to accept is no longer an
+        // origin: a map is not a string, and the hostname inside it would have
+        // failed `parse` anyway.
+        let smuggled = MapDeserializer::<_, DeError>::new(
+            [
+                ("host", "localhost".into_deserializer()),
+                ("port", "443".into_deserializer()),
+            ]
+            .into_iter(),
+        );
+        assert!(PinnedOrigin::deserialize(smuggled).is_err());
+    }
+
+    #[test]
+    fn serialization_round_trips_through_the_canonical_string() {
+        let origin = PinnedOrigin::parse("https://API.partner.example:8443").unwrap();
+        let text = String::from(origin.clone());
+        assert_eq!(text, "https://api.partner.example:8443");
+        assert_eq!(PinnedOrigin::try_from(text).unwrap(), origin);
+        assert_eq!(
+            PinnedOrigin::try_from(origin.to_string().as_str()).unwrap(),
+            origin
+        );
+    }
+
     #[test]
     fn blocks_all_ssrf_ip_ranges_including_ipv4_mapped_and_nat64() {
         let blocked = [
@@ -330,5 +442,77 @@ mod tests {
         assert!(is_globally_routable_ip(
             "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
         ));
+    }
+
+    /// `CCA-010`: a host whose last label the resolver reads as a number is an
+    /// IPv4 literal in disguise, whether the parts are decimal, octal or
+    /// hexadecimal, and `parse` refuses it as it refuses the dotted-decimal
+    /// spelling. Case is folded before the check, so the uppercase `0X` prefix
+    /// is caught too. A numeric or hex-looking label anywhere but last stays
+    /// legal, because the resolver reads such a name as a name.
+    #[test]
+    fn refuses_every_last_label_that_does_not_start_with_a_letter() {
+        let disguised = [
+            "0x7f.0x1",
+            "127.0.0.0x1",
+            "0x7f.0.0.0x1",
+            "0177.0.0.01",
+            "0xa9.0xfe.0xa9.0xfe",
+            "0x7f.0x0.0x0.0x1",
+            "0X7F.0X1",
+            "0xa9fea9fe.0x",
+            "api.partner.0x",
+            "api.partner.0177",
+            // Short and 32-bit forms `inet_aton` also reads as addresses.
+            "127.1",
+            "2130706433.0",
+            "0x.0x",
+            "08.08",
+            // No resolver reads these as addresses; no registry issues them either.
+            "127.0.0.1a",
+            "1e3.1e3",
+            "0b1.0b1",
+            "example.123abc",
+            "api.partner.1-example",
+        ];
+        for host in disguised {
+            assert!(
+                PinnedOrigin::parse(&format!("https://{host}")).is_err(),
+                "expected {host} to be refused as an IPv4 literal in disguise"
+            );
+            assert!(
+                PinnedOrigin::parse(&format!("https://{host}:8443")).is_err(),
+                "expected {host}:8443 to be refused as an IPv4 literal in disguise"
+            );
+        }
+
+        let names = [
+            "0x1.partner.example",
+            "0177.partner.example",
+            "7f.example",
+            "0xg.example",
+            "1password.example",
+            "example.xn--p1ai",
+            "api.partner.x1",
+        ];
+        for host in names {
+            let origin = PinnedOrigin::parse(&format!("https://{host}")).unwrap();
+            assert_eq!(
+                origin.host(),
+                host,
+                "a label that is not last may be numeric; a last label starting with a letter names a domain"
+            );
+        }
+
+        assert!(last_label_names_a_domain(b"example"));
+        assert!(last_label_names_a_domain(b"xn--p1ai"));
+        assert!(last_label_names_a_domain(b"x1"));
+        assert!(!last_label_names_a_domain(b"0x"));
+        assert!(!last_label_names_a_domain(b"0x7f"));
+        assert!(!last_label_names_a_domain(b"0177"));
+        assert!(!last_label_names_a_domain(b"1"));
+        assert!(!last_label_names_a_domain(b"7f"));
+        assert!(!last_label_names_a_domain(b"1e3"));
+        assert!(!last_label_names_a_domain(b""));
     }
 }

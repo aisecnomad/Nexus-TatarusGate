@@ -49,9 +49,12 @@ impl ForwardedSvid {
 pub struct ForwardedSvidError;
 
 impl WorkloadIdentity {
-    /// Validates the leaf and intermediates under this generation's trust
-    /// bundle for its own trust domain. The expected actor and pod come from verified
-    /// exchange context. The result supplies a key to verify a proof.
+    /// Validates the leaf and intermediates against the anchors of this
+    /// workload's own trust domain, and against no other anchor in the
+    /// bundle: a federated authority cannot vouch for an actor of the local
+    /// domain (`TG-AUD-007`, `CC-SWARM-003`). The expected actor and pod come
+    /// from verified exchange context. The result supplies a key to verify a
+    /// proof.
     ///
     /// # Errors
     /// Refuses missing, oversized, expired, untrusted or misbound chains and
@@ -74,13 +77,13 @@ impl WorkloadIdentity {
         }
         let (leaf, intermediates) = chain.split_first().ok_or(ForwardedSvidError)?;
         let seconds = u64::try_from(now.as_secs()).map_err(|_| ForwardedSvidError)?;
-        self.client_chain_verifier()
-            .verify_client_cert(
-                leaf,
-                intermediates,
-                UnixTime::since_unix_epoch(Duration::from_secs(seconds)),
-            )
-            .map_err(|_| ForwardedSvidError)?;
+        self.verify_client_for_domain(
+            actor.trust_domain(),
+            leaf,
+            intermediates,
+            UnixTime::since_unix_epoch(Duration::from_secs(seconds)),
+        )
+        .map_err(|_| ForwardedSvidError)?;
         let peer = PeerIdentity::from_validated_leaf(leaf).map_err(|_| ForwardedSvidError)?;
         if peer.spiffe_id() != actor || peer.pod_uid() != Some(pod) {
             return Err(ForwardedSvidError);

@@ -1,4 +1,5 @@
-import { checkApproval, approvalDigest, type ApprovalSubject } from "./approval.ts";
+import { checkApproval, approvalDigest, constantTimeEqual, type ApprovalSubject } from "./approval.ts";
+import { CanonicalError } from "./canonical.ts";
 import { exchange, verifyTokenHeader, type ExchangeInput, type Token, type TokenHeader } from "./delegation.ts";
 import { evaluatePolicy, type Advisor, type PolicyInput, type Rule } from "./policy.ts";
 import { GENESIS, reserve, sealReceipt, type SealedReceipt, type Velocity } from "./receipt.ts";
@@ -119,12 +120,33 @@ export function freshnessLimit(mode: Mode): number {
   return 15 * 60;
 }
 
+function endsWithChars(buf: string[], pattern: string): boolean {
+  const offset = buf.length - pattern.length;
+  if (offset < 0) return false;
+  for (let i = 0; i < pattern.length; i++) {
+    if (buf[offset + i] !== pattern[i]) return false;
+  }
+  return true;
+}
+
 export function spotlight(text: string, seed: string): string {
   const tag = seed.slice(0, 8);
   const open = `<<Z3:${tag}>>`;
   const close = `<</Z3:${tag}>>`;
-  const stripped = text.split(open).join("").split(close).join("");
-  return `${open}${stripped}${close}`;
+  const buf: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    buf.push(text[i]!);
+    while (buf.length >= open.length) {
+      if (endsWithChars(buf, open)) {
+        buf.length -= open.length;
+      } else if (endsWithChars(buf, close)) {
+        buf.length -= close.length;
+      } else {
+        break;
+      }
+    }
+  }
+  return `${open}${buf.join("")}${close}`;
 }
 
 export function approvalSubjectFor(call: Call, holds: string[]): ApprovalSubject | undefined {
@@ -147,19 +169,66 @@ export function approvalSubjectFor(call: Call, holds: string[]): ApprovalSubject
 }
 
 function argumentsJson(args: Record<string, unknown>): ApprovalSubject["arguments"] {
-  const out: { [key: string]: ApprovalSubject["arguments"] } = {};
+  const out: { [key: string]: ApprovalSubject["arguments"] } = Object.create(null);
   for (const key of Object.keys(args).sort()) {
-    const value = args[key];
+    if (!key.isWellFormed()) throw new CanonicalError("strings require paired Unicode surrogates");
+    const value = Object.getOwnPropertyDescriptor(args, key)?.value;
     if (typeof value === "number") {
-      if (!Number.isSafeInteger(value)) throw new Error("arguments must be normalized to integers before H");
+      if (!Number.isSafeInteger(value) || Object.is(value, -0)) {
+        throw new Error("arguments must be normalized to integers before H");
+      }
       out[key] = value;
-    } else if (typeof value === "string" || typeof value === "boolean" || value === null) {
+    } else if (typeof value === "string") {
+      if (!value.isWellFormed()) throw new CanonicalError("strings require paired Unicode surrogates");
+      out[key] = value;
+    } else if (typeof value === "boolean" || value === null) {
       out[key] = value;
     } else {
       throw new Error(`argument ${key} is not in the digest domain`);
     }
   }
   return out;
+}
+
+function actorChainHasLoneSurrogate(actor: ApprovalSubject["actorChain"] | undefined): boolean {
+  let current = actor;
+  let depth = 0;
+  while (current && depth < 16) {
+    if (typeof current.sub === "string" && !current.sub.isWellFormed()) return true;
+    current = current.act;
+    depth += 1;
+  }
+  return false;
+}
+
+function hasLoneSurrogate(call: Call): boolean {
+  for (const key of Object.keys(call.arguments)) {
+    if (!key.isWellFormed()) return true;
+    const value = Object.getOwnPropertyDescriptor(call.arguments, key)?.value;
+    if (typeof value === "string" && !value.isWellFormed()) return true;
+  }
+  if (!call.spotlightSeed.isWellFormed()) return true;
+  for (const block of call.zones) {
+    if (!block.text.isWellFormed()) return true;
+  }
+  if (call.approval) {
+    const strings = [
+      call.approval.toolPin,
+      call.approval.idempotencyKey,
+      call.approval.target,
+      call.approval.policyVersion,
+      call.approval.nonce,
+      call.approval.previewDigest,
+      call.approval.presentedDigest,
+      call.approval.code?.key,
+      call.approval.code?.presented,
+    ];
+    for (const s of strings) {
+      if (typeof s === "string" && !s.isWellFormed()) return true;
+    }
+    if (actorChainHasLoneSurrogate(call.approval.actorChain)) return true;
+  }
+  return false;
 }
 
 function criticalInspection(call: Call): boolean {
@@ -269,8 +338,8 @@ export function decide(call: Call): Decision {
   if (call.bytes > call.limit) {
     return finish(4, "stop", "too_large", "The body is over the route limit.", "deny", 413);
   }
-  if (call.duplicateKeys || !call.headerAgrees) {
-    return finish(4, "stop", "malformed", "Duplicate keys, or a header that disagrees with the body.", "deny", 400);
+  if (call.duplicateKeys || !call.headerAgrees || hasLoneSurrogate(call)) {
+    return finish(4, "stop", "malformed", "Duplicate keys, lone surrogates, or a header that disagrees with the body.", "deny", 400);
   }
   if (!call.schemaOk) {
     return finish(4, "stop", "schema", "Arguments do not match the pinned schema.", "deny", 400);
@@ -281,7 +350,9 @@ export function decide(call: Call): Decision {
   pass(4, "Canonical request, schema and pin agree.");
 
   const attributes: Record<string, unknown> = Object.create(null);
-  for (const key of Object.keys(call.arguments)) attributes[key] = call.arguments[key];
+  for (const key of Object.keys(call.arguments)) {
+    attributes[key] = Object.getOwnPropertyDescriptor(call.arguments, key)?.value;
+  }
   attributes.tainted = tainted ? 1 : 0;
   attributes.sensitive = call.sensitive ? 1 : 0;
   const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes };
@@ -319,20 +390,25 @@ export function decide(call: Call): Decision {
     return finish(6, "stop", "not_aligned", "The auditor model is not aligned with the user's verified goal. A model cannot grant.", "deny", 403);
   }
   if (call.deepPath === "unsure") holds = [...holds, "deep_path_unsure"];
-  if (call.deepPath === "down" && call.highImpact) {
+  if (call.deepPath === "down" && criticalInspection(call)) {
     if (call.approvalQueueFull) {
       return finish(6, "stop", "deep_path_unavailable", "The auditor is down and the approval queue is at its limit.", "unavailable", 503);
     }
     holds = [...holds, "deep_path_down"];
-    notes.push("The auditor is down. The high-impact call is held for a person. It is not waved through.");
+    notes.push("The auditor is down. The critical call is held for a person. It is not waved through.");
   }
-  if (call.deepPath === "slow" && call.highImpact) {
+  if (call.deepPath === "slow" && criticalInspection(call)) {
     holds = [...holds, "audit_pending"];
   }
   pass(6, spotlighted.length ? "Zone 3 spotlighted. Inspection did not grant anything." : "Inspection did not restrict the call.");
 
-  if ((call.highImpact || call.newDelegation) && call.freshnessAgeSeconds > freshnessLimit(call.mode)) {
-    return finish(7, "stop", "stale_freshness", `The signed freshness timestamp is older than ${freshnessLimit(call.mode)}s for ${call.mode} mode.`, "unavailable", 503);
+  if (
+    (call.highImpact || call.newDelegation || Boolean(call.exchange)) &&
+    (!Number.isFinite(call.freshnessAgeSeconds) ||
+      call.freshnessAgeSeconds < 0 ||
+      call.freshnessAgeSeconds > freshnessLimit(call.mode))
+  ) {
+    return finish(7, "stop", "stale_freshness", `The signed freshness timestamp is outside 0..=${freshnessLimit(call.mode)}s for ${call.mode} mode.`, "unavailable", 503);
   }
 
   if (call.velocity) {
@@ -344,6 +420,15 @@ export function decide(call: Call): Decision {
 
   if (holds.length > 0) {
     const subject = approvalSubjectFor(call, holds);
+    if (
+      call.approval &&
+      (call.approval.actorChain.sub !== call.actor ||
+        !call.approval.target ||
+        (call.presented !== null && call.approval.target !== call.presented.expectedAud) ||
+        (call.exchange !== undefined && call.approval.target !== call.exchange.newAudience))
+    ) {
+      return finish(7, "stop", "approval_mismatch", "The approval actor chain or target does not match this call.", "deny", 403);
+    }
     if (!call.approval || call.approval.presentedDigest === undefined || !subject) {
       digest = subject ? approvalDigest(subject) : undefined;
       notes.push("The ticket pauses the call. The approver signs H, not a paraphrase.");
@@ -366,6 +451,7 @@ export function decide(call: Call): Decision {
     const verdict = checkApproval({
       subject,
       presentedDigest: call.approval.presentedDigest,
+      now: call.now,
       used: call.approval.used,
       challengeAgeSeconds: call.approval.challengeAgeSeconds,
       code: call.approval.code,
@@ -377,6 +463,16 @@ export function decide(call: Call): Decision {
     notes.push("Approval checked again at the mint. H matches the stored request.");
   }
 
+  if (holds.length > 0 && call.exchange) {
+    if (!call.exchange.approvalDigest || !digest || !constantTimeEqual(call.exchange.approvalDigest, digest)) {
+      return finish(7, "stop", "approval_mismatch", "The exchange approval digest does not match H.", "deny", 403);
+    }
+  }
+
+  if (call.wal !== "ok" && (call.highImpact || Boolean(digest) || Boolean(call.exchange))) {
+    return finish(7, "stop", "wal_unavailable", "The dispatch intent could not be made durable. Nothing was sent.", "unavailable", 503);
+  }
+
   if (call.exchange) {
     const exchanged = exchange(call.exchange);
     if (!exchanged.ok) {
@@ -384,10 +480,6 @@ export function decide(call: Call): Decision {
     }
     token = exchanged.token;
     notes.push(`Minted a ${token.exp - token.iat}s token for one audience, hops_left ${token.hops_left}.`);
-  }
-
-  if (call.wal !== "ok" && (call.highImpact || digest)) {
-    return finish(7, "stop", "wal_unavailable", "The dispatch intent could not be made durable. Nothing was sent.", "unavailable", 503);
   }
 
   if (call.dispatch === "unknown") {
