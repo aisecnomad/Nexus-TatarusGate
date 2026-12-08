@@ -254,11 +254,46 @@ pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str)
         }
     }
 
-    // Fallback: decode mixed partial escapes (`\u00XX`, `%XX`, HTML entities).
-    // If the secret still appears after decoding, fail closed by redacting the payload.
-    let decoded = decode_common_escapes(&out);
+    // Fallback: decode mixed partial escapes (`\u00XX`, `\/`, `%XX`, HTML entities)
+    // with exact source byte spans so every encoded occurrence is redacted in place
+    // without clobbering surrounding context; fail closed if any nested escape remains.
+    let (decoded, spans) = decode_common_escapes_with_spans(&out);
     if decoded.contains(secret) {
-        return replacement.to_owned();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut cursor = 0_usize;
+        while let Some(rel) = decoded.get(cursor..).and_then(|s| s.find(secret)) {
+            let m_start = cursor.saturating_add(rel);
+            let m_end = m_start.saturating_add(secret.len());
+            if let (Some(&(src_start, _)), Some(&(_, src_end))) =
+                (spans.get(m_start), spans.get(m_end.saturating_sub(1)))
+                && src_start < src_end
+            {
+                ranges.push((src_start, src_end));
+            }
+            cursor = m_end;
+        }
+        if ranges.is_empty() {
+            return replacement.to_owned();
+        }
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut pos = 0_usize;
+        for (start, end) in ranges {
+            if start >= pos
+                && let Some(prefix) = out.get(pos..start)
+            {
+                rebuilt.push_str(prefix);
+                rebuilt.push_str(replacement);
+                pos = end;
+            }
+        }
+        if let Some(tail) = out.get(pos..) {
+            rebuilt.push_str(tail);
+        }
+        out = rebuilt;
+        let (recheck, _) = decode_common_escapes_with_spans(&out);
+        if recheck.contains(secret) {
+            return replacement.to_owned();
+        }
     }
     out
 }
@@ -374,45 +409,63 @@ fn base64_encode(input: &[u8], url_safe: bool, pad: bool) -> String {
     out
 }
 
-fn decode_common_escapes(text: &str) -> String {
-    // 1. Decode common HTML named and numeric ASCII entities.
-    let mut stage1 = text
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&#X27;", "'");
-    // 2. Decode JSON escapes (`\u00XX`, `\"`, `\\`, `\/`) and URL `%XX` ASCII bytes.
-    let bytes = stage1.as_bytes();
+fn decode_common_escapes_with_spans(text: &str) -> (String, Vec<(usize, usize)>) {
+    const HTML_ENTITIES: [(&[u8], char); 7] = [
+        (b"&amp;", '&'),
+        (b"&lt;", '<'),
+        (b"&gt;", '>'),
+        (b"&quot;", '"'),
+        (b"&#39;", '\''),
+        (b"&#x27;", '\''),
+        (b"&#X27;", '\''),
+    ];
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(bytes.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(bytes.len());
     let mut i = 0_usize;
     while i < bytes.len() {
         let Some(&b) = bytes.get(i) else {
             break;
         };
-        if b == b'\\' {
-            if let Some(&next) = bytes.get(i.saturating_add(1)) {
-                match next {
-                    b'"' | b'\\' | b'/' => {
-                        out.push(char::from(next));
-                        i = i.saturating_add(2);
+        if b == b'&'
+            && let Some(rest) = bytes.get(i..)
+            && let Some((pat, ch)) = HTML_ENTITIES.iter().find(|(pat, _)| rest.starts_with(pat))
+        {
+            let end = i.saturating_add(pat.len());
+            out.push(*ch);
+            for _ in 0..ch.len_utf8() {
+                spans.push((i, end));
+            }
+            i = end;
+            continue;
+        }
+        if b == b'\\'
+            && let Some(&next) = bytes.get(i.saturating_add(1))
+        {
+            match next {
+                b'"' | b'\\' | b'/' => {
+                    let end = i.saturating_add(2);
+                    out.push(char::from(next));
+                    spans.push((i, end));
+                    i = end;
+                    continue;
+                }
+                b'u' => {
+                    if let Some(hex_slice) = bytes.get(i.saturating_add(2)..i.saturating_add(6))
+                        && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+                        && let Ok(code) = u32::from_str_radix(hex_str, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        let end = i.saturating_add(6);
+                        out.push(ch);
+                        for _ in 0..ch.len_utf8() {
+                            spans.push((i, end));
+                        }
+                        i = end;
                         continue;
                     }
-                    b'u' => {
-                        if let Some(hex_slice) = bytes.get(i.saturating_add(2)..i.saturating_add(6))
-                            && let Ok(hex_str) = std::str::from_utf8(hex_slice)
-                            && let Ok(code) = u32::from_str_radix(hex_str, 16)
-                            && let Some(ch) = char::from_u32(code)
-                        {
-                            out.push(ch);
-                            i = i.saturating_add(6);
-                            continue;
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
         } else if b == b'%'
             && let Some(hex_slice) = bytes.get(i.saturating_add(1)..i.saturating_add(3))
@@ -420,19 +473,25 @@ fn decode_common_escapes(text: &str) -> String {
             && let Ok(val) = u8::from_str_radix(hex_str, 16)
             && val.is_ascii_graphic()
         {
+            let end = i.saturating_add(3);
             out.push(char::from(val));
-            i = i.saturating_add(3);
+            spans.push((i, end));
+            i = end;
             continue;
         }
-        if let Some(ch) = stage1.get(i..).and_then(|rest| rest.chars().next()) {
+        if let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) {
+            let len = ch.len_utf8();
+            let end = i.saturating_add(len);
             out.push(ch);
-            i = i.saturating_add(ch.len_utf8());
+            for _ in 0..len {
+                spans.push((i, end));
+            }
+            i = end;
         } else {
             break;
         }
     }
-    stage1.clear();
-    out
+    (out, spans)
 }
 
 fn forbidden_credential_header(folded_lower: &str) -> bool {

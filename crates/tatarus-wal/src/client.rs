@@ -240,44 +240,19 @@ impl fmt::Display for ReplicationMode {
 
 /// An acknowledgement from one replica, as the transport vouches for it.
 ///
-/// The fields are private (`CC-SWARM-043`); transports construct one through
-/// [`ReplicaAck::new`], and [`WalClient::append`] counts only acknowledgements
-/// matching the expected replica identities and record digest.
+/// This is what a [`Transport`] says a replica answered, and a transport
+/// builds one. It proves nothing by itself: the client counts one only if it
+/// names the replica that was asked and the digest that was sent, and what
+/// says a record is durable is a [`Durable`], which only
+/// [`WalClient::append`] makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaAck {
-    replica: SpiffeId,
-    digest: Sha256Digest,
-    position: u64,
-}
-
-impl ReplicaAck {
-    /// Constructs a replica acknowledgement vouched for by a [`Transport`].
-    #[must_use]
-    pub const fn new(replica: SpiffeId, digest: Sha256Digest, position: u64) -> Self {
-        Self {
-            replica,
-            digest,
-            position,
-        }
-    }
-
     /// The replica that answered, by the identity the transport proved.
-    #[must_use]
-    pub const fn replica(&self) -> &SpiffeId {
-        &self.replica
-    }
-
+    pub replica: SpiffeId,
     /// The digest of the record the replica says it holds.
-    #[must_use]
-    pub const fn digest(&self) -> Sha256Digest {
-        self.digest
-    }
-
+    pub digest: Sha256Digest,
     /// The position of the record on that replica's log.
-    #[must_use]
-    pub const fn position(&self) -> u64 {
-        self.position
-    }
+    pub position: u64,
 }
 
 /// Why one replica did not acknowledge.
@@ -447,9 +422,30 @@ impl QuorumTally {
 
 /// A record that is durable on a quorum.
 ///
-/// The fields are private with no public constructor (`CC-SWARM-043`): a
-/// `Durable` proof can be constructed only inside [`WalClient::append`] after
-/// the required quorum of distinct expected replicas acknowledges `digest`.
+/// The fields are private and there is no constructor: a value of this type
+/// exists only because [`WalClient::append`] counted a quorum of
+/// acknowledgements for the record inside the deadline. Code that asks for a
+/// `Durable` before it acts cannot be handed one that was written by hand.
+///
+/// What the value proves is what the client's [`Transport`] proved. A client
+/// is built over any transport its caller gives it, and an acknowledgement
+/// is as good as that transport: [`MtlsTransport`] returns one only from a
+/// replica that proved its identity. So the type stops code from acting
+/// without having asked, and does not stop a caller that builds its own
+/// transport. Build the client once, from the deployment's configuration.
+///
+/// The literal does not compile:
+///
+/// ```compile_fail
+/// use tatarus_core::Sha256Digest;
+/// use tatarus_wal::{Durable, ReplicationMode};
+///
+/// let forged = Durable {
+///     digest: Sha256Digest::from_bytes([0; 32]),
+///     mode: ReplicationMode::Single,
+///     acks: Vec::new(),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Durable {
     digest: Sha256Digest,
@@ -458,20 +454,20 @@ pub struct Durable {
 }
 
 impl Durable {
-    /// The digest of the durable record.
+    /// The digest of the record.
     #[must_use]
-    pub const fn digest(&self) -> Sha256Digest {
+    pub fn digest(&self) -> Sha256Digest {
         self.digest
     }
 
-    /// The replication mode the record was written under.
+    /// The replication the record was written under.
     #[must_use]
-    pub const fn mode(&self) -> ReplicationMode {
+    pub fn mode(&self) -> ReplicationMode {
         self.mode
     }
 
     /// The acknowledgements that were counted: one per replica, each for
-    /// [`Self::digest`].
+    /// [`digest`](Self::digest).
     #[must_use]
     pub fn acks(&self) -> &[ReplicaAck] {
         &self.acks

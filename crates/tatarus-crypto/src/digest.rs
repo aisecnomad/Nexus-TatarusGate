@@ -5,21 +5,19 @@ use std::fmt;
 use aws_lc_rs::digest as lc;
 use tatarus_core::Sha256Digest;
 
+/// Tries to copy a library output of a fixed, known length into an array,
+/// returning `None` if the slice length does not match `N`.
+pub(crate) fn try_fixed_output<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    <[u8; N]>::try_from(bytes).ok()
+}
+
 /// Copies a library output of a fixed, known length into an array.
 ///
 /// The callers pass the output of SHA-256 or HMAC-SHA-256, which is always 32
-/// bytes. If an underlying cryptographic primitive ever violated its fixed
-/// output-length contract, returning an all-zero digest/MAC would fail open
-/// (allowing all-zero tags to match in constant-time verification), so this
-/// fails closed by panicking (which aborts under `[profile.release]`).
-#[allow(clippy::panic)]
+/// bytes. Never falls back to an all-zero array on length mismatch so a faulty
+/// backend change can never yield a predictable all-zero digest or MAC tag.
 pub(crate) fn fixed_output<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    <[u8; N]>::try_from(bytes).unwrap_or_else(|_| {
-        panic!(
-            "cryptographic primitive returned {} bytes, expected {N}",
-            bytes.len()
-        )
-    })
+    try_fixed_output(bytes).unwrap_or_else(|| std::process::abort())
 }
 
 /// The SHA-256 digest of `data`.
@@ -115,20 +113,11 @@ mod tests {
     }
 
     #[test]
-    fn fixed_output_copies_exact_length() {
+    fn fixed_output_requires_exact_length_and_try_fixed_output_fails_closed() {
+        assert_eq!(try_fixed_output::<4>(&[1, 2, 3]), None);
+        assert_eq!(try_fixed_output::<4>(&[1, 2, 3, 4, 5]), None);
+        assert_eq!(try_fixed_output::<4>(&[1, 2, 3, 4]), Some([1, 2, 3, 4]));
         assert_eq!(fixed_output::<4>(&[1, 2, 3, 4]), [1, 2, 3, 4]);
-    }
-
-    #[test]
-    #[should_panic(expected = "cryptographic primitive returned 3 bytes, expected 4")]
-    fn fixed_output_short_slice_panics_instead_of_zeroing() {
-        let _ = fixed_output::<4>(&[1, 2, 3]);
-    }
-
-    #[test]
-    #[should_panic(expected = "cryptographic primitive returned 5 bytes, expected 4")]
-    fn fixed_output_long_slice_panics_instead_of_zeroing() {
-        let _ = fixed_output::<4>(&[1, 2, 3, 4, 5]);
     }
 
     proptest! {

@@ -123,7 +123,11 @@ impl Transport for Scripted {
 }
 
 fn ack(replica: SpiffeId, digest: Sha256Digest) -> ReplicaAck {
-    ReplicaAck::new(replica, digest, 1)
+    ReplicaAck {
+        replica,
+        digest,
+        position: 1,
+    }
 }
 
 fn a_record() -> WalRecord {
@@ -147,7 +151,7 @@ fn quorum_client(scripts: Vec<Script>, deadline_ms: u64) -> (WalClient, Arc<Scri
 }
 
 fn acked(durable: &tatarus_wal::Durable) -> BTreeSet<SpiffeId> {
-    durable.acks().iter().map(|a| a.replica().clone()).collect()
+    durable.acks().iter().map(|a| a.replica.clone()).collect()
 }
 
 const FAST: Script = Script::Ack { delay_ms: 1 };
@@ -171,7 +175,7 @@ async fn two_fast_acknowledgements_make_a_quorum_without_waiting_for_the_third()
         acked(&durable),
         [replica_id(0), replica_id(1)].into_iter().collect()
     );
-    assert!(durable.acks().iter().all(|a| a.digest() == record.digest()));
+    assert!(durable.acks().iter().all(|a| a.digest == record.digest()));
     assert_eq!(
         durable.mode(),
         ReplicationMode::Quorum {
@@ -434,7 +438,7 @@ async fn a_wrong_digest_from_one_replica_leaves_the_others_to_make_the_quorum() 
     );
     let record = a_record();
     let durable = client.append(&record).await.unwrap();
-    assert!(durable.acks().iter().all(|a| a.digest() == record.digest()));
+    assert!(durable.acks().iter().all(|a| a.digest == record.digest()));
     assert!(!acked(&durable).contains(&replica_id(1)));
 }
 

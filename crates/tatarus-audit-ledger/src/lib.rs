@@ -16,7 +16,10 @@
 //!    marking late checkpoints (`OBS-085`), raising lag alerts past 30 seconds (`OBS-086`), and
 //!    countersigning verified checkpoints with [`tatarus_crypto::RootKeyClass::LedgerCheckpoint`]
 //!    inside the Key Manager (`OBS-075`) while queueing pending checkpoints cleanly if the Key
-//!    Manager is temporarily unavailable.
+//!    Manager is temporarily unavailable. The countersignature is a statement of the ledger's own
+//!    ([`LedgerCountersignaturePayload`]) that binds the node's checkpoint and signature together
+//!    with the arrival time, the late-arrival mark and the signing instant, so the stored record
+//!    and the exported evidence pack carry tamper-evident arrival evidence.
 //! 4. **Records unflushed stream disconnects as explicit chain gaps** (`OBS-065`), lists every gap
 //!    in exported evidence packs (`OBS-066`), and closes gaps from recovered spool receipts **only**
 //!    when they verify against both the node's hash chain and its signed Merkle checkpoints
@@ -40,13 +43,13 @@ pub mod merkle;
 pub mod reconcile_bridge;
 
 pub use chain::{
-    AuditLedger, ChainGap, CheckpointPayload, CheckpointStatus, CountersignedCheckpoint,
-    EvidencePack, GapStatus, LEDGER_CHECKPOINT_COUNTERSIGNATURE_PAYLOAD_TYPE,
+    AuditLedger, CHECKPOINT_SCHEMA, ChainGap, CheckpointPayload, CheckpointStatus,
+    CountersignedCheckpoint, EvidencePack, GapStatus, LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE,
     LEDGER_COUNTERSIGNATURE_SCHEMA, LagAlert, LedgerCountersignaturePayload, LedgerError,
     MAX_CHECKPOINTS_PER_INSTANCE, MAX_PENDING_CHECKPOINT_DISTANCE,
-    MAX_PENDING_CHECKPOINTS_PER_INSTANCE, MAX_RECEIPTS_PER_INSTANCE, NodeInstanceId,
-    NodeStreamState, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload, SignedCheckpoint,
-    SignedReceipt,
+    MAX_PENDING_CHECKPOINTS_PER_INSTANCE, MAX_RECEIPT_CLOCK_SKEW, MAX_RECEIPTS_PER_INSTANCE,
+    NodeInstanceId, NodeStreamState, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload,
+    SignedCheckpoint, SignedReceipt,
 };
 pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,
@@ -59,6 +62,5 @@ pub use merkle::{
 };
 pub use reconcile_bridge::{
     AuditAlert, AuditAlertKind, LedgerReconciliationReport, reconcile_ledger_and_wal,
-    reconcile_ledger_and_wal_with_policy, reconcile_verified_records,
-    reconcile_verified_records_with_policy,
+    reconcile_verified_records,
 };

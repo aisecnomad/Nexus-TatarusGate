@@ -130,18 +130,10 @@ pub enum CatalogError {
     /// Duplicate canonical [`ResourceUri`] audience.
     #[error("duplicate resource URI `{0}`")]
     DuplicateResourceUri(ResourceUri),
-    /// An agent or backend declares a `namespace` that disagrees with its workload SPIFFE ID (`CC-SWARM-029`).
-    #[error(
-        "entry `{entry}` declares namespace `{declared}` which disagrees with SPIFFE ID `{spiffe_id}`"
-    )]
-    NamespaceMismatch {
-        /// Logical entry name.
-        entry: BackendName,
-        /// Declared catalog namespace.
-        declared: Namespace,
-        /// Workload SPIFFE ID whose path namespace disagreed or was absent.
-        spiffe_id: SpiffeId,
-    },
+    /// An entry declares a namespace other than the one its workload identity is in. Tenant
+    /// revocation (`REV-020`, `REV-021`) acts on the declared namespace, so the two must agree (`CC-SWARM-029`).
+    #[error("entry `{0}` declares a namespace its workload identity is not in")]
+    NamespaceMismatch(BackendName),
     /// An agent grant names an unknown backend or a scope that backend does not support.
     #[error("agent `{agent}` grant to `{backend}` references unknown backend or unsupported scope")]
     InvalidGrantTarget {
@@ -284,11 +276,7 @@ impl SignedEntryCatalog {
                 ));
             }
             if backend.spiffe_id.namespace().as_ref() != Some(&backend.namespace) {
-                return Err(CatalogError::NamespaceMismatch {
-                    entry: backend.name,
-                    declared: backend.namespace,
-                    spiffe_id: backend.spiffe_id,
-                });
+                return Err(CatalogError::NamespaceMismatch(backend.name));
             }
             if !claimed_identities.insert(backend.spiffe_id.clone()) {
                 return Err(CatalogError::DuplicateWorkloadIdentity(backend.spiffe_id));
@@ -313,11 +301,7 @@ impl SignedEntryCatalog {
                 ));
             }
             if agent.spiffe_id.namespace().as_ref() != Some(&agent.namespace) {
-                return Err(CatalogError::NamespaceMismatch {
-                    entry: agent.name,
-                    declared: agent.namespace,
-                    spiffe_id: agent.spiffe_id,
-                });
+                return Err(CatalogError::NamespaceMismatch(agent.name));
             }
             // `RMP-028`: One identity belongs to one agent, enforced at admission!
             if !claimed_identities.insert(agent.spiffe_id.clone()) {
@@ -389,11 +373,7 @@ impl SignedEntryCatalog {
             ));
         }
         if candidate.spiffe_id.namespace().as_ref() != Some(&candidate.namespace) {
-            return Err(CatalogError::NamespaceMismatch {
-                entry: candidate.name.clone(),
-                declared: candidate.namespace.clone(),
-                spiffe_id: candidate.spiffe_id.clone(),
-            });
+            return Err(CatalogError::NamespaceMismatch(candidate.name.clone()));
         }
         if self.forwarding_gateways.contains(&candidate.spiffe_id)
             || self.edge_initiators.contains(&candidate.spiffe_id)

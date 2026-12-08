@@ -1186,6 +1186,8 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
         inner: &world.km,
         tripped: std::sync::atomic::AtomicBool::new(false),
     };
+    // The ledger countersigns at its own current time, which is never earlier than an arrival it
+    // attests (node A's checkpoint arrived at `T0 + 25 s`), so the retry runs at `T0 + 30 s`.
     let cs_res =
         ledger.countersign_pending_checkpoints(&fail_first_km, T0.plus(Duration::from_secs(30)));
     assert!(matches!(
@@ -1321,7 +1323,7 @@ fn backdated_enrolment_request_is_refused_and_valid_enrolment_clamps_not_before(
 
 #[test]
 fn countersignature_binds_arrival_metadata_node_sig_and_distinct_payload_type_cc_swarm_007() {
-    use tatarus_audit_ledger::LEDGER_CHECKPOINT_COUNTERSIGNATURE_PAYLOAD_TYPE;
+    use tatarus_audit_ledger::LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE;
 
     let world = AuditTestWorld::new();
     let mut ledger = AuditLedger::new(world.ledger_id.clone());
@@ -1375,7 +1377,7 @@ fn countersignature_binds_arrival_metadata_node_sig_and_distinct_payload_type_cc
     };
     assert_eq!(
         ledger_countersignature.payload_type,
-        LEDGER_CHECKPOINT_COUNTERSIGNATURE_PAYLOAD_TYPE
+        LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE
     );
 
     // 1. Laundering `arrived_late` from true to false breaks countersignature verification.

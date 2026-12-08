@@ -36,10 +36,6 @@ pub const DEFAULT_MAX_TOOL_CALL_BYTES: usize = 1024 * 1024;
 /// Default maximum buffered bytes when streaming is disabled on a route.
 pub const DEFAULT_MAX_BUFFERED_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default maximum total streamed prose bytes accepted by a single
-/// [`StreamFilter`] before failing closed (`CCA-003`).
-pub const DEFAULT_MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
-
 /// Standard policy notice appended when an ordinary streamed route is
 /// terminated on a finding (`INS-242`).
 pub const DEFAULT_POLICY_NOTICE: &str =
@@ -58,117 +54,30 @@ const SCAN_OVERLAP_BYTES: usize = 8_192;
 /// delta streams (`TG-AUD-030`).
 const BUFFERED_SCAN_BATCH_BYTES: usize = 4_096;
 
-/// Newly received bytes required in streaming mode before running a prose batch
-/// scan once the initial small-buffer prefix has passed (`CCA-003`).
-const STREAM_SCAN_BATCH_BYTES: usize = 512;
-
-/// Newly received bytes between full `SCAN_OVERLAP_BYTES` cross-boundary scans
-/// in streaming mode (`CCA-003`), guaranteeing strictly linear O(N) CPU on
-/// 1-byte chunks while still sweeping the full 8 KiB overlap window.
-const STREAM_FULL_OVERLAP_INTERVAL_BYTES: usize = 4_096;
-
 /// Upper bound on dynamic hold-back extension when an unclosed high-confidence
 /// secret prefix (`eyJ...` or `-----BEGIN ...`) is in flight (`TG-AUD-028`).
 const MAX_DYNAMIC_SECRET_HOLDBACK_BYTES: usize = 16_384;
 
-/// Compact HTML5 quote-aware tag tokenizer state tracked across chunk and
-/// tail-trim boundaries so a `'>'` inside a quoted attribute (`alt=">"`) or an
-/// attribute >2 KiB into an open tag never escapes HTML link tracking
-/// (`CC-SWARM-008`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum HtmlTagState {
-    #[default]
-    Outside,
-    PendingLt,
-    TagName,
-    TagSpace,
-    AfterEq,
-    Quoted(u8),
-    UnquotedVal,
-}
+/// Detector work a streamed response may spend before it has earned any, in
+/// bytes handed to the prose detectors (`CCA-003`). Every scan of a short
+/// response fits inside it, so a secret completed by a one-byte chunk is still
+/// caught by the push that completes it.
+pub const STREAM_SCAN_CREDIT_INITIAL_BYTES: usize = 1 << 20;
 
-impl HtmlTagState {
-    const fn is_in_tag(self) -> bool {
-        matches!(
-            self,
-            Self::TagName | Self::TagSpace | Self::AfterEq | Self::Quoted(_) | Self::UnquotedVal
-        )
-    }
+/// Detector work each received byte earns, in bytes handed to the prose
+/// detectors (`CCA-003`). A scan window is the hold-back, the new bytes and up
+/// to 8 KiB (`SCAN_OVERLAP_BYTES`) of already released text, so a backend that frames
+/// its output as one-byte deltas would otherwise buy about eight kilobytes of
+/// scanning per byte; with the credit it buys at most this many, and the
+/// filter scans less often instead of releasing anything unscanned.
+pub const STREAM_SCAN_WORK_PER_INPUT_BYTE: usize = 64;
 
-    fn advance_byte(&mut self, b: u8) {
-        *self = match *self {
-            Self::Outside => {
-                if b == b'<' {
-                    Self::PendingLt
-                } else {
-                    Self::Outside
-                }
-            }
-            Self::PendingLt => {
-                if b.is_ascii_alphabetic() {
-                    Self::TagName
-                } else if b == b'<' {
-                    Self::PendingLt
-                } else {
-                    Self::Outside
-                }
-            }
-            Self::TagName => {
-                if b == b'>' {
-                    Self::Outside
-                } else if b.is_ascii_whitespace() || b == b'/' {
-                    Self::TagSpace
-                } else if b == b'=' {
-                    Self::AfterEq
-                } else {
-                    Self::TagName
-                }
-            }
-            Self::TagSpace => {
-                if b == b'>' {
-                    Self::Outside
-                } else if b == b'=' {
-                    Self::AfterEq
-                } else {
-                    Self::TagSpace
-                }
-            }
-            Self::AfterEq => {
-                if b == b'>' {
-                    Self::Outside
-                } else if b.is_ascii_whitespace() {
-                    Self::AfterEq
-                } else if b == b'"' || b == b'\'' {
-                    Self::Quoted(b)
-                } else {
-                    Self::UnquotedVal
-                }
-            }
-            Self::Quoted(q) => {
-                if b == q {
-                    Self::TagSpace
-                } else {
-                    Self::Quoted(q)
-                }
-            }
-            Self::UnquotedVal => {
-                if b == b'>' {
-                    Self::Outside
-                } else if b.is_ascii_whitespace() {
-                    Self::TagSpace
-                } else {
-                    Self::UnquotedVal
-                }
-            }
-        };
-    }
+/// Unscanned bytes at which a streamed response is scanned whatever its credit
+/// (`CCA-003`), so a very large chunk is never held unscanned until `finish`.
+pub const STREAM_SCAN_BATCH_BYTES: usize = 4_096;
 
-    fn advance_str(&mut self, s: &str) {
-        for b in s.bytes() {
-            self.advance_byte(b);
-        }
-    }
-}
+const _: () = assert!(STREAM_SCAN_WORK_PER_INPUT_BYTE > 1);
+const _: () = assert!(STREAM_SCAN_BATCH_BYTES <= STREAM_SCAN_CREDIT_INITIAL_BYTES);
 
 /// Kind of finding detected inside a stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,70 +163,123 @@ pub enum StreamAction {
         /// Taint delta raised by the finding.
         taint_delta: TaintFlags,
     },
-    /// Route buffer or total stream byte ceiling exceeded (`INS-248`, `CCA-003`).
+    /// Route buffer ceiling exceeded when streaming is disabled.
     BufferLimitExceeded,
 }
 
+/// Tracks quote-aware HTML open-tag parser state across chunk/buffer boundaries (`CC-SWARM-008`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HtmlTagState {
+    in_tag: bool,
+    quote: Option<u8>,
+    expecting_attr_value: bool,
+}
+
+impl HtmlTagState {
+    fn step(&mut self, byte: u8, next_byte: Option<u8>) {
+        if !self.in_tag {
+            if byte == b'<' && next_byte.is_some_and(|b| b.is_ascii_alphabetic()) {
+                self.in_tag = true;
+                self.quote = None;
+                self.expecting_attr_value = false;
+            }
+            return;
+        }
+        if let Some(q) = self.quote {
+            if byte == q {
+                self.quote = None;
+                self.expecting_attr_value = false;
+            }
+            return;
+        }
+        match byte {
+            b'>' => {
+                self.in_tag = false;
+                self.expecting_attr_value = false;
+            }
+            b'=' => {
+                self.expecting_attr_value = true;
+            }
+            b'"' | b'\'' if self.expecting_attr_value => {
+                self.quote = Some(byte);
+                self.expecting_attr_value = false;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => {}
+            _ => {
+                self.expecting_attr_value = false;
+            }
+        }
+    }
+}
+
+fn advance_html_state(mut state: HtmlTagState, text: &str, next_after: Option<u8>) -> HtmlTagState {
+    let bytes = text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        let next = bytes.get(idx.saturating_add(1)).copied().or(next_after);
+        state.step(byte, next);
+    }
+    state
+}
+
 /// Stateful filter for streamed model prose (`INS-237..248`).
+///
+/// No byte leaves the filter before it has been scanned together with the
+/// hold-back window after it (`INS-238`). The work that scanning costs is
+/// bounded per byte received (`CCA-003`): a stream starts with
+/// [`STREAM_SCAN_CREDIT_INITIAL_BYTES`] of detector work and earns
+/// [`STREAM_SCAN_WORK_PER_INPUT_BYTE`] for every byte it delivers; a push scans
+/// when the credit covers the window, or once [`STREAM_SCAN_BATCH_BYTES`] wait
+/// unscanned, and otherwise releases nothing new. A backend that frames its
+/// output as tiny deltas therefore gets the same guarantee at a bounded cost,
+/// never a cheaper scan.
 #[derive(Debug)]
 pub struct StreamFilter {
     config: StreamFilterConfig,
-    max_stream_bytes: usize,
-    total_stream_bytes: usize,
-    stream_limit_exceeded: bool,
     pending: String,
     scanned_up_to: usize,
-    bytes_since_full_scan: usize,
     link_scanned_up_to: usize,
-    link_dirty_bytes: usize,
-    link_scan_credit: usize,
-    prose_scan_credit: usize,
-    had_dynamic_holdback: bool,
     emitted_tail: String,
     link_tail: String,
-    link_tail_html_state: HtmlTagState,
-    pending_html_state: HtmlTagState,
+    /// The hold-back the last scan established; bytes beyond it are released
+    /// only once a later scan has covered them.
+    hold_back_at_scan: usize,
+    /// Detector work the stream may still spend before it earns more.
+    scan_credit: usize,
+    /// Detector work the stream has spent so far, for telemetry and tests.
+    scan_work_bytes: u64,
+    link_tail_base_html_state: HtmlTagState,
+    pending_base_html_state: HtmlTagState,
     terminated: Option<StreamFindingKind>,
 }
 
-/// Initial amortized byte-scan burst for streaming link scanning (`CCA-003`).
-const INITIAL_LINK_SCAN_CREDIT: usize = 32_768;
-
-/// Initial amortized byte-scan burst for streaming prose scanning (`CCA-003`).
-const INITIAL_PROSE_SCAN_CREDIT: usize = 65_536;
-
 impl StreamFilter {
-    /// Creates a new stream filter with `config` and default streaming byte
-    /// ceiling [`DEFAULT_MAX_STREAM_BYTES`].
+    /// Creates a new stream filter with `config`.
     #[must_use]
     pub fn new(config: StreamFilterConfig) -> Self {
+        let hold_back_at_scan = config.hold_back_bytes;
         Self {
             config,
-            max_stream_bytes: DEFAULT_MAX_STREAM_BYTES,
-            total_stream_bytes: 0,
-            stream_limit_exceeded: false,
             pending: String::new(),
             scanned_up_to: 0,
-            bytes_since_full_scan: 0,
             link_scanned_up_to: 0,
-            link_dirty_bytes: 0,
-            link_scan_credit: INITIAL_LINK_SCAN_CREDIT,
-            prose_scan_credit: INITIAL_PROSE_SCAN_CREDIT,
-            had_dynamic_holdback: false,
             emitted_tail: String::new(),
             link_tail: String::new(),
-            link_tail_html_state: HtmlTagState::Outside,
-            pending_html_state: HtmlTagState::Outside,
+            hold_back_at_scan,
+            scan_credit: STREAM_SCAN_CREDIT_INITIAL_BYTES,
+            scan_work_bytes: 0,
+            link_tail_base_html_state: HtmlTagState::default(),
+            pending_base_html_state: HtmlTagState::default(),
             terminated: None,
         }
     }
 
-    /// Overrides the maximum total streamed prose bytes permitted when
-    /// `streaming_enabled` is `true` (`CCA-003`).
+    /// Bytes this stream has handed to the prose detectors so far (`CCA-003`).
+    /// Bounded by [`STREAM_SCAN_CREDIT_INITIAL_BYTES`] plus
+    /// [`STREAM_SCAN_WORK_PER_INPUT_BYTE`] per byte received, the batch
+    /// backstop and the final scan in [`Self::finish`].
     #[must_use]
-    pub const fn with_max_stream_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_stream_bytes = max_bytes;
-        self
+    pub const fn scan_work_bytes(&self) -> u64 {
+        self.scan_work_bytes
     }
 
     /// Feeds the next streamed prose chunk into the filter.
@@ -325,196 +287,62 @@ impl StreamFilter {
         if let Some(ref existing) = self.terminated {
             return self.terminal_action(existing.clone());
         }
-        if self.stream_limit_exceeded {
-            return StreamAction::BufferLimitExceeded;
-        }
 
         if !self.config.streaming_enabled
             && self.pending.len().saturating_add(chunk.len()) > self.config.max_buffered_bytes
         {
             return StreamAction::BufferLimitExceeded;
         }
-        if self.config.streaming_enabled
-            && self.total_stream_bytes.saturating_add(chunk.len()) > self.max_stream_bytes
-        {
-            self.pending.clear();
-            self.stream_limit_exceeded = true;
-            return StreamAction::BufferLimitExceeded;
-        }
 
-        self.total_stream_bytes = self.total_stream_bytes.saturating_add(chunk.len());
-        self.bytes_since_full_scan = self.bytes_since_full_scan.saturating_add(chunk.len());
         self.pending.push_str(chunk);
+        self.scan_credit = self
+            .scan_credit
+            .saturating_add(chunk.len().saturating_mul(STREAM_SCAN_WORK_PER_INPUT_BYTE))
+            .min(STREAM_SCAN_CREDIT_INITIAL_BYTES);
 
         if !self.config.streaming_enabled {
             // In buffered mode no byte is emitted until `finish()`. Run incremental
             // link and DLP sweeps in amortized `BUFFERED_SCAN_BATCH_BYTES` batches
             // so 4 MiB of 4-byte chunks finishes in strict O(N) time (`TG-AUD-030`).
             let unscanned = self.pending.len().saturating_sub(self.scanned_up_to);
-            if unscanned >= BUFFERED_SCAN_BATCH_BYTES {
-                if self.config.link_tracking {
-                    let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
-                    if let Some(finding) = check_link_chunk(
-                        &mut self.link_tail,
-                        &mut self.link_tail_html_state,
-                        link_slice,
-                        &self.config.allowed_link_hosts,
-                    ) {
-                        self.pending.clear();
-                        self.terminated = Some(finding.clone());
-                        return self.terminal_action(finding);
-                    }
-                    self.link_scanned_up_to = self.pending.len();
-                }
-                if let Some(finding) = self.scan_incremental_pending(true) {
-                    self.pending.clear();
-                    self.terminated = Some(finding.clone());
-                    return self.terminal_action(finding);
-                }
-            }
-            return StreamAction::Emit(String::new());
-        }
-
-        // Streaming mode (`CCA-003`): charge amortized byte credits so arbitrary
-        // chunk sizes (including 1-byte adversarial floods of `<`, ` `, or
-        // `eyJ`) run in strictly O(N) total time while short streams detect
-        // violations immediately and zero bytes ever emit before a clean scan.
-        self.link_scan_credit = self
-            .link_scan_credit
-            .saturating_add(chunk.len().saturating_mul(4))
-            .min(INITIAL_LINK_SCAN_CREDIT);
-        self.prose_scan_credit = self
-            .prose_scan_credit
-            .saturating_add(chunk.len().saturating_mul(2))
-            .min(INITIAL_PROSE_SCAN_CREDIT);
-
-        if self.config.link_tracking {
-            self.link_dirty_bytes = self.link_dirty_bytes.saturating_add(chunk.len());
-            let projected_tail = self.link_tail.len().saturating_add(chunk.len());
-            let should_scan_links = self.link_scan_credit >= projected_tail
-                || self.link_dirty_bytes >= STREAM_SCAN_BATCH_BYTES
-                || projected_tail > LINK_TAIL_MAX_BYTES.saturating_add(STREAM_SCAN_BATCH_BYTES);
-            if should_scan_links {
-                self.link_dirty_bytes = 0;
-                self.link_scan_credit = self
-                    .link_scan_credit
-                    .saturating_sub(projected_tail.min(LINK_TAIL_MAX_BYTES));
-                if let Some(finding) = check_link_chunk(
-                    &mut self.link_tail,
-                    &mut self.link_tail_html_state,
-                    chunk,
-                    &self.config.allowed_link_hosts,
-                ) {
-                    self.pending.clear();
-                    self.terminated = Some(finding.clone());
-                    return self.terminal_action(finding);
-                }
-            } else {
-                self.link_tail.push_str(chunk);
-            }
-        }
-
-        let unscanned = self.pending.len().saturating_sub(self.scanned_up_to);
-        let emit_quantum = self
-            .config
-            .hold_back_bytes
-            .clamp(1, STREAM_SCAN_BATCH_BYTES);
-        let ready_to_flush_check =
-            self.pending.len() > self.config.hold_back_bytes.saturating_add(emit_quantum);
-        let short_window_cost = unscanned.saturating_add(256).min(self.pending.len());
-
-        if self.prose_scan_credit >= short_window_cost
-            || unscanned >= STREAM_SCAN_BATCH_BYTES
-            || ready_to_flush_check
-        {
-            self.prose_scan_credit = self.prose_scan_credit.saturating_sub(short_window_cost);
-            if self.config.link_tracking && self.link_dirty_bytes > 0 {
-                self.link_dirty_bytes = 0;
-                if let Some(finding) = link_finding(
-                    &self.link_tail,
-                    self.link_tail_html_state,
-                    &self.config.allowed_link_hosts,
-                    false,
-                ) {
-                    self.pending.clear();
-                    self.terminated = Some(finding.clone());
-                    return self.terminal_action(finding);
-                }
-                trim_front_to_max_with_html_state(
-                    &mut self.link_tail,
-                    &mut self.link_tail_html_state,
-                    LINK_TAIL_MAX_BYTES,
-                );
-            }
-            let force_full_overlap =
-                self.bytes_since_full_scan >= STREAM_FULL_OVERLAP_INTERVAL_BYTES;
-            if let Some(finding) = self.scan_incremental_pending(force_full_overlap) {
+            if unscanned >= BUFFERED_SCAN_BATCH_BYTES
+                && let Some(finding) = self.scan_pending()
+            {
                 self.pending.clear();
                 self.terminated = Some(finding.clone());
                 return self.terminal_action(finding);
             }
-        } else {
             return StreamAction::Emit(String::new());
         }
 
-        let effective_hold_back = self.effective_hold_back_bytes();
-        let dynamic_now = effective_hold_back > self.config.hold_back_bytes;
-        if self.pending.len() <= effective_hold_back {
-            if dynamic_now {
-                self.had_dynamic_holdback = true;
-            }
-            return StreamAction::Emit(String::new());
-        }
-        // Coalesce 1-byte deltas so we do not re-split/rescan on every single byte (`CCA-003`).
-        if chunk.len() < 32 && self.pending.len().saturating_sub(effective_hold_back) < emit_quantum
-        {
-            return StreamAction::Emit(String::new());
-        }
-
-        // Zero-leak invariant (`INS-237`): before emitting any prefix bytes,
-        // guarantee clean link state and a full-overlap prose scan whenever a
-        // dynamically held-back buffer is releasing or full-overlap scanning
-        // is due.
-        if self.config.link_tracking && self.link_dirty_bytes > 0 {
-            self.link_dirty_bytes = 0;
-            if let Some(finding) = link_finding(
-                &self.link_tail,
-                self.link_tail_html_state,
-                &self.config.allowed_link_hosts,
-                false,
-            ) {
+        // Scan when the stream's credit covers the window, or once enough waits
+        // unscanned; otherwise release nothing new (`CCA-003`). What a scan
+        // establishes, the hold-back included, stands until the next one.
+        if self.streaming_scan_is_due() {
+            if let Some(finding) = self.scan_pending() {
                 self.pending.clear();
                 self.terminated = Some(finding.clone());
                 return self.terminal_action(finding);
             }
-            trim_front_to_max_with_html_state(
-                &mut self.link_tail,
-                &mut self.link_tail_html_state,
-                LINK_TAIL_MAX_BYTES,
-            );
-        }
-        let need_pre_emit_full_scan = self.bytes_since_full_scan > 0
-            && (self.had_dynamic_holdback
-                || emit_quantum >= 256
-                || self.bytes_since_full_scan >= STREAM_FULL_OVERLAP_INTERVAL_BYTES);
-        if need_pre_emit_full_scan {
-            if let Some(finding) = self.scan_incremental_pending(true) {
-                self.pending.clear();
-                self.terminated = Some(finding.clone());
-                return self.terminal_action(finding);
-            }
-            self.had_dynamic_holdback = dynamic_now;
+            self.hold_back_at_scan = self.effective_hold_back_bytes();
         }
 
-        let desired_emit = self.pending.len().saturating_sub(effective_hold_back);
-        let split_at = floor_char_boundary_index(&self.pending, desired_emit);
+        // Only bytes a scan has covered together with the hold-back after them
+        // may leave (`INS-238`). Without a scan this push, nothing new may.
+        let releasable = self.scanned_up_to.saturating_sub(self.hold_back_at_scan);
+        let split_at = floor_char_boundary_index(&self.pending, releasable);
         if split_at == 0 {
             return StreamAction::Emit(String::new());
         }
         let remainder = self.pending.split_off(split_at);
         let emitted = std::mem::replace(&mut self.pending, remainder);
-        self.pending_html_state.advance_str(&emitted);
+        self.pending_base_html_state = advance_html_state(
+            self.pending_base_html_state,
+            &emitted,
+            self.pending.as_bytes().first().copied(),
+        );
         self.scanned_up_to = self.scanned_up_to.saturating_sub(split_at);
+        self.link_scanned_up_to = self.link_scanned_up_to.saturating_sub(split_at);
         self.emitted_tail.push_str(&emitted);
         trim_front_to_max(&mut self.emitted_tail, SCAN_OVERLAP_BYTES);
         StreamAction::Emit(emitted)
@@ -526,15 +354,12 @@ impl StreamFilter {
         if let Some(ref existing) = self.terminated {
             return self.terminal_action(existing.clone());
         }
-        if self.stream_limit_exceeded {
-            return StreamAction::BufferLimitExceeded;
-        }
         if self.config.link_tracking {
-            if !self.config.streaming_enabled && self.link_scanned_up_to < self.pending.len() {
+            if self.link_scanned_up_to < self.pending.len() {
                 let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
                 if let Some(finding) = check_link_chunk(
                     &mut self.link_tail,
-                    &mut self.link_tail_html_state,
+                    &mut self.link_tail_base_html_state,
                     link_slice,
                     &self.config.allowed_link_hosts,
                 ) {
@@ -546,7 +371,7 @@ impl StreamFilter {
             }
             if let Some(finding) = link_finding(
                 &self.link_tail,
-                self.link_tail_html_state,
+                self.link_tail_base_html_state,
                 &self.config.allowed_link_hosts,
                 true,
             ) {
@@ -555,7 +380,7 @@ impl StreamFilter {
                 return self.terminal_action(finding);
             }
         }
-        if let Some(finding) = self.scan_incremental_pending(true) {
+        if let Some(finding) = self.scan_incremental_pending() {
             self.pending.clear();
             self.terminated = Some(finding.clone());
             return self.terminal_action(finding);
@@ -563,44 +388,81 @@ impl StreamFilter {
         let final_bytes = std::mem::take(&mut self.pending);
         self.scanned_up_to = 0;
         self.link_scanned_up_to = 0;
+        self.pending_base_html_state = HtmlTagState::default();
         StreamAction::Emit(final_bytes)
     }
 
-    fn scan_incremental_pending(
-        &mut self,
-        include_full_overlap: bool,
-    ) -> Option<StreamFindingKind> {
-        let overlap = if include_full_overlap {
-            SCAN_OVERLAP_BYTES
-        } else {
-            256
-        };
-        let start = if include_full_overlap && self.config.streaming_enabled {
-            0
-        } else {
-            floor_char_boundary_index(&self.pending, self.scanned_up_to.saturating_sub(overlap))
-        };
-        let window = self.pending.get(start..).unwrap_or("");
-        let finding = if start == 0 && !self.emitted_tail.is_empty() {
-            let tail_slice = if include_full_overlap {
-                self.emitted_tail.as_str()
-            } else {
-                let tail_start = floor_char_boundary_index(
-                    &self.emitted_tail,
-                    self.emitted_tail.len().saturating_sub(overlap),
-                );
-                self.emitted_tail.get(tail_start..).unwrap_or("")
-            };
-            let mut combined = String::with_capacity(tail_slice.len().saturating_add(window.len()));
-            combined.push_str(tail_slice);
-            combined.push_str(window);
-            scan_prose_for_findings(&combined)
-        } else {
-            scan_prose_for_findings(window)
-        };
-        if include_full_overlap {
-            self.bytes_since_full_scan = 0;
+    /// Whether this push scans: when the credit covers the prose window, or
+    /// once [`STREAM_SCAN_BATCH_BYTES`] wait unscanned (`CCA-003`). Credit grows
+    /// [`STREAM_SCAN_WORK_PER_INPUT_BYTE`] times faster than the window, so a
+    /// stream that is short of credit scans again within a few bytes.
+    fn streaming_scan_is_due(&self) -> bool {
+        let unscanned = self.pending.len().saturating_sub(self.scanned_up_to);
+        if unscanned == 0 {
+            return false;
         }
+        unscanned >= STREAM_SCAN_BATCH_BYTES || self.scan_credit >= self.prose_window_len()
+    }
+
+    /// Runs the link tracker over the bytes it has not yet seen, then the prose
+    /// detectors over the unscanned bytes and their overlap.
+    fn scan_pending(&mut self) -> Option<StreamFindingKind> {
+        if self.config.link_tracking && self.link_scanned_up_to < self.pending.len() {
+            let link_slice = self.pending.get(self.link_scanned_up_to..).unwrap_or("");
+            if let Some(finding) = check_link_chunk(
+                &mut self.link_tail,
+                &mut self.link_tail_base_html_state,
+                link_slice,
+                &self.config.allowed_link_hosts,
+            ) {
+                return Some(finding);
+            }
+            self.link_scanned_up_to = self.pending.len();
+        }
+        self.scan_incremental_pending()
+    }
+
+    /// Where the next prose scan starts in `pending`, and whether it prepends
+    /// the released tail: it does when the overlap reaches back past the start
+    /// of `pending`, so a secret that straddles a release is seen whole.
+    fn prose_window_start(&self) -> (usize, bool) {
+        let start = floor_char_boundary_index(
+            &self.pending,
+            self.scanned_up_to.saturating_sub(SCAN_OVERLAP_BYTES),
+        );
+        (start, start == 0 && !self.emitted_tail.is_empty())
+    }
+
+    /// Bytes the next prose scan would hand to the detectors.
+    fn prose_window_len(&self) -> usize {
+        let (start, with_tail) = self.prose_window_start();
+        let tail = if with_tail {
+            self.emitted_tail.len()
+        } else {
+            0
+        };
+        self.pending
+            .len()
+            .saturating_sub(start)
+            .saturating_add(tail)
+    }
+
+    fn scan_incremental_pending(&mut self) -> Option<StreamFindingKind> {
+        let (start, with_tail) = self.prose_window_start();
+        let window = self.pending.get(start..).unwrap_or("");
+        let (finding, scanned) = if with_tail {
+            let mut combined =
+                String::with_capacity(self.emitted_tail.len().saturating_add(window.len()));
+            combined.push_str(&self.emitted_tail);
+            combined.push_str(window);
+            (scan_prose_for_findings(&combined), combined.len())
+        } else {
+            (scan_prose_for_findings(window), window.len())
+        };
+        self.scan_credit = self.scan_credit.saturating_sub(scanned);
+        self.scan_work_bytes = self
+            .scan_work_bytes
+            .saturating_add(u64::try_from(scanned).unwrap_or(u64::MAX));
         self.scanned_up_to = self.pending.len();
         finding
     }
@@ -609,7 +471,7 @@ impl StreamFilter {
     /// `MAX_DYNAMIC_SECRET_HOLDBACK_BYTES` for in-flight compact JWT/PEM blocks
     /// (`TG-AUD-028`, `AG-AUD-012`) and up to `LINK_TAIL_MAX_BYTES` for unclosed
     /// link/URI markup whose destination host has not yet been validated
-    /// (`NTG-SWARM-013`, `CC-SWARM-008`).
+    /// (`NTG-SWARM-013`).
     fn effective_hold_back_bytes(&self) -> usize {
         let mut hold = self.config.hold_back_bytes;
         if let Some(secret_start) = unclosed_secret_prefix_offset(&self.pending) {
@@ -618,7 +480,7 @@ impl StreamFilter {
         }
         if self.config.link_tracking
             && let Some(link_start) =
-                unclosed_link_prefix_offset(&self.pending, self.pending_html_state)
+                unclosed_link_prefix_offset(&self.pending, self.pending_base_html_state)
         {
             let needed = self.pending.len().saturating_sub(link_start);
             hold = hold.max(needed.min(LINK_TAIL_MAX_BYTES));
@@ -659,9 +521,6 @@ impl StreamFilter {
 /// `MAX_DYNAMIC_SECRET_HOLDBACK_BYTES` of `pending` where an in-flight compact
 /// JWT (`eyJ[A-Za-z0-9_.-]*` with `<= 2` dots reaching EOF) or incomplete PEM
 /// private key (`-----BEGIN ...` without `PRIVATE KEY-----` yet) starts.
-///
-/// Runs in strict O(tail) linear time via a single reverse scan from EOF
-/// (`CCA-001` / `CCA-003`).
 fn unclosed_secret_prefix_offset(pending: &str) -> Option<usize> {
     let tail_start = floor_char_boundary_index(
         pending,
@@ -672,38 +531,30 @@ fn unclosed_secret_prefix_offset(pending: &str) -> Option<usize> {
     let tail = pending.get(tail_start..).unwrap_or("");
     let mut earliest: Option<usize> = None;
 
-    // 1. In-flight compact JWT reaching the current end of `pending` (O(tail)).
-    let tail_bytes = tail.as_bytes();
-    let mut dots = 0usize;
-    let mut suffix_start = tail_bytes.len();
-    while let Some(prev_idx) = suffix_start.checked_sub(1) {
-        let Some(&b) = tail_bytes.get(prev_idx) else {
-            break;
-        };
-        if b == b'.' {
-            if dots >= 2 {
-                break;
-            }
-            dots = dots.saturating_add(1);
-            suffix_start = prev_idx;
-        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
-            suffix_start = prev_idx;
-        } else {
-            break;
+    // 1. In-flight compact JWT reaching the current end of `pending`.
+    for (rel, _) in tail.match_indices("eyJ") {
+        let abs = tail_start.saturating_add(rel);
+        let left_ok = abs == 0
+            || !pending
+                .as_bytes()
+                .get(abs.saturating_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'));
+        if !left_ok {
+            continue;
         }
-    }
-    if let Some(jwt_suffix) = tail.get(suffix_start..) {
-        for (rel, _) in jwt_suffix.match_indices("eyJ") {
-            let abs = tail_start.saturating_add(suffix_start).saturating_add(rel);
-            let left_ok = abs == 0
-                || !pending
-                    .as_bytes()
-                    .get(abs.saturating_sub(1))
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'));
-            if left_ok {
-                earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
-                break;
+        let candidate = tail.get(rel..).unwrap_or("");
+        let mut dots = 0usize;
+        let all_jwt_chars = candidate.bytes().all(|b| {
+            if b == b'.' {
+                dots = dots.saturating_add(1);
+                true
+            } else {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
             }
+        });
+        if all_jwt_chars && dots <= 2 {
+            earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
+            break;
         }
     }
 
@@ -747,18 +598,24 @@ fn unclosed_secret_prefix_offset(pending: &str) -> Option<usize> {
 
 /// Returns the earliest byte offset inside the last `LINK_TAIL_MAX_BYTES` of
 /// `pending` where an unclosed link/URI opener or an unclosed destination whose
-/// scheme/authority is not yet finalized begins (`NTG-SWARM-013`, `CC-SWARM-008`).
-fn unclosed_link_prefix_offset(pending: &str, pending_html_state: HtmlTagState) -> Option<usize> {
+/// scheme/authority is not yet finalized begins (`NTG-SWARM-013`).
+fn unclosed_link_prefix_offset(
+    pending: &str,
+    pending_base_html_state: HtmlTagState,
+) -> Option<usize> {
     let tail_start =
         floor_char_boundary_index(pending, pending.len().saturating_sub(LINK_TAIL_MAX_BYTES));
-    let mut tail_html_state = pending_html_state;
-    if tail_start > 0 {
-        tail_html_state.advance_str(pending.get(..tail_start).unwrap_or(""));
-    }
+    let prefix = pending.get(..tail_start).unwrap_or("");
     let tail = pending.get(tail_start..).unwrap_or("");
+    let tail_base_state = advance_html_state(
+        pending_base_html_state,
+        prefix,
+        tail.as_bytes().first().copied(),
+    );
+    let html_index = index_html_tags(tail, tail_base_state);
     let mut earliest: Option<usize> = None;
 
-    for candidate in link_candidates_with_state(tail, tail_html_state) {
+    for candidate in link_candidates(tail, tail_base_state) {
         if candidate.complete {
             continue;
         }
@@ -772,9 +629,10 @@ fn unclosed_link_prefix_offset(pending: &str, pending_html_state: HtmlTagState) 
         }
     }
 
-    // Quote-aware check for an unclosed HTML open tag `<tag ...` at the end of `tail`.
-    if let Some(open_tag_rel) = unclosed_html_open_tag_offset(tail, tail_html_state) {
-        let abs = tail_start.saturating_add(open_tag_rel);
+    // Unclosed HTML open tag `<tag ...` (preserving quotes across `alt=">"`)
+    // or trailing `<` / `<autolink...` at the end of `tail`.
+    if let Some(rel) = html_index.trailing_unclosed_tag_start {
+        let abs = tail_start.saturating_add(rel);
         earliest = Some(earliest.map_or(abs, |prev| prev.min(abs)));
     }
 
@@ -812,7 +670,7 @@ pub fn scan_whole_tool_result(
     }
     let hosts = allowed_link_hosts?;
     let mut tail = String::new();
-    let mut html_state = HtmlTagState::Outside;
+    let mut html_state = HtmlTagState::default();
     check_link_chunk(&mut tail, &mut html_state, content, hosts)
         .or_else(|| link_finding(&tail, html_state, hosts, true))
 }
@@ -862,65 +720,110 @@ fn markdown_destination(text: &str) -> (&str, bool) {
     }
 }
 
-/// Computes quote-aware HTML open-tag context for `text` starting from `initial`.
-/// Returns `(tag_spans, attr_start_ready)` where:
-/// - `tag_spans` lists `(tag_start, tag_end_exclusive)` for every HTML open tag
-///   overlapping `text` (using `tag_start = 0` if already inside a tag at offset 0),
-/// - `unclosed_start` is `Some(offset)` if an open tag remains unclosed at EOF.
-struct HtmlTagMap {
-    spans: Vec<(usize, usize)>,
-    unclosed_start: Option<usize>,
+struct HtmlTagIndex {
+    open_tag_spans: Vec<(usize, usize, usize)>,
+    attr_name_spans: Vec<(usize, usize, usize)>,
+    trailing_unclosed_tag_start: Option<usize>,
 }
 
-impl HtmlTagMap {
-    fn build(text: &str, initial: HtmlTagState) -> Self {
-        let mut state = initial;
-        let mut spans = Vec::new();
-        let mut active_start: Option<usize> = if initial.is_in_tag() { Some(0) } else { None };
-        let mut pending_lt_pos: Option<usize> = if initial == HtmlTagState::PendingLt {
-            Some(0)
-        } else {
-            None
-        };
-
-        for (idx, b) in text.bytes().enumerate() {
-            let prev = state;
-            state.advance_byte(b);
-            if !prev.is_in_tag() && state.is_in_tag() {
-                active_start = Some(pending_lt_pos.unwrap_or(idx));
-                pending_lt_pos = None;
-            } else if prev.is_in_tag()
-                && !state.is_in_tag()
-                && let Some(start) = active_start.take()
-            {
-                spans.push((start, idx.saturating_add(1)));
-            }
-            if state == HtmlTagState::PendingLt {
-                pending_lt_pos = Some(idx);
-            } else if !state.is_in_tag() {
-                pending_lt_pos = None;
-            }
-        }
-        let unclosed_start = active_start.or(pending_lt_pos);
-        if let Some(start) = active_start {
-            spans.push((start, text.len()));
-        }
-        Self {
-            spans,
-            unclosed_start,
-        }
+impl HtmlTagIndex {
+    fn enclosing_open_tag(&self, pos: usize) -> Option<usize> {
+        find_span(&self.open_tag_spans, pos)
     }
 
-    fn enclosing_tag_start(&self, pos: usize) -> Option<usize> {
-        // `spans` are disjoint and sorted by start offset.
-        let idx = self.spans.partition_point(|&(start, _)| start <= pos);
-        let &(start, end) = idx.checked_sub(1).and_then(|i| self.spans.get(i))?;
-        (pos < end).then_some(start)
+    fn enclosing_attr_tag(&self, pos: usize) -> Option<usize> {
+        find_span(&self.attr_name_spans, pos)
     }
 }
 
-fn unclosed_html_open_tag_offset(text: &str, initial: HtmlTagState) -> Option<usize> {
-    HtmlTagMap::build(text, initial).unclosed_start
+fn find_span(spans: &[(usize, usize, usize)], pos: usize) -> Option<usize> {
+    let idx = spans.partition_point(|&(start, _, _)| start <= pos);
+    let &(start, end, tag_start) = idx.checked_sub(1).and_then(|i| spans.get(i))?;
+    (pos >= start && pos < end).then_some(tag_start)
+}
+
+fn index_html_tags(text: &str, initial_state: HtmlTagState) -> HtmlTagIndex {
+    let bytes = text.as_bytes();
+    let mut state = initial_state;
+    let mut open_tag_spans = Vec::new();
+    let mut attr_name_spans = Vec::new();
+
+    let mut active_tag_start: Option<usize> = state.in_tag.then_some(0);
+    let mut open_start: Option<usize> = state.in_tag.then_some(0);
+    let mut attr_start: Option<usize> = (state.in_tag && state.quote.is_none()).then_some(0);
+
+    for (idx, &byte) in bytes.iter().enumerate() {
+        let prev_in_tag = state.in_tag;
+        let prev_unquoted = state.in_tag && state.quote.is_none();
+        let next_byte = bytes.get(idx.saturating_add(1)).copied();
+        state.step(byte, next_byte);
+        let now_in_tag = state.in_tag;
+        let now_unquoted = state.in_tag && state.quote.is_none();
+
+        if !prev_in_tag && now_in_tag {
+            active_tag_start = Some(idx);
+            open_start = Some(idx);
+            attr_start = now_unquoted.then_some(idx);
+        } else if prev_in_tag && !now_in_tag {
+            if let Some(tag_start) = active_tag_start.take() {
+                if let Some(s) = open_start.take()
+                    && s < idx
+                {
+                    open_tag_spans.push((s, idx, tag_start));
+                }
+                if let Some(s) = attr_start.take()
+                    && s < idx
+                {
+                    attr_name_spans.push((s, idx, tag_start));
+                }
+            } else {
+                open_start = None;
+                attr_start = None;
+            }
+        } else if prev_in_tag
+            && now_in_tag
+            && prev_unquoted != now_unquoted
+            && let Some(tag_start) = active_tag_start
+        {
+            if prev_unquoted && !now_unquoted {
+                if let Some(s) = attr_start.take()
+                    && s < idx
+                {
+                    attr_name_spans.push((s, idx, tag_start));
+                }
+            } else if !prev_unquoted && now_unquoted {
+                attr_start = Some(idx.saturating_add(1));
+            }
+        }
+    }
+
+    let len = bytes.len();
+    if let Some(tag_start) = active_tag_start {
+        if let Some(s) = open_start
+            && s < len
+        {
+            open_tag_spans.push((s, len, tag_start));
+        }
+        if let Some(s) = attr_start
+            && s < len
+        {
+            attr_name_spans.push((s, len, tag_start));
+        }
+    }
+
+    let trailing_unclosed_tag_start = if state.in_tag {
+        active_tag_start
+    } else if bytes.last().copied() == Some(b'<') {
+        Some(len.saturating_sub(1))
+    } else {
+        None
+    };
+
+    HtmlTagIndex {
+        open_tag_spans,
+        attr_name_spans,
+        trailing_unclosed_tag_start,
+    }
 }
 
 fn push_srcset_candidates<'a>(
@@ -976,10 +879,7 @@ fn push_srcset_candidates<'a>(
     }
 }
 
-fn link_candidates_with_state<'a>(
-    text: &'a str,
-    initial_html_state: HtmlTagState,
-) -> Vec<LinkCandidate<'a>> {
+fn link_candidates(text: &str, base_html_state: HtmlTagState) -> Vec<LinkCandidate<'_>> {
     const HTML_URL_ATTRIBUTES: &[&str] = &[
         "xlink:href",
         "formaction",
@@ -995,8 +895,8 @@ fn link_candidates_with_state<'a>(
         "ping",
     ];
 
+    let html_index = index_html_tags(text, base_html_state);
     let mut candidates = Vec::new();
-    let html_tags = HtmlTagMap::build(text, initial_html_state);
     for marker in ["](", "]:"] {
         for (start, _) in text.match_indices(marker) {
             // The reference's destination may start on the following line.
@@ -1037,7 +937,7 @@ fn link_candidates_with_state<'a>(
     let lower = text.to_ascii_lowercase();
     for &attribute in HTML_URL_ATTRIBUTES {
         for (start, _) in lower.match_indices(attribute) {
-            let Some(tag_lt) = html_tags.enclosing_tag_start(start) else {
+            let Some(tag_lt) = html_index.enclosing_attr_tag(start) else {
                 continue;
             };
             if text
@@ -1056,11 +956,7 @@ fn link_candidates_with_state<'a>(
                 if trimmed_tail.is_empty() {
                     candidates.push(LinkCandidate {
                         start,
-                        hold_start: if tag_lt == 0 && initial_html_state.is_in_tag() {
-                            start
-                        } else {
-                            tag_lt
-                        },
+                        hold_start: tag_lt,
                         value: "",
                         complete: false,
                         syntax: LinkSyntax::HtmlAttr,
@@ -1087,16 +983,11 @@ fn link_candidates_with_state<'a>(
             };
             let extracted = value.get(..end.unwrap_or(value.len())).unwrap_or("");
             let complete = end.is_some();
-            let hold_start = if tag_lt == 0 && initial_html_state.is_in_tag() {
-                start
-            } else {
-                tag_lt
-            };
             if attribute == "srcset" {
                 push_srcset_candidates(
                     &mut candidates,
                     start,
-                    hold_start,
+                    tag_lt,
                     value_offset,
                     extracted,
                     complete,
@@ -1120,7 +1011,7 @@ fn link_candidates_with_state<'a>(
                     let at_end = extracted.get(cursor..).unwrap_or("").is_empty();
                     candidates.push(LinkCandidate {
                         start: item_offset,
-                        hold_start: if !pushed { hold_start } else { item_offset },
+                        hold_start: if !pushed { tag_lt } else { item_offset },
                         value: item,
                         complete: !at_end || complete,
                         syntax: LinkSyntax::HtmlAttr,
@@ -1130,7 +1021,7 @@ fn link_candidates_with_state<'a>(
                 if !pushed && !complete {
                     candidates.push(LinkCandidate {
                         start,
-                        hold_start,
+                        hold_start: tag_lt,
                         value: "",
                         complete: false,
                         syntax: LinkSyntax::HtmlAttr,
@@ -1139,7 +1030,7 @@ fn link_candidates_with_state<'a>(
             } else {
                 candidates.push(LinkCandidate {
                     start,
-                    hold_start,
+                    hold_start: tag_lt,
                     value: extracted,
                     complete,
                     syntax: LinkSyntax::HtmlAttr,
@@ -1168,13 +1059,7 @@ fn link_candidates_with_state<'a>(
             }
             _ => (inner, find_unquoted_css_url_end(inner)),
         };
-        let hold_start = html_tags.enclosing_tag_start(start).map_or(start, |t| {
-            if t == 0 && initial_html_state.is_in_tag() {
-                start
-            } else {
-                t
-            }
-        });
+        let hold_start = html_index.enclosing_open_tag(start).unwrap_or(start);
         candidates.push(LinkCandidate {
             start,
             hold_start,
@@ -1468,12 +1353,12 @@ fn partial_ready_for_check(url: &str) -> bool {
 
 fn link_finding(
     text: &str,
-    initial_html_state: HtmlTagState,
+    base_html_state: HtmlTagState,
     allowed_hosts: &BTreeSet<String>,
     is_eof: bool,
 ) -> Option<StreamFindingKind> {
     let drop_before = text.len().saturating_sub(LINK_TAIL_MAX_BYTES);
-    for candidate in link_candidates_with_state(text, initial_html_state) {
+    for candidate in link_candidates(text, base_html_state) {
         let value = if candidate.complete || is_eof {
             candidate.value
         } else {
@@ -1529,7 +1414,7 @@ fn classify_disallowed_url(url: &str, allowed_hosts: &BTreeSet<String>) -> Optio
 // The bound applies even when a caller delivers an entire response in one chunk.
 fn check_link_chunk(
     tail: &mut String,
-    tail_html_state: &mut HtmlTagState,
+    tail_base_html_state: &mut HtmlTagState,
     mut chunk: &str,
     hosts: &BTreeSet<String>,
 ) -> Option<StreamFindingKind> {
@@ -1537,32 +1422,13 @@ fn check_link_chunk(
         let count = floor_char_boundary_index(chunk, chunk.len().min(LINK_TAIL_MAX_BYTES));
         let (part, rest) = chunk.split_at(count);
         tail.push_str(part);
-        if let Some(finding) = link_finding(tail, *tail_html_state, hosts, false) {
+        if let Some(finding) = link_finding(tail, *tail_base_html_state, hosts, false) {
             return Some(finding);
         }
-        trim_front_to_max_with_html_state(tail, tail_html_state, LINK_TAIL_MAX_BYTES);
+        trim_front_to_max_with_html_state(tail, tail_base_html_state, LINK_TAIL_MAX_BYTES);
         chunk = rest;
     }
     None
-}
-
-fn trim_front_to_max_with_html_state(
-    buf: &mut String,
-    html_state: &mut HtmlTagState,
-    max_bytes: usize,
-) {
-    if buf.len() <= max_bytes {
-        return;
-    }
-    let mut drop_prefix = buf.len().saturating_sub(max_bytes);
-    while drop_prefix < buf.len() && !buf.is_char_boundary(drop_prefix) {
-        drop_prefix = drop_prefix.saturating_add(1);
-    }
-    if let Some(dropped) = buf.get(..drop_prefix) {
-        html_state.advance_str(dropped);
-    }
-    let kept = buf.split_off(drop_prefix);
-    *buf = kept;
 }
 
 fn trim_front_to_max(buf: &mut String, max_bytes: usize) {
@@ -1573,6 +1439,27 @@ fn trim_front_to_max(buf: &mut String, max_bytes: usize) {
     while drop_prefix < buf.len() && !buf.is_char_boundary(drop_prefix) {
         drop_prefix = drop_prefix.saturating_add(1);
     }
+    let kept = buf.split_off(drop_prefix);
+    *buf = kept;
+}
+
+fn trim_front_to_max_with_html_state(
+    buf: &mut String,
+    base_state: &mut HtmlTagState,
+    max_bytes: usize,
+) {
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let mut drop_prefix = buf.len().saturating_sub(max_bytes);
+    while drop_prefix < buf.len() && !buf.is_char_boundary(drop_prefix) {
+        drop_prefix = drop_prefix.saturating_add(1);
+    }
+    *base_state = advance_html_state(
+        *base_state,
+        buf.get(..drop_prefix).unwrap_or(""),
+        buf.as_bytes().get(drop_prefix).copied(),
+    );
     let kept = buf.split_off(drop_prefix);
     *buf = kept;
 }

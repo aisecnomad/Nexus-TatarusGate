@@ -10,6 +10,35 @@ use thiserror::Error;
 /// Minimum distinct availability zones required for PostgreSQL (`RMP-041`).
 pub const MIN_POSTGRES_ZONES: usize = 3;
 
+/// Longest zone name accepted, in bytes: one DNS label (`CCA-024`).
+pub const MAX_ZONE_NAME_LEN: usize = 63;
+
+/// The one spelling of an availability-zone name that every layer of the state
+/// store counts distinctness by (`CCA-024`).
+///
+/// Surrounding white space is dropped and ASCII letters are lowercased, so
+/// `"AZ-1"`, `"az-1"` and `"az-1 "` are the same zone and never pass as three
+/// failure domains. What remains must be a DNS label: 1 to
+/// [`MAX_ZONE_NAME_LEN`] ASCII letters, digits or hyphens, not starting or
+/// ending with a hyphen. Anything else, including any character outside ASCII,
+/// is refused as `None` rather than folded, so two names that differ only in a
+/// look-alike character are never silently merged or silently kept apart.
+#[must_use]
+pub fn normalize_zone_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ZONE_NAME_LEN
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
 /// Encryption posture of a single backing data store (`RMP-042`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreEncryptionConfig {
@@ -55,6 +84,14 @@ pub enum TopologyError {
     InsufficientPostgresZones {
         /// Number of distinct zones configured.
         found: usize,
+    },
+    /// A PostgreSQL zone name is not a DNS label after trimming and ASCII
+    /// lowercasing: empty, over 63 bytes, a leading or trailing hyphen, or a
+    /// character outside ASCII letters, digits and hyphens (`CCA-024`).
+    #[error("PostgreSQL zone name {zone:?} is not a DNS label (CCA-024)")]
+    InvalidPostgresZoneName {
+        /// The offending name as supplied.
+        zone: String,
     },
     /// Valkey security state and volatile caches share the same instance (`DEP-063`).
     #[error("Valkey security instance and volatile cache instance must be separate (DEP-063)")]
@@ -162,11 +199,13 @@ impl StoreDeploymentConfig {
             }
         }
 
-        let distinct_zones: BTreeSet<String> = self
-            .postgres_zones
-            .iter()
-            .filter_map(|z| normalize_failure_domain_id(z))
-            .collect();
+        let mut distinct_zones = BTreeSet::new();
+        for zone in &self.postgres_zones {
+            let Some(normalized) = normalize_zone_name(zone) else {
+                return Err(TopologyError::InvalidPostgresZoneName { zone: zone.clone() });
+            };
+            distinct_zones.insert(normalized);
+        }
         if distinct_zones.len() < MIN_POSTGRES_ZONES {
             return Err(TopologyError::InsufficientPostgresZones {
                 found: distinct_zones.len(),
@@ -191,26 +230,4 @@ impl StoreDeploymentConfig {
 
         Ok(())
     }
-}
-
-/// Normalizes and validates an availability-zone / region identifier (`CCA-024`):
-/// trims ASCII whitespace, folds to ASCII lowercase, and requires a valid
-/// RFC 1123 DNS label (`1..=63` bytes of `[a-z0-9-]`, no leading or trailing `-`).
-#[must_use]
-pub fn normalize_failure_domain_id(raw: &str) -> Option<String> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    if normalized.is_empty() || normalized.len() > 63 {
-        return None;
-    }
-    let bytes = normalized.as_bytes();
-    if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
-        return None;
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-    {
-        return None;
-    }
-    Some(normalized)
 }

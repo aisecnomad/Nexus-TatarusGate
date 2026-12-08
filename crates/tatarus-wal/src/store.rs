@@ -21,21 +21,21 @@
 //! store is opened. They are a convenience for reading: a lookup that
 //! misses means "not on this replica", and the log is the truth.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{Jti, KeyId, OperationId, Outcome, Reason, Sha256Digest, SpiffeId};
+use tatarus_core::{Jti, OperationId, Reason, Sha256Digest};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_trust::NodeChain;
 use tokio::sync::OnceCell;
 
 use crate::framed::{FramedLog, FramedLogOptions, LogError, OpenReport};
-use crate::record::{VerifiedRecord, WalRecord};
-use crate::statement::{Statement, StatementKey, StatementKind};
+use crate::record::{VerifiedRecord, WalRecord, Writer};
+use crate::statement::{Resolution, Statement, StatementKey, StatementKind};
 
 /// The largest entry the store writes, in bytes: an envelope of at most
 /// [`crate::record::MAX_ENVELOPE_BYTES`] and the node's chain.
@@ -65,6 +65,12 @@ pub enum StoreError {
     /// it later.
     #[error("the record carries no certificate chain")]
     NoChain,
+    /// The chain the record carries names another writer than the key the
+    /// record was verified under. The chain is what goes to disk, and it is
+    /// all a restart has to say who wrote the record, so it must name the
+    /// writer the signature proved.
+    #[error("the record's chain names another writer than the key it was verified under")]
+    ChainOfAnotherWriter,
     /// The record and its chain are larger than an entry may be.
     #[error("the record and its chain are larger than an entry may be")]
     TooLarge,
@@ -72,11 +78,21 @@ pub enum StoreError {
     #[error("the entry cannot be written as canonical JSON")]
     Encode,
     /// The store holds a different statement for the same subject: another
-    /// intent for the operation, another mint for the token, an outcome signed
-    /// by another key than the intent, or an unauthorised/unanchored resolution.
-    /// The replica refuses the second (record 0010, `CC-SWARM-039`, `CCA-051`).
+    /// intent for the operation, another mint for the token, and so on. The
+    /// replica refuses the second (record 0010).
     #[error("the store holds a different {kind} for the same subject")]
     Conflict {
+        /// The kind of statement that was refused.
+        kind: StatementKind,
+    },
+    /// The store holds another statement of the operation that its
+    /// dispatching instance writes, and another instance wrote it. The
+    /// instance that wrote an operation's intent says how the dispatch
+    /// ended and what a re-send or a status call found, and nobody else
+    /// does. A person's decision on an `unknown` is not held to this: its
+    /// writer is held to the resolver's grant.
+    #[error("another instance wrote the operation's intent or an outcome of it than this {kind}")]
+    OtherWriter {
         /// The kind of statement that was refused.
         kind: StatementKind,
     },
@@ -100,10 +116,10 @@ impl StoreError {
         match self {
             Self::Log(LogError::Busy) => Reason::Overloaded,
             Self::Log(LogError::RecordTooLarge { .. }) | Self::TooLarge => Reason::TooLarge,
-            Self::NoChain => Reason::MalformedRequest,
+            Self::NoChain | Self::ChainOfAnotherWriter => Reason::MalformedRequest,
             // The list of reasons has none for a contradiction. A rule of the
             // log forbids the statement, which is what `PolicyDenied` says.
-            Self::Conflict { .. } => Reason::PolicyDenied,
+            Self::Conflict { .. } | Self::OtherWriter { .. } => Reason::PolicyDenied,
             Self::Log(_) | Self::Encode | Self::Damaged { .. } => Reason::RecordUnavailable,
         }
     }
@@ -134,8 +150,12 @@ pub struct StoreOpenReport {
     /// else wrote to.
     pub repeated_entries: u64,
     /// How many entries contradicted an earlier entry: a different statement
-    /// for the same subject. A store never writes one. Both are kept and
-    /// both are indexed, so that reconciliation reports the contradiction.
+    /// for the same subject, or an intent or an outcome of an operation that
+    /// another instance than the one that dispatched it wrote. A store
+    /// writes neither. The count is nonzero for a log that something else
+    /// wrote to, and for one written before the store held an operation to
+    /// one instance. Both entries are kept and both are indexed, so that
+    /// reconciliation reports the contradiction.
     pub conflicting_entries: u64,
 }
 
@@ -169,50 +189,84 @@ impl Page {
     }
 }
 
+/// The first statement the store took for a subject, and who signed it.
+struct Claim {
+    digest: Sha256Digest,
+    writer: Arc<Writer>,
+}
+
 #[derive(Default)]
 struct Index {
     slots: HashMap<Sha256Digest, Arc<OnceCell<u64>>>,
-    claims: HashMap<StatementKey, Sha256Digest>,
-    /// Certified signing key ID of each operation's dispatch intent (`CC-SWARM-039`).
-    intent_signers: HashMap<OperationId, KeyId>,
-    /// Certified signing key ID of each operation's non-resolution outcome (`CC-SWARM-039`).
-    outcome_signers: HashMap<OperationId, KeyId>,
-    /// Operations that have recorded a non-resolution `Outcome::Unknown` eligible for
-    /// a subsequent resolution statement (`CCA-051`).
-    unknown_outcomes: HashSet<OperationId>,
+    claims: HashMap<StatementKey, Claim>,
+    /// Every writer a claim names, once. The index is never pruned and a
+    /// replica has few writers and many statements, so a claim shares its
+    /// writer and does not hold a copy.
+    writers: HashSet<Arc<Writer>>,
     by_operation: HashMap<OperationId, Vec<u64>>,
     by_jti: HashMap<Jti, Vec<u64>>,
 }
 
-impl Index {
-    fn note_signer_metadata(&mut self, signer: Option<&KeyId>, statement: &Statement) {
-        match statement {
-            Statement::Intent(intent) => {
-                if let Some(kid) = signer {
-                    self.intent_signers
-                        .entry(intent.operation_id.clone())
-                        .or_insert_with(|| kid.clone());
-                }
-            }
-            Statement::Outcome(outcome) if outcome.resolved_by.is_none() => {
-                if let Some(kid) = signer {
-                    self.outcome_signers
-                        .entry(outcome.operation_id.clone())
-                        .or_insert_with(|| kid.clone());
-                }
-                if outcome.outcome == Outcome::Unknown {
-                    self.unknown_outcomes.insert(outcome.operation_id.clone());
-                }
-            }
-            Statement::Outcome(_)
-            | Statement::Mint(_)
-            | Statement::ApprovalUse(_)
-            | Statement::RevocationAccepted(_) => {}
+/// The operation `statement` is the dispatching instance's to write, if it
+/// is one of those: an intent, and every outcome but a person's decision.
+///
+/// The instance that dispatched a call says how the dispatch ended, and it
+/// alone makes the re-send or the status call that resolves an `unknown`
+/// (Architecture specification, "Resolving an unknown outcome"). A person's
+/// decision is recorded by another workload and is held to that workload's
+/// grant instead ([`crate::WalAccess::allow_resolver`]).
+fn dispatched_operation(statement: &Statement) -> Option<&OperationId> {
+    match statement {
+        Statement::Intent(intent) => Some(&intent.operation_id),
+        Statement::Outcome(outcome) if !outcome.is_persons_decision() => {
+            Some(&outcome.operation_id)
         }
+        Statement::Outcome(_)
+        | Statement::Mint(_)
+        | Statement::ApprovalUse(_)
+        | Statement::RevocationAccepted(_) => None,
+    }
+}
+
+/// The keys of the statements the instance that dispatched `operation_id`
+/// writes.
+fn dispatch_keys(operation_id: &OperationId) -> [StatementKey; 4] {
+    let outcome = |resolved_by| StatementKey::Outcome {
+        operation_id: operation_id.clone(),
+        resolved_by,
+    };
+    [
+        StatementKey::Intent(operation_id.clone()),
+        outcome(None),
+        outcome(Some(Resolution::Resend)),
+        outcome(Some(Resolution::StatusLookup)),
+    ]
+}
+
+impl Index {
+    /// Whether the store holds a statement of the operation `statement`
+    /// belongs to that its dispatching instance writes, written by another
+    /// instance than `writer`.
+    fn another_instance_dispatched(&self, statement: &Statement, writer: &Writer) -> bool {
+        dispatched_operation(statement).is_some_and(|operation_id| {
+            dispatch_keys(operation_id)
+                .iter()
+                .filter_map(|key| self.claims.get(key))
+                .any(|held| *held.writer != *writer)
+        })
     }
 
-    fn note(&mut self, position: u64, signer: Option<&KeyId>, statement: &Statement) {
-        self.note_signer_metadata(signer, statement);
+    /// The one shared value of `writer`.
+    fn shared(&mut self, writer: &Writer) -> Arc<Writer> {
+        if let Some(held) = self.writers.get(writer) {
+            return Arc::clone(held);
+        }
+        let held = Arc::new(writer.clone());
+        self.writers.insert(Arc::clone(&held));
+        held
+    }
+
+    fn note(&mut self, position: u64, statement: &Statement) {
         if let Some(operation_id) = statement.operation_id() {
             self.by_operation
                 .entry(operation_id.clone())
@@ -232,7 +286,6 @@ pub struct WalStore {
     log: FramedLog,
     index: Arc<Mutex<Index>>,
     conflicts_refused: Arc<AtomicU64>,
-    authorized_resolvers: Arc<BTreeSet<SpiffeId>>,
 }
 
 impl std::fmt::Debug for WalStore {
@@ -312,16 +365,35 @@ impl WalStore {
             if failure.is_some() {
                 return;
             }
-            match decode_entry(position, bytes) {
-                Ok((record, statement)) => {
+            let entry = decode_entry(position, bytes).and_then(|(record, statement)| {
+                // The entry was verified before it was written, so its
+                // certificate is read back and not judged again. One that
+                // cannot be read is damage, like a statement that cannot.
+                let writer = record
+                    .stored_writer()
+                    .ok_or(StoreError::Damaged { position })?;
+                Ok((record, statement, writer))
+            });
+            match entry {
+                Ok((record, statement, writer)) => {
                     let digest = record.digest();
                     let cell = index.slots.entry(digest).or_default().clone();
                     if cell.set(position).is_ok() {
-                        index.note(position, record.claimed_key_id(), &statement);
-                        let first = *index.claims.entry(statement.key()).or_insert(digest);
-                        if first != digest {
+                        index.note(position, &statement);
+                        let key = statement.key();
+                        // A store never writes either of these. A log that
+                        // something else wrote to may hold them, and both
+                        // statements are kept for reconciliation to report.
+                        let contradicts = index
+                            .claims
+                            .get(&key)
+                            .is_some_and(|held| held.digest != digest)
+                            || index.another_instance_dispatched(&statement, &writer);
+                        if contradicts {
                             conflicting = conflicting.saturating_add(1);
                         }
+                        let writer = index.shared(&writer);
+                        index.claims.entry(key).or_insert(Claim { digest, writer });
                     } else {
                         repeated = repeated.saturating_add(1);
                     }
@@ -337,7 +409,6 @@ impl WalStore {
                 log,
                 index: Arc::new(Mutex::new(index)),
                 conflicts_refused: Arc::new(AtomicU64::new(0)),
-                authorized_resolvers: Arc::new(BTreeSet::new()),
             },
             StoreOpenReport {
                 log: report,
@@ -345,21 +416,6 @@ impl WalStore {
                 conflicting_entries: conflicting,
             },
         ))
-    }
-
-    /// Configures workloads explicitly authorised to write resolution outcomes
-    /// (`resolved_by.is_some()`) for another node's `Outcome::Unknown` (`CCA-051`).
-    ///
-    /// Without an explicit resolver allowlist, only the certified signing key that
-    /// opened the operation (or wrote its `Outcome::Unknown`) may write a resolution,
-    /// and a prior `Outcome::Unknown` is always required.
-    #[must_use]
-    pub fn with_authorized_resolvers(
-        mut self,
-        resolvers: impl IntoIterator<Item = SpiffeId>,
-    ) -> Self {
-        self.authorized_resolvers = Arc::new(resolvers.into_iter().collect());
-        self
     }
 
     /// Stores a verified record and returns its position once it is on disk.
@@ -375,8 +431,9 @@ impl WalStore {
     /// retry would append it a second time.
     ///
     /// # Errors
-    /// Returns [`StoreError`] when the record has no chain, is too large, or
-    /// the log fails. After a failure of the disk the store refuses new
+    /// Returns [`StoreError`] when the record has no chain or the chain of
+    /// another writer, contradicts a statement the store holds, is too
+    /// large, or the log fails. After a failure of the disk the store refuses new
     /// records until it is reopened; records it already holds are still
     /// acknowledged as duplicates, because they are durable.
     pub async fn append(&self, record: &VerifiedRecord) -> Result<Appended, StoreError> {
@@ -390,20 +447,24 @@ impl WalStore {
     }
 
     async fn write_once(&self, record: &VerifiedRecord) -> Result<Appended, StoreError> {
+        // The chain goes to disk beside the record, and on a restart it is
+        // read back, and not judged again, to say who wrote the record. So
+        // it must name the writer the record was verified for: a record can
+        // be verified under one key while it carries the chain of another
+        // ([`WalRecord::verify`]).
+        let chain = record.record().chain().ok_or(StoreError::NoChain)?;
+        if record.record().stored_writer().as_ref() != Some(record.writer()) {
+            return Err(StoreError::ChainOfAnotherWriter);
+        }
         let digest = record.digest();
         let key = record.statement().key();
-        let signer_kid = record.signer_key_id();
-        let mut claimed_intent_signer: Option<OperationId> = None;
-        let mut claimed_outcome_signer: Option<OperationId> = None;
-        let mut claimed_unknown_outcome: Option<OperationId> = None;
-
         let cell = {
             let mut index = lock(&self.index);
             // The claim is made before the write so that two different
             // statements for one subject cannot both be in flight. It is
             // released below if the write fails.
             match index.claims.get(&key) {
-                Some(held) if *held != digest => {
+                Some(held) if held.digest != digest => {
                     self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
                     return Err(StoreError::Conflict {
                         kind: record.statement().kind(),
@@ -411,79 +472,18 @@ impl WalStore {
                 }
                 Some(_) => {}
                 None => {
-                    match record.statement() {
-                        Statement::Intent(intent) => {
-                            // CC-SWARM-039 (reverse order): refuse an intent if a non-resolution
-                            // outcome signed by a different certified key already holds the op.
-                            if let Some(outcome_kid) =
-                                index.outcome_signers.get(&intent.operation_id)
-                                && outcome_kid != signer_kid
-                            {
-                                self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
-                                return Err(StoreError::Conflict {
-                                    kind: StatementKind::DispatchIntent,
-                                });
-                            }
-                            if !index.intent_signers.contains_key(&intent.operation_id) {
-                                index
-                                    .intent_signers
-                                    .insert(intent.operation_id.clone(), signer_kid.clone());
-                                claimed_intent_signer = Some(intent.operation_id.clone());
-                            }
-                        }
-                        Statement::Outcome(outcome) if outcome.resolved_by.is_none() => {
-                            // CC-SWARM-039 (forward order): bind non-resolution outcomes to the
-                            // exact certified signing KeyId (not shared deployment SpiffeId).
-                            if let Some(intent_kid) =
-                                index.intent_signers.get(&outcome.operation_id)
-                                && intent_kid != signer_kid
-                            {
-                                self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
-                                return Err(StoreError::Conflict {
-                                    kind: StatementKind::DispatchOutcome,
-                                });
-                            }
-                            if !index.outcome_signers.contains_key(&outcome.operation_id) {
-                                index
-                                    .outcome_signers
-                                    .insert(outcome.operation_id.clone(), signer_kid.clone());
-                                claimed_outcome_signer = Some(outcome.operation_id.clone());
-                            }
-                            if outcome.outcome == Outcome::Unknown
-                                && index.unknown_outcomes.insert(outcome.operation_id.clone())
-                            {
-                                claimed_unknown_outcome = Some(outcome.operation_id.clone());
-                            }
-                        }
-                        Statement::Outcome(outcome) => {
-                            // CCA-051: a resolution outcome requires a prior `Outcome::Unknown`
-                            // AND must be signed either by an authorised resolver workload or
-                            // by the exact certified key that owns the operation.
-                            if !index.unknown_outcomes.contains(&outcome.operation_id) {
-                                self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
-                                return Err(StoreError::Conflict {
-                                    kind: StatementKind::DispatchOutcome,
-                                });
-                            }
-                            let is_authorized_resolver =
-                                self.authorized_resolvers.contains(record.subject());
-                            let owner_kid = index
-                                .intent_signers
-                                .get(&outcome.operation_id)
-                                .or_else(|| index.outcome_signers.get(&outcome.operation_id));
-                            let is_owner_key = owner_kid.is_some_and(|kid| kid == signer_kid);
-                            if !is_authorized_resolver && !is_owner_key {
-                                self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
-                                return Err(StoreError::Conflict {
-                                    kind: StatementKind::DispatchOutcome,
-                                });
-                            }
-                        }
-                        Statement::Mint(_)
-                        | Statement::ApprovalUse(_)
-                        | Statement::RevocationAccepted(_) => {}
+                    // The claim carries its writer, so the check holds
+                    // against a statement that is still being written, and
+                    // in any order: an outcome held first refuses the
+                    // intent of another instance.
+                    if index.another_instance_dispatched(record.statement(), record.writer()) {
+                        self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
+                        return Err(StoreError::OtherWriter {
+                            kind: record.statement().kind(),
+                        });
                     }
-                    index.claims.insert(key.clone(), digest);
+                    let writer = index.shared(record.writer());
+                    index.claims.insert(key.clone(), Claim { digest, writer });
                 }
             }
             index.slots.entry(digest).or_default().clone()
@@ -491,10 +491,9 @@ impl WalStore {
         let wrote = AtomicBool::new(false);
         let outcome = cell
             .get_or_try_init(|| async {
-                let chain = record.record().chain().ok_or(StoreError::NoChain)?;
                 let bytes = encode_entry(record.record().envelope(), chain)?;
                 let position = self.log.append(bytes).await?;
-                lock(&self.index).note(position, Some(record.signer_key_id()), record.statement());
+                lock(&self.index).note(position, record.statement());
                 wrote.store(true, Ordering::SeqCst);
                 Ok::<u64, StoreError>(position)
             })
@@ -506,22 +505,17 @@ impl WalStore {
             }),
             Err(error) => {
                 let mut index = lock(&self.index);
-                // Release the slot, claim, and claim-time signer metadata unless another
-                // caller is waiting on the slot. This function and the map each hold
+                // Release the slot and the claim unless another caller is
+                // waiting on the slot. This function and the map each hold
                 // one reference.
                 if Arc::strong_count(&cell) == 2 && !cell.initialized() {
                     index.slots.remove(&digest);
-                    if index.claims.get(&key) == Some(&digest) {
+                    if index
+                        .claims
+                        .get(&key)
+                        .is_some_and(|held| held.digest == digest)
+                    {
                         index.claims.remove(&key);
-                        if let Some(op_id) = claimed_intent_signer {
-                            index.intent_signers.remove(&op_id);
-                        }
-                        if let Some(op_id) = claimed_outcome_signer {
-                            index.outcome_signers.remove(&op_id);
-                        }
-                        if let Some(op_id) = claimed_unknown_outcome {
-                            index.unknown_outcomes.remove(&op_id);
-                        }
                     }
                 }
                 Err(error)
@@ -529,8 +523,10 @@ impl WalStore {
         }
     }
 
-    /// How many statements this store has refused as conflicting since it
-    /// was opened.
+    /// How many statements this store has refused since it was opened
+    /// because they contradicted one it holds: a different statement for the
+    /// same subject, or an intent or an outcome of an operation from another
+    /// instance than the one that dispatched it.
     #[must_use]
     pub fn conflicts_refused(&self) -> u64 {
         self.conflicts_refused.load(Ordering::SeqCst)

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tatarus_core::{TaintFlags, TicketId, Txn, UnixMillis};
 use thiserror::Error;
 
-use crate::topology::MIN_POSTGRES_ZONES;
+use crate::topology::{MIN_POSTGRES_ZONES, normalize_zone_name};
 
 /// Maximum primary PostgreSQL call deadline (`DEP-165`): 50 ms.
 pub const PRIMARY_DB_DEADLINE: Duration = Duration::from_millis(50);
@@ -106,9 +106,14 @@ pub struct MintCommitReceipt {
 /// Errors returned by [`FencedTokenDatabase`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StateStoreError {
-    /// Fewer than 3 availability zones were supplied (`RMP-041`).
+    /// Fewer than 3 distinct availability zones were supplied (`RMP-041`). Names
+    /// are compared after [`normalize_zone_name`], so case variants of one name
+    /// count once (`CCA-024`).
     #[error("PostgreSQL state store requires at least 3 distinct zones (RMP-041)")]
     InsufficientZones,
+    /// A zone name is not a DNS label after trimming and ASCII lowercasing (`CCA-024`).
+    #[error("zone name is not a DNS label (CCA-024)")]
+    InvalidZoneName,
     /// Named zone does not exist or is offline.
     #[error("zone is unknown or unavailable")]
     ZoneUnavailable,
@@ -131,8 +136,9 @@ pub enum StateStoreError {
     /// Primary database is lost; governed traffic stops until restored (`DEP-172`).
     #[error("primary database lost; governed traffic stopped until restored (DEP-172)")]
     PrimaryLostStopped,
-    /// Primary database was lost more than 60 seconds ago; live tree has ended (`DEP-171`).
-    #[error("live tree ended after 60 seconds without primary database (DEP-171)")]
+    /// The tree was live when the primary database was lost and has ended: it
+    /// takes no mint, and reads only for 60 seconds after the loss (`DEP-171`).
+    #[error("live tree ended after the loss of the primary database (DEP-171)")]
     LiveTreeExpiredAfterPrimaryLoss,
     /// High-impact running total would exceed the hard limit (`RMP-037`, `DEP-097`).
     #[error(
@@ -164,11 +170,12 @@ pub enum StateStoreError {
     /// Delegation tree has zero remaining call budget (`AG-AUD-035`).
     #[error("delegation tree call budget exhausted")]
     CallBudgetExhausted,
-    /// Delegation tree has zero remaining delegation hops (`AG-AUD-035`).
+    /// Delegation tree has zero remaining hop budget (`AG-AUD-035`).
     #[error("delegation tree hop budget exhausted")]
     HopBudgetExhausted,
-    /// Strict bucket mode refused an unconfigured `(tenant_id, limit_bucket)` instead of trusting caller-supplied `hard_limit` (`AG-AUD-035`).
-    #[error("high-impact limit bucket must be pre-configured via configure_bucket_limit")]
+    /// Limit bucket was not pre-configured via [`FencedTokenDatabase::configure_bucket_limit`]
+    /// while strict pre-configured bucket mode is enabled (`AG-AUD-035`).
+    #[error("high-impact limit bucket is not pre-configured")]
     UnconfiguredLimitBucket,
     /// Caller attempted to raise an established bucket's authoritative `hard_limit` (`F111-1`, `TG-AUD-061`).
     #[error(
@@ -200,34 +207,49 @@ pub struct FencedTokenDatabase {
     zones: BTreeMap<String, ZoneReplicaState>,
     active_lease: PrimaryLease,
     db_state: ClusterDbState,
-    primary_loss_ended_before: Option<UnixMillis>,
+    /// Every tree that a replica held when the primary was lost, with the
+    /// earliest such loss, kept after the database is restored (`CCA-019`).
+    /// Membership is decided by what the replicas held at the instant of the
+    /// report, never by a timestamp the tree carries, so a tree opened on a
+    /// skewed clock cannot read as newer than the loss. Such a tree takes no
+    /// further mint and reads only inside the 60 s survival window (`DEP-171`),
+    /// whether or not a failover has restored the primary in between. The map
+    /// is bounded by the trees the replicas hold; a repeated report adds no entry.
+    ended_trees: BTreeMap<Txn, UnixMillis>,
+    /// The latest instant this database has acted on: a committed mint's `now`
+    /// or a reported loss. A read with an earlier `now` is judged at this
+    /// instant, so a replayed timestamp cannot reopen a survival window the
+    /// database has already seen close (`CCA-019`).
+    clock_high_water: UnixMillis,
+    /// When `true`, refuse mints against buckets that were not explicitly pinned via
+    /// [`Self::configure_bucket_limit`] (`AG-AUD-035`).
     require_configured_bucket_limits: bool,
 }
 
 impl FencedTokenDatabase {
     /// Creates a 3-zone PostgreSQL state store and returns the initial [`PrimaryLease`] (`RMP-041`).
     ///
-    /// Zone names are normalized via [`crate::topology::normalize_failure_domain_id`] (trimmed,
-    /// ASCII-lowercased RFC 1123 DNS labels) so case variants of the same zone cannot spoof
-    /// distinct failure domains (`CCA-024`).
+    /// Zone names are compared after [`normalize_zone_name`], the same spelling
+    /// [`crate::StoreDeploymentConfig::validate`] counts by, so `"AZ-1"`,
+    /// `"az-1"` and `"az-1 "` are one zone, not three failure domains (`CCA-024`).
     ///
     /// # Errors
-    /// Returns [`StateStoreError::InsufficientZones`] if fewer than 3 distinct valid zones are given.
+    /// Returns [`StateStoreError::InvalidZoneName`] if a name is not a DNS label and
+    /// [`StateStoreError::InsufficientZones`] if fewer than 3 distinct zones remain.
     pub fn new(
         zone_names: impl IntoIterator<Item = String>,
         initial_primary_id: impl Into<String>,
     ) -> Result<(Self, PrimaryLease), StateStoreError> {
         let mut zones = BTreeMap::new();
         for z in zone_names {
-            if let Some(normalized) = crate::topology::normalize_failure_domain_id(&z) {
-                zones.insert(
-                    normalized,
-                    ZoneReplicaState {
-                        online: true,
-                        ..ZoneReplicaState::default()
-                    },
-                );
-            }
+            let normalized = normalize_zone_name(&z).ok_or(StateStoreError::InvalidZoneName)?;
+            zones.insert(
+                normalized,
+                ZoneReplicaState {
+                    online: true,
+                    ..ZoneReplicaState::default()
+                },
+            );
         }
         if zones.len() < MIN_POSTGRES_ZONES {
             return Err(StateStoreError::InsufficientZones);
@@ -243,20 +265,52 @@ impl FencedTokenDatabase {
                 zones,
                 active_lease: lease.clone(),
                 db_state: ClusterDbState::Healthy,
-                primary_loss_ended_before: None,
+                ended_trees: BTreeMap::new(),
+                clock_high_water: UnixMillis(0),
                 require_configured_bucket_limits: false,
             },
             lease,
         ))
     }
 
-    /// Configures whether every `(tenant_id, limit_bucket)` MUST be pre-configured
-    /// via [`Self::configure_bucket_limit`] before any mint transaction can commit
-    /// (`AG-AUD-035`), preventing first-caller-wins `hard_limit` pinning.
+    /// Requires every `(tenant_id, limit_bucket)` used by mint transactions to be
+    /// explicitly pre-configured via [`Self::configure_bucket_limit`] (`AG-AUD-035`).
     #[must_use]
-    pub const fn with_require_configured_bucket_limits(mut self, require: bool) -> Self {
-        self.require_configured_bucket_limits = require;
+    pub const fn with_require_configured_bucket_limits(mut self, strict: bool) -> Self {
+        self.require_configured_bucket_limits = strict;
         self
+    }
+
+    /// The instant of the primary loss that ended `txn`, if a replica held the
+    /// tree when the primary was lost (`CCA-019`); the earliest such instant when
+    /// the loss was reported more than once. `None` for a tree opened after every
+    /// loss on record, and for an unknown tree. The record survives a restoring
+    /// failover.
+    #[must_use]
+    pub fn tree_ended_at(&self, txn: &Txn) -> Option<UnixMillis> {
+        self.ended_trees.get(txn).copied()
+    }
+
+    /// Whether `txn` may no longer be read at `now` (`DEP-171`, `CCA-019`): a
+    /// tree a primary loss caught reads for 60 s after the loss and not after,
+    /// and never at a clock that reads earlier than the loss. `now` is judged
+    /// against the latest instant the database has acted on, so a caller cannot
+    /// wind the window back open with an old timestamp once a later one has
+    /// been seen. A tree no loss caught never ends this way.
+    fn tree_read_ended(&self, txn: &Txn, now: UnixMillis) -> bool {
+        self.ended_trees.get(txn).is_some_and(|&lost_at| {
+            now < lost_at || self.observed_now(now).since(lost_at) > PRIMARY_LOSS_TREE_SURVIVAL
+        })
+    }
+
+    /// `now`, or the latest instant this database has acted on if that is later.
+    fn observed_now(&self, now: UnixMillis) -> UnixMillis {
+        now.max(self.clock_high_water)
+    }
+
+    /// Records that this database has acted at `now`.
+    fn advance_clock(&mut self, now: UnixMillis) {
+        self.clock_high_water = self.clock_high_water.max(now);
     }
 
     /// Current authoritative [`FencingEpoch`].
@@ -280,21 +334,18 @@ impl FencedTokenDatabase {
     /// Simulates losing one availability zone (`RMP-041`, `DEP-077`, `DEP-087`).
     /// If the primary resided in the lost zone, caller must invoke [`Self::complete_failover`].
     ///
-    /// Preserves [`ClusterDbState::PrimaryLost`] if already active (`CCA-019`).
+    /// A lost primary stays [`ClusterDbState::PrimaryLost`]: losing a zone on top
+    /// of it does not relabel the outage as a failover (`CCA-019`).
     ///
     /// # Errors
     /// Returns [`StateStoreError::ZoneUnavailable`] if `zone` is unknown.
     pub fn simulate_zone_loss(&mut self, zone: &str) -> Result<(), StateStoreError> {
-        let Some(norm) = crate::topology::normalize_failure_domain_id(zone) else {
-            return Err(StateStoreError::ZoneUnavailable);
-        };
-        let Some(replica) = self.zones.get_mut(&norm) else {
+        let zone = normalize_zone_name(zone).ok_or(StateStoreError::ZoneUnavailable)?;
+        let Some(replica) = self.zones.get_mut(&zone) else {
             return Err(StateStoreError::ZoneUnavailable);
         };
         replica.online = false;
-        if self.active_lease.zone == norm
-            && !matches!(self.db_state, ClusterDbState::PrimaryLost { .. })
-        {
+        if self.active_lease.zone == zone && self.db_state == ClusterDbState::Healthy {
             self.db_state = ClusterDbState::FailoverInProgress;
         }
         Ok(())
@@ -307,17 +358,15 @@ impl FencedTokenDatabase {
     /// Returns [`StateStoreError::ZoneUnavailable`] if `zone` is unknown or no
     /// online replica remains to resynchronize from.
     pub fn recover_zone(&mut self, zone: &str) -> Result<(), StateStoreError> {
-        let Some(norm) = crate::topology::normalize_failure_domain_id(zone) else {
-            return Err(StateStoreError::ZoneUnavailable);
-        };
-        if !self.zones.contains_key(&norm) {
+        let zone = normalize_zone_name(zone).ok_or(StateStoreError::ZoneUnavailable)?;
+        if !self.zones.contains_key(&zone) {
             return Err(StateStoreError::ZoneUnavailable);
         }
         let source = self
             .authoritative_online_replica()
             .cloned()
             .ok_or(StateStoreError::ZoneUnavailable)?;
-        let Some(target) = self.zones.get_mut(&norm) else {
+        let Some(target) = self.zones.get_mut(&zone) else {
             return Err(StateStoreError::ZoneUnavailable);
         };
         if !target.online {
@@ -346,10 +395,12 @@ impl FencedTokenDatabase {
 
     /// Begins a planned or unplanned failover (`DEP-166`, `DEP-168`).
     ///
-    /// [`ClusterDbState::PrimaryLost`] is sticky (`CCA-019`) and cannot be
-    /// overwritten by `begin_failover`.
+    /// A lost primary stays [`ClusterDbState::PrimaryLost`] until
+    /// [`Self::complete_failover`] installs a new fenced primary: beginning a
+    /// failover never turns a stopped region back into one whose trees read
+    /// without limit (`CCA-019`).
     pub fn begin_failover(&mut self) {
-        if !matches!(self.db_state, ClusterDbState::PrimaryLost { .. }) {
+        if self.db_state == ClusterDbState::Healthy {
             self.db_state = ClusterDbState::FailoverInProgress;
         }
     }
@@ -358,28 +409,21 @@ impl FencedTokenDatabase {
     /// incrementing [`FencingEpoch`] so any partitioned former primary is
     /// permanently fenced (`RMP-038`, `DEP-078`).
     ///
-    /// Fails closed with [`StateStoreError::PrimaryLostStopped`] while
-    /// [`ClusterDbState::PrimaryLost`] is active (`CCA-019`), or
-    /// [`StateStoreError::QuorumUnavailable`] if fewer than 2 availability zones
-    /// are online (`AG-AUD-035`).
+    /// This is also how a region leaves [`ClusterDbState::PrimaryLost`]. The loss
+    /// stays on record: the trees it caught take no mint on the new primary and
+    /// read only inside their 60 s window (`DEP-171`, `CCA-019`); only trees
+    /// opened on the new primary are unaffected.
     ///
     /// # Errors
-    /// Returns [`StateStoreError::PrimaryLostStopped`] while regional primary loss
-    /// is active, [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online,
-    /// or [`StateStoreError::QuorumUnavailable`] if write quorum (< 2 online zones)
-    /// is lost.
+    /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online, or
+    /// [`StateStoreError::QuorumUnavailable`] if fewer than 2 zones remain online (`AG-AUD-035`).
     pub fn complete_failover(
         &mut self,
         new_primary_id: impl Into<String>,
         new_zone: &str,
     ) -> Result<PrimaryLease, StateStoreError> {
-        if matches!(self.db_state, ClusterDbState::PrimaryLost { .. }) {
-            return Err(StateStoreError::PrimaryLostStopped);
-        }
-        let Some(norm_zone) = crate::topology::normalize_failure_domain_id(new_zone) else {
-            return Err(StateStoreError::ZoneUnavailable);
-        };
-        let is_online = self.zones.get(&norm_zone).is_some_and(|z| z.online);
+        let new_zone = normalize_zone_name(new_zone).ok_or(StateStoreError::ZoneUnavailable)?;
+        let is_online = self.zones.get(&new_zone).is_some_and(|z| z.online);
         if !is_online {
             return Err(StateStoreError::ZoneUnavailable);
         }
@@ -389,7 +433,7 @@ impl FencedTokenDatabase {
         let next_epoch = FencingEpoch(self.active_lease.epoch.0.saturating_add(1));
         let new_lease = PrimaryLease {
             primary_id: new_primary_id.into(),
-            zone: norm_zone,
+            zone: new_zone,
             epoch: next_epoch,
         };
         self.active_lease = new_lease.clone();
@@ -397,24 +441,31 @@ impl FencedTokenDatabase {
         Ok(new_lease)
     }
 
-    /// Marks the entire primary database as lost in the region (`DEP-171`, `DEP-172`, `CCA-019`).
+    /// Marks the entire primary database as lost in the region (`DEP-171`, `DEP-172`).
     ///
-    /// `PrimaryLost` is sticky: repeated calls keep the earliest `lost_at` and
-    /// persist `ended_before = lost_at + 60s` so trees active before primary loss
-    /// can never be resurrected.
+    /// Every tree any replica holds at this instant is recorded as ended by this
+    /// loss, for the life of the database (`CCA-019`): see
+    /// [`Self::tree_ended_at`]. A report while a loss is already in force moves
+    /// `lost_at` earlier when the new report is earlier, for the state and for
+    /// every tree the loss caught, and never later: a loss can turn out to have
+    /// begun sooner than first reported, not later. It adds no entry for a tree
+    /// already on record, so any number of reports stays bounded by the trees held.
     pub fn simulate_primary_loss(&mut self, lost_at: UnixMillis) {
-        let effective_lost_at = match self.db_state {
-            ClusterDbState::PrimaryLost { lost_at: existing } => existing.min(lost_at),
-            ClusterDbState::Healthy | ClusterDbState::FailoverInProgress => lost_at,
+        for txn in self.zones.values().flat_map(|replica| replica.txns.keys()) {
+            self.ended_trees
+                .entry(txn.clone())
+                .and_modify(|at| *at = (*at).min(lost_at))
+                .or_insert(lost_at);
+        }
+        self.db_state = match self.db_state {
+            ClusterDbState::PrimaryLost { lost_at: earlier } => ClusterDbState::PrimaryLost {
+                lost_at: earlier.min(lost_at),
+            },
+            ClusterDbState::Healthy | ClusterDbState::FailoverInProgress => {
+                ClusterDbState::PrimaryLost { lost_at }
+            }
         };
-        self.db_state = ClusterDbState::PrimaryLost {
-            lost_at: effective_lost_at,
-        };
-        let ended_before = effective_lost_at.plus(PRIMARY_LOSS_TREE_SURVIVAL);
-        self.primary_loss_ended_before = Some(
-            self.primary_loss_ended_before
-                .map_or(ended_before, |prev| prev.max(ended_before)),
-        );
+        self.advance_clock(lost_at);
     }
 
     fn verify_write_lease(
@@ -523,7 +574,8 @@ impl FencedTokenDatabase {
 
     /// Executes `io_work` under a monotonic [`std::time::Instant`] stopwatch and
     /// commits `tx` only if wall-clock elapsed time stays within
-    /// [`PRIMARY_DB_DEADLINE`] (`50 ms`, `DEP-165`, `TG-AUD-061`).
+    /// [`PRIMARY_DB_DEADLINE`] (`50 ms`, `DEP-165`, `TG-AUD-061`). `now` is the
+    /// authenticated time of the mint, as for [`Self::commit_mint_tx`].
     ///
     /// # Errors
     /// Fails closed with [`StateStoreError::DeadlineExceeded`] without mutating
@@ -532,6 +584,7 @@ impl FencedTokenDatabase {
         &mut self,
         lease: &PrimaryLease,
         tx: &MintTransaction,
+        now: UnixMillis,
         io_work: F,
     ) -> Result<MintCommitReceipt, StateStoreError>
     where
@@ -540,7 +593,7 @@ impl FencedTokenDatabase {
         let started = std::time::Instant::now();
         io_work()?;
         let elapsed = started.elapsed();
-        self.commit_mint_tx(lease, tx, elapsed)
+        self.commit_mint_tx(lease, tx, elapsed, now)
     }
 
     /// Commits an atomic mint transaction updating high-impact running totals,
@@ -548,38 +601,44 @@ impl FencedTokenDatabase {
     /// across all online zones (`RMP-037`, `RMP-038`, `DEP-076`, `DEP-077`,
     /// `DEP-078`, `DEP-097`, `DEP-155`, `DEP-165`).
     ///
-    /// For agentic/delegated hops that must spend one delegation hop from
-    /// [`TxnRecord::remaining_hops`], call [`Self::commit_delegated_mint_tx`].
+    /// `now` is the authenticated time of the mint; a committed mint makes it the
+    /// latest instant the database has acted on. A tree that a replica held when
+    /// the primary was lost takes no further mint, whatever `now` says (`DEP-171`,
+    /// `CCA-019`): the only primary that could accept one is the fenced successor,
+    /// and the tree is ending. Trees opened on that successor are unaffected.
     ///
     /// # Errors
     /// Returns [`StateStoreError`] without mutating any state if the primary is
-    /// fenced, the 50 ms deadline is exceeded, failover/loss is active, the
-    /// approval was already consumed, the bucket is unconfigured under strict
-    /// bucket enforcement (`AG-AUD-035`), the caller attempted to raise an
-    /// established bucket's `hard_limit` (`F111-1`), or the hard limit would be
-    /// exceeded.
+    /// fenced, the 50 ms deadline is exceeded, failover/loss is active, the tree
+    /// ended after a primary loss, the approval was already consumed, the caller
+    /// attempted to raise an established bucket's `hard_limit` (`F111-1`), or the
+    /// hard limit would be exceeded.
     pub fn commit_mint_tx(
         &mut self,
         lease: &PrimaryLease,
         tx: &MintTransaction,
         observed_latency: Duration,
+        now: UnixMillis,
     ) -> Result<MintCommitReceipt, StateStoreError> {
-        self.commit_delegated_mint_tx(lease, tx, false, observed_latency)
+        self.commit_delegated_mint_tx(lease, tx, false, observed_latency, now)
     }
 
-    /// Commits an atomic mint transaction, additionally enforcing and
-    /// decrementing [`TxnRecord::remaining_hops`] across all online zones when
-    /// `spends_hop` is `true` (`AG-AUD-035`).
+    /// Atomically validates and commits a mint transaction, optionally consuming one
+    /// delegation hop from `remaining_hops` (`DEP-076`, `AG-AUD-035`, `CCA-019`).
     ///
     /// # Errors
-    /// As [`Self::commit_mint_tx`], plus [`StateStoreError::HopBudgetExhausted`]
-    /// if `spends_hop` is `true` and `remaining_hops == 0`.
+    /// Returns [`StateStoreError`] without mutating any state if the primary is fenced,
+    /// the 50 ms deadline is exceeded, failover/loss is active, the tree ended after a
+    /// primary loss, call or hop budget is exhausted, strict bucket mode sees an
+    /// unconfigured bucket, the approval was already consumed, the caller attempted to
+    /// raise an established bucket's `hard_limit`, or the hard limit would be exceeded.
     pub fn commit_delegated_mint_tx(
         &mut self,
         lease: &PrimaryLease,
         tx: &MintTransaction,
-        spends_hop: bool,
+        consumes_hop: bool,
         observed_latency: Duration,
+        now: UnixMillis,
     ) -> Result<MintCommitReceipt, StateStoreError> {
         self.verify_write_lease(lease, observed_latency)?;
 
@@ -593,19 +652,16 @@ impl FencedTokenDatabase {
             .txns
             .get(&tx.txn)
             .ok_or(StateStoreError::UnknownTxn)?;
-        if self
-            .primary_loss_ended_before
-            .is_some_and(|ended_before| existing_txn.created_at <= ended_before)
-        {
-            return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
-        }
         if existing_txn.tenant_id != tx.tenant_id {
             return Err(StateStoreError::TenantMismatch);
+        }
+        if self.ended_trees.contains_key(&tx.txn) {
+            return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
         }
         if existing_txn.remaining_calls == 0 {
             return Err(StateStoreError::CallBudgetExhausted);
         }
-        if spends_hop && existing_txn.remaining_hops == 0 {
+        if consumes_hop && existing_txn.remaining_hops == 0 {
             return Err(StateStoreError::HopBudgetExhausted);
         }
 
@@ -674,7 +730,7 @@ impl FencedTokenDatabase {
                 if let Some(rec) = replica.txns.get_mut(&tx.txn) {
                     rec.taint_watermark = new_watermark;
                     rec.remaining_calls = rec.remaining_calls.saturating_sub(1);
-                    if spends_hop {
+                    if consumes_hop {
                         rec.remaining_hops = rec.remaining_hops.saturating_sub(1);
                     }
                 }
@@ -682,6 +738,7 @@ impl FencedTokenDatabase {
                 replicated_zones = replicated_zones.saturating_add(1);
             }
         }
+        self.advance_clock(now);
 
         Ok(MintCommitReceipt {
             epoch: self.active_lease.epoch,
@@ -694,18 +751,15 @@ impl FencedTokenDatabase {
     /// Reads an already-live delegation tree (`Txn`) record (`DEP-086`, `DEP-166`, `DEP-171`).
     ///
     /// - During `FailoverInProgress`, live trees continue reading from any online zone replica (`DEP-166`).
-    /// - During `PrimaryLost`, live trees expire once `now - lost_at > 60s` or if `now < lost_at`
-    ///   (clock rollback fails closed, `DEP-171`, `CCA-019`).
+    /// - A tree that a replica held at a primary loss reads for 60 s after the
+    ///   loss and not after (`DEP-171`), failover or no failover; a clock earlier
+    ///   than the loss ends it too, and `now` cannot wind the window back open
+    ///   once the database has acted at a later instant (`CCA-019`).
     ///
     /// # Errors
-    /// Returns [`StateStoreError`] if the tree expired after primary loss, no online
-    /// replica exists, or the tree is unknown.
+    /// Returns [`StateStoreError`] if no online replica exists, the tree is unknown,
+    /// or the tree ended after a primary loss.
     pub fn read_live_txn(&self, txn: &Txn, now: UnixMillis) -> Result<TxnRecord, StateStoreError> {
-        if let ClusterDbState::PrimaryLost { lost_at } = self.db_state
-            && (now < lost_at || now.since(lost_at) > PRIMARY_LOSS_TREE_SURVIVAL)
-        {
-            return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
-        }
         let replica = self
             .authoritative_online_replica()
             .ok_or(StateStoreError::ZoneUnavailable)?;
@@ -714,10 +768,7 @@ impl FencedTokenDatabase {
             .get(txn)
             .cloned()
             .ok_or(StateStoreError::UnknownTxn)?;
-        if let Some(ended_before) = self.primary_loss_ended_before
-            && now > ended_before
-            && record.created_at <= ended_before
-        {
+        if self.tree_read_ended(txn, now) {
             return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
         }
         Ok(record)

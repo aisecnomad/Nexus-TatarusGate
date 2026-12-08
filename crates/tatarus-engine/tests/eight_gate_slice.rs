@@ -719,3 +719,52 @@ fn benign_pre_validation_target_cannot_bypass_gate7_freshness_ladder_for_high_im
     };
     assert_eq!(s.engine.budgets().total_used(&key), 0);
 }
+
+#[test]
+fn under_classified_target_refuses_before_restricted_freshness_dispatch_cc_swarm_006() {
+    let schema = schema();
+    let mut s = slice(&schema, br#"{"amount_usd": 50.00}"#);
+    let benign_target = Target {
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+        effect: Effect::ReadOnly,
+    };
+    let mut req = request(
+        s.schema,
+        &s.trace,
+        &s.txn,
+        s.arguments,
+        &s.zone_index,
+        &s.zone_key,
+        false,
+    );
+    req.target = benign_target;
+    let out = s.engine.evaluate_call(&req, &mut NoOpAdvisor, NOW);
+    assert!(matches!(
+        out.decision,
+        EngineDecision::Deny { ref refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == Stage::Validate
+    ));
+    assert_eq!(out.record.outcome, RecordedOutcome::Deny);
+    let key = tatarus_engine::BudgetKey {
+        tenant_id: "tenant-a".to_owned(),
+        subject: Subject::parse("usr_0000000000000001").unwrap(),
+        pod: None,
+    };
+    assert_eq!(s.engine.budgets().total_used(&key), 0);
+
+    // Non-downgraded call still blocks at Gate 7 (`Stage::Dispatch`) under Restricted freshness.
+    let mut s_restricted = slice(&schema, br#"{"amount_usd": 50.00}"#);
+    s_restricted.dispatch_revocation = Some(Ok(RevocationView {
+        listed: false,
+        freshness: Freshness::Restricted,
+        tree_predates_heartbeat: true,
+    }));
+    drive(
+        &mut s_restricted,
+        Expect::Refused {
+            reason: Reason::StaleFreshness,
+            stage: Stage::Dispatch,
+        },
+    );
+}

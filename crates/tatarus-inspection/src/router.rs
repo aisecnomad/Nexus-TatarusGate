@@ -623,11 +623,8 @@ pub fn verify_distinct_model_family(
     agent_family: &str,
     auditor_family: &str,
 ) -> Result<(), RouterError> {
-    let a = canonical_model_families(agent_family);
-    let b = canonical_model_families(auditor_family);
-    if a.is_empty() || b.is_empty() {
-        return Err(RouterError::EmptyModelFamily);
-    }
+    let a = canonical_model_families(agent_family).ok_or(RouterError::EmptyModelFamily)?;
+    let b = canonical_model_families(auditor_family).ok_or(RouterError::EmptyModelFamily)?;
     if !a.is_disjoint(&b) {
         return Err(RouterError::SameModelFamily {
             agent_family: agent_family.to_owned(),
@@ -637,17 +634,17 @@ pub fn verify_distinct_model_family(
     Ok(())
 }
 
-fn canonical_model_families(raw: &str) -> BTreeSet<String> {
+fn canonical_model_families(raw: &str) -> Option<BTreeSet<String>> {
     let norm = normalize_for_screening(raw).text;
     let segments: Vec<&str> = norm
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
-    let mut families = BTreeSet::new();
     if segments.is_empty() {
-        return families;
+        return None;
     }
 
+    let mut families = BTreeSet::new();
     for &seg in &segments {
         if seg == "anthropic" || seg.starts_with("claude") {
             families.insert("anthropic-claude".to_owned());
@@ -707,7 +704,7 @@ fn canonical_model_families(raw: &str) -> BTreeSet<String> {
     }
 
     if !families.is_empty() {
-        return families;
+        return Some(families);
     }
 
     // Generic/custom family identifiers: strip version/size/tier suffixes (`v1`,
@@ -725,10 +722,11 @@ fn canonical_model_families(raw: &str) -> BTreeSet<String> {
             roots.push(seg.to_owned());
         }
     }
-    if !roots.is_empty() {
-        families.insert(roots.join("-"));
+    if roots.is_empty() {
+        None
+    } else {
+        Some(BTreeSet::from([roots.join("-")]))
     }
-    families
 }
 
 fn is_model_version_or_tier_suffix(seg: &str) -> bool {

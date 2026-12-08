@@ -18,10 +18,10 @@
 //! "A replica never stores a statement it cannot attribute." A record is
 //! stored only if all of these hold, checked in this order, cheapest first:
 //!
-//! 1. the caller is an authorised writer, and may write this kind of
-//!    statement, judged from the payload type before any payload is read;
-//! 2. the envelope has exactly one signature and a payload of a size a
-//!    statement can have;
+//! 1. the envelope has exactly one signature, a payload type that names a
+//!    kind of statement, and a payload of a size a statement can have;
+//! 2. the caller is an authorised writer, and may write some statement of
+//!    this kind, judged from the payload type before any payload is read;
 //! 3. the node certificate chain verifies against the pinned trust roots at
 //!    the replica's own clock, and certifies a node audit key for the
 //!    caller's own SPIFFE ID (and pod instance, if the certificate names
@@ -30,12 +30,17 @@
 //!    statement of the kind the payload type names, the statement names the
 //!    caller as its writer where it names one, and a high-impact statement
 //!    is not signed under evaluation custody;
-//! 5. the statement's time is within a minute of the replica's clock;
-//! 6. the replica holds no contradicting statement (record 0010).
+//! 5. the caller may write this statement: a person's decision on an
+//!    unknown outcome is an outcome that only a resolver may write, and a
+//!    resolver writes nothing else ([`crate::access`]);
+//! 6. the statement's time is within a minute of the replica's clock;
+//! 7. the replica holds no contradicting statement (record 0010), and where
+//!    the statement is an intent or an outcome other than a person's
+//!    decision, the replica holds no intent and no such outcome of the
+//!    operation from another instance of the workload.
 //!
 //! The answer is sent after the record is on disk.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,8 +59,8 @@ use tatarus_trust::{TrustRoots, verify_node_chain};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 
+pub use crate::access::WalAccess;
 use crate::record::{RecordError, WalRecord};
-use crate::statement::StatementKind;
 use crate::store::{MAX_PAGE_RECORDS, StoreError, StoreOpenReport, WalStore};
 use crate::wire::{
     AppendAck, AppendRequest, HEALTH_PATH, HealthReport, MAX_REQUEST_BYTES, RECORDS_PATH,
@@ -70,75 +75,6 @@ pub const MAX_STATEMENT_SKEW: Duration = Duration::from_secs(60);
 
 /// How many records a read returns when it does not say.
 const DEFAULT_READ_LIMIT: usize = 100;
-
-/// Who may use a replica, and for what. Deny by default.
-///
-/// A writer is granted the kinds of statement it may write: the Engine's
-/// node writes intents and outcomes, the Token Service's writes mint records
-/// and approval uses, and the Revocation service's writes its acceptances. A
-/// node whose key is stolen then cannot forge the records of another
-/// service.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WalAccess {
-    writers: BTreeMap<SpiffeId, BTreeSet<StatementKind>>,
-    readers: BTreeSet<SpiffeId>,
-}
-
-impl WalAccess {
-    /// Nobody may do anything.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Lets `workload` write statements of `kinds`. Calling it again for
-    /// the same workload adds kinds.
-    #[must_use]
-    pub fn allow_writer(
-        mut self,
-        workload: SpiffeId,
-        kinds: impl IntoIterator<Item = StatementKind>,
-    ) -> Self {
-        self.writers.entry(workload).or_default().extend(kinds);
-        self
-    }
-
-    /// Lets `workload` read records.
-    #[must_use]
-    pub fn allow_reader(mut self, workload: SpiffeId) -> Self {
-        self.readers.insert(workload);
-        self
-    }
-
-    /// Whether `workload` may write a statement of `kind`.
-    #[must_use]
-    pub fn may_write(&self, workload: &SpiffeId, kind: StatementKind) -> bool {
-        self.writers
-            .get(workload)
-            .is_some_and(|kinds| kinds.contains(&kind))
-    }
-
-    /// Whether `workload` may read records.
-    #[must_use]
-    pub fn may_read(&self, workload: &SpiffeId) -> bool {
-        self.readers.contains(workload)
-    }
-
-    /// Whether `workload` may write at least one kind of statement.
-    #[must_use]
-    pub fn is_writer(&self, workload: &SpiffeId) -> bool {
-        self.writers
-            .get(workload)
-            .is_some_and(|kinds| !kinds.is_empty())
-    }
-
-    /// Whether `workload` may ask for the health report: any workload that
-    /// may write or read.
-    #[must_use]
-    pub fn may_see_health(&self, workload: &SpiffeId) -> bool {
-        self.may_read(workload) || self.is_writer(workload)
-    }
-}
 
 /// Everything a replica needs besides its store and its TLS configuration.
 #[derive(Debug, Clone)]
@@ -290,7 +226,7 @@ async fn append(
         Err(error) => return refuse(error.reason(), Stage::Validate),
     };
     let caller = peer.spiffe_id();
-    if !state.config.access.may_write(caller, record.kind()) {
+    if !state.config.access.may_write_kind(caller, record.kind()) {
         tracing::debug!(kind = %record.kind(), "refused a statement of a kind the caller may not write");
         return refuse(Reason::RouteForbidden, Stage::Admit);
     }
@@ -321,7 +257,6 @@ async fn append(
             tracing::debug!(%error, "refused a statement that did not verify");
             let stage = match error {
                 RecordError::EvaluationCustody => Stage::Dispatch,
-                RecordError::UnauthorizedKind => Stage::Admit,
                 RecordError::Statement(_) | RecordError::Malformed => Stage::Validate,
                 RecordError::UnknownPayloadType
                 | RecordError::PayloadTooLarge
@@ -334,10 +269,19 @@ async fn append(
                 | RecordError::BadSignature
                 | RecordError::NodeMismatch
                 | RecordError::OutsideKeyWindow => Stage::Authenticate,
+                RecordError::WriterNotGranted => Stage::Admit,
             };
             return refuse(error.reason(), stage);
         }
     };
+
+    // The kind was judged before the payload was read. What the statement
+    // says is judged now that it has been: a person's decision is an outcome
+    // that only a resolver may write, and a resolver writes nothing else.
+    if !state.config.access.may_write(caller, verified.statement()) {
+        tracing::debug!(kind = %verified.statement().kind(), "refused a statement the caller may not write");
+        return refuse(Reason::RouteForbidden, Stage::Admit);
+    }
 
     if skewed(verified.statement().time(), now) {
         tracing::debug!("refused a statement whose time is far from the replica's clock");
@@ -357,8 +301,12 @@ async fn append(
                     // operator find both statements.
                     tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement that contradicts one already stored");
                 }
+                StoreError::OtherWriter { kind } => {
+                    tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement for an operation that another instance dispatched");
+                }
                 StoreError::Log(_)
                 | StoreError::NoChain
+                | StoreError::ChainOfAnotherWriter
                 | StoreError::TooLarge
                 | StoreError::Encode
                 | StoreError::Damaged { .. } => {

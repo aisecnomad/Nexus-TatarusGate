@@ -296,28 +296,30 @@ fn is_ignorable_in_marker(ch: char) -> bool {
 }
 
 fn fold_marker_char(ch: char) -> char {
-    use unicode_normalization::char::{decompose_compatible, is_combining_mark};
     match ch {
-        '\u{2039}' | '\u{300A}' => return '«',
-        '\u{203A}' | '\u{300B}' => return '»',
-        _ => {}
-    }
-    let mut base: Option<char> = None;
-    decompose_compatible(ch, |decomposed| {
-        if base.is_none()
-            && !is_combining_mark(decomposed)
-            && !crate::normalize::is_invisible_format(decomposed)
-        {
-            base = Some(decomposed);
-        }
-    });
-    let effective = base.unwrap_or(ch);
-    match effective {
         '\u{2039}' | '\u{300A}' => '«',
         '\u{203A}' | '\u{300B}' => '»',
-        other => crate::normalize::fold_confusable(other)
-            .unwrap_or(other)
-            .to_ascii_uppercase(),
+        _ => {
+            let mut single_base: Option<char> = None;
+            let mut base_count = 0usize;
+            unicode_normalization::char::decompose_compatible(ch, |d| {
+                if !unicode_normalization::char::is_combining_mark(d)
+                    && !crate::normalize::is_invisible_format(d)
+                {
+                    if base_count == 0 {
+                        single_base = Some(d);
+                    }
+                    base_count = base_count.saturating_add(1);
+                }
+            });
+            let resolved = match single_base {
+                Some(b) if base_count == 1 => b,
+                _ => ch,
+            };
+            crate::normalize::fold_confusable(resolved)
+                .unwrap_or(resolved)
+                .to_ascii_uppercase()
+        }
     }
 }
 

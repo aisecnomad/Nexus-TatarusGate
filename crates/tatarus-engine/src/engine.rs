@@ -150,7 +150,12 @@ fn validate_arg_zones(arg_zones: &JsonValue, projected_input: &JsonValue) -> boo
     let Some(zone_obj) = arg_zones.as_object() else {
         return false;
     };
-    let input_obj = projected_input.as_object();
+    let Some(in_map) = projected_input.as_object() else {
+        return false;
+    };
+    if !in_map.keys().all(|k| zone_obj.contains_key(k)) {
+        return false;
+    }
     for (k, v) in zone_obj {
         let Some(num) = v.as_u64() else {
             return false;
@@ -158,16 +163,9 @@ fn validate_arg_zones(arg_zones: &JsonValue, projected_input: &JsonValue) -> boo
         if !(1..=3).contains(&num) {
             return false;
         }
-        if let Some(in_map) = input_obj
-            && !in_map.contains_key(k)
-        {
+        if !in_map.contains_key(k) {
             return false;
         }
-    }
-    if let Some(in_map) = input_obj
-        && !in_map.keys().all(|k| zone_obj.contains_key(k))
-    {
-        return false;
     }
     true
 }
@@ -543,28 +541,6 @@ impl DecisionEngine {
             };
         }
 
-        // 0b. Verify that `req.target` does not under-classify Registry-authoritative `req.tool`
-        //     on any axis (`kind`, `classes`, `effect`) and derive the authoritative PEP `Target`
-        //     (`CC-SWARM-006`).
-        let Ok(verified_target) = validate_and_derive_target(&req.tool, &req.target) else {
-            let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
-                .with_trace(req.trace_id.clone());
-            return EvaluationOutput {
-                decision: EngineDecision::Deny {
-                    refusal,
-                    policy_denial: None,
-                },
-                record: EngineDecisionRecord {
-                    tenant_id: req.tenant_id.to_owned(),
-                    action_classes,
-                    effect,
-                    outcome: RecordedOutcome::Deny,
-                    input_digest: None,
-                    policy_eval_micros: 0,
-                },
-            };
-        };
-
         // 1. Gate 4: Strict canonical JSON parsing + schema validation + typed Cedar projection (`RMP-048`).
         let canonical =
             match tatarus_canon::parse(req.raw_arguments_json, &tatarus_canon::Limits::DEFAULT) {
@@ -631,6 +607,25 @@ impl DecisionEngine {
                 },
             };
         }
+
+        let Ok(verified_target) = validate_and_derive_target(&req.tool, &req.target) else {
+            let refusal =
+                Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(req.trace_id.clone());
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: None,
+                    policy_eval_micros: 0,
+                },
+            };
+        };
 
         let decision_input = DecisionInput {
             principal: req.principal.clone(),

@@ -109,12 +109,12 @@ pub struct EnvelopeSignature {
     pub sig: Vec<u8>,
 }
 
-impl std::fmt::Debug for EnvelopeSignature {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for EnvelopeSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvelopeSignature")
             .field("keyid", &self.keyid)
             .field("sig_len", &self.sig.len())
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -370,8 +370,8 @@ pub struct VerifiedEnvelope {
     unknown_keys: usize,
 }
 
-impl std::fmt::Debug for VerifiedEnvelope {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for VerifiedEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VerifiedEnvelope")
             .field("payload_type", &self.payload_type)
             .field("payload_len", &self.payload.len())
@@ -993,6 +993,29 @@ mod tests {
         );
         // Writing it back gives the same text: one spelling.
         assert_eq!(serde_json::to_string(&envelope).unwrap(), ENVELOPE);
+    }
+
+    #[test]
+    fn debug_redacts_payload_and_signature_bytes() {
+        let signer = ed25519();
+        let secret_payload = b"sensitive-intent-marker-xyzzy-12345";
+        let envelope = sign(TYPE, secret_payload, &[&signer]).unwrap();
+        let verified = verify(&envelope, &resolver(&[&signer]), LIMIT).unwrap();
+
+        let env_dbg = format!("{envelope:?}");
+        let ver_dbg = format!("{verified:?}");
+        let b64_payload = b64_encode(secret_payload);
+        let b64_sig = b64_encode(&envelope.signatures[0].sig);
+
+        assert!(env_dbg.contains("payload_len: 35"));
+        assert!(env_dbg.contains("sig_len: 64"));
+        assert!(!env_dbg.contains("xyzzy"));
+        assert!(!env_dbg.contains(&b64_payload));
+        assert!(!env_dbg.contains(&b64_sig));
+
+        assert!(ver_dbg.contains("payload_len: 35"));
+        assert!(!ver_dbg.contains("xyzzy"));
+        assert!(!ver_dbg.contains(&b64_payload));
     }
 
     proptest! {

@@ -3,6 +3,7 @@ name = "tatarus-fuzz"
 version = "0.1.0"
 publish = false
 edition = "2021"
+license = "MIT"
 # The fuzz crate is its own workspace root: it builds on a pinned nightly
 # with sanitizer instrumentation, which the main workspace does not pin, and
 # nothing in it ships in a release.

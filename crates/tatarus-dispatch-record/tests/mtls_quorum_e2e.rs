@@ -325,7 +325,9 @@ async fn real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_o
             rec.verify_with_chain(&chain, &pki.roots, NOW).unwrap()
         })
         .collect();
-    let sorted = VerifiedRecords::from_verified(verified);
+    // The reader holds each record's signer to the grants the replicas apply.
+    let (sorted, refused) = VerifiedRecords::from_verified(verified, &access);
+    assert!(refused.is_empty(), "a writer has no grant: {refused:?}");
     assert_eq!(sorted.intents.len(), 1);
     assert_eq!(sorted.outcomes.len(), 1);
     assert_eq!(sorted.mints.len(), 1);

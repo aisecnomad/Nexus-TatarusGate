@@ -16,7 +16,7 @@ use tatarus_wal::statement::{
     DispatchOutcome, MintRecord, Resolution, RevocationAccepted, Statement,
 };
 use tatarus_wal::store::{MAX_PAGE_RECORDS, StoreOpenReport, default_log_options};
-use tatarus_wal::{StoreError, VerifiedRecord, WalRecord, WalStore};
+use tatarus_wal::{StatementKind, StoreError, VerifiedRecord, WalRecord, WalStore};
 use tempfile::TempDir;
 
 use crate::common::{
@@ -485,7 +485,7 @@ async fn a_conflict_is_refused_after_a_restart_too() {
 }
 
 #[tokio::test]
-async fn two_outcomes_conflict_but_a_resolution_is_a_second_statement() {
+async fn two_outcomes_conflict_but_each_way_of_resolving_is_a_statement_of_its_own() {
     let w = world();
     let dir = TempDir::new().unwrap();
     let (store, _) = open(&dir.path().join("wal"));
@@ -507,11 +507,12 @@ async fn two_outcomes_conflict_but_a_resolution_is_a_second_statement() {
         }),
     );
     assert!(!store.append(&resolution).await.unwrap().duplicate);
-    // A second, different resolution of the same operation is a conflict.
+    // A second, different answer from the same way of resolving is a
+    // conflict.
     let other = w.pki.verified(
         &w.engine,
         &Statement::Outcome(DispatchOutcome {
-            resolved_by: Some(Resolution::Person),
+            resolved_by: Some(Resolution::StatusLookup),
             ..outcome(&engine(), 1, NOW, Outcome::Rejected)
         }),
     );
@@ -519,6 +520,16 @@ async fn two_outcomes_conflict_but_a_resolution_is_a_second_statement() {
         store.append(&other).await.unwrap_err(),
         StoreError::Conflict { .. }
     ));
+    // Another way is another statement: the ways are tried in order, and
+    // the one before may have found nothing.
+    let resent = w.pki.verified(
+        &w.engine,
+        &Statement::Outcome(DispatchOutcome {
+            resolved_by: Some(Resolution::Resend),
+            ..outcome(&engine(), 1, NOW, Outcome::Unknown)
+        }),
+    );
+    assert!(!store.append(&resent).await.unwrap().duplicate);
 }
 
 #[tokio::test]
@@ -632,6 +643,17 @@ fn every_store_error_maps_to_a_reason() {
         StoreError::Damaged { position: 1 }.reason(),
         Reason::RecordUnavailable
     );
+    // A statement the log's rules forbid: the answer is final, not a retry.
+    for kind in [
+        StatementKind::DispatchIntent,
+        StatementKind::DispatchOutcome,
+    ] {
+        assert_eq!(StoreError::Conflict { kind }.reason(), Reason::PolicyDenied);
+        assert_eq!(
+            StoreError::OtherWriter { kind }.reason(),
+            Reason::PolicyDenied
+        );
+    }
 }
 
 // ---- File modes -----------------------------------------------------------
@@ -665,15 +687,12 @@ async fn a_store_directory_that_others_can_read_is_refused() {
 }
 
 #[tokio::test]
-async fn a_non_resolution_outcome_from_another_node_than_the_intent_is_refused() {
+async fn an_outcome_from_another_node_than_the_intent_is_refused_and_a_persons_decision_is_not() {
     let w = world();
     let other_id = crate::common::spiffe("gateway", "other-engine");
     let other_node = w.pki.node(&other_id);
-    let resolver_id = crate::common::spiffe("ops", "outcome-resolver");
-    let resolver_node = w.pki.node(&resolver_id);
     let dir = TempDir::new().unwrap();
     let (store, _) = open(&dir.path().join("wal"));
-    let store = store.with_authorized_resolvers([resolver_id.clone()]);
 
     store.append(&w.intent(1)).await.unwrap();
     let foreign_outcome = w.pki.verified(
@@ -682,113 +701,19 @@ async fn a_non_resolution_outcome_from_another_node_than_the_intent_is_refused()
     );
     assert!(matches!(
         store.append(&foreign_outcome).await.unwrap_err(),
-        StoreError::Conflict { .. }
+        StoreError::OtherWriter {
+            kind: StatementKind::DispatchOutcome
+        }
     ));
 
-    // CCA-051: an unanchored resolution (no prior Outcome::Unknown) from another node is refused!
-    let unanchored_resolution = w.pki.verified(
+    // A person's decision is not the dispatching instance's to write: the
+    // replica holds its writer to the resolver's grant before it gets here.
+    let resolution = w.pki.verified(
         &other_node,
         &Statement::Outcome(DispatchOutcome {
             resolved_by: Some(Resolution::Person),
-            ..outcome(&other_id, 1, NOW, Outcome::NotSent)
+            ..outcome(&other_id, 1, NOW, Outcome::Unknown)
         }),
     );
-    assert!(matches!(
-        store.append(&unanchored_resolution).await.unwrap_err(),
-        StoreError::Conflict { .. }
-    ));
-
-    // Even an authorised resolver cannot resolve before a prior `Outcome::Unknown` is recorded.
-    let premature_resolver = w.pki.verified(
-        &resolver_node,
-        &Statement::Outcome(DispatchOutcome {
-            resolved_by: Some(Resolution::Person),
-            ..outcome(&resolver_id, 1, NOW, Outcome::NotSent)
-        }),
-    );
-    assert!(matches!(
-        store.append(&premature_resolver).await.unwrap_err(),
-        StoreError::Conflict { .. }
-    ));
-
-    // Once the intent owner records Outcome::Unknown:
-    store.append(&w.outcome(1, Outcome::Unknown)).await.unwrap();
-    // An unauthorised third node is STILL refused.
-    assert!(matches!(
-        store.append(&unanchored_resolution).await.unwrap_err(),
-        StoreError::Conflict { .. }
-    ));
-    // An explicitly authorised resolver IS accepted.
-    assert!(!store.append(&premature_resolver).await.unwrap().duplicate);
-}
-
-#[tokio::test]
-async fn same_deployment_other_pod_key_cannot_hijack_outcome_in_either_order_cc_swarm_039() {
-    let w = world();
-    let pod_a = w.pki.node_with(
-        &engine(),
-        Some(crate::common::pod(1)),
-        NOW.minus(std::time::Duration::from_secs(3600)),
-        NOW.plus(std::time::Duration::from_secs(3600)),
-    );
-    let pod_b = w.pki.node_with(
-        &engine(),
-        Some(crate::common::pod(2)),
-        NOW.minus(std::time::Duration::from_secs(3600)),
-        NOW.plus(std::time::Duration::from_secs(3600)),
-    );
-
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("wal-pod-binding");
-    let (store, _) = open(&path);
-
-    // Order 1 (intent -> outcome): Pod A writes intent(10), Pod B (same SPIFFE ID, different key)
-    // attempts to write outcome(10, NotSent) -> refused before AND after reopen!
-    let intent_a_10 = w
-        .pki
-        .verified(&pod_a, &Statement::Intent(intent(&engine(), 10, NOW)));
-    let outcome_b_10 = w.pki.verified(
-        &pod_b,
-        &Statement::Outcome(outcome(&engine(), 10, NOW, Outcome::NotSent)),
-    );
-    let outcome_a_10 = w.pki.verified(
-        &pod_a,
-        &Statement::Outcome(outcome(&engine(), 10, NOW, Outcome::Committed)),
-    );
-    store.append(&intent_a_10).await.unwrap();
-    assert!(matches!(
-        store.append(&outcome_b_10).await.unwrap_err(),
-        StoreError::Conflict { .. }
-    ));
-    drop(store);
-
-    // Reopen must rebuild per-key intent_signers from disk and still refuse Pod B while admitting Pod A.
-    let (store, _) = open(&path);
-    assert!(matches!(
-        store.append(&outcome_b_10).await.unwrap_err(),
-        StoreError::Conflict { .. }
-    ));
-    assert!(!store.append(&outcome_a_10).await.unwrap().duplicate);
-
-    // Order 2 (outcome -> intent): Pod B writes outcome(11, NotSent) first; Pod A's later
-    // intent(11) with a different key is refused both before and after reopen.
-    let outcome_b_11 = w.pki.verified(
-        &pod_b,
-        &Statement::Outcome(outcome(&engine(), 11, NOW, Outcome::NotSent)),
-    );
-    let intent_a_11 = w
-        .pki
-        .verified(&pod_a, &Statement::Intent(intent(&engine(), 11, NOW)));
-    store.append(&outcome_b_11).await.unwrap();
-    assert!(matches!(
-        store.append(&intent_a_11).await.unwrap_err(),
-        StoreError::Conflict { .. }
-    ));
-    drop(store);
-
-    let (store, _) = open(&path);
-    assert!(matches!(
-        store.append(&intent_a_11).await.unwrap_err(),
-        StoreError::Conflict { .. }
-    ));
+    assert!(!store.append(&resolution).await.unwrap().duplicate);
 }

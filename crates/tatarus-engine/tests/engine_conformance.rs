@@ -1178,7 +1178,7 @@ fn target_underclassification_group_advisor_hold_reservation_recovery_and_reorde
     assert!(matches!(
         out_under.decision,
         EngineDecision::Deny { refusal, .. }
-            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Authorize
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
     ));
     assert_eq!(engine.budgets().total_used(&key), 0);
 
@@ -1200,7 +1200,7 @@ fn target_underclassification_group_advisor_hold_reservation_recovery_and_reorde
     assert!(matches!(
         out_agentic.decision,
         EngineDecision::Deny { refusal, .. }
-            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Authorize
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
     ));
     assert_eq!(
         target_for_tool(&req_agentic_downgrade.tool).kind,
@@ -1348,4 +1348,149 @@ fn target_underclassification_group_advisor_hold_reservation_recovery_and_reorde
         1
     );
     assert_eq!(ledger.tracked_identity_count(), 0);
+}
+
+#[test]
+fn engine_validates_target_against_registry_tool_and_requires_complete_arg_zones_cc_swarm_006() {
+    use tatarus_pep::EngineAnswer;
+
+    let schema = refund_schema();
+    let store = build_policy_store(&schema);
+    let mut engine = DecisionEngine::new(store, BudgetLedger::default());
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000099").unwrap();
+    let mut noop = NoOpAdvisor;
+
+    // 1. Spoofed InternalRecord/ReadOnly Target for FinancialTransaction/Additive tool fails closed.
+    let mut req_under_class = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_under_class.target = Target {
+        kind: TargetKind::Tool,
+        classes: single_class(ActionClass::InternalRecord),
+        effect: Effect::ReadOnly,
+    };
+    let out = engine.evaluate_call(&req_under_class, &mut noop, T0);
+    assert!(matches!(
+        out.decision,
+        EngineDecision::Deny { ref refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
+    ));
+    assert_eq!(out.record.outcome, RecordedOutcome::Deny);
+
+    // 2. Downgraded Effect (Additive < Destructive) fails closed.
+    let mut req_under_effect = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Destructive,
+        false,
+    );
+    req_under_effect.target.effect = Effect::Additive;
+    let out_eff = engine.evaluate_call(&req_under_effect, &mut noop, T0);
+    assert!(matches!(
+        out_eff.decision,
+        EngineDecision::Deny { ref refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
+    ));
+
+    // 3. Downgraded TargetKind (Tool < Agent when tool.agentic == true) fails closed.
+    let mut req_under_kind = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_under_kind.tool.agentic = true;
+    req_under_kind.target.kind = TargetKind::Tool;
+    let out_kind = engine.evaluate_call(&req_under_kind, &mut noop, T0);
+    assert!(matches!(
+        out_kind.decision,
+        EngineDecision::Deny { ref refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
+    ));
+
+    // 4. Omitted arg_zones entry for a projected input argument is rejected at Stage::Validate.
+    let mut req_missing_zone = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_missing_zone.arg_zones = json!({});
+    let out_missing_zone = engine.evaluate_call(&req_missing_zone, &mut noop, T0);
+    assert!(matches!(
+        out_missing_zone.decision,
+        EngineDecision::Deny { ref refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
+    ));
+
+    // 5. Stricter superset `req.target` passes and is preserved in `EngineAllowed.target`.
+    let mut req_superset = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_superset.target = Target {
+        kind: TargetKind::Agent,
+        classes: ActionClasses::from_recorded(Some(&[
+            ActionClass::FinancialTransaction,
+            ActionClass::ExternalSink,
+        ])),
+        effect: Effect::Destructive,
+    };
+    let out_ok = engine.evaluate_call(&req_superset, &mut noop, T0);
+    let reply = out_ok.into_pep_reply(tatarus_pep::EchoedTag::from_wire(1));
+    match reply.answer {
+        EngineAnswer::Allow(allowed) => {
+            assert_eq!(allowed.target.kind, TargetKind::Agent);
+            assert!(
+                allowed
+                    .target
+                    .classes
+                    .contains(ActionClass::FinancialTransaction)
+            );
+            assert!(allowed.target.classes.contains(ActionClass::ExternalSink));
+            assert_eq!(allowed.target.effect, Effect::Destructive);
+        }
+        EngineAnswer::Refuse(_) | EngineAnswer::Pause(_) => {
+            panic!("expected Allow for superset target")
+        }
+    }
+
+    // Zero budget consumed by the rejected calls.
+    let id_key = BudgetKey {
+        tenant_id: "tenant-a".to_owned(),
+        subject: Subject::parse("usr_0000000000000001").unwrap(),
+        pod: None,
+    };
+    assert_eq!(engine.budgets().total_used(&id_key), 100);
 }
