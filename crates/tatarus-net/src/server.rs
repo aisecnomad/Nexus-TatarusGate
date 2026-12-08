@@ -127,9 +127,11 @@ pub struct ServerLimits {
     /// Clients that share an address share this cap: a NAT, a load balancer
     /// or a Kubernetes SNAT hides many clients behind one IP. A connection
     /// over the cap is closed as soon as it is accepted, with no TLS alert and
-    /// no log line of its own; each such close is counted in the
+    /// no log line of its own. Each such close is counted in the
     /// `handshake_remote_limit` field of the periodic warning about refused
-    /// connections. Connections that have finished the handshake do not count.
+    /// connections, unless the shared budget is also full, in which case it is
+    /// counted in `handshake_limit`. Connections that have finished the
+    /// handshake do not count.
     pub max_handshakes_per_remote: usize,
     /// How many requests one HTTP/2 connection may have in flight.
     pub max_concurrent_streams: u32,
@@ -485,8 +487,9 @@ impl RemoteKey {
 /// The map has an entry only for an address that holds at least one slot, and
 /// every slot sits beside a handshake permit, so it never has more entries
 /// than [`ServerLimits::handshake_budget`]. That is why `admit_tls` takes the
-/// permit first: the map never records a slot with no permit beside it, not
-/// even for a moment.
+/// permit first, and why `HandshakeSlot` drops the remote's entry before the
+/// permit: the map never records a slot with no permit beside it, not even for
+/// a moment.
 struct HandshakeLimiter {
     max: usize,
     held: Mutex<HashMap<RemoteKey, usize>>,
@@ -549,9 +552,12 @@ impl Drop for RemoteSlot {
 /// The right to be in the TLS handshake: a place in the listener's budget and
 /// in the remote address's share of it. Dropping it, on every way a
 /// handshake can end, gives both back.
+///
+/// Fields drop in declaration order. The remote's share is declared first, so
+/// its entry leaves the map while the permit is still held.
 pub(crate) struct HandshakeSlot {
-    _budget: OwnedSemaphorePermit,
     _remote: RemoteSlot,
+    _budget: OwnedSemaphorePermit,
 }
 
 // ---- The set of connections ----------------------------------------------
