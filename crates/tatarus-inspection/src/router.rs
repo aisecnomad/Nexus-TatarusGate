@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use crate::fast_path::{FindingCategory, InspectionAction};
 use crate::normalize::normalize_for_screening;
+use crate::streaming::DEFAULT_MAX_TOOL_CALL_BYTES;
 
 /// Maximum byte length of the short reason returned by an auditor (`INS-154`).
 pub const MAX_AUDITOR_REASON_BYTES: usize = 256;
@@ -37,6 +38,20 @@ pub const DEFAULT_PENDING_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Default capacity of a [`PendingAuditTicketStore`].
 pub const DEFAULT_MAX_PENDING_TICKETS: usize = 4_096;
+
+/// Default number of live tickets one delegation transaction may hold in a
+/// [`PendingAuditTicketStore`]. The store knows no identity beyond [`Txn`], so
+/// this bounds what a single transaction can take from the shared capacity.
+pub const DEFAULT_MAX_PENDING_TICKETS_PER_TXN: usize = 16;
+
+/// Default total request-byte capacity a [`PendingAuditTicketStore`] may retain
+/// across all tickets (`64 MiB`). Bounds the memory a caller can pin by cycling
+/// through many [`Txn`] values, which the per-transaction quota cannot see.
+pub const DEFAULT_MAX_PENDING_TICKET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum canonical request size a [`PendingAuditTicket`] will hold. Matches
+/// the streaming tool-call bound, so any request the gateway can assemble fits.
+pub const MAX_TICKET_REQUEST_BYTES: usize = DEFAULT_MAX_TOOL_CALL_BYTES;
 
 /// Risk-router mode configured per route (`INS-133`, `INS-134`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -114,6 +129,26 @@ pub enum RouterError {
     TicketStoreFull {
         /// Configured store capacity.
         max_tickets: usize,
+    },
+    /// Request bytes exceed [`MAX_TICKET_REQUEST_BYTES`].
+    #[error("pending audit ticket request is {len} bytes, above the {max} byte limit")]
+    TicketRequestTooLarge {
+        /// Offered request length.
+        len: usize,
+        /// Maximum accepted request length.
+        max: usize,
+    },
+    /// The delegation transaction already holds its quota of live tickets.
+    #[error("delegation transaction already holds {max_per_txn} pending audit tickets")]
+    TicketTxnQuotaExceeded {
+        /// Configured per-transaction ticket quota.
+        max_per_txn: usize,
+    },
+    /// Accepting the ticket would exceed the store's retained-bytes budget.
+    #[error("pending audit ticket store request-byte budget of {max_bytes} bytes exhausted")]
+    TicketBytesBudgetExceeded {
+        /// Configured retained-bytes budget.
+        max_bytes: usize,
     },
 }
 
@@ -950,7 +985,8 @@ impl PendingAuditTicket {
     ///
     /// # Errors
     /// Returns [`RouterError::InvalidTicketTtl`] when `ttl` is zero or causes
-    /// `expires_at <= created_at`.
+    /// `expires_at <= created_at`, and [`RouterError::TicketRequestTooLarge`]
+    /// when `request_bytes` is longer than [`MAX_TICKET_REQUEST_BYTES`].
     pub fn mint(
         ticket_id: TicketId,
         txn: Txn,
@@ -964,6 +1000,12 @@ impl PendingAuditTicket {
         let expires_at = created_at.plus(ttl);
         if expires_at <= created_at {
             return Err(RouterError::InvalidTicketTtl);
+        }
+        if request_bytes.len() > MAX_TICKET_REQUEST_BYTES {
+            return Err(RouterError::TicketRequestTooLarge {
+                len: request_bytes.len(),
+                max: MAX_TICKET_REQUEST_BYTES,
+            });
         }
         let request_digest = sha256(&request_bytes);
         Ok(Self {
@@ -1001,6 +1043,12 @@ impl PendingAuditTicket {
         self.expires_at
     }
 
+    /// Heap capacity currently held for the stored request bytes. Voided and
+    /// redeemed tickets release it, so only live payloads count.
+    pub(crate) fn retained_request_bytes(&self) -> usize {
+        self.request_bytes.capacity()
+    }
+
     /// SHA-256 digest of the stored request bytes.
     #[must_use]
     pub const fn request_digest(&self) -> Sha256Digest {
@@ -1020,13 +1068,13 @@ impl PendingAuditTicket {
         }
         if clock.now() >= self.expires_at {
             self.state = PendingTicketState::Voided;
-            self.request_bytes.clear();
+            self.request_bytes = Vec::new();
             return;
         }
         self.state = match verdict {
             AuditVerdict::Aligned => PendingTicketState::Redeemable,
             AuditVerdict::NotAligned => {
-                self.request_bytes.clear();
+                self.request_bytes = Vec::new();
                 PendingTicketState::Voided
             }
             AuditVerdict::Unsure => PendingTicketState::PromotedToApproval,
@@ -1059,7 +1107,7 @@ impl PendingAuditTicket {
         let now = clock.now();
         if now >= self.expires_at {
             self.state = PendingTicketState::Voided;
-            self.request_bytes.clear();
+            self.request_bytes = Vec::new();
             return Err(RouterError::TicketExpired {
                 expires_at: self.expires_at,
                 now,
@@ -1083,7 +1131,7 @@ impl PendingAuditTicket {
             }
             RetryPolicyCheck::Deny => {
                 self.state = PendingTicketState::Voided;
-                self.request_bytes.clear();
+                self.request_bytes = Vec::new();
                 Ok(TicketRedemption::VoidedOnRetry)
             }
         }
@@ -1091,11 +1139,19 @@ impl PendingAuditTicket {
 }
 
 /// Authoritative single-use registry of [`PendingAuditTicket`]s enforcing
-/// unique ticket IDs, bounded capacity, expiry eviction, and single-redemption
-/// state transitions (`#87-M3`, `TG-AUD-019`).
+/// unique ticket IDs, bounded capacity, a per-transaction quota, a retained-bytes
+/// budget, expiry eviction, and single-redemption state transitions
+/// (`#87-M3`, `TG-AUD-019`).
+///
+/// The delegation [`Txn`] is the only caller identity the store sees, so the
+/// per-transaction quota limits one transaction, and the retained-bytes budget
+/// limits the memory of callers that rotate through many transactions. Keying
+/// quotas by principal needs the caller to pass one in.
 #[derive(Debug)]
 pub struct PendingAuditTicketStore {
     max_tickets: usize,
+    max_tickets_per_txn: usize,
+    max_retained_bytes: usize,
     tickets: BTreeMap<TicketId, PendingAuditTicket>,
 }
 
@@ -1106,13 +1162,39 @@ impl Default for PendingAuditTicketStore {
 }
 
 impl PendingAuditTicketStore {
-    /// Creates an empty ticket store bounded at `max_tickets`.
+    /// Creates an empty ticket store bounded at `max_tickets`, with the default
+    /// per-transaction quota and retained-bytes budget.
     #[must_use]
     pub const fn new(max_tickets: usize) -> Self {
+        Self::with_limits(
+            max_tickets,
+            DEFAULT_MAX_PENDING_TICKETS_PER_TXN,
+            DEFAULT_MAX_PENDING_TICKET_BYTES,
+        )
+    }
+
+    /// Creates an empty ticket store with explicit limits: total tickets,
+    /// live tickets per [`Txn`], and total retained request-byte capacity.
+    #[must_use]
+    pub const fn with_limits(
+        max_tickets: usize,
+        max_tickets_per_txn: usize,
+        max_retained_bytes: usize,
+    ) -> Self {
         Self {
             max_tickets,
+            max_tickets_per_txn,
+            max_retained_bytes,
             tickets: BTreeMap::new(),
         }
+    }
+
+    /// Total request-byte capacity retained by tickets in the store.
+    pub(crate) fn retained_request_bytes(&self) -> usize {
+        self.tickets
+            .values()
+            .map(PendingAuditTicket::retained_request_bytes)
+            .fold(0usize, usize::saturating_add)
     }
 
     /// Number of tickets currently tracked in the store.
@@ -1127,13 +1209,17 @@ impl PendingAuditTicketStore {
         self.tickets.is_empty()
     }
 
-    /// Inserts a newly minted [`PendingAuditTicket`], pruning expired terminal
-    /// entries first when at capacity.
+    /// Inserts a newly minted [`PendingAuditTicket`], pruning expired entries
+    /// first.
     ///
     /// # Errors
     /// Returns [`RouterError::DuplicateTicketId`] if `ticket_id` already exists
-    /// (including already-redeemed tickets still within TTL, preventing replay)
-    /// or [`RouterError::TicketStoreFull`] when capacity is saturated.
+    /// (including already-redeemed tickets still within TTL, preventing replay),
+    /// [`RouterError::TicketStoreFull`] when capacity is saturated,
+    /// [`RouterError::TicketTxnQuotaExceeded`] when the ticket's transaction
+    /// already holds its quota of live tickets, or
+    /// [`RouterError::TicketBytesBudgetExceeded`] when the ticket's request bytes
+    /// would exceed the retained-bytes budget.
     pub fn insert(
         &mut self,
         clock: &dyn Clock,
@@ -1142,14 +1228,31 @@ impl PendingAuditTicketStore {
         if self.tickets.contains_key(ticket.ticket_id()) {
             return Err(RouterError::DuplicateTicketId(ticket.ticket_id().clone()));
         }
+        let now = clock.now();
+        self.tickets.retain(|_, t| now < t.expires_at);
         if self.tickets.len() >= self.max_tickets {
-            let now = clock.now();
-            self.tickets.retain(|_, t| now < t.expires_at);
-            if self.tickets.len() >= self.max_tickets {
-                return Err(RouterError::TicketStoreFull {
-                    max_tickets: self.max_tickets,
-                });
-            }
+            return Err(RouterError::TicketStoreFull {
+                max_tickets: self.max_tickets,
+            });
+        }
+        let txn_tickets = self
+            .tickets
+            .values()
+            .filter(|t| t.txn == ticket.txn)
+            .count();
+        if txn_tickets >= self.max_tickets_per_txn {
+            return Err(RouterError::TicketTxnQuotaExceeded {
+                max_per_txn: self.max_tickets_per_txn,
+            });
+        }
+        if self
+            .retained_request_bytes()
+            .saturating_add(ticket.retained_request_bytes())
+            > self.max_retained_bytes
+        {
+            return Err(RouterError::TicketBytesBudgetExceeded {
+                max_bytes: self.max_retained_bytes,
+            });
         }
         self.tickets.insert(ticket.ticket_id().clone(), ticket);
         Ok(())
@@ -1526,6 +1629,61 @@ mod tests {
             Err(RouterError::TicketExpired { .. })
         ));
         assert_eq!(ticket3.state(), PendingTicketState::Voided);
+    }
+
+    #[test]
+    fn voided_and_redeemed_tickets_release_request_byte_capacity() {
+        let clock = ManualClock::new(UnixMillis(10_000));
+        let txn = txn_id(1);
+        let mint = |n: u8| {
+            PendingAuditTicket::mint(
+                ticket_id(n),
+                txn.clone(),
+                vec![7u8; 4_096],
+                clock.now(),
+                DEFAULT_PENDING_TICKET_TTL,
+            )
+            .unwrap()
+        };
+
+        let mut not_aligned = mint(1);
+        assert!(not_aligned.retained_request_bytes() >= 4_096);
+        not_aligned.record_verdict(&clock, AuditVerdict::NotAligned);
+        assert_eq!(not_aligned.retained_request_bytes(), 0);
+
+        let mut denied = mint(2);
+        denied.record_verdict(&clock, AuditVerdict::Aligned);
+        denied.redeem(&clock, &txn, RetryPolicyCheck::Deny).unwrap();
+        assert_eq!(denied.retained_request_bytes(), 0);
+
+        let mut redeemed = mint(3);
+        redeemed.record_verdict(&clock, AuditVerdict::Aligned);
+        redeemed
+            .redeem(&clock, &txn, RetryPolicyCheck::Allow)
+            .unwrap();
+        assert_eq!(redeemed.retained_request_bytes(), 0);
+
+        let mut expired_verdict = mint(4);
+        let mut expired_redeem = mint(5);
+        expired_redeem.record_verdict(&clock, AuditVerdict::Aligned);
+        clock.advance(DEFAULT_PENDING_TICKET_TTL + Duration::from_secs(1));
+        expired_verdict.record_verdict(&clock, AuditVerdict::Aligned);
+        assert_eq!(expired_verdict.retained_request_bytes(), 0);
+        assert!(
+            expired_redeem
+                .redeem(&clock, &txn, RetryPolicyCheck::Allow)
+                .is_err()
+        );
+        assert_eq!(expired_redeem.retained_request_bytes(), 0);
+
+        // The store's budget accounting follows the release.
+        let mut store = PendingAuditTicketStore::with_limits(8, 8, 8_192);
+        store.insert(&clock, mint(6)).unwrap();
+        assert!(store.retained_request_bytes() >= 4_096);
+        store
+            .record_verdict(&clock, &ticket_id(6), AuditVerdict::NotAligned)
+            .unwrap();
+        assert_eq!(store.retained_request_bytes(), 0);
     }
 
     #[test]
