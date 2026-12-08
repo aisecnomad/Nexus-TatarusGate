@@ -1400,8 +1400,10 @@ fn collect_all_compared_input_attrs(
     Ok(())
 }
 
-/// The operators whose operands `POL-070` and `POL-123` inspect: the binary comparisons and the
-/// `decimal` ordering methods (`a.lessThan(b)` is `{"lessThan": [a, b]}` in the Cedar JSON AST).
+/// The operators whose operands `POL-070` and `POL-123` inspect: the binary comparisons, the
+/// `decimal` ordering methods (`a.lessThan(b)` is `{"lessThan": [a, b]}` in the Cedar JSON AST)
+/// and the set-membership methods (`contains`, `containsAll`, `containsAny`), which compare the
+/// elements of a set with a value or with another set.
 fn is_comparison_op(op: &str) -> bool {
     matches!(
         op,
@@ -1414,6 +1416,9 @@ fn is_comparison_op(op: &str) -> bool {
             | "lessThanOrEqual"
             | "greaterThan"
             | "greaterThanOrEqual"
+            | "contains"
+            | "containsAll"
+            | "containsAny"
     )
 }
 

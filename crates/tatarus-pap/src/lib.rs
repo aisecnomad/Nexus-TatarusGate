@@ -23,9 +23,10 @@
 //!      ISO 4217 check on the `currency` attribute beside the amount, in the same
 //!      `context.input` record (`POL-070`), and pairs financial per-call
 //!      thresholds with Registry velocity limits (`POL-123`). Both look for the
-//!      amount anywhere in a comparison operand, so wrapping it in arithmetic or
-//!      an `if` does not hide it, and refuse an attribute read from a record the
-//!      proof cannot name.
+//!      amount anywhere in the operands of a comparison, a `decimal` ordering
+//!      method or `contains`, `containsAll` or `containsAny`, so wrapping it in
+//!      arithmetic, an `if` or a set does not hide it, and refuse an attribute
+//!      read from a record the proof cannot name.
 //! 3. **Two-signer DSSE bundles & anti-rollback (`POL-131`, `POL-139`, `POL-140`,
 //!    `MODE-153..159`)**: Platform bundles require at least two distinct human
 //!    signers holding [`tatarus_trust::Role::PolicySigner`] over canonical RFC 8785

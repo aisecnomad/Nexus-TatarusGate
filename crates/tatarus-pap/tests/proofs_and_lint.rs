@@ -844,6 +844,26 @@ fn pol070_currency_pairing_sees_the_amount_through_wrapped_operands() {
             "context.input has amount_minor && -context.input.amount_minor < -1000",
         ),
         (
+            "amount in a set literal, contains",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && [context.input.amount_minor, 3].contains(10)",
+        ),
+        (
+            "amount as the contained element",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && [10, 20].contains(context.input.amount_minor)",
+        ),
+        (
+            "amount in a set literal, containsAll",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && [context.input.amount_minor].containsAll([5])",
+        ),
+        (
+            "amount in a set literal, containsAny",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && [context.input.amount_minor].containsAny([5, 6])",
+        ),
+        (
             "minor units behind a conditional",
             MINOR_UNIT_PROPERTIES,
             "context.input has amount_minor && (if true then context.input.amount_minor else 0) > 1000",
@@ -870,6 +890,24 @@ fn pol070_currency_pairing_sees_the_amount_through_wrapped_operands() {
             MINOR_UNIT_PROPERTIES,
             r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
                context.input.amount_minor * 1 > 1000"#,
+        ),
+        (
+            "paired added minor units",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
+               context.input.amount_minor + 0 > 1000"#,
+        ),
+        (
+            "paired subtracted minor units",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
+               1000 < context.input.amount_minor - 0"#,
+        ),
+        (
+            "paired set-membership",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
+               [10, 20].contains(context.input.amount_minor)"#,
         ),
         (
             "paired negated minor units",
@@ -1044,5 +1082,20 @@ fn pol070_an_amount_read_through_a_computed_record_is_uninspectable() {
     assert!(
         matches!(err, ProofError::UninspectablePolicy(_)),
         "expected UninspectablePolicy, got {err:?}"
+    );
+
+    // A record literal that holds `context.input` is a computed record as well.
+    let condition = r#"context.input has currency && context.input.currency == "USD" &&
+        {"a": context.input}.a.amount.lessThan(decimal("100.0000"))"#;
+    let err = prove_finance_rule_requiring(
+        properties,
+        r#"["invoice_id", "amount"]"#,
+        true,
+        &finance_permit("literal", condition),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProofError::UninspectablePolicy(_)),
+        "record literal: expected UninspectablePolicy, got {err:?}"
     );
 }

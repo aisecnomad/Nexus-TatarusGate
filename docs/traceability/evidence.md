@@ -2082,9 +2082,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Comparing unqualified `context.input.amount` without an ISO 4217 `currency` equality check fails with `UnqualifiedAmountWithoutCurrency`; pairing `currency == "EUR"` or using `amount_usd` passes. The amount is found wherever it sits in a comparison operand: inside an `if`, or under addition, subtraction, multiplication or negation of integer minor units, it is refused without its currency and accepted with it. The currency must be the attribute beside the amount: `context.input.fee.currency` does not pair `context.input.amount`, and `context.input.currency` does not pair `context.input.fee.amount`. An amount read through a record computed from `context` fails with `UninspectablePolicy`.
+**Shows.** Comparing unqualified `context.input.amount` without an ISO 4217 `currency` equality check fails with `UnqualifiedAmountWithoutCurrency`; pairing `currency == "EUR"` or using `amount_usd` passes. The amount is found wherever it sits in a comparison operand: inside an `if`, under addition, subtraction, multiplication or negation of integer minor units, or in a set that `contains`, `containsAll` or `containsAny` tests, it is refused without its currency and accepted with it. The currency must be the attribute beside the amount: `context.input.fee.currency` does not pair `context.input.amount`, and `context.input.currency` does not pair `context.input.fee.amount`. An amount read through a record computed from `context` by an `if` or a record literal fails with `UninspectablePolicy`.
 
-**Does not show.** Runtime currency conversion at Gate 4.
+**Does not show.** Runtime currency conversion at Gate 4. An amount that is not an operand of a comparison, a `decimal` ordering method or a set-membership method (for example one passed to a method not listed here) is not inspected.
 
 Tests:
 - `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
@@ -2131,7 +2131,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A policy defining a per-call monetary threshold on a `FinancialTransaction` tool whose Registry `ToolEntry` has `cumulative_limit: None` is rejected with `ThresholdWithoutVelocityLimit`, also when the amount is wrapped in an `if` or in integer arithmetic inside the comparison.
+**Shows.** A policy defining a per-call monetary threshold on a `FinancialTransaction` tool whose Registry `ToolEntry` has `cumulative_limit: None` is rejected with `ThresholdWithoutVelocityLimit`, also when the amount is wrapped in an `if` or in integer arithmetic inside the comparison, or sits in a set that `contains`, `containsAll` or `containsAny` tests.
 
 **Does not show.** PostgreSQL running-total enforcement in the Token Service (`POL-124..125`).
 
