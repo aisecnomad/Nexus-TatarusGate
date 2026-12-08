@@ -1940,3 +1940,63 @@ fn register_route_returns_the_refusal_to_change_an_existing_origins_class() {
         "{outcome:?}"
     );
 }
+
+/// `RMP-055`, `F104-2`: registering a partner origin again cannot change the
+/// partner it signs as. `register_route` returns the refusal, the route keeps
+/// signing as the registered partner, and an exact duplicate is still accepted.
+#[test]
+fn register_route_returns_the_refusal_to_change_an_existing_partner_routes_partner_id() {
+    use tatarus_egress::RouteRegistrationError;
+
+    let origin = PinnedOrigin::parse("https://p.partner.example").unwrap();
+    let policy = |partner_id: &str| EgressRoutePolicy {
+        origin: origin.clone(),
+        class: DestinationClass::ExternalPartner,
+        kind: EgressTrafficKind::ToolCall,
+        partner_id: Some(partner_id.to_owned()),
+    };
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/partner-caller");
+    let tree = txn("del-00000000-0000-4000-8000-000000000017");
+    let ips = public_ip();
+    let signs_as = |gw: &mut EgressGateway| {
+        let nonce = fresh_nonce();
+        let mut req = request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips);
+        req.partner_nonce = Some(&nonce);
+        let outcome = gw.prepare_outbound(&req, Some(&signer), T0);
+        let EgressOutcome::Allow(approved) = outcome else {
+            panic!("expected Allow: {outcome:?}");
+        };
+        approved
+            .partner_signature
+            .as_ref()
+            .unwrap()
+            .partner_id
+            .clone()
+    };
+
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    assert_eq!(gw.register_route(policy("partner-a")), Ok(()));
+
+    // 1. An exact duplicate registration is accepted.
+    assert_eq!(gw.register_route(policy("partner-a")), Ok(()));
+    assert_eq!(gw.try_register_route(policy("partner-a")), Ok(()));
+
+    // 2. Another partner_id with the same class and kind is refused by both
+    //    entry points, and the route keeps signing as the registered partner.
+    let refused = Err(RouteRegistrationError::PartnerIdChange {
+        existing: "partner-a".to_owned(),
+        attempted: "partner-evil".to_owned(),
+    });
+    assert_eq!(gw.register_route(policy("partner-evil")), refused);
+    assert_eq!(gw.try_register_route(policy("partner-evil")), refused);
+    assert_eq!(signs_as(&mut gw), "partner-a");
+
+    // 3. Removing the route first is how an origin changes partner.
+    assert_eq!(
+        gw.remove_route(&origin).and_then(|p| p.partner_id),
+        Some("partner-a".to_owned())
+    );
+    assert_eq!(gw.register_route(policy("partner-b")), Ok(()));
+    assert_eq!(signs_as(&mut gw), "partner-b");
+}

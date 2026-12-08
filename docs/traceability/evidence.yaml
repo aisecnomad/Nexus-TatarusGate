@@ -4844,9 +4844,15 @@ evidence:
   covers: partial
   tests:
   - tatarus-egress::egress_security::partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper_rejection
+  - tatarus-egress::egress_security::register_route_returns_the_refusal_to_change_an_existing_partner_routes_partner_id
   - tatarus-egress::property_invariants::any_body_mutation_breaks_partner_message_verification
-  shows: Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification
-    rejects missing, tampered, expired, untrusted-key, and replayed signatures.
+  shows: 'Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification
+    rejects missing, tampered, expired, untrusted-key, and replayed signatures. Registering a partner origin
+    again with another `partner_id` is refused with `PartnerIdChange` and the route keeps signing as the
+    registered partner; an exact duplicate is accepted, and only `remove_route` lets the origin sign as
+    another partner.
+
+    '
   not_shown: Live multi-cluster HTTP transport between two partner deployments.
 - requirement: RMP-056
   covers: partial

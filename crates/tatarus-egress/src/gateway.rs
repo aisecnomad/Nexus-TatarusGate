@@ -536,6 +536,17 @@ pub enum RouteRegistrationError {
         /// Attempted replacement destination class.
         attempted: DestinationClass,
     },
+    /// Overwriting an existing `ExternalPartner` route attempted to change the
+    /// partner ID its outbound requests are signed as (`RMP-055`).
+    #[error(
+        "refusing partner_id change from {existing:?} to {attempted:?} without explicit remove_route"
+    )]
+    PartnerIdChange {
+        /// Currently registered partner ID.
+        existing: String,
+        /// Attempted replacement partner ID.
+        attempted: String,
+    },
 }
 
 /// Stateful egress enforcement point (`egress` component).
@@ -588,12 +599,15 @@ impl EgressGateway {
 
     /// Validates and registers an explicitly allowlisted destination route,
     /// refusing missing `partner_id` on `ExternalPartner` routes and refusing
-    /// destination security-class changes/downgrades (`REL-074`, `F104-2`) and
-    /// changes of the registered route kind (`DEL-080`).
+    /// destination security-class changes/downgrades (`REL-074`, `F104-2`),
+    /// changes of the registered route kind (`DEL-080`) and changes of the
+    /// partner ID a partner route signs as (`RMP-055`). Registering exactly the
+    /// policy already registered is accepted and changes nothing.
     ///
     /// # Errors
     /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID,
-    /// class-immutability or kind-immutability invariants.
+    /// class-immutability, kind-immutability or partner-ID-immutability
+    /// invariants.
     pub fn try_register_route(
         &mut self,
         policy: EgressRoutePolicy,
@@ -627,6 +641,14 @@ impl EgressGateway {
                     attempted: policy.kind,
                 });
             }
+            // Same class, so both carry a partner ID (`ExternalPartner`) or
+            // neither does; any difference is a change of signing identity.
+            if existing.partner_id != policy.partner_id {
+                return Err(RouteRegistrationError::PartnerIdChange {
+                    existing: existing.partner_id.clone().unwrap_or_default(),
+                    attempted: policy.partner_id.clone().unwrap_or_default(),
+                });
+            }
         }
         self.routes.insert(policy.origin.clone(), policy);
         Ok(())
@@ -640,16 +662,19 @@ impl EgressGateway {
 
     /// Registers an explicitly allowlisted destination route (`REL-074`),
     /// refusing malformed partner policies and any change of an existing
-    /// origin's destination class or route kind (`F104-2`, `DEL-080`).
+    /// origin's destination class, route kind or partner ID (`F104-2`,
+    /// `DEL-080`, `RMP-055`).
     ///
     /// Runs the same checks as [`try_register_route`](Self::try_register_route)
     /// and returns its refusal to the caller. A refused policy leaves the
     /// registered route unchanged. To re-classify an origin, even to a stricter
-    /// class, remove it first with [`remove_route`](Self::remove_route).
+    /// class, or to sign for it as another partner, remove it first with
+    /// [`remove_route`](Self::remove_route).
     ///
     /// # Errors
     /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID,
-    /// class-immutability or kind-immutability invariants.
+    /// class-immutability, kind-immutability or partner-ID-immutability
+    /// invariants.
     pub fn register_route(
         &mut self,
         policy: EgressRoutePolicy,

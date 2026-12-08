@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 493 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 494 named tests.
 
 ## By section
 
@@ -4226,12 +4226,13 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification rejects missing, tampered, expired, untrusted-key, and replayed signatures.
+**Shows.** Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification rejects missing, tampered, expired, untrusted-key, and replayed signatures. Registering a partner origin again with another `partner_id` is refused with `PartnerIdChange` and the route keeps signing as the registered partner; an exact duplicate is accepted, and only `remove_route` lets the origin sign as another partner.
 
 **Does not show.** Live multi-cluster HTTP transport between two partner deployments.
 
 Tests:
 - `tatarus-egress::egress_security::partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper_rejection`
+- `tatarus-egress::egress_security::register_route_returns_the_refusal_to_change_an_existing_partner_routes_partner_id`
 - `tatarus-egress::property_invariants::any_body_mutation_breaks_partner_message_verification`
 
 ### RMP-056: Phase 2 delivers the differential replay across data planes
