@@ -2321,7 +2321,9 @@ evidence:
     fenced database failover still require a deployed run. The native drill does not stop both standbys
     until the server's statement timeout expires. The cancelled synchronous-replication wait, which
     PostgreSQL ends with a warning and a successful COMMIT, is exercised only against a scripted in-process
-    backend in the tatarus-postgres-replay unit tests, whose wire frames are hand-built.
+    backend in the tatarus-postgres-replay unit tests, whose wire frames are hand-built. The refusal of a
+    COMMIT result that arrives after the client deadline is tested through the function that ends
+    `consume`, not through `consume` itself.
 - requirement: DEL-102
   covers: partial
   tests:

@@ -245,6 +245,29 @@ fn must_refuse(
     after < before || after >= expires_at || elapsed >= POSTGRES
 }
 
+/// Ends one admission. A refused result drops `session`, which retires the
+/// connection; only an accepted or already-used result returns it to `slot`.
+/// `times` is the database clock before and after the transaction and the
+/// proof's expiry; `elapsed` is the monotonic time since admission began.
+fn conclude(
+    slot: &mut Option<Session>,
+    session: Session,
+    accepted: bool,
+    times: (UnixMillis, UnixMillis, UnixMillis),
+    elapsed: Duration,
+) -> Result<(), ReplayError> {
+    let (before, after, expires_at) = times;
+    if must_refuse(before, after, expires_at, elapsed) {
+        return Err(ReplayError::Unavailable);
+    }
+    *slot = Some(session);
+    if accepted {
+        Ok(())
+    } else {
+        Err(ReplayError::AlreadyUsed)
+    }
+}
+
 impl AsyncReplayStore for PostgresReplay {
     async fn consume(
         &self,
@@ -269,15 +292,13 @@ impl AsyncReplayStore for PostgresReplay {
             let after = self.valid_session()?;
             // The timeout below polls this future before its timer, so a
             // COMMIT result that was queued while the task stalled would win.
-            if must_refuse(before, after, expires_at, started.elapsed()) {
-                return Err(ReplayError::Unavailable);
-            }
-            *slot = Some(session);
-            if accepted {
-                Ok(())
-            } else {
-                Err(ReplayError::AlreadyUsed)
-            }
+            conclude(
+                &mut slot,
+                session,
+                accepted,
+                (before, after, expires_at),
+                started.elapsed(),
+            )
         };
         timeout(POSTGRES, admission)
             .await
@@ -358,7 +379,7 @@ mod tests {
         }
     }
 
-    async fn admit(notice: bool) -> Result<bool, ReplayError> {
+    async fn scripted_session(notice: bool) -> (Session, Statement) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { backend(listener.accept().await.unwrap().0, notice).await });
@@ -368,13 +389,60 @@ mod tests {
             .user("writer")
             .dbname("proof")
             .ssl_mode(SslMode::Disable);
-        let mut session = Session::open(&config, stream).await.unwrap();
+        let session = Session::open(&config, stream).await.unwrap();
         let statement = session.client.prepare(CONSUME).await.unwrap();
+        (session, statement)
+    }
+
+    async fn admit(notice: bool) -> Result<bool, ReplayError> {
+        let (mut session, statement) = scripted_session(notice).await;
         let actor = SpiffeId::parse("spiffe://replay.test/ns/finance/sa/agent").unwrap();
         let nonce = Jti::parse("04269bf0-f985-4ee3-9c77-1c031bcde669").unwrap();
         session
             .admit(&statement, &actor, &nonce, UnixMillis::from_secs(60))
             .await
+    }
+
+    /// The decision `consume` ends with: a COMMIT result that only arrives once
+    /// the client deadline has passed is refused and the session retired, and
+    /// an accepted one returns the session to the slot.
+    #[tokio::test]
+    async fn conclude_retires_the_session_when_the_deadline_has_passed() {
+        let times = (
+            UnixMillis::from_secs(10),
+            UnixMillis::from_secs(10),
+            UnixMillis::from_secs(60),
+        );
+        let fast = POSTGRES.saturating_sub(Duration::from_millis(1));
+
+        let (session, _) = scripted_session(false).await;
+        let mut slot = None;
+        assert_eq!(
+            conclude(&mut slot, session, true, times, POSTGRES),
+            Err(ReplayError::Unavailable)
+        );
+        assert!(slot.is_none(), "a late COMMIT must retire the session");
+
+        let (session, _) = scripted_session(false).await;
+        assert_eq!(conclude(&mut slot, session, true, times, fast), Ok(()));
+        assert!(slot.is_some());
+
+        let (session, _) = scripted_session(false).await;
+        let mut slot = None;
+        assert_eq!(
+            conclude(&mut slot, session, false, times, fast),
+            Err(ReplayError::AlreadyUsed)
+        );
+        assert!(slot.is_some(), "a replay verdict keeps the session");
+
+        let (session, _) = scripted_session(false).await;
+        let mut slot = None;
+        let rolled_back = (times.1, times.0.minus(Duration::from_secs(1)), times.2);
+        assert_eq!(
+            conclude(&mut slot, session, true, rolled_back, fast),
+            Err(ReplayError::Unavailable)
+        );
+        assert!(slot.is_none());
     }
 
     #[test]
