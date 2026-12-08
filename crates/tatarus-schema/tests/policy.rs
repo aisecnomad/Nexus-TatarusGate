@@ -627,3 +627,48 @@ fn the_record_is_always_an_object_even_when_empty() {
     let schema = compiled(json!(true));
     assert_eq!(projected(&schema, json!({"x": 1})), json!({}));
 }
+
+#[test]
+fn composed_properties_under_applicators_and_sibling_ref_are_listed_as_opaque() {
+    // CCA-031: properties hidden under allOf, anyOf, oneOf, or sibling $ref must
+    // appear in opaque_properties() so policy review never assumes zero hidden args.
+    let all_of_schema = compiled(json!({
+        "allOf": [
+            {"type": "object", "properties": {"amount": {"type": "number"}}},
+            {"type": "object", "properties": {"currency": {"type": "string"}}}
+        ]
+    }));
+    let all_of_opaque: Vec<&str> = all_of_schema
+        .opaque_properties()
+        .iter()
+        .map(|p| p.pointer.as_str())
+        .collect();
+    assert!(all_of_opaque.contains(&"/amount"), "{all_of_opaque:?}");
+    assert!(all_of_opaque.contains(&"/currency"), "{all_of_opaque:?}");
+
+    let one_of_schema = compiled(json!({
+        "oneOf": [
+            {"type": "object", "properties": {"card": {"type": "string"}}},
+            {"type": "object", "properties": {"iban": {"type": "string"}}}
+        ]
+    }));
+    let one_of_opaque: Vec<&str> = one_of_schema
+        .opaque_properties()
+        .iter()
+        .map(|p| p.pointer.as_str())
+        .collect();
+    assert!(one_of_opaque.contains(&"/card"), "{one_of_opaque:?}");
+    assert!(one_of_opaque.contains(&"/iban"), "{one_of_opaque:?}");
+
+    let sibling_ref_schema = compiled(json!({
+        "$defs": {"base": {"type": "object", "properties": {"hidden_arg": {"type": "integer"}}}},
+        "$ref": "#/$defs/base",
+        "properties": {"visible_arg": {"type": "string"}}
+    }));
+    let sibling_opaque: Vec<&str> = sibling_ref_schema
+        .opaque_properties()
+        .iter()
+        .map(|p| p.pointer.as_str())
+        .collect();
+    assert_eq!(sibling_opaque, vec!["/hidden_arg"]);
+}

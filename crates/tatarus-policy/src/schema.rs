@@ -15,8 +15,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use cedar_policy::{
-    EntityId, EntityTypeName, EntityUid, PolicySet, Schema, ValidationMode, Validator,
+    EntityId, EntityTypeName, EntityUid, PolicySet, Schema, SchemaFragment, ValidationMode,
+    Validator,
 };
+use serde_json::Value as JsonValue;
 use tatarus_core::limits::MIB;
 
 use crate::text::sanitize;
@@ -214,11 +216,22 @@ impl PolicySchema {
                 max: MAX_SCHEMA_BYTES,
             });
         }
-        let (schema, warnings) = Schema::from_cedarschema_str(text)
+        prescan_schema_text(text)?;
+
+        let (fragment, warnings) = SchemaFragment::from_cedarschema_str(text)
             .map_err(|e| SchemaError::Parse(sanitize(&e.to_string())))?;
         if let Some(warning) = warnings.into_iter().next() {
             return Err(SchemaError::Warning(sanitize(&warning.to_string())));
         }
+
+        let json = fragment
+            .clone()
+            .to_json_value()
+            .map_err(|e| SchemaError::Parse(sanitize(&e.to_string())))?;
+        validate_schema_surface(&json)?;
+
+        let schema = Schema::from_schema_fragments([fragment])
+            .map_err(|e| SchemaError::Parse(sanitize(&e.to_string())))?;
 
         let action_type = EntityTypeName::from_str(ACTION_TYPE)
             .map_err(|_| SchemaError::Internal("action type name"))?;
@@ -302,6 +315,419 @@ impl fmt::Debug for PolicySchema {
         f.debug_struct("PolicySchema")
             .field("bytes", &self.inner.text.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// Maximum delimiter nesting depth (`{}`, `()`, `[]`, `<>`) permitted in a
+/// Cedar schema before invoking the Cedar parser, preventing stack exhaustion
+/// on deeply nested `Set<Set<...>>` or record types (`CC-SWARM-018`).
+pub const MAX_SCHEMA_NESTING: usize = 32;
+
+const BASE_AGENT_ATTRS: [&str; 5] = [
+    "autonomy_level",
+    "entry",
+    "namespace",
+    "trust_domain",
+    "trust_tier",
+];
+
+const BASE_TOOL_ATTRS: [&str; 8] = [
+    "agentic",
+    "backend",
+    "classes",
+    "effect",
+    "high_impact",
+    "name",
+    "namespace",
+    "server_trust_tier",
+];
+
+const BASE_TREE_ATTRS: [&str; 2] = ["sensitive_data", "untrusted_content"];
+
+const BASE_CONTEXT_ATTRS: [&str; 13] = [
+    "approved_rules",
+    "arg_zones",
+    "boundary",
+    "high_assurance",
+    "hops_left",
+    "input",
+    "key_custody",
+    "mode",
+    "record_in_task_scope",
+    "scope",
+    "sub",
+    "sub_is_user",
+    "tree",
+];
+
+/// Pre-scans raw Cedar schema text before calling the Cedar parser (`CC-SWARM-018`):
+/// - rejects characters outside printable ASCII (`0x20..=0x7E`), `\t`, `\n`, `\r`;
+/// - enforces `MAX_SCHEMA_NESTING` across `{}` / `()` / `[]` / `<>` outside
+///   quoted string literals and `//` line comments so deeply nested `Set<Set<...>>`
+///   cannot trigger a stack-overflow abort inside `cedar-policy`.
+fn prescan_schema_text(text: &str) -> Result<(), SchemaError> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_line_comment = false;
+
+    while let Some(&b) = bytes.get(i) {
+        if !matches!(b, 0x20..=0x7E | b'\t' | b'\n' | b'\r') {
+            return Err(SchemaError::Parse(
+                "schema text must contain printable ASCII, tab, or newline characters only"
+                    .to_owned(),
+            ));
+        }
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
+            in_line_comment = true;
+            i = i.saturating_add(2);
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'(' | b'[' | b'<' => {
+                depth = depth.saturating_add(1);
+                if depth > MAX_SCHEMA_NESTING {
+                    return Err(SchemaError::Parse(format!(
+                        "schema nesting depth exceeds maximum of {MAX_SCHEMA_NESTING}"
+                    )));
+                }
+            }
+            b'}' | b')' | b']' | b'>' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Validates that the parsed Cedar schema JSON strictly conforms to
+/// [`BASE_SCHEMA`]'s entity/action/context surface (`CC-SWARM-040`):
+/// - only the `Tatarus` namespace is declared;
+/// - `entityTypes` is strictly `{"Agent", "Tool"}` with no `memberOfTypes`,
+///   `enum`, or `tags`, and only the fixed `BASE_SCHEMA` attributes;
+/// - `actions` is strictly `{"tools/call", "tools/list"}` applying only to
+///   `principalTypes: ["Agent"]`, `resourceTypes: ["Tool"]`, with no `memberOf`
+///   and only the fixed `BASE_SCHEMA` context attributes;
+/// - every type inside `input`, `arg_zones`, and `commonTypes` uses only
+///   `String`, `Long`, `Boolean`, `Extension("decimal")`, `Set`, `Record`
+///   (with `additionalAttributes != true`), or `commonTypes` aliases (never
+///   entity references or other extension types).
+fn validate_schema_surface(json: &JsonValue) -> Result<(), SchemaError> {
+    let Some(root_map) = json.as_object() else {
+        return Err(SchemaError::DoesNotCoverBase(
+            "schema root is not a JSON object".to_owned(),
+        ));
+    };
+    if root_map.len() != 1 || !root_map.contains_key(CEDAR_NAMESPACE) {
+        return Err(SchemaError::DoesNotCoverBase(
+            "schema must declare only the Tatarus namespace".to_owned(),
+        ));
+    }
+    let Some(ns) = root_map.get(CEDAR_NAMESPACE).and_then(JsonValue::as_object) else {
+        return Err(SchemaError::DoesNotCoverBase(
+            "Tatarus namespace declaration is malformed".to_owned(),
+        ));
+    };
+
+    let empty_map = serde_json::Map::new();
+    let common_types = ns
+        .get("commonTypes")
+        .and_then(JsonValue::as_object)
+        .unwrap_or(&empty_map);
+    let Some(entity_types) = ns.get("entityTypes").and_then(JsonValue::as_object) else {
+        return Err(SchemaError::DoesNotCoverBase(
+            "schema must declare Agent and Tool entityTypes".to_owned(),
+        ));
+    };
+    let entity_keys: BTreeSet<&str> = entity_types.keys().map(String::as_str).collect();
+    let expected_entities: BTreeSet<&str> = ["Agent", "Tool"].into_iter().collect();
+    if entity_keys != expected_entities {
+        return Err(SchemaError::DoesNotCoverBase(
+            "schema must declare only the Agent and Tool entity types".to_owned(),
+        ));
+    }
+
+    for (entity_name, expected_attrs) in [
+        ("Agent", &BASE_AGENT_ATTRS[..]),
+        ("Tool", &BASE_TOOL_ATTRS[..]),
+    ] {
+        let Some(entity_def) = entity_types.get(entity_name).and_then(JsonValue::as_object) else {
+            return Err(SchemaError::DoesNotCoverBase(format!(
+                "entity {entity_name} declaration is malformed"
+            )));
+        };
+        if entity_def
+            .get("memberOfTypes")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            return Err(SchemaError::DoesNotCoverBase(format!(
+                "entity {entity_name} must not declare memberOfTypes"
+            )));
+        }
+        if entity_def.contains_key("tags") {
+            return Err(SchemaError::DoesNotCoverBase(format!(
+                "entity {entity_name} must not declare tags"
+            )));
+        }
+        if entity_def.contains_key("enum") {
+            return Err(SchemaError::DoesNotCoverBase(format!(
+                "entity {entity_name} must not be an enum entity"
+            )));
+        }
+        let shape = entity_def.get("shape").ok_or_else(|| {
+            SchemaError::DoesNotCoverBase(format!("entity {entity_name} is missing a shape"))
+        })?;
+        validate_exact_record_keys(shape, common_types, expected_attrs, entity_name)?;
+    }
+
+    let Some(actions) = ns.get("actions").and_then(JsonValue::as_object) else {
+        return Err(SchemaError::Actions);
+    };
+    let action_keys: BTreeSet<&str> = actions.keys().map(String::as_str).collect();
+    let expected_actions: BTreeSet<&str> =
+        [ACTION_TOOLS_CALL, ACTION_TOOLS_LIST].into_iter().collect();
+    if action_keys != expected_actions {
+        return Err(SchemaError::Actions);
+    }
+
+    for action_name in [ACTION_TOOLS_CALL, ACTION_TOOLS_LIST] {
+        let Some(act_def) = actions.get(action_name).and_then(JsonValue::as_object) else {
+            return Err(SchemaError::Actions);
+        };
+        if act_def
+            .get("memberOf")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            return Err(SchemaError::DoesNotCoverBase(format!(
+                "action {action_name} must not declare memberOf groups"
+            )));
+        }
+        let Some(applies) = act_def.get("appliesTo").and_then(JsonValue::as_object) else {
+            return Err(SchemaError::DoesNotCoverBase(format!(
+                "action {action_name} is missing appliesTo"
+            )));
+        };
+        let principals: Option<Vec<&str>> = applies
+            .get("principalTypes")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(JsonValue::as_str).collect());
+        let resources: Option<Vec<&str>> = applies
+            .get("resourceTypes")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(JsonValue::as_str).collect());
+        if principals.as_deref() != Some(&["Agent"]) || resources.as_deref() != Some(&["Tool"]) {
+            return Err(SchemaError::DoesNotCoverBase(format!(
+                "action {action_name} must apply exclusively to Agent -> Tool"
+            )));
+        }
+        let context = applies.get("context").ok_or_else(|| {
+            SchemaError::DoesNotCoverBase(format!("action {action_name} is missing context"))
+        })?;
+        let ctx_attrs =
+            validate_exact_record_keys(context, common_types, &BASE_CONTEXT_ATTRS, "context")?;
+        if let Some(tree_ty) = ctx_attrs.get("tree") {
+            validate_exact_record_keys(tree_ty, common_types, &BASE_TREE_ATTRS, "context.tree")?;
+        }
+        if let Some(input_ty) = ctx_attrs.get("input") {
+            validate_safe_value_type(input_ty, common_types, 0)?;
+        }
+        if let Some(arg_zones_ty) = ctx_attrs.get("arg_zones") {
+            validate_safe_value_type(arg_zones_ty, common_types, 0)?;
+        }
+    }
+
+    for (name, ty) in common_types {
+        validate_safe_value_type(ty, common_types, 0).map_err(|_| {
+            SchemaError::DoesNotCoverBase(format!(
+                "commonType `{}` uses a disallowed entity or extension type",
+                sanitize(name)
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+fn resolve_type_ref<'a>(
+    mut ty: &'a JsonValue,
+    common_types: &'a serde_json::Map<String, JsonValue>,
+) -> Result<&'a serde_json::Map<String, JsonValue>, SchemaError> {
+    for _ in 0..=MAX_SCHEMA_NESTING {
+        let Some(obj) = ty.as_object() else {
+            return Err(SchemaError::DoesNotCoverBase(
+                "type definition is not a JSON object".to_owned(),
+            ));
+        };
+        if let Some(kind) = obj.get("type").and_then(JsonValue::as_str) {
+            if kind == "EntityOrCommon"
+                && let Some(name) = obj.get("name").and_then(JsonValue::as_str)
+                && let Some(target) = common_types.get(name)
+            {
+                ty = target;
+                continue;
+            }
+            if let Some(target) = common_types.get(kind) {
+                ty = target;
+                continue;
+            }
+        }
+        return Ok(obj);
+    }
+    Err(SchemaError::Parse(
+        "commonType reference cycle or excessive depth".to_owned(),
+    ))
+}
+
+fn validate_exact_record_keys<'a>(
+    ty: &'a JsonValue,
+    common_types: &'a serde_json::Map<String, JsonValue>,
+    expected_sorted: &[&str],
+    label: &str,
+) -> Result<&'a serde_json::Map<String, JsonValue>, SchemaError> {
+    let obj = resolve_type_ref(ty, common_types)?;
+    if obj.get("type").and_then(JsonValue::as_str) != Some("Record") {
+        return Err(SchemaError::DoesNotCoverBase(format!(
+            "{label} must be a Record"
+        )));
+    }
+    if obj.get("additionalAttributes").and_then(JsonValue::as_bool) == Some(true) {
+        return Err(SchemaError::DoesNotCoverBase(format!(
+            "{label} must not permit additionalAttributes"
+        )));
+    }
+    let Some(attrs) = obj.get("attributes").and_then(JsonValue::as_object) else {
+        return Err(SchemaError::DoesNotCoverBase(format!(
+            "{label} is missing attributes"
+        )));
+    };
+    let actual: BTreeSet<&str> = attrs.keys().map(String::as_str).collect();
+    let expected: BTreeSet<&str> = expected_sorted.iter().copied().collect();
+    if actual != expected {
+        return Err(SchemaError::DoesNotCoverBase(format!(
+            "{label} attributes do not match BASE_SCHEMA"
+        )));
+    }
+    Ok(attrs)
+}
+
+fn validate_safe_value_type(
+    ty: &JsonValue,
+    common_types: &serde_json::Map<String, JsonValue>,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    if depth > MAX_SCHEMA_NESTING {
+        return Err(SchemaError::Parse(format!(
+            "schema type nesting depth exceeds maximum of {MAX_SCHEMA_NESTING}"
+        )));
+    }
+    let Some(obj) = ty.as_object() else {
+        return Err(SchemaError::DoesNotCoverBase(
+            "schema type entry is malformed".to_owned(),
+        ));
+    };
+    let Some(kind) = obj.get("type").and_then(JsonValue::as_str) else {
+        return Err(SchemaError::DoesNotCoverBase(
+            "schema type entry is missing `type`".to_owned(),
+        ));
+    };
+    match kind {
+        "String" | "Long" | "Boolean" | "decimal" => Ok(()),
+        "Extension" => {
+            if obj.get("name").and_then(JsonValue::as_str) == Some("decimal") {
+                Ok(())
+            } else {
+                Err(SchemaError::DoesNotCoverBase(
+                    "only the `decimal` extension type is permitted in policy schemas".to_owned(),
+                ))
+            }
+        }
+        "Set" => {
+            let elem = obj.get("element").ok_or_else(|| {
+                SchemaError::DoesNotCoverBase("Set type is missing `element`".to_owned())
+            })?;
+            validate_safe_value_type(elem, common_types, depth.saturating_add(1))
+        }
+        "Record" => {
+            if obj.get("additionalAttributes").and_then(JsonValue::as_bool) == Some(true) {
+                return Err(SchemaError::DoesNotCoverBase(
+                    "Record types must not enable additionalAttributes".to_owned(),
+                ));
+            }
+            if let Some(attrs) = obj.get("attributes").and_then(JsonValue::as_object) {
+                for attr_ty in attrs.values() {
+                    validate_safe_value_type(attr_ty, common_types, depth.saturating_add(1))?;
+                }
+            }
+            Ok(())
+        }
+        "EntityOrCommon" => {
+            let Some(name) = obj.get("name").and_then(JsonValue::as_str) else {
+                return Err(SchemaError::DoesNotCoverBase(
+                    "EntityOrCommon reference is missing `name`".to_owned(),
+                ));
+            };
+            if matches!(
+                name,
+                "String"
+                    | "Long"
+                    | "Bool"
+                    | "Boolean"
+                    | "decimal"
+                    | "__cedar::String"
+                    | "__cedar::Long"
+                    | "__cedar::Bool"
+                    | "__cedar::decimal"
+            ) {
+                Ok(())
+            } else if let Some(target) = common_types.get(name) {
+                validate_safe_value_type(target, common_types, depth.saturating_add(1))
+            } else {
+                Err(SchemaError::DoesNotCoverBase(format!(
+                    "entity or extension reference `{}` is not permitted in value positions",
+                    sanitize(name)
+                )))
+            }
+        }
+        other => {
+            if matches!(
+                other,
+                "Bool" | "__cedar::String" | "__cedar::Long" | "__cedar::Bool" | "__cedar::decimal"
+            ) {
+                Ok(())
+            } else if let Some(target) = common_types.get(other) {
+                validate_safe_value_type(target, common_types, depth.saturating_add(1))
+            } else {
+                Err(SchemaError::DoesNotCoverBase(format!(
+                    "disallowed schema type `{}`",
+                    sanitize(other)
+                )))
+            }
+        }
     }
 }
 
@@ -506,5 +932,69 @@ mod tests {
         let text = format!("{:?}", base_schema().unwrap());
         assert!(text.starts_with("PolicySchema"));
         assert!(!text.contains("approved_rules"));
+    }
+
+    #[test]
+    fn deeply_nested_and_non_ascii_schemas_are_refused_before_cedar_parse() {
+        // CC-SWARM-018: 25 KB deeply nested Set<Set<...>> must return Err(Parse), never SIGABRT.
+        let deep = BASE_SCHEMA.replace(
+            "input: {},",
+            &format!(
+                "input: {{ x?: {}String{} }},",
+                "Set<".repeat(6_000),
+                ">".repeat(6_000)
+            ),
+        );
+        assert!(matches!(
+            PolicySchema::parse(&deep),
+            Err(SchemaError::Parse(_))
+        ));
+
+        let bidi = BASE_SCHEMA.replace("namespace Tatarus {", "namespace Tatarus { // \u{202E}");
+        assert!(matches!(
+            PolicySchema::parse(&bidi),
+            Err(SchemaError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn extra_entities_parents_tags_and_disallowed_extensions_are_refused() {
+        // CC-SWARM-040: extra entity types, `in` parents, tags, and non-decimal extensions fail closed.
+        let extra_entity = BASE_SCHEMA.replace(
+            "  entity Tool = {",
+            "  entity Phantom = {};\n  entity Tool = {",
+        );
+        assert!(matches!(
+            PolicySchema::parse(&extra_entity),
+            Err(SchemaError::DoesNotCoverBase(_))
+        ));
+
+        let entity_parent =
+            BASE_SCHEMA.replace("  entity Agent = {", "  entity Agent in [Tool] = {");
+        assert!(matches!(
+            PolicySchema::parse(&entity_parent),
+            Err(SchemaError::DoesNotCoverBase(_))
+        ));
+
+        let entity_tags = BASE_SCHEMA.replace(
+            "    autonomy_level: Long,\n  };",
+            "    autonomy_level: Long,\n  } tags String;",
+        );
+        assert!(matches!(
+            PolicySchema::parse(&entity_tags),
+            Err(SchemaError::DoesNotCoverBase(_))
+        ));
+
+        let ipaddr_input = BASE_SCHEMA.replace("input: {},", "input: { addr?: ipaddr },");
+        assert!(matches!(
+            PolicySchema::parse(&ipaddr_input),
+            Err(SchemaError::DoesNotCoverBase(_))
+        ));
+
+        let entity_ref_input = BASE_SCHEMA.replace("input: {},", "input: { agent?: Agent },");
+        assert!(matches!(
+            PolicySchema::parse(&entity_ref_input),
+            Err(SchemaError::DoesNotCoverBase(_))
+        ));
     }
 }

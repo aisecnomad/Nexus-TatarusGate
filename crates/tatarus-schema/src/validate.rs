@@ -117,6 +117,7 @@ fn run_with(
         mute: 0,
         stopped: false,
         memo: HashMap::new(),
+        alias_checked: std::collections::HashSet::new(),
         folded_keys: HashMap::new(),
         steps: 0,
         // The bound of the documentation of `validate`, capped at
@@ -208,6 +209,8 @@ struct Run<'s, 'i> {
     /// The verdicts for (target of a `$ref`, value), keyed by the address of
     /// the value, which lives as long as the run.
     memo: HashMap<(NodeId, usize), bool>,
+    /// `(NodeId, object_ptr)` pairs already checked for cross-branch aliased names (`CC-SWARM-001`).
+    alias_checked: std::collections::HashSet<(NodeId, usize)>,
     /// Cached `fold_key(name)` outputs keyed by `(name.as_ptr().addr(), name.len())`
     /// so repeated `allOf`/`anyOf`/`$ref` branches do not re-fold object keys.
     folded_keys: HashMap<(usize, usize), String>,
@@ -236,6 +239,26 @@ impl<'s, 'i> Run<'s, 'i> {
             }
         }
         self.halt()
+    }
+
+    /// Records a security-critical violation that MUST NOT be suppressed by
+    /// `mute > 0` (`anyOf`/`oneOf`/`not`), deduplicating identical violations
+    /// while still respecting `max_errors` (`CC-SWARM-001`).
+    fn fail_unmuted(&mut self, keyword: Keyword) {
+        let ptr = pointer(&self.path, MAX_POINTER_BYTES);
+        if !self
+            .violations
+            .iter()
+            .any(|v| v.keyword == keyword && v.pointer == ptr)
+        {
+            self.violations.push(Violation {
+                pointer: ptr,
+                keyword,
+            });
+            if self.violations.len() >= self.schema.max_errors {
+                self.stopped = true;
+            }
+        }
     }
 
     /// Stops the run because it has done as much work as the bound allows. The
@@ -267,6 +290,61 @@ impl<'s, 'i> Run<'s, 'i> {
         self.mute > 0 || self.stopped
     }
 
+    /// Checks whether any member of `object` case-folds to a property declared
+    /// in `id` or any same-object applicator branch (`allOf`, `anyOf`, `oneOf`,
+    /// `not`, `$ref`), recording [`Keyword::AliasedName`] unconditionally so
+    /// neither muted branches nor short-circuited `anyOf`/`oneOf` branches can
+    /// let an aliased key slip through (`CC-SWARM-001`).
+    fn check_object_aliases_graph(&mut self, id: NodeId, value: &'i Value, object: &'i Object) {
+        let obj_addr = std::ptr::from_ref(value).addr();
+        if self.alias_checked.contains(&(id, obj_addr)) {
+            return;
+        }
+        if self.alias_checked.len() < MEMO_CAPACITY {
+            self.alias_checked.insert((id, obj_addr));
+        }
+        let mut stack = vec![id];
+        let mut visited: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        while let Some(nid) = stack.pop() {
+            if self.stopped || !visited.insert(nid) {
+                continue;
+            }
+            let Some(Node::Schema(rules)) = self.schema.node(nid) else {
+                continue;
+            };
+            if !rules.declared_by_fold.is_empty() {
+                for (name, _) in object {
+                    if !rules.properties.contains_key(name)
+                        && self.aliases_a_declared_name(rules, name)
+                    {
+                        self.aliased(name);
+                        if self.stopped {
+                            return;
+                        }
+                    }
+                    if self.stopped {
+                        return;
+                    }
+                }
+            }
+            for &b in &rules.all_of {
+                stack.push(b);
+            }
+            for &b in &rules.any_of {
+                stack.push(b);
+            }
+            for &b in &rules.one_of {
+                stack.push(b);
+            }
+            if let Some(neg) = rules.not {
+                stack.push(neg);
+            }
+            if let Some(target) = rules.reference {
+                stack.push(target);
+            }
+        }
+    }
+
     /// Evaluates a subschema against a value. Violations are recorded in
     /// `self` unless `mute` is on.
     fn check(&mut self, id: NodeId, value: &'i Value) -> bool {
@@ -277,6 +355,12 @@ impl<'s, 'i> Run<'s, 'i> {
         if self.steps > self.limit {
             self.give_up();
             return false;
+        }
+        if let Value::Object(object) = value {
+            self.check_object_aliases_graph(id, value, object);
+            if self.stopped {
+                return false;
+            }
         }
         let schema: &'s CompiledSchema = self.schema;
         match schema.node(id) {
@@ -559,7 +643,7 @@ impl<'s, 'i> Run<'s, 'i> {
     /// bind this member as the declared one.
     fn aliased(&mut self, name: &'i str) -> bool {
         self.path.push(Seg::Key(name));
-        self.fail(Keyword::AliasedName);
+        self.fail_unmuted(Keyword::AliasedName);
         self.path.pop();
         false
     }

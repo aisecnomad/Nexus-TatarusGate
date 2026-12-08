@@ -3,10 +3,11 @@
 //! `MODE-153..159`, `MODE-170`).
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{Namespace, RuleId, Sha256Digest, TrustDomain, UnixMillis};
+use tatarus_core::{Namespace, PersonId, RuleId, Sha256Digest, TrustDomain, UnixMillis};
 use tatarus_crypto::Signer;
 use tatarus_crypto::dsse::Envelope;
 use tatarus_policy::{
@@ -536,6 +537,61 @@ pub fn verify_policy_bundle_envelope(
         ));
     }
 
+    // CC-SWARM-022: Never accept a standalone Team bundle whose Cedar rules escape
+    // its own namespace (`POL-061` confinement) even if signed directly bypassing PAP.
+    if let PolicyBundleKind::Team {
+        ref namespace,
+        ref cedar,
+    } = doc.kind
+    {
+        let parsed_schema = PolicySchema::parse(&doc.policy_schema)?;
+        let empty_inventory = TeamInventory::default();
+        let _ = prove_team_bundle(
+            &doc.trust_domain,
+            namespace,
+            BundleVersion(doc.version),
+            &parsed_schema,
+            cedar,
+            &empty_inventory,
+        )?;
+    }
+
+    Ok((doc, verified))
+}
+
+/// Verifies a standalone [`PolicyBundleKind::Team`] envelope for a specific `expected_namespace`,
+/// enforcing Proof 1 confinement (`POL-061`) AND verifying that at least one verifying signer
+/// is explicitly authorized for `expected_namespace` (`CC-SWARM-022`).
+///
+/// # Errors
+/// Returns [`BundleLoadError::UnauthorizedTeamSigner`] if the bundle is not a standalone
+/// `Team` bundle for `expected_namespace` or none of its verified signers appear in
+/// `authorized_signers`, or any underlying [`BundleLoadError`].
+pub fn verify_team_bundle_envelope_for_namespace(
+    envelope: &Envelope,
+    roots: &TrustRoots,
+    expected_namespace: &Namespace,
+    authorized_signers: &BTreeSet<PersonId>,
+    as_of: UnixMillis,
+) -> Result<(PolicyBundleDocument, VerifiedStatement), BundleLoadError> {
+    let (doc, verified) = verify_policy_bundle_envelope(envelope, roots, as_of)?;
+    match &doc.kind {
+        PolicyBundleKind::Team { namespace, .. } if namespace == expected_namespace => {}
+        PolicyBundleKind::Team { .. } | PolicyBundleKind::Platform { .. } => {
+            return Err(BundleLoadError::UnauthorizedTeamSigner {
+                namespace: expected_namespace.clone(),
+            });
+        }
+    }
+    if !verified
+        .signers()
+        .iter()
+        .any(|signer| authorized_signers.contains(&signer.subject))
+    {
+        return Err(BundleLoadError::UnauthorizedTeamSigner {
+            namespace: expected_namespace.clone(),
+        });
+    }
     Ok((doc, verified))
 }
 
@@ -552,8 +608,10 @@ impl From<BundleLoadError> for BundleSignError {
             | BundleLoadError::TrustDomainMismatch { .. }
             | BundleLoadError::UnsupportedAnnotationSemantics { .. }
             | BundleLoadError::ExpectedPlatformBundle
+            | BundleLoadError::UnauthorizedTeamSigner { .. }
             | BundleLoadError::PolicyLoad { .. }
             | BundleLoadError::Store(_)
+            | BundleLoadError::PersistedFloorState(_)
             | BundleLoadError::Rollback(_)) => Self::Canonical(other.to_string()),
         }
     }
@@ -596,6 +654,12 @@ pub enum BundleLoadError {
     /// Engine expected a `Platform` bundle and received a standalone `Team` bundle.
     #[error("engine loader expects a platform bundle")]
     ExpectedPlatformBundle,
+    /// `CC-SWARM-022`: Standalone team bundle signer is not authorized for `namespace` (or namespace mismatch).
+    #[error("no verified signer is authorized for team namespace `{namespace}`")]
+    UnauthorizedTeamSigner {
+        /// Target team namespace.
+        namespace: Namespace,
+    },
     /// Cedar schema failed [`PolicySchema::parse`].
     #[error("policy schema rejected: {0}")]
     Schema(#[from] SchemaError),
@@ -611,12 +675,34 @@ pub enum BundleLoadError {
     #[error("policy store assembly failed: {0}")]
     Store(#[from] StoreError),
     /// `POL-062` / `TG-AUD-054`: Candidate bundle silently weakened the active platform floor
-    /// without listing the loosened rule in two-signer `floor_exceptions`.
-    #[error("floor monotonicity check failed: {0}")]
+    /// without listing the loosened rule in two-signer `floor_exceptions` (or team confinement failed).
+    #[error("policy proof check failed: {0}")]
     FloorMonotonicity(#[from] ProofError),
+    /// `CCA-039`: Persisted active floor state file is missing, unreadable, or mismatched with [`VersionGuard`].
+    #[error("persisted active floor state error: {0}")]
+    PersistedFloorState(String),
     /// `POL-140` / `MODE-154`: [`VersionGuard`] rejected a rollback or conflicting digest.
     #[error("anti-rollback check failed: {0}")]
     Rollback(#[from] RollbackError),
+}
+
+const FLOOR_SNAPSHOT_SCHEMA: &str = "tatarusgate/active-floor-snapshot/v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedFloorSnapshot {
+    schema: String,
+    version: u64,
+    payload_digest_hex: String,
+    policy_schema: String,
+    floor_cedar: String,
+}
+
+#[derive(Debug, Clone)]
+struct BaselineFloor {
+    version: BundleVersion,
+    floor_cedar: String,
+    policy_schema: PolicySchema,
 }
 
 /// Snapshot of the verified policy bundle currently active in an [`EngineBundleLoader`].
@@ -672,12 +758,15 @@ impl ActiveBundle {
 
 /// Stateful Engine policy bundle loader enforcing signature verification (`MODE-153`, `MODE-157`),
 /// `annotationSemantics` compatibility (`POL-052`), durable monotonic versions (`POL-140`,
-/// `MODE-154`), and last-good bundle retention (`MODE-155`).
+/// `MODE-154`), durable floor monotonicity across restarts (`CCA-039`), and last-good bundle
+/// retention (`MODE-155`).
 #[derive(Debug)]
 pub struct EngineBundleLoader {
     trust_domain: TrustDomain,
     roots: TrustRoots,
     version_guard: VersionGuard,
+    floor_state_path: Option<PathBuf>,
+    persisted_baseline: Option<BaselineFloor>,
     active: Option<ActiveBundle>,
     rejected_attempts: u64,
 }
@@ -694,9 +783,71 @@ impl EngineBundleLoader {
             trust_domain,
             roots,
             version_guard,
+            floor_state_path: None,
+            persisted_baseline: None,
             active: None,
             rejected_attempts: 0,
         }
+    }
+
+    /// Attaches a durable floor-snapshot file paired with [`VersionGuard`] so the Engine
+    /// reloads its previous active floor across process restarts and enforces floor
+    /// monotonicity on the very first post-restart bundle load (`CCA-039`).
+    ///
+    /// Fails closed if [`VersionGuard`] already records an accepted platform bundle version
+    /// while the floor snapshot file is absent or mismatches the guard's `(version, digest)`.
+    ///
+    /// # Errors
+    /// Returns [`BundleLoadError::PersistedFloorState`], [`BundleLoadError::Rollback`],
+    /// or [`BundleLoadError::Schema`].
+    pub fn with_floor_state_path(mut self, path: PathBuf) -> Result<Self, BundleLoadError> {
+        let guard_highest = self
+            .version_guard
+            .highest(POLICY_VERSION_KIND, PLATFORM_VERSION_SCOPE)?;
+        if path.exists() {
+            let bytes = std::fs::read(&path).map_err(|e| {
+                BundleLoadError::PersistedFloorState(format!(
+                    "failed to read persisted floor snapshot: {e}"
+                ))
+            })?;
+            if bytes.len() > MAX_STATEMENT_BYTES {
+                return Err(BundleLoadError::PersistedFloorState(
+                    "persisted floor snapshot exceeds maximum statement size".to_owned(),
+                ));
+            }
+            let snap: PersistedFloorSnapshot = parse_as(&bytes, &ENVELOPE_LIMITS)
+                .map_err(|e| BundleLoadError::PersistedFloorState(e.to_string()))?;
+            if snap.schema != FLOOR_SNAPSHOT_SCHEMA {
+                return Err(BundleLoadError::PersistedFloorState(
+                    "unknown persisted floor snapshot schema".to_owned(),
+                ));
+            }
+            let Some((guard_ver, guard_digest)) = guard_highest else {
+                return Err(BundleLoadError::PersistedFloorState(
+                    "persisted floor snapshot exists without matching VersionGuard state"
+                        .to_owned(),
+                ));
+            };
+            if snap.version != guard_ver || snap.payload_digest_hex != guard_digest.to_hex() {
+                return Err(BundleLoadError::PersistedFloorState(
+                    "persisted floor snapshot does not match VersionGuard highest version/digest"
+                        .to_owned(),
+                ));
+            }
+            let parsed_schema = PolicySchema::parse(&snap.policy_schema)?;
+            self.persisted_baseline = Some(BaselineFloor {
+                version: BundleVersion(snap.version),
+                floor_cedar: snap.floor_cedar,
+                policy_schema: parsed_schema,
+            });
+        } else if guard_highest.is_some() {
+            return Err(BundleLoadError::PersistedFloorState(
+                "VersionGuard records an active platform bundle but persisted floor snapshot is missing"
+                    .to_owned(),
+            ));
+        }
+        self.floor_state_path = Some(path);
+        Ok(self)
     }
 
     /// Currently active verified bundle, if one has been loaded (`MODE-155`).
@@ -721,6 +872,25 @@ impl EngineBundleLoader {
     #[must_use]
     pub const fn rejected_attempts(&self) -> u64 {
         self.rejected_attempts
+    }
+
+    /// Applies an ordered chain of intermediate platform bundle envelopes so an Engine
+    /// catching up across skipped versions verifies every hop's `floor_exceptions`
+    /// cumulatively (`CCA-039`).
+    ///
+    /// # Errors
+    /// Returns [`BundleLoadError`] on the first envelope that fails verification; the
+    /// last good bundle applied prior to failure remains active.
+    pub fn apply_envelope_chain(
+        &mut self,
+        envelopes: &[&Envelope],
+        as_of: UnixMillis,
+    ) -> Result<Option<BundleVersion>, BundleLoadError> {
+        let mut last = None;
+        for env in envelopes {
+            last = Some(self.apply_envelope(env, as_of)?);
+        }
+        Ok(last)
     }
 
     /// Parses, verifies, loads, and activates a DSSE policy bundle from raw JSON bytes.
@@ -765,6 +935,11 @@ impl EngineBundleLoader {
         match self.try_load_candidate(envelope, as_of) {
             Ok(candidate) => {
                 let version = candidate.version;
+                self.persisted_baseline = Some(BaselineFloor {
+                    version,
+                    floor_cedar: candidate.floor_cedar.clone(),
+                    policy_schema: candidate.policy_schema.clone(),
+                });
                 self.active = Some(candidate);
                 Ok(version)
             }
@@ -811,17 +986,26 @@ impl EngineBundleLoader {
             error,
         })?;
 
-        // TG-AUD-054: Verify floor monotonicity on Engine hot-reload transitions whenever
-        // transitioning to a new platform bundle (`version != active.version`), ensuring no
-        // higher-version bundle can silently drop or weaken an active floor rule without an
-        // explicit two-signer `floor_exceptions` declaration!
-        if let Some(active) = &self.active
-            && version > active.version
+        // TG-AUD-054 & CCA-039: Verify floor monotonicity on Engine hot-reload transitions
+        // AND across process restarts (via `persisted_baseline`) whenever transitioning to a
+        // higher platform bundle version, ensuring no higher-version bundle can silently drop
+        // or weaken an active floor rule without explicit two-signer `floor_exceptions`!
+        let baseline = self
+            .active
+            .as_ref()
+            .map(|a| (a.version, a.floor_cedar.as_str(), &a.policy_schema))
+            .or_else(|| {
+                self.persisted_baseline
+                    .as_ref()
+                    .map(|b| (b.version, b.floor_cedar.as_str(), &b.policy_schema))
+            });
+        if let Some((prev_version, prev_floor_cedar, prev_policy_schema)) = baseline
+            && version > prev_version
         {
             crate::proofs::prove_floor_monotonicity(
                 &self.trust_domain,
-                &active.floor_cedar,
-                &active.policy_schema,
+                prev_floor_cedar,
+                prev_policy_schema,
                 &floor_cedar,
                 &schema,
                 &floor_exceptions,
@@ -860,6 +1044,19 @@ impl EngineBundleLoader {
             &digest,
         )?;
 
+        if let Some(ref floor_path) = self.floor_state_path {
+            persist_floor_snapshot(
+                floor_path,
+                &PersistedFloorSnapshot {
+                    schema: FLOOR_SNAPSHOT_SCHEMA.to_owned(),
+                    version: doc.version,
+                    payload_digest_hex: digest.to_hex(),
+                    policy_schema: doc.policy_schema,
+                    floor_cedar: floor_cedar.clone(),
+                },
+            )?;
+        }
+
         Ok(ActiveBundle {
             store,
             floor_cedar,
@@ -871,6 +1068,58 @@ impl EngineBundleLoader {
             signers: verified.signers().to_vec(),
         })
     }
+}
+
+fn persist_floor_snapshot(
+    path: &std::path::Path,
+    snapshot: &PersistedFloorSnapshot,
+) -> Result<(), BundleLoadError> {
+    let bytes = canonical_bytes_of(snapshot)
+        .map_err(|e| BundleLoadError::PersistedFloorState(e.to_string()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let nonce = u64::from_be_bytes(
+        tatarus_crypto::random::random_array::<8>()
+            .map_err(|e| BundleLoadError::PersistedFloorState(e.to_string()))?,
+    );
+    let tmp_path = parent.join(format!(
+        ".floor-snapshot-{}-{nonce:016x}.tmp",
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        if let Ok(dir) = std::fs::File::open(parent) {
+            drop(dir.sync_all());
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(std::fs::remove_file(&tmp_path));
+        return Err(BundleLoadError::PersistedFloorState(format!(
+            "failed to atomically persist active floor snapshot: {err}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_version(version: u64) -> Result<(), BundleSignError> {

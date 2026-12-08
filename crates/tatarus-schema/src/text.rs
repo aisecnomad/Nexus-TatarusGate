@@ -70,8 +70,16 @@ pub(crate) fn fold_key(name: &str) -> String {
 }
 
 /// One application of the mapping that [`fold_key`] repeats.
+///
+/// Maps Turkish dotted `İ` (`U+0130`) and dotless `ı` (`U+0131`) directly to
+/// ASCII `'i'` so locale-sensitive case-folding JSON readers (e.g. .NET/Java
+/// under Turkish locale) cannot alias `"İd"` or `"ıd"` to `"id"` (`CC-SWARM-042`).
 fn fold_round(text: &str) -> String {
     text.chars()
+        .map(|c| match c {
+            '\u{0130}' | '\u{0131}' => 'i',
+            other => other,
+        })
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
         .collect()

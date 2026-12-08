@@ -430,3 +430,47 @@ proptest! {
         ));
     }
 }
+
+#[test]
+fn aliased_names_are_refused_inside_muted_and_short_circuited_branches_and_turkish_i() {
+    // CC-SWARM-001: aliased key `PATH` must be caught even when an earlier `anyOf`
+    // branch already matched (short-circuit) or when checked inside muted `oneOf`/`not`.
+    let any_of_schema = compiled(json!({
+        "anyOf": [
+            {"type": "object", "properties": {"mode": {"type": "string"}}},
+            {"type": "object", "properties": {"path": {"type": "string"}}}
+        ]
+    }));
+    assert!(accepts(&any_of_schema, json!({"mode": "r", "path": "/ok"})));
+    assert_eq!(
+        violations(&any_of_schema, json!({"mode": "r", "PATH": "/etc/passwd"})),
+        aliased("/PATH")
+    );
+
+    let one_of_schema = compiled(json!({
+        "oneOf": [
+            {"type": "object", "required": ["a"], "properties": {"a": {"type": "integer"}, "path": {"type": "string"}}},
+            {"type": "object", "required": ["b"], "properties": {"b": {"type": "integer"}}}
+        ]
+    }));
+    assert!(accepts(&one_of_schema, json!({"b": 1})));
+    assert_eq!(
+        violations(&one_of_schema, json!({"b": 1, "PATH": "/etc/passwd"})),
+        aliased("/PATH")
+    );
+
+    // CC-SWARM-042: Turkish dotted `İ` (U+0130) and dotless `ı` (U+0131) fold to `i`.
+    let id_schema = compiled(json!({
+        "type": "object",
+        "properties": {"id": {"type": "string"}}
+    }));
+    assert!(accepts(&id_schema, json!({"id": "123"})));
+    assert_eq!(
+        violations(&id_schema, json!({"\u{0130}d": "123"})),
+        aliased("/\u{0130}d")
+    );
+    assert_eq!(
+        violations(&id_schema, json!({"\u{0131}d": "123"})),
+        aliased("/\u{0131}d")
+    );
+}

@@ -754,6 +754,7 @@ fn is_argument_name(name: &str) -> bool {
         && name.len() <= MAX_ARGUMENT_NAME_BYTES
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         && !RESERVED_WORDS.contains(&name)
+        && !matches!(name, "__proto__" | "constructor" | "prototype")
 }
 
 /// Writes a number with exactly four fraction digits. See [`NUMBER_LIMIT`]
@@ -1380,5 +1381,19 @@ when { if context.input has amount_usd then context.input.amount_usd.lessThanOrE
             message.bytes().all(|b| b == b' ' || b.is_ascii_graphic()),
             "{message:?}"
         );
+    }
+
+    #[test]
+    fn prototype_pollution_argument_names_are_refused() {
+        for name in ["__proto__", "constructor", "prototype"] {
+            let json = format!(
+                r#"{{"id": "x", "when": {{"arguments.{name}": {{"eq": "pollute"}}}}, "effect": "forbid"}}"#
+            );
+            assert_eq!(
+                compile_text(&json).unwrap_err(),
+                RuleError::InvalidArgumentName,
+                "expected InvalidArgumentName for {name}"
+            );
+        }
     }
 }

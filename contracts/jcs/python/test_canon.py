@@ -97,6 +97,22 @@ class RuleR(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(CanonError):
                 canonicalize(raw)
 
+    def test_malformed_unicode_hex_escapes_are_refused(self):
+        # CC-SWARM-046: int(..., 16) accepts signs, spaces, underscores, and non-ASCII digits;
+        # RFC 8259 strictly requires 4 ASCII hex digits [0-9A-Fa-f]{4}.
+        self.assertEqual(canonicalize(r'"\u0041"'), b'"A"')
+        for raw in (
+            r'"\u+041"',
+            r'"\u-041"',
+            r'"\u 041"',
+            r'"\u0_41"',
+            r'"\u041 "',
+            '"\\u\u0660041"',
+            r'"\uD83D\u+C00"',
+        ):
+            with self.subTest(raw=raw), self.assertRaises(CanonError):
+                canonicalize(raw)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -766,6 +766,17 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
             max: MAX_BUNDLE_BYTES,
         });
     }
+    // CC-SWARM-017: Reject non-ASCII, control, invisible, and bidi characters
+    // before Cedar parsing so confusable/Trojan-Source syntax never loads.
+    if source
+        .policies
+        .bytes()
+        .any(|b| !matches!(b, 0x20..=0x7E | b'\t' | b'\n' | b'\r'))
+    {
+        return Analysis::stopped(FindingKind::DoesNotParse(
+            "policy text must contain printable ASCII, tab, or newline characters only".to_owned(),
+        ));
+    }
     let parsed = match PolicySet::from_str_with_depth_limit(source.policies, MAX_POLICY_DEPTH) {
         Ok(parsed) => parsed,
         Err(errors) => {
@@ -888,9 +899,17 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
         });
     }
     for warning in result.validation_warnings() {
+        let msg = sanitize(&warning.to_string());
+        let kind = if msg.to_ascii_lowercase().contains("impossible") {
+            FindingKind::ValidationWarning(msg)
+        } else {
+            // CC-SWARM-017: Promote mixed-script, bidi, and confusable Cedar
+            // validation warnings to hard errors so deceptive policies never load.
+            FindingKind::Validation(msg)
+        };
         findings.push(Finding {
             policy: refs.get(warning.policy_id()).cloned(),
-            kind: FindingKind::ValidationWarning(sanitize(&warning.to_string())),
+            kind,
         });
     }
 
@@ -2567,5 +2586,29 @@ mod tests {
         assert!(clean.has_when);
         assert_eq!(facts("[context, context].isEmpty()").whole_context_uses, 2);
         assert_eq!(facts("{a: {b: context}}.a has b").whole_context_uses, 1);
+    }
+
+    #[test]
+    fn non_ascii_bidi_and_homoglyph_policies_are_refused() {
+        // CC-SWARM-017: Trojan Source bidi overrides, Cyrillic homoglyphs, and raw
+        // control characters in policy text MUST fail closed before Cedar parsing.
+        for malicious in [
+            "@id(\"bidi\") forbid (principal, action, resource) when { context.input has note && context.input.note == \"ok\u{202E}\" };",
+            "@id(\"cyrillic\") forbid (principal, action, resource) when { context.input has note && context.input.note == \"\u{0430}dmin\" };",
+            "@id(\"nul\") forbid (principal, action, resource) when { context.input has note && context.input.note == \"a\0b\" };",
+            "@id(\"esc\") forbid (principal, action, resource) when { context.input has note && context.input.note == \"\u{1b}[31m\" };",
+        ] {
+            let err = load_team(malicious).unwrap_err();
+            assert!(
+                err.findings()
+                    .iter()
+                    .any(|f| matches!(f.kind, FindingKind::DoesNotParse(_))),
+                "expected DoesNotParse for {malicious:?}, got {err:?}"
+            );
+        }
+
+        // Valid ASCII with tabs, spaces, and newlines still loads cleanly.
+        let clean = "@id(\"ascii-ok\")\n\tforbid (principal, action, resource)\n\twhen { context.tree.untrusted_content };\n";
+        assert!(load_team(clean).is_ok());
     }
 }

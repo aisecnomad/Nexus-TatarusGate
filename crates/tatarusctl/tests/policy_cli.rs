@@ -459,3 +459,291 @@ fn tatarusctl_policy_verify_validates_cedar_without_version_state_and_supports_r
     );
     assert_eq!(std::fs::read(&existing_state).unwrap(), before_bytes);
 }
+
+#[test]
+fn tatarusctl_policy_fail_closed_flags_for_rollback_read_only_state_and_team_signers() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed_alice = [0x66_u8; 32];
+    let seed_bob = [0x77_u8; 32];
+
+    let root_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let alice = signing_key_from_seed(&seed_alice).unwrap();
+    let bob = signing_key_from_seed(&seed_bob).unwrap();
+
+    let alice_path = dir.path().join("alice.seed");
+    let bob_path = dir.path().join("bob.seed");
+    write_private(&alice_path, &seed_alice);
+    write_private(&bob_path, &seed_bob);
+
+    let trust_domain = TrustDomain::parse("prod.tatarus.internal").unwrap();
+    let not_before = UnixMillis(NOW_MS.saturating_sub(86_400_000));
+    let not_after = UnixMillis(NOW_MS.saturating_add(86_400_000));
+    let roots_doc = TrustRootsDocument::new(
+        trust_domain.clone(),
+        1,
+        KeyCustody::Hardware,
+        vec![TrustRoot {
+            class: RootKeyClass::Issuer,
+            key: root_key.public_key().clone(),
+            not_before,
+            not_after,
+        }],
+        vec![
+            TrustSigner {
+                subject: PersonId::parse("person:alice01").unwrap(),
+                key: alice.public_key().clone(),
+                roles: BTreeSet::from([Role::PolicySigner]),
+                not_after,
+            },
+            TrustSigner {
+                subject: PersonId::parse("person:bob0002").unwrap(),
+                key: bob.public_key().clone(),
+                roles: BTreeSet::from([Role::PolicySigner]),
+                not_after,
+            },
+        ],
+    );
+    let roots_bytes = roots_doc.to_canonical_bytes().unwrap();
+    let roots_digest = sha256(&roots_bytes);
+    let roots = TrustRoots::load(&roots_bytes, &roots_digest).unwrap();
+    let roots_path = dir.path().join("trust-roots.json");
+    write_private(&roots_path, &roots_bytes);
+
+    let schema = base_schema().unwrap();
+    let finance = Namespace::parse("finance").unwrap();
+    let team_cedar = r#"
+        @id("allow-finance")
+        permit (principal, action, resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance"
+        };
+    "#;
+    let one_signer: [&dyn Signer; 1] = [&alice];
+    let two_signers: [&dyn Signer; 2] = [&alice, &bob];
+    let as_of = UnixMillis(NOW_MS);
+
+    let (env_v1, _, _) = sign_platform_bundle(SignPlatformRequest {
+        trust_domain: trust_domain.clone(),
+        version: BundleVersion(1),
+        schema: &schema,
+        floor_cedar: String::new(),
+        teams: vec![TeamBundleEntry {
+            namespace: finance.clone(),
+            cedar: team_cedar.to_owned(),
+        }],
+        previous_floor: None,
+        floor_exceptions: Vec::new(),
+        inventory: &TeamInventory::default(),
+        recorded_corpus: &[],
+        roots: &roots,
+        signers: &two_signers,
+        as_of,
+    })
+    .unwrap();
+    let v1_path = dir.path().join("platform-v1.json");
+    write_private(&v1_path, &canonical_bytes_of(&env_v1).unwrap());
+
+    let (team_env, _, _) = tatarus_pap::sign_team_bundle(
+        trust_domain,
+        finance,
+        BundleVersion(1),
+        &schema,
+        team_cedar.to_owned(),
+        &TeamInventory::default(),
+        &roots,
+        &one_signer,
+        as_of,
+    )
+    .unwrap();
+    let team_path = dir.path().join("team-finance-v1.json");
+    write_private(&team_path, &canonical_bytes_of(&team_env).unwrap());
+
+    let bin = env!("CARGO_BIN_EXE_tatarusctl");
+    let digest_hex = roots_digest.to_hex();
+
+    // 1. CCA-040: `rollback` without `--current` MUST fail closed unless `--allow-empty-exceptions` is passed.
+    let rb_out_path = dir.path().join("rb-v2.json");
+    let rb_no_current = Command::new(bin)
+        .args([
+            "policy",
+            "rollback",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--last-good",
+            v1_path.to_str().unwrap(),
+            "--version",
+            "2",
+            "--signer-key",
+            alice_path.to_str().unwrap(),
+            "--cosigner-key",
+            bob_path.to_str().unwrap(),
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+            "--output",
+            rb_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !rb_no_current.status.success(),
+        "rollback without --current must fail closed without --allow-empty-exceptions"
+    );
+
+    let rb_explicit = Command::new(bin)
+        .args([
+            "policy",
+            "rollback",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--last-good",
+            v1_path.to_str().unwrap(),
+            "--version",
+            "2",
+            "--allow-empty-exceptions",
+            "--signer-key",
+            alice_path.to_str().unwrap(),
+            "--cosigner-key",
+            bob_path.to_str().unwrap(),
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+            "--output",
+            rb_out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rb_explicit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rb_explicit.stderr)
+    );
+    let rb_explicit_json: serde_json::Value = serde_json::from_slice(&rb_explicit.stdout).unwrap();
+    assert_eq!(rb_explicit_json["exceptions_computed"], false);
+
+    // 2. CCA-041: `--read-only-version-state` against missing path sets `guard_checked: false`
+    // and fails closed when `--require-existing-version-state` is supplied.
+    let missing_state = dir.path().join("nonexistent-guard.json");
+    let ro_missing = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            v1_path.to_str().unwrap(),
+            "--version-state",
+            missing_state.to_str().unwrap(),
+            "--read-only-version-state",
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ro_missing.status.success());
+    let ro_missing_json: serde_json::Value = serde_json::from_slice(&ro_missing.stdout).unwrap();
+    assert_eq!(ro_missing_json["guard_checked"], false);
+
+    let ro_required_missing = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            v1_path.to_str().unwrap(),
+            "--version-state",
+            missing_state.to_str().unwrap(),
+            "--read-only-version-state",
+            "--require-existing-version-state",
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !ro_required_missing.status.success(),
+        "--require-existing-version-state must fail when state file is missing"
+    );
+
+    // 3. CC-SWARM-022: Team bundle verification against `--version-state` requires an authorized
+    // `--authorized-team-signer` matching the team's verifying signer.
+    let team_state = dir.path().join("team-guard.json");
+    let team_no_auth = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            team_path.to_str().unwrap(),
+            "--version-state",
+            team_state.to_str().unwrap(),
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !team_no_auth.status.success(),
+        "team bundle --version-state must fail without --authorized-team-signer"
+    );
+
+    let team_wrong_signer = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            team_path.to_str().unwrap(),
+            "--version-state",
+            team_state.to_str().unwrap(),
+            "--authorized-team-signer",
+            "person:bob0002",
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !team_wrong_signer.status.success(),
+        "team bundle signed by alice must fail when only bob is authorized"
+    );
+
+    let team_right_signer = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            team_path.to_str().unwrap(),
+            "--version-state",
+            team_state.to_str().unwrap(),
+            "--authorized-team-signer",
+            "person:alice01",
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        team_right_signer.status.success(),
+        "team bundle signed by authorized alice should succeed, stderr: {}",
+        String::from_utf8_lossy(&team_right_signer.stderr)
+    );
+}

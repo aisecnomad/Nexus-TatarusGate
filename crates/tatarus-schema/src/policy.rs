@@ -172,16 +172,80 @@ impl<'n> Derive<'n> {
         for _ in 0..=self.max_hops {
             let rules = self.rules(id)?;
             match rules.reference {
-                Some(target) if rules.properties.is_empty() => id = target,
+                Some(target)
+                    if rules.properties.is_empty()
+                        && rules.all_of.is_empty()
+                        && rules.any_of.is_empty()
+                        && rules.one_of.is_empty() =>
+                {
+                    id = target;
+                }
                 Some(_) | None => return Some(rules),
             }
         }
         None
     }
 
-    /// The readable attributes of an object schema. A property that is not
-    /// readable is listed as opaque. `nesting` is the number of records
-    /// between this one and the input record.
+    /// Collects property names declared anywhere inside unprojected composition
+    /// branches (`allOf`, `anyOf`, `oneOf`, or sibling `$ref` when the object
+    /// also has its own `properties` or applicators) so reviewers and PAP never
+    /// see an empty `opaque_properties()` list when a composed schema hides
+    /// arguments from policy (`CCA-031`).
+    fn collect_composed_property_names(
+        &self,
+        rules: &'n Rules,
+    ) -> std::collections::BTreeSet<&'n str> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut stack: Vec<(NodeId, usize)> = Vec::new();
+        if let Some(target) = rules.reference {
+            stack.push((target, 0));
+        }
+        for &branch in rules
+            .all_of
+            .iter()
+            .chain(&rules.any_of)
+            .chain(&rules.one_of)
+        {
+            stack.push((branch, 0));
+        }
+        while let Some((id, hops)) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(sub) = self.rules(id) else {
+                continue;
+            };
+            for name in sub.properties.keys() {
+                names.insert(name.as_str());
+            }
+            if hops < self.max_hops {
+                if let Some(target) = sub.reference {
+                    stack.push((target, hops.saturating_add(1)));
+                }
+                for &b in sub.all_of.iter().chain(&sub.any_of).chain(&sub.one_of) {
+                    stack.push((b, hops.saturating_add(1)));
+                }
+            }
+        }
+        names
+    }
+
+    fn record_opaque(&mut self, path: &[&str], reason: OpaqueReason) {
+        let segments: Vec<Seg<'_>> = path.iter().map(|part| Seg::Key(part)).collect();
+        let ptr = pointer_for_message(&segments);
+        if !self.opaque.iter().any(|existing| existing.pointer == ptr) {
+            self.opaque.push(OpaqueProperty {
+                pointer: ptr,
+                reason,
+            });
+        }
+    }
+
+    /// The readable attributes of an object schema. Any property that cannot
+    /// be read — including properties declared inside `allOf`, `anyOf`, `oneOf`,
+    /// or sibling `$ref` branches — is listed as opaque (`CCA-031`). `nesting`
+    /// is the number of records between this one and the input record.
     fn record(
         &mut self,
         rules: &'n Rules,
@@ -212,14 +276,28 @@ impl<'n> Derive<'n> {
                 },
             };
             if let Some(reason) = refusal {
-                let segments: Vec<Seg<'_>> = path.iter().map(|part| Seg::Key(part)).collect();
-                self.opaque.push(OpaqueProperty {
-                    pointer: pointer_for_message(&segments),
-                    reason,
-                });
+                self.record_opaque(path, reason);
             }
             path.pop();
         }
+
+        if !self.exhausted {
+            for name in self.collect_composed_property_names(rules) {
+                if rules.properties.contains_key(name) {
+                    continue;
+                }
+                if self.budget == 0 {
+                    self.exhausted = true;
+                    break;
+                }
+                self.budget = self.budget.saturating_sub(1);
+                path.push(name);
+                let reason = name_problem(name).unwrap_or(OpaqueReason::UnreadableType);
+                self.record_opaque(path, reason);
+                path.pop();
+            }
+        }
+
         fields
     }
 

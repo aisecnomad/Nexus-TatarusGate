@@ -36,9 +36,12 @@ pub(crate) enum PolicyCommand {
         /// Path to the verified last-good DSSE platform policy bundle JSON.
         #[arg(long)]
         last_good: PathBuf,
-        /// Optional path to the currently active (bad) DSSE platform policy bundle JSON whose version must be exceeded.
+        /// Optional path to the currently active (bad) DSSE platform policy bundle JSON whose version must be exceeded and from which `floor_exceptions` are computed (`CCA-040`).
         #[arg(long)]
         current: Option<PathBuf>,
+        /// Explicit opt-in required when omitting `--current` (produces empty `floor_exceptions`; `CCA-040`).
+        #[arg(long, default_value_t = false)]
+        allow_empty_exceptions: bool,
         /// Optional explicit target version (must exceed both `--last-good` and `--current`; defaults to `highest + 1`).
         #[arg(long)]
         version: Option<u64>,
@@ -72,6 +75,12 @@ pub(crate) enum PolicyCommand {
         /// Check `--version-state` against a temporary copy without mutating the durable state file (`AG-AUD-029`).
         #[arg(long, default_value_t = false)]
         read_only_version_state: bool,
+        /// Fail closed if `--version-state` does not already exist on disk when `--read-only-version-state` is enabled (`CCA-041`).
+        #[arg(long, default_value_t = false)]
+        require_existing_version_state: bool,
+        /// Authorized `PersonId` subject(s) permitted to sign a standalone `Team` bundle for its namespace (`CC-SWARM-022`).
+        #[arg(long)]
+        authorized_team_signer: Vec<String>,
         /// Optional explicit verification timestamp in Unix milliseconds.
         #[arg(long)]
         as_of_ms: Option<u64>,
@@ -85,6 +94,10 @@ struct PolicySummary {
     is_rollback: bool,
     bundle_kind: &'static str,
     signers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exceptions_computed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard_checked: Option<bool>,
 }
 
 pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
@@ -94,6 +107,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             trust_roots_digest,
             last_good,
             current,
+            allow_empty_exceptions,
             version,
             signer_key,
             cosigner_key,
@@ -108,10 +122,26 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                 signer_key != cosigner_key,
                 "signer and cosigner key paths must be distinct"
             );
+            ensure!(
+                current.is_some() || allow_empty_exceptions,
+                "--current is required to compute floor_exceptions against the active bundle; pass --allow-empty-exceptions only when no current bundle is active"
+            );
 
             let roots = load_trust_roots(&trust_roots, &trust_roots_digest)?;
             let last_good_env = read_envelope(&last_good)?;
             let current_env = current.as_deref().map(read_envelope).transpose()?;
+            let exceptions_computed = current_env.is_some();
+            if !exceptions_computed {
+                #[expect(
+                    clippy::print_stderr,
+                    reason = "CLI operator warning when rollback runs without --current"
+                )]
+                {
+                    eprintln!(
+                        "warning: --current omitted with --allow-empty-exceptions; rollback bundle carries empty floor_exceptions"
+                    );
+                }
+            }
             let key_a = signing_key(&signer_key).context("load first policy_signer key")?;
             let key_b = signing_key(&cosigner_key).context("load second policy_signer key")?;
             let signers: [&dyn Signer; 2] = [&key_a, &key_b];
@@ -139,6 +169,8 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                     .into_iter()
                     .map(|s| s.subject.as_str().to_owned())
                     .collect(),
+                exceptions_computed: Some(exceptions_computed),
+                guard_checked: None,
             };
             #[expect(
                 clippy::print_stdout,
@@ -155,6 +187,8 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             bundle,
             version_state,
             read_only_version_state,
+            require_existing_version_state,
+            authorized_team_signer,
             as_of_ms,
         } => {
             let roots = load_trust_roots(&trust_roots, &trust_roots_digest)?;
@@ -162,6 +196,13 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             let as_of = resolve_time(as_of_ms)?;
             let (doc, verified) = verify_policy_bundle_envelope(&env, &roots, as_of)
                 .context("verify policy bundle signature and schema")?;
+
+            let mut parsed_team_signers = std::collections::BTreeSet::new();
+            for raw in &authorized_team_signer {
+                let person = tatarus_core::PersonId::parse(raw)
+                    .with_context(|| format!("parse --authorized-team-signer `{raw}`"))?;
+                parsed_team_signers.insert(person);
+            }
 
             // TG-AUD-055: Always validate annotationSemantics, Cedar PolicySchema, and
             // PlatformFloor/TeamPolicy loadability even when `--version-state` is omitted!
@@ -210,6 +251,18 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                     .context("assemble PolicyStore")?;
                 }
                 PolicyBundleKind::Team { namespace, cedar } => {
+                    if !parsed_team_signers.is_empty() {
+                        let _ = tatarus_pap::bundle::verify_team_bundle_envelope_for_namespace(
+                            &env,
+                            &roots,
+                            namespace,
+                            &parsed_team_signers,
+                            as_of,
+                        )
+                        .with_context(|| {
+                            format!("verify authorized team signer for namespace `{namespace}`")
+                        })?;
+                    }
                     let _team = tatarus_policy::TeamPolicy::load(
                         namespace.clone(),
                         &tatarus_policy::BundleSource {
@@ -225,9 +278,35 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                 }
             }
 
+            let mut guard_checked = false;
             if let Some(state_path) = version_state {
+                // CC-SWARM-022: Never advance a standalone team namespace's durable
+                // VersionGuard without explicit namespace-scoped signer authorization.
+                if let PolicyBundleKind::Team { namespace, .. } = &doc.kind {
+                    ensure!(
+                        !parsed_team_signers.is_empty(),
+                        "verifying a standalone team bundle (`{namespace}`) against --version-state requires --authorized-team-signer"
+                    );
+                }
                 if read_only_version_state {
                     use std::os::unix::fs::DirBuilderExt as _;
+
+                    let state_existed = state_path.exists();
+                    if !state_existed {
+                        ensure!(
+                            !require_existing_version_state,
+                            "--version-state does not exist on disk and --require-existing-version-state is set"
+                        );
+                        #[expect(
+                            clippy::print_stderr,
+                            reason = "CLI operator warning when read-only version-state file is absent"
+                        )]
+                        {
+                            eprintln!(
+                                "warning: --version-state does not exist on disk; read-only anti-rollback check ran against an empty state"
+                            );
+                        }
+                    }
 
                     let nonce = u64::from_be_bytes(
                         tatarus_crypto::random::random_array::<8>()
@@ -243,7 +322,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                         .context("create private temporary directory for read-only VersionGuard")?;
                     let temp_state = temp_dir.join("version-state.json");
                     let check_res = (|| -> Result<()> {
-                        if state_path.exists() {
+                        if state_existed {
                             let file = local_file::open_trusted_read(&state_path)
                                 .context("open existing VersionGuard state")?;
                             let mut state_bytes = Vec::new();
@@ -265,10 +344,12 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                         .context("remove temporary read-only VersionGuard directory");
                     check_res?;
                     cleanup_res?;
+                    guard_checked = state_existed;
                 } else {
                     let guard =
                         VersionGuard::open(&state_path).context("open VersionGuard state")?;
                     check_bundle_against_guard(&doc, &verified, &roots, &env, guard, as_of)?;
+                    guard_checked = true;
                 }
             }
 
@@ -286,6 +367,8 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                     .iter()
                     .map(|s| s.subject.as_str().to_owned())
                     .collect(),
+                exceptions_computed: None,
+                guard_checked: Some(guard_checked),
             };
             #[expect(
                 clippy::print_stdout,

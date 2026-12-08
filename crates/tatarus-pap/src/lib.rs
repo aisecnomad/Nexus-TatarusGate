@@ -63,6 +63,7 @@ pub use bundle::{
     PolicyBundleDocument, PolicyBundleKind, TeamBundleEntry, compile_team_json_rules,
     rollback_platform_bundle, rollback_platform_bundle_with_inventory, sign_platform_bundle,
     sign_team_bundle, team_version_scope, verify_policy_bundle_envelope,
+    verify_team_bundle_envelope_for_namespace,
 };
 pub use proofs::{
     ConfinementAxis, ConfinementCounterexample, FloorCounterexample, OutcomeSummary,

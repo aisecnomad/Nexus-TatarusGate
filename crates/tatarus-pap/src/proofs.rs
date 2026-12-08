@@ -531,6 +531,7 @@ pub fn prove_platform_bundle(
         owner: RuleId::PLATFORM.to_owned(),
         error,
     })?;
+    reject_floor_validation_warnings(&floor_source)?;
 
     prove_non_skippable_and_value_rules(
         &BundleOwner::Platform,
@@ -643,9 +644,10 @@ fn prove_non_skippable_and_value_rules(
             }
         }
 
-        // POL-070 (`Grok-2`, `AG-AUD-004`, `NTG-SWARM-010`): Polarity- and branch-aware ISO-4217
-        // currency check across BOTH `when` and `unless` clauses and nested `context.input.*` paths.
-        let mut rule_guarantees_currency = false;
+        // POL-070 (`Grok-2`, `AG-AUD-004`, `NTG-SWARM-010`, `CCA-006`): Polarity-, branch-,
+        // and parent-path-aware ISO-4217 currency check across BOTH `when` and `unless`
+        // clauses so an unrelated nested `fee.currency == "USD"` can never satisfy `amount`.
+        let mut rule_guarantees_currency = CurrencyScope::empty();
         let mut compared_attrs = BTreeSet::new();
         for cond in conditions {
             let Some(body) = cond.get("body") else {
@@ -654,10 +656,12 @@ fn prove_non_skippable_and_value_rules(
             collect_all_compared_input_attrs(body, &mut compared_attrs, 0)?;
             match cond.get("kind").and_then(Value::as_str) {
                 Some("when") => {
-                    rule_guarantees_currency |= currency_guarantees(body, policy.effect(), 0)?.0;
+                    let g = currency_guarantees(body, policy.effect(), 0)?.0;
+                    rule_guarantees_currency = rule_guarantees_currency.union(&g);
                 }
                 Some("unless") => {
-                    rule_guarantees_currency |= currency_guarantees(body, policy.effect(), 0)?.1;
+                    let g = currency_guarantees(body, policy.effect(), 0)?.1;
+                    rule_guarantees_currency = rule_guarantees_currency.union(&g);
                 }
                 _ => {}
             }
@@ -675,16 +679,16 @@ fn prove_non_skippable_and_value_rules(
                 body,
                 policy.effect(),
                 polarity,
-                rule_guarantees_currency,
+                &rule_guarantees_currency,
                 &rule_id,
                 0,
             )?;
         }
 
-        // POL-123 (`F105-2`, `F105-3`, `NTG-SWARM-011`): Resolve ALL candidate financial tools
-        // in `inventory` (`backends` + `remote_saas_mcp`) reachable under the policy head and
-        // condition predicates; any matched `FinancialTransaction` tool lacking `cumulative_limit`
-        // fails closed!
+        // POL-123 (`F105-2`, `F105-3`, `NTG-SWARM-011`, `CCA-006`): Resolve ALL candidate
+        // financial tools in `inventory` (`backends` + `remote_saas_mcp`) reachable under the
+        // policy head and condition predicates; any matched `FinancialTransaction` tool lacking
+        // `cumulative_limit` fails closed!
         let has_monetary_cmp = compared_attrs
             .iter()
             .any(|a| is_monetary_attr(a) || schema_decimals.contains(a));
@@ -712,8 +716,28 @@ fn prove_non_skippable_and_value_rules(
                 }
             }
         }
+
+        // CCA-006: Fail closed on arithmetic or conditional operands wrapping a monetary
+        // comparison (e.g. `context.input.amount * 1 > 1000`), even when currency & velocity
+        // limits are present, because syntactic bounds cannot soundly verify arithmetic scaling.
+        for cond in conditions {
+            if let Some(body) = cond.get("body") {
+                reject_complex_monetary_operands(body, &schema_decimals, 0)?;
+            }
+        }
     }
 
+    Ok(())
+}
+
+fn reject_floor_validation_warnings(floor_source: &BundleSource<'_>) -> Result<(), ProofError> {
+    for finding in lint(&BundleOwner::Platform, floor_source) {
+        if let FindingKind::ValidationWarning(msg) = finding.kind {
+            return Err(ProofError::UninspectablePolicy(format!(
+                "platform floor contains unmatchable or warning policy: {msg}"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -934,128 +958,206 @@ fn subtree_contains_has(expr: &Value) -> bool {
     false
 }
 
-/// Returns `(guaranteed_when_true, guaranteed_when_false)` indicating whether an ISO-4217
-/// currency equality is guaranteed whenever `expr` evaluates to `true` or `false`.
+/// Parent-path-scoped ISO-4217 currency guarantees (`CCA-006`).
+///
+/// Tracks the exact `context.input` parent paths (`""` for top-level
+/// `context.input.currency`, `"fee"` for `context.input.fee.currency`, etc.)
+/// guaranteed to carry a valid ISO-4217 currency constraint so an unrelated
+/// nested currency field can never satisfy an unqualified `amount` comparison.
+#[derive(Clone, Default)]
+struct CurrencyScope {
+    parents: BTreeSet<String>,
+    all_vacuous: bool,
+}
+
+impl CurrencyScope {
+    fn empty() -> Self {
+        Self {
+            parents: BTreeSet::new(),
+            all_vacuous: false,
+        }
+    }
+
+    fn vacuous() -> Self {
+        Self {
+            parents: BTreeSet::new(),
+            all_vacuous: true,
+        }
+    }
+
+    fn single(parent: String) -> Self {
+        let mut parents = BTreeSet::new();
+        parents.insert(parent);
+        Self {
+            parents,
+            all_vacuous: false,
+        }
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        if self.all_vacuous || other.all_vacuous {
+            return Self::vacuous();
+        }
+        Self {
+            parents: self.parents.union(&other.parents).cloned().collect(),
+            all_vacuous: false,
+        }
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        if self.all_vacuous {
+            return other.clone();
+        }
+        if other.all_vacuous {
+            return self.clone();
+        }
+        Self {
+            parents: self.parents.intersection(&other.parents).cloned().collect(),
+            all_vacuous: false,
+        }
+    }
+
+    fn covers_attr(&self, attr: &str) -> bool {
+        if self.all_vacuous {
+            return true;
+        }
+        let parent = attr.rsplit_once('.').map_or("", |(p, _)| p);
+        self.parents.contains(parent)
+    }
+}
+
+/// Returns `(guaranteed_when_true, guaranteed_when_false)` mapping each parent
+/// object path under `context.input` whose sibling ISO-4217 currency is
+/// guaranteed whenever `expr` evaluates to `true` or `false` (`CCA-006`).
 fn currency_guarantees(
     expr: &Value,
     effect: CedarEffect,
     depth: usize,
-) -> Result<(bool, bool), ProofError> {
+) -> Result<(CurrencyScope, CurrencyScope), ProofError> {
     if depth > MAX_AST_DEPTH {
         return Err(ProofError::UninspectablePolicy(
             "expression exceeds maximum proof depth".to_owned(),
         ));
     }
     let Some(obj) = expr.as_object().filter(|o| o.len() == 1) else {
-        return Ok((false, false));
+        return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
     };
     let Some((op, body)) = obj.iter().next() else {
-        return Ok((false, false));
+        return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
     };
     let next = depth.saturating_add(1);
     match op.as_str() {
         "Value" => match body.as_bool() {
-            Some(false) => Ok((true, false)),
-            Some(true) => Ok((false, true)),
-            None => Ok((false, false)),
+            Some(false) => Ok((CurrencyScope::vacuous(), CurrencyScope::empty())),
+            Some(true) => Ok((CurrencyScope::empty(), CurrencyScope::vacuous())),
+            None => Ok((CurrencyScope::empty(), CurrencyScope::empty())),
         },
         "!" => {
             let Some(arg) = body.get("arg") else {
-                return Ok((false, false));
+                return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
             let (t, f) = currency_guarantees(arg, effect, next)?;
             Ok((f, t))
         }
         "&&" => {
             let (Some(l), Some(r)) = (body.get("left"), body.get("right")) else {
-                return Ok((false, false));
+                return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
             let (lt, lf) = currency_guarantees(l, effect, next)?;
             let (rt, rf) = currency_guarantees(r, effect, next)?;
-            Ok((lt || rt, lf && rf))
+            Ok((lt.union(&rt), lf.intersect(&rf)))
         }
         "||" => {
             let (Some(l), Some(r)) = (body.get("left"), body.get("right")) else {
-                return Ok((false, false));
+                return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
             let (lt, lf) = currency_guarantees(l, effect, next)?;
             let (rt, rf) = currency_guarantees(r, effect, next)?;
-            Ok((lt && rt, lf || rf))
+            Ok((lt.intersect(&rt), lf.union(&rf)))
         }
         "if-then-else" => {
             let (Some(c), Some(th), Some(el)) =
                 (body.get("if"), body.get("then"), body.get("else"))
             else {
-                return Ok((false, false));
+                return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
             let (ct, cf) = currency_guarantees(c, effect, next)?;
             let (th_t, th_f) = currency_guarantees(th, effect, next)?;
             let (el_t, el_f) = currency_guarantees(el, effect, next)?;
             // In a POL-063 non-skippable `forbid`, `if context.input has currency then
             // context.input.currency == "EUR" else true` fails closed (`true`) when
-            // `currency` is omitted, whereas in a `permit` `else true` would bypass currency!
-            let forbid_fail_closed_guard = effect == CedarEffect::Forbid
-                && is_currency_has_test(c)
-                && is_constant_true(el)
-                && th_t;
-            let when_true = ((ct || th_t) && (cf || el_t)) || forbid_fail_closed_guard;
-            let when_false = (ct || th_f) && (cf || el_f);
+            // `currency` is omitted, scoped strictly to that `has` test's parent path!
+            let base_true = ct.union(&th_t).intersect(&cf.union(&el_t));
+            let when_true = if effect == CedarEffect::Forbid && is_constant_true(el) {
+                if let Some(has_parent) = currency_has_parent(c) {
+                    let guard_scope = CurrencyScope::single(has_parent).intersect(&th_t);
+                    base_true.union(&guard_scope)
+                } else {
+                    base_true
+                }
+            } else {
+                base_true
+            };
+            let when_false = ct.union(&th_f).intersect(&cf.union(&el_f));
             Ok((when_true, when_false))
         }
         "==" => {
             let Some(map) = body.as_object() else {
-                return Ok((false, false));
+                return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
-            let ok = is_valid_iso_currency_eq(map.get("left"), map.get("right"))
-                || is_valid_iso_currency_eq(map.get("right"), map.get("left"));
-            Ok((ok, false))
+            let scope = valid_iso_currency_eq_parent(map.get("left"), map.get("right"))
+                .or_else(|| valid_iso_currency_eq_parent(map.get("right"), map.get("left")))
+                .map_or_else(CurrencyScope::empty, CurrencyScope::single);
+            Ok((scope, CurrencyScope::empty()))
         }
         "!=" => {
             let Some(map) = body.as_object() else {
-                return Ok((false, false));
+                return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
-            let ok = is_valid_iso_currency_eq(map.get("left"), map.get("right"))
-                || is_valid_iso_currency_eq(map.get("right"), map.get("left"));
-            Ok((false, ok))
+            let scope = valid_iso_currency_eq_parent(map.get("left"), map.get("right"))
+                .or_else(|| valid_iso_currency_eq_parent(map.get("right"), map.get("left")))
+                .map_or_else(CurrencyScope::empty, CurrencyScope::single);
+            Ok((CurrencyScope::empty(), scope))
         }
         "in" => {
             let Some(map) = body.as_object() else {
-                return Ok((false, false));
+                return Ok((CurrencyScope::empty(), CurrencyScope::empty()));
             };
-            let ok = is_valid_iso_currency_set_in(map.get("left"), map.get("right"));
-            Ok((ok, false))
+            let scope = valid_iso_currency_set_in_parent(map.get("left"), map.get("right"))
+                .map_or_else(CurrencyScope::empty, CurrencyScope::single);
+            Ok((scope, CurrencyScope::empty()))
         }
-        _ => Ok((false, false)),
+        _ => Ok((CurrencyScope::empty(), CurrencyScope::empty())),
     }
 }
 
-fn is_currency_has_test(expr: &Value) -> bool {
-    let Some(has_body) = expr
+fn currency_has_parent(expr: &Value) -> Option<String> {
+    let has_body = expr
         .as_object()
         .filter(|o| o.len() == 1)
         .and_then(|o| o.get("has"))
-        .and_then(Value::as_object)
-    else {
-        return false;
-    };
-    let Some(attr) = has_body.get("attr").and_then(Value::as_str) else {
-        return false;
-    };
+        .and_then(Value::as_object)?;
+    let attr = has_body.get("attr").and_then(Value::as_str)?;
     if !matches!(attr, "currency" | "currency_code") {
-        return false;
+        return None;
     }
-    has_body.get("left").and_then(attr_path).is_some_and(|p| {
-        p.len() >= 2
-            && p.first().map(String::as_str) == Some("context")
-            && p.get(1).map(String::as_str) == Some("input")
-    })
+    let path = has_body.get("left").and_then(attr_path)?;
+    if path.len() >= 2
+        && path.first().map(String::as_str) == Some("context")
+        && path.get(1).map(String::as_str) == Some("input")
+    {
+        Some(path.get(2..).unwrap_or(&[]).join("."))
+    } else {
+        None
+    }
 }
 
-fn is_valid_iso_currency_eq(attr_side: Option<&Value>, lit_side: Option<&Value>) -> bool {
-    let (Some(path), Some(lit)) = (attr_side.and_then(attr_path), scalar_string(lit_side)) else {
-        return false;
-    };
-    path.len() >= 3
+fn valid_iso_currency_eq_parent(
+    attr_side: Option<&Value>,
+    lit_side: Option<&Value>,
+) -> Option<String> {
+    let (path, lit) = (attr_side.and_then(attr_path)?, scalar_string(lit_side)?);
+    if path.len() >= 3
         && path.first().map(String::as_str) == Some("context")
         && path.get(1).map(String::as_str) == Some("input")
         && matches!(
@@ -1063,12 +1165,19 @@ fn is_valid_iso_currency_eq(attr_side: Option<&Value>, lit_side: Option<&Value>)
             Some("currency" | "currency_code")
         )
         && ISO_4217_CODES.contains(&lit)
+    {
+        let parent_end = path.len().saturating_sub(1);
+        Some(path.get(2..parent_end).unwrap_or(&[]).join("."))
+    } else {
+        None
+    }
 }
 
-fn is_valid_iso_currency_set_in(attr_side: Option<&Value>, set_side: Option<&Value>) -> bool {
-    let Some(path) = attr_side.and_then(attr_path) else {
-        return false;
-    };
+fn valid_iso_currency_set_in_parent(
+    attr_side: Option<&Value>,
+    set_side: Option<&Value>,
+) -> Option<String> {
+    let path = attr_side.and_then(attr_path)?;
     if !(path.len() >= 3
         && path.first().map(String::as_str) == Some("context")
         && path.get(1).map(String::as_str) == Some("input")
@@ -1077,27 +1186,30 @@ fn is_valid_iso_currency_set_in(attr_side: Option<&Value>, set_side: Option<&Val
             Some("currency" | "currency_code")
         ))
     {
-        return false;
+        return None;
     }
-    let Some(items) = set_side
+    let items = set_side
         .and_then(Value::as_object)
         .filter(|o| o.len() == 1)
         .and_then(|o| o.get("Set"))
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    !items.is_empty()
+        .and_then(Value::as_array)?;
+    if !items.is_empty()
         && items
             .iter()
             .all(|item| scalar_string(Some(item)).is_some_and(|s| ISO_4217_CODES.contains(&s)))
+    {
+        let parent_end = path.len().saturating_sub(1);
+        Some(path.get(2..parent_end).unwrap_or(&[]).join("."))
+    } else {
+        None
+    }
 }
 
 fn verify_amount_comparisons_guarded(
     expr: &Value,
     effect: CedarEffect,
     polarity: bool,
-    assumed_currency: bool,
+    assumed_currency: &CurrencyScope,
     rule_id: &RuleId,
     depth: usize,
 ) -> Result<(), ProofError> {
@@ -1131,22 +1243,10 @@ fn verify_amount_comparisons_guarded(
                     if polarity {
                         let lg = currency_guarantees(l, effect, next)?.0;
                         let rg = currency_guarantees(r, effect, next)?.0;
-                        verify_amount_comparisons_guarded(
-                            l,
-                            effect,
-                            true,
-                            assumed_currency || rg,
-                            rule_id,
-                            next,
-                        )?;
-                        verify_amount_comparisons_guarded(
-                            r,
-                            effect,
-                            true,
-                            assumed_currency || lg,
-                            rule_id,
-                            next,
-                        )?;
+                        let for_l = assumed_currency.union(&rg);
+                        let for_r = assumed_currency.union(&lg);
+                        verify_amount_comparisons_guarded(l, effect, true, &for_l, rule_id, next)?;
+                        verify_amount_comparisons_guarded(r, effect, true, &for_r, rule_id, next)?;
                     } else {
                         // De Morgan: `!(A && B)` is `(!A) || (!B)` — neither side guarantees the other!
                         verify_amount_comparisons_guarded(
@@ -1193,22 +1293,10 @@ fn verify_amount_comparisons_guarded(
                         // De Morgan: `!(A || B)` is `(!A) && (!B)` — both must be false!
                         let lg_false = currency_guarantees(l, effect, next)?.1;
                         let rg_false = currency_guarantees(r, effect, next)?.1;
-                        verify_amount_comparisons_guarded(
-                            l,
-                            effect,
-                            false,
-                            assumed_currency || rg_false,
-                            rule_id,
-                            next,
-                        )?;
-                        verify_amount_comparisons_guarded(
-                            r,
-                            effect,
-                            false,
-                            assumed_currency || lg_false,
-                            rule_id,
-                            next,
-                        )?;
+                        let for_l = assumed_currency.union(&rg_false);
+                        let for_r = assumed_currency.union(&lg_false);
+                        verify_amount_comparisons_guarded(l, effect, false, &for_l, rule_id, next)?;
+                        verify_amount_comparisons_guarded(r, effect, false, &for_r, rule_id, next)?;
                     }
                     return Ok(());
                 }
@@ -1226,21 +1314,13 @@ fn verify_amount_comparisons_guarded(
                         rule_id,
                         next,
                     )?;
+                    let for_th = assumed_currency.union(&ct);
+                    let for_el = assumed_currency.union(&cf);
                     verify_amount_comparisons_guarded(
-                        th,
-                        effect,
-                        polarity,
-                        assumed_currency || ct,
-                        rule_id,
-                        next,
+                        th, effect, polarity, &for_th, rule_id, next,
                     )?;
                     verify_amount_comparisons_guarded(
-                        el,
-                        effect,
-                        polarity,
-                        assumed_currency || cf,
-                        rule_id,
-                        next,
+                        el, effect, polarity, &for_el, rule_id, next,
                     )?;
                     return Ok(());
                 }
@@ -1251,7 +1331,8 @@ fn verify_amount_comparisons_guarded(
                     record_input_attrs_recursive(map.get("left"), &mut local_attrs, next)?;
                     record_input_attrs_recursive(map.get("right"), &mut local_attrs, next)?;
                     for attr in local_attrs {
-                        if is_unqualified_amount_attr(&attr) && !assumed_currency {
+                        if is_unqualified_amount_attr(&attr) && !assumed_currency.covers_attr(&attr)
+                        {
                             return Err(ProofError::UnqualifiedAmountWithoutCurrency {
                                 rule: rule_id.clone(),
                                 attribute: attr,
@@ -1279,7 +1360,7 @@ fn verify_amount_comparisons_guarded(
                     Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
                 }
                 for attr in local_attrs {
-                    if is_unqualified_amount_attr(&attr) && !assumed_currency {
+                    if is_unqualified_amount_attr(&attr) && !assumed_currency.covers_attr(&attr) {
                         return Err(ProofError::UnqualifiedAmountWithoutCurrency {
                             rule: rule_id.clone(),
                             attribute: attr,
@@ -1319,6 +1400,117 @@ fn verify_amount_comparisons_guarded(
         }
     }
     Ok(())
+}
+
+/// Rejects comparison operands that wrap a monetary attribute inside arithmetic
+/// (`+`, `-`, `*`, `neg`) or a conditional (`if-then-else`) (`CCA-006`).
+fn reject_complex_monetary_operands(
+    expr: &Value,
+    schema_decimals: &BTreeSet<String>,
+    depth: usize,
+) -> Result<(), ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
+    }
+    let Some(obj) = expr.as_object() else {
+        return Ok(());
+    };
+    let next = depth.saturating_add(1);
+    if obj.len() == 1
+        && let Some((op, body)) = obj.iter().next()
+    {
+        let mut operands: Vec<&Value> = Vec::new();
+        match op.as_str() {
+            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                if let Some(map) = body.as_object() {
+                    if let Some(l) = map.get("left") {
+                        operands.push(l);
+                    }
+                    if let Some(r) = map.get("right") {
+                        operands.push(r);
+                    }
+                }
+            }
+            "lessThan" | "lessThanOrEqual" | "greaterThan" | "greaterThanOrEqual" => match body {
+                Value::Array(args) => operands.extend(args.iter()),
+                Value::Object(map) => {
+                    if let Some(l) = map.get("left") {
+                        operands.push(l);
+                    }
+                    if let Some(Value::Array(args)) = map.get("args") {
+                        operands.extend(args.iter());
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            },
+            _ => {}
+        }
+        for operand in operands {
+            if operand_uses_arithmetic_or_conditional(operand, next)? {
+                let mut attrs = BTreeSet::new();
+                record_input_attrs_recursive(Some(operand), &mut attrs, next)?;
+                if attrs
+                    .iter()
+                    .any(|a| is_monetary_attr(a) || schema_decimals.contains(a))
+                {
+                    return Err(ProofError::UninspectablePolicy(
+                        "monetary comparison operand uses arithmetic or conditional expression"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    for val in obj.values() {
+        match val {
+            Value::Object(_) => reject_complex_monetary_operands(val, schema_decimals, next)?,
+            Value::Array(items) => {
+                for item in items {
+                    reject_complex_monetary_operands(item, schema_decimals, next)?;
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn operand_uses_arithmetic_or_conditional(expr: &Value, depth: usize) -> Result<bool, ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
+    }
+    let Some(obj) = expr.as_object() else {
+        return Ok(false);
+    };
+    if obj.len() == 1
+        && let Some((op, _)) = obj.iter().next()
+        && matches!(op.as_str(), "+" | "-" | "*" | "neg" | "if-then-else")
+    {
+        return Ok(true);
+    }
+    let next = depth.saturating_add(1);
+    for val in obj.values() {
+        match val {
+            Value::Object(_) => {
+                if operand_uses_arithmetic_or_conditional(val, next)? {
+                    return Ok(true);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if operand_uses_arithmetic_or_conditional(item, next)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 fn collect_all_compared_input_attrs(
@@ -1987,6 +2179,7 @@ pub(crate) fn prove_floor_monotonicity(
         owner: RuleId::PLATFORM.to_owned(),
         error,
     })?;
+    reject_floor_validation_warnings(&cand_source)?;
 
     let prev_rule_set: BTreeSet<RuleId> = prev_floor.rule_ids().cloned().collect();
     let exceptions: BTreeSet<RuleId> = floor_exceptions.iter().cloned().collect();
@@ -2013,53 +2206,104 @@ pub(crate) fn prove_floor_monotonicity(
 
     let probe_ns =
         Namespace::parse("probe").map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
-    let probe_team_cedar = "@id(\"allow-probe\")\npermit (principal, action, resource) when { principal.namespace == \"probe\" };";
 
-    let prev_team = TeamPolicy::load(
-        probe_ns.clone(),
-        &BundleSource {
-            annotation_semantics: ANNOTATION_SEMANTICS,
-            version: BundleVersion(1),
-            schema: prev_schema,
-            policies: probe_team_cedar,
-        },
-    )
-    .map_err(|error| ProofError::EngineLoad {
-        owner: probe_ns.as_str().to_owned(),
-        error,
-    })?;
-    let cand_team = TeamPolicy::load(
-        probe_ns.clone(),
-        &BundleSource {
-            annotation_semantics: ANNOTATION_SEMANTICS,
-            version: BundleVersion(2),
-            schema: candidate_schema,
-            policies: probe_team_cedar,
-        },
-    )
-    .map_err(|error| ProofError::EngineLoad {
-        owner: probe_ns.as_str().to_owned(),
-        error,
-    })?;
+    // CCA-037: Collect every namespace appearing in `recorded_corpus` (plus `probe`)
+    // so recorded corpus entries evaluate against their real team namespaces instead
+    // of silently returning `Deny(NoBundle)` on both baseline and candidate!
+    let mut corpus_namespaces: BTreeSet<Namespace> = BTreeSet::new();
+    corpus_namespaces.insert(probe_ns.clone());
+    for entry in recorded_corpus {
+        if let Some(p_ns) = entry.principal.id.namespace() {
+            corpus_namespaces.insert(p_ns);
+        }
+        corpus_namespaces.insert(entry.resource.namespace.clone());
+    }
 
-    let prev_store = PolicyStore::new(trust_domain.clone(), prev_filtered_floor, [prev_team])
+    let mut prev_teams = Vec::with_capacity(corpus_namespaces.len());
+    let mut cand_teams = Vec::with_capacity(corpus_namespaces.len());
+    for ns in &corpus_namespaces {
+        let ns_str = ns.as_str();
+        let stub_cedar = format!(
+            "@id(\"allow-{ns_str}-principal\")\npermit (principal, action, resource) when {{ principal.namespace == \"{ns_str}\" }};\n@id(\"allow-{ns_str}-resource\")\npermit (principal, action, resource) when {{ resource.namespace == \"{ns_str}\" }};"
+        );
+        let prev_team = TeamPolicy::load(
+            ns.clone(),
+            &BundleSource {
+                annotation_semantics: ANNOTATION_SEMANTICS,
+                version: BundleVersion(1),
+                schema: prev_schema,
+                policies: &stub_cedar,
+            },
+        )
+        .map_err(|error| ProofError::EngineLoad {
+            owner: ns_str.to_owned(),
+            error,
+        })?;
+        let cand_team = TeamPolicy::load(
+            ns.clone(),
+            &BundleSource {
+                annotation_semantics: ANNOTATION_SEMANTICS,
+                version: BundleVersion(2),
+                schema: candidate_schema,
+                policies: &stub_cedar,
+            },
+        )
+        .map_err(|error| ProofError::EngineLoad {
+            owner: ns_str.to_owned(),
+            error,
+        })?;
+        prev_teams.push(prev_team);
+        cand_teams.push(cand_team);
+    }
+
+    let prev_store = PolicyStore::new(trust_domain.clone(), prev_filtered_floor, prev_teams)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
-    let cand_store = PolicyStore::new(trust_domain.clone(), cand_floor, [cand_team])
+    let cand_store = PolicyStore::new(trust_domain.clone(), cand_floor, cand_teams)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
 
     // Layer A: Evaluate synthesized boundary probes + caller's recorded corpus through
-    // `tatarus_policy::evaluate` (`RMP-049`).
-    let mut probes = synthesize_floor_probes(
+    // `tatarus_policy::evaluate` (`RMP-049`, `CCA-037`).
+    let probes = synthesize_floor_probes(
         trust_domain,
         &probe_ns,
         prev_schema,
         &prev_non_excepted_cedar,
         candidate_floor_cedar,
     )?;
-    probes.extend(recorded_corpus.iter().cloned());
 
     for probe in &probes {
         let old_dec = evaluate(&prev_store, probe);
+        let new_dec = evaluate(&cand_store, probe);
+        if let Some(weakened_rule) = floor_decision_weakened(&old_dec, &new_dec) {
+            return Err(ProofError::FloorMonotonicityViolation(Box::new(
+                FloorCounterexample {
+                    weakened_rule,
+                    previous_outcome: OutcomeSummary::from_decision(&old_dec),
+                    candidate_outcome: OutcomeSummary::from_decision(&new_dec),
+                    probe_description: format!(
+                        "{} -> {}/{} ({:?})",
+                        probe.principal.id,
+                        probe.resource.backend,
+                        probe.resource.name,
+                        probe.action
+                    ),
+                },
+            )));
+        }
+    }
+    for probe in recorded_corpus {
+        let old_dec = evaluate(&prev_store, probe);
+        if let Decision::Deny(ref denial) = old_dec
+            && denial.deciding_rule().is_none()
+        {
+            return Err(ProofError::UninspectablePolicy(format!(
+                "recorded corpus entry {} -> {}/{} failed baseline evaluation without a floor rule ({:?})",
+                probe.principal.id,
+                probe.resource.backend,
+                probe.resource.name,
+                denial.reason()
+            )));
+        }
         let new_dec = evaluate(&cand_store, probe);
         if let Some(weakened_rule) = floor_decision_weakened(&old_dec, &new_dec) {
             return Err(ProofError::FloorMonotonicityViolation(Box::new(
@@ -2349,10 +2593,32 @@ fn policy_subsumes(
 
 fn principal_subsumes(broad: PrincipalConstraint, narrow: PrincipalConstraint) -> bool {
     match broad {
-        PrincipalConstraint::Any | PrincipalConstraint::Is(_) => true,
-        PrincipalConstraint::Eq(_) | PrincipalConstraint::In(_) | PrincipalConstraint::IsIn(..) => {
-            broad == narrow
+        PrincipalConstraint::Any => true,
+        PrincipalConstraint::Is(ref b_ty) => {
+            b_ty.to_string() == "Tatarus::Agent"
+                || matches!(
+                    narrow,
+                    PrincipalConstraint::Is(ref n_ty) | PrincipalConstraint::IsIn(ref n_ty, _)
+                        if n_ty == b_ty
+                )
         }
+        PrincipalConstraint::In(ref b_uid) => matches!(
+            narrow,
+            PrincipalConstraint::Eq(ref n_uid)
+                | PrincipalConstraint::In(ref n_uid)
+                | PrincipalConstraint::IsIn(_, ref n_uid)
+                if n_uid == b_uid
+        ),
+        PrincipalConstraint::IsIn(ref b_ty, ref b_uid) => {
+            broad == narrow
+                || (b_ty.to_string() == "Tatarus::Agent"
+                    && matches!(
+                        narrow,
+                        PrincipalConstraint::Eq(ref n_uid) | PrincipalConstraint::In(ref n_uid)
+                            if n_uid == b_uid
+                    ))
+        }
+        PrincipalConstraint::Eq(_) => broad == narrow,
     }
 }
 
@@ -2381,10 +2647,32 @@ fn action_subsumes(broad: &ActionConstraint, narrow: &ActionConstraint) -> bool 
 
 fn resource_subsumes(broad: ResourceConstraint, narrow: ResourceConstraint) -> bool {
     match broad {
-        ResourceConstraint::Any | ResourceConstraint::Is(_) => true,
-        ResourceConstraint::Eq(_) | ResourceConstraint::In(_) | ResourceConstraint::IsIn(..) => {
-            broad == narrow
+        ResourceConstraint::Any => true,
+        ResourceConstraint::Is(ref b_ty) => {
+            b_ty.to_string() == "Tatarus::Tool"
+                || matches!(
+                    narrow,
+                    ResourceConstraint::Is(ref n_ty) | ResourceConstraint::IsIn(ref n_ty, _)
+                        if n_ty == b_ty
+                )
         }
+        ResourceConstraint::In(ref b_uid) => matches!(
+            narrow,
+            ResourceConstraint::Eq(ref n_uid)
+                | ResourceConstraint::In(ref n_uid)
+                | ResourceConstraint::IsIn(_, ref n_uid)
+                if n_uid == b_uid
+        ),
+        ResourceConstraint::IsIn(ref b_ty, ref b_uid) => {
+            broad == narrow
+                || (b_ty.to_string() == "Tatarus::Tool"
+                    && matches!(
+                        narrow,
+                        ResourceConstraint::Eq(ref n_uid) | ResourceConstraint::In(ref n_uid)
+                            if n_uid == b_uid
+                    ))
+        }
+        ResourceConstraint::Eq(_) => broad == narrow,
     }
 }
 

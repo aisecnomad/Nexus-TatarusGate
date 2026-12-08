@@ -269,6 +269,14 @@ pub enum RolloutError {
         "rollback candidates must be staged via stage_verified_bundle with a two-signer platform envelope"
     )]
     UnverifiedRollbackRejected,
+    /// `CCA-038`: A rollback candidate's policy content digest does not match any previously published bundle.
+    #[error(
+        "rollback candidate policy content was never previously published in this rollout pipeline"
+    )]
+    RollbackContentNotPreviouslyPublished,
+    /// `CCA-042`: Canary thresholds or observed traffic window are invalid (e.g. `min_canary_requests == 0` or `denials > total_requests`).
+    #[error("invalid canary configuration or traffic window: {0}")]
+    InvalidCanaryInput(&'static str),
 }
 
 /// Staged policy rollout state machine (`POL-134..135`, `POL-141`, `MODE-168..170`, `MODE-181`).
@@ -276,15 +284,22 @@ pub enum RolloutError {
 /// Guarantees that:
 /// 1. Normal candidates traverse `Staged -> Linted -> Proved -> ScenariosPassed -> ShadowEvaluated -> CanaryRunning -> CanaryPassed -> Published` in exact order (`POL-134`).
 /// 2. No un-canaried or failed-canary candidate is ever named in [`Self::freshness_bundle_fields`] (`POL-141`, `MODE-168`).
-/// 3. Verified rollback bundles (`is_rollback = true`) publish immediately without waiting for a canary (`MODE-170`).
+/// 3. Verified rollback bundles (`is_rollback = true`) pass full schema/policy/confinement proofs, match a previously published content digest whenever published history is tracked (`CCA-038`), and publish without waiting for a canary (`MODE-170`).
 /// 4. While administration is idle or down, [`Self::freshness_bundle_fields`] continues naming `last_published` (`MODE-181`).
+///
+/// Note on canary scope (`CCA-042`): [`Self::evaluate_canary`] guards against **over-restriction**
+/// (denial-rate and `policy_error` spikes). Protection against **under-restriction** (floor
+/// weakening) is enforced at publish-proof time by [`crate::proofs::prove_platform_bundle`].
 #[derive(Debug, Clone)]
 pub struct RolloutPipeline {
     last_published: PublishedBundleRecord,
+    published_content_digests: std::collections::BTreeSet<tatarus_core::Sha256Digest>,
+    require_published_rollback_history: bool,
     candidate_version: Option<BundleVersion>,
     candidate_semantics: u32,
     candidate_is_rollback: bool,
     candidate_verified_rollback: bool,
+    candidate_content_digest: Option<tatarus_core::Sha256Digest>,
     require_verified_rollbacks: bool,
     stage: Option<RolloutStage>,
     stage_log: Vec<&'static str>,
@@ -300,10 +315,13 @@ impl RolloutPipeline {
                 published_at: initial_published_at,
                 is_rollback: false,
             },
+            published_content_digests: std::collections::BTreeSet::new(),
+            require_published_rollback_history: false,
             candidate_version: None,
             candidate_semantics: 1,
             candidate_is_rollback: false,
             candidate_verified_rollback: false,
+            candidate_content_digest: None,
             require_verified_rollbacks: false,
             stage: None,
             stage_log: Vec::new(),
@@ -317,6 +335,58 @@ impl RolloutPipeline {
     pub const fn with_require_verified_rollbacks(mut self, require: bool) -> Self {
         self.require_verified_rollbacks = require;
         self
+    }
+
+    /// Configures whether every rollback candidate MUST match the policy content digest
+    /// (`policy_schema`, `floor_cedar`, `teams`) of a bundle previously recorded in this
+    /// pipeline's published history (`CCA-038`).
+    #[must_use]
+    pub const fn with_require_published_rollback_history(mut self, require: bool) -> Self {
+        self.require_published_rollback_history = require;
+        self
+    }
+
+    /// Records the canonical policy content digest of a previously published platform
+    /// bundle so future rollback candidates can be verified against it (`CCA-038`).
+    pub fn record_published_content_digest(&mut self, digest: tatarus_core::Sha256Digest) {
+        self.published_content_digests.insert(digest);
+    }
+
+    /// Computes the version-independent canonical policy content digest of a
+    /// [`crate::bundle::PolicyBundleDocument`] (`CCA-038`).
+    ///
+    /// # Errors
+    /// Returns [`RolloutError::BundleVerification`] if `doc` is not a platform bundle
+    /// or cannot be canonically encoded.
+    pub fn platform_content_digest(
+        doc: &crate::bundle::PolicyBundleDocument,
+    ) -> Result<tatarus_core::Sha256Digest, RolloutError> {
+        let crate::bundle::PolicyBundleKind::Platform {
+            floor_cedar, teams, ..
+        } = &doc.kind
+        else {
+            return Err(RolloutError::BundleVerification(
+                "content digest requires a platform policy bundle".to_owned(),
+            ));
+        };
+        #[derive(serde::Serialize)]
+        struct PlatformContent<'a> {
+            trust_domain: &'a tatarus_core::TrustDomain,
+            annotation_semantics: u32,
+            policy_schema: &'a str,
+            floor_cedar: &'a str,
+            teams: &'a [crate::bundle::TeamBundleEntry],
+        }
+        let payload = PlatformContent {
+            trust_domain: &doc.trust_domain,
+            annotation_semantics: doc.annotation_semantics,
+            policy_schema: &doc.policy_schema,
+            floor_cedar,
+            teams,
+        };
+        let bytes = tatarus_canon::canonical_bytes_of(&payload)
+            .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
+        Ok(tatarus_crypto::sha256(&bytes))
     }
 
     /// Currently published bundle named in freshness timestamps (`MODE-168`, `MODE-181`).
@@ -350,36 +420,79 @@ impl RolloutPipeline {
         }
     }
 
-    /// Cryptographically verifies a signed DSSE **platform** policy bundle against `roots`
-    /// and stages it, deriving `version`, `annotation_semantics`, and `is_rollback` directly
-    /// from the two-signer-verified [`crate::bundle::PolicyBundleDocument`] (`F105-4`, `AG-AUD-006`).
+    /// Cryptographically verifies a signed DSSE **platform** policy bundle against `roots`,
+    /// proves its schema, platform floor, and team confinement rules (`CCA-038`), verifies
+    /// rollback content against previously published history whenever history tracking is
+    /// enabled, and stages it (`F105-4`, `AG-AUD-006`).
     ///
     /// Rejects single-signer [`crate::bundle::PolicyBundleKind::Team`] bundles so a team
     /// signer can never stage a fleet rollout or bypass canary via `is_rollback: true`.
     ///
     /// # Errors
-    /// Returns [`RolloutError::BundleVerification`] on DSSE/signer/schema failure or if
-    /// the envelope is not a platform bundle, or [`RolloutError::CandidateVersionNotHigher`]
-    /// if `doc.version <= last_published.version`.
+    /// Returns [`RolloutError::BundleVerification`] on DSSE/signer/schema/proof failure or if
+    /// the envelope is not a platform bundle,
+    /// [`RolloutError::RollbackContentNotPreviouslyPublished`] if a rollback bundle carries
+    /// uncanaried policy content while published history is tracked, or
+    /// [`RolloutError::CandidateVersionNotHigher`] if `doc.version <= last_published.version`.
     pub fn stage_verified_bundle(
         &mut self,
         envelope: &tatarus_crypto::dsse::Envelope,
         roots: &tatarus_trust::TrustRoots,
         as_of: UnixMillis,
     ) -> Result<crate::bundle::PolicyBundleDocument, RolloutError> {
-        let (doc, _) = crate::bundle::verify_policy_bundle_envelope(envelope, roots, as_of)
+        let (doc, verified) = crate::bundle::verify_policy_bundle_envelope(envelope, roots, as_of)
             .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
-        if !matches!(doc.kind, crate::bundle::PolicyBundleKind::Platform { .. }) {
+        let crate::bundle::PolicyBundleKind::Platform {
+            ref floor_cedar,
+            ref teams,
+            ..
+        } = doc.kind
+        else {
             return Err(RolloutError::BundleVerification(
                 "fleet rollout requires a two-signer platform policy bundle, not a team bundle"
                     .to_owned(),
             ));
+        };
+
+        // CCA-038: Always verify policy schema, platform floor, and team confinement
+        // proofs on staged bundles — including rollback bundles — before allowing
+        // immediate publication!
+        let parsed_schema = tatarus_policy::PolicySchema::parse(&doc.policy_schema)
+            .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
+        let team_pairs: Vec<(tatarus_core::Namespace, String)> = teams
+            .iter()
+            .map(|t| (t.namespace.clone(), t.cedar.clone()))
+            .collect();
+        let empty_inventory = crate::proofs::TeamInventory::default();
+        let _ = crate::proofs::prove_platform_bundle(&crate::proofs::PlatformProofInput {
+            trust_domain: &doc.trust_domain,
+            version: BundleVersion(doc.version),
+            schema: &parsed_schema,
+            floor_cedar,
+            teams: &team_pairs,
+            previous_floor: None,
+            floor_exceptions: &[],
+            distinct_signer_count: verified.signers().len(),
+            inventory: &empty_inventory,
+            recorded_corpus: &[],
+        })
+        .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
+
+        let content_digest = Self::platform_content_digest(&doc)?;
+        if doc.is_rollback
+            && (self.require_published_rollback_history
+                || !self.published_content_digests.is_empty())
+            && !self.published_content_digests.contains(&content_digest)
+        {
+            return Err(RolloutError::RollbackContentNotPreviouslyPublished);
         }
+
         self.stage_candidate_inner(
             BundleVersion(doc.version),
             doc.annotation_semantics,
             doc.is_rollback,
             doc.is_rollback,
+            Some(content_digest),
         )?;
         Ok(doc)
     }
@@ -391,18 +504,21 @@ impl RolloutPipeline {
     ///
     /// # Errors
     /// Returns [`RolloutError::UnverifiedRollbackRejected`] if `is_rollback` is `true` while
-    /// [`Self::with_require_verified_rollbacks`] is enabled, or
-    /// [`RolloutError::CandidateVersionNotHigher`] if `version <= last_published.version`.
+    /// [`Self::with_require_verified_rollbacks`] or [`Self::with_require_published_rollback_history`]
+    /// is enabled, or [`RolloutError::CandidateVersionNotHigher`] if
+    /// `version <= last_published.version`.
     pub fn stage_candidate(
         &mut self,
         version: BundleVersion,
         annotation_semantics: u32,
         is_rollback: bool,
     ) -> Result<(), RolloutError> {
-        if self.require_verified_rollbacks && is_rollback {
+        if (self.require_verified_rollbacks || self.require_published_rollback_history)
+            && is_rollback
+        {
             return Err(RolloutError::UnverifiedRollbackRejected);
         }
-        self.stage_candidate_inner(version, annotation_semantics, is_rollback, false)
+        self.stage_candidate_inner(version, annotation_semantics, is_rollback, false, None)
     }
 
     fn stage_candidate_inner(
@@ -411,6 +527,7 @@ impl RolloutPipeline {
         annotation_semantics: u32,
         is_rollback: bool,
         verified_rollback: bool,
+        content_digest: Option<tatarus_core::Sha256Digest>,
     ) -> Result<(), RolloutError> {
         if version <= self.last_published.version {
             return Err(RolloutError::CandidateVersionNotHigher {
@@ -422,6 +539,7 @@ impl RolloutPipeline {
         self.candidate_semantics = annotation_semantics;
         self.candidate_is_rollback = is_rollback;
         self.candidate_verified_rollback = verified_rollback;
+        self.candidate_content_digest = content_digest;
         self.stage = Some(RolloutStage::Staged);
         self.stage_log.clear();
         Ok(())
@@ -497,15 +615,20 @@ impl RolloutPipeline {
         }
     }
 
-    /// Evaluates canary traffic against baseline (`POL-135`, `POL-141`).
+    /// Evaluates canary traffic against baseline (`POL-135`, `POL-141`, `CCA-042`).
     ///
+    /// - Rejects `thresholds.min_canary_requests == 0` and malformed telemetry where
+    ///   `denials > total_requests` or `policy_errors > total_requests` (`CCA-042`).
     /// - `policy_error` jumps trigger immediate automatic rollback (`total_requests >= 1`).
     /// - Denial-rate jumps trigger early automatic rollback once a minimum statistical
     ///   floor (`min(min_canary_requests, 10).max(1)`) has been observed so a single
     ///   legitimate denial on request #1 (`1/1 = 10_000 bps`) cannot DoS rollouts (`NTG-SWARM-026`).
+    /// - Guards against over-restriction / error spikes; under-restriction is prevented
+    ///   at proof time by [`crate::proofs::prove_platform_bundle`].
     ///
     /// # Errors
-    /// Returns [`RolloutError::StageOrderViolation`] unless [`RolloutStage::CanaryRunning`].
+    /// Returns [`RolloutError::StageOrderViolation`] unless [`RolloutStage::CanaryRunning`],
+    /// or [`RolloutError::InvalidCanaryInput`] if thresholds or traffic counts are invalid.
     pub fn evaluate_canary(
         &mut self,
         baseline: TrafficWindow,
@@ -513,6 +636,21 @@ impl RolloutPipeline {
         thresholds: CanaryThresholds,
     ) -> Result<CanaryOutcome, RolloutError> {
         self.expect_stage(&RolloutStage::CanaryRunning, "canary_evaluate")?;
+
+        if thresholds.min_canary_requests == 0 {
+            return Err(RolloutError::InvalidCanaryInput(
+                "min_canary_requests must be at least 1",
+            ));
+        }
+        if baseline.denials > baseline.total_requests
+            || baseline.policy_errors > baseline.total_requests
+            || canary.denials > canary.total_requests
+            || canary.policy_errors > canary.total_requests
+        {
+            return Err(RolloutError::InvalidCanaryInput(
+                "denials and policy_errors must not exceed total_requests",
+            ));
+        }
 
         if canary.total_requests > 0 {
             let max_error = baseline
@@ -601,8 +739,17 @@ impl RolloutPipeline {
         };
 
         if self.candidate_is_rollback {
-            if self.require_verified_rollbacks && !self.candidate_verified_rollback {
+            if (self.require_verified_rollbacks || self.require_published_rollback_history)
+                && !self.candidate_verified_rollback
+            {
                 return Err(RolloutError::UnverifiedRollbackRejected);
+            }
+            if self.require_published_rollback_history
+                && !self
+                    .candidate_content_digest
+                    .is_some_and(|d| self.published_content_digests.contains(&d))
+            {
+                return Err(RolloutError::RollbackContentNotPreviouslyPublished);
             }
             match &self.stage {
                 Some(RolloutStage::Staged | RolloutStage::Linted | RolloutStage::Proved) => {}
@@ -640,6 +787,9 @@ impl RolloutPipeline {
             published_at,
             is_rollback: self.candidate_is_rollback,
         };
+        if let Some(digest) = self.candidate_content_digest {
+            self.published_content_digests.insert(digest);
+        }
         self.last_published = record.clone();
         self.stage = Some(RolloutStage::Published { published_at });
         self.stage_log.push(if self.candidate_is_rollback {

@@ -115,13 +115,16 @@ def _reject_lone_surrogates(text: str) -> None:
         i += 6
 
 
+_ASCII_HEX = frozenset("0123456789abcdefABCDEF")
+
+
 def _hex4(text: str, at: int) -> int | None:
     if at + 4 > len(text):
         return None
-    try:
-        return int(text[at : at + 4], 16)
-    except ValueError:
+    chunk = text[at : at + 4]
+    if not all(char in _ASCII_HEX for char in chunk):
         return None
+    return int(chunk, 16)
 
 
 def _is_ascii_digit(char: str) -> bool:

@@ -770,3 +770,198 @@ fn arithmetic_operand_evasion_and_nested_schema_decimal_are_caught_by_proofs() {
         "expected nested schema decimal comparison to fail POL-123, got {vel_err:?}"
     );
 }
+
+#[test]
+fn unmatchable_floor_forbid_nested_currency_scope_complex_monetary_and_corpus_checks_fail_closed() {
+    let keyring = make_keyring();
+    let finance = Namespace::parse("finance").unwrap();
+    let backend = make_payments_backend(true);
+    let base_schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    let rich_schema = tatarus_policy::PolicySchema::parse(&format!(
+        "{}\n",
+        base_schema.text().replace(
+            "amount_usd?: decimal",
+            "amount?: Long,\n        currency?: String,\n        amount_usd?: decimal,\n        fee?: { amount?: Long, currency?: String }"
+        )
+    ))
+    .unwrap();
+    let inv = TeamInventory::from_owned_backends([(finance.clone(), backend)]);
+
+    // 1. CC-SWARM-005: An unmatchable/impossible platform floor forbid (`resource.name == "a" && resource.name == "b"` or `when { false }`)
+    // MUST be rejected at proof time (never silently downgraded to a warning).
+    let impossible_floor = r#"
+        @id("dead-floor-rule")
+        forbid (principal, action, resource)
+        when {
+            false
+        };
+    "#;
+    let floor_err = tatarus_pap::prove_platform_bundle(&tatarus_pap::proofs::PlatformProofInput {
+        trust_domain: &keyring.trust_domain,
+        version: BundleVersion(1),
+        schema: &rich_schema,
+        floor_cedar: impossible_floor,
+        teams: &[],
+        previous_floor: None,
+        floor_exceptions: &[],
+        distinct_signer_count: 2,
+        inventory: &inv,
+        recorded_corpus: &[],
+    })
+    .unwrap_err();
+    assert!(
+        matches!(floor_err, ProofError::UninspectablePolicy { .. }),
+        "expected impossible floor rule to fail closed with UninspectablePolicy, got {floor_err:?}"
+    );
+
+    // 2. CCA-006 (part A): `fee.currency == "USD"` MUST NOT satisfy the currency guard for top-level `amount`!
+    let cross_scope_currency = r#"
+        @id("wrong-scope-currency")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            context.input has amount &&
+            context.input has fee &&
+            context.input.fee has currency &&
+            context.input.fee.currency == "USD" &&
+            context.input.amount < 500
+        };
+    "#;
+    let scope_err = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &rich_schema,
+        cross_scope_currency,
+        &inv,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            scope_err,
+            ProofError::UnqualifiedAmountWithoutCurrency { ref attribute, .. } if attribute == "amount"
+        ),
+        "expected nested fee.currency not to satisfy top-level amount currency guard, got {scope_err:?}"
+    );
+
+    // Positive control: `fee.currency == "USD"` DOES guard `fee.amount` in the same parent scope!
+    let matched_scope_currency = r#"
+        @id("matched-scope-currency")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            context.input has fee &&
+            context.input.fee has currency &&
+            context.input.fee has amount &&
+            context.input.fee.currency == "USD" &&
+            context.input.fee.amount < 500
+        };
+    "#;
+    assert!(
+        prove_team_bundle(
+            &keyring.trust_domain,
+            &finance,
+            BundleVersion(1),
+            &rich_schema,
+            matched_scope_currency,
+            &inv,
+        )
+        .is_ok()
+    );
+
+    // 3. CCA-006 (part B): Complex arithmetic (`amount * 1 < 500`) even WITH valid currency and velocity limit
+    // MUST fail closed as `UninspectablePolicy` because static reasoning cannot verify scaled monetary semantics.
+    let complex_arith = r#"
+        @id("scaled-amount")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            context.input has amount &&
+            context.input has currency &&
+            context.input.currency == "USD" &&
+            (context.input.amount * 2) < 500
+        };
+    "#;
+    let arith_err = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &rich_schema,
+        complex_arith,
+        &inv,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(arith_err, ProofError::UninspectablePolicy { .. }),
+        "expected arithmetic over monetary field to fail closed with UninspectablePolicy, got {arith_err:?}"
+    );
+
+    // 4. CCA-037: Recorded corpus replay MUST seed permissive team bundles for real team namespaces
+    // (not only synthetic probe namespaces) so floor weakenings on real traffic are caught, AND
+    // MUST fail closed when a corpus entry belongs to a foreign trust domain.
+    let prev_floor = r#"
+        @id("cap-refund")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            if context.input has amount_usd then
+                context.input.amount_usd.greaterThan(decimal("100.0000"))
+            else
+                true
+        };
+    "#;
+    let weaker_floor = r#"
+        @id("cap-refund")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            if context.input has amount_usd then
+                context.input.amount_usd.greaterThan(decimal("200.0000"))
+            else
+                true
+        };
+    "#;
+    let corpus_input = make_refund_input("150.0000");
+    let mono_err = tatarus_pap::prove_platform_bundle(&tatarus_pap::proofs::PlatformProofInput {
+        trust_domain: &keyring.trust_domain,
+        version: BundleVersion(2),
+        schema: &rich_schema,
+        floor_cedar: weaker_floor,
+        teams: &[],
+        previous_floor: Some((prev_floor, &rich_schema)),
+        floor_exceptions: &[],
+        distinct_signer_count: 2,
+        inventory: &inv,
+        recorded_corpus: &[corpus_input],
+    })
+    .unwrap_err();
+    assert!(
+        matches!(mono_err, ProofError::FloorMonotonicityViolation(_)),
+        "expected real-namespace corpus entry to detect floor weakening, got {mono_err:?}"
+    );
+
+    // Foreign trust-domain corpus entry must fail closed instead of looking like a legitimate baseline deny.
+    let mut foreign_input = make_refund_input("50.0000");
+    foreign_input.principal.id =
+        tatarus_core::SpiffeId::parse("spiffe://evil.tatarus.internal/ns/finance/sa/agent")
+            .unwrap();
+    let foreign_err =
+        tatarus_pap::prove_platform_bundle(&tatarus_pap::proofs::PlatformProofInput {
+            trust_domain: &keyring.trust_domain,
+            version: BundleVersion(2),
+            schema: &rich_schema,
+            floor_cedar: prev_floor,
+            teams: &[],
+            previous_floor: Some((prev_floor, &rich_schema)),
+            floor_exceptions: &[],
+            distinct_signer_count: 2,
+            inventory: &inv,
+            recorded_corpus: &[foreign_input],
+        })
+        .unwrap_err();
+    assert!(
+        matches!(foreign_err, ProofError::UninspectablePolicy { .. }),
+        "expected foreign-domain corpus entry to fail closed with UninspectablePolicy, got {foreign_err:?}"
+    );
+}
