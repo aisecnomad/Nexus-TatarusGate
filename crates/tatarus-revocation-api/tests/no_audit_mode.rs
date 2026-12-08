@@ -111,15 +111,37 @@ fn signed_revocation_reader_policy_refuses_every_audit_or_log_only_key() {
 
 #[test]
 fn revocation_wire_and_kill_schemas_reject_audit_and_log_only_keys() {
-    let bad_pull = br#"{"audit_mode":true,"challenge":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head":{"hash":null,"seq":0}}"#;
+    let valid_pull = br#"{"challenge":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"head":{"hash":null,"sequence":0}}"#;
+    assert!(
+        parse_as::<PullRequest>(valid_pull, &Limits::DEFAULT).is_ok(),
+        "baseline PullRequest must be structurally valid"
+    );
+    let bad_pull = br#"{"audit_mode":true,"challenge":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"head":{"hash":null,"sequence":0}}"#;
     assert!(parse_as::<PullRequest>(bad_pull, &Limits::DEFAULT).is_err());
 
+    let valid_kill = br#"{"owner":"op","reason_code":"incident","selector":{"kind":"transaction","tenant":"t","value":"x"}}"#;
+    assert!(
+        parse_as::<Kill>(valid_kill, &Limits::DEFAULT).is_ok(),
+        "baseline Kill must be structurally valid"
+    );
     let bad_kill = br#"{"log_only":true,"owner":"op","reason_code":"incident","selector":{"kind":"transaction","tenant":"t","value":"x"}}"#;
     assert!(parse_as::<Kill>(bad_kill, &Limits::DEFAULT).is_err());
 
-    let bad_kill_req = br#"{"cluster":"c","kill":{"owner":"op","reason_code":"incident","selector":{"kind":"transaction","tenant":"t","value":"x"}},"mode":"audit"}"#;
+    let valid_kill_req = br#"{"authority_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"challenge":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"cluster":"c","kill":{"owner":"op","reason_code":"incident","selector":{"kind":"transaction","tenant":"t","value":"x"}}}"#;
+    assert!(
+        parse_as::<KillRequest>(valid_kill_req, &Limits::DEFAULT).is_ok(),
+        "baseline KillRequest must be structurally valid"
+    );
+    let bad_kill_req = br#"{"authority_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"challenge":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"cluster":"c","kill":{"owner":"op","reason_code":"incident","selector":{"kind":"transaction","tenant":"t","value":"x"}},"mode":"audit"}"#;
     assert!(parse_as::<KillRequest>(bad_kill_req, &Limits::DEFAULT).is_err());
 
-    let bad_stream = br#"{"audit":true,"kind":"heartbeat"}"#;
+    let valid_stream = br#"{"data":{"body":{"cluster":"c","domain":"d","head":{"hash":null,"sequence":0},"issued_unix_ms":1},"signature":"sig"},"type":"heartbeat"}"#;
+    assert!(
+        parse_as::<StreamEvent>(valid_stream, &Limits::DEFAULT).is_ok(),
+        "baseline StreamEvent must be structurally valid"
+    );
+    let bad_stream = br#"{"audit":true,"data":{"body":{"cluster":"c","domain":"d","head":{"hash":null,"sequence":0},"issued_unix_ms":1},"signature":"sig"},"type":"heartbeat"}"#;
     assert!(parse_as::<StreamEvent>(bad_stream, &Limits::DEFAULT).is_err());
+    let bad_stream_inner = br#"{"data":{"audit_mode":true,"body":{"cluster":"c","domain":"d","head":{"hash":null,"sequence":0},"issued_unix_ms":1},"signature":"sig"},"type":"heartbeat"}"#;
+    assert!(parse_as::<StreamEvent>(bad_stream_inner, &Limits::DEFAULT).is_err());
 }

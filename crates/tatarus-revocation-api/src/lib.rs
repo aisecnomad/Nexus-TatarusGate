@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -159,7 +159,11 @@ async fn handle(
                 return refuse(Reason::UnsupportedOperation, Stage::Validate);
             };
             match read_json::<Head>(request, deadline).await {
-                Ok(head) => subscriptions.open(&state.authority, head, deadline).await,
+                Ok(head) => {
+                    subscriptions
+                        .open(peer.spiffe_id(), &state.authority, head, deadline)
+                        .await
+                }
                 Err((reason, stage)) => refuse(reason, stage),
             }
         }
@@ -193,6 +197,19 @@ async fn read_json<T: DeserializeOwned>(
     parse_as(&body, &REQUEST_LIMITS).map_err(|_| (Reason::MalformedRequest, Stage::Validate))
 }
 
+/// Acquires the revocation authority mutex, recovering from poisoning rather
+/// than permanently blackholing distribution reads/streams.
+///
+/// # Invariants
+/// `Authority::commit_entry` durably appends to the signed revocation journal
+/// before performing only panic-free in-memory updates (`saturating_add`,
+/// `BTreeMap::insert`, `Vec::push`), and revocations are strictly append-only
+/// and monotonic. Recovering a poisoned guard preserves fail-closed serving
+/// from consistent `entries`/`revoked` state.
+pub(crate) fn lock_authority(authority: &Mutex<Authority>) -> MutexGuard<'_, Authority> {
+    authority.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 async fn pull_page(
     request: PullRequest,
     state: &Distribution,
@@ -204,9 +221,7 @@ async fn pull_page(
     let authority = state.authority.clone();
     let snapshot = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let page = authority
-            .lock()
-            .map_err(|_| ())?
+        let page = lock_authority(&authority)
             .pull_page(&request)
             .map_err(|_| ())?;
         page.as_ref()
