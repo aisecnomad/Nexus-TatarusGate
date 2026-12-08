@@ -1,10 +1,10 @@
 //! Valkey volatile replay cache failover cutoff and single-record erasable
 //! subject-to-person directory (`DEP-092`, `DEP-093`, `DEP-153`, `CMP-067`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use tatarus_core::{PersonId, Sha256Digest, Subject, UnixMillis};
+use tatarus_core::{PersonId, Sha256Digest, SpiffeId, Subject, UnixMillis};
 use thiserror::Error;
 
 /// Deadline for calls to the Valkey security/replay instance (`DEP-153`): 10 ms.
@@ -18,6 +18,41 @@ pub const MAX_REPLAY_CLOCK_SKEW: Duration = Duration::from_secs(30);
 
 /// Hard upper bound on live entries tracked by [`VolatileReplayCache`] (`NTG-SWARM-025`).
 pub const MAX_REPLAY_CACHE_ENTRIES: usize = 65_536;
+
+/// Live entries one enrolled workload may hold in [`VolatileReplayCache`] at a
+/// time: a sixteenth of [`MAX_REPLAY_CACHE_ENTRIES`], 4,096 (`CCA-056`).
+///
+/// Proofs live up to [`MAX_REPLAY_PROOF_TTL`], so one workload presenting
+/// distinct valid proofs at about 220 per second held the whole cache and every
+/// other workload's exchange was refused with `503`. With this quota a workload
+/// that floods the cache refuses only itself, with `429`; an honest workload
+/// reaches it at about 14 distinct proofs per second sustained for a whole
+/// proof lifetime.
+pub const MAX_REPLAY_ENTRIES_PER_WORKLOAD: usize = MAX_REPLAY_CACHE_ENTRIES / 16;
+
+/// Live entries a workload may hold and still count as light: a sixty-fourth of
+/// [`MAX_REPLAY_CACHE_ENTRIES`], 1,024 (`CCA-056`). Once the cache is inside its
+/// last [`REPLAY_RESERVED_ENTRIES`], a workload holding this many is refused
+/// with `429` whatever its quota, so heavy workloads, honest or not, cannot take
+/// the last slots from light ones however many of them there are.
+pub const REPLAY_FAIR_SHARE_ENTRIES: usize = MAX_REPLAY_CACHE_ENTRIES / 64;
+
+/// Entries at the top of [`MAX_REPLAY_CACHE_ENTRIES`] that only workloads under
+/// [`REPLAY_FAIR_SHARE_ENTRIES`] may fill: a quarter of the cache, 16,384, room
+/// for at least sixteen light workloads at their full share (`CCA-056`).
+pub const REPLAY_RESERVED_ENTRIES: usize = MAX_REPLAY_CACHE_ENTRIES / 4;
+
+/// Live entries at which the reserve begins.
+const REPLAY_RESERVE_FLOOR: usize = MAX_REPLAY_CACHE_ENTRIES - REPLAY_RESERVED_ENTRIES;
+
+const _: () = {
+    assert!(MAX_REPLAY_ENTRIES_PER_WORKLOAD * 16 == MAX_REPLAY_CACHE_ENTRIES);
+    assert!(REPLAY_FAIR_SHARE_ENTRIES * 64 == MAX_REPLAY_CACHE_ENTRIES);
+    assert!(REPLAY_RESERVED_ENTRIES * 4 == MAX_REPLAY_CACHE_ENTRIES);
+    assert!(REPLAY_FAIR_SHARE_ENTRIES < MAX_REPLAY_ENTRIES_PER_WORKLOAD);
+    assert!(REPLAY_RESERVED_ENTRIES >= 16 * REPLAY_FAIR_SHARE_ENTRIES);
+    assert!(REPLAY_RESERVE_FLOOR + REPLAY_RESERVED_ENTRIES == MAX_REPLAY_CACHE_ENTRIES);
+};
 
 /// Errors returned by [`VolatileReplayCache::check_and_record`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -37,6 +72,12 @@ pub enum ReplayCacheError {
     /// Proof timestamps are inverted, far in the future, or exceed [`MAX_REPLAY_PROOF_TTL`].
     #[error("proof validity window is malformed, skewed, or exceeds maximum TTL")]
     InvalidProofWindow,
+    /// The presenting workload already holds [`MAX_REPLAY_ENTRIES_PER_WORKLOAD`]
+    /// live entries, or holds [`REPLAY_FAIR_SHARE_ENTRIES`] while the cache is
+    /// inside the [`REPLAY_RESERVED_ENTRIES`] kept for lighter workloads
+    /// live entries; other workloads are unaffected (`CCA-056` -> HTTP 429).
+    #[error("workload holds its share of live replay-cache entries (HTTP 429, CCA-056)")]
+    WorkloadQuotaExhausted,
 }
 
 impl ReplayCacheError {
@@ -45,6 +86,7 @@ impl ReplayCacheError {
     pub const fn http_status(self) -> u16 {
         match self {
             Self::Unavailable503 => 503,
+            Self::WorkloadQuotaExhausted => 429,
             Self::PredatesFailoverRebuild
             | Self::ReplayDetected
             | Self::ExpiredProof
@@ -60,11 +102,22 @@ impl ReplayCacheError {
 /// - After any failover or rebuild (`rebuild_after_failover(now)`), clears volatile
 ///   entries and monotonically advances `rebuilt_at = max(rebuilt_at, now)` so ANY
 ///   proof created before `rebuilt_at` is refused (`DEP-093`).
+/// - Bounds the entries one workload may hold at
+///   [`MAX_REPLAY_ENTRIES_PER_WORKLOAD`] beside the global
+///   [`MAX_REPLAY_CACHE_ENTRIES`], keeps the last [`REPLAY_RESERVED_ENTRIES`]
+///   for workloads under [`REPLAY_FAIR_SHARE_ENTRIES`], and evicts expired
+///   entries in expiry order, so flooding workloads are refused alone, light
+///   ones keep exchanging beside them, and a call costs the eviction of what has
+///   expired, not a scan of every live entry (`CCA-056`).
 #[derive(Debug)]
 pub struct VolatileReplayCache {
     reachable: bool,
     rebuilt_at: UnixMillis,
-    seen: BTreeMap<Sha256Digest, UnixMillis>,
+    /// Each live digest and the workload that presented it.
+    seen: BTreeMap<Sha256Digest, SpiffeId>,
+    /// The same digests ordered by expiry, so eviction pops from the front.
+    by_expiry: BTreeSet<(UnixMillis, Sha256Digest)>,
+    live_per_workload: BTreeMap<SpiffeId, usize>,
 }
 
 impl VolatileReplayCache {
@@ -75,6 +128,42 @@ impl VolatileReplayCache {
             reachable: true,
             rebuilt_at: started_at,
             seen: BTreeMap::new(),
+            by_expiry: BTreeSet::new(),
+            live_per_workload: BTreeMap::new(),
+        }
+    }
+
+    /// Live entries across every workload, after the last eviction.
+    #[must_use]
+    pub fn live_entries(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Live entries `workload` holds, after the last eviction.
+    #[must_use]
+    pub fn live_entries_for(&self, workload: &SpiffeId) -> usize {
+        self.live_per_workload.get(workload).copied().unwrap_or(0)
+    }
+
+    /// Drops every entry whose `expires_at <= now`, oldest expiry first.
+    fn evict_expired(&mut self, now: UnixMillis) {
+        while let Some(&(expires_at, digest)) = self.by_expiry.first() {
+            if expires_at.0 > now.0 {
+                break;
+            }
+            self.by_expiry.pop_first();
+            if let Some(workload) = self.seen.remove(&digest) {
+                self.release_workload_slot(&workload);
+            }
+        }
+    }
+
+    fn release_workload_slot(&mut self, workload: &SpiffeId) {
+        if let Some(count) = self.live_per_workload.get_mut(workload) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.live_per_workload.remove(workload);
+            }
         }
     }
 
@@ -88,6 +177,8 @@ impl VolatileReplayCache {
     /// so clock rollback cannot reopen pre-rebuild proofs.
     pub fn rebuild_after_failover(&mut self, now: UnixMillis) {
         self.seen.clear();
+        self.by_expiry.clear();
+        self.live_per_workload.clear();
         if now.0 > self.rebuilt_at.0 {
             self.rebuilt_at = now;
         }
@@ -100,14 +191,20 @@ impl VolatileReplayCache {
         self.rebuilt_at
     }
 
-    /// Checks and records `proof_digest` fail-closed (`DEP-092`, `DEP-093`, `DEP-153`).
+    /// Checks and records `proof_digest`, presented by the enrolled `workload`,
+    /// fail-closed (`DEP-092`, `DEP-093`, `DEP-153`, `CCA-056`).
+    ///
+    /// `workload` is the authenticated SVID of the actor whose proof this is, as
+    /// the exchange verified it, never a value the request carries.
     ///
     /// # Errors
     /// Returns [`ReplayCacheError`] if unreachable/late (`503`), created before
     /// `rebuilt_at`, malformed/oversized validity window, expired (`proof_expires_at <= now`),
-    /// capacity-exhausted (`503`), or already seen.
+    /// already seen, the workload at its quota or at its fair share inside the
+    /// reserve (`429`), or the cache at its global bound (`503`).
     pub fn check_and_record(
         &mut self,
+        workload: &SpiffeId,
         proof_digest: Sha256Digest,
         proof_created_at: UnixMillis,
         proof_expires_at: UnixMillis,
@@ -129,15 +226,24 @@ impl VolatileReplayCache {
         if proof_expires_at.0 <= now.0 {
             return Err(ReplayCacheError::ExpiredProof);
         }
-        // Evict expired entries lazily before inserting.
-        self.seen.retain(|_, exp| exp.0 > now.0);
+        // Evict what has expired, in expiry order, before deciding.
+        self.evict_expired(now);
         if self.seen.contains_key(&proof_digest) {
             return Err(ReplayCacheError::ReplayDetected);
+        }
+        let held = self.live_entries_for(workload);
+        if held >= MAX_REPLAY_ENTRIES_PER_WORKLOAD
+            || (held >= REPLAY_FAIR_SHARE_ENTRIES && self.seen.len() >= REPLAY_RESERVE_FLOOR)
+        {
+            return Err(ReplayCacheError::WorkloadQuotaExhausted);
         }
         if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
             return Err(ReplayCacheError::Unavailable503);
         }
-        self.seen.insert(proof_digest, proof_expires_at);
+        self.seen.insert(proof_digest, workload.clone());
+        self.by_expiry.insert((proof_expires_at, proof_digest));
+        let held = self.live_per_workload.entry(workload.clone()).or_insert(0);
+        *held = held.saturating_add(1);
         Ok(())
     }
 }
