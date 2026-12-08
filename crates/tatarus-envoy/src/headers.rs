@@ -221,6 +221,13 @@ impl ExchangedCredential {
     /// bound_txn, bound_cnf_thumbprint)` after rejecting empty, whitespace,
     /// control, or non-ASCII (`>= 0x80`) payloads.
     ///
+    /// The credential holds its own copy of `token`, made in one allocation
+    /// of the final size so no partial copy is freed unwiped. The bytes
+    /// `token` borrows from are the caller's: the adapter that read the Token
+    /// Service's reply should hold that reply, and every buffer the token
+    /// passed through, in wiping storage such as [`Zeroizing`], because this
+    /// crate never sees them.
+    ///
     /// # Errors
     /// Returns [`CredentialError::InvalidCredentialValue`] if `token` is empty
     /// or contains non-visible-ASCII bytes (`<= 0x20` or `>= 0x7F`).
@@ -233,8 +240,16 @@ impl ExchangedCredential {
         if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
             return Err(CredentialError::InvalidCredentialValue);
         }
+        const SCHEME: &str = "Bearer ";
+        // Sized once, so pushing never moves the token to a new buffer and
+        // frees the old one unwiped.
+        let mut header_value = Zeroizing::new(String::with_capacity(
+            SCHEME.len().saturating_add(token.len()),
+        ));
+        header_value.push_str(SCHEME);
+        header_value.push_str(token);
         Ok(Self {
-            header_value: Zeroizing::new(format!("Bearer {token}")),
+            header_value,
             bound_audience,
             bound_txn,
             bound_cnf_thumbprint,

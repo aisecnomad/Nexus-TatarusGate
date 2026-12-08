@@ -141,6 +141,12 @@ pub struct TokenExchangeRequest<'a> {
 /// Envoy itself has no RFC 8693 token-exchange client, so `ext_proc` invokes
 /// this port only after `Cleared::revocation` succeeds and stream settings
 /// pass [`audit_stream_settings`].
+///
+/// The implementation builds the credential with
+/// [`ExchangedCredential::bound`], which copies the token. The Token
+/// Service's reply, and every buffer the token passed through on the way,
+/// are the implementation's to wipe: hold them in wiping storage such as
+/// `zeroize::Zeroizing`.
 pub trait TokenExchangePort {
     /// Exchanges for a short-lived backend credential bound to `request`.
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential>;

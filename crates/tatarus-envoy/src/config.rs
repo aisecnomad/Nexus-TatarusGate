@@ -693,6 +693,16 @@ pub fn audit_envoy_config(
 /// Audits the per-stream settings presented to the `ext_proc` server before
 /// allowing Gate 7 credential injection (`MODE-084`).
 ///
+/// Envoy reports only the request and response body modes on a stream
+/// (`ProcessingRequest.protocol_config`). The header and trailer modes in
+/// [`StreamSettings::processing_mode`] are the adapter's account of the
+/// route's effective modes, so this audit can only be as right as that
+/// account: an adapter that reports them without reading them hides
+/// [`ConfigViolation::RequestNotProcessed`] and
+/// [`ConfigViolation::ResponseNotProcessed`]. [`audit_envoy_config`], run
+/// on each Envoy's running configuration after every change to it, is the
+/// control for those two modes.
+///
 /// # Errors
 /// Returns every [`ConfigViolation`] found on the stream.
 pub fn audit_stream_settings(settings: &StreamSettings) -> Result<(), Vec<ConfigViolation>> {
