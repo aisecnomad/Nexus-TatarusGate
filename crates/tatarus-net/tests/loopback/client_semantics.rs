@@ -760,3 +760,66 @@ async fn requests_with_a_body_reach_the_server_whole() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_pooled_connection_whose_trust_bundle_is_replaced_is_retired_before_send() {
+    let pki = Pki::new();
+    let other_ca = DevCa::generate(&trust_domain()).unwrap();
+    let combined_bundle = format!("{}{}", pki.ca.bundle_pem(), other_ca.bundle_pem());
+    let server_identity = identity_trusting(&pki.issue(&spiffe("backend"), None), &combined_bundle);
+    let server_source = IdentitySource::fixed(server_identity, pki.clock.clone());
+    let server = TestServer::start(
+        server_tls(&server_source, false),
+        ServerLimits::default(),
+        connection_id,
+    )
+    .await;
+
+    let agent_cert = pki.issue(&spiffe("agent"), None);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = tatarus_net::IdentityPaths {
+        certificate_chain: dir.path().join("cert.pem"),
+        private_key: dir.path().join("key.pem"),
+        trust_bundle: dir.path().join("bundle.pem"),
+    };
+    std::fs::write(&paths.certificate_chain, agent_cert.cert_chain_pem()).unwrap();
+    crate::common::write_file(
+        &paths.private_key,
+        agent_cert.private_key_pem().as_bytes(),
+        0o600,
+    );
+    std::fs::write(&paths.trust_bundle, &combined_bundle).unwrap();
+
+    let source = IdentitySource::from_files(paths.clone(), pki.clock.clone()).unwrap();
+    let client = Client::new(source.clone());
+
+    let first = text(
+        send_get(&client, server.addr, &spiffe("backend"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let second = text(
+        send_get(&client, server.addr, &spiffe("backend"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(first, second, "pooled HTTP/2 connection should be reused");
+
+    // Replacing only the trust bundle (keeping the client leaf cert and key identical)
+    // rotates the trust generation and forces connection retirement before send.
+    std::fs::write(&paths.trust_bundle, pki.ca.bundle_pem()).unwrap();
+    source.reload().unwrap();
+    let third = text(
+        send_get(&client, server.addr, &spiffe("backend"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_ne!(
+        third, first,
+        "pooled connection from prior trust bundle generation must be retired before send"
+    );
+    server.stop().await;
+}

@@ -94,9 +94,13 @@ pub use registry::{
 };
 pub use remote::RemoteSaasMcpEntry;
 pub use review::{
-    ALERT_MARKS_DAYS, ReviewAlert, ReviewPolicy, ReviewRenewalError, ReviewRenewalPayload,
-    ReviewStatus, WRITE_APPROVAL_AFTER_DAYS, verify_review_renewal,
+    ALERT_MARKS_DAYS, MAX_REVIEW_WINDOW_DAYS, REVIEW_RENEWAL_PAYLOAD_TYPE, ReviewAlert,
+    ReviewPolicy, ReviewRenewalError, ReviewRenewalPayload, ReviewStatus,
+    WRITE_APPROVAL_AFTER_DAYS, verify_review_renewal,
 };
 pub use rules::validate;
 pub use sign::{SignRegistryError, sign_registry};
-pub use spire::{IMAGE_DIGEST_SELECTOR_PREFIX, SpireRegistration, SpireRegistrationError};
+pub use spire::{
+    IMAGE_DIGEST_SELECTOR_PREFIX, SERVICE_ACCOUNT_SELECTOR_PREFIX, SpireRegistration,
+    SpireRegistrationError,
+};

@@ -130,13 +130,22 @@ def _get(obj: Any, *keys: str) -> Any:
     return obj
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def decode_envelope(raw: bytes, refusals: list[str]) -> dict[str, Any] | None:
     """Read the in-toto statement in a bare DSSE envelope or Sigstore v0.3 bundle."""
     if len(raw) > MAX_ENVELOPE_BYTES:
         refusals.append(f"envelope exceeds the {MAX_ENVELOPE_BYTES}-byte limit")
         return None
     try:
-        envelope = json.loads(raw.decode("utf-8"))
+        envelope = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         refusals.append(f"envelope is not UTF-8 JSON: {exc}")
         return None
@@ -174,7 +183,7 @@ def decode_envelope(raw: bytes, refusals: list[str]) -> dict[str, Any] | None:
         refusals.append(f"payload is not strict base64: {exc}")
         return None
     try:
-        statement = json.loads(decoded.decode("utf-8"))
+        statement = json.loads(decoded.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         refusals.append(f"payload is not UTF-8 JSON: {exc}")
         return None

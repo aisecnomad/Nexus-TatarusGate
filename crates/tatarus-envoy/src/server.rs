@@ -108,11 +108,48 @@ pub trait TokenExchangePort {
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential>;
 }
 
-/// Unified Gate 7 token-exchange refusal carrying the exact [`Refusal`] used on
-/// BOTH the wire [`EnvoyImmediateResponse`] and audit receipts, alongside the
-/// `tatarus-pep` `Outcome::NotSent` cleanup debt.
+/// Durable dispatch-intent parameters committed to the Receipt WAL after Gate 6
+/// second-look revocation and strictly BEFORE Gate 7 token exchange (`INV-03`,
+/// `TG-AUD-070`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchIntentRequest<'a> {
+    /// Operation opened by the Engine.
+    pub operation: &'a OperationId,
+    /// Target resolved by the Engine.
+    pub target: &'a Target,
+    /// Canonical target audience URI (`aud`).
+    pub audience: &'a ResourceUri,
+    /// Verified caller identity from Gate 1, if any.
+    pub caller: Option<&'a Caller>,
+    /// Verified caller token facts (`txn` + `subject`), if any.
+    pub token: Option<&'a TokenFacts>,
+    /// Trace identifier of the call.
+    pub trace_id: &'a TraceId,
+}
+
+/// Port recording the durable dispatch intent in the Receipt WAL prior to
+/// Gate 7 token exchange (`INV-03`, `TG-AUD-070`).
+pub trait DispatchIntentPort {
+    /// Writes the signed dispatch intent to a WAL quorum before any token is
+    /// minted or credential is injected.
+    fn record_intent(&mut self, request: &DispatchIntentRequest<'_>) -> Port<()>;
+}
+
+struct UnwiredIntentPort;
+
+impl DispatchIntentPort for UnwiredIntentPort {
+    fn record_intent(&mut self, _request: &DispatchIntentRequest<'_>) -> Port<()> {
+        Ok(())
+    }
+}
+
+/// Unified Gate 7 refusal carrying the exact [`Refusal`] used on BOTH the wire
+/// [`EnvoyImmediateResponse`] and audit receipts, the Engine's [`OperationId`],
+/// and the `tatarus-pep` `Outcome::NotSent` cleanup debt.
 #[derive(Debug)]
 pub struct TokenExchangeRefusal {
+    /// Engine operation closed as `Outcome::NotSent` (`AG-AUD-013`).
+    operation: OperationId,
     /// Authoritative refusal matching the wire response byte-for-byte.
     refusal: Refusal,
     /// Clean `NotSent` outcome recorded for the closed Gate 7 operation.
@@ -122,6 +159,13 @@ pub struct TokenExchangeRefusal {
 }
 
 impl TokenExchangeRefusal {
+    /// Engine operation ID closed as `NotSent` so callers can invoke
+    /// `DecisionEngine::close_operation` (`AG-AUD-013`).
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.operation
+    }
+
     /// Authoritative refusal reason & stage for audit receipts and metrics.
     #[must_use]
     pub const fn refusal(&self) -> &Refusal {
@@ -166,6 +210,21 @@ pub enum ExtAuthzOutcome<'c> {
 pub fn check_ext_authz<'c, P, D>(call: &'c Call<'c>, ports: &mut D) -> ExtAuthzOutcome<'c>
 where
     D: Ports<P>,
+{
+    check_ext_authz_with_headers::<P, D, &str>(call, &[], ports)
+}
+
+/// Runs Envoy `ext_authz` (Gates 1–3) while dynamically stripping untrusted
+/// inbound prefixes and underscore-smuggled headers (`TG-AUD-002`,
+/// `NTG-SWARM-006`).
+pub fn check_ext_authz_with_headers<'c, P, D, S>(
+    call: &'c Call<'c>,
+    inbound_header_names: &[S],
+    ports: &mut D,
+) -> ExtAuthzOutcome<'c>
+where
+    D: Ports<P>,
+    S: AsRef<str>,
 {
     let authed = match tatarus_pep::authenticate(call) {
         Ok(a) => a,
@@ -214,10 +273,14 @@ where
 
     let rules = ports.route_rules(call);
     match reserved.route_rules(rules) {
-        Ok(admitted) => ExtAuthzOutcome::Allow {
-            admitted,
-            header_mutation: HeaderMutation::strip_untrusted(),
-        },
+        Ok(admitted) => {
+            let mut header_mutation = HeaderMutation::strip_untrusted();
+            header_mutation.strip_untrusted_prefixes(inbound_header_names);
+            ExtAuthzOutcome::Allow {
+                admitted,
+                header_mutation,
+            }
+        }
         Err(refused) => ExtAuthzOutcome::Deny {
             response: EnvoyImmediateResponse::from_pep_refused(&refused),
             refused,
@@ -295,6 +358,7 @@ fn close_exchange_failure<P>(
     reason: Reason,
     trace_id: TraceId,
 ) -> ExtProcRequestOutcome<P> {
+    let operation = forward.operation().clone();
     let (_unsent_payload, dispatched) = forward.dispatch();
     let mut pep_refused = dispatched.not_sent();
     let outcome = pep_refused.outcome().unwrap_or(Outcome::NotSent);
@@ -304,6 +368,7 @@ fn close_exchange_failure<P>(
     ExtProcRequestOutcome::TokenExchangeFailed {
         response,
         exchange_refusal: TokenExchangeRefusal {
+            operation,
             refusal,
             outcome,
             debt,
@@ -314,17 +379,10 @@ fn close_exchange_failure<P>(
 /// Runs Envoy `ext_proc` request processing (per-stream self-audit + Gates
 /// 4–7 + Gate 7 token exchange) (`MODE-076`, `MODE-084`, `MODE-086..088`).
 ///
-/// * If [`audit_stream_settings`] finds ANY violation, returns
-///   [`ExtProcRequestOutcome::MisconfiguredStream`] immediately: neither the
-///   Engine nor the Token Service is invoked, ZERO credentials are injected,
-///   and the Gate 3 reservation is released cleanly.
-/// * Otherwise drives `Admitted::engine` -> `Cleared::revocation` ->
-///   `TokenExchangePort::exchange`. Verifies that the returned
-///   [`ExchangedCredential`] matches `(binding.audience, token.txn,
-///   binding.sender_cnf_thumbprint)` before injecting `Authorization`.
-/// * If token exchange fails or returns a misbound credential, `Forward` is
-///   cleanly closed as `NotSent` and [`ExtProcRequestOutcome::TokenExchangeFailed`]
-///   carries one unified refusal for both the wire response and audit receipt.
+/// For production high-impact / state-changing routes requiring durable
+/// Receipt WAL intent commitment prior to Gate 7 token exchange (`INV-03`,
+/// `TG-AUD-070`), prefer [`process_ext_proc_request_with_intent`] or
+/// [`process_ext_proc_request_with_headers`].
 pub fn process_ext_proc_request<P, D, T>(
     call: &Call<'_>,
     admitted: Admitted<'_>,
@@ -336,6 +394,80 @@ pub fn process_ext_proc_request<P, D, T>(
 where
     D: Ports<P>,
     T: TokenExchangePort,
+{
+    let mut unwired = UnwiredIntentPort;
+    process_ext_proc_request_with_intent(
+        call,
+        admitted,
+        stream_settings,
+        binding,
+        ports,
+        &mut unwired,
+        token_exchange,
+    )
+}
+
+/// Runs Envoy `ext_proc` request processing with durable Receipt WAL intent
+/// persistence strictly BEFORE Gate 7 token exchange (`INV-03`, `TG-AUD-070`).
+pub fn process_ext_proc_request_with_intent<P, D, I, T>(
+    call: &Call<'_>,
+    admitted: Admitted<'_>,
+    stream_settings: &StreamSettings,
+    binding: &ExchangeBinding,
+    ports: &mut D,
+    dispatch_intent: &mut I,
+    token_exchange: &mut T,
+) -> ExtProcRequestOutcome<P>
+where
+    D: Ports<P>,
+    I: DispatchIntentPort,
+    T: TokenExchangePort,
+{
+    process_ext_proc_request_with_headers::<P, D, I, T, &str>(
+        call,
+        admitted,
+        &[],
+        stream_settings,
+        binding,
+        ports,
+        dispatch_intent,
+        token_exchange,
+    )
+}
+
+/// Runs Envoy `ext_proc` request processing with inbound untrusted prefix /
+/// underscore header stripping AND durable Receipt WAL intent persistence
+/// strictly BEFORE Gate 7 token exchange (`TG-AUD-002`, `NTG-SWARM-006`,
+/// `INV-03`, `TG-AUD-070`).
+///
+/// * If [`audit_stream_settings`] finds ANY violation, returns
+///   [`ExtProcRequestOutcome::MisconfiguredStream`] immediately: neither the
+///   Engine, the Receipt WAL, nor the Token Service is invoked, ZERO
+///   credentials are injected, and the Gate 3 reservation is released cleanly.
+/// * Otherwise drives `Admitted::engine` -> `Cleared::revocation` ->
+///   `DispatchIntentPort::record_intent` -> `TokenExchangePort::exchange`.
+/// * If WAL intent persistence fails, `TokenExchangePort::exchange` is NEVER
+///   called, ZERO credentials are injected, and `Forward` is closed `NotSent`
+///   with `Reason::RecordUnavailable` (`503`) or `Reason::PolicyError` (`403`).
+/// * Verifies that the returned [`ExchangedCredential`] matches
+///   `(binding.audience, token.txn, binding.sender_cnf_thumbprint)` before
+///   injecting `Authorization` and stripping all untrusted inbound prefixes.
+#[allow(clippy::too_many_arguments)]
+pub fn process_ext_proc_request_with_headers<P, D, I, T, S>(
+    call: &Call<'_>,
+    admitted: Admitted<'_>,
+    inbound_header_names: &[S],
+    stream_settings: &StreamSettings,
+    binding: &ExchangeBinding,
+    ports: &mut D,
+    dispatch_intent: &mut I,
+    token_exchange: &mut T,
+) -> ExtProcRequestOutcome<P>
+where
+    D: Ports<P>,
+    I: DispatchIntentPort,
+    T: TokenExchangePort,
+    S: AsRef<str>,
 {
     // MODE-084: inspect stream settings before consulting Engine or injecting
     // any credential.
@@ -382,6 +514,25 @@ where
         }
     };
 
+    // INV-03 & TG-AUD-070: commit durable dispatch intent to the Receipt WAL
+    // strictly BEFORE calling the Token Service to mint an operation-bound
+    // token (`F118-1`) or forwarding the payload.
+    let intent_req = DispatchIntentRequest {
+        operation: forward.operation(),
+        target: forward.target(),
+        audience: &binding.audience,
+        caller: call.caller.as_ref(),
+        token: token_facts.as_ref(),
+        trace_id: &call.trace_id,
+    };
+    if let Err(failure) = dispatch_intent.record_intent(&intent_req) {
+        let reason = match failure {
+            PortFailure::Unavailable | PortFailure::DeadlineExceeded => Reason::RecordUnavailable,
+            PortFailure::Malformed => Reason::PolicyError,
+        };
+        return close_exchange_failure(forward, reason, call.trace_id.clone());
+    }
+
     // MODE-086..088: Envoy has no token-exchange client, so ext_proc exchanges
     // for a short-lived backend credential here and verifies its exact
     // `(audience, txn, cnf_thumbprint)` bindings before injecting it via
@@ -407,6 +558,7 @@ where
                 return close_exchange_failure(forward, Reason::PolicyError, call.trace_id.clone());
             }
             let mut header_mutation = HeaderMutation::strip_untrusted();
+            header_mutation.strip_untrusted_prefixes(inbound_header_names);
             header_mutation.set_authorization(&cred);
             let _ =
                 header_mutation.set_header("x-tatarus-operation-id", forward.operation().as_ref());
@@ -471,20 +623,92 @@ where
     D: Ports<P>,
     T: TokenExchangePort,
 {
-    match check_ext_authz(call, ports) {
+    let mut unwired = UnwiredIntentPort;
+    run_envoy_request_path_with_intent(
+        call,
+        stream_settings,
+        binding,
+        ports,
+        &mut unwired,
+        token_exchange,
+    )
+}
+
+/// Full synchronous Envoy request-path runner (`ext_authz` + `ext_proc`, Gates
+/// 1–7) enforcing durable Receipt WAL intent persistence prior to Gate 7 token
+/// exchange (`INV-03`, `TG-AUD-070`).
+pub fn run_envoy_request_path_with_intent<P, D, I, T>(
+    call: &Call<'_>,
+    stream_settings: &StreamSettings,
+    binding: &ExchangeBinding,
+    ports: &mut D,
+    dispatch_intent: &mut I,
+    token_exchange: &mut T,
+) -> ExtProcRequestOutcome<P>
+where
+    D: Ports<P>,
+    I: DispatchIntentPort,
+    T: TokenExchangePort,
+{
+    run_envoy_request_path_with_headers::<P, D, I, T, &str>(
+        call,
+        &[],
+        stream_settings,
+        binding,
+        ports,
+        dispatch_intent,
+        token_exchange,
+    )
+}
+
+/// Full synchronous Envoy request-path runner (`ext_authz` + `ext_proc`, Gates
+/// 1–7) enforcing dynamic untrusted header/prefix stripping across both filters
+/// and durable Receipt WAL intent persistence prior to Gate 7 token exchange
+/// (`TG-AUD-002`, `NTG-SWARM-006`, `INV-03`, `TG-AUD-070`).
+pub fn run_envoy_request_path_with_headers<P, D, I, T, S>(
+    call: &Call<'_>,
+    inbound_header_names: &[S],
+    stream_settings: &StreamSettings,
+    binding: &ExchangeBinding,
+    ports: &mut D,
+    dispatch_intent: &mut I,
+    token_exchange: &mut T,
+) -> ExtProcRequestOutcome<P>
+where
+    D: Ports<P>,
+    I: DispatchIntentPort,
+    T: TokenExchangePort,
+    S: AsRef<str>,
+{
+    match check_ext_authz_with_headers(call, inbound_header_names, ports) {
         ExtAuthzOutcome::Deny { response, refused } => {
             ExtProcRequestOutcome::Deny { response, refused }
         }
         ExtAuthzOutcome::Allow {
             admitted,
-            header_mutation: _,
-        } => process_ext_proc_request(
-            call,
-            admitted,
-            stream_settings,
-            binding,
-            ports,
-            token_exchange,
-        ),
+            header_mutation: authz_headers,
+        } => {
+            let mut outcome = process_ext_proc_request_with_headers(
+                call,
+                admitted,
+                inbound_header_names,
+                stream_settings,
+                binding,
+                ports,
+                dispatch_intent,
+                token_exchange,
+            );
+            if let ExtProcRequestOutcome::Forward(ref mut fwd) = outcome {
+                for removed in authz_headers.remove_headers {
+                    if !removed.eq_ignore_ascii_case("authorization")
+                        && removed != "x-tatarus-operation-id"
+                        && !fwd.header_mutation.remove_headers.contains(&removed)
+                    {
+                        fwd.header_mutation.remove_headers.push(removed);
+                    }
+                }
+            }
+            outcome
+        }
     }
 }

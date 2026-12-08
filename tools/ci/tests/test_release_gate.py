@@ -465,5 +465,23 @@ class RealProvenance(GateHarness):
             self.assertIn(needle, joined)
 
 
+class DuplicateKeySmuggling(GateHarness):
+    def test_duplicate_key_in_outer_envelope_is_refused(self) -> None:
+        raw = envelope(good_statement()).decode("utf-8")
+        smuggled = raw.replace('"payloadType":', '"payloadType":"evil","payloadType":', 1).encode("utf-8")
+        self.assert_refused(smuggled, "duplicate JSON key")
+
+    def test_duplicate_key_in_statement_is_refused(self) -> None:
+        raw_stmt = json.dumps(good_statement())
+        smuggled_stmt = raw_stmt.replace('"_type":', '"_type":"evil","_type":', 1)
+        payload = base64.b64encode(smuggled_stmt.encode("utf-8")).decode("ascii")
+        outer = json.dumps({
+            "payloadType": release_gate.PAYLOAD_TYPE,
+            "payload": payload,
+            "signatures": [{"keyid": "", "sig": "c2lnbmVkIGVsc2V3aGVyZQ=="}],
+        }).encode("utf-8")
+        self.assert_refused(outer, "duplicate JSON key")
+
+
 if __name__ == "__main__":
     unittest.main()

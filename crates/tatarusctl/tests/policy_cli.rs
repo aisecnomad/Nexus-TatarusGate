@@ -251,3 +251,153 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
     assert_eq!(v6_json["version"], 6);
     assert_eq!(v6_json["is_rollback"], true);
 }
+
+#[test]
+fn tatarusctl_policy_verify_validates_cedar_without_version_state_and_supports_read_only_version_state()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let seed_alice = [0x44_u8; 32];
+    let seed_bob = [0x55_u8; 32];
+
+    let root_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let alice = signing_key_from_seed(&seed_alice).unwrap();
+    let bob = signing_key_from_seed(&seed_bob).unwrap();
+
+    let trust_domain = TrustDomain::parse("prod.tatarus.internal").unwrap();
+    let not_before = UnixMillis(NOW_MS.saturating_sub(86_400_000));
+    let not_after = UnixMillis(NOW_MS.saturating_add(86_400_000));
+
+    let roots_doc = TrustRootsDocument::new(
+        trust_domain.clone(),
+        1,
+        KeyCustody::Hardware,
+        vec![TrustRoot {
+            class: RootKeyClass::Issuer,
+            key: root_key.public_key().clone(),
+            not_before,
+            not_after,
+        }],
+        vec![
+            TrustSigner {
+                subject: PersonId::parse("person:alice01").unwrap(),
+                key: alice.public_key().clone(),
+                roles: BTreeSet::from([Role::PolicySigner]),
+                not_after,
+            },
+            TrustSigner {
+                subject: PersonId::parse("person:bob0002").unwrap(),
+                key: bob.public_key().clone(),
+                roles: BTreeSet::from([Role::PolicySigner]),
+                not_after,
+            },
+        ],
+    );
+    let roots_bytes = roots_doc.to_canonical_bytes().unwrap();
+    let roots_digest = sha256(&roots_bytes);
+    let roots = TrustRoots::load(&roots_bytes, &roots_digest).unwrap();
+    let roots_path = dir.path().join("trust-roots.json");
+    write_private(&roots_path, &roots_bytes);
+
+    let schema = base_schema().unwrap();
+    let two_signers: [&dyn Signer; 2] = [&alice, &bob];
+    let as_of = UnixMillis(NOW_MS);
+
+    // 1. Hand-sign a DSSE envelope with broken Cedar syntax (`TG-AUD-055`, `AG-AUD-029`).
+    // `tatarusctl policy verify` WITHOUT `--version-state` MUST reject it!
+    let bad_doc = tatarus_pap::PolicyBundleDocument {
+        schema: tatarus_pap::POLICY_BUNDLE_SCHEMA.to_owned(),
+        trust_domain: trust_domain.clone(),
+        version: 1,
+        annotation_semantics: tatarus_policy::ANNOTATION_SEMANTICS,
+        policy_schema: schema.text().to_owned(),
+        is_rollback: false,
+        kind: tatarus_pap::PolicyBundleKind::Platform {
+            floor_cedar: "NOT VALID CEDAR SYNTAX ;;;".to_owned(),
+            teams: Vec::new(),
+            floor_exceptions: Vec::new(),
+        },
+    };
+    let bad_env = tatarus_trust::sign_statement(
+        tatarus_trust::payload_type::POLICY_BUNDLE,
+        &canonical_bytes_of(&bad_doc).unwrap(),
+        &two_signers,
+    )
+    .unwrap();
+    let bad_path = dir.path().join("bundle-broken-cedar.json");
+    write_private(&bad_path, &canonical_bytes_of(&bad_env).unwrap());
+
+    let bin = env!("CARGO_BIN_EXE_tatarusctl");
+    let digest_hex = roots_digest.to_hex();
+
+    let out_bad = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            bad_path.to_str().unwrap(),
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_bad.status.success(),
+        "verify without --version-state must reject broken Cedar"
+    );
+
+    // 2. `--read-only-version-state` checks anti-rollback without creating/mutating the state file (`AG-AUD-029`).
+    let finance = Namespace::parse("finance").unwrap();
+    let (env_v2, _, _) = sign_platform_bundle(SignPlatformRequest {
+        trust_domain,
+        version: BundleVersion(2),
+        schema: &schema,
+        floor_cedar: String::new(),
+        teams: vec![TeamBundleEntry {
+            namespace: finance,
+            cedar: "@id(\"allow-finance\") permit (principal, action, resource) when { principal.namespace == \"finance\" && resource.namespace == \"finance\" };".to_owned(),
+        }],
+        previous_floor: None,
+        floor_exceptions: Vec::new(),
+        inventory: &TeamInventory::default(),
+        recorded_corpus: &[],
+        roots: &roots,
+        signers: &two_signers,
+        as_of,
+    })
+    .unwrap();
+    let v2_path = dir.path().join("bundle-v2.json");
+    write_private(&v2_path, &canonical_bytes_of(&env_v2).unwrap());
+    let ro_state_path = dir.path().join("ro-version-state.json");
+
+    let out_ro = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            v2_path.to_str().unwrap(),
+            "--version-state",
+            ro_state_path.to_str().unwrap(),
+            "--read-only-version-state",
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ro.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ro.stderr)
+    );
+    assert!(
+        !ro_state_path.exists(),
+        "--read-only-version-state must not create or mutate the state file on disk"
+    );
+}

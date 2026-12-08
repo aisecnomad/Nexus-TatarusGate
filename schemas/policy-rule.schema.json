@@ -7,18 +7,25 @@
   "additionalProperties": false,
   "required": ["id", "layer", "effect"],
   "properties": {
-    "id": { "type": "string", "minLength": 1 },
+    "id": { "type": "string", "minLength": 1, "maxLength": 256 },
     "layer": { "enum": ["floor", "team"] },
     "effect": { "enum": ["forbid", "permit", "require_approval"] },
-    "action_class": { "type": "string" },
-    "tool": { "type": "string" },
+    "action_class": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "tool": { "type": "string", "minLength": 1, "maxLength": 256 },
     "when": {
       "type": "object",
+      "minProperties": 1,
+      "maxProperties": 32,
       "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
         "not": { "enum": ["__proto__", "constructor", "prototype"] }
       },
       "additionalProperties": {
         "type": "object",
+        "minProperties": 1,
+        "maxProperties": 1,
         "additionalProperties": false,
         "properties": {
           "gt": { "type": "integer" },
@@ -27,5 +34,20 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "effect": { "const": "permit" } },
+        "required": ["effect"]
+      },
+      "then": {
+        "anyOf": [
+          { "required": ["action_class"] },
+          { "required": ["tool"] },
+          { "required": ["when"] }
+        ]
+      }
+    }
+  ]
 }

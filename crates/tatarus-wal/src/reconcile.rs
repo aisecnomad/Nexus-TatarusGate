@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
-use tatarus_core::{OperationId, Outcome, Sha256Digest, UnixMillis};
+use tatarus_core::{OperationId, Outcome, Sha256Digest, SpiffeId, UnixMillis};
 
 use crate::record::{RecordError, VerifiedRecord, WalRecord};
 use crate::statement::{
@@ -216,9 +216,17 @@ pub enum FindingKind {
     /// digests. A mint that carries no request digest does not disagree.
     RequestDigestDisagreement,
     /// The intent, a mint, or an approval use for one operation name
-    /// different approval digests, or an approval was used for an intent
-    /// that records none.
+    /// different approval digests, an approval was used for an intent
+    /// that records none, or a mint omitted the intent's approval digest.
     ApprovalDigestDisagreement,
+    /// An approved intent left the node or had a token minted without an
+    /// approval use record.
+    ApprovedWithoutApprovalUse,
+    /// The intent and a mint for one operation name different subjects.
+    SubjectDisagreement,
+    /// A non-resolution outcome was written by another node than the
+    /// operation's intent.
+    OutcomeNodeDisagreement,
     /// One approval ticket appears in more than one record. A ticket is
     /// single-use; a second record is a second use, including on another
     /// operation.
@@ -231,7 +239,7 @@ pub enum FindingKind {
 
 impl FindingKind {
     /// Every kind.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::IntentWithoutOutcome,
         Self::OutcomeWithoutIntent,
         Self::MintWithoutIntent,
@@ -241,6 +249,9 @@ impl FindingKind {
         Self::TxnDisagreement,
         Self::RequestDigestDisagreement,
         Self::ApprovalDigestDisagreement,
+        Self::ApprovedWithoutApprovalUse,
+        Self::SubjectDisagreement,
+        Self::OutcomeNodeDisagreement,
         Self::ApprovalTicketReused,
         Self::CommittedWithoutReceipt,
         Self::UnverifiedRecord,
@@ -273,6 +284,13 @@ impl FindingKind {
             Self::ApprovalDigestDisagreement => {
                 "Records for one operation name different approval digests."
             }
+            Self::ApprovedWithoutApprovalUse => {
+                "An approved intent left the node or had a token minted without an approval-use record."
+            }
+            Self::SubjectDisagreement => "Records for one operation name different subjects.",
+            Self::OutcomeNodeDisagreement => {
+                "A non-resolution outcome was written by a node different from the intent writer."
+            }
             Self::ApprovalTicketReused => "One approval ticket was used in more than one record.",
             Self::CommittedWithoutReceipt => {
                 "The action committed and the ledger holds no receipt for it yet."
@@ -294,6 +312,9 @@ impl FindingKind {
             | Self::TxnDisagreement
             | Self::RequestDigestDisagreement
             | Self::ApprovalDigestDisagreement
+            | Self::ApprovedWithoutApprovalUse
+            | Self::SubjectDisagreement
+            | Self::OutcomeNodeDisagreement
             | Self::ApprovalTicketReused
             | Self::CommittedWithoutReceipt
             | Self::UnverifiedRecord => None,
@@ -376,11 +397,42 @@ fn request_digests_disagree(
     digests.len() > 1
 }
 
+/// Subjects named by the intents and mints of one operation.
+fn subjects_disagree(
+    intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
+    mints: Option<&BTreeMap<Sha256Digest, &MintRecord>>,
+) -> bool {
+    let Some(mints) = mints else {
+        return false;
+    };
+    let mut subjects = BTreeSet::new();
+    subjects.extend(intents.values().map(|intent| &intent.sub));
+    subjects.extend(mints.values().map(|mint| &mint.sub));
+    subjects.len() > 1
+}
+
+/// Non-resolution outcomes written by a node different from the operation's intent.
+fn outcome_nodes_disagree(
+    intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
+    outcomes: Option<&BTreeMap<Sha256Digest, &DispatchOutcome>>,
+) -> bool {
+    let Some(outcomes) = outcomes else {
+        return false;
+    };
+    let intent_nodes: BTreeSet<&SpiffeId> = intents.values().map(|intent| &intent.node).collect();
+    if intent_nodes.is_empty() {
+        return false;
+    }
+    outcomes
+        .values()
+        .any(|outcome| outcome.resolved_by.is_none() && !intent_nodes.contains(&outcome.node))
+}
+
 /// Approval digests on the intent, a mint, and an approval use.
 ///
-/// A mint that omits the digest is a mint that is not for an approved call.
-/// An approval use, or a mint that names a digest, must match every intent.
-/// An intent that records no digest disagrees with either of those.
+/// An approval use or mint must agree with every intent's approval digest.
+/// An intent that specifies an approval digest disagrees with any mint that
+/// omits `approval_h`.
 fn approval_digests_disagree(
     intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
     mints: Option<&BTreeMap<Sha256Digest, &MintRecord>>,
@@ -388,10 +440,12 @@ fn approval_digests_disagree(
 ) -> bool {
     let mut digests = BTreeSet::new();
     let mut intent_omits = false;
+    let mut intent_binds = false;
     for intent in intents.values() {
         match intent.approval_h {
             Some(digest) => {
                 digests.insert(digest);
+                intent_binds = true;
             }
             None => intent_omits = true,
         }
@@ -403,15 +457,40 @@ fn approval_digests_disagree(
             bound_elsewhere = true;
         }
     }
+    let mut mint_omits = false;
     if let Some(mints) = mints {
         for mint in mints.values() {
-            if let Some(digest) = mint.approval_h {
-                digests.insert(digest);
-                bound_elsewhere = true;
+            match mint.approval_h {
+                Some(digest) => {
+                    digests.insert(digest);
+                    bound_elsewhere = true;
+                }
+                None => mint_omits = true,
             }
         }
     }
-    digests.len() > 1 || (intent_omits && bound_elsewhere)
+    digests.len() > 1 || (intent_omits && bound_elsewhere) || (intent_binds && mint_omits)
+}
+
+/// Whether an approved intent left the node or received a mint without an `ApprovalUse`.
+fn approved_without_approval_use(
+    intents: &BTreeMap<Sha256Digest, &DispatchIntent>,
+    outcomes: Option<&BTreeMap<Sha256Digest, &DispatchOutcome>>,
+    mints: Option<&BTreeMap<Sha256Digest, &MintRecord>>,
+    approvals: Option<&BTreeMap<Sha256Digest, &ApprovalUse>>,
+) -> bool {
+    if !intents.values().any(|intent| intent.approval_h.is_some()) {
+        return false;
+    }
+    if approvals.is_some_and(|a| !a.is_empty()) {
+        return false;
+    }
+    let has_mint = mints.is_some_and(|m| !m.is_empty());
+    let left_node = outcomes.is_some_and(|os| {
+        os.values()
+            .any(|outcome| outcome.outcome != Outcome::NotSent)
+    });
+    has_mint || left_node
 }
 
 /// Reconciles what was written for each operation.
@@ -444,8 +523,15 @@ fn approval_digests_disagree(
 ///   mint's request digest for that operation are not the same value. A
 ///   mint that omits the digest is not compared.
 /// - **Approval-digest disagreement**: the approval digests recorded on the
-///   intent, on a mint, and on an approval use are not one value, or an
-///   approval was used where the intent records none.
+///   intent, on a mint, and on an approval use are not one value, an
+///   approval was used where the intent records none, or a mint omits an
+///   approval digest required by the intent.
+/// - **Approved without approval use**: an approved intent executed or
+///   minted without any corresponding `ApprovalUse` record.
+/// - **Subject disagreement**: an intent and a mint for one operation name
+///   different originating subjects.
+/// - **Outcome node disagreement**: a non-resolution outcome was signed by a
+///   different node than the operation's intent.
 /// - **Approval ticket reused**: more than one record uses one ticket. The
 ///   same record read twice is one use.
 /// - **Committed without receipt**: an outcome of `committed` that is at
@@ -506,11 +592,44 @@ pub fn reconcile(
                     .collect(),
             );
         }
+        if subjects_disagree(operation_intents, operation_mints) {
+            push(
+                FindingKind::SubjectDisagreement,
+                Some(operation_id),
+                digests(operation_intents)
+                    .chain(operation_mints.into_iter().flat_map(digests))
+                    .collect(),
+            );
+        }
+        if outcome_nodes_disagree(operation_intents, operation_outcomes) {
+            push(
+                FindingKind::OutcomeNodeDisagreement,
+                Some(operation_id),
+                digests(operation_intents)
+                    .chain(operation_outcomes.into_iter().flat_map(digests))
+                    .collect(),
+            );
+        }
         if approval_digests_disagree(operation_intents, operation_mints, operation_approvals) {
             push(
                 FindingKind::ApprovalDigestDisagreement,
                 Some(operation_id),
                 joined_digests(operation_intents, operation_mints, operation_approvals),
+            );
+        }
+        if approved_without_approval_use(
+            operation_intents,
+            operation_outcomes,
+            operation_mints,
+            operation_approvals,
+        ) {
+            push(
+                FindingKind::ApprovedWithoutApprovalUse,
+                Some(operation_id),
+                digests(operation_intents)
+                    .chain(operation_mints.into_iter().flat_map(digests))
+                    .chain(operation_outcomes.into_iter().flat_map(digests))
+                    .collect(),
             );
         }
         let due = operation_intents

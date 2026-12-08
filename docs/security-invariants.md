@@ -9,7 +9,7 @@
 |----|-----------|-------------|--------------|
 | INV-01 | Rules decide, models only advise | Policy engine is deterministic; classifiers can only raise taint or force deep path | Differential tests against pure policy evaluation |
 | INV-02 | Authority only narrows | Delegation tokens have hop limit, audience restriction, and expiry bounded by both the parent deadline and 60 seconds | Formal property tests + exchange rule vectors |
-| INV-03 | Byte-exact authorization | Forwarded request/response body is cryptographically bound to the decision | Canonical digest comparison before release |
+| INV-03 | Byte-exact authorization | Forwarded request/response body is cryptographically bound to the decision. The digest is SHA-256 over the JCS (RFC 8785) canonical bytes under the V9 Range rule: below 2^53 in magnitude a number is the nearest IEEE-754 double; magnitudes from 2^53 inclusive to 1e21 exclusive are refused; at or above 1e21 a number is accepted only when the canonical spelling of that double means exactly the decimal written ([1e17] refused, [1E30] accepted, 9007199254740994 refused). Rule R is superseded. | Canonical digest comparison before release |
 | INV-04 | Fail-closed on any trust dependency | Refuse unverified identity and sandbox admission. Return 503 for unavailable dependencies or expired required freshness. | Chaos tests + negative conformance vectors |
 | INV-05 | Human approval bound to exact request | Approval digest H covers the full canonical request; re-verified at mint and vault | WebAuthn ceremony E2E + H mismatch tests |
 | INV-06 | No credentials in sandbox | Tools receive only call-handle; no ambient cloud credentials or long-lived keys | Sandbox escape tests + credential scanning |

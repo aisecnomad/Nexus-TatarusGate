@@ -41,7 +41,7 @@ and [evidence](../traceability/evidence.md) for current requirement-level scope.
 | D12 | Delegation of kill authority per namespace. | Kill authority is global, by role (with per-tenant automated capacity caps in `tatarus-revocation-state` PR `#149`). | Scoped operator delegation remains future work. | [0011](../adr/0011-revocation-and-freshness.md) |
 | D13 | Publish-time proofs by a solver. | `tatarus-pap` (merged in PR `#105`) implements publish-time Proofs 1–3 built directly on `tatarus-policy::evaluate`, plus floor forbid-only enforcement on load; full SMT solver verification remains future work. | Deterministic engine-backed proofs run in CI without an external solver dependency. | [0008](../adr/0008-policy-evaluation.md) |
 | D14 | JSON-RPC error `-32080` for refusals. | Emitted, from one constant. MCP 2026-07-28 reserves that range. | The product specification is the contract. | [0013](../adr/0013-mcp-mediation.md) |
-| D15 | The Core licence is MIT (capability table) and Apache-2.0 (licences section). | MIT. | The repository's licence (confirmed by maintainer). | [0016](../adr/0016-licence.md) |
+| D15 | The Core licence is MIT (capability table) and Apache-2.0 (licences section). | MIT. | The repository's `LICENSE` file (MIT; ADR 0016 pending maintainer confirmation). | [0016](../adr/0016-licence.md) |
 
 ## What the specification asks for that is not built
 

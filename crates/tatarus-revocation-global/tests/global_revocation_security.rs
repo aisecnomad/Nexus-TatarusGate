@@ -12,8 +12,8 @@ use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_revocation_global::{
     CROSS_CLUSTER_DRILL_INTERVAL, ClusterRevocationNode, CrossClusterKillDrill,
     GlobalRevocationTier, GlobalTierError, KillDrillSample, KillPropagationStatus,
-    PartitionDeclaration, PartitionModeController, PartitionModeError, RevocationTarget,
-    sign_partition_declaration,
+    MAX_PENDING_OUTBOX, PartitionDeclaration, PartitionModeController, PartitionModeError,
+    RevocationTarget, sign_partition_declaration, sign_post_use_review,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -107,6 +107,8 @@ fn requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills(
 fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
     let op_alice_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let op_bob_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let op_ic_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let op_sec_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let rogue_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
 
     let alice = PersonId::parse("person_alice").unwrap();
@@ -117,6 +119,8 @@ fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
     let mut ctrl = PartitionModeController::new();
     ctrl.register_operator(alice.clone(), op_alice_key.public_key().clone());
     ctrl.register_operator(bob.clone(), op_bob_key.public_key().clone());
+    ctrl.register_operator(ic.clone(), op_ic_key.public_key().clone());
+    ctrl.register_operator(sec.clone(), op_sec_key.public_key().clone());
 
     let decl = PartitionDeclaration {
         incident_id: "INC-2026-042".to_owned(),
@@ -156,10 +160,27 @@ fn partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review() {
     // Automatically expires after declared window.
     assert!(!ctrl.is_in_partition_mode("cluster-ap", T0.plus(Duration::from_secs(3_601))));
 
-    // 5. Mandatory post-use review by Incident Commander and Security (`OPS-121`).
+    // 5. Mandatory signed post-use review by independent Incident Commander and Security (`OPS-121`, `AG-AUD-071`).
     assert!(!ctrl.review_records()[0].is_review_complete());
+    let review_at = T0.plus(Duration::from_secs(120));
+    let ic_sig = sign_post_use_review(
+        ic,
+        "incident_commander",
+        review_at,
+        &op_ic_key,
+        "INC-2026-042",
+    )
+    .unwrap();
+    let sec_sig = sign_post_use_review(
+        sec,
+        "security_reviewer",
+        review_at,
+        &op_sec_key,
+        "INC-2026-042",
+    )
+    .unwrap();
     let rec = ctrl
-        .record_post_use_review("INC-2026-042", ic, sec)
+        .record_post_use_review("INC-2026-042", &ic_sig, &sec_sig)
         .unwrap();
     assert!(rec.is_review_complete());
 }
@@ -218,4 +239,162 @@ fn cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percenti
     .unwrap();
     let _ = node.issue_kill(&mut tier, &tier_signer, sub_target.clone(), T0);
     assert!(node.is_revoked(&sub_target, true));
+}
+
+#[test]
+fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_self_review() {
+    // 1. `AG-AUD-036`: Offline kills queue in bounded outbox and reconcile to peer clusters once reconnected.
+    let tier_signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut tier = GlobalRevocationTier::new(
+        [
+            "us-east-1".to_owned(),
+            "eu-west-1".to_owned(),
+            "ap-southeast-1".to_owned(),
+        ],
+        tier_signer.public_key().clone(),
+    )
+    .unwrap();
+    let mut cluster_ap = ClusterRevocationNode::new("cluster-ap");
+    let mut cluster_eu = ClusterRevocationNode::new("cluster-eu");
+
+    cluster_ap.set_global_connectivity(false);
+    let offline_target =
+        RevocationTarget::Principal(Subject::parse("usr_00000000000000f1").unwrap());
+    let receipt = cluster_ap.issue_kill(&mut tier, &tier_signer, offline_target.clone(), T0);
+    assert_eq!(receipt.status, KillPropagationStatus::LocalOnlyNotYetGlobal);
+    assert_eq!(cluster_ap.pending_outbox_len(), 1);
+    assert!(!cluster_eu.is_revoked(&offline_target, false));
+
+    // Reconnect and reconcile: offline kill propagates globally and reaches EU!
+    cluster_ap.set_global_connectivity(true);
+    let reconciled = cluster_ap
+        .reconcile_with_global(&mut tier, &tier_signer, T0.plus(Duration::from_secs(1)))
+        .unwrap();
+    assert_eq!(reconciled, 1);
+    assert_eq!(cluster_ap.pending_outbox_len(), 0);
+    assert_eq!(
+        cluster_eu
+            .sync_from_global(&tier, T0.plus(Duration::from_secs(2)))
+            .unwrap(),
+        1
+    );
+    assert!(cluster_eu.is_revoked(&offline_target, false));
+
+    // Bounded capacity fails closed with OutboxFull without dropping local enforcement.
+    cluster_ap.set_global_connectivity(false);
+    for i in 0..MAX_PENDING_OUTBOX {
+        let tgt = RevocationTarget::Principal(Subject::parse(&format!("usr_{i:016x}")).unwrap());
+        let r = cluster_ap
+            .try_issue_kill(
+                &mut tier,
+                &tier_signer,
+                tgt,
+                T0.plus(Duration::from_secs(3)),
+            )
+            .unwrap();
+        assert_eq!(r.status, KillPropagationStatus::LocalOnlyNotYetGlobal);
+    }
+    let overflow_tgt = RevocationTarget::Principal(Subject::parse("usr_ffffffffffffffff").unwrap());
+    let overflow_err = cluster_ap
+        .try_issue_kill(
+            &mut tier,
+            &tier_signer,
+            overflow_tgt.clone(),
+            T0.plus(Duration::from_secs(4)),
+        )
+        .unwrap_err();
+    assert_eq!(overflow_err, GlobalTierError::OutboxFull);
+    // Locally still revoked even when global outbox is full!
+    assert!(cluster_ap.is_revoked(&overflow_tgt, true));
+
+    // 2. `NTG-SWARM-032` & `AG-AUD-071`: Future declared_at, active partition overwrite, forged/declarer self-review.
+    let alice_k = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let bob_k = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let ic_k = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let sec_k = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let alice = PersonId::parse("person_alice").unwrap();
+    let bob = PersonId::parse("person_bob").unwrap();
+    let ic = PersonId::parse("person_ic").unwrap();
+    let sec = PersonId::parse("person_security").unwrap();
+
+    let mut ctrl = PartitionModeController::new();
+    ctrl.register_operator(alice.clone(), alice_k.public_key().clone());
+    ctrl.register_operator(bob.clone(), bob_k.public_key().clone());
+    ctrl.register_operator(ic.clone(), ic_k.public_key().clone());
+    ctrl.register_operator(sec.clone(), sec_k.public_key().clone());
+
+    let future_decl = PartitionDeclaration {
+        incident_id: "INC-FUTURE".to_owned(),
+        cluster_id: "cluster-eu".to_owned(),
+        reason: "future bypass attempt".to_owned(),
+        declared_at: T0.plus(Duration::from_secs(60)),
+        expires_at: T0.plus(Duration::from_secs(3600)),
+    };
+    let f_a = sign_partition_declaration(alice.clone(), &alice_k, &future_decl).unwrap();
+    let f_b = sign_partition_declaration(bob.clone(), &bob_k, &future_decl).unwrap();
+    assert_eq!(
+        ctrl.activate_partition_mode(future_decl, &[f_a, f_b], T0),
+        Err(PartitionModeError::InvalidValidityWindow)
+    );
+
+    let active_decl = PartitionDeclaration {
+        incident_id: "INC-ACT-1".to_owned(),
+        cluster_id: "cluster-eu".to_owned(),
+        reason: "legit partition".to_owned(),
+        declared_at: T0,
+        expires_at: T0.plus(Duration::from_secs(3600)),
+    };
+    let a1 = sign_partition_declaration(alice.clone(), &alice_k, &active_decl).unwrap();
+    let b1 = sign_partition_declaration(bob.clone(), &bob_k, &active_decl).unwrap();
+    ctrl.activate_partition_mode(active_decl, &[a1, b1], T0)
+        .unwrap();
+
+    let second_decl = PartitionDeclaration {
+        incident_id: "INC-ACT-2".to_owned(),
+        cluster_id: "cluster-eu".to_owned(),
+        reason: "extend partition before expiry".to_owned(),
+        declared_at: T0.plus(Duration::from_secs(60)),
+        expires_at: T0.plus(Duration::from_secs(7200)),
+    };
+    let a2 = sign_partition_declaration(alice.clone(), &alice_k, &second_decl).unwrap();
+    let b2 = sign_partition_declaration(bob, &bob_k, &second_decl).unwrap();
+    assert_eq!(
+        ctrl.activate_partition_mode(second_decl, &[a2, b2], T0.plus(Duration::from_secs(60))),
+        Err(PartitionModeError::PartitionAlreadyActive)
+    );
+
+    // Declaring operator (`alice`) cannot act as reviewer on her own incident; forged sig rejected.
+    let r_at = T0.plus(Duration::from_secs(120));
+    let alice_review =
+        sign_post_use_review(alice, "incident_commander", r_at, &alice_k, "INC-ACT-1").unwrap();
+    let sec_review =
+        sign_post_use_review(sec.clone(), "security_reviewer", r_at, &sec_k, "INC-ACT-1").unwrap();
+    assert_eq!(
+        ctrl.record_post_use_review("INC-ACT-1", &alice_review, &sec_review),
+        Err(PartitionModeError::SelfReviewDisallowed)
+    );
+    let forged_ic =
+        sign_post_use_review(ic, "incident_commander", r_at, &sec_k, "INC-ACT-1").unwrap();
+    assert_eq!(
+        ctrl.record_post_use_review("INC-ACT-1", &forged_ic, &sec_review),
+        Err(PartitionModeError::InvalidSignature)
+    );
+
+    // 3. Monotonic drill schedule: stale sample does not push `last_drill_at` backwards.
+    let mut drill = CrossClusterKillDrill::new();
+    drill.record_sample(
+        KillDrillSample {
+            issued_at: T0.plus(Duration::from_secs(120)),
+            max_cluster_latency_ms: 500,
+        },
+        T0.plus(Duration::from_secs(120)),
+    );
+    drill.record_sample(
+        KillDrillSample {
+            issued_at: T0,
+            max_cluster_latency_ms: 500,
+        },
+        T0.plus(Duration::from_secs(120)),
+    );
+    assert!(!drill.is_drill_due(T0.plus(Duration::from_secs(150))));
 }

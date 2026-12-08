@@ -193,11 +193,72 @@ class Gateway(unittest.TestCase):
 
     def test_request_validation(self):
         for headers, status in (({"Mcp-Method": "tools/list"}, 400), ({"Mcp-Name": "other"}, 400),
-                                ({"MCP-Protocol-Version": "unknown"}, 400), ({"Origin": "null"}, 403)):
+                                ({"MCP-Protocol-Version": "unknown"}, 400), ({"Origin": "null"}, 403),
+                                ({"X-Untrusted": "bad\x80header"}, 400),
+                                ({"Mcp-Name": "catalog\x7flookup"}, 400)):
             self.assertEqual(self.post(headers=headers)[0], status)
         for params, status in (({"name": "new", "arguments": {}}, 403),
                                ({"name": TOOL["name"], "arguments": {"file": "private"}}, 400)):
             self.assertEqual(self.post(body=json.dumps({**CALL, "params": params}).encode())[0], status)
+
+    def test_slow_drip_handshake_and_headers_cannot_hold_listener_slots(self):
+        import socket
+
+        old_hs = self.server.handshake_timeout
+        old_req = self.server.request_timeout
+        self.addCleanup(setattr, self.server, "handshake_timeout", old_hs)
+        self.addCleanup(setattr, self.server, "request_timeout", old_req)
+        self.server.handshake_timeout = 0.20
+        self.server.request_timeout = 0.30
+
+        # 1. Slow-drip raw TCP bytes during TLS handshake (each drip < handshake_timeout,
+        #    cumulative time > handshake_timeout) must terminate at the monotonic deadline.
+        started = time.monotonic()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2.0) as raw:
+            # Partial TLS record header dripped byte-by-byte every 0.08s
+            for byte in (b"\x16", b"\x03", b"\x01", b"\x00", b"\x40", b"\x01"):
+                try:
+                    raw.sendall(byte)
+                except OSError:
+                    break
+                time.sleep(0.08)
+            raw.settimeout(0.5)
+            try:
+                tail = raw.recv(64)
+            except OSError:
+                tail = b""
+        self.assertEqual(tail, b"")
+        self.assertLess(time.monotonic() - started, 1.2)
+
+        # 2. Complete mTLS handshake, then drip HTTP headers byte-by-byte past request_timeout:
+        #    must receive HTTP 408 request_timeout and release the connection slot.
+        tls = ssl.create_default_context(cafile=str(self.client / "ca.pem"))
+        tls.minimum_version = ssl.TLSVersion.TLSv1_3
+        tls.load_cert_chain(str(self.client / "client.pem"), str(self.client / "client.key"))
+        started = time.monotonic()
+        raw_reply = b""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2.0) as tcp:
+            with tls.wrap_socket(tcp, server_hostname="127.0.0.1") as conn:
+                for chunk in (b"POST /mcp/catalog HTTP/1.1\r\n", b"Host: 127.0.0.1\r\n", b"X-Slow: ", b"a", b"b", b"c"):
+                    try:
+                        conn.sendall(chunk)
+                    except OSError:
+                        break
+                    time.sleep(0.09)
+                conn.settimeout(0.5)
+                while True:
+                    try:
+                        piece = conn.recv(256)
+                    except OSError:
+                        break
+                    if not piece:
+                        break
+                    raw_reply += piece
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertIn(b"408 Request Timeout", raw_reply)
+        self.assertIn(b'{"error":"request_timeout"}', raw_reply)
+        # Healthy request immediately succeeds afterwards (no leaked slot).
+        self.assertEqual(self.post()[0], 200)
 
     def test_pin_drift(self):
         old = self.server.node.pin
