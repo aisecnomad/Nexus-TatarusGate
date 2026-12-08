@@ -1524,6 +1524,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_remote_over_its_cap_while_the_budget_is_full_is_counted_under_the_budget() {
+        // The shared budget is checked before the remote's cap, so a refusal that
+        // both caps would make is counted under the budget. The reverse order
+        // counts it under the remote, which is what this test pins.
+        let limits = ServerLimits {
+            max_connections: 1024,
+            max_handshakes_per_remote: 1,
+            ..ServerLimits::default()
+        };
+        let connections = Connections::new(&limits);
+        // A fresh listener's first refusal writes a report, and the report zeroes
+        // the counts. Hold the report off so the test reads what this refusal counted.
+        connections
+            .refusals
+            .next_report
+            .store(u64::MAX, Ordering::Relaxed);
+        let attacker: IpAddr = "192.0.2.1".parse().unwrap();
+        let held = connections.admit_tls(attacker).unwrap();
+        // Other handshakes in progress take the rest of the budget.
+        let others: Vec<_> = (1..limits.handshake_budget())
+            .map(|_| {
+                connections
+                    .handshake_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        assert!(connections.admit_tls(attacker).is_none());
+        assert_eq!(
+            connections.refusals.handshake_limit.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            connections
+                .refusals
+                .handshake_remote_limit
+                .load(Ordering::Relaxed),
+            0
+        );
+        drop(others);
+        drop(held);
+    }
+
+    #[tokio::test]
     async fn the_handshake_cap_counts_an_ipv6_prefix_and_an_ipv4_mapped_address_as_one_remote() {
         let limits = ServerLimits {
             max_handshakes_per_remote: 1,
