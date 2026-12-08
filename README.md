@@ -6,8 +6,9 @@
 
 **Open-source security gateway for AI agents.**
 
-Every tool call carries a scoped, short-lived token. Every high-impact action waits for a human signature.<br/>
-Every decision leaves a signed, chained receipt. The controls sit outside the model, where injection cannot reach.
+Every tool call carries a scoped, short-lived token (RFC 8693).
+Every high-impact action (financial transactions, code execution, sensitve production filesystem or database RW) waits for a human signature.<br/>
+The controls sit outside the model, where prompt injection cannot reach.
 
 <br/>
 
@@ -51,14 +52,13 @@ Every decision leaves a signed, chained receipt. The controls sit outside the mo
 
 ## Why This Exists
 
-AI gateways hold inference providers, cloud credentials, etc., and a view of every prompt; in 2026, they were [compromised twice](docs/security-model.md#real-world-context) through their own supply chains. 
-An AI gateway is a prime target as the primary policy enforcement point (PEP). TatarusGate is built from that premise: **assume the model is compromised; assume any single component can be compromised**.
+AI gateways hold inference provider & cloud credentials, etc., and a view of every prompt; in 2026, they were [compromised twice](docs/security-model.md#real-world-context) through their own supply chains. 
+An AI gateway is a prime target as the primary policy enforcement point (PEP). TatarusGate is built from that premise: **assume the model is compromised and also assume any single component can be compromised**.
 
 Principles: deterministic policy evaluation, cryptographic delegation, hardware-rooted key management, human approval of high-impact actions, signed audit trails, and a kill switch.
 
 ## Current Implementation Status
 
-> **Pre-Release 1a (active engineering on `main`):** TatarusGate currently ships **38 Rust crates** under `crates/`, a Go stdlib off-path reconciler under `controller/`, a Python reference gateway under `reference/`, a TypeScript conformance suite under `conformance/`, five `cargo-fuzz` parse targets under `fuzz/`, and **2,990+ automated checks** (`2,549` passed, `7` ignored across `170` Rust workspace test/doctest suites, `114` Go `-race` test runs, `25` TypeScript conformance tests, `123` Python reference tests, `158` CI Python tests, and `29` traceability tests). Library code exists for **20 of 36** specified components (`58.8%` upper-bound coverage of the 3,889-requirement specification; **342 requirements** with test-backed entries in [`docs/traceability/evidence.md`](docs/traceability/evidence.md)). **No release (`1a`, `1b`, or `2`) has exited operational qualification yet.**
 
 | Phase | Scope | Code / Library Status | Operational Exit Gate | Details |
 |-------|-------|-----------------------|-----------------------|---------|
