@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 bytes.workspace = true
 http.workspace = true
-http-body-util = { workspace = true, features = ["channel"] }
+http-body-util.workspace = true
 hyper.workspace = true
 serde.workspace = true
 tatarus-canon.workspace = true

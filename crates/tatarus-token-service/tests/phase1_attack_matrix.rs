@@ -2839,3 +2839,163 @@ fn catalog_enforces_dual_reviewers_disjoint_edge_gateway_and_spiffe_namespace_bi
         Err(CatalogError::NamespaceMismatch { .. })
     ));
 }
+
+#[test]
+fn register_verified_durable_intent_requires_certified_wal_signature_and_policy_cc_swarm_036() {
+    use tatarus_core::{OperationId, Outcome, Txn};
+    use tatarus_trust::{
+        CertificateRequest, NodeCertificateRequest, issue_key_certificate, issue_node_certificate,
+    };
+    use tatarus_wal::statement::{
+        BundleVersions, DispatchIntent, DispatchOutcome, Statement, StatementKind,
+    };
+    use tatarus_wal::{WalAccess, WalRecord};
+
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+
+    // Issue an enrolment working key under the Enrolment root and certify two node keys.
+    let enrol_spiffe = spiffe("tatarus-system", "enrolment");
+    let enrol_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let enrol_cert = issue_key_certificate(
+        &world.km,
+        RootKeyClass::Enrolment,
+        &enrol_spiffe,
+        CertificateRequest {
+            class: WorkingKeyClass::EnrolmentSigning,
+            key: enrol_key.public_key(),
+            subject: enrol_spiffe.clone(),
+            pod_uid: None,
+            issued_at: T0,
+            not_before: T0,
+            not_after: T0.plus(Duration::from_secs(3_600)),
+        },
+    )
+    .unwrap();
+
+    let engine_node = spiffe("tatarus-system", "engine");
+    let engine_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let engine_chain = Arc::new(
+        issue_node_certificate(
+            &enrol_key,
+            &enrol_cert,
+            NodeCertificateRequest {
+                key: engine_key.public_key(),
+                subject: engine_node.clone(),
+                pod_uid: Some(PodUid::parse("pod-00000000-0000-4000-8000-000000000036").unwrap()),
+                issued_at: T0,
+                not_before: T0,
+                not_after: T0.plus(Duration::from_secs(3_600)),
+            },
+        )
+        .unwrap(),
+    );
+
+    let other_node = spiffe("tatarus-system", "other-service");
+    let other_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let other_chain = Arc::new(
+        issue_node_certificate(
+            &enrol_key,
+            &enrol_cert,
+            NodeCertificateRequest {
+                key: other_key.public_key(),
+                subject: other_node.clone(),
+                pod_uid: Some(PodUid::parse("pod-00000000-0000-4000-8000-000000000037").unwrap()),
+                issued_at: T0,
+                not_before: T0,
+                not_after: T0.plus(Duration::from_secs(3_600)),
+            },
+        )
+        .unwrap(),
+    );
+
+    let access = WalAccess::new().allow_writer(
+        engine_node.clone(),
+        [
+            StatementKind::DispatchIntent,
+            StatementKind::DispatchOutcome,
+        ],
+    );
+
+    let op_id = OperationId::from_random([0x36; 16]);
+    let base_intent = DispatchIntent {
+        operation_id: op_id.clone(),
+        node: engine_node.clone(),
+        time: T0,
+        txn: Txn::from_random([0x11; 16]),
+        sub: Subject::Service(spiffe("finance", "planner-agent")),
+        actor: spiffe("finance", "planner-agent"),
+        backend: BackendName::parse("ledger-mcp").unwrap(),
+        tool: ToolName::parse("ledger.read").unwrap(),
+        target: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
+        request_digest: sha256(b"canonical-req-36"),
+        idempotency_key_digest: None,
+        tool_pin: sha256(b"tool-pin-36"),
+        registry_version: 1,
+        policy_bundle_versions: BundleVersions::new(BTreeMap::from([(
+            Namespace::parse("platform").unwrap(),
+            1,
+        )]))
+        .unwrap(),
+        revocation_seq: 1,
+        call_deadline: T0.plus(Duration::from_secs(30)),
+        high_impact: false,
+        approval_h: None,
+    };
+
+    // 1. Missing chain is refused.
+    let unchained = WalRecord::sign(&Statement::Intent(base_intent.clone()), &engine_key).unwrap();
+    assert!(matches!(
+        svc.register_verified_durable_intent(&unchained, &world.roots, &access, T0),
+        Err(MintError::InvalidParameter(_))
+    ));
+
+    // 2. Unauthorized writer (not allowed to write DispatchIntent) is refused.
+    let mut unauth_intent = base_intent.clone();
+    unauth_intent.node = other_node;
+    let unauth_rec = WalRecord::sign(&Statement::Intent(unauth_intent), &other_key)
+        .unwrap()
+        .with_chain(other_chain);
+    assert!(matches!(
+        svc.register_verified_durable_intent(&unauth_rec, &world.roots, &access, T0),
+        Err(MintError::InvalidParameter(_))
+    ));
+
+    // 3. Non-DispatchIntent statement from authorized writer is refused.
+    let outcome_rec = WalRecord::sign(
+        &Statement::Outcome(DispatchOutcome {
+            operation_id: op_id,
+            node: engine_node,
+            time: T0,
+            outcome: Outcome::Committed,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        }),
+        &engine_key,
+    )
+    .unwrap()
+    .with_chain(engine_chain.clone());
+    assert!(matches!(
+        svc.register_verified_durable_intent(&outcome_rec, &world.roots, &access, T0),
+        Err(MintError::InvalidParameter(_))
+    ));
+
+    // 4. Valid certified DispatchIntent is accepted and idempotent on duplicate.
+    let valid_rec = unchained.with_chain(engine_chain.clone());
+    svc.register_verified_durable_intent(&valid_rec, &world.roots, &access, T0)
+        .expect("certified Engine DispatchIntent must register");
+    svc.register_verified_durable_intent(&valid_rec, &world.roots, &access, T0)
+        .expect("identical replay of registered DispatchIntent must be idempotent");
+
+    // 5. Conflicting DispatchIntent for the same operation_id is refused.
+    let mut conflicting = base_intent;
+    conflicting.request_digest = sha256(b"tampered-req-36");
+    let conflict_rec = WalRecord::sign(&Statement::Intent(conflicting), &engine_key)
+        .unwrap()
+        .with_chain(engine_chain);
+    assert!(matches!(
+        svc.register_verified_durable_intent(&conflict_rec, &world.roots, &access, T0),
+        Err(MintError::InvalidParameter(_))
+    ));
+}

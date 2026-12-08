@@ -207,3 +207,53 @@ func TestTrailingDelimitersAreRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedCrateNumberVectorsAndLengthCeiling(t *testing.T) {
+	numPath := filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json")
+	raw, err := os.ReadFile(numPath)
+	if err != nil {
+		t.Fatalf("read crate number vectors: %v", err)
+	}
+	var numbers vectorFile
+	if err := json.Unmarshal(raw, &numbers); err != nil {
+		t.Fatalf("unmarshal crate number vectors: %v", err)
+	}
+	if len(numbers.Vectors) < 40 {
+		t.Fatalf("expected >= 40 crate number vectors, got %d", len(numbers.Vectors))
+	}
+	for _, item := range numbers.Vectors {
+		got, err := Canonicalize([]byte(item.Input))
+		if item.Accepted {
+			if err != nil {
+				t.Fatalf("crate number %s (%s): %v", item.Input, item.Note, err)
+			}
+			if string(got) != item.Canonical {
+				t.Fatalf("crate number %s (%s): got %s want %s", item.Input, item.Note, got, item.Canonical)
+			}
+			again, err := Canonicalize(got)
+			if err != nil || string(again) != string(got) {
+				t.Fatalf("crate number not fixed point: %s (%v)", got, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Fatalf("crate number %s (%s) accepted as %s", item.Input, item.Note, got)
+		}
+	}
+
+	if maxNumberSpelling != 4096 {
+		t.Fatalf("expected maxNumberSpelling == 4096, got %d", maxNumberSpelling)
+	}
+	at4096 := "[1." + strings.Repeat("0", maxNumberSpelling-2) + "]"
+	if got, err := Canonicalize([]byte(at4096)); err != nil || string(got) != "[1]" {
+		t.Fatalf("4096-char number literal failed: got=%q err=%v", got, err)
+	}
+	at4096NegZero := "[-0." + strings.Repeat("0", maxNumberSpelling-3) + "]"
+	if got, err := Canonicalize([]byte(at4096NegZero)); err != nil || string(got) != "[0]" {
+		t.Fatalf("4096-char -0.0 literal failed: got=%q err=%v", got, err)
+	}
+	over4097 := "[1." + strings.Repeat("0", maxNumberSpelling-1) + "]"
+	if got, err := Canonicalize([]byte(over4097)); err == nil {
+		t.Fatalf("accepted 4097-char number literal as %s", got)
+	}
+}

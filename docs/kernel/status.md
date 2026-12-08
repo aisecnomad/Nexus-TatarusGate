@@ -186,8 +186,9 @@ refused band and the 4,096-character raw number token ceiling are now enforced
 across `tatarus-canon`, the Go controller and JCS contract oracle
 (`controller/internal/jcs`, `contracts/jcs/go`), and the Python reference
 gateway and JCS oracle (`reference/tatarusgate/protocol.py`,
-`contracts/jcs/python`), verified against `tests/fixtures/numbers/vectors.json`
-in CI. What remains unverified here is a live differential replay against an
+`contracts/jcs/python`), verified against
+`crates/tatarus-canon/tests/fixtures/numbers/vectors.json` in CI. What remains
+unverified here is a live differential replay against an
 external Nexus-Symbiote verifier binary (whose plain-digit refusal from 2^53 up
 was reported by the Go session rather than executed in this repository) and a
 post-V9 rerun of the 645,388-input `tools/differential` corpus.

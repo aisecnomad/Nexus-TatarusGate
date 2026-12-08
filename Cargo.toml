@@ -37,7 +37,7 @@ tatarus-idp-events = { path = "crates/tatarus-idp-events", version = "0.1.0" }
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
 # `float_roundtrip` makes number parsing correctly rounded. Canonical JSON and
 # decimal conversion both depend on reading the exact double a number denotes.
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "float_roundtrip"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "float_roundtrip", "raw_value"] }
 # ECMAScript Number-to-string, which RFC 8785 canonical JSON requires.
 ryu-js = { version = "=1.0.4", default-features = false }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
@@ -62,7 +62,7 @@ tokio = { version = "=1.54.1", default-features = false, features = ["net", "io-
 tokio-postgres = { version = "=0.7.19", default-features = false }
 hyper = { version = "=1.13.0", default-features = false, features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "server", "server-auto", "server-graceful", "client", "client-legacy", "http1", "http2", "service"] }
-http-body-util = { version = "=0.1.5", default-features = false }
+http-body-util = { version = "=0.1.5", default-features = false, features = ["channel"] }
 http = { version = "=1.6.0", default-features = false, features = ["std"] }
 bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std", "attributes"] }

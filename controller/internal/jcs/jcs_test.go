@@ -602,6 +602,68 @@ func TestSharedVectors(t *testing.T) {
 	}
 }
 
+// TestSharedCrateNumberVectorsAndLengthCeiling replays crates/tatarus-canon/tests/fixtures/numbers/vectors.json
+// and the exact 4,096/4,097-character raw number token boundary (CCA-053).
+func TestSharedCrateNumberVectorsAndLengthCeiling(t *testing.T) {
+	vecPath := filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json")
+	raw, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatalf("read crate number vectors: %v", err)
+	}
+	var doc struct {
+		Vectors []struct {
+			Input     string `json:"input"`
+			Accepted  bool   `json:"accepted"`
+			Canonical string `json:"canonical"`
+			Note      string `json:"note"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal crate number vectors: %v", err)
+	}
+	if len(doc.Vectors) < 40 {
+		t.Fatalf("expected >= 40 crate number vectors, got %d", len(doc.Vectors))
+	}
+	for i, vec := range doc.Vectors {
+		out, err := jcs.CanonicalizeJSON([]byte(vec.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
+		if vec.Accepted {
+			if err != nil {
+				t.Errorf("crate number vector[%d] %s (%s): expected acceptance %q, got err=%v", i, vec.Input, vec.Note, vec.Canonical, err)
+				continue
+			}
+			if string(out) != vec.Canonical {
+				t.Errorf("crate number vector[%d] %s (%s): got %q, want %q", i, vec.Input, vec.Note, string(out), vec.Canonical)
+				continue
+			}
+			again, err := jcs.CanonicalizeJSON(out, jcs.ParseOptions{MaxBytes: 1 << 20})
+			if err != nil || string(again) != string(out) {
+				t.Errorf("crate number vector[%d] %s not a fixed point: again=%q err=%v", i, vec.Input, string(again), err)
+			}
+		} else if err == nil {
+			t.Errorf("crate number vector[%d] %s (%s): expected refusal, got %q", i, vec.Input, vec.Note, string(out))
+		}
+	}
+
+	// Exact 4,096-character raw number token boundary: 4,096 accepted, 4,097 refused.
+	if jcs.MaxNumberSpelling != 4096 {
+		t.Fatalf("expected MaxNumberSpelling == 4096, got %d", jcs.MaxNumberSpelling)
+	}
+	at4096 := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling-2) + "]"
+	got, err := jcs.CanonicalizeJSON([]byte(at4096), jcs.ParseOptions{MaxBytes: 1 << 20})
+	if err != nil || string(got) != "[1]" {
+		t.Fatalf("4096-char number literal failed: got=%q err=%v", string(got), err)
+	}
+	at4096NegZero := "[-0." + strings.Repeat("0", jcs.MaxNumberSpelling-3) + "]"
+	gotNeg, err := jcs.CanonicalizeJSON([]byte(at4096NegZero), jcs.ParseOptions{MaxBytes: 1 << 20})
+	if err != nil || string(gotNeg) != "[0]" {
+		t.Fatalf("4096-char -0.0 literal failed: got=%q err=%v", string(gotNeg), err)
+	}
+	over4097 := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling-1) + "]"
+	if out, err := jcs.CanonicalizeJSON([]byte(over4097), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
+		t.Fatalf("4097-char number literal must return ErrUnsafeInteger, got out=%q err=%v", string(out), err)
+	}
+}
+
 // TestApprovalDigestV1GoldenVectors verifies cross-language parity of canonical
 // approval subject serialization and SHA-256 H against Rust and TypeScript (CCA-036).
 func TestApprovalDigestV1GoldenVectors(t *testing.T) {

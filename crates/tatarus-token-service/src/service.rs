@@ -52,7 +52,8 @@ use tatarus_trust::{
     CertificateError, CertificateRequest, KeyCertificate, TrustRoots, WorkingKeyClass,
     issue_key_certificate, verify_key_certificate,
 };
-use tatarus_wal::statement::{MintKind, MintRecord, Scopes};
+use tatarus_wal::statement::{MintKind, MintRecord, Scopes, Statement};
+use tatarus_wal::{WalAccess, WalRecord};
 
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
 use crate::entry_file::{PRODUCTION_MIN_REVIEWERS, SignedEntryCatalog};
@@ -1040,9 +1041,56 @@ impl TokenService {
         self.store.trees.get(txn).map(|(_, _, r)| r)
     }
 
-    /// Records a verified durable [`Intent`] from the Receipt WAL so cumulative-limit mints can bind to it.
-    pub fn register_durable_intent(&mut self, intent: Intent) {
+    /// Verifies a signed Receipt WAL [`DispatchIntent`](tatarus_wal::statement::DispatchIntent)
+    /// record under `roots` and `access` and registers it so cumulative-limit mints can bind to it
+    /// (`CC-SWARM-036`, `LIFE-136`).
+    ///
+    /// # Errors
+    /// Returns [`MintError::InvalidParameter`] if the record fails signature, certified-chain, or
+    /// writer-policy verification, carries a statement kind other than `DispatchIntent`, or
+    /// conflicts with an already-registered intent for the same `operation_id`.
+    pub fn register_verified_durable_intent(
+        &mut self,
+        record: &WalRecord,
+        roots: &TrustRoots,
+        access: &WalAccess,
+        now: UnixMillis,
+    ) -> Result<(), MintError> {
+        let chain = record.chain().ok_or(MintError::InvalidParameter(
+            "WAL dispatch intent is missing its certified node chain",
+        ))?;
+        let verified = record
+            .verify_with_chain_and_policy(chain, roots, now, access)
+            .map_err(|_| {
+                MintError::InvalidParameter(
+                    "WAL dispatch intent failed signature, chain, or writer policy verification",
+                )
+            })?;
+        let Statement::Intent(di) = verified.statement() else {
+            return Err(MintError::InvalidParameter(
+                "WAL record is not a DispatchIntent",
+            ));
+        };
+        let intent = Intent {
+            operation: di.operation_id.clone(),
+            txn: di.txn.clone(),
+            sub: di.sub.clone(),
+            actor: di.actor.clone(),
+            target: di.target.clone(),
+            request: di.request_digest,
+            high_impact: di.high_impact,
+            call_deadline: di.call_deadline,
+        };
+        if let Some(existing) = self.store.intents.get(&intent.operation) {
+            if existing != &intent {
+                return Err(MintError::InvalidParameter(
+                    "conflicting durable DispatchIntent already registered for operation",
+                ));
+            }
+            return Ok(());
+        }
         self.store.intents.insert(intent.operation.clone(), intent);
+        Ok(())
     }
 
     /// Derives an opaque, pseudonymous [`UserHandle`] (`usr_<16hex>`) via [`KeyManager::derive`]

@@ -226,14 +226,14 @@ spec:
   targetRef:
     name: assistant-to-model
   inspection:
-    fastPath: required
-    deepPath: on_escalation
-  dataZones:
-    defaultInputZone: zone2
+    routerMode: deep_on_risk
+    fastPathOnMiss: fail_closed
   delegation:
     maxHops: 2
     stateIsolation: per_txn_pod
 ```
+
+> **Data zones are never set by a route default:** every input takes its zone from its authenticated source and signed Registry grant (`zone1` only by digest-matched pin; unattributed content and sources without a valid grant default to `zone3`).
 
 ## Step 6: Verify **[future — use `tatarusctl receipt-verify` and `examples/local_drill.py` today]**
 
@@ -273,7 +273,7 @@ Deploy progressively. Each step waits for the one before it.
 
 A deployment that handles regulated data does not pass Step 1 before Release 2 (MNPI barriers and processing-domain matrix).
 
-## Key Configuration Reference
+## Key Configuration Reference **[future — illustrative Helm/CRD layout]**
 
 | Field | Location | Description |
 |-------|----------|-------------|
@@ -281,11 +281,11 @@ A deployment that handles regulated data does not pass Step 1 before Release 2 (
 | `engine.policy.bundlePath` | `values.yaml` | Path to the signed Cedar policy bundle |
 | `keyManager.provider` | `values.yaml` | `aws-kms`, `azure-keyvault`, `gcp-kms`, `pkcs11` |
 | `auth.issuer` | `values.yaml` | OIDC issuer URL for user authentication |
-| `spec.inspection.fastPath` | `RoutePolicy` CRD | `required`, `optional`, or `skip` |
-| `spec.inspection.deepPath` | `RoutePolicy` CRD | `inline`, `hold`, `on_escalation`, or `skip` |
+| `spec.inspection.routerMode` | `RoutePolicy` CRD | `deep_on_risk` (default), `deep_always`, or `fast_only` (`fast_only` is refused on routes carrying `code_execution` or `financial_transaction`) |
+| `spec.inspection.fastPathOnMiss` | `RoutePolicy` CRD | `fail_closed` (default; mandatory on model, high-impact, egress, memory-write, tier-2/3, and MNPI routes) or `pass_tainted` (low-risk internal routes only; sets `untrusted_content` and `sensitive_data`) |
 | `spec.delegation.maxHops` | `RoutePolicy` CRD | Maximum delegation depth (platform ceiling: 3) |
 | `spec.delegation.stateIsolation` | `RoutePolicy` CRD | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` |
-| `spec.dataZones.defaultInputZone` | `RoutePolicy` CRD | Default zone for inputs: `zone1`, `zone2`, `zone3` |
+| Data-zone grants | Signed Registry entry | Source-bound provenance (`zone1` earned by digest pin; unattributed or ungranted sources default to `zone3`; no route-level override) |
 
 ---
 

@@ -43,7 +43,7 @@ Out of scope:
 
 Security research conducted in good faith is welcome when it:
 
-- Targets your own deployment or this repository's tests
+- Targets your own deployment, local builds of any code in this repository, or this repository's tests
 - Does not access, modify, or destroy someone else's data
 - Does not disrupt a service you do not own
 - Is reported here before any public disclosure
@@ -59,7 +59,7 @@ The first release requires the following controls.
 - Publish a signed CycloneDX SBOM
 - Use short-lived credentials for publication. Two maintainers approve a release
 
-The SLSA workflow produces signed source-archive attestations as CI artifacts on manual dispatches and `v*` tag pushes. On a tag push, the ancestry guard requires the release commit to be on `main`. The SHA-256-pinned `slsa-verifier` verifies the Sigstore signature, Rekor entry, source repository, tag and builder. The pinned-values check reads the authenticated bundle's statement and requires the source commit to match the workflow's selected commit. It checks the subject digest, repository and owner identities, tag, push event, entry point, builder and build type against the release policy in `tools/ci/release.lock`. [Provenance workflow](.github/workflows/slsa-provenance.yml)
+The SLSA workflow produces signed source-archive attestations as CI artifacts on manual dispatches and `v*` tag pushes. On a tag push, the ancestry guard checks whether the tagged commit is an ancestor of `main` and fails the `gate` job if it is not; because the `provenance` job runs before `gate` and the tagged commit supplies the workflow file, the ancestry guard reddens the CI run rather than preventing attestation signing until a tag-creation ruleset with a separate release identity is enabled. The SHA-256-pinned `slsa-verifier` verifies the Sigstore signature, Rekor entry, source repository, tag and builder. The pinned-values check reads the authenticated bundle's statement and requires the source commit to match the workflow's selected commit. It checks the subject digest, repository and owner identities, tag, push event, entry point, builder and build type against the release policy in `tools/ci/release.lock`. [Provenance workflow](.github/workflows/slsa-provenance.yml)
 
 The hosted rehearsal authenticated the genuine branch archive and required both checks to report the expected refusal for a release tag, a wrong repository and an altered archive. Separate checks refused the off-main commit and the substituted branch ref. The generator skipped its publication job. [Hosted rehearsal](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/47598281061)
 

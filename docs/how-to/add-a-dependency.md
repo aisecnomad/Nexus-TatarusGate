@@ -1,16 +1,20 @@
 # How to add a dependency
 
 Every dependency is a supply-chain decision. This page is the procedure the
-root `Cargo.toml` points at. The workspace enforces the result in CI
-(`cargo deny check advisories bans licenses sources`, the `deny` lane of
-`Verified CI`); this page explains the decision you are making when you add
-a line.
+root `Cargo.toml` points at. The workspace enforces these rules in CI via the
+`deny` lane of `Verified CI`: `python3 tools/ci/check_workspace_deps.py`
+enforces exact `=x.y.z` pins, single workspace declaration,
+`default-features = false`, and no member-level feature overrides, while
+`cargo deny check advisories bans licenses sources` enforces advisories, bans,
+licences, and registry sources; this page explains the decision you are making
+when you add a line.
 
 ## The rules
 
 1. **One line, one review.** Every third-party crate is declared exactly once,
    in the `[workspace.dependencies]` table of the root `Cargo.toml`. A member
-   crate writes `foo.workspace = true` and never adds features of its own.
+   crate writes `foo.workspace = true` and never adds features of its own
+   (enforced by `tools/ci/check_workspace_deps.py`).
    A dependency change is therefore one reviewable line, and every member
    builds each dependency with the same features.
 

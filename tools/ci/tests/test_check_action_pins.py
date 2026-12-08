@@ -112,6 +112,72 @@ class CheckActionPins(unittest.TestCase):
         errors, warnings = self.check("permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/local\n")
         self.assertEqual((errors, warnings), ([], []))
 
+    def test_consecutive_checkouts_do_not_borrow_preceding_persist_false_cc_swarm_033(self):
+        errors, _ = self.check(
+            "permissions:\n  contents: read\njobs:\n  a:\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n"
+            "          path: second\n"
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("persist-credentials", errors[0])
+
+    def test_comment_and_non_with_persist_false_are_rejected_cc_swarm_033(self):
+        for name, body in (
+            (
+                "full-line comment",
+                "permissions: {}\njobs:\n  a:\n    steps:\n"
+                f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+                "        with:\n"
+                "          # persist-credentials: false\n"
+                "          fetch-depth: 0\n",
+            ),
+            (
+                "inline comment",
+                "permissions: {}\njobs:\n  a:\n    steps:\n"
+                f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+                "        with:\n"
+                "          fetch-depth: 0 # persist-credentials: false\n",
+            ),
+            (
+                "name string smuggling",
+                "permissions: {}\njobs:\n  a:\n    steps:\n"
+                "      - name: checkout persist-credentials: false\n"
+                f"        uses: actions/checkout@{SHA} # v7.0.1\n",
+            ),
+            (
+                "env mapping smuggling",
+                "permissions: {}\njobs:\n  a:\n    steps:\n"
+                f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+                "        env:\n"
+                "          persist-credentials: false\n",
+            ),
+            (
+                "named second checkout borrowing prior step",
+                "permissions: {}\njobs:\n  a:\n    steps:\n"
+                f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+                "        with:\n"
+                "          persist-credentials: false\n"
+                "      - name: second\n"
+                f"        uses: actions/checkout@{SHA} # v7.0.1\n",
+            ),
+        ):
+            with self.subTest(case=name):
+                errors, _ = self.check(body)
+                self.assertEqual(len(errors), 1, f"{name}: {errors}")
+                self.assertIn("persist-credentials", errors[0])
+
+    def test_flow_style_with_persist_false_is_accepted(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n"
+            "      - with: { fetch-depth: 0, persist-credentials: false }\n"
+            f"        uses: actions/checkout@{SHA} # v7.0.1\n"
+        )
+        self.assertEqual(errors, [])
+
     def test_main_reports_nonzero_on_error(self):
         write_workflow(self.root, "jobs:\n  a:\n    steps:\n      - uses: a/b@main\n")
         self.assertEqual(cap.main(["check", str(self.root)]), 1)

@@ -16,7 +16,7 @@
 | INV-07 | Evidence before effect | Durable intent before high-impact dispatch, followed by recorded outcome | Receipt chain verification in CI |
 | INV-08 | Kill-switch ≤ 1 s p99 | Revocation propagates to all enforcement points within budget | Drill tests with measured latency |
 | INV-09 | Supply-chain pin | Tool and model versions pinned by signed AgentBOM; unsigned = deny | Admission controller + signature verification |
-| INV-10 | Data zones respected | Taint tracking prevents Zone 1 data from leaving without explicit grant | Spotlighting + taint propagation tests |
+| INV-10 | Data zones respected | Source-provenance zones ensure only Zones 1 and 2 may instruct; Zone 3 is untrusted data that never instructs or authorises, monotonically taints the tree (`untrusted_content`), gates state-changing/code-exec calls and (with `sensitive_data`) external sinks behind approval, and is spotlighted | Spotlighting + taint propagation + injection boundary tests |
 
 ## Operational Requirements
 

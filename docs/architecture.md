@@ -210,8 +210,8 @@ Two flags travel with the delegation tree:
 
 Taint is monotonic: once set, it never clears. Two rules gate actions on tainted trees:
 
-- **Exfiltration rule**: a tainted tree with sensitive data cannot reach an external sink without approval
-- **Mutation rule**: a tainted tree cannot perform a destructive action without approval
+- **Exfiltration rule**: a tainted tree with sensitive data cannot send data to an external sink (including read-only external-sink calls such as a URL fetch) without human approval
+- **Mutation rule**: a tainted tree requires human approval for every state-changing call and for code execution whatever effect its Registry entry declares — covering any destructive call, any financial transaction, any production filesystem or production database write, any state-changing call to an external sink, and any additive write outside the task's starting record set or by an agent below autonomy L3. Only an additive write to an internal record inside the task's starting record set by an agent at autonomy L3 or above proceeds under ownership checks; a read-only external-sink call changes no state and is instead held by the exfiltration rule as soon as `sensitive_data` is set
 
 ---
 

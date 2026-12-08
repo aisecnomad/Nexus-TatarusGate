@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Fail unless the Rust workspace manifests obey docs/how-to/add-a-dependency.md.
+
+Rules enforced over the root Cargo.toml and every workspace member manifest:
+1. Every third-party entry in `[workspace.dependencies]` pins an exact version
+   (`=X.Y.Z`, optional pre-release/build suffix), sets `default-features = false`,
+   and comes from crates.io (no `git`, no non-crates.io `registry`).
+2. Every third-party dependency in every member crate (`dependencies`,
+   `dev-dependencies`, `build-dependencies`, and `[target.*.*]` tables) inherits
+   from the workspace (`workspace = true`) and never adds `features`,
+   `default-features`, `version`, `git`, or `registry`.
+
+Standard library only (`tomllib`, Python 3.11+).
+"""
+
+from __future__ import annotations
+
+import glob
+import re
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+EXACT_VERSION_RE = re.compile(r"^=[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
+
+
+def _member_manifests(root: Path, workspace_cfg: dict[str, Any]) -> list[Path]:
+    patterns = workspace_cfg.get("members", [])
+    excludes = set()
+    for pat in workspace_cfg.get("exclude", []):
+        for hit in glob.glob(str(root / pat)):
+            excludes.add(Path(hit).resolve())
+
+    manifests: list[Path] = []
+    seen: set[Path] = set()
+    for pat in patterns:
+        for hit in sorted(glob.glob(str(root / pat))):
+            member_dir = Path(hit).resolve()
+            if member_dir in excludes:
+                continue
+            manifest = member_dir / "Cargo.toml"
+            if manifest.is_file() and manifest not in seen:
+                seen.add(manifest)
+                manifests.append(manifest)
+    return manifests
+
+
+def _iter_dep_tables(doc: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    tables: list[tuple[str, dict[str, Any]]] = []
+    for section in DEP_SECTIONS:
+        table = doc.get(section)
+        if isinstance(table, dict):
+            tables.append((section, table))
+    target = doc.get("target")
+    if isinstance(target, dict):
+        for cfg_name, cfg_table in target.items():
+            if not isinstance(cfg_table, dict):
+                continue
+            for section in DEP_SECTIONS:
+                table = cfg_table.get(section)
+                if isinstance(table, dict):
+                    tables.append((f"target.{cfg_name}.{section}", table))
+    return tables
+
+
+def check_workspace(root: Path) -> list[str]:
+    """Return a list of policy violations for the Rust workspace at `root`."""
+    errors: list[str] = []
+    root_manifest = root / "Cargo.toml"
+    if not root_manifest.is_file():
+        return [f"{root_manifest}: missing root Cargo.toml"]
+
+    try:
+        root_doc = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        return [f"{root_manifest}: invalid TOML: {exc}"]
+
+    workspace = root_doc.get("workspace")
+    if not isinstance(workspace, dict):
+        return [f"{root_manifest}: missing [workspace] table"]
+
+    ws_deps = workspace.get("dependencies", {})
+    if not isinstance(ws_deps, dict):
+        return [f"{root_manifest}: [workspace.dependencies] must be a table"]
+
+    # 1. Validate [workspace.dependencies].
+    for name, spec in sorted(ws_deps.items()):
+        if isinstance(spec, str):
+            errors.append(
+                f"Cargo.toml:[workspace.dependencies].{name}: shorthand version `{spec}` must be an inline table with exact `=x.y.z` pin and `default-features = false`"
+            )
+            continue
+        if not isinstance(spec, dict):
+            errors.append(f"Cargo.toml:[workspace.dependencies].{name}: invalid dependency spec")
+            continue
+        if "path" in spec:
+            # Internal workspace crate.
+            continue
+        if "git" in spec:
+            errors.append(f"Cargo.toml:[workspace.dependencies].{name}: git dependencies are forbidden")
+        if "registry" in spec:
+            errors.append(
+                f"Cargo.toml:[workspace.dependencies].{name}: custom registry `{spec['registry']}` is forbidden"
+            )
+        version = spec.get("version")
+        if not isinstance(version, str) or not EXACT_VERSION_RE.match(version):
+            errors.append(
+                f"Cargo.toml:[workspace.dependencies].{name}: version `{version}` must be an exact `=x.y.z` pin"
+            )
+        if spec.get("default-features") is not False:
+            errors.append(
+                f"Cargo.toml:[workspace.dependencies].{name}: third-party dependency must set `default-features = false`"
+            )
+
+    # 2. Validate every workspace member Cargo.toml.
+    manifests = _member_manifests(root, workspace)
+    if not manifests:
+        errors.append("Cargo.toml: no workspace member manifests matched [workspace].members")
+        return errors
+
+    for manifest in manifests:
+        rel = manifest.relative_to(root.resolve())
+        try:
+            doc = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            errors.append(f"{rel}: invalid TOML: {exc}")
+            continue
+
+        for section, table in _iter_dep_tables(doc):
+            for name, spec in sorted(table.items()):
+                loc = f"{rel}:[{section}].{name}"
+                if isinstance(spec, str):
+                    errors.append(
+                        f"{loc}: third-party dependency must inherit `workspace = true` rather than declaring `{spec}`"
+                    )
+                    continue
+                if not isinstance(spec, dict):
+                    errors.append(f"{loc}: invalid dependency spec")
+                    continue
+                if "path" in spec:
+                    # Internal workspace crate declared by relative path.
+                    if "features" in spec or "default-features" in spec:
+                        errors.append(f"{loc}: member must not set `features` or `default-features`")
+                    continue
+                if spec.get("workspace") is not True:
+                    errors.append(
+                        f"{loc}: third-party dependency must be declared once in [workspace.dependencies] and referenced with `workspace = true`"
+                    )
+                if "version" in spec:
+                    errors.append(f"{loc}: member must not specify `version`; declare it in [workspace.dependencies]")
+                if "git" in spec or "registry" in spec:
+                    errors.append(f"{loc}: member must not specify `git` or `registry`")
+                if "features" in spec:
+                    errors.append(
+                        f"{loc}: member must not add `features = {spec['features']!r}`; declare the single feature set in [workspace.dependencies]"
+                    )
+                if "default-features" in spec:
+                    errors.append(
+                        f"{loc}: member must not override `default-features`; declare it in [workspace.dependencies]"
+                    )
+                if spec.get("workspace") is True and name not in ws_deps:
+                    errors.append(f"{loc}: `workspace = true` references `{name}` which is missing from [workspace.dependencies]")
+
+    return errors
+
+
+def main(argv: list[str]) -> int:
+    root = Path(argv[1]).resolve() if len(argv) > 1 else Path.cwd().resolve()
+    errors = check_workspace(root)
+    for err in errors:
+        print(f"error: {err}")
+    if errors:
+        print(f"workspace dependency policy check failed: {len(errors)} error(s)")
+        return 1
+    print("workspace dependency policy check passed: exact pins, single declaration, no member-level features")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
