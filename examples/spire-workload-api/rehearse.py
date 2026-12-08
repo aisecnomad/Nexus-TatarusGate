@@ -24,10 +24,40 @@ VERSION = "1.16.0"
 ARCHIVE_SHA256 = "7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5"
 
 
+# What a failure may print goes to a public CI log. The credentials here are disposable, and
+# the habit of printing them is not one to keep, so everything shaped like one is masked:
+# a compact JWT, a run of hexadecimal (an identifier or a join token), and a run of base64
+# (key or certificate material). A long run of one case, such as a file path, is left: it is
+# what makes the log worth reading.
+CREDENTIAL_LIKE = re.compile(
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
+    r"|[A-Za-z0-9+/_-]{32,}={0,2}"
+    r"|[A-Fa-f0-9-]{24,}")
+CREDENTIAL_WORDS = ("token", "private", "secret", "password", "bearer")
+
+
+def redact(text):
+    def mask(match):
+        run = match[0]
+        base64_only = not run.startswith("eyJ") and re.fullmatch(r"[A-Fa-f0-9-]+", run) is None
+        mixed = (any(c.isupper() for c in run) and any(c.islower() for c in run)
+                 and any(c.isdigit() for c in run))
+        return run if base64_only and not mixed else "<redacted>"
+    return CREDENTIAL_LIKE.sub(mask, text)
+
+
+def log_tail(text, lines=8):
+    """The last `lines` lines of a log that may be printed: none that names a credential,
+    and nothing in the others that is shaped like one."""
+    kept = [line for line in text.splitlines()
+            if not any(word in line.lower() for word in CREDENTIAL_WORDS)]
+    return [redact(line) for line in kept[-lines:]]
+
+
 def run(args, timeout=5):
     result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
-        reason = re.sub(r"(?i)[a-f0-9-]{24,}", "<redacted>", result.stderr[:600])
+        reason = redact(result.stderr[:600])
         raise RuntimeError(f"{Path(args[0]).name} {args[1]} failed: {reason.strip()}")
     return result.stdout
 
@@ -322,9 +352,7 @@ def main():
             for name in ("server", "agent"):
                 log = directory / f"{name}.log"
                 if log.exists():
-                    lines = [line for line in log.read_text().splitlines()
-                             if "token" not in line.lower() and "private" not in line.lower()]
-                    print("\n".join(lines[-8:]), file=sys.stderr)
+                    print("\n".join(log_tail(log.read_text())), file=sys.stderr)
             parser.exit(1, f"SPIRE rehearsal: {error}\n")
 
 

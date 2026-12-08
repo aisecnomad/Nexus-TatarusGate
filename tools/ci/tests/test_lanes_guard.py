@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import lanes  # noqa: E402
 import lanes_guard  # noqa: E402
 
 REAL_LANES = Path(__file__).resolve().parents[1] / "lanes.py"
@@ -29,6 +30,28 @@ def tree(root: Path, markers: list[str], lanes_source: str | None = None) -> Pat
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("", encoding="utf-8")
     return root
+
+
+class LaneMarkers(unittest.TestCase):
+    def test_each_lane_is_found_by_exactly_these_markers(self):
+        # A lane's job runs when one of its markers exists. A marker added here that is
+        # always present keeps a lane on; one removed or misspelt switches a lane off in a
+        # tree that still has its code, and a skipped lane passes the aggregate job. So a
+        # change to this mapping has to change this test too, where a reviewer sees it.
+        self.assertEqual(lanes.LANES, {
+            "cargo": ["Cargo.toml"],
+            "controller": ["controller/go.mod"],
+            "reference": ["reference/tests", "tests/fixtures/contracts/symbiote-tool-pins"],
+            "contracts": ["tests/fixtures/contracts", "tests/check_contracts.py"],
+            "conformance": ["conformance/package.json"],
+            "traceability": ["docs/traceability/requirements", "tools/traceability"],
+        })
+
+    def test_every_lane_is_present_in_this_repository(self):
+        root = Path(__file__).resolve().parents[3]
+        for name, markers in lanes.LANES.items():
+            with self.subTest(lane=name):
+                self.assertTrue(any((root / marker).exists() for marker in markers))
 
 
 class LanesGuard(unittest.TestCase):
