@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tatarusgate.example/schemas/delegation-token.json",
   "title": "TatarusGate delegation token claims",
-  "description": "Wire JSON claims for Nexus TatarusGate RFC 9068 at+jwt delegation tokens, aligned with crates/tatarus-token/src/wire.rs. Absent optional claims (act, approval, session_started_at) MUST be omitted rather than serialized as null.",
+  "description": "Wire JSON claims for Nexus TatarusGate RFC 9068 at+jwt delegation tokens, aligned with crates/tatarus-token/src/wire.rs. Absent optional claims (act, approval) MUST be omitted rather than serialized as null.",
   "type": "object",
   "additionalProperties": false,
   "required": ["iss", "sub", "client_id", "aud", "iat", "exp", "jti", "txn", "scope", "hops_left", "pod_uid", "cnf"],
@@ -97,12 +97,6 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
       "description": "SHA-256 digest H of the approved subject, present only on an approved mint."
-    },
-    "session_started_at": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 9007199254740991,
-      "description": "Immutable Unix timestamp (whole seconds, <= iat) when the originating user session started, propagated unchanged across exchanges and renewals for V23 SessionCutoff revocation."
     }
   },
   "$defs": {

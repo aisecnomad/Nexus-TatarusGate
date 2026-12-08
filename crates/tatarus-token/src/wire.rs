@@ -7,9 +7,8 @@
 //! whitespace, the order of the Phase 0 token corpus
 //! (`conformance/vectors/token-profile.json`): `iss`, `aud`, `sub`,
 //! `client_id`, `iat`, `exp`, `jti`, `txn`, `scope`, `hops_left`, `pod_uid`,
-//! `act`, `cnf`, `approval`, then `session_started_at` when present. `act`,
-//! `approval`, and `session_started_at` are left out when absent, never
-//! written as `null`.
+//! `act`, `cnf`, then `approval` when there is one. `act` and `approval` are
+//! left out when absent, never written as `null`.
 //!
 //! # Strict decoding
 //!
@@ -77,7 +76,6 @@ impl DelegationClaims {
             act,
             cnf: ConfirmationOut::from(self.cnf),
             approval: self.approval.as_ref().map(Sha256Digest::to_hex),
-            session_started_at: self.session_started_at,
         };
         serde_json::to_vec(&payload).map_err(|_| ClaimsError::Shape)
     }
@@ -113,16 +111,6 @@ impl DelegationClaims {
                 Sha256Digest::from_hex(&text).map_err(|_| ClaimsError::Malformed("approval"))
             })
             .transpose()?;
-        let session_started_at = wire
-            .session_started_at
-            .map(|secs| {
-                if secs <= 0 {
-                    Err(ClaimsError::Malformed("session_started_at"))
-                } else {
-                    Ok(secs)
-                }
-            })
-            .transpose()?;
         Ok(Self {
             iss,
             sub,
@@ -138,7 +126,6 @@ impl DelegationClaims {
             cnf,
             act,
             approval,
-            session_started_at,
         })
     }
 }
@@ -243,8 +230,6 @@ struct PayloadIn {
     cnf: Option<ConfirmationIn>,
     #[serde(default, deserialize_with = "present")]
     approval: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    session_started_at: Option<i64>,
 }
 
 /// One level of `act`. RFC 8693 allows other claims beside `sub`; this
@@ -286,8 +271,6 @@ struct PayloadOut<'a> {
     cnf: ConfirmationOut,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_started_at: Option<i64>,
 }
 
 #[derive(Serialize)]

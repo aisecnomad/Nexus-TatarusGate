@@ -551,7 +551,6 @@ impl World {
                 cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
                 act: None,
                 approval: None,
-                session_started_at: None,
             };
             store
                 .lineages

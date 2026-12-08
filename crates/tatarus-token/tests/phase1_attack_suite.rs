@@ -129,7 +129,6 @@ fn root_parent(sub: Subject, tree_txn: Txn, aud: &str, hops_left: u8) -> Delegat
         cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0x11; 32])),
         act: None,
         approval: None,
-        session_started_at: None,
     }
 }
 

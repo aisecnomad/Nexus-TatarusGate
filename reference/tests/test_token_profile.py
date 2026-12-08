@@ -156,7 +156,7 @@ class SignedTokenProfile(unittest.TestCase):
         # Root tokens omit `act`, so `act` must NOT be required (NTG-SWARM-021).
         self.assertNotIn("act", schema["required"])
         props = schema["properties"]
-        self.assertIn("session_started_at", props)
+        self.assertNotIn("session_started_at", props)
 
         # `cnf` accepts either `x5t#S256` or `jkt` (both 43-char base64url).
         cnf_variants = props["cnf"]["oneOf"]

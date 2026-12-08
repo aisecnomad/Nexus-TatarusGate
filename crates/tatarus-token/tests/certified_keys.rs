@@ -260,7 +260,6 @@ fn claims(iat: i64, exp: i64) -> DelegationClaims {
             agent("finops-coordinator"),
         ]),
         approval: None,
-        session_started_at: None,
     }
 }
 

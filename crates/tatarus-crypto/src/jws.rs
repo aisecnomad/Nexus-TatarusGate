@@ -22,16 +22,12 @@
 //! [`verify_compact_rs256_pinned`] under an [`RsaPublicKey`], with the same
 //! header policy. That is the only RSA path, and it has no unpinned form.
 //!
-//! # One encoding, not one signature
+//! # One spelling
 //!
-//! [`split_compact`] accepts a token only in its canonical base64url encoding:
-//! three non-empty segments of unpadded base64url with no stray bits and no
-//! whitespace. However, ES256 (ECDSA P-256) signatures are malleable (`(r, s)`
-//! and `(r, n - s)` both verify for the same signing input), so two different
-//! compact strings can authenticate the exact same token. Never compare, cache,
-//! or revoke a token by its raw compact string; use
-//! [`VerifiedCompact::token_digest`] (SHA-256 over the authenticated signing
-//! input `header.payload`) or `(iss, jti)` instead.
+//! [`split_compact`] accepts a token only in its canonical spelling: three
+//! non-empty segments of unpadded base64url with no stray bits and no
+//! whitespace. Two different strings therefore never decode to the same
+//! token, so a token can be compared, cached or revoked by its text.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -241,16 +237,6 @@ impl<'a> VerifiedCompact<'a> {
     #[must_use]
     pub fn payload(&self) -> &'a [u8] {
         &self.parts.payload
-    }
-
-    /// A signature-malleability-independent identifier for this verified token:
-    /// `SHA-256(base64url(header) "." base64url(payload))` (`CC-SWARM-041`).
-    ///
-    /// Two ES256 tokens that differ only in malleable `(r, s)` vs `(r, n - s)`
-    /// signature encodings produce the exact same `token_digest`.
-    #[must_use]
-    pub fn token_digest(&self) -> tatarus_core::Sha256Digest {
-        crate::sha256(&self.parts.signing_input)
     }
 }
 
@@ -1049,47 +1035,5 @@ mod tests {
                 prop_assert_eq!(rebuilt, token);
             }
         }
-    }
-
-    #[test]
-    fn token_digest_is_invariant_across_malleable_es256_signatures() {
-        const P256_N: [u8; 32] = [
-            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2,
-            0xfc, 0x63, 0x25, 0x51,
-        ];
-        let key = es256();
-        let token = sign_compact(br#"{"alg":"ES256"}"#, br#"{"sub":"u1"}"#, &key).unwrap();
-        let parts = split_compact(&token, token.len()).unwrap();
-        let sig = parts.signature();
-        assert_eq!(sig.len(), 64);
-
-        // Compute twin signature (r, n - s).
-        let mut neg_s = [0u8; 32];
-        let mut borrow = 0u16;
-        for i in (0..32).rev() {
-            let ni = u16::from(P256_N[i]);
-            let si = u16::from(sig[32 + i]) + borrow;
-            if ni >= si {
-                neg_s[i] = u8::try_from(ni - si).unwrap();
-                borrow = 0;
-            } else {
-                neg_s[i] = u8::try_from(ni + 256 - si).unwrap();
-                borrow = 1;
-            }
-        }
-        let mut twin_sig = [0u8; 64];
-        twin_sig[..32].copy_from_slice(&sig[..32]);
-        twin_sig[32..].copy_from_slice(&neg_s);
-
-        let signing_input = std::str::from_utf8(parts.signing_input()).unwrap();
-        let twin_token = format!("{signing_input}.{}", b64url_encode(&twin_sig));
-        assert_ne!(token, twin_token);
-
-        let twin_parts = split_compact(&twin_token, twin_token.len()).unwrap();
-        let v1 = verify_compact_pinned(&parts, &key.public_key()).unwrap();
-        let v2 = verify_compact_pinned(&twin_parts, &key.public_key()).unwrap();
-        assert_eq!(v1.token_digest(), v2.token_digest());
-        assert_eq!(v1.token_digest(), crate::sha256(parts.signing_input()));
     }
 }

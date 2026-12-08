@@ -675,17 +675,13 @@ pub fn verify(
 }
 
 /// The bounds every token keeps, whoever checks them: a lifetime of one to
-/// sixty seconds, no more hops than the platform's ceiling, and when present,
-/// a positive `session_started_at` no later than `iat`.
+/// sixty seconds and no more hops than the platform's ceiling.
 pub(crate) fn within_bounds(claims: &DelegationClaims) -> bool {
     let max_secs = i64::try_from(TOKEN_MAX_TTL.as_secs()).unwrap_or(i64::MAX);
     claims.iat > 0
         && claims.exp > claims.iat
         && claims.exp.saturating_sub(claims.iat) <= max_secs
         && claims.hops_left <= HOPS_CEILING
-        && claims
-            .session_started_at
-            .is_none_or(|started| started > 0 && started <= claims.iat)
 }
 
 /// Whether the token of `claims` fits in [`MAX_TOKEN_LEN`] once it is signed
@@ -790,7 +786,6 @@ mod tests {
             cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
             act: None,
             approval: None,
-            session_started_at: None,
         }
     }
 

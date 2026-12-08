@@ -170,13 +170,6 @@ pub enum StateStoreError {
     /// Delegation tree has zero remaining call budget (`AG-AUD-035`).
     #[error("delegation tree call budget exhausted")]
     CallBudgetExhausted,
-    /// Delegation tree has zero remaining hop budget (`AG-AUD-035`).
-    #[error("delegation tree hop budget exhausted")]
-    HopBudgetExhausted,
-    /// Limit bucket was not pre-configured via [`FencedTokenDatabase::configure_bucket_limit`]
-    /// while strict pre-configured bucket mode is enabled (`AG-AUD-035`).
-    #[error("high-impact limit bucket is not pre-configured")]
-    UnconfiguredLimitBucket,
     /// Caller attempted to raise an established bucket's authoritative `hard_limit` (`F111-1`, `TG-AUD-061`).
     #[error(
         "mint transaction attempted to raise authoritative bucket hard limit from {configured} to {requested}"
@@ -221,9 +214,6 @@ pub struct FencedTokenDatabase {
     /// instant, so a replayed timestamp cannot reopen a survival window the
     /// database has already seen close (`CCA-019`).
     clock_high_water: UnixMillis,
-    /// When `true`, refuse mints against buckets that were not explicitly pinned via
-    /// [`Self::configure_bucket_limit`] (`AG-AUD-035`).
-    require_configured_bucket_limits: bool,
 }
 
 impl FencedTokenDatabase {
@@ -267,18 +257,9 @@ impl FencedTokenDatabase {
                 db_state: ClusterDbState::Healthy,
                 ended_trees: BTreeMap::new(),
                 clock_high_water: UnixMillis(0),
-                require_configured_bucket_limits: false,
             },
             lease,
         ))
-    }
-
-    /// Requires every `(tenant_id, limit_bucket)` used by mint transactions to be
-    /// explicitly pre-configured via [`Self::configure_bucket_limit`] (`AG-AUD-035`).
-    #[must_use]
-    pub const fn with_require_configured_bucket_limits(mut self, strict: bool) -> Self {
-        self.require_configured_bucket_limits = strict;
-        self
     }
 
     /// The instant of the primary loss that ended `txn`, if a replica held the
@@ -415,8 +396,7 @@ impl FencedTokenDatabase {
     /// opened on the new primary are unaffected.
     ///
     /// # Errors
-    /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online, or
-    /// [`StateStoreError::QuorumUnavailable`] if fewer than 2 zones remain online (`AG-AUD-035`).
+    /// Returns [`StateStoreError::ZoneUnavailable`] if `new_zone` is not online.
     pub fn complete_failover(
         &mut self,
         new_primary_id: impl Into<String>,
@@ -426,9 +406,6 @@ impl FencedTokenDatabase {
         let is_online = self.zones.get(&new_zone).is_some_and(|z| z.online);
         if !is_online {
             return Err(StateStoreError::ZoneUnavailable);
-        }
-        if self.online_zone_count() < 2 {
-            return Err(StateStoreError::QuorumUnavailable);
         }
         let next_epoch = FencingEpoch(self.active_lease.epoch.0.saturating_add(1));
         let new_lease = PrimaryLease {
@@ -620,26 +597,6 @@ impl FencedTokenDatabase {
         observed_latency: Duration,
         now: UnixMillis,
     ) -> Result<MintCommitReceipt, StateStoreError> {
-        self.commit_delegated_mint_tx(lease, tx, false, observed_latency, now)
-    }
-
-    /// Atomically validates and commits a mint transaction, optionally consuming one
-    /// delegation hop from `remaining_hops` (`DEP-076`, `AG-AUD-035`, `CCA-019`).
-    ///
-    /// # Errors
-    /// Returns [`StateStoreError`] without mutating any state if the primary is fenced,
-    /// the 50 ms deadline is exceeded, failover/loss is active, the tree ended after a
-    /// primary loss, call or hop budget is exhausted, strict bucket mode sees an
-    /// unconfigured bucket, the approval was already consumed, the caller attempted to
-    /// raise an established bucket's `hard_limit`, or the hard limit would be exceeded.
-    pub fn commit_delegated_mint_tx(
-        &mut self,
-        lease: &PrimaryLease,
-        tx: &MintTransaction,
-        consumes_hop: bool,
-        observed_latency: Duration,
-        now: UnixMillis,
-    ) -> Result<MintCommitReceipt, StateStoreError> {
         self.verify_write_lease(lease, observed_latency)?;
 
         let primary_replica = self
@@ -661,9 +618,6 @@ impl FencedTokenDatabase {
         if existing_txn.remaining_calls == 0 {
             return Err(StateStoreError::CallBudgetExhausted);
         }
-        if consumes_hop && existing_txn.remaining_hops == 0 {
-            return Err(StateStoreError::HopBudgetExhausted);
-        }
 
         // 1. Validate single-use approval consumption (`DEP-076`).
         if let Some(ticket) = &tx.consume_approval
@@ -672,7 +626,7 @@ impl FencedTokenDatabase {
             return Err(StateStoreError::ApprovalAlreadyConsumed);
         }
 
-        // 2. Validate authoritative high-impact running total (`RMP-037`, `DEP-097`, `F111-1`, `AG-AUD-035`).
+        // 2. Validate authoritative high-impact running total (`RMP-037`, `DEP-097`, `F111-1`).
         let total_key = (tx.tenant_id.clone(), tx.limit_bucket.clone());
         let effective_limit = match primary_replica.bucket_limits.get(&total_key).copied() {
             Some(configured) if tx.hard_limit > configured => {
@@ -682,9 +636,6 @@ impl FencedTokenDatabase {
                 });
             }
             Some(configured) => configured.min(tx.hard_limit),
-            None if self.require_configured_bucket_limits => {
-                return Err(StateStoreError::UnconfiguredLimitBucket);
-            }
             None => tx.hard_limit,
         };
         let current = primary_replica
@@ -730,9 +681,6 @@ impl FencedTokenDatabase {
                 if let Some(rec) = replica.txns.get_mut(&tx.txn) {
                     rec.taint_watermark = new_watermark;
                     rec.remaining_calls = rec.remaining_calls.saturating_sub(1);
-                    if consumes_hop {
-                        rec.remaining_hops = rec.remaining_hops.saturating_sub(1);
-                    }
                 }
                 replica.commit_seq = replica.commit_seq.saturating_add(1);
                 replicated_zones = replicated_zones.saturating_add(1);

@@ -1,8 +1,6 @@
 //! The claims of a delegation token.
 
-use tatarus_core::{
-    BackendName, Jti, PodUid, ResourceUri, Sha256Digest, SpiffeId, Subject, Txn, UnixMillis,
-};
+use tatarus_core::{BackendName, Jti, PodUid, ResourceUri, Sha256Digest, SpiffeId, Subject, Txn};
 
 use crate::{Confirmation, Scope};
 
@@ -138,23 +136,6 @@ pub struct DelegationClaims {
     /// `approval`: the digest H an approver signed, on a token minted for an
     /// approved call. This crate never sets it yet.
     pub approval: Option<Sha256Digest>,
-    /// `session_started_at`: immutable Unix timestamp (whole seconds) when the
-    /// originating user session / delegation tree started, propagated unchanged
-    /// down every exchange and renewal so gateways enforce V23 `SessionCutoff`
-    /// revocations without trusting a renewed child token's `iat` (`NTG-SWARM-003`).
-    pub session_started_at: Option<i64>,
-}
-
-impl DelegationClaims {
-    /// Returns [`Self::session_started_at`] converted to milliseconds since the
-    /// Unix epoch when present and positive, or `None` otherwise.
-    #[must_use]
-    pub fn session_started_at_millis(&self) -> Option<UnixMillis> {
-        self.session_started_at
-            .filter(|&secs| secs > 0)
-            .and_then(|secs| secs.checked_mul(1000))
-            .map(UnixMillis)
-    }
 }
 
 #[cfg(test)]
