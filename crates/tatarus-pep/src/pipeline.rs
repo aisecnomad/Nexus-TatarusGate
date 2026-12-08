@@ -4,6 +4,10 @@
 //! one dependency, and returns either the next step or a [`Refused`]. The
 //! match in every step lists every case; none has a branch that lets an
 //! unexpected answer through.
+//!
+//! **Known gap:** the reservation the limiter creates is not tracked until
+//! [`Verified::admit`] receives it. Its documentation says what the adapter
+//! must do about that.
 
 use std::fmt;
 
@@ -188,13 +192,18 @@ impl<'c> Verified<'c> {
     /// as it is when the caller hangs up, the answer is lost with the wait,
     /// no sink is told and [`abandoned`](crate::abandoned) does not move.
     /// A caller could tie up its tree's budget that way until the
-    /// reservations expire. So the wait on the limiter must not be one
-    /// that a caller can cancel. Either run the request to the limiter
-    /// detached from the caller's connection, and release a reservation
-    /// that arrives after the caller has gone, or use a limiter that ties
-    /// the reservation to the request and releases it when the request is
-    /// cancelled. From the returned [`Reserved`] on, this crate tracks the
-    /// reservation.
+    /// reservations expire. From the returned [`Reserved`] on, this crate
+    /// tracks the reservation.
+    ///
+    /// # What the adapter must do
+    ///
+    /// Make the wait on the limiter one that a caller cannot cancel. Either:
+    ///
+    /// 1. run the request to the limiter detached from the caller's
+    ///    connection, and release a reservation that arrives after the
+    ///    caller has gone; or
+    /// 2. use a limiter that ties the reservation to the request and
+    ///    releases it when the request is cancelled.
     ///
     /// # Errors
     /// Returns the limit that was hit. Admission that is down, late or
