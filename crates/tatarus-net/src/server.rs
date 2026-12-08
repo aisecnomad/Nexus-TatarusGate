@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -106,6 +106,33 @@ pub struct ServerLimits {
     /// well under `max_connections`, so that one caller cannot fill the
     /// listener.
     pub max_connections_per_peer: usize,
+    /// How many connections one remote address may have in the TLS handshake
+    /// at once (`TG-AUD-006`).
+    ///
+    /// The peer is unknown until the handshake ends, so this is the only cap
+    /// that can hold an unauthenticated host to a share of
+    /// [`handshake_budget`](ServerLimits::handshake_budget). Without it one
+    /// host that opens silent connections fills the whole budget and every
+    /// new peer is refused until they time out. An IPv4 address counts alone.
+    /// An IPv6 address counts by its /64 prefix, the smallest subnet a host
+    /// normally holds, so one host cannot escape the cap by changing its
+    /// address within that prefix. A wider delegation, such as a /56 or a /48
+    /// given to one subscriber, holds one cap per /64 inside it, so the cap
+    /// bounds each host, not the whole subscriber.
+    ///
+    /// The cap applies even when the budget has room: with the default of 8,
+    /// a ninth concurrent handshake from one address is refused on an
+    /// otherwise idle listener.
+    ///
+    /// Clients that share an address share this cap: a NAT, a load balancer
+    /// or a Kubernetes SNAT hides many clients behind one IP. A connection
+    /// over the cap is closed as soon as it is accepted, with no TLS alert and
+    /// no log line of its own. Each such close is counted in the
+    /// `handshake_remote_limit` field of the periodic warning about refused
+    /// connections, unless the shared budget is also full, in which case it is
+    /// counted in `handshake_limit`. Connections that have finished the
+    /// handshake do not count.
+    pub max_handshakes_per_remote: usize,
     /// How many requests one HTTP/2 connection may have in flight.
     pub max_concurrent_streams: u32,
     /// How long a handler has to produce a response head. A handler that
@@ -145,6 +172,11 @@ impl ServerLimits {
     /// at once (`TG-AUD-006`). For listeners with `max_connections >= 4`, caps
     /// in-flight unauthenticated handshakes to `(max_connections / 4).clamp(2, 256)`
     /// so stalled TCP connections cannot exhaust `max_connections`.
+    ///
+    /// The budget is shared by all remote addresses; one address is held to
+    /// [`ServerLimits::max_handshakes_per_remote`] of it. Many addresses
+    /// together can still fill it for up to `tls_handshake_timeout`, so the
+    /// protection is partial (`TG-AUD-006`).
     #[must_use]
     pub fn handshake_budget(&self) -> usize {
         if self.max_connections <= 3 {
@@ -166,6 +198,9 @@ impl Default for ServerLimits {
             // HTTP/1.1 ones; thirty-two is generous for one workload and a
             // thirty-second part of the listener.
             max_connections_per_peer: 32,
+            // A peer behind one address handshakes a few connections at a
+            // time; this leaves a few dozen hosts needed to fill the budget.
+            max_handshakes_per_remote: 8,
             max_concurrent_streams: 100,
             request_timeout: Duration::from_secs(60),
             first_request_timeout: Duration::from_secs(10),
@@ -198,6 +233,9 @@ pub(crate) enum Refusal {
     ConnectionLimit,
     /// The pre-authentication TLS handshake budget was full (`TG-AUD-006`).
     HandshakeLimit,
+    /// The remote address already had its share of handshakes in progress
+    /// (`TG-AUD-006`).
+    HandshakeRemoteLimit,
     /// The peer already held its share.
     PeerLimit,
     /// The TLS handshake failed.
@@ -224,6 +262,7 @@ pub(crate) struct Refusals {
     next_report: AtomicU64,
     connection_limit: AtomicU64,
     handshake_limit: AtomicU64,
+    handshake_remote_limit: AtomicU64,
     peer_limit: AtomicU64,
     handshake: AtomicU64,
     handshake_timeout: AtomicU64,
@@ -238,6 +277,7 @@ impl Refusals {
             next_report: AtomicU64::new(0),
             connection_limit: AtomicU64::new(0),
             handshake_limit: AtomicU64::new(0),
+            handshake_remote_limit: AtomicU64::new(0),
             peer_limit: AtomicU64::new(0),
             handshake: AtomicU64::new(0),
             handshake_timeout: AtomicU64::new(0),
@@ -250,6 +290,7 @@ impl Refusals {
         match refusal {
             Refusal::ConnectionLimit => &self.connection_limit,
             Refusal::HandshakeLimit => &self.handshake_limit,
+            Refusal::HandshakeRemoteLimit => &self.handshake_remote_limit,
             Refusal::PeerLimit => &self.peer_limit,
             Refusal::Handshake => &self.handshake,
             Refusal::HandshakeTimeout => &self.handshake_timeout,
@@ -288,6 +329,7 @@ impl Refusals {
     pub(crate) fn report(&self) {
         let connection_limit = self.connection_limit.swap(0, Ordering::Relaxed);
         let handshake_limit = self.handshake_limit.swap(0, Ordering::Relaxed);
+        let handshake_remote_limit = self.handshake_remote_limit.swap(0, Ordering::Relaxed);
         let peer_limit = self.peer_limit.swap(0, Ordering::Relaxed);
         let handshake = self.handshake.swap(0, Ordering::Relaxed);
         let handshake_timeout = self.handshake_timeout.swap(0, Ordering::Relaxed);
@@ -296,6 +338,7 @@ impl Refusals {
         if [
             connection_limit,
             handshake_limit,
+            handshake_remote_limit,
             peer_limit,
             handshake,
             handshake_timeout,
@@ -310,6 +353,7 @@ impl Refusals {
         tracing::warn!(
             connection_limit,
             handshake_limit,
+            handshake_remote_limit,
             peer_limit,
             handshake_failed = handshake,
             handshake_timed_out = handshake_timeout,
@@ -412,12 +456,117 @@ impl Drop for PeerSlot {
     }
 }
 
+// ---- The per-remote handshake cap -----------------------------------------
+
+/// Whom a connection in the TLS handshake counts against: its remote address,
+/// an IPv6 one by its /64 prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RemoteKey {
+    V4(std::net::Ipv4Addr),
+    V6Prefix(u64),
+}
+
+impl RemoteKey {
+    pub(crate) fn of(address: IpAddr) -> Self {
+        // An IPv4 peer of a dual-stack socket arrives as an IPv4-mapped IPv6
+        // address and must not escape the IPv4 count by that.
+        match address.to_canonical() {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => {
+                let [a, b, c, d, ..] = v6.segments();
+                Self::V6Prefix(
+                    u64::from(a) << 48 | u64::from(b) << 32 | u64::from(c) << 16 | u64::from(d),
+                )
+            }
+        }
+    }
+}
+
+/// How many connections each remote address has in the TLS handshake.
+///
+/// The map has an entry only for an address that holds at least one slot, and
+/// every slot sits beside a handshake permit, so it never has more entries
+/// than [`ServerLimits::handshake_budget`]. That is why `admit_tls` takes the
+/// permit first, and why `HandshakeSlot` drops the remote's entry before the
+/// permit: the map never records a slot with no permit beside it, not even for
+/// a moment.
+struct HandshakeLimiter {
+    max: usize,
+    held: Mutex<HashMap<RemoteKey, usize>>,
+}
+
+/// One connection's share of its remote address's handshake allowance.
+/// Dropping it gives the share back.
+struct RemoteSlot {
+    limiter: Arc<HandshakeLimiter>,
+    key: RemoteKey,
+}
+
+impl HandshakeLimiter {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<RemoteKey, usize>> {
+        // The map is a set of counters, valid at every point a panic could
+        // reach, so a poisoned lock is used as it is.
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A slot for one more handshake of `key`, or `None` at the cap.
+    fn acquire(self: &Arc<Self>, key: RemoteKey) -> Option<RemoteSlot> {
+        let mut held = self.held();
+        if let Some(count) = held.get_mut(&key) {
+            if *count >= self.max {
+                return None;
+            }
+            *count = count.saturating_add(1);
+        } else {
+            if self.max == 0 {
+                return None;
+            }
+            held.insert(key, 1);
+        }
+        Some(RemoteSlot {
+            limiter: self.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for RemoteSlot {
+    fn drop(&mut self) {
+        let mut held = self.limiter.held();
+        if let Some(count) = held.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The right to be in the TLS handshake: a place in the listener's budget and
+/// in the remote address's share of it. Dropping it, on every way a
+/// handshake can end, gives both back.
+///
+/// Fields drop in declaration order. The remote's share is declared first, so
+/// its entry leaves the map while the permit is still held.
+pub(crate) struct HandshakeSlot {
+    _remote: RemoteSlot,
+    _budget: OwnedSemaphorePermit,
+}
+
 // ---- The set of connections ----------------------------------------------
 
 /// The set of connections a listener is serving.
 pub(crate) struct Connections {
     permits: Arc<Semaphore>,
     handshake_permits: Arc<Semaphore>,
+    handshakes: Arc<HandshakeLimiter>,
     peers: Arc<PeerLimiter>,
     refusals: Arc<Refusals>,
     shutdown: watch::Sender<()>,
@@ -445,6 +594,7 @@ impl Connections {
             handshake_permits: Arc::new(Semaphore::new(
                 limits.handshake_budget().min(Semaphore::MAX_PERMITS),
             )),
+            handshakes: HandshakeLimiter::new(limits.max_handshakes_per_remote),
             peers: PeerLimiter::new(limits.max_connections_per_peer),
             refusals: Arc::new(Refusals::new()),
             shutdown: watch::channel(()).0,
@@ -468,18 +618,32 @@ impl Connections {
         })
     }
 
-    /// Acquires both a bounded pre-authentication TLS handshake permit and a
-    /// global connection slot (`TG-AUD-006`). If in-flight handshakes have
-    /// saturated [`ServerLimits::handshake_budget`], turns the unauthenticated
-    /// connection away immediately while preserving remaining `max_connections`
-    /// slots for established mTLS sessions.
-    pub(crate) fn admit_tls(&self) -> Option<(Admission, OwnedSemaphorePermit)> {
-        let Ok(handshake_permit) = self.handshake_permits.clone().try_acquire_owned() else {
+    /// Acquires a bounded pre-authentication TLS handshake slot for `remote`
+    /// and a global connection slot (`TG-AUD-006`). If `remote` already has
+    /// [`ServerLimits::max_handshakes_per_remote`] handshakes in progress, or
+    /// in-flight handshakes have saturated [`ServerLimits::handshake_budget`],
+    /// turns the unauthenticated connection away immediately while preserving
+    /// the remaining `max_connections` slots for established mTLS sessions
+    /// and the remaining handshake budget for other addresses.
+    pub(crate) fn admit_tls(&self, remote: IpAddr) -> Option<(Admission, HandshakeSlot)> {
+        // The shared permit comes first, so a remote's slot is never recorded
+        // without one beside it (see `HandshakeLimiter`).
+        let Ok(budget) = self.handshake_permits.clone().try_acquire_owned() else {
             self.refusals.note(Refusal::HandshakeLimit);
             return None;
         };
+        let Some(remote_slot) = self.handshakes.acquire(RemoteKey::of(remote)) else {
+            self.refusals.note(Refusal::HandshakeRemoteLimit);
+            return None;
+        };
         let admission = self.admit()?;
-        Some((admission, handshake_permit))
+        Some((
+            admission,
+            HandshakeSlot {
+                _budget: budget,
+                _remote: remote_slot,
+            },
+        ))
     }
 
     /// Counts a connection the caller turned away before it asked for a slot.
@@ -510,6 +674,7 @@ impl Connections {
         let Self {
             permits: _,
             handshake_permits: _,
+            handshakes: _,
             peers: _,
             refusals,
             shutdown,
@@ -1044,7 +1209,7 @@ where
                 Ok((tcp, remote)) => {
                     // A refusal is counted inside `admit_tls` and the connection
                     // is dropped here: nothing is read, written or logged.
-                    let Some((admission, handshake_permit)) = connections.admit_tls() else {
+                    let Some((admission, handshake_slot)) = connections.admit_tls(remote.ip()) else {
                         continue;
                     };
                     connections.spawn(connection(
@@ -1054,7 +1219,7 @@ where
                         limits,
                         handler.clone(),
                         admission,
-                        handshake_permit,
+                        handshake_slot,
                     ));
                 }
                 Err(error) => {
@@ -1105,7 +1270,7 @@ async fn connection<H, Fut, B>(
     limits: ServerLimits,
     handler: H,
     admission: Admission,
-    handshake_permit: OwnedSemaphorePermit,
+    handshake_slot: HandshakeSlot,
 ) where
     H: Fn(Request<Incoming>, Arc<PeerIdentity>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
@@ -1129,7 +1294,7 @@ async fn connection<H, Fut, B>(
     let handshake = tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(tcp)).await;
     // Release the pre-authentication handshake slot immediately so authenticated
     // sessions never consume handshake capacity (`TG-AUD-006`).
-    drop(handshake_permit);
+    drop(handshake_slot);
     let (stream, peer) = match handshake {
         Ok(Ok(accepted)) => accepted,
         Ok(Err(error)) => {
@@ -1331,6 +1496,150 @@ mod tests {
         assert!(connections.admit().is_none());
         let report = connections.drain(Duration::from_millis(50)).await;
         assert_eq!(report.connections_cut_off, 1);
+    }
+
+    #[tokio::test]
+    async fn one_remote_address_cannot_use_more_than_its_share_of_the_handshake_budget() {
+        let limits = ServerLimits {
+            max_connections: 1024,
+            max_handshakes_per_remote: 3,
+            ..ServerLimits::default()
+        };
+        let connections = Connections::new(&limits);
+        let attacker: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(connections.admit_tls(attacker).unwrap());
+        }
+        // Another budget's worth of attempts are all refused: the attacker
+        // still holds three, and the budget has room for everyone else.
+        for _ in 0..limits.handshake_budget() {
+            assert!(connections.admit_tls(attacker).is_none());
+        }
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        assert!(connections.admit_tls(other).is_some());
+        // A finished handshake gives its share back.
+        drop(held.pop());
+        assert!(connections.admit_tls(attacker).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_remote_over_its_cap_while_the_budget_is_full_is_counted_under_the_budget() {
+        // The shared budget is checked before the remote's cap, so a refusal that
+        // both caps would make is counted under the budget. The reverse order
+        // counts it under the remote, which is what this test pins.
+        let limits = ServerLimits {
+            max_connections: 1024,
+            max_handshakes_per_remote: 1,
+            ..ServerLimits::default()
+        };
+        let connections = Connections::new(&limits);
+        // A fresh listener's first refusal writes a report, and the report zeroes
+        // the counts. Hold the report off so the test reads what this refusal counted.
+        connections
+            .refusals
+            .next_report
+            .store(u64::MAX, Ordering::Relaxed);
+        let attacker: IpAddr = "192.0.2.1".parse().unwrap();
+        let held = connections.admit_tls(attacker).unwrap();
+        // Other handshakes in progress take the rest of the budget.
+        let others: Vec<_> = (1..limits.handshake_budget())
+            .map(|_| {
+                connections
+                    .handshake_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        assert!(connections.admit_tls(attacker).is_none());
+        assert_eq!(
+            connections.refusals.handshake_limit.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            connections
+                .refusals
+                .handshake_remote_limit
+                .load(Ordering::Relaxed),
+            0
+        );
+        drop(others);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn the_handshake_cap_counts_an_ipv6_prefix_and_an_ipv4_mapped_address_as_one_remote() {
+        let limits = ServerLimits {
+            max_handshakes_per_remote: 1,
+            ..ServerLimits::default()
+        };
+        let connections = Connections::new(&limits);
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let same_prefix: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let held = connections.admit_tls(first).unwrap();
+        assert!(connections.admit_tls(same_prefix).is_none());
+        assert!(connections.admit_tls(other_prefix).is_some());
+        drop(held);
+        let v4: IpAddr = "192.0.2.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        let held = connections.admit_tls(v4).unwrap();
+        assert!(connections.admit_tls(mapped).is_none());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_remote_slot_is_given_back_when_the_handshake_budget_refuses() {
+        let limits = ServerLimits {
+            max_connections: 1,
+            max_handshakes_per_remote: 1,
+            ..ServerLimits::default()
+        };
+        let connections = Connections::new(&limits);
+        let remote: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        let held = connections.admit_tls(remote).unwrap();
+        // The handshake budget (one) is spent: the refusal must not keep
+        // `other`'s share.
+        assert!(connections.admit_tls(other).is_none());
+        drop(held);
+        assert!(connections.admit_tls(other).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_remote_slot_is_given_back_when_the_listener_is_full_but_the_budget_is_free() {
+        let limits = ServerLimits {
+            max_connections: 4,
+            max_handshakes_per_remote: 1,
+            ..ServerLimits::default()
+        };
+        assert_eq!(limits.handshake_budget(), 2, "the budget is not the limit");
+        let connections = Connections::new(&limits);
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        // Established sessions fill the listener; the handshake budget is
+        // untouched, so the refusal comes from the listener alone.
+        let mut established: Vec<_> = (0..4)
+            .map(|_| connections.admit().expect("a free listener slot"))
+            .collect();
+        assert!(connections.admit_tls(other).is_none());
+        // `other` must not have kept its one share: with a slot free again
+        // it is admitted.
+        drop(established.pop());
+        assert!(connections.admit_tls(other).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_zero_per_remote_handshake_cap_admits_nobody() {
+        let connections = Connections::new(&ServerLimits {
+            max_handshakes_per_remote: 0,
+            ..ServerLimits::default()
+        });
+        assert!(
+            connections
+                .admit_tls("192.0.2.1".parse().unwrap())
+                .is_none()
+        );
     }
 
     #[test]
