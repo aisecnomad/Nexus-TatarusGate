@@ -265,7 +265,7 @@ Tests:
 - `tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout`
 - `tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout`
 - `tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec`
-- `tatarus-envoy::property_invariants::buffered_timeout_must_exceed_or_equal_inspection_deadline`
+- `tatarus-envoy::property_invariants::buffered_timeout_must_exceed_inspection_deadline`
 - `tatarus-envoy::lib::config::tests::message_timeout_exemption_needs_both_bodies_held_full_duplex`
 
 ### MODE-080: Both Envoy filters fail closed

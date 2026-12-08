@@ -142,7 +142,7 @@ proptest! {
     }
 
     #[test]
-    fn buffered_timeout_must_exceed_or_equal_inspection_deadline(
+    fn buffered_timeout_must_exceed_inspection_deadline(
         timeout_ms in 0u64..4_500,
         inline_deep_path in any::<bool>(),
         hold_mode in any::<bool>(),
