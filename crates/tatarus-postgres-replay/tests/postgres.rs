@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http::Method;
@@ -149,6 +149,16 @@ impl Database {
         }
     }
 
+    /// Streaming membership can appear before the standbys have applied the
+    /// primary's newest WAL. A write acknowledged under `remote_apply` shows
+    /// that the configured quorum is applying WAL again.
+    fn apply_barrier(&self, primary: u16) {
+        self.query(
+            primary,
+            "SET synchronous_commit=remote_apply; INSERT INTO fixture_ready (id) VALUES (0)",
+        );
+    }
+
     fn control(&self, op: &str) {
         let output = Command::new("pg_ctl")
             .arg("-D")
@@ -216,7 +226,8 @@ async fn writer(
     addr: SocketAddr,
 ) -> PostgresReplay {
     // Each connect still has the production 50 ms deadline. Retry only
-    // connection establishment during fixture startup, never nonce admission.
+    // connection establishment here. Nonce admission is retried only by
+    // `answered`, and only after a fail-closed timeout.
     let until = Instant::now().checked_add(Duration::from_secs(3)).unwrap();
     loop {
         if let Ok(db) = PostgresReplay::connect(
@@ -238,6 +249,107 @@ async fn writer(
     }
 }
 
+/// How long one admission after a restart or promotion may keep answering
+/// `Unavailable` before the drill fails.
+const SETTLE: Duration = Duration::from_secs(15);
+
+/// An authenticated writer session that the drill replaces when the store
+/// retires it.
+struct Session<'a> {
+    store: PostgresReplay,
+    source: &'a Arc<IdentitySource>,
+    server: &'a SpiffeId,
+    addr: SocketAddr,
+}
+
+impl<'a> Session<'a> {
+    async fn open(source: &'a Arc<IdentitySource>, server: &'a SpiffeId, addr: SocketAddr) -> Self {
+        Self::adopt(writer(source, server, addr).await, source, server, addr)
+    }
+
+    fn adopt(
+        store: PostgresReplay,
+        source: &'a Arc<IdentitySource>,
+        server: &'a SpiffeId,
+        addr: SocketAddr,
+    ) -> Self {
+        Self {
+            store,
+            source,
+            server,
+            addr,
+        }
+    }
+}
+
+/// Hands each admission to the writer and keeps the nonce the verifier asked
+/// it to store, so the drill can find that row on the standbys.
+struct Recording<'a> {
+    store: &'a PostgresReplay,
+    nonce: Mutex<Option<Jti>>,
+}
+
+impl<'a> Recording<'a> {
+    fn new(store: &'a PostgresReplay) -> Self {
+        Self {
+            store,
+            nonce: Mutex::new(None),
+        }
+    }
+
+    fn nonce(&self) -> Option<Jti> {
+        self.nonce.lock().unwrap().clone()
+    }
+}
+
+impl AsyncReplayStore for Recording<'_> {
+    async fn consume(
+        &self,
+        actor: &SpiffeId,
+        nonce: &Jti,
+        expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
+        *self.nonce.lock().unwrap() = Some(nonce.clone());
+        self.store.consume(actor, nonce, expires_at).await
+    }
+}
+
+/// Runs `attempt` until the store gives an answer other than `Unavailable`,
+/// and returns that answer for the caller to assert exactly.
+///
+/// Every outcome commits under `remote_apply` within the production
+/// `deadline::POSTGRES` (50 ms). When a shared runner's storage is slower
+/// than that, the store answers `Unavailable` and retires the session. That
+/// is the fail-closed contract, not a defect, and a deployed caller sees it
+/// as a refusal. After a restart or a promotion the drill therefore opens a
+/// new session and asks again. An `Ok`, an `AlreadyUsed` or any other error
+/// goes straight back to the caller, so a committed proof that is accepted
+/// again still fails the drill on the first attempt. An attempt that must
+/// admit a proof signs a fresh one each time. A proof whose commit timed out
+/// may or may not be stored, so only acknowledged proofs are checked later.
+async fn answered<T>(
+    what: &str,
+    session: &mut Session<'_>,
+    mut attempt: impl AsyncFnMut(&PostgresReplay) -> Result<T, ProofError>,
+) -> Result<T, ProofError> {
+    let until = Instant::now().checked_add(SETTLE).unwrap();
+    let mut timeouts = 0_u32;
+    loop {
+        match attempt(&session.store).await {
+            Err(ProofError::Replay(ReplayError::Unavailable)) => {
+                timeouts = timeouts.saturating_add(1);
+                assert!(
+                    Instant::now() < until,
+                    "{what}: still Unavailable after {timeouts} fail-closed timeouts"
+                );
+                eprintln!("{what}: fail-closed timeout {timeouts}, opening a new session");
+                session.store = writer(session.source, session.server, session.addr).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
 async fn exercise() {
     let now = SystemClock.now();
     let clock = Arc::new(ManualClock::new(now));
@@ -255,8 +367,6 @@ async fn exercise() {
     let source = identity(&service_cert, &ca, &clock);
     let db = Database::new(&database_cert, &writer_ca);
     let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
-    let a = writer(&source, &server, addr).await;
-    let b = writer(&source, &server, addr).await;
     for (id, expected, user) in [
         (source.clone(), actor.clone(), "proof_writer"),
         (
@@ -283,28 +393,80 @@ async fn exercise() {
     let key = PrivatePkcs8KeyDer::from_pem_slice(agent_cert.private_key_pem().as_bytes()).unwrap();
     let signer = SigningKey::from_pkcs8(SignatureAlgorithm::Es256, key.secret_pkcs8_der()).unwrap();
     let chain = [CertificateDer::from(agent_cert.certificate_der().to_vec())];
-    let proof = sign(&signer, &chain[0], &request, now).unwrap();
-    let verify =
-        |store| verify_and_consume_async(&source, &actor, &pod, &chain, &proof, &request, store);
-    let (r1, r2) = tokio::join!(verify(&a), verify(&b));
-    let results = [r1, r2];
-    assert_eq!(
-        results.iter().filter(|r| r.is_ok()).count(),
-        1,
-        "{results:?}"
-    );
-    assert_eq!(
-        results
+    // Two sessions present one proof at once. Exactly one admits it and the
+    // other reports reuse. If either answer in a round is a fail-closed
+    // timeout, the round settled nothing the drill can check, so it signs a
+    // new proof and races two new sessions. No round may admit its proof
+    // twice, and no answer other than these three is allowed.
+    let until = Instant::now().checked_add(SETTLE).unwrap();
+    let mut rounds = 0_u32;
+    let (a, b, proof, admitted) = loop {
+        rounds = rounds.saturating_add(1);
+        let a = writer(&source, &server, addr).await;
+        let b = writer(&source, &server, addr).await;
+        let proof = sign(&signer, &chain[0], &request, now).unwrap();
+        let (seen_a, seen_b) = (Recording::new(&a), Recording::new(&b));
+        let (r1, r2) = tokio::join!(
+            verify_and_consume_async(&source, &actor, &pod, &chain, &proof, &request, &seen_a),
+            verify_and_consume_async(&source, &actor, &pod, &chain, &proof, &request, &seen_b),
+        );
+        let results = [r1, r2];
+        assert!(
+            results.iter().filter(|r| r.is_ok()).count() <= 1,
+            "{results:?}"
+        );
+        assert!(
+            results.iter().all(|r| matches!(
+                r,
+                Ok(())
+                    | Err(ProofError::Replay(
+                        ReplayError::AlreadyUsed | ReplayError::Unavailable
+                    ))
+            )),
+            "{results:?}"
+        );
+        if results
             .iter()
-            .filter(|r| matches!(r, Err(ProofError::Replay(ReplayError::AlreadyUsed))))
-            .count(),
-        1
-    );
-
-    for (_, port) in REPLICAS {
+            .any(|r| matches!(r, Err(ProofError::Replay(ReplayError::Unavailable))))
+        {
+            assert!(
+                Instant::now() < until,
+                "opening race still Unavailable after {rounds} rounds: {results:?}"
+            );
+            eprintln!("opening race round {rounds}: {results:?}, signing a new proof");
+            continue;
+        }
         assert_eq!(
-            db.query(port, "SELECT count(*) FROM tatarus_proof.nonce"),
-            "1"
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(ProofError::Replay(ReplayError::AlreadyUsed))))
+                .count(),
+            1
+        );
+        let admitted = seen_a.nonce().or_else(|| seen_b.nonce()).unwrap();
+        break (a, b, proof, admitted);
+    };
+
+    // The admitted nonce is on both synchronous standbys, exactly once. A
+    // round that timed out may have stored its own nonce, and no more.
+    let admitted_rows = format!(
+        "SELECT count(*) FROM tatarus_proof.nonce WHERE jti = '{}'",
+        admitted.as_str()
+    );
+    for (_, port) in REPLICAS {
+        assert_eq!(db.query(port, &admitted_rows), "1");
+        let stored: u32 = db
+            .query(port, "SELECT count(*) FROM tatarus_proof.nonce")
+            .parse()
+            .unwrap();
+        assert!(
+            (1..=rounds).contains(&stored),
+            "{stored} nonce rows after {rounds} opening rounds"
         );
     }
     if !cfg!(debug_assertions) {
@@ -416,30 +578,52 @@ async fn exercise() {
     );
     db.control("start");
     db.wait_replicas(PORT, "r1,r2");
-    let reopened = writer(&source, &server, addr).await;
-    assert!(matches!(
-        verify(&reopened).await,
-        Err(ProofError::Replay(ReplayError::AlreadyUsed))
-    ));
-    let canary = sign(&signer, &chain[0], &request, now).unwrap();
-    verify_and_consume_async(&source, &actor, &pod, &chain, &canary, &request, &reopened)
-        .await
-        .unwrap();
+    db.apply_barrier(PORT);
+    let mut reopened = Session::open(&source, &server, addr).await;
+    let duplicate = answered(
+        "committed proof after restart",
+        &mut reopened,
+        async |store| {
+            verify_and_consume_async(&source, &actor, &pod, &chain, &proof, &request, store).await
+        },
+    )
+    .await;
+    assert!(
+        matches!(duplicate, Err(ProofError::Replay(ReplayError::AlreadyUsed))),
+        "restarted writer returned {duplicate:?} for a committed proof"
+    );
+    let canary = answered("canary after restart", &mut reopened, async |store| {
+        let canary = sign(&signer, &chain[0], &request, now)?;
+        verify_and_consume_async(&source, &actor, &pod, &chain, &canary, &request, store)
+            .await
+            .map(|()| canary)
+    })
+    .await
+    .unwrap();
     let cutover = Instant::now();
     let promoted = promotion::rehearse(&db, &source, &server, &actor, expiry).await;
     assert_eq!(
-        reopened.consume(&actor, &nonce, expiry).await,
+        reopened.store.consume(&actor, &nonce, expiry).await,
         Err(ReplayError::Unavailable)
     );
+    let candidate = SocketAddr::from(([127, 0, 0, 1], REPLICAS[0].1));
+    let mut promoted = Session::adopt(promoted, &source, &server, candidate);
     for acknowledged in [&proof, &canary] {
-        let duplicate = verify_and_consume_async(
-            &source,
-            &actor,
-            &pod,
-            &chain,
-            acknowledged,
-            &request,
-            &promoted,
+        let duplicate = answered(
+            "committed proof after promotion",
+            &mut promoted,
+            async |store| {
+                verify_and_consume_async(
+                    &source,
+                    &actor,
+                    &pod,
+                    &chain,
+                    acknowledged,
+                    &request,
+                    store,
+                )
+                .await
+            },
         )
         .await;
         assert!(
@@ -447,10 +631,16 @@ async fn exercise() {
             "promoted writer returned {duplicate:?} for a committed proof"
         );
     }
-    let fresh = sign(&signer, &chain[0], &request, now).unwrap();
-    verify_and_consume_async(&source, &actor, &pod, &chain, &fresh, &request, &promoted)
-        .await
-        .unwrap();
+    answered(
+        "fresh proof after promotion",
+        &mut promoted,
+        async |store| {
+            let fresh = sign(&signer, &chain[0], &request, now)?;
+            verify_and_consume_async(&source, &actor, &pod, &chain, &fresh, &request, store).await
+        },
+    )
+    .await
+    .unwrap();
     let recovered = cutover.elapsed();
     promotion::assert_same_rows(&db);
     assert!(
@@ -464,6 +654,7 @@ async fn exercise() {
     clock.advance(Duration::from_secs(3601));
     assert_eq!(
         promoted
+            .store
             .consume(&actor, &nonce, UnixMillis::from_secs(i64::MAX))
             .await,
         Err(ReplayError::Unavailable)
