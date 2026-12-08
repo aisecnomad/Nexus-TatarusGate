@@ -55,15 +55,9 @@ const ENVELOPE_LIMITS: Limits = Limits::new(MAX_STATEMENT_BYTES, 64, 1_000_000);
 /// name its floor record, which sits beside it (`CCA-039`).
 pub const FLOOR_RECORD_SUFFIX: &str = ".floor";
 
-/// The value of the `schema` member of a floor record.
-const FLOOR_RECORD_SCHEMA: &str = "tatarusgate/engine-floor/v1";
-
-/// The most bytes a floor record may have. A record copies the policy schema
-/// and floor text out of a verified bundle payload, which is canonical JSON of
-/// at most [`MAX_STATEMENT_BYTES`] with the same string escaping and more
-/// members than the record adds, so every record the loader writes fits.
+/// The most bytes a floor record may have: the record is a verified bundle
+/// payload, which is at most [`MAX_STATEMENT_BYTES`].
 const MAX_FLOOR_RECORD_BYTES: usize = MAX_STATEMENT_BYTES;
-const FLOOR_RECORD_LIMITS: Limits = Limits::new(MAX_FLOOR_RECORD_BYTES, 4, 64);
 
 /// Returns the path of the floor record an [`EngineBundleLoader`] keeps beside the
 /// [`VersionGuard`] state file at `version_state` (`<file name>.floor`), or `None`
@@ -718,9 +712,9 @@ pub enum BundleLoadError {
     /// `POL-140` / `MODE-154`: [`VersionGuard`] rejected a rollback or conflicting digest.
     #[error("anti-rollback check failed: {0}")]
     Rollback(#[from] RollbackError),
-    /// `CCA-039`: The floor record beside the [`VersionGuard`] state is not a floor
-    /// record this loader wrote. The loader does not guess: it refuses to open, and a
-    /// person decides.
+    /// `CCA-039`: The floor record beside the [`VersionGuard`] state is not the
+    /// canonical payload of a platform bundle. The loader does not guess: it refuses
+    /// to open, and a person decides.
     #[error("the engine floor record is corrupt: {reason}")]
     FloorRecordCorrupt {
         /// What is wrong, as fixed text.
@@ -812,18 +806,6 @@ struct FloorAnchor {
     policy_schema: PolicySchema,
 }
 
-/// The floor record on disk: [`FloorAnchor`] as canonical JSON. `S` is `&str`
-/// when writing and `String` when reading, so both use the same members.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FloorRecord<S> {
-    schema: S,
-    version: u64,
-    payload_digest: Sha256Digest,
-    policy_schema: S,
-    floor_cedar: S,
-}
-
 fn floor_io(what: &'static str) -> impl FnOnce(io::Error) -> BundleLoadError {
     move |source| BundleLoadError::FloorRecordIo { what, source }
 }
@@ -833,7 +815,9 @@ const fn floor_corrupt(reason: &'static str) -> BundleLoadError {
 }
 
 /// Reads the floor record at `path`. A record that is not there is `None`.
-/// Anything else that is not a well-formed record is an error.
+/// Anything else that is not the canonical payload of a platform bundle is an
+/// error. The digest is computed here from the bytes read, never taken from the
+/// file, so a record names a bundle only by being that bundle's payload.
 fn read_floor_record(path: &Path) -> Result<Option<FloorAnchor>, BundleLoadError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -856,20 +840,26 @@ fn read_floor_record(path: &Path) -> Result<Option<FloorAnchor>, BundleLoadError
     if bytes.len() > MAX_FLOOR_RECORD_BYTES {
         return Err(floor_corrupt("the file is too large"));
     }
-    let record: FloorRecord<String> = parse_as(&bytes, &FLOOR_RECORD_LIMITS)
-        .map_err(|_| floor_corrupt("the file is not a floor record"))?;
-    if record.schema != FLOOR_RECORD_SCHEMA {
-        return Err(floor_corrupt("the schema is unknown"));
+    let doc: PolicyBundleDocument = parse_as(&bytes, &ENVELOPE_LIMITS)
+        .map_err(|_| floor_corrupt("the file is not a policy bundle payload"))?;
+    if canonical_bytes_of(&doc).ok().as_deref() != Some(bytes.as_slice()) {
+        return Err(floor_corrupt("the file is not canonical"));
     }
-    if record.version == 0 || record.version > MAX_VERSION {
+    if doc.schema != POLICY_BUNDLE_SCHEMA {
+        return Err(floor_corrupt("the bundle schema is unknown"));
+    }
+    if doc.version == 0 || doc.version > MAX_VERSION {
         return Err(floor_corrupt("the version is impossible"));
     }
-    let policy_schema = PolicySchema::parse(&record.policy_schema)
+    let PolicyBundleKind::Platform { floor_cedar, .. } = doc.kind else {
+        return Err(floor_corrupt("the payload is not a platform bundle"));
+    };
+    let policy_schema = PolicySchema::parse(&doc.policy_schema)
         .map_err(|_| floor_corrupt("the policy schema does not parse"))?;
     Ok(Some(FloorAnchor {
-        version: record.version,
-        payload_digest: record.payload_digest,
-        floor_cedar: record.floor_cedar,
+        version: doc.version,
+        payload_digest: tatarus_crypto::sha256(&bytes),
+        floor_cedar,
         policy_schema,
     }))
 }
@@ -882,10 +872,12 @@ fn read_floor_record(path: &Path) -> Result<Option<FloorAnchor>, BundleLoadError
 /// # The floor record
 ///
 /// Beside its [`VersionGuard`] state file the loader keeps a floor record
-/// (`<state file>.floor`, [`engine_floor_record_path`]): the floor and policy schema of
-/// the platform bundle it accepted last, with that bundle's version and payload digest.
-/// [`Self::open`] reads it, so the first bundle after a restart is checked against the
-/// floor that was active before it, like every other bundle.
+/// (`<state file>.floor`, [`engine_floor_record_path`]): the verified payload of the
+/// platform bundle it accepted last, byte for byte. [`Self::open`] reads it and hashes
+/// it, so the first bundle after a restart is checked against the floor that was active
+/// before it, like every other bundle. The record carries no version or digest of its
+/// own: it names a bundle only by being that bundle's payload, so a record edited in any
+/// way no longer matches the digest the guard recorded.
 ///
 /// - The record is written after the [`VersionGuard`] accepts the bundle, as a temporary
 ///   file that is flushed, renamed over the record, and followed by a flush of the
@@ -899,9 +891,10 @@ fn read_floor_record(path: &Path) -> Result<Option<FloorAnchor>, BundleLoadError
 ///   record again. The check is never skipped for a new bundle.
 /// - A fresh install, where the guard has accepted no platform bundle and there is no
 ///   record, loads its first bundle without a floor check: there is no floor to keep.
-/// - A record that is not one this loader wrote stops [`Self::open`]
-///   ([`BundleLoadError::FloorRecordCorrupt`]). The record has no signature, like the
-///   guard's state: whoever can replace both files can reset the Engine.
+/// - A record that is not the canonical payload of a platform bundle stops
+///   [`Self::open`] ([`BundleLoadError::FloorRecordCorrupt`]). Neither file is signed:
+///   whoever can replace both the guard's state and the record can reset the Engine,
+///   but the record alone cannot change the floor.
 ///
 /// # Bundles must arrive in order
 ///
@@ -1081,25 +1074,11 @@ impl EngineBundleLoader {
         }
     }
 
-    /// Writes the floor record: a temporary file, flushed to disk, renamed over the
-    /// record, and the directory flushed (`CCA-039`). A crash before the rename leaves
-    /// the old record, which then no longer names the bundle the guard accepted last.
-    fn persist_floor_record(
-        &self,
-        version: u64,
-        digest: &Sha256Digest,
-        policy_schema: &str,
-        floor_cedar: &str,
-    ) -> Result<(), BundleLoadError> {
-        let bytes = canonical_bytes_of(&FloorRecord {
-            schema: FLOOR_RECORD_SCHEMA,
-            version,
-            payload_digest: *digest,
-            policy_schema,
-            floor_cedar,
-        })
-        .map_err(|_| floor_corrupt("the new record cannot be written as canonical JSON"))?;
-
+    /// Writes the floor record, the verified `payload` of the bundle the guard just
+    /// accepted: a temporary file, flushed to disk, renamed over the record, and the
+    /// directory flushed (`CCA-039`). A crash before the rename leaves the old
+    /// record, which then no longer names the bundle the guard accepted last.
+    fn persist_floor_record(&self, payload: &[u8]) -> Result<(), BundleLoadError> {
         // A leftover from an earlier crash is removed, and the new file is created
         // exclusively, so a link planted at this name is not followed.
         match fs::remove_file(&self.floor_temporary) {
@@ -1113,7 +1092,7 @@ impl EngineBundleLoader {
             .mode(0o600)
             .open(&self.floor_temporary)
             .map_err(floor_io("temporary floor record"))?;
-        file.write_all(&bytes)
+        file.write_all(payload)
             .map_err(floor_io("temporary floor record"))?;
         file.sync_all()
             .map_err(floor_io("temporary floor record"))?;
@@ -1222,7 +1201,7 @@ impl EngineBundleLoader {
         let written_anchor = if record_current {
             None
         } else {
-            self.persist_floor_record(doc.version, &digest, &doc.policy_schema, &floor_cedar)?;
+            self.persist_floor_record(verified.payload())?;
             Some(FloorAnchor {
                 version: doc.version,
                 payload_digest: digest,

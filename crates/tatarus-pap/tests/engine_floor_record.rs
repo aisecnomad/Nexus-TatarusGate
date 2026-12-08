@@ -165,6 +165,15 @@ impl Fixture {
         .unwrap()
     }
 
+    /// The signed payload of `envelope`: what the loader writes as its floor record.
+    fn payload(&self, envelope: &Envelope) -> Vec<u8> {
+        verify_policy_bundle_envelope(envelope, &self.keyring.roots, self.as_of)
+            .unwrap()
+            .1
+            .payload()
+            .to_vec()
+    }
+
     fn digest(&self, envelope: &Envelope) -> tatarus_core::Sha256Digest {
         verify_policy_bundle_envelope(envelope, &self.keyring.roots, self.as_of)
             .unwrap()
@@ -409,8 +418,8 @@ fn a_floor_record_for_another_bundle_of_the_same_version_is_refused() {
     let v5 = fx.sign(5, OVER_500, "", &[]);
     let v6 = fx.sign(6, OVER_500, OVER_500, &[]);
     fx.open().unwrap().apply_envelope(&v5, fx.as_of).unwrap();
-    let other = fx.digest(&fx.sign_raw(5, "")).to_string();
-    rewrite_record(&fx.record(), |v| v["payload_digest"] = other.into());
+    // A genuine, signed v5 payload, but not the one the guard accepted.
+    std::fs::write(fx.record(), fx.payload(&fx.sign_raw(5, ""))).unwrap();
 
     let mut loader = fx.open().unwrap();
     let refused = loader.apply_envelope(&v6, fx.as_of);
@@ -459,14 +468,31 @@ fn a_corrupt_floor_record_stops_the_loader_from_opening() {
         Ok(_) => panic!("a corrupt floor record ({reason}) was read"),
     };
 
+    assert_eq!(good, fx.payload(&v5), "the record is the signed payload");
+
     std::fs::write(fx.record(), b"not json").unwrap();
-    corrupt("the file is not a floor record", &fx);
+    corrupt("the file is not a policy bundle payload", &fx);
+
+    let pretty: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    std::fs::write(fx.record(), serde_json::to_vec_pretty(&pretty).unwrap()).unwrap();
+    corrupt("the file is not canonical", &fx);
 
     std::fs::write(fx.record(), &good).unwrap();
     rewrite_record(&fx.record(), |v| {
-        v["schema"] = "tatarusgate/engine-floor/v0".into()
+        v["schema"] = "tatarusgate/policy-bundle/v0".into()
     });
-    corrupt("the schema is unknown", &fx);
+    corrupt("the bundle schema is unknown", &fx);
+
+    std::fs::write(fx.record(), &good).unwrap();
+    rewrite_record(&fx.record(), |v| {
+        // Members in canonical order, so only the kind is wrong.
+        v["kind"] = serde_json::json!({
+            "bundle_kind": "team",
+            "cedar": TEAM,
+            "namespace": "finance",
+        })
+    });
+    corrupt("the payload is not a platform bundle", &fx);
 
     std::fs::write(fx.record(), &good).unwrap();
     rewrite_record(&fx.record(), |v| v["version"] = 0.into());
@@ -477,7 +503,7 @@ fn a_corrupt_floor_record_stops_the_loader_from_opening() {
     rewrite_record(&fx.record(), |v| {
         v["version"] = 9_007_199_254_740_992_u64.into()
     });
-    corrupt("the file is not a floor record", &fx);
+    corrupt("the file is not a policy bundle payload", &fx);
 
     std::fs::write(fx.record(), &good).unwrap();
     rewrite_record(&fx.record(), |v| v["policy_schema"] = "entity ;;;".into());
@@ -485,7 +511,7 @@ fn a_corrupt_floor_record_stops_the_loader_from_opening() {
 
     std::fs::write(fx.record(), &good).unwrap();
     rewrite_record(&fx.record(), |v| v["extra"] = true.into());
-    corrupt("the file is not a floor record", &fx);
+    corrupt("the file is not a policy bundle payload", &fx);
 
     std::fs::write(
         fx.record(),
@@ -615,4 +641,34 @@ fn a_rollback_reports_whether_floor_exceptions_were_computed() {
             .unwrap(),
         BundleVersion(6)
     );
+}
+
+#[test]
+fn a_floor_record_edited_by_hand_cannot_weaken_the_floor() {
+    let fx = Fixture::new();
+    let floor_v5 = floor(&[OVER_500, UNTRUSTED]);
+    let v5 = fx.sign(5, &floor_v5, "", &[]);
+    fx.open().unwrap().apply_envelope(&v5, fx.as_of).unwrap();
+
+    // Only the record is edited, to drop a rule; the guard's state is untouched.
+    // The edited payload still parses, but it is no longer the bundle the guard
+    // accepted, so it is no baseline.
+    rewrite_record(&fx.record(), |v| {
+        v["kind"]["floor_cedar"] = UNTRUSTED.into()
+    });
+    let weakened = fx.sign_raw(6, UNTRUSTED);
+    let mut loader = fx.open().unwrap();
+    let refused = loader.apply_envelope(&weakened, fx.as_of);
+    assert!(mismatch(&refused, Some(5), Some(5)), "{refused:?}");
+
+    // Reloading v5 writes the true record, and the weakened bundle is then
+    // refused on its floor.
+    assert_eq!(
+        loader.apply_envelope(&v5, fx.as_of).unwrap(),
+        BundleVersion(5)
+    );
+    assert_eq!(std::fs::read(fx.record()).unwrap(), fx.payload(&v5));
+    assert!(is_floor_monotonicity(
+        &loader.apply_envelope(&weakened, fx.as_of)
+    ));
 }
