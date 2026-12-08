@@ -912,3 +912,226 @@ fn pod_replicas_share_identity_cap_settle_rejects_zero_and_per_node_consume_wate
         .unwrap();
     assert_eq!(repl_ledger.total_used(&id_key), 8_200 + 100);
 }
+
+#[test]
+fn engine_and_budget_harden_capability_handles_window_roll_pruning_call_tags_and_zone_index() {
+    let sub_a = Subject::parse("usr_00000000000000a1").unwrap();
+    let sub_b = Subject::parse("usr_00000000000000b2").unwrap();
+    let key_a = BudgetKey {
+        tenant_id: "tenant-hardened".to_owned(),
+        subject: sub_a.clone(),
+        pod: None,
+    };
+    let key_b = BudgetKey {
+        tenant_id: "tenant-hardened".to_owned(),
+        subject: sub_b.clone(),
+        pod: None,
+    };
+    let txn_1 = Txn::parse("del-00000000-0000-4000-8000-000000000081").unwrap();
+    let txn_2 = Txn::parse("del-00000000-0000-4000-8000-000000000082").unwrap();
+
+    // 1. Unpredictable non-sequential reservation handles + owner-bound release/settle (`TG-AUD-094`).
+    let mut ledger = BudgetLedger::new(BudgetPolicy {
+        unit_cap: 100,
+        txn_call_cap: 5,
+        window_secs: 60,
+    });
+    let r1 = ledger
+        .reserve(&key_a, &txn_1, 40, OutageShare::CONNECTED, T0)
+        .unwrap();
+    let r2 = ledger
+        .reserve(&key_b, &txn_2, 40, OutageShare::CONNECTED, T0)
+        .unwrap();
+    assert_ne!(r1.0, 0);
+    assert_ne!(r2.0, 0);
+    assert_ne!(
+        r1.0, 1,
+        "reservation handles must not be sequential 1, 2..."
+    );
+    assert_ne!(r2.0, r1.0.wrapping_add(1));
+    assert!(!ledger.release_for_key(r1, &key_b));
+    assert!(!ledger.settle_for_key(r1, &key_b, 40));
+    assert!(ledger.is_active_reservation(r1));
+    assert!(ledger.settle_for_key(r1, &key_a, 100));
+
+    // 2. Ceiling-rounded Retry-After and local window roll (`TG-AUD-060`).
+    let err = ledger
+        .reserve(
+            &key_a,
+            &txn_1,
+            10,
+            OutageShare::CONNECTED,
+            UnixMillis(T0.0 + 58_500),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.retry_after_secs(),
+        2,
+        "1.5s remaining must ceiling-round to 2s"
+    );
+    // Past window_end without authority key: local window rolls and clears settled usage
+    // while keeping active reservations intact.
+    let r_next = ledger
+        .reserve(
+            &key_a,
+            &txn_1,
+            50,
+            OutageShare::CONNECTED,
+            UnixMillis(T0.0 + 60_000),
+        )
+        .unwrap();
+    assert_eq!(ledger.total_used(&key_a), 50);
+    assert!(ledger.settle(r_next, 50));
+
+    // With authority key configured (`KEY-102`), local window does NOT reset, and overdue
+    // Retry-After returns 1s instead of jumping to full window_secs.
+    let auth_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut auth_ledger = BudgetLedger::new(BudgetPolicy {
+        unit_cap: 100,
+        txn_call_cap: 5,
+        window_secs: 60,
+    });
+    auth_ledger.set_authority_key(auth_key.public_key().clone());
+    let ra = auth_ledger
+        .reserve(&key_a, &txn_1, 100, OutageShare::CONNECTED, T0)
+        .unwrap();
+    assert!(auth_ledger.settle(ra, 100));
+    let overdue_err = auth_ledger
+        .reserve(
+            &key_a,
+            &txn_1,
+            1,
+            OutageShare::CONNECTED,
+            UnixMillis(T0.0 + 90_000),
+        )
+        .unwrap_err();
+    assert_eq!(overdue_err.retry_after_secs(), 1);
+
+    // 3. Orphan reservation reaping (`M-60-1`) & idle txn pruning (`AG-AUD-070`).
+    let reaped = ledger.reap_expired_reservations(
+        T0.plus(tatarus_engine::DEFAULT_RESERVATION_TTL),
+        tatarus_engine::DEFAULT_RESERVATION_TTL,
+    );
+    assert_eq!(
+        reaped, 1,
+        "r2 should be reaped after DEFAULT_RESERVATION_TTL"
+    );
+    assert_eq!(ledger.total_used(&key_b), 0);
+    assert_eq!(ledger.tracked_txn_count(), 2);
+    let pruned = ledger.prune_idle_txns(
+        T0.plus(tatarus_engine::TXN_IDLE_TTL)
+            .plus(std::time::Duration::from_secs(600)),
+    );
+    assert_eq!(pruned, 2);
+    assert_eq!(ledger.tracked_txn_count(), 0);
+
+    // 4. DecisionEngine: mandatory advisor (`TG-AUD-094`), duplicate op_id rejection,
+    //    cap-breach open_operations cleanup, CallTag close (`M-60-1`), and complete/derived arg_zones (`NTG-SWARM-033`).
+    let schema = refund_schema();
+    let store = build_policy_store(&schema);
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let mut engine = DecisionEngine::new(
+        store,
+        BudgetLedger::new(BudgetPolicy {
+            unit_cap: 150,
+            txn_call_cap: 10,
+            window_secs: 60,
+        }),
+    )
+    .with_mandatory_advisor(true);
+
+    let mut deny_adv = ScriptedAdvisor {
+        next: Ok(AdvisorVerdict::RestrictDeny {
+            rule_id: RuleId::parse("advisor::mandatory_deny").unwrap(),
+        }),
+    };
+    let mut noop = NoOpAdvisor;
+    let req_bypass_adv = make_request(
+        &schema,
+        &trace,
+        &txn_1,
+        "usr_00000000000000a1",
+        "tenant-hardened",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false, // Caller attempts to skip advisor while engine requires it.
+    );
+    assert!(matches!(
+        engine.evaluate_call(&req_bypass_adv, &mut deny_adv, T0).decision,
+        EngineDecision::Deny { refusal, .. } if refusal.reason == Reason::PolicyDenied
+    ));
+
+    // Missing `arg_zones` keys (empty `{}`) MUST fail closed at `Stage::Validate` (`NTG-SWARM-033`).
+    let mut req_empty_zones = make_request(
+        &schema,
+        &trace,
+        &txn_1,
+        "usr_00000000000000a1",
+        "tenant-hardened",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_empty_zones.arg_zones = json!({});
+    engine.set_mandatory_advisor(false);
+    assert!(matches!(
+        engine.evaluate_call(&req_empty_zones, &mut noop, T0).decision,
+        EngineDecision::Deny { refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
+    ));
+
+    // `evaluate_call_with_zone_index` overrides forged caller `arg_zones` and elevates taint.
+    let zone_key = tatarus_crypto::HmacKey::from_secret(&tatarus_crypto::Secret::new(&[0x42; 32]));
+    let zone_index = tatarus_inspection::ArgZoneIndex::new(
+        tatarus_inspection::WorkloadIsolation::SharedMutable,
+        64,
+    );
+    let out_derived = engine.evaluate_call_with_zone_index(
+        &req_empty_zones,
+        &zone_index,
+        &zone_key,
+        &mut noop,
+        T0,
+    );
+    let EngineDecision::Allow(allowed) = out_derived.decision else {
+        panic!("expected Allow with derived Zone3 arg_zones on non-zone-gated rule");
+    };
+    assert_eq!(
+        allowed.decision_input.context.arg_zones,
+        json!({"amount_usd": 3})
+    );
+    assert!(
+        allowed
+            .decision_input
+            .context
+            .tree
+            .effective()
+            .untrusted_content,
+        "Zone 3 derived arg must force untrusted_content taint"
+    );
+
+    // Duplicate in-flight `operation_id` is refused without leaking/overwriting reservation (`M-60-1`).
+    let dup_out = engine.evaluate_call(&req_bypass_adv, &mut noop, T0);
+    assert!(matches!(
+        dup_out.decision,
+        EngineDecision::Deny { refusal, .. } if refusal.reason == Reason::PolicyError
+    ));
+
+    // Over-cap settlement (`200 > 150`) returns `false` AND prunes `open_operations` (`AG-AUD-013`).
+    assert!(!engine.settle_call(allowed.reservation, 200));
+    assert!(!engine.close_operation(
+        &req_bypass_adv.operation_id,
+        tatarus_core::Outcome::NotSent,
+        None
+    ));
+
+    // `evaluate_call_for_tag` + `close_call_tag` releases Gate 5c reservation by `CallTag` alone.
+    let mut engine2 = DecisionEngine::new(build_policy_store(&schema), BudgetLedger::default());
+    let out_tagged = engine2.evaluate_call_for_tag(0xDEAD_BEEF, &req_bypass_adv, &mut noop, T0);
+    assert!(matches!(out_tagged.decision, EngineDecision::Allow(_)));
+    assert_eq!(engine2.budgets().total_used(&key_a), 100);
+    assert!(engine2.close_call_tag(0xDEAD_BEEF, tatarus_core::Outcome::NotSent, None));
+    assert_eq!(engine2.budgets().total_used(&key_a), 0);
+}

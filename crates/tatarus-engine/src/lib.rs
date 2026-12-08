@@ -20,9 +20,10 @@ pub mod engine;
 pub use advisor::{AdvisorFailure, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
 pub use budget::{
     BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy, BudgetStateError,
-    DEFAULT_TXN_CALL_CAP, MAX_CONSUME_FUTURE_SKEW_MS, OutageShare, PERMISSIVE_RESET_DOMAIN,
-    RESTRICTIVE_CONSUME_DOMAIN, SignedConsumeEvent, SignedWindowResetEvent, StreamBudgetVerdict,
-    sign_consume_event, sign_consume_event_with_id, sign_window_reset_event,
+    DEFAULT_RESERVATION_TTL, DEFAULT_TXN_CALL_CAP, MAX_CONSUME_FUTURE_SKEW_MS, MAX_TRACKED_TXNS,
+    OutageShare, PERMISSIVE_RESET_DOMAIN, RESTRICTIVE_CONSUME_DOMAIN, SignedConsumeEvent,
+    SignedWindowResetEvent, StreamBudgetVerdict, TXN_IDLE_TTL, sign_consume_event,
+    sign_consume_event_with_id, sign_window_reset_event,
 };
 pub use engine::{
     DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,

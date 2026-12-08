@@ -107,7 +107,31 @@ fn validate_arg_zones(arg_zones: &JsonValue, projected_input: &JsonValue) -> boo
             return false;
         }
     }
+    if let Some(in_map) = input_obj
+        && !in_map.keys().all(|k| zone_obj.contains_key(k))
+    {
+        return false;
+    }
     true
+}
+
+fn arg_zones_contains_untrusted(arg_zones: &JsonValue) -> bool {
+    arg_zones
+        .as_object()
+        .is_some_and(|map| map.values().any(|v| v.as_u64() == Some(3)))
+}
+
+fn effective_tree_taint(tree_taint: TaintView, arg_zones: &JsonValue) -> TaintView {
+    if !arg_zones_contains_untrusted(arg_zones) {
+        return tree_taint;
+    }
+    match tree_taint {
+        TaintView::Unknown => TaintView::Unknown,
+        TaintView::Known(flags) => TaintView::Known(flags.join(tatarus_core::TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false,
+        })),
+    }
 }
 
 fn hold_refusal_reason(cedar_holds: Option<&Holds>) -> Reason {
@@ -313,6 +337,8 @@ pub struct DecisionEngine {
     policy_store: PolicyStore,
     budgets: BudgetLedger,
     open_operations: BTreeMap<OperationId, Reservation>,
+    open_call_tags: BTreeMap<u128, OperationId>,
+    mandatory_advisor: bool,
 }
 
 impl DecisionEngine {
@@ -323,7 +349,22 @@ impl DecisionEngine {
             policy_store,
             budgets,
             open_operations: BTreeMap::new(),
+            open_call_tags: BTreeMap::new(),
+            mandatory_advisor: false,
         }
+    }
+
+    /// Configures whether external [`PolicyAdvisorPort`] consultation is mandatory
+    /// regardless of `EngineCallRequest::consult_advisor` (`TG-AUD-094`).
+    #[must_use]
+    pub const fn with_mandatory_advisor(mut self, required: bool) -> Self {
+        self.mandatory_advisor = required;
+        self
+    }
+
+    /// Toggles mandatory [`PolicyAdvisorPort`] consultation (`TG-AUD-094`).
+    pub const fn set_mandatory_advisor(&mut self, required: bool) {
+        self.mandatory_advisor = required;
     }
 
     /// Borrow the underlying [`PolicyStore`].
@@ -344,6 +385,54 @@ impl DecisionEngine {
         &self.budgets
     }
 
+    /// Evaluates a call while deriving `arg_zones` authoritatively inside the Engine
+    /// from `req.raw_arguments_json` + `zone_index`, ignoring caller-supplied
+    /// `req.arg_zones` (`NTG-SWARM-033`).
+    pub fn evaluate_call_with_zone_index(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        zone_index: &ArgZoneIndex,
+        zone_key: &HmacKey,
+        advisor: &mut dyn PolicyAdvisorPort,
+        now: UnixMillis,
+    ) -> EvaluationOutput {
+        let derived = match derive_arg_zones(req.raw_arguments_json, zone_index, zone_key) {
+            Ok(zones) => zones,
+            Err(reason) => {
+                let refusal =
+                    Refusal::new(reason, Stage::Validate).with_trace(req.trace_id.clone());
+                return EvaluationOutput {
+                    decision: EngineDecision::Deny {
+                        refusal,
+                        policy_denial: None,
+                    },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes: req.tool.classes.clone(),
+                        effect: req.tool.effect,
+                        outcome: RecordedOutcome::Deny,
+                        input_digest: None,
+                        policy_eval_micros: 0,
+                    },
+                };
+            }
+        };
+        self.evaluate_call_inner(req, Some(&derived), None, advisor, now)
+    }
+
+    /// Evaluates a call and binds any opened Gate 5c reservation to `call_tag` so
+    /// an adapter whose PEP `Admitted` step is dropped or cancelled before `Allow`
+    /// arrives can release the reservation via [`Self::close_call_tag`] (`M-60-1`).
+    pub fn evaluate_call_for_tag(
+        &mut self,
+        call_tag: u128,
+        req: &EngineCallRequest<'_>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        now: UnixMillis,
+    ) -> EvaluationOutput {
+        self.evaluate_call_inner(req, None, Some(call_tag), advisor, now)
+    }
+
     /// Evaluates a call through Gate 4 (canonical JSON + strict schema validation
     /// & typed projection), Gate 5a (Cedar platform floor + team Cedar/JSON rules),
     /// Gate 5b (restrict-only external advisor), and Gate 5c (identity-keyed budget
@@ -354,8 +443,39 @@ impl DecisionEngine {
         advisor: &mut dyn PolicyAdvisorPort,
         now: UnixMillis,
     ) -> EvaluationOutput {
+        self.evaluate_call_inner(req, None, None, advisor, now)
+    }
+
+    fn evaluate_call_inner(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        derived_arg_zones: Option<&JsonValue>,
+        call_tag: Option<u128>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        now: UnixMillis,
+    ) -> EvaluationOutput {
         let action_classes = req.tool.classes.clone();
         let effect = req.tool.effect;
+
+        // 0. Reject duplicate in-flight `operation_id` before touching budget (`M-60-1`).
+        if self.open_operations.contains_key(&req.operation_id) {
+            let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
+                .with_trace(req.trace_id.clone());
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: None,
+                    policy_eval_micros: 0,
+                },
+            };
+        }
 
         // 1. Gate 4: Strict canonical JSON parsing + schema validation + typed Cedar projection (`RMP-048`).
         let canonical =
@@ -404,7 +524,8 @@ impl DecisionEngine {
         };
 
         let projected_json = projected.into_json();
-        if !validate_arg_zones(&req.arg_zones, &projected_json) {
+        let effective_zones = derived_arg_zones.unwrap_or(&req.arg_zones);
+        if !validate_arg_zones(effective_zones, &projected_json) {
             let refusal =
                 Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(req.trace_id.clone());
             return EvaluationOutput {
@@ -430,9 +551,9 @@ impl DecisionEngine {
             context: CallContext {
                 sub: req.sub.clone(),
                 scope: req.scope.clone(),
-                tree: req.tree_taint,
+                tree: effective_tree_taint(req.tree_taint, effective_zones),
                 input: projected_json,
-                arg_zones: req.arg_zones.clone(),
+                arg_zones: effective_zones.clone(),
                 record_in_task_scope: req.record_in_task_scope,
                 mode: req.mode,
                 high_assurance: req.high_assurance,
@@ -477,7 +598,7 @@ impl DecisionEngine {
         // Cedar hold to `RestrictDeny` or union an additional advisor hold, while NEVER lifting
         // a Cedar hold.
         let mut advisor_rule: Option<RuleId> = None;
-        if req.consult_advisor {
+        if self.mandatory_advisor || req.consult_advisor {
             match advisor.consult(&decision_input) {
                 Ok(AdvisorVerdict::NoObjection) => {}
                 Ok(AdvisorVerdict::RestrictDeny { .. }) => {
@@ -642,6 +763,9 @@ impl DecisionEngine {
 
         self.open_operations
             .insert(req.operation_id.clone(), reservation);
+        if let Some(tag) = call_tag {
+            self.open_call_tags.insert(tag, req.operation_id.clone());
+        }
 
         EvaluationOutput {
             decision: EngineDecision::Allow(Box::new(EngineAllowed {
@@ -663,18 +787,37 @@ impl DecisionEngine {
     }
 
     /// Gate 8 settlement of exact call usage (`MED-167`).
+    ///
+    /// Always prunes `open_operations` whenever the reservation was consumed
+    /// (including cap-breach settlements returning `false`), while keeping it open
+    /// if settlement was refused for `actual_units == 0` (`AG-AUD-013`).
     pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
         let ok = self.budgets.settle(reservation, actual_units);
-        if ok {
-            self.open_operations.retain(|_, &mut r| r != reservation);
+        if !self.budgets.is_active_reservation(reservation) {
+            self.prune_closed_reservation(reservation);
         }
         ok
     }
 
     /// Releases a budget reservation when a call is rejected or never dispatched (`LIFE-147`).
     pub fn release_rejected_call(&mut self, reservation: Reservation) -> bool {
-        self.open_operations.retain(|_, &mut r| r != reservation);
+        self.prune_closed_reservation(reservation);
         self.budgets.release(reservation)
+    }
+
+    fn prune_closed_reservation(&mut self, reservation: Reservation) {
+        let mut closed_ops = Vec::new();
+        self.open_operations.retain(|op, &mut r| {
+            if r == reservation {
+                closed_ops.push(op.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !closed_ops.is_empty() {
+            self.open_call_tags.retain(|_, op| !closed_ops.contains(op));
+        }
     }
 
     /// Closes an allowed operation by [`OperationId`] and PEP [`Outcome`] (`AG-AUD-013`).
@@ -694,6 +837,7 @@ impl DecisionEngine {
         let Some(reservation) = self.open_operations.remove(operation) else {
             return false;
         };
+        self.open_call_tags.retain(|_, op| op != operation);
         match outcome {
             Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
             Outcome::Committed | Outcome::Unknown => match actual_units {
@@ -701,6 +845,21 @@ impl DecisionEngine {
                 None => true,
             },
         }
+    }
+
+    /// Closes an operation previously registered via [`Self::evaluate_call_for_tag`]
+    /// using only its PEP `CallTag::wire()` identifier (`M-60-1`), enabling cleanup
+    /// when a PEP `Admitted` step drops or times out before `Allow` reaches the adapter.
+    pub fn close_call_tag(
+        &mut self,
+        call_tag: u128,
+        outcome: Outcome,
+        actual_units: Option<u64>,
+    ) -> bool {
+        let Some(operation) = self.open_call_tags.remove(&call_tag) else {
+            return false;
+        };
+        self.close_operation(&operation, outcome, actual_units)
     }
 
     /// Checks a streaming response's cumulative usage against remaining budget (`MED-166`).

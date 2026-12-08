@@ -4,17 +4,36 @@
 //! `DEP-031`, `DEP-154`, `DEP-246`, `KEY-101`, `KEY-102`, `KEY-106`,
 //! `KEY-114`, `THR-176`).
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, Hasher};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{KeyId, PodUid, Sha256Digest, Subject, Txn, UnixMillis};
-use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields, sha256};
+use tatarus_crypto::{
+    HmacKey, PublicKey, Secret, SignError, Signer, frame_fields, hmac_sha256_fields,
+    random::random_array, sha256,
+};
 use tatarus_pep::Reservation;
 use thiserror::Error;
 
 /// Default maximum calls a single delegation tree (`Txn`) may make (`DEP-246`).
 pub const DEFAULT_TXN_CALL_CAP: u64 = 200;
+
+/// Maximum concurrent distinct delegation trees tracked in `txn_calls` (`AG-AUD-070`).
+pub const MAX_TRACKED_TXNS: usize = 65_536;
+
+/// Idle retention window (8 hours, matching `TREE_MAX_TTL`) before settled,
+/// inactive `txn_calls` entries are eligible for pruning (`AG-AUD-070`).
+pub const TXN_IDLE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+
+/// Default maximum lifetime of an unsettled in-flight reservation before
+/// [`BudgetLedger::reap_expired_reservations`] reclaims it (`M-60-1`).
+pub const DEFAULT_RESERVATION_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Domain tag for unpredictable per-ledger reservation capability handles (`TG-AUD-094`).
+const RESERVATION_HANDLE_DOMAIN: &[u8] = b"tatarus.budget.reservation-handle.v1";
 
 /// Domain tag for signed restrictive budget consumption events (`KEY-101`).
 pub const RESTRICTIVE_CONSUME_DOMAIN: &[u8] = b"tatarus.budget.consume.v1";
@@ -314,12 +333,34 @@ struct ActiveReservation {
     key: BudgetKey,
     txn_key: (String, String),
     reserved_units: u64,
+    reserved_at: UnixMillis,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TxnCallEntry {
+    calls: u64,
+    active_reservations: u64,
+    last_seen: UnixMillis,
 }
 
 #[derive(Debug, Default)]
 struct NodeConsumeWindow {
     seen: BTreeSet<(UnixMillis, Sha256Digest)>,
     evicted_before: Option<UnixMillis>,
+}
+
+fn generate_handle_key() -> HmacKey {
+    let bytes = random_array::<32>().unwrap_or_else(|_| {
+        let mut fallback = [0_u8; 32];
+        let (chunks, _) = fallback.as_chunks_mut::<8>();
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            let mut h = RandomState::new().build_hasher();
+            h.write_usize(i);
+            *chunk = h.finish().to_le_bytes();
+        }
+        fallback
+    });
+    HmacKey::from_secret(&Secret::new(&bytes))
 }
 
 /// Multi-tenant, identity-keyed budget ledger (`RMP-053`, `DEP-031`, `DEP-154`,
@@ -329,9 +370,10 @@ pub struct BudgetLedger {
     default_policy: BudgetPolicy,
     overrides: BTreeMap<BudgetKey, BudgetPolicy>,
     identities: BTreeMap<BudgetKey, IdentityLedger>,
-    txn_calls: BTreeMap<(String, String), u64>,
+    txn_calls: BTreeMap<(String, String), TxnCallEntry>,
     reservations: BTreeMap<u64, ActiveReservation>,
-    next_reservation_id: u64,
+    next_reservation_seq: u64,
+    handle_key: HmacKey,
     authority_key: Option<PublicKey>,
     enrolled_nodes: BTreeMap<KeyId, PublicKey>,
     revoked_nodes: BTreeSet<KeyId>,
@@ -354,11 +396,36 @@ impl BudgetLedger {
             identities: BTreeMap::new(),
             txn_calls: BTreeMap::new(),
             reservations: BTreeMap::new(),
-            next_reservation_id: 1,
+            next_reservation_seq: 1,
+            handle_key: generate_handle_key(),
             authority_key: None,
             enrolled_nodes: BTreeMap::new(),
             revoked_nodes: BTreeSet::new(),
             node_consume_windows: BTreeMap::new(),
+        }
+    }
+
+    fn mint_reservation_id(&mut self, key: &BudgetKey, txn_key: &(String, String)) -> u64 {
+        loop {
+            let seq = self.next_reservation_seq;
+            self.next_reservation_seq = self.next_reservation_seq.wrapping_add(1).max(1);
+            let digest = hmac_sha256_fields(
+                &self.handle_key,
+                &[
+                    RESERVATION_HANDLE_DOMAIN,
+                    &seq.to_be_bytes(),
+                    key.tenant_id.as_bytes(),
+                    key.subject.as_str().as_bytes(),
+                    txn_key.1.as_bytes(),
+                ],
+            );
+            let candidate = digest
+                .first_chunk::<8>()
+                .copied()
+                .map_or(0, u64::from_le_bytes);
+            if candidate != 0 && !self.reservations.contains_key(&candidate) {
+                return candidate;
+            }
         }
     }
 
@@ -407,6 +474,90 @@ impl BudgetLedger {
         Some(sum)
     }
 
+    fn roll_local_window_if_expired(
+        &mut self,
+        key: &BudgetKey,
+        policy: BudgetPolicy,
+        now: UnixMillis,
+    ) {
+        // When an asymmetric Token Service authority key is configured (`KEY-102`),
+        // permissive window resets MUST arrive via `apply_signed_window_reset` only.
+        if self.authority_key.is_some() || policy.window_secs == 0 {
+            return;
+        }
+        let window_ms = i64::from(policy.window_secs).saturating_mul(1000);
+        if window_ms <= 0 {
+            return;
+        }
+        for (k, ledger) in &mut self.identities {
+            if k.tenant_id == key.tenant_id && k.subject == key.subject {
+                let elapsed = now.0.saturating_sub(ledger.window_start.0);
+                if elapsed >= window_ms {
+                    let windows = elapsed.checked_div(window_ms).unwrap_or(1);
+                    ledger.window_start = UnixMillis(
+                        ledger
+                            .window_start
+                            .0
+                            .saturating_add(windows.saturating_mul(window_ms)),
+                    );
+                    // Active reservations stay intact; only settled usage clears on window roll.
+                    ledger.settled_units = 0;
+                }
+            }
+        }
+    }
+
+    /// Prunes settled, inactive `txn_calls` entries older than [`TXN_IDLE_TTL`] (`AG-AUD-070`).
+    pub fn prune_idle_txns(&mut self, now: UnixMillis) -> usize {
+        let before = self.txn_calls.len();
+        self.txn_calls.retain(|_, entry| {
+            entry.active_reservations > 0
+                || now.0 < entry.last_seen.0
+                || now.since(entry.last_seen) < TXN_IDLE_TTL
+        });
+        before.saturating_sub(self.txn_calls.len())
+    }
+
+    /// Reclaims unsettled reservations older than `max_age` so orphaned calls
+    /// cannot pin `reserved_units` permanently across window resets (`M-60-1`).
+    pub fn reap_expired_reservations(&mut self, now: UnixMillis, max_age: Duration) -> usize {
+        let expired_ids: Vec<u64> = self
+            .reservations
+            .iter()
+            .filter_map(|(&id, active)| {
+                (now.0 >= active.reserved_at.0 && now.since(active.reserved_at) >= max_age)
+                    .then_some(id)
+            })
+            .collect();
+        let mut reaped = 0_usize;
+        for id in expired_ids {
+            if let Some(active) = self.reservations.remove(&id) {
+                if let Some(ledger) = self.identities.get_mut(&active.key) {
+                    ledger.reserved_units =
+                        ledger.reserved_units.saturating_sub(active.reserved_units);
+                }
+                if let Some(entry) = self.txn_calls.get_mut(&active.txn_key) {
+                    entry.active_reservations = entry.active_reservations.saturating_sub(1);
+                    entry.last_seen = UnixMillis(entry.last_seen.0.max(now.0));
+                }
+                reaped = reaped.saturating_add(1);
+            }
+        }
+        reaped
+    }
+
+    /// Number of currently tracked delegation trees in `txn_calls` (`AG-AUD-070`).
+    #[must_use]
+    pub fn tracked_txn_count(&self) -> usize {
+        self.txn_calls.len()
+    }
+
+    /// Whether `reservation` is currently active (not yet settled, released, or reaped).
+    #[must_use]
+    pub fn is_active_reservation(&self, reservation: Reservation) -> bool {
+        self.reservations.contains_key(&reservation.0)
+    }
+
     /// Total settled + currently reserved units for `key`.
     ///
     /// When `key.pod` is `None`, returns aggregate usage across the identity and all
@@ -428,8 +579,7 @@ impl BudgetLedger {
     pub fn txn_call_count(&self, tenant_id: &str, txn: &Txn) -> u64 {
         self.txn_calls
             .get(&(tenant_id.to_owned(), txn.as_str().to_owned()))
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |e| e.calls)
     }
 
     /// Reserves `estimated_units` and 1 delegation-tree call (`RMP-053`, `DEP-246`, `DEP-154`).
@@ -453,13 +603,35 @@ impl BudgetLedger {
             outage.effective_cap(policy.txn_call_cap.min(identity_policy.txn_call_cap));
 
         let txn_key = (key.tenant_id.clone(), txn.as_str().to_owned());
-        let current_calls = self.txn_calls.get(&txn_key).copied().unwrap_or(0);
+        if !self.txn_calls.contains_key(&txn_key) && self.txn_calls.len() >= MAX_TRACKED_TXNS {
+            let _ = self.prune_idle_txns(now);
+            if self.txn_calls.len() >= MAX_TRACKED_TXNS {
+                return Err(BudgetDenyReason::TxnCallCapExhausted {
+                    retry_after_secs: 1,
+                });
+            }
+        }
+        let current_calls = self.txn_calls.get(&txn_key).map_or(0, |e| e.calls);
         if current_calls.saturating_add(1) > eff_call_cap {
+            let tree_retry = if let Some(entry) = self.txn_calls.get(&txn_key) {
+                let expires_at = entry.last_seen.plus(TXN_IDLE_TTL);
+                if expires_at.0 > now.0 {
+                    let rem_ms = expires_at.0.saturating_sub(now.0);
+                    let rem_secs = rem_ms.saturating_add(999).checked_div(1000).unwrap_or(1);
+                    u32::try_from(rem_secs.clamp(1, 300)).unwrap_or(300)
+                } else {
+                    1
+                }
+            } else {
+                policy.window_secs.clamp(1, 300)
+            };
             return Err(BudgetDenyReason::TxnCallCapExhausted {
-                retry_after_secs: policy.window_secs.max(1),
+                retry_after_secs: tree_retry,
             });
         }
 
+        // Roll expired local windows before computing aggregate usage (`TG-AUD-060`).
+        self.roll_local_window_if_expired(key, policy, now);
         let agg_before = self.aggregate_identity_used(&key.tenant_id, &key.subject);
 
         let ledger = self
@@ -472,13 +644,18 @@ impl BudgetLedger {
                 last_reset_at: None,
             });
 
-        // Compute remaining seconds in the current window for Retry-After.
+        // Compute remaining seconds in the current window for Retry-After with
+        // ceiling rounding so sub-second remainders never truncate prematurely (`TG-AUD-060`).
         let window_end = ledger
             .window_start
             .plus(Duration::from_secs(u64::from(policy.window_secs)));
         let retry_after = if window_end.0 > now.0 {
-            let rem_secs = window_end.since(now).as_secs();
-            u32::try_from(rem_secs.clamp(1, u64::from(u32::MAX))).unwrap_or(1)
+            let rem_ms = window_end.0.saturating_sub(now.0);
+            let rem_secs = rem_ms.saturating_add(999).checked_div(1000).unwrap_or(1);
+            u32::try_from(rem_secs.clamp(1, i64::from(u32::MAX))).unwrap_or(1)
+        } else if self.authority_key.is_some() {
+            // Window end elapsed while awaiting signed Token Service reset (`KEY-102`).
+            1
         } else {
             policy.window_secs.max(1)
         };
@@ -505,17 +682,26 @@ impl BudgetLedger {
         }
 
         ledger.reserved_units = ledger.reserved_units.saturating_add(estimated_units);
-        self.txn_calls
-            .insert(txn_key.clone(), current_calls.saturating_add(1));
+        let txn_entry = self
+            .txn_calls
+            .entry(txn_key.clone())
+            .or_insert(TxnCallEntry {
+                calls: 0,
+                active_reservations: 0,
+                last_seen: now,
+            });
+        txn_entry.calls = txn_entry.calls.saturating_add(1);
+        txn_entry.active_reservations = txn_entry.active_reservations.saturating_add(1);
+        txn_entry.last_seen = UnixMillis(txn_entry.last_seen.0.max(now.0));
 
-        let id = self.next_reservation_id;
-        self.next_reservation_id = self.next_reservation_id.saturating_add(1);
+        let id = self.mint_reservation_id(key, &txn_key);
         self.reservations.insert(
             id,
             ActiveReservation {
                 key: key.clone(),
                 txn_key,
                 reserved_units: estimated_units,
+                reserved_at: now,
             },
         );
         Ok(Reservation(id))
@@ -527,19 +713,37 @@ impl BudgetLedger {
         let Some(active) = self.reservations.remove(&reservation.0) else {
             return false;
         };
+        self.apply_release(active);
+        true
+    }
+
+    /// Owner-bound release verifying that `reservation` belongs to `expected_key`
+    /// (`TG-AUD-094`) so a caller cannot release another tenant or subject's reservation.
+    pub fn release_for_key(&mut self, reservation: Reservation, expected_key: &BudgetKey) -> bool {
+        if !self
+            .reservations
+            .get(&reservation.0)
+            .is_some_and(|active| &active.key == expected_key)
+        {
+            return false;
+        }
+        self.release(reservation)
+    }
+
+    fn apply_release(&mut self, active: ActiveReservation) {
         if let Some(ledger) = self.identities.get_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
         }
-        let remove_txn = if let Some(calls) = self.txn_calls.get_mut(&active.txn_key) {
-            *calls = calls.saturating_sub(1);
-            *calls == 0
+        let remove_txn = if let Some(entry) = self.txn_calls.get_mut(&active.txn_key) {
+            entry.calls = entry.calls.saturating_sub(1);
+            entry.active_reservations = entry.active_reservations.saturating_sub(1);
+            entry.calls == 0 && entry.active_reservations == 0
         } else {
             false
         };
         if remove_txn {
             self.txn_calls.remove(&active.txn_key);
         }
-        true
     }
 
     /// Settles exact usage at Gate 8 (`MED-167`), replacing the reservation with
@@ -559,6 +763,9 @@ impl BudgetLedger {
         let Some(active) = self.reservations.remove(&reservation.0) else {
             return false;
         };
+        if let Some(entry) = self.txn_calls.get_mut(&active.txn_key) {
+            entry.active_reservations = entry.active_reservations.saturating_sub(1);
+        }
         let policy = self.policy_for(&active.key);
         let identity_policy = self.policy_for(&active.key.identity_scope());
         let mut within_key_cap = true;
@@ -575,6 +782,23 @@ impl BudgetLedger {
             .aggregate_identity_used(&active.key.tenant_id, &active.key.subject)
             .is_some_and(|agg| agg <= identity_policy.unit_cap);
         within_key_cap && within_identity_cap
+    }
+
+    /// Owner-bound settlement verifying that `reservation` belongs to `expected_key` (`TG-AUD-094`).
+    pub fn settle_for_key(
+        &mut self,
+        reservation: Reservation,
+        expected_key: &BudgetKey,
+        actual_units: u64,
+    ) -> bool {
+        if !self
+            .reservations
+            .get(&reservation.0)
+            .is_some_and(|active| &active.key == expected_key)
+        {
+            return false;
+        }
+        self.settle(reservation, actual_units)
     }
 
     /// Checks whether a live response stream's `cumulative_stream_units` crosses

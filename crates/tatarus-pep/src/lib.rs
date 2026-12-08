@@ -137,7 +137,11 @@
 //! revocation list, count limits, evaluate policy or write receipts. Those
 //! live in their own crates and reach this one as answers. A wrong answer
 //! from one of them is outside what the types here can catch; an absent,
-//! late, unusable or misdirected one is not.
+//! late, or unusable answer is caught on every gate, Engine replies are
+//! bound to the originating call via [`CallTag`]/[`EchoedTag`], and
+//! [`TokenFacts::with_actor`] cross-checks verified workload tokens against
+//! [`Caller::Workload`]. Adapters remain responsible for keying revocation
+//! queries to the call's `(txn, subject, caller)` (`TG-AUD-081`).
 //!
 //! Three things are not modelled yet: a partner agent as a [`Caller`], the
 //! staleness budgets of a pulling sidecar and of cooperative mode (only
@@ -156,7 +160,7 @@ pub use freshness::Freshness;
 pub use obligation::{Orphan, OrphanSink, abandoned};
 pub use pipeline::{
     Admitted, Authenticated, Cleared, Reserved, Ruling, TokenChecked, Verified, authenticate,
-    decide,
+    decide, decide_watched,
 };
 pub use ports::{
     AdmissionAnswer, Allowed, EngineAnswer, EngineReply, Pending, Port, PortFailure, Ports,
