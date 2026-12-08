@@ -1,4 +1,5 @@
 """Bounded loopback TLS listener and authenticated MCP request entry."""
+import collections
 import io
 import selectors
 import ssl
@@ -141,9 +142,15 @@ class TLSServer(ThreadingMixIn, HTTPServer):
     request_timeout = 3.0
     write_timeout = 1.0
     close_timeout = 0.5
+    _MAX_PER_IP = 8
+    _MAX_PENDING = 64
 
     def __init__(self, state, port, handler):
         self.slots = threading.BoundedSemaphore(16)
+        self._ip_counts: dict[str, int] = collections.defaultdict(int)
+        self._ip_lock = threading.Lock()
+        self._pending = 0
+        self._pending_lock = threading.Lock()
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
         self.tls.verify_mode = ssl.CERT_REQUIRED
@@ -152,12 +159,32 @@ class TLSServer(ThreadingMixIn, HTTPServer):
         super().__init__(("127.0.0.1", port), handler)
 
     def process_request(self, request, addr):
-        if self.slots.acquire(blocking=False):
+        ip = addr[0]
+        with self._pending_lock:
+            if self._pending >= self._MAX_PENDING:
+                self.shutdown_request(request)
+                return
+            self._pending += 1
+        try:
+            with self._ip_lock:
+                if self._ip_counts[ip] >= self._MAX_PER_IP:
+                    self.shutdown_request(request)
+                    return
+                self._ip_counts[ip] += 1
+            if not self.slots.acquire(blocking=False):
+                with self._ip_lock:
+                    self._ip_counts[ip] -= 1
+                    if self._ip_counts[ip] <= 0:
+                        del self._ip_counts[ip]
+                self.shutdown_request(request)
+                return
             super().process_request(request, addr)
-        else:
-            self.shutdown_request(request)
+        finally:
+            with self._pending_lock:
+                self._pending -= 1
 
     def process_request_thread(self, request, addr):
+        ip = addr[0]
         started = time.monotonic()
         handshake_deadline = started + self.handshake_timeout
         request_deadline = started + self.request_timeout
@@ -185,3 +212,7 @@ class TLSServer(ThreadingMixIn, HTTPServer):
         finally:
             self.shutdown_request(request)
             self.slots.release()
+            with self._ip_lock:
+                self._ip_counts[ip] -= 1
+                if self._ip_counts[ip] <= 0:
+                    del self._ip_counts[ip]
