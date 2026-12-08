@@ -4,7 +4,11 @@
 //! annotation semantics version, a version number and the schema it is
 //! validated against. This module turns that text into a [`PlatformFloor`] or
 //! a [`TeamPolicy`], and refuses every bundle in which a rule could behave
-//! differently from what its author and its reviewers read.
+//! differently from what its author and its reviewers read. That includes
+//! text that reads as one thing and means another: a character outside
+//! printable ASCII, which can be invisible or look like another letter, and a
+//! string or identifier that Cedar warns can mislead a reader. A rule that
+//! needs another character writes it as a `\u{...}` escape.
 //!
 //! [`lint`] and the two `load` functions run the same analysis. A bundle
 //! loads exactly when lint reports no finding of [`Severity::Error`], so the
@@ -20,7 +24,7 @@ use std::fmt;
 
 use cedar_policy::{
     ActionConstraint, Effect as CedarEffect, Policy, PolicyId, PolicySet, PrincipalConstraint,
-    ResourceConstraint, ValidationMode,
+    ResourceConstraint, ValidationMode, ValidationWarning,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,7 +34,7 @@ use tatarus_core::{GroupName, Namespace, RuleId};
 use crate::approval::{ApproverCount, Approvers, CodeMode, HoldSpec};
 use crate::guard::{Conditions, Fault};
 use crate::schema::PolicySchema;
-use crate::text::sanitize;
+use crate::text::{first_outside_printable_ascii, sanitize};
 
 /// The version of the annotation semantics this library implements: how
 /// `@effect("require_approval")` and the approval annotations are read.
@@ -172,6 +176,25 @@ pub enum FindingKind {
         bytes: usize,
         /// The largest size accepted.
         max: usize,
+    },
+    /// The text holds a character that is not printable ASCII, a tab or a
+    /// line break. Such a character can be invisible (a zero-width space, a
+    /// word joiner, a byte order mark), can reorder the text a reviewer reads
+    /// (a bidirectional override), can look like a letter of another script,
+    /// or can move the cursor on a terminal. A forbid with one inside the name
+    /// of a tool loads and never matches it, so any permit wins. Write another
+    /// character as a `\u{...}` escape. The finding names the first one, by
+    /// code point and position, and never prints it.
+    #[error(
+        "policy text has U+{codepoint:04X} at line {line}, column {column}; only printable ASCII, tab and line breaks are accepted, so write another character as a \\u{{...}} escape"
+    )]
+    OutsidePrintableAscii {
+        /// The code point of the character.
+        codepoint: u32,
+        /// Its line, counted from 1.
+        line: usize,
+        /// Its column in characters, counted from 1.
+        column: usize,
     },
     /// The text is not Cedar, or an expression is nested deeper than
     /// [`MAX_POLICY_DEPTH`].
@@ -344,6 +367,12 @@ pub enum FindingKind {
     /// The validator raised a warning, such as a policy that can never match.
     #[error("validator warning: {0}")]
     ValidationWarning(String),
+    /// Cedar warns that a string or an identifier can mislead a reader: it
+    /// holds bidirectional controls, mixes scripts, or looks like another
+    /// identifier. Written as escapes the text is plain ASCII, and the
+    /// string that results still reads differently from the text.
+    #[error("text that can mislead a reader: {0}")]
+    MisleadingText(String),
 }
 
 impl FindingKind {
@@ -354,6 +383,7 @@ impl FindingKind {
             Self::ReservedNamespace
             | Self::UnsupportedAnnotationSemantics { .. }
             | Self::TooLarge { .. }
+            | Self::OutsidePrintableAscii { .. }
             | Self::DoesNotParse(_)
             | Self::TooManyPolicies { .. }
             | Self::TemplateNotSupported
@@ -380,6 +410,7 @@ impl FindingKind {
             | Self::FailsOpenOnMissingValue
             | Self::NotInspectable(_)
             | Self::Validation(_)
+            | Self::MisleadingText(_)
             | Self::Internal(_) => Severity::Error,
             Self::CodeModeRaisedToEntry
             | Self::UnknownAnnotation(_)
@@ -766,6 +797,15 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
             max: MAX_BUNDLE_BYTES,
         });
     }
+    // Before the text is parsed, and whatever it would parse to: see
+    // `first_outside_printable_ascii`.
+    if let Some(offence) = first_outside_printable_ascii(source.policies) {
+        return Analysis::stopped(FindingKind::OutsidePrintableAscii {
+            codepoint: u32::from(offence.character),
+            line: offence.line,
+            column: offence.column,
+        });
+    }
     let parsed = match PolicySet::from_str_with_depth_limit(source.policies, MAX_POLICY_DEPTH) {
         Ok(parsed) => parsed,
         Err(errors) => {
@@ -888,9 +928,14 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
         });
     }
     for warning in result.validation_warnings() {
+        let message = sanitize(&warning.to_string());
         findings.push(Finding {
             policy: refs.get(warning.policy_id()).cloned(),
-            kind: FindingKind::ValidationWarning(sanitize(&warning.to_string())),
+            kind: if says_a_rule_never_applies(warning) {
+                FindingKind::ValidationWarning(message)
+            } else {
+                FindingKind::MisleadingText(message)
+            },
         });
     }
 
@@ -898,6 +943,19 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
         findings,
         rules: Some(rules),
     }
+}
+
+/// Whether a validator warning only says that a rule can never apply, which
+/// is a warning for a reviewer. Every other warning is about text that can
+/// mislead a reader (bidirectional controls, mixed scripts, confusable
+/// identifiers), and so is one that a later Cedar release adds: Cedar marks its
+/// warnings as not exhaustive, and a kind that nobody has judged yet refuses
+/// the bundle rather than let it load.
+fn says_a_rule_never_applies(warning: &ValidationWarning) -> bool {
+    matches!(
+        warning,
+        ValidationWarning::ImpossiblePolicy(_) | ValidationWarning::InvalidActionApplication(_)
+    )
 }
 
 /// The position of a policy in the text it was parsed from, counted from 0.
@@ -2495,17 +2553,37 @@ mod tests {
         );
     }
 
+    fn is_printable_ascii(text: &str) -> bool {
+        text.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+    }
+
     #[test]
     fn diagnostics_do_not_carry_control_characters() {
+        // A raw control character is refused before Cedar reads the text, and
+        // the finding names it by code point without printing it.
         let text = "@id(\"x\") forbid (principal, action, resource) when { context.mode == \"\u{1b}[31m\" === 1 };";
         let kinds = lint_team(text);
-        let [FindingKind::DoesNotParse(message)] = kinds.as_slice() else {
+        let [
+            kind @ FindingKind::OutsidePrintableAscii {
+                codepoint: 0x1b,
+                line: 1,
+                column: 71,
+            },
+        ] = kinds.as_slice()
+        else {
             panic!("{kinds:?}");
         };
-        assert!(
-            message.bytes().all(|b| b == b' ' || b.is_ascii_graphic()),
-            "{message:?}"
-        );
+        assert!(is_printable_ascii(&kind.to_string()), "{kind}");
+
+        // Written as an escape the text is plain ASCII. Cedar's message about
+        // the string that results quotes the character itself, and the finding
+        // must not.
+        let text = r#"@id("x") forbid (principal, action, resource) when { context.mode == "a\u{202e}b" };"#;
+        let kinds = lint_team(text);
+        let [FindingKind::MisleadingText(message)] = kinds.as_slice() else {
+            panic!("{kinds:?}");
+        };
+        assert!(is_printable_ascii(message), "{message:?}");
     }
 
     #[test]
