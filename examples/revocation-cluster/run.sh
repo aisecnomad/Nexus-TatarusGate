@@ -12,7 +12,15 @@ issuer=$(realpath "$3")
 fixture_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 kind_digest=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
 node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-python_image=docker.io/library/python:3.12.12-slim-trixie@sha256:42f1689d6d6b906c7e829f9d9ec38491550344ac9adc01e464ff9a08df1ffb48
+# The Python image is pinned once, in the Dockerfile, where Dependabot updates it. It is
+# pulled by that pin below and the build then runs with no network, so a second pin here
+# would have to change in the same commit or the build could not find its base image.
+python_image=$(sed -n 's|^FROM \(docker\.io/library/python:[^ @]*@sha256:[0-9a-f]\{64\}\)$|\1|p' \
+    "$fixture_dir/Dockerfile")
+if [ "$(grep -c '^FROM ' "$fixture_dir/Dockerfile")" != 1 ] || [ -z "$python_image" ]; then
+    echo "The Dockerfile must name one base image: docker.io/library/python, pinned by digest" >&2
+    exit 1
+fi
 printf '%s  %s\n' "$kind_digest" "$kind_bin" | sha256sum --check --strict >&2
 
 scratch=$(mktemp -d)

@@ -557,9 +557,23 @@ func TestEmbeddedMarshalerStructsDoNotPanicOrBypassUTF8(t *testing.T) {
 }
 
 func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
-	longNum := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling) + "]"
-	if _, err := jcs.CanonicalizeJSON([]byte(longNum), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
-		t.Fatalf("expected ErrUnsafeInteger for oversized number spelling, got %v", err)
+	// The ceiling counts the whole token, whatever its shape: the prefix, then
+	// zeros up to MaxNumberSpelling characters, is accepted; one more is refused.
+	for _, shape := range []struct{ prefix, canonical string }{
+		{"1.", "[1]"},
+		{"-1.", "[-1]"},
+		{"-0.", "[0]"},
+		{"1e", "[1]"},
+	} {
+		zeros := jcs.MaxNumberSpelling - len(shape.prefix)
+		exact := "[" + shape.prefix + strings.Repeat("0", zeros) + "]"
+		if out, err := jcs.CanonicalizeJSON([]byte(exact), jcs.ParseOptions{MaxBytes: 1 << 20}); err != nil || string(out) != shape.canonical {
+			t.Fatalf("%d-char %q… literal: got out=%q err=%v, want %s", jcs.MaxNumberSpelling, shape.prefix, out, err, shape.canonical)
+		}
+		over := "[" + shape.prefix + strings.Repeat("0", zeros+1) + "]"
+		if _, err := jcs.CanonicalizeJSON([]byte(over), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
+			t.Fatalf("%d-char %q… literal: expected ErrUnsafeInteger, got %v", jcs.MaxNumberSpelling+1, shape.prefix, err)
+		}
 	}
 
 	if _, err := jcs.CanonicalizeJSON([]byte(`[1,2,3,4]`), jcs.ParseOptions{MaxNodes: 4}); !errors.Is(err, jcs.ErrTooManyNodes) {
@@ -568,34 +582,38 @@ func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
 }
 
 func TestSharedVectors(t *testing.T) {
-	vecPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json")
-	raw, err := os.ReadFile(vecPath)
-	if err != nil {
-		t.Fatalf("read shared vectors: %v", err)
-	}
-	var doc struct {
-		Vectors []struct {
-			Input     string `json:"input"`
-			Accepted  bool   `json:"accepted"`
-			Canonical string `json:"canonical"`
-		} `json:"vectors"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal shared vectors: %v", err)
-	}
-	if len(doc.Vectors) == 0 {
-		t.Fatal("expected non-empty shared vectors list")
-	}
-	for i, vec := range doc.Vectors {
-		out, err := jcs.CanonicalizeJSON([]byte(vec.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
-		if vec.Accepted {
-			if err != nil {
-				t.Errorf("vector[%d] %s: expected acceptance %q, got err=%v", i, vec.Input, vec.Canonical, err)
-			} else if string(out) != vec.Canonical {
-				t.Errorf("vector[%d] %s: got %q, want %q", i, vec.Input, string(out), vec.Canonical)
+	for _, vecPath := range []string{
+		filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json"),
+		filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json"),
+	} {
+		raw, err := os.ReadFile(vecPath)
+		if err != nil {
+			t.Fatalf("read shared vectors (%s): %v", vecPath, err)
+		}
+		var doc struct {
+			Vectors []struct {
+				Input     string `json:"input"`
+				Accepted  bool   `json:"accepted"`
+				Canonical string `json:"canonical"`
+			} `json:"vectors"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal shared vectors (%s): %v", vecPath, err)
+		}
+		if len(doc.Vectors) == 0 {
+			t.Fatalf("expected non-empty shared vectors list (%s)", vecPath)
+		}
+		for i, vec := range doc.Vectors {
+			out, err := jcs.CanonicalizeJSON([]byte(vec.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
+			if vec.Accepted {
+				if err != nil {
+					t.Errorf("%s vector[%d] %s: expected acceptance %q, got err=%v", vecPath, i, vec.Input, vec.Canonical, err)
+				} else if string(out) != vec.Canonical {
+					t.Errorf("%s vector[%d] %s: got %q, want %q", vecPath, i, vec.Input, string(out), vec.Canonical)
+				}
+			} else if err == nil {
+				t.Errorf("%s vector[%d] %s: expected refusal, got %q", vecPath, i, vec.Input, string(out))
 			}
-		} else if err == nil {
-			t.Errorf("vector[%d] %s: expected refusal, got %q", i, vec.Input, string(out))
 		}
 	}
 }
