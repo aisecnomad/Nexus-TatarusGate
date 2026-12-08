@@ -1754,6 +1754,7 @@ impl TokenService {
             cnf: req.agent_cnf,
             act,
             approval: None,
+            session_started_at: req.session_started_at.map(UnixMillis::as_secs),
         };
 
         let key = self.active_working_key(roots, now)?;
@@ -2417,6 +2418,7 @@ impl TokenService {
             cnf: prev.cnf,
             act: prev.act,
             approval: prev.approval,
+            session_started_at: prev.session_started_at,
         };
 
         let working_key = self.active_working_key(roots, now)?;

@@ -114,6 +114,26 @@ impl PinnedOrigin {
     pub fn canonical_string(&self) -> String {
         format!("https://{}:{}", self.host, self.port)
     }
+
+    /// RFC 9110 §7.2 `Host` authority value, omitting the default HTTPS port `:443` (`AG-AUD-031`).
+    #[must_use]
+    pub fn host_header(&self) -> String {
+        if self.port == 443 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// RFC 9421 §2.2.2 / RFC 9110 `@target-uri` origin prefix, omitting default HTTPS port `:443` (`AG-AUD-031`).
+    #[must_use]
+    pub fn target_uri_origin(&self) -> String {
+        if self.port == 443 {
+            format!("https://{}", self.host)
+        } else {
+            format!("https://{}:{}", self.host, self.port)
+        }
+    }
 }
 
 impl fmt::Display for PinnedOrigin {

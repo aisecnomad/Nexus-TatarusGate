@@ -226,40 +226,52 @@ pub const MIN_SECRET_LEN: usize = 8;
 /// Scrubs verbatim, JSON-escaped, URL-percent-encoded (upper/lower), HTML-entity,
 /// and Base64 (standard & URL-safe, padded & unpadded) representations of `secret`,
 /// plus a decoded-text fallback catching mixed `\u00XX` / `%XX` / HTML obfuscation.
+///
+/// Matches are collected strictly against the original `text` and merged before a
+/// single output pass so inserted `replacement` placeholders are never re-scanned
+/// (preventing placeholder corruption or exponential expansion when `secret` is a
+/// substring of `replacement`).
 pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str) -> String {
-    if secret.is_empty() {
+    if secret.is_empty() || text.is_empty() {
         return text.to_owned();
     }
-    let mut out = text.to_owned();
-    let mut candidates: Vec<String> = Vec::with_capacity(11);
-    candidates.push(secret.to_owned());
-    candidates.push(json_escape_inner(secret));
-    candidates.push(percent_encode_non_unreserved(secret, true));
-    candidates.push(percent_encode_non_unreserved(secret, false));
-    candidates.push(percent_encode_all(secret, true));
-    candidates.push(percent_encode_all(secret, false));
-    candidates.push(html_escape(secret));
-    let b64_std = base64_encode(secret.as_bytes(), false, true);
-    let b64_std_nopad = base64_encode(secret.as_bytes(), false, false);
-    let b64_url = base64_encode(secret.as_bytes(), true, true);
-    let b64_url_nopad = base64_encode(secret.as_bytes(), true, false);
-    candidates.push(b64_std);
-    candidates.push(b64_std_nopad);
-    candidates.push(b64_url);
-    candidates.push(b64_url_nopad);
 
+    let raw_candidates = [
+        secret.to_owned(),
+        json_escape_inner(secret),
+        percent_encode_non_unreserved(secret, true),
+        percent_encode_non_unreserved(secret, false),
+        percent_encode_all(secret, true),
+        percent_encode_all(secret, false),
+        html_escape(secret),
+        base64_encode(secret.as_bytes(), false, true),
+        base64_encode(secret.as_bytes(), false, false),
+        base64_encode(secret.as_bytes(), true, true),
+        base64_encode(secret.as_bytes(), true, false),
+    ];
+    let mut candidates: Vec<String> = Vec::with_capacity(raw_candidates.len());
+    for candidate in raw_candidates {
+        if !candidate.is_empty() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for needle in &candidates {
-        if !needle.is_empty() && out.contains(needle.as_str()) {
-            out = out.replace(needle.as_str(), replacement);
+        for (start, matched) in text.match_indices(needle.as_str()) {
+            let end = start.saturating_add(matched.len());
+            if start < end {
+                ranges.push((start, end));
+            }
         }
     }
 
     // Fallback: decode mixed partial escapes (`\u00XX`, `\/`, `%XX`, HTML entities)
-    // with exact source byte spans so every encoded occurrence is redacted in place
-    // without clobbering surrounding context; fail closed if any nested escape remains.
-    let (decoded, spans) = decode_common_escapes_with_spans(&out);
+    // against the original `text` with exact source byte spans so encoded occurrences
+    // are redacted in place without re-scanning any inserted placeholder.
+    let (decoded, spans) = decode_common_escapes_with_spans(text);
     if decoded.contains(secret) {
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut found_decoded_span = false;
         let mut cursor = 0_usize;
         while let Some(rel) = decoded.get(cursor..).and_then(|s| s.find(secret)) {
             let m_start = cursor.saturating_add(rel);
@@ -267,35 +279,77 @@ pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str)
             if let (Some(&(src_start, _)), Some(&(_, src_end))) =
                 (spans.get(m_start), spans.get(m_end.saturating_sub(1)))
                 && src_start < src_end
+                && text.is_char_boundary(src_start)
+                && text.is_char_boundary(src_end)
             {
                 ranges.push((src_start, src_end));
+                found_decoded_span = true;
             }
             cursor = m_end;
         }
-        if ranges.is_empty() {
-            return replacement.to_owned();
-        }
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut pos = 0_usize;
-        for (start, end) in ranges {
-            if start >= pos
-                && let Some(prefix) = out.get(pos..start)
-            {
-                rebuilt.push_str(prefix);
-                rebuilt.push_str(replacement);
-                pos = end;
-            }
-        }
-        if let Some(tail) = out.get(pos..) {
-            rebuilt.push_str(tail);
-        }
-        out = rebuilt;
-        let (recheck, _) = decode_common_escapes_with_spans(&out);
-        if recheck.contains(secret) {
+        if !found_decoded_span {
             return replacement.to_owned();
         }
     }
-    out
+
+    if ranges.is_empty() {
+        // Also fail closed on double-encoded escapes in the untouched text.
+        let (decoded_twice, _) = decode_common_escapes_with_spans(&decoded);
+        if decoded_twice.contains(secret) {
+            return replacement.to_owned();
+        }
+        return text.to_owned();
+    }
+
+    // Sort and merge strictly overlapping spans so overlapping candidate encodings
+    // (e.g., padded and unpadded base64) collapse to one replacement while adjacent
+    // distinct occurrences remain distinct.
+    ranges.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some((_, prev_end)) = merged.last_mut()
+            && start < *prev_end
+        {
+            *prev_end = (*prev_end).max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+
+    let mut rebuilt = String::with_capacity(text.len());
+    let mut pos = 0_usize;
+    for (start, end) in merged {
+        if let Some(prefix) = text.get(pos..start) {
+            if untouched_slice_reveals_secret(prefix, secret) {
+                return replacement.to_owned();
+            }
+            rebuilt.push_str(prefix);
+            rebuilt.push_str(replacement);
+            pos = end;
+        }
+    }
+    if let Some(tail) = text.get(pos..) {
+        if untouched_slice_reveals_secret(tail, secret) {
+            return replacement.to_owned();
+        }
+        rebuilt.push_str(tail);
+    }
+    rebuilt
+}
+
+fn untouched_slice_reveals_secret(slice: &str, secret: &str) -> bool {
+    if slice.is_empty() {
+        return false;
+    }
+    if slice.contains(secret) {
+        return true;
+    }
+    let (once, _) = decode_common_escapes_with_spans(slice);
+    if once.contains(secret) {
+        return true;
+    }
+    let (twice, _) = decode_common_escapes_with_spans(&once);
+    twice.contains(secret)
 }
 
 fn json_escape_inner(s: &str) -> String {
@@ -471,7 +525,7 @@ fn decode_common_escapes_with_spans(text: &str) -> (String, Vec<(usize, usize)>)
             && let Some(hex_slice) = bytes.get(i.saturating_add(1)..i.saturating_add(3))
             && let Ok(hex_str) = std::str::from_utf8(hex_slice)
             && let Ok(val) = u8::from_str_radix(hex_str, 16)
-            && val.is_ascii_graphic()
+            && (val.is_ascii_graphic() || val == b' ')
         {
             let end = i.saturating_add(3);
             out.push(char::from(val));
@@ -582,6 +636,49 @@ mod tests {
         assert_eq!(
             cred.scrub_agent_visible_text("upstream echoed canary_tok_987654321 in error"),
             "upstream echoed [REDACTED_BROKERED_CREDENTIAL] in error"
+        );
+    }
+
+    #[test]
+    fn scrub_secret_variants_never_rescans_inserted_replacement_placeholder() {
+        // Secrets that are substrings of the replacement marker (length >= MIN_SECRET_LEN)
+        // must be redacted once in place without re-scanning the inserted marker,
+        // without exponential growth, and without clobbering surrounding text.
+        for secret in ["REDACTED", "CREDENTIAL", "BROKERED_CREDENTIAL"] {
+            let out = scrub_secret_variants(
+                &format!("before {secret} middle {secret} after"),
+                secret,
+                "[REDACTED_BROKERED_CREDENTIAL]",
+            );
+            assert_eq!(
+                out,
+                "before [REDACTED_BROKERED_CREDENTIAL] middle [REDACTED_BROKERED_CREDENTIAL] after",
+                "secret {secret:?} must not trigger placeholder re-scan"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_secret_variants_handles_padded_base64_percent_space_and_double_escapes() {
+        // Overlapping padded & unpadded base64 must merge to one marker with no stray `=` padding.
+        let secret = "a/b&c 1234"; // 10 bytes -> padded base64 ends with "=="
+        let padded = base64_encode(secret.as_bytes(), false, true);
+        assert!(padded.ends_with("=="));
+        assert_eq!(
+            scrub_secret_variants(&format!("b64={padded}!"), secret, "[REDACTED]"),
+            "b64=[REDACTED]!"
+        );
+
+        // Mixed escape including %20 space must decode and redact in place.
+        assert_eq!(
+            scrub_secret_variants("mixed=a%2Fb&amp;c%20\\u0031234 ok", secret, "[REDACTED]"),
+            "mixed=[REDACTED] ok"
+        );
+
+        // Double-encoded escape fails closed cleanly.
+        assert_eq!(
+            scrub_secret_variants("dbl=a%252Fb%2526c%25201234", secret, "[REDACTED]"),
+            "[REDACTED]"
         );
     }
 }

@@ -51,6 +51,12 @@ def main():
         receipts = cmd.add_parser(name)
         if name == "policy-shadow":
             receipts.add_argument("candidate", type=Path, help="two-reviewer signed candidate route envelope")
+        else:
+            receipts.add_argument(
+                "--allow-unanchored",
+                action="store_true",
+                help="skip external head.anchor.json verification (explicit opt-in; fails closed by default)",
+            )
         receipts.add_argument("--public-key", type=Path, help="trusted Ed25519 audit public key")
         receipts.add_argument("--head", required=name == "policy-shadow",
                               help="require this independently retained terminal digest")
@@ -88,20 +94,18 @@ def main():
         return int(status != 200)
     elif args.command == "revoke":
         key = serialization.load_pem_private_key((node / "audit.key").read_bytes(), None)
+        anchor = node / evidence.ANCHOR_FILENAME
         with evidence.transaction(node / "evidence.db", write=True) as conn:
             conn.execute("INSERT OR IGNORE INTO revoked VALUES (?)", (args.txn,))
             receipt = evidence.append(conn, key, {"reason": "local_revocation", "txn": args.txn})
-        anchor = node / evidence.ANCHOR_FILENAME
-        if anchor.exists():
-            evidence.sync_anchor(node / "evidence.db", key, anchor_path=anchor)
+        evidence.sync_anchor(node / "evidence.db", key, anchor_path=anchor)
         print(receipt)
     elif args.command in ("export", "verify", "policy-shadow"):
         try:
             key = serialization.load_pem_public_key((args.public_key or root / "audit.pub").read_bytes())
             if not isinstance(key, Ed25519PublicKey):
                 raise ValueError("expected an Ed25519 audit key")
-            anchor = node / evidence.ANCHOR_FILENAME
-            anchor_arg = anchor if anchor.exists() else None
+            anchor_arg = None if getattr(args, "allow_unanchored", False) else (node / evidence.ANCHOR_FILENAME)
             if args.command == "export":
                 evidence.export_verified(
                     node / "evidence.db",

@@ -551,10 +551,17 @@ class Gateway(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Node(node_dir)
 
-            # 4. Deleting the external anchor file fails closed at startup.
+            # 4. Deleting the external anchor file fails closed at startup and on CLI verify/export.
             (node_dir / evidence.ANCHOR_FILENAME).unlink()
             with self.assertRaises(FileNotFoundError):
                 Node(node_dir)
+            for cli_cmd in ("verify", "export"):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "tatarusgate", "--state", str(root), cli_cmd],
+                    cwd=Path(__file__).resolve().parents[1],
+                    capture_output=True,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"CLI {cli_cmd} must fail closed without anchor")
 
     def test_cedar_floor_runs_before_insufficient_scope_mapping(self):
         """M-33-2: Missing catalog scope must still traverse Cedar FLOOR evaluation rather than short-circuiting."""
