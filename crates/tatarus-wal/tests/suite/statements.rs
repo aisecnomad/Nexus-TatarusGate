@@ -664,6 +664,7 @@ fn every_record_error_maps_to_a_reason_without_text_from_the_record() {
         RecordError::NodeMismatch,
         RecordError::OutsideKeyWindow,
         RecordError::EvaluationCustody,
+        RecordError::WriterNotGranted,
     ];
     for error in errors {
         // The reason is one of the fixed list, and the message is fixed text.

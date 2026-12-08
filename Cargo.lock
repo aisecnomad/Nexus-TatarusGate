@@ -2571,9 +2571,11 @@ name = "tatarus-revocation-global"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rustix",
  "serde",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-revocation",
  "thiserror",
 ]
 
