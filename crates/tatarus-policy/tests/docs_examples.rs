@@ -469,6 +469,26 @@ fn financial_calls_are_held_and_so_is_a_tool_with_no_class() {
             classes(&[ActionClass::ExternalSink, ActionClass::FinancialTransaction]);
         assert_eq!(decide(&store, &two_classes), hold(&rule), "{team}");
 
+        // The page says who approves: the finance leads on duty, never the
+        // user the tree acts for.
+        match evaluate(&store, &pay) {
+            Decision::RequireApproval(holds) => {
+                let hold = holds.first();
+                assert!(
+                    matches!(hold.approvers(), Approvers::Group { group, rota }
+                        if group.as_str() == "finance-leads" && rota.as_str() == "finance-oncall"),
+                    "{team}: {:?}",
+                    hold.approvers()
+                );
+            }
+            other @ (Decision::Allow(_) | Decision::Deny(_)) => panic!("{team}: {other:?}"),
+        }
+
+        // Another high-impact class is not this rule's business.
+        let mut sink = pay.clone();
+        sink.resource.classes = classes(&[ActionClass::ExternalSink]);
+        assert_eq!(decide(&store, &sink), Got::Allow, "{team}");
+
         let note = call(
             team,
             "erp",
@@ -618,6 +638,13 @@ fn zone_3_content_to_an_external_sink_is_held() {
             // One approver, not financial and not destructive: compare mode.
             assert_eq!(holds.first().approver_count(), ApproverCount::One);
             assert_eq!(holds.first().code_mode(), CodeMode::Compare);
+            // The support leads on duty, never the user the tree acts for.
+            assert!(
+                matches!(holds.first().approvers(), Approvers::Group { group, rota }
+                    if group.as_str() == "support-leads" && rota.as_str() == "support-oncall"),
+                "{:?}",
+                holds.first().approvers()
+            );
         }
         other @ (Decision::Allow(_) | Decision::Deny(_)) => panic!("{other:?}"),
     }
@@ -754,6 +781,25 @@ fn the_patterns_the_guide_rules_out_are_refused() {
                   context.input.amount_usd.greaterThan(decimal("1.0000")) };"#,
     );
     assert_eq!(and_guard, [FindingKind::FailsOpenOnMissingValue]);
+
+    // The same guard joined to something else by `||`, and an `if` whose
+    // `else` is a condition. Neither matches a call that leaves out the
+    // amount unless `context.boundary` is true, so in a mode that is not a
+    // boundary the largest refund is let through. The guide's sentence once
+    // said the loader refused only the form above, and both of these loaded.
+    for shape in [
+        r#"(context.input has amount_usd &&
+            context.input.amount_usd.greaterThan(decimal("500.0000"))) ||
+           context.boundary"#,
+        r#"if context.input has amount_usd
+           then context.input.amount_usd.greaterThan(decimal("500.0000"))
+           else context.boundary"#,
+    ] {
+        let found = findings(&format!(
+            r#"@id("x") forbid (principal, action, resource) when {{ {shape} }};"#
+        ));
+        assert_eq!(found, [FindingKind::FailsOpenOnMissingValue], "{shape}");
+    }
 
     // `!(has x) || <condition on x>`.
     let or_guard = findings(

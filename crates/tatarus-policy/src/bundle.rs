@@ -298,35 +298,47 @@ pub enum FindingKind {
         "permit is unscoped: principal, action and resource are unconstrained and no condition restricts it"
     )]
     UnscopedPermit,
-    /// A forbid or approval rule is guaranteed not to match when some of the
-    /// attributes it tests with `has` are missing, so a request that leaves
-    /// them out is not stopped by it. Strict validation accepts
-    /// `has x && read x` because the read is guarded; this check refuses it.
-    /// Write the read as `if x has a then <condition on x.a> else true`, as
-    /// the architecture specification prescribes.
+    /// A forbid or approval rule can fail to match a request that leaves out
+    /// an attribute it tests with `has`, although the same request with the
+    /// attribute matches, so a caller can slip past it by leaving the
+    /// attribute out. Strict validation accepts `has x && read x` because the
+    /// read is guarded; this check refuses it. Write the read as
+    /// `if x has a then <condition on x.a> else true`, as the architecture
+    /// specification prescribes. Two checks decide, and either one refuses the
+    /// rule.
     ///
-    /// What is decided: for every way in which the attributes that the rule
-    /// tests with `has` can be present or missing, except the one in which
-    /// none is missing, the rule is refused if some `when` condition is
-    /// certainly false or some `unless` condition certainly true. All the
+    /// **The rule is certainly inert.** For every way in which the attributes
+    /// that the rule tests with `has` can be present or missing, except the one
+    /// in which none is missing, the rule is refused if some `when` condition
+    /// is certainly false or some `unless` condition certainly true. All the
     /// ways are covered, not only the one in which everything is missing:
     /// `(has a && a > 5) || !(has b)` matches when both are missing and does
     /// not match a request that leaves out `a` and keeps `b`. The evaluation
     /// understands `!`, `&&`, `||`, `if`, `has`, `==` and `!=` and
     /// comparisons of literals. Whatever else it meets is "unknown", and
-    /// unknown never refuses. It refuses no rule that matches a request that
-    /// leaves out any of the tested attributes, whatever else the request
-    /// holds, and it refuses a rule that fails open only when the rule's own
-    /// structure shows that, so:
+    /// unknown never refuses.
     ///
-    /// - A rule that fails open only through a comparison the evaluation
-    ///   cannot see through is not refused. Example: a rule that is
-    ///   `when { x }` for a Boolean `x` that the request builder happens never
-    ///   to set to true.
-    /// - A rule that fails open only when some other fact has some value is
-    ///   not refused, because the other facts are unknown. Example:
-    ///   `(has a && a > 5) || context.boundary` does not stop a request that
-    ///   leaves out `a` unless `boundary` is true. Pinned by a unit test.
+    /// **The rule is not written in a form that rules the gap out.** A `has`
+    /// test is accepted only as the condition of an `if` whose `else` is the
+    /// literal `true` (`false` in an `unless` clause), however that `if` is
+    /// combined with other conditions by `&&`, `||` and `!`. Leaving an
+    /// attribute out of a request can then never turn a `when` clause from true
+    /// to false or an `unless` clause from false to true, whatever else the
+    /// request holds. This is a check on shape, so it also refuses rules that
+    /// are not certainly inert: `(has a && a > 5) || context.boundary` and
+    /// `if has a then a > 5 else context.boundary` do not stop a request that
+    /// leaves out `a` unless `boundary` is true. An earlier version of this
+    /// check let both load, and its unit test recorded that as a limit.
+    ///
+    /// What the checks leave, and what they cost:
+    ///
+    /// - A rule that fails open only through a comparison the first check
+    ///   cannot see through, and holds no `has` test, is not refused. Example:
+    ///   a rule that is `when { x }` for a Boolean `x` that the request builder
+    ///   happens never to set to true.
+    /// - Some correct rules are refused, because showing that they are correct
+    ///   takes a solver. Example: `(has a && a > 5) || !(has a)`, which means
+    ///   what `if has a then a > 5 else true` means. Write the `if` form.
     /// - A rule that is inert when a *required* attribute (one without `?` in
     ///   the schema) is tested with `has` is refused too, although that
     ///   attribute can never be missing. The schema is not consulted.
@@ -344,7 +356,7 @@ pub enum FindingKind {
     ///   x > 100 }`, grants a call that leaves `x` out. Write the limit as
     ///   `when { if has x then x <= 100 else false }`. Pinned by a unit test.
     #[error(
-        "restricting rule does not match when an attribute it tests with `has` is missing; write `if x has a then ... else true`"
+        "restricting rule can fail to match when an attribute it tests with `has` is missing; write `if x has a then ... else true`"
     )]
     FailsOpenOnMissingValue,
     /// A `has` test names an attribute that the schema does not declare, so the
@@ -1251,7 +1263,7 @@ fn inspect_structure(
     // passes validation and still fails open. This is the check that the
     // validator cannot make.
     if policy.effect() == CedarEffect::Forbid {
-        match conditions.inert_when_tested_attributes_are_missing() {
+        match conditions.fails_open_on_a_missing_value() {
             Ok(true) => kinds.push(FindingKind::FailsOpenOnMissingValue),
             Ok(false) => {}
             Err(fault) => kinds.push(not_analysable(fault)),
@@ -2220,7 +2232,7 @@ mod tests {
         for condition in [
             r#"when { if context.input has note then context.input.note == "x" else true }"#,
             r#"unless { context.input has note && context.input.note == "x" }"#,
-            r#"when { (context.input has note && context.input.note == "x") || !(context.input has note) }"#,
+            r#"when { (if context.input has note then context.input.note == "x" else true) || context.boundary }"#,
             "when { context.boundary }",
         ] {
             let text = format!(r#"@id("f") {FORBID_HEAD} {condition};"#);
@@ -2263,7 +2275,6 @@ mod tests {
             r#"when { (if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("500.0000")) else true) && (if context.input has note then context.input.note == "x" else true) }"#,
             r#"when { if context.input has amount_usd then (if context.input has note then context.input.note == "x" else true) else true }"#,
             r#"when { !(context.input has amount_usd) || !(context.input has note) }"#,
-            r#"when { if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("500.0000")) else (if context.input has note then context.input.note == "x" else true) }"#,
         ] {
             let text = format!(r#"@id("f") {FORBID_HEAD} {condition};"#);
             assert_eq!(
@@ -2272,6 +2283,41 @@ mod tests {
                 "{condition}"
             );
             assert!(load_team(&text).is_ok(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_forbid_that_can_match_less_when_an_argument_is_left_out_is_refused() {
+        // None of these is certainly inert, so the first check lets them pass:
+        // each matches some request that carries the argument and does not
+        // match the same request without it, whenever `context.boundary` (or
+        // the second `has`) is false. The second check refuses them by shape.
+        // The first two are the shapes in the post-merge review of PR 59.
+        for condition in [
+            r#"when { (context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000"))) || context.boundary }"#,
+            r#"when { if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("500.0000")) else context.boundary }"#,
+            // The `else` is a condition and not the literal `true`: with
+            // `amount_usd` gone, the answer is the answer of the test of `note`.
+            r#"when { if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("500.0000")) else (if context.input has note then context.input.note == "x" else true) }"#,
+            // A guarded `if` is there, and beside it another condition that
+            // loses its truth when `note` is left out.
+            r#"when { (if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("500.0000")) else true) && ((context.input has note && context.input.note == "x") || context.boundary) }"#,
+            // `unless` mirrors `when`: the clause has to stay false, so the
+            // `else` has to be `false`, and a condition there is not enough.
+            r#"unless { if context.input has amount_usd then context.input.amount_usd.lessThanOrEqual(decimal("500.0000")) else context.boundary }"#,
+            // An `unless` clause that becomes true when `note` is left out.
+            r#"unless { !(context.input has note) && context.boundary }"#,
+            // A correct rule, which this check does not show to be correct.
+            r#"when { (context.input has note && context.input.note == "x") || !(context.input has note) }"#,
+        ] {
+            let text = format!(r#"@id("f") {FORBID_HEAD} {condition};"#);
+            let findings = lint_team(&text);
+            assert_eq!(
+                errors(&findings),
+                [&FindingKind::FailsOpenOnMissingValue],
+                "{condition}: {findings:?}"
+            );
+            assert!(load_team(&text).is_err(), "{condition}");
         }
     }
 
@@ -2495,16 +2541,24 @@ mod tests {
             );
             assert!(load_team(&text).is_err(), "{refused}");
         }
-        // A disjunction whose read stays behind a positive `has` is safe, and
-        // the validator accepts it.
-        for accepted in [
+        // A disjunction whose read stays behind a positive `has` is correct,
+        // and the validator accepts it. The loader refuses it for its shape:
+        // it means what `if has x then <condition> else true` means, and the
+        // loader accepts only that form. The finding is the one for a rule
+        // that can fail to match, and it carries the form to write.
+        for refused in [
             r#"(context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000"))) || !(context.input has amount_usd)"#,
             r#"!(context.input has amount_usd) || (context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000")))"#,
         ] {
             let text = format!(
-                r#"@id("or-guard") forbid (principal, action == Tatarus::Action::"tools/call", resource) when {{ {accepted} }};"#
+                r#"@id("or-guard") forbid (principal, action == Tatarus::Action::"tools/call", resource) when {{ {refused} }};"#
             );
-            assert!(load_team(&text).is_ok(), "{accepted}");
+            assert_eq!(
+                errors(&lint_team(&text)),
+                [&FindingKind::FailsOpenOnMissingValue],
+                "{refused}"
+            );
+            assert!(load_team(&text).is_err(), "{refused}");
         }
 
         // The guarded form the specification prescribes loads.
