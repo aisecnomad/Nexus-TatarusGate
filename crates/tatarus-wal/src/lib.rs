@@ -18,15 +18,20 @@
 //!   record that carries one, what it takes to trust a record, and the
 //!   replica's store with its indexes.
 //! - [`server`], [`wire`] and [`client`]: the replica's three endpoints on
-//!   mutual TLS and the quorum client that writes to them.
+//!   mutual TLS and the quorum client that writes to them. [`access`] is
+//!   the grant of each kind of statement to the workload that may write it,
+//!   which the replica applies to a caller and a reader to a signer.
 //! - [`reconcile()`]: the pure function that finds an intent with no outcome,
 //!   a token with no request, and the other things the records say about
 //!   each other.
 //!
 //! Every verified value has its own type with private fields:
 //! [`VerifiedRecord`] can be made only by checking a signature under a
-//! certified key, and [`reconcile::Attested`] only from a [`VerifiedRecord`].
+//! certified key, [`reconcile::Attested`] only from a [`VerifiedRecord`]
+//! whose signer [`WalAccess`] grants that kind of statement, and [`Durable`]
+//! only by [`WalClient::append`] counting a quorum.
 
+pub mod access;
 pub mod client;
 mod crc32;
 pub mod framed;
@@ -37,13 +42,14 @@ pub mod statement;
 pub mod store;
 pub mod wire;
 
+pub use access::WalAccess;
 pub use client::{
     Durable, MtlsTransport, QuorumSet, ReplicaAck, ReplicaSpec, Replication, ReplicationError,
     ReplicationMode, Transport, TransportError, WalClient, WalError,
 };
 pub use framed::{FramedLog, FramedLogOptions, LogError};
 pub use reconcile::{Finding, FindingKind, ReceiptSummary, UnverifiedRecord, reconcile};
-pub use record::{NodeSigner, RecordError, SignerError, VerifiedRecord, WalRecord};
-pub use server::{ReplicaConfig, WalAccess, serve};
+pub use record::{NodeSigner, RecordError, SignerError, VerifiedRecord, WalRecord, Writer};
+pub use server::{ReplicaConfig, serve};
 pub use statement::{Statement, StatementKind};
 pub use store::{StoreError, StoredRecord, WalStore};
