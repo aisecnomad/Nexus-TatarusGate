@@ -7,7 +7,7 @@
 //! [`AdvisorVerdict::RestrictHold`].
 
 use tatarus_core::RuleId;
-use tatarus_policy::DecisionInput;
+use tatarus_policy::{ApproverCount, Approvers, DecisionInput};
 
 /// Restrict-only verdict from an external OPA / Rego advisor (`RMP-048`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +23,24 @@ pub enum AdvisorVerdict {
     RestrictHold {
         /// Rule identifier requiring human approval.
         rule_id: RuleId,
+        /// Who may approve (`self` or a `group` + `rota`, `POL-036`).
+        approvers: Approvers,
+        /// Number of distinct approvers required (`1` or `2`).
+        approver_count: ApproverCount,
     },
+}
+
+/// Approval an external advisor required for one call: the rule and what it asks of
+/// the approver, exposed on [`crate::EngineDecision::Hold`] so the approval surface can
+/// route a group hold to its rota instead of a self-approval pause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvisorHold {
+    /// Advisor rule identifier an approval must name.
+    pub rule_id: RuleId,
+    /// Who may approve.
+    pub approvers: Approvers,
+    /// Number of distinct approvers required.
+    pub approver_count: ApproverCount,
 }
 
 /// Failure modes of an external policy advisor call (fail closed to `503`).

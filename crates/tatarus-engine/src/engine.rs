@@ -10,7 +10,7 @@ use std::time::Instant;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use tatarus_core::{
     ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, OperationId, Outcome, Reason,
-    Refusal, RuleId, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
+    Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
     UnixMillis,
 };
 use tatarus_crypto::HmacKey;
@@ -22,7 +22,7 @@ use tatarus_policy::{
 };
 use tatarus_schema::{CompiledSchema, project};
 
-use crate::advisor::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
+use crate::advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, PolicyAdvisorPort};
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
 
 /// Derives a validated Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from
@@ -110,12 +110,15 @@ fn validate_arg_zones(arg_zones: &JsonValue, projected_input: &JsonValue) -> boo
     true
 }
 
-fn hold_refusal_reason(cedar_holds: Option<&Holds>) -> Reason {
-    if cedar_holds.is_some_and(|holds| {
+fn hold_refusal_reason(cedar_holds: Option<&Holds>, advisor_hold: Option<&AdvisorHold>) -> Reason {
+    let cedar_group = cedar_holds.is_some_and(|holds| {
         holds
             .iter()
             .any(|h| matches!(h.approvers(), Approvers::Group { .. }))
-    }) {
+    });
+    let advisor_group =
+        advisor_hold.is_some_and(|h| matches!(h.approvers, Approvers::Group { .. }));
+    if cedar_group || advisor_group {
         Reason::ApprovalPendingGroup
     } else {
         Reason::ApprovalRequired
@@ -243,8 +246,8 @@ pub enum EngineDecision {
         refusal: Refusal,
         /// Cedar holds (if held by Cedar).
         cedar_holds: Option<Holds>,
-        /// Advisor hold rule ID when narrowed by the external advisor.
-        advisor_rule: Option<RuleId>,
+        /// Advisor hold (rule and approver specification) when narrowed by the external advisor.
+        advisor_hold: Option<Box<AdvisorHold>>,
         /// Optional ticket ID for PEP `Pending` replies.
         ticket: Option<TicketId>,
     },
@@ -476,7 +479,7 @@ impl DecisionEngine {
         // Runs on BOTH Cedar `Allow` and Cedar `RequireApproval` so the advisor can escalate a
         // Cedar hold to `RestrictDeny` or union an additional advisor hold, while NEVER lifting
         // a Cedar hold.
-        let mut advisor_rule: Option<RuleId> = None;
+        let mut advisor_hold: Option<Box<AdvisorHold>> = None;
         if req.consult_advisor {
             match advisor.consult(&decision_input) {
                 Ok(AdvisorVerdict::NoObjection) => {}
@@ -498,8 +501,20 @@ impl DecisionEngine {
                         },
                     };
                 }
-                Ok(AdvisorVerdict::RestrictHold { rule_id }) => {
-                    advisor_rule = Some(rule_id);
+                Ok(AdvisorVerdict::RestrictHold {
+                    rule_id,
+                    approvers,
+                    approver_count,
+                }) => {
+                    // `POL-049`: a verified approval already recorded for the advisor's
+                    // rule satisfies that hold; holding again would never terminate.
+                    if !req.approved_rules.contains(&rule_id) {
+                        advisor_hold = Some(Box::new(AdvisorHold {
+                            rule_id,
+                            approvers,
+                            approver_count,
+                        }));
+                    }
                 }
                 Err(AdvisorFailure::Malformed) => {
                     // `POL-035` / `PRIN-085`: an unusable/malformed advisor reply is a deny
@@ -540,16 +555,16 @@ impl DecisionEngine {
             }
         }
 
-        if cedar_holds.is_some() || advisor_rule.is_some() {
+        if cedar_holds.is_some() || advisor_hold.is_some() {
             // `Grok-3` / `NTG-SWARM-012`: Map group-approval holds to `Reason::ApprovalPendingGroup`
             // so `tatarus-mcp` / downstream surfaces emit `Pause::ByGroup` instead of self-approval.
-            let reason = hold_refusal_reason(cedar_holds.as_ref());
+            let reason = hold_refusal_reason(cedar_holds.as_ref(), advisor_hold.as_deref());
             let refusal = Refusal::new(reason, Stage::Authorize).with_trace(req.trace_id.clone());
             return EvaluationOutput {
                 decision: EngineDecision::Hold {
                     refusal,
                     cedar_holds,
-                    advisor_rule,
+                    advisor_hold,
                     ticket: req.hold_ticket_id.clone(),
                 },
                 record: EngineDecisionRecord {
