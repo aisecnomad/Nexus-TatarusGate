@@ -21,10 +21,10 @@ use tatarus_core::{
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_trust::verify_node_chain;
-use tatarus_wal::WalRecord;
 use tatarus_wal::statement::{
     BundleVersions, DispatchIntent, DispatchOutcome, MintKind, MintRecord, Scopes, Statement,
 };
+use tatarus_wal::{StatementKind, WalAccess, WalRecord};
 
 fn make_intent(node: &tatarus_core::SpiffeId, op: &OperationId, at: UnixMillis) -> DispatchIntent {
     let mut versions = BTreeMap::new();
@@ -49,6 +49,28 @@ fn make_intent(node: &tatarus_core::SpiffeId, op: &OperationId, at: UnixMillis) 
         high_impact: true,
         approval_h: None,
     }
+}
+
+/// The grants the WAL replicas of a deployment are configured with, and the ledger applies
+/// again: an enforcement point writes intents and outcomes, and the Token Service writes mint
+/// records and approval uses.
+fn wal_writers(
+    gateways: &[&tatarus_core::SpiffeId],
+    token_service: &tatarus_core::SpiffeId,
+) -> WalAccess {
+    let access = WalAccess::new().allow_writer(
+        token_service.clone(),
+        [StatementKind::MintRecord, StatementKind::ApprovalUse],
+    );
+    gateways.iter().fold(access, |access, gateway| {
+        access.allow_writer(
+            (*gateway).clone(),
+            [
+                StatementKind::DispatchIntent,
+                StatementKind::DispatchOutcome,
+            ],
+        )
+    })
 }
 
 fn make_mint(
@@ -83,6 +105,7 @@ fn three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_
     let world = AuditTestWorld::new();
     let (gw_node, gw_key, gw_enrolled) = world.enrol_node("gateway-reconcile", T0);
     let (ts_node, ts_key, ts_enrolled) = world.enrol_node("token-service", T0);
+    let writers = wal_writers(&[&gw_node], &ts_node);
 
     let gw_chain = Arc::new(gw_enrolled.chain);
     let ts_chain = Arc::new(ts_enrolled.chain);
@@ -148,6 +171,7 @@ fn three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_
     let clean_report = reconcile_ledger_and_wal(
         &ledger,
         &[intent1.clone(), mint1.clone(), outcome1.clone()],
+        &writers,
         |r| verify_fn(r, check_time),
         check_time,
     );
@@ -226,6 +250,7 @@ fn three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_
             crashed_mint,
             forged_intent,
         ],
+        &writers,
         |r| verify_fn(r, check_time),
         check_time,
     );
@@ -263,6 +288,7 @@ fn reconciliation_catches_field_mismatches_denied_receipts_and_phantom_jtis() {
     let world = AuditTestWorld::new();
     let (gw_node, gw_key, gw_enrolled) = world.enrol_node("gateway-mismatch", T0);
     let (ts_node, ts_key, ts_enrolled) = world.enrol_node("token-svc-mismatch", T0);
+    let writers = wal_writers(&[&gw_node], &ts_node);
     let gw_chain = Arc::new(gw_enrolled.chain);
     let ts_chain = Arc::new(ts_enrolled.chain);
 
@@ -323,6 +349,7 @@ fn reconciliation_catches_field_mismatches_denied_receipts_and_phantom_jtis() {
     let deny_rep = reconcile_ledger_and_wal(
         &denied_ledger,
         &[intent1.clone(), mint1.clone(), outcome1.clone()],
+        &writers,
         |r| verify_fn(r, check_time),
         check_time,
     );
@@ -353,6 +380,7 @@ fn reconciliation_catches_field_mismatches_denied_receipts_and_phantom_jtis() {
     let mismatch_rep = reconcile_ledger_and_wal(
         &mismatch_ledger,
         &[intent1, mint1, outcome1],
+        &writers,
         |r| verify_fn(r, check_time),
         check_time,
     );
@@ -370,6 +398,7 @@ fn cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts(
     let (honest_node, honest_key, honest_enrolled) = world.enrol_node("gateway-honest", T0);
     let (rogue_node, rogue_key, rogue_enrolled) = world.enrol_node("gateway-rogue", T0);
     let (ts_node, ts_key, ts_enrolled) = world.enrol_node("token-svc-attrib", T0);
+    let writers = wal_writers(&[&honest_node, &rogue_node], &ts_node);
 
     let honest_chain = Arc::new(honest_enrolled.chain);
     let rogue_chain = Arc::new(rogue_enrolled.chain);
@@ -460,6 +489,7 @@ fn cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts(
     let report = reconcile_ledger_and_wal(
         &ledger,
         &[intent, mint, outcome, non_dispatch_mint],
+        &writers,
         |r| verify_fn(r, check_time),
         check_time,
     );
@@ -485,4 +515,133 @@ fn cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts(
         }),
         "rogue node cross-instance receipt must raise StructuralDiscrepancy"
     );
+}
+
+#[test]
+fn a_mint_and_an_approval_use_signed_by_an_enforcement_point_do_not_stand_in_for_the_token_services()
+ {
+    use tatarus_wal::statement::{ApprovalUse, Approver, Approvers};
+
+    let world = AuditTestWorld::new();
+    let (gw_node, gw_key, gw_enrolled) = world.enrol_node("gateway-forger", T0);
+    let (ts_node, _ts_key, _ts_enrolled) = world.enrol_node("token-svc-absent", T0);
+    let gw_chain = Arc::new(gw_enrolled.chain);
+    let writers = wal_writers(&[&gw_node], &ts_node);
+
+    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    ledger
+        .register_node_chain((*gw_chain).clone(), &world.roots, T0)
+        .unwrap();
+
+    // A high-impact call that committed. The Token Service wrote nothing for it: no token was
+    // minted through it, which is what reconciliation exists to notice.
+    let op = OperationId::from_random([0x91; 16]);
+    let jti = Jti::from_random([0xd1; 16]);
+    let approval_h = sha256(b"approved-request");
+    let sign = |statement: Statement| {
+        WalRecord::sign(&statement, &gw_key)
+            .unwrap()
+            .with_chain(Arc::clone(&gw_chain))
+    };
+    let intent = sign(Statement::Intent(DispatchIntent {
+        approval_h: Some(approval_h),
+        ..make_intent(&gw_node, &op, T0)
+    }));
+    let outcome = sign(Statement::Outcome(DispatchOutcome {
+        operation_id: op.clone(),
+        node: gw_node.clone(),
+        time: T0.plus(Duration::from_secs(1)),
+        outcome: Outcome::Committed,
+        backend_reference: None,
+        response_withheld: false,
+        resolved_by: None,
+    }));
+
+    let mut receipt_body = sample_receipt_body(
+        &gw_node,
+        1,
+        T0.plus(Duration::from_secs(2)),
+        Some(op.clone()),
+        Some(jti.clone()),
+    );
+    receipt_body.txn = Txn::from_random([0x22; 16]);
+    let (receipt, _) = SignedReceipt::sign(receipt_body, None, &gw_key).unwrap();
+    ledger
+        .append_receipt(&receipt, &world.roots, T0.plus(Duration::from_secs(2)))
+        .unwrap();
+
+    let verify_fn = |rec: &WalRecord, as_of: UnixMillis| {
+        let chain = rec.chain().ok_or(tatarus_wal::RecordError::UnknownKey)?;
+        let cert = verify_node_chain(chain, &world.roots, as_of)?;
+        rec.verify(&cert)
+    };
+    let check_time = T0.plus(Duration::from_secs(10 * 60));
+    let structural = |report: &tatarus_audit_ledger::LedgerReconciliationReport| {
+        report
+            .alerts
+            .iter()
+            .filter(|a| {
+                a.kind == AuditAlertKind::StructuralDiscrepancy
+                    && a.operation_id.as_ref() == Some(&op)
+            })
+            .map(|a| a.summary)
+            .collect::<Vec<_>>()
+    };
+
+    let honest = reconcile_ledger_and_wal(
+        &ledger,
+        &[intent.clone(), outcome.clone()],
+        &writers,
+        |r| verify_fn(r, check_time),
+        check_time,
+    );
+    let gaps = structural(&honest);
+    for missing in [
+        tatarus_wal::FindingKind::HighImpactWithoutMint,
+        tatarus_wal::FindingKind::ApprovedWithoutApprovalUse,
+    ] {
+        assert!(gaps.contains(&missing.summary()), "{missing:?}: {honest:?}");
+    }
+
+    // The enforcement point signs both missing records with its own enrolled audit key. Each
+    // signature is good. The mint names the enforcement point as its writer, and an approval
+    // use names no writer at all.
+    let forged_mint = sign(Statement::Mint(MintRecord {
+        approval_h: Some(approval_h),
+        ..make_mint(&gw_node, Some(op.clone()), jti, T0)
+    }));
+    let forged_use = sign(Statement::ApprovalUse(ApprovalUse {
+        ticket_id: tatarus_core::TicketId::from_random([0xe1; 16]),
+        h: approval_h,
+        txn: Txn::from_random([0x22; 16]),
+        approvers: Approvers::new(vec![Approver {
+            person: tatarus_core::PersonId::parse("person:alice").unwrap(),
+            key_id: gw_key.public_key().key_id(),
+        }])
+        .unwrap(),
+        time: T0,
+        operation_id: op.clone(),
+    }));
+    for forged in [&forged_mint, &forged_use] {
+        assert!(verify_fn(forged, check_time).is_ok());
+    }
+
+    let report = reconcile_ledger_and_wal(
+        &ledger,
+        &[intent, outcome, forged_mint.clone(), forged_use.clone()],
+        &writers,
+        |r| verify_fn(r, check_time),
+        check_time,
+    );
+    // The gaps are still reported, and so is each forgery (`OBS-081`).
+    assert_eq!(structural(&report), gaps, "{report:?}");
+    for forged in [&forged_mint, &forged_use] {
+        assert!(
+            report.alerts.iter().any(|a| {
+                a.kind == AuditAlertKind::InvalidRecordSignature
+                    && a.wal_record_digests == vec![forged.digest()]
+            }),
+            "{report:?}"
+        );
+    }
 }

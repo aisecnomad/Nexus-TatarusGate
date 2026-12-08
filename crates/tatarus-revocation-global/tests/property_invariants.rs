@@ -49,7 +49,7 @@ proptest! {
         let now = UnixMillis(1_800_000_000_000);
         let max_expected = latencies.iter().copied().max().unwrap_or(0);
         for &ms in &latencies {
-            drill.record_sample(KillDrillSample { issued_at: now, max_cluster_latency_ms: ms }, now);
+            drill.record_sample(KillDrillSample { issued_at: now, max_cluster_latency_ms: ms }, now).unwrap();
         }
         let report = drill.rolling_report(now).unwrap();
         prop_assert!(report.p50_ms <= report.p95_ms);
