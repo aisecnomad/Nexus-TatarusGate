@@ -1045,6 +1045,96 @@ fn renewals_continue_a_use_and_a_declaration_after_it_ended_waits_for_its_review
     );
 }
 
+/// Both reviewers sign off `incident` at `reviewed_at`, citing [`REPORT`].
+fn review_of(
+    desk: &Desk,
+    incident: &str,
+    reviewed_at: UnixMillis,
+) -> (PartitionReviewSignature, PartitionReviewSignature) {
+    let sign = |who: &(PersonId, SigningKey), role: ReviewRole| {
+        sign_post_use_review(
+            who.0.clone(),
+            role.as_str(),
+            reviewed_at,
+            REPORT,
+            &who.1,
+            incident,
+        )
+        .unwrap()
+    };
+    (
+        sign(&desk.ic, ReviewRole::IncidentCommander),
+        sign(&desk.sec, ReviewRole::SecurityReviewer),
+    )
+}
+
+#[test]
+fn a_declaration_dated_back_into_a_use_that_contact_ended_is_not_a_renewal() {
+    // Contact returns ten minutes in. A new cut declared with a date inside
+    // the use that contact ended, or at its end, renews nothing: it waits for
+    // that use's review.
+    let mut desk = Desk::declared();
+    let contact = at(600);
+    desk.ctrl.end_partition_mode("cluster-ap", contact).unwrap();
+    for (incident, declared_at) in [("INC-2026-309", at(300)), ("INC-2026-310", contact)] {
+        let backdated = PartitionDeclaration {
+            incident_id: incident.to_owned(),
+            declared_at,
+            expires_at: at(3_900),
+            ..declaration()
+        };
+        let signatures = desk.signed(&backdated);
+        assert_eq!(
+            desk.ctrl
+                .activate_partition_mode(backdated, &signatures, at(700)),
+            Err(PartitionModeError::PriorReviewOutstanding),
+            "a declaration dated {declared_at:?} passed as a renewal"
+        );
+    }
+    assert!(!desk.ctrl.is_in_partition_mode("cluster-ap", at(700)));
+
+    // Only the latest use can be renewed. The first use expires during the
+    // partition and is renewed; contact then ends the renewal. A cut dated
+    // back into the first use does not renew it.
+    let mut desk = Desk::declared();
+    let renewal = PartitionDeclaration {
+        incident_id: "INC-2026-311".to_owned(),
+        declared_at: at(3_000),
+        expires_at: at(7_200),
+        ..declaration()
+    };
+    let signatures = desk.signed(&renewal);
+    desk.ctrl
+        .activate_partition_mode(renewal, &signatures, at(3_605))
+        .unwrap();
+    let contact = at(4_000);
+    desk.ctrl.end_partition_mode("cluster-ap", contact).unwrap();
+    let backdated = PartitionDeclaration {
+        incident_id: "INC-2026-312".to_owned(),
+        declared_at: at(3_500),
+        expires_at: at(7_000),
+        ..declaration()
+    };
+    let signatures = desk.signed(&backdated);
+    assert_eq!(
+        desk.ctrl
+            .activate_partition_mode(backdated.clone(), &signatures, at(4_100)),
+        Err(PartitionModeError::PriorReviewOutstanding)
+    );
+
+    // Once both uses are reviewed, the same declaration is accepted.
+    for incident in [INCIDENT, "INC-2026-311"] {
+        let (ic, sec) = review_of(&desk, incident, at(4_050));
+        desk.ctrl
+            .record_post_use_review(incident, &ic, &sec, at(4_050))
+            .unwrap();
+    }
+    desk.ctrl
+        .activate_partition_mode(backdated, &signatures, at(4_100))
+        .unwrap();
+    assert!(desk.ctrl.is_in_partition_mode("cluster-ap", at(4_100)));
+}
+
 #[test]
 fn partition_mode_cannot_end_before_it_was_activated() {
     // The review's case: declared at T0, activated ten minutes later, and
