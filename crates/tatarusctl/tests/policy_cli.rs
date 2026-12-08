@@ -400,4 +400,62 @@ fn tatarusctl_policy_verify_validates_cedar_without_version_state_and_supports_r
         !ro_state_path.exists(),
         "--read-only-version-state must not create or mutate the state file on disk"
     );
+
+    // 3. `--read-only-version-state` works even when `--version-state` lives inside a `0500`
+    // read-only directory (scratch copy lives in private tempdir, `AG-AUD-029`).
+    use std::os::unix::fs::PermissionsExt as _;
+    let ro_dir = dir.path().join("readonly-dir");
+    std::fs::create_dir(&ro_dir).unwrap();
+    let existing_state = ro_dir.join("guard.json");
+    let out_seed = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            v2_path.to_str().unwrap(),
+            "--version-state",
+            existing_state.to_str().unwrap(),
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_seed.status.success(),
+        "seed stderr: {}",
+        String::from_utf8_lossy(&out_seed.stderr)
+    );
+    let before_bytes = std::fs::read(&existing_state).unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let out_ro_dir = Command::new(bin)
+        .args([
+            "policy",
+            "verify",
+            "--trust-roots",
+            roots_path.to_str().unwrap(),
+            "--trust-roots-digest",
+            &digest_hex,
+            "--bundle",
+            v2_path.to_str().unwrap(),
+            "--version-state",
+            existing_state.to_str().unwrap(),
+            "--read-only-version-state",
+            "--as-of-ms",
+            &NOW_MS.to_string(),
+        ])
+        .output()
+        .unwrap();
+    // Restore write permission so TempDir cleanup always succeeds.
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        out_ro_dir.status.success(),
+        "read-only dir verify failed: {}",
+        String::from_utf8_lossy(&out_ro_dir.stderr)
+    );
+    assert_eq!(std::fs::read(&existing_state).unwrap(), before_bytes);
 }

@@ -46,6 +46,10 @@ pub struct AgentEntry {
     /// The person accountable for the agent. The owner may not approve its calls
     /// (Architecture specification, "Delegation", exchange rule 11).
     pub owner: PersonId,
+    /// Optional OCI container image repository (without tag or digest) paired with
+    /// [`Self::image_digest`] for SPIRE `k8s:container-image:` registration (`SUP-047`, `TG-AUD-032`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_repository: Option<crate::spire::ImageRepository>,
     /// Optional OCI container image SHA-256 digest bound into the agent's SPIRE
     /// registration (`SUP-047`, `RMP-051`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,6 +94,7 @@ impl AgentEntry {
             spiffe_id,
             resource,
             owner,
+            image_repository: None,
             image_digest: None,
             review: None,
             trust_tier: None,
@@ -103,6 +108,25 @@ impl AgentEntry {
             grants: Vec::new(),
             may_delegate_to: Vec::new(),
         }
+    }
+
+    /// Records the OCI image repository bound into SPIRE registration (`SUP-047`, `TG-AUD-032`).
+    #[must_use]
+    pub fn with_image_repository(mut self, repository: crate::spire::ImageRepository) -> Self {
+        self.image_repository = Some(repository);
+        self
+    }
+
+    /// Records both the OCI image repository and digest bound into SPIRE registration (`SUP-047`, `TG-AUD-032`).
+    #[must_use]
+    pub fn with_image(
+        mut self,
+        repository: crate::spire::ImageRepository,
+        digest: Sha256Digest,
+    ) -> Self {
+        self.image_repository = Some(repository);
+        self.image_digest = Some(digest);
+        self
     }
 
     /// Records the OCI image digest bound into SPIRE registration (`SUP-047`, `RMP-051`).

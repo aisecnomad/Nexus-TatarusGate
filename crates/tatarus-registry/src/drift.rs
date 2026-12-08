@@ -130,6 +130,10 @@ impl Registry {
     ///
     /// The check never fails open. A definition that could not be examined is hidden, and a
     /// caller that cannot match a position to a verdict must hide the definition.
+    ///
+    /// Note: this unclocked helper does not evaluate review-expiry quarantine (`MED-026`,
+    /// `MED-027`, `AG-AUD-007`). Runtime callers with a clock MUST use
+    /// [`Registry::check_tools_list_at`].
     #[must_use]
     pub fn check_tools_list(&self, backend: &BackendName, served: &[Value]) -> ToolsListVerdict {
         self.check_tools_list_inner(backend, served, false)

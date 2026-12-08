@@ -609,11 +609,7 @@ fn prove_non_skippable_and_value_rules(
     let parsed = PolicySet::from_str_with_depth_limit(cedar_text, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
 
-    let schema_fields = parse_schema_input_fields(schema.text());
-    let schema_decimals: BTreeSet<String> = schema_fields
-        .into_iter()
-        .filter_map(|(k, (ty, _))| (ty == "decimal").then_some(k))
-        .collect();
+    let schema_decimals = collect_schema_decimal_paths(schema.text());
 
     let mut rules: Vec<(RuleId, &Policy)> = Vec::new();
     for policy in parsed.policies() {
@@ -1252,8 +1248,8 @@ fn verify_amount_comparisons_guarded(
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
                 if let Some(map) = body.as_object() {
                     let mut local_attrs = BTreeSet::new();
-                    record_input_attr(map.get("left"), &mut local_attrs);
-                    record_input_attr(map.get("right"), &mut local_attrs);
+                    record_input_attrs_recursive(map.get("left"), &mut local_attrs, next)?;
+                    record_input_attrs_recursive(map.get("right"), &mut local_attrs, next)?;
                     for attr in local_attrs {
                         if is_unqualified_amount_attr(&attr) && !assumed_currency {
                             return Err(ProofError::UnqualifiedAmountWithoutCurrency {
@@ -1269,14 +1265,14 @@ fn verify_amount_comparisons_guarded(
                 match body {
                     Value::Array(args) => {
                         for arg in args {
-                            record_input_attr(Some(arg), &mut local_attrs);
+                            record_input_attrs_recursive(Some(arg), &mut local_attrs, next)?;
                         }
                     }
                     Value::Object(map) => {
-                        record_input_attr(map.get("left"), &mut local_attrs);
+                        record_input_attrs_recursive(map.get("left"), &mut local_attrs, next)?;
                         if let Some(Value::Array(args)) = map.get("args") {
                             for arg in args {
-                                record_input_attr(Some(arg), &mut local_attrs);
+                                record_input_attrs_recursive(Some(arg), &mut local_attrs, next)?;
                             }
                         }
                     }
@@ -1338,27 +1334,28 @@ fn collect_all_compared_input_attrs(
     let Some(obj) = expr.as_object() else {
         return Ok(());
     };
+    let next = depth.saturating_add(1);
     if obj.len() == 1
         && let Some((op, body)) = obj.iter().next()
     {
         match op.as_str() {
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
                 if let Some(map) = body.as_object() {
-                    record_input_attr(map.get("left"), compared_attrs);
-                    record_input_attr(map.get("right"), compared_attrs);
+                    record_input_attrs_recursive(map.get("left"), compared_attrs, next)?;
+                    record_input_attrs_recursive(map.get("right"), compared_attrs, next)?;
                 }
             }
             "lessThan" | "lessThanOrEqual" | "greaterThan" | "greaterThanOrEqual" => match body {
                 Value::Array(args) => {
                     for arg in args {
-                        record_input_attr(Some(arg), compared_attrs);
+                        record_input_attrs_recursive(Some(arg), compared_attrs, next)?;
                     }
                 }
                 Value::Object(map) => {
-                    record_input_attr(map.get("left"), compared_attrs);
+                    record_input_attrs_recursive(map.get("left"), compared_attrs, next)?;
                     if let Some(Value::Array(args)) = map.get("args") {
                         for arg in args {
-                            record_input_attr(Some(arg), compared_attrs);
+                            record_input_attrs_recursive(Some(arg), compared_attrs, next)?;
                         }
                     }
                 }
@@ -1367,7 +1364,6 @@ fn collect_all_compared_input_attrs(
             _ => {}
         }
     }
-    let next = depth.saturating_add(1);
     for val in obj.values() {
         match val {
             Value::Object(_) => collect_all_compared_input_attrs(val, compared_attrs, next)?,
@@ -1382,15 +1378,49 @@ fn collect_all_compared_input_attrs(
     Ok(())
 }
 
-fn record_input_attr(node: Option<&Value>, compared_attrs: &mut BTreeSet<String>) {
-    if let Some(path) = node.and_then(attr_path)
-        && path.len() >= 3
-        && path.first().map(String::as_str) == Some("context")
-        && path.get(1).map(String::as_str) == Some("input")
-        && let Some(subpath) = path.get(2..)
-    {
-        compared_attrs.insert(subpath.join("."));
+/// Recursively collects all `context.input.*` attribute paths appearing anywhere
+/// inside a comparison operand (including arithmetic expressions like
+/// `context.input.amount + 1 > 100`, unary negation, or conditionals) so
+/// arithmetic/wrapper expressions cannot evade `POL-070` or `POL-123`
+/// (`AG-AUD-004`, `NTG-SWARM-010`, `NTG-SWARM-011`).
+fn record_input_attrs_recursive(
+    node: Option<&Value>,
+    compared_attrs: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<(), ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
     }
+    let Some(val) = node else {
+        return Ok(());
+    };
+    if let Some(path) = attr_path(val) {
+        if path.len() >= 3
+            && path.first().map(String::as_str) == Some("context")
+            && path.get(1).map(String::as_str) == Some("input")
+            && let Some(subpath) = path.get(2..)
+        {
+            compared_attrs.insert(subpath.join("."));
+        }
+        return Ok(());
+    }
+    let next = depth.saturating_add(1);
+    match val {
+        Value::Object(map) => {
+            for child in map.values() {
+                record_input_attrs_recursive(Some(child), compared_attrs, next)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                record_input_attrs_recursive(Some(item), compared_attrs, next)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+    Ok(())
 }
 
 fn has_iso_currency_suffix(leaf: &str) -> Option<&str> {
@@ -3009,6 +3039,118 @@ fn parse_schema_input_fields(schema_text: &str) -> BTreeMap<String, (String, boo
         }
     }
     out
+}
+
+/// Recursively collects every dotted attribute path under `CallContext.input`
+/// whose Cedar schema type is `decimal` (including nested inline records like
+/// `payment: { val: decimal }` and schema common-type aliases `type Money = { ... }`)
+/// so `POL-123` velocity-limit checks cannot be bypassed by nesting decimal fields
+/// inside sub-records (`NTG-SWARM-011`).
+fn collect_schema_decimal_paths(schema_text: &str) -> BTreeSet<String> {
+    let type_aliases = parse_schema_common_types(schema_text);
+    let mut out = BTreeSet::new();
+    let top_fields = parse_schema_input_fields(schema_text);
+    for (name, (raw_ty, _)) in top_fields {
+        collect_decimal_paths_in_type(&name, &raw_ty, &type_aliases, &mut out, 0);
+    }
+    out
+}
+
+fn parse_schema_common_types(schema_text: &str) -> BTreeMap<String, String> {
+    let mut aliases = BTreeMap::new();
+    let mut cursor = schema_text;
+    while let Some(pos) = cursor.find("type ") {
+        let after = cursor.get(pos.saturating_add(5)..).unwrap_or("");
+        let Some(eq_pos) = after.find('=') else {
+            break;
+        };
+        let name = after.get(..eq_pos).unwrap_or("").trim();
+        let rhs_start = after
+            .get(eq_pos.saturating_add(1)..)
+            .unwrap_or("")
+            .trim_start();
+        if let Some(rest) = rhs_start.strip_prefix('{') {
+            if let Some(end_brace) = find_matching_brace(rest) {
+                let body = rhs_start
+                    .get(..end_brace.saturating_add(2))
+                    .unwrap_or("")
+                    .trim();
+                if !name.is_empty() && !name.contains(char::is_whitespace) {
+                    aliases.insert(name.to_owned(), body.to_owned());
+                }
+                cursor = rest.get(end_brace.saturating_add(1)..).unwrap_or("");
+                continue;
+            }
+        } else if let Some(semi) = rhs_start.find(';') {
+            let ty = rhs_start.get(..semi).unwrap_or("").trim();
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                aliases.insert(name.to_owned(), ty.to_owned());
+            }
+            cursor = rhs_start.get(semi.saturating_add(1)..).unwrap_or("");
+            continue;
+        }
+        cursor = after;
+    }
+    aliases
+}
+
+fn find_matching_brace(inside_after_open: &str) -> Option<usize> {
+    let mut depth: usize = 1;
+    for (i, ch) in inside_after_open.char_indices() {
+        if ch == '{' {
+            depth = depth.saturating_add(1);
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn collect_decimal_paths_in_type(
+    prefix: &str,
+    raw_ty: &str,
+    aliases: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let ty = raw_ty.trim();
+    if ty == "decimal" {
+        out.insert(prefix.to_owned());
+        return;
+    }
+    if let Some(rest) = ty.strip_prefix('{') {
+        if let Some(end_brace) = find_matching_brace(rest) {
+            let body = rest.get(..end_brace).unwrap_or("").trim();
+            for part in split_top_level_commas(body) {
+                let trimmed = part.trim();
+                let Some((raw_name, child_ty)) = trimmed.split_once(':') else {
+                    continue;
+                };
+                let raw_name = raw_name.trim();
+                let clean_name = raw_name.strip_suffix('?').unwrap_or(raw_name).trim();
+                if !clean_name.is_empty() {
+                    let child_path = format!("{prefix}.{clean_name}");
+                    collect_decimal_paths_in_type(
+                        &child_path,
+                        child_ty,
+                        aliases,
+                        out,
+                        depth.saturating_add(1),
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if let Some(resolved) = aliases.get(ty) {
+        collect_decimal_paths_in_type(prefix, resolved, aliases, out, depth.saturating_add(1));
+    }
 }
 
 fn synthesize_floor_probes(

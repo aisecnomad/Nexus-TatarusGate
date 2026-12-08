@@ -20,12 +20,12 @@ use tatarus_core::{
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, keymanager::RootKeyClass, sha256};
 use tatarus_registry::pin::{Pin, pin_tool_definition};
 use tatarus_registry::{
-    AgentEntry, Audience, BackendEntry, EntryKind, FindingCode, Grant,
-    IMAGE_DIGEST_SELECTOR_PREFIX, MAX_REVIEW_WINDOW_DAYS, PAYLOAD_TYPE,
-    REVIEW_RENEWAL_PAYLOAD_TYPE, Registry, RegistryError, RegistryFile, RemoteSaasMcpEntry,
-    ReviewPolicy, ReviewRenewalError, ReviewRenewalPayload, ReviewStatus, RouteEntry,
-    SERVICE_ACCOUNT_SELECTOR_PREFIX, SourceLabels, SpireRegistrationError, ToolEntry, ToolVerdict,
-    ValidationError, lint, sign_registry, validate, verify_review_renewal,
+    AgentEntry, Audience, BackendEntry, CONTAINER_IMAGE_SELECTOR_PREFIX, EntryKind, FindingCode,
+    Grant, ImageRepository, MAX_REVIEW_WINDOW_DAYS, PAYLOAD_TYPE, REVIEW_RENEWAL_PAYLOAD_TYPE,
+    Registry, RegistryError, RegistryFile, RemoteSaasMcpEntry, ReviewPolicy, ReviewRenewalError,
+    ReviewRenewalPayload, ReviewStatus, RouteEntry, SERVICE_ACCOUNT_SELECTOR_PREFIX, SourceLabels,
+    SpireRegistrationError, ToolEntry, ToolVerdict, ValidationError, lint, sign_registry, validate,
+    verify_review_renewal,
 };
 use tatarus_trust::{
     Role, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard, sign_statement,
@@ -413,7 +413,9 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
 fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_deployments() {
     let reviewers = Reviewers::new();
     let review_due = NOW.plus(DAY.saturating_mul(10));
+    let agent_repo = ImageRepository::parse("ghcr.io/eval/planner").unwrap();
     let agent_digest = digest(0x11);
+    let backend_repo = ImageRepository::parse("registry.eval.example:5000/finance/ledger").unwrap();
     let backend_digest = digest(0x22);
 
     let agent = AgentEntry::new(
@@ -423,7 +425,7 @@ fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_de
         person("person:alice"),
     )
     .with_trust_tier(TrustTier::new(1).unwrap())
-    .with_image_digest(agent_digest)
+    .with_image(agent_repo.clone(), agent_digest)
     .with_review(ReviewPolicy::new(person("person:alice"), review_due));
 
     let mut backend = BackendEntry::new(
@@ -435,7 +437,7 @@ fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_de
     )
     .with_trust_tier(TrustTier::new(1).unwrap())
     .with_agentic(false)
-    .with_image_digest(backend_digest)
+    .with_image(backend_repo.clone(), backend_digest)
     .with_review(ReviewPolicy::new(person("person:alice"), review_due));
     backend.tools.push(pinned_tool(
         "ledger.read",
@@ -451,15 +453,26 @@ fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_de
     let registry = reviewers.load(&file).unwrap();
 
     // Only workload entries emit SPIRE registrations; remote_saas_mcp is excluded (SUP-047/048).
-    // TG-AUD-069: Both `k8s:ns:<ns>` AND `k8s:sa:<sa>` are emitted alongside `k8s:pod-image-digest:...`.
+    // TG-AUD-069 & TG-AUD-032: Both `k8s:ns:<ns>` AND `k8s:sa:<sa>` are emitted alongside
+    // official SPIRE `k8s:container-image:<repo>@sha256:<hex>` (never nonexistent `k8s:pod-image-digest:`).
     let regs = registry.spire_registrations().unwrap();
     assert_eq!(regs.len(), 2);
     assert_eq!(regs[0].entry_kind, EntryKind::Agent);
+    assert_eq!(regs[0].image_repository, agent_repo);
     assert_eq!(regs[0].image_digest, agent_digest);
-    assert!(regs[0].selectors.contains(&format!(
-        "{IMAGE_DIGEST_SELECTOR_PREFIX}{}",
+    let expected_agent_sel = format!(
+        "{CONTAINER_IMAGE_SELECTOR_PREFIX}{}@{}",
+        agent_repo.as_str(),
         agent_digest.to_prefixed()
-    )));
+    );
+    assert_eq!(regs[0].container_image_selector(), expected_agent_sel);
+    assert!(regs[0].selectors.contains(&expected_agent_sel));
+    assert!(
+        !regs[0]
+            .selectors
+            .iter()
+            .any(|s| s.starts_with("k8s:pod-image-digest:"))
+    );
     assert!(regs[0].selectors.contains(&"k8s:ns:finance".to_owned()));
     assert!(
         regs[0]
@@ -467,11 +480,15 @@ fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_de
             .contains(&format!("{SERVICE_ACCOUNT_SELECTOR_PREFIX}planner"))
     );
     assert_eq!(regs[1].entry_kind, EntryKind::Backend);
+    assert_eq!(regs[1].image_repository, backend_repo);
     assert_eq!(regs[1].image_digest, backend_digest);
-    assert!(regs[1].selectors.contains(&format!(
-        "{IMAGE_DIGEST_SELECTOR_PREFIX}{}",
+    let expected_backend_sel = format!(
+        "{CONTAINER_IMAGE_SELECTOR_PREFIX}{}@{}",
+        backend_repo.as_str(),
         backend_digest.to_prefixed()
-    )));
+    );
+    assert_eq!(regs[1].container_image_selector(), expected_backend_sel);
+    assert!(regs[1].selectors.contains(&expected_backend_sel));
     assert!(
         regs[1]
             .selectors
@@ -506,13 +523,33 @@ fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_de
         })
     ));
 
-    // Missing image digest fails closed (SUP-047).
+    // Missing image repository fails closed even when digest is present (`TG-AUD-032`).
+    let no_repo_agent = AgentEntry::new(
+        BackendName::parse("no-repo-agent").unwrap(),
+        spiffe("finance", "no-repo-agent"),
+        ResourceUri::parse("https://agents.eval.example/no-repo-agent").unwrap(),
+        person("person:alice"),
+    )
+    .with_image_digest(agent_digest);
+    let reg_missing_repo = reviewers
+        .load(&RegistryFile::new(1, domain(), NOW).with_agent(no_repo_agent))
+        .unwrap();
+    assert!(matches!(
+        reg_missing_repo.spire_registrations(),
+        Err(SpireRegistrationError::MissingImageRepository {
+            kind: EntryKind::Agent,
+            ..
+        })
+    ));
+
+    // Missing image digest fails closed even when repository is present (`SUP-047`).
     let no_digest_agent = AgentEntry::new(
         BackendName::parse("unsigned-agent").unwrap(),
         spiffe("finance", "unsigned-agent"),
         ResourceUri::parse("https://agents.eval.example/unsigned-agent").unwrap(),
         person("person:alice"),
-    );
+    )
+    .with_image_repository(agent_repo);
     let reg_missing = reviewers
         .load(&RegistryFile::new(1, domain(), NOW).with_agent(no_digest_agent))
         .unwrap();
@@ -523,6 +560,24 @@ fn spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_de
             ..
         })
     ));
+
+    // ImageRepository rejects mutable tags, embedded digests, uppercase, traversal, and whitespace (`TG-AUD-032`).
+    for bad_repo in [
+        "",
+        "alpine:latest",
+        "ghcr.io/eval/planner:v1.2.3",
+        "ghcr.io/eval/planner@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "ghcr.io/eval/../secret",
+        "ghcr.io/Eval/Planner",
+        "ghcr.io/eval/planner with space",
+        "ghcr.io:0/eval/planner",
+        "ghcr.io//eval/planner",
+    ] {
+        assert!(
+            ImageRepository::parse(bad_repo).is_err(),
+            "bad repository {bad_repo:?} must be rejected"
+        );
+    }
 }
 
 #[test]

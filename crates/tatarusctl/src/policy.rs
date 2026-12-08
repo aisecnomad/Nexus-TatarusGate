@@ -227,32 +227,44 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
 
             if let Some(state_path) = version_state {
                 if read_only_version_state {
-                    if state_path.exists() {
-                        let file = local_file::open_trusted_read(&state_path)
-                            .context("open existing VersionGuard state")?;
-                        let mut state_bytes = Vec::new();
-                        file.take(MAX_ROOTS_BYTES.saturating_add(1))
-                            .read_to_end(&mut state_bytes)?;
-                        let nonce = u64::from_be_bytes(
-                            tatarus_crypto::random::random_array::<8>()
-                                .context("generate temporary read-only state nonce")?,
-                        );
-                        let temp_state = state_path.with_extension(format!(
-                            "verify-ro-{}-{nonce:016x}.tmp",
-                            std::process::id()
-                        ));
-                        write_new(&temp_state, &state_bytes)
-                            .context("create temporary read-only VersionGuard copy")?;
-                        let check_res = (|| -> Result<()> {
-                            let guard = VersionGuard::open(&temp_state)
-                                .context("open read-only VersionGuard copy")?;
-                            check_bundle_against_guard(&doc, &verified, &roots, &env, guard, as_of)
-                        })();
-                        let cleanup_res = std::fs::remove_file(&temp_state)
-                            .context("remove temporary read-only VersionGuard copy");
-                        check_res?;
-                        cleanup_res?;
-                    }
+                    use std::os::unix::fs::DirBuilderExt as _;
+
+                    let nonce = u64::from_be_bytes(
+                        tatarus_crypto::random::random_array::<8>()
+                            .context("generate temporary read-only state nonce")?,
+                    );
+                    let temp_dir = std::env::temp_dir().join(format!(
+                        "tatarusctl-verify-ro-{}-{nonce:016x}",
+                        std::process::id()
+                    ));
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&temp_dir)
+                        .context("create private temporary directory for read-only VersionGuard")?;
+                    let temp_state = temp_dir.join("version-state.json");
+                    let check_res = (|| -> Result<()> {
+                        if state_path.exists() {
+                            let file = local_file::open_trusted_read(&state_path)
+                                .context("open existing VersionGuard state")?;
+                            let mut state_bytes = Vec::new();
+                            file.take(MAX_ROOTS_BYTES.saturating_add(1))
+                                .read_to_end(&mut state_bytes)?;
+                            ensure!(
+                                u64::try_from(state_bytes.len()).unwrap_or(u64::MAX)
+                                    <= MAX_ROOTS_BYTES,
+                                "VersionGuard state exceeds maximum allowed size"
+                            );
+                            write_new(&temp_state, &state_bytes)
+                                .context("copy existing VersionGuard state to scratch file")?;
+                        }
+                        let guard = VersionGuard::open(&temp_state)
+                            .context("open read-only VersionGuard copy")?;
+                        check_bundle_against_guard(&doc, &verified, &roots, &env, guard, as_of)
+                    })();
+                    let cleanup_res = std::fs::remove_dir_all(&temp_dir)
+                        .context("remove temporary read-only VersionGuard directory");
+                    check_res?;
+                    cleanup_res?;
                 } else {
                     let guard =
                         VersionGuard::open(&state_path).context("open VersionGuard state")?;

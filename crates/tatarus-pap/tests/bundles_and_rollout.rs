@@ -752,4 +752,44 @@ fn engine_hot_reload_enforces_floor_monotonicity_rollback_computes_weakened_exce
             required: 10,
         }
     );
+
+    // 4. AG-AUD-006: `stage_verified_bundle` refuses 1-signer Team bundles, and
+    // `with_require_verified_rollbacks(true)` refuses raw `stage_candidate(..., true)`
+    // while accepting a two-signer verified platform rollback envelope.
+    let one_signer: [&dyn Signer; 1] = [&keyring.alice];
+    let (team_env, _, _) = tatarus_pap::sign_team_bundle(
+        keyring.trust_domain.clone(),
+        Namespace::parse("finance").unwrap(),
+        BundleVersion(5),
+        &schema,
+        team_cedar.to_owned(),
+        &inventory,
+        &keyring.roots,
+        &one_signer,
+        as_of,
+    )
+    .unwrap();
+    let mut strict_pipe =
+        RolloutPipeline::new(BundleVersion(1), as_of).with_require_verified_rollbacks(true);
+    assert!(matches!(
+        strict_pipe.stage_verified_bundle(&team_env, &keyring.roots, as_of),
+        Err(RolloutError::BundleVerification(_))
+    ));
+    assert_eq!(
+        strict_pipe
+            .stage_candidate(BundleVersion(5), 1, true)
+            .unwrap_err(),
+        RolloutError::UnverifiedRollbackRejected
+    );
+    strict_pipe
+        .stage_verified_bundle(&rb_env, &keyring.roots, as_of)
+        .unwrap();
+    let fleet_one = vec![EngineNodeStatus {
+        node_id: "engine-strict".to_owned(),
+        running_version: BundleVersion(1),
+        supported_annotation_semantics: 1,
+    }];
+    let strict_pub = strict_pipe.publish(&fleet_one, as_of).unwrap();
+    assert!(strict_pub.is_rollback);
+    assert_eq!(strict_pub.version, BundleVersion(4));
 }

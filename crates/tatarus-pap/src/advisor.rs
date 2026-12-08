@@ -718,54 +718,56 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
         }
     }
 
-    if !pass1_advisor_specs.is_empty() {
-        let remaining_budget_ms = match total_budget_ms.checked_sub(step3_ms) {
-            Some(rem) if rem > 0 => rem,
-            Some(_) | None => {
-                return ComposedOutcome::DependencyUnavailable {
-                    http_status: 503,
-                    retry_after_secs: config.retry_after_secs(),
-                    reason: Reason::DependencyUnavailable,
-                };
-            }
-        };
+    // Step 5 (`POL-047`, `AG-AUD-027`): Re-consult the external Advisor unconditionally
+    // with `simulated_input` (even when Pass-1 Advisor returned `NoObjection` on a Cedar
+    // hold) so an advisor deny or newly introduced hold under the post-approval state
+    // fails closed before opening any human approval ticket.
+    let remaining_budget_ms = match total_budget_ms.checked_sub(step3_ms) {
+        Some(rem) if rem > 0 => rem,
+        Some(_) | None => {
+            return ComposedOutcome::DependencyUnavailable {
+                http_status: 503,
+                retry_after_secs: config.retry_after_secs(),
+                reason: Reason::DependencyUnavailable,
+            };
+        }
+    };
 
-        match consult_and_parse(remaining_budget_ms, port, &simulated_input) {
-            Ok((AdvisorVerdict::NoObjection, _)) => {}
-            Ok((AdvisorVerdict::RequireApproval(rem), _)) => {
-                // Acceptable ONLY if every remaining advisor hold was already returned on pass 1
-                // with the EXACT same effective `HeldCall` spec (supporting stateless advisors that
-                // don't inspect `approved_rules` themselves, while rejecting brand-new or strengthened
-                // holds introduced on pass 2, `AG-AUD-027`).
-                for spec in rem {
-                    let candidate_held = HeldCall::from_advisor(spec, input);
-                    if pass1_advisor_specs.get(&candidate_held.rule) != Some(&candidate_held) {
-                        return ComposedOutcome::Decision(ComposedDecision::Deny {
-                            reason: Reason::PolicyError,
-                            deciding_rule: None,
-                        });
-                    }
+    match consult_and_parse(remaining_budget_ms, port, &simulated_input) {
+        Ok((AdvisorVerdict::NoObjection, _)) => {}
+        Ok((AdvisorVerdict::RequireApproval(rem), _)) => {
+            // Acceptable ONLY if every remaining advisor hold was already returned on pass 1
+            // with the EXACT same effective `HeldCall` spec (supporting stateless advisors that
+            // don't inspect `approved_rules` themselves, while rejecting brand-new or strengthened
+            // holds introduced on pass 2, `AG-AUD-027`).
+            for spec in rem {
+                let candidate_held = HeldCall::from_advisor(spec, input);
+                if pass1_advisor_specs.get(&candidate_held.rule) != Some(&candidate_held) {
+                    return ComposedOutcome::Decision(ComposedDecision::Deny {
+                        reason: Reason::PolicyError,
+                        deciding_rule: None,
+                    });
                 }
             }
-            Ok((AdvisorVerdict::Deny { rule }, _)) => {
-                return ComposedOutcome::Decision(ComposedDecision::Deny {
-                    reason: Reason::PolicyDenied,
-                    deciding_rule: rule,
-                });
-            }
-            Err(AdvisorCallFailure::Unavailable) => {
-                return ComposedOutcome::DependencyUnavailable {
-                    http_status: 503,
-                    retry_after_secs: config.retry_after_secs(),
-                    reason: Reason::DependencyUnavailable,
-                };
-            }
-            Err(AdvisorCallFailure::PolicyError) => {
-                return ComposedOutcome::Decision(ComposedDecision::Deny {
-                    reason: Reason::PolicyError,
-                    deciding_rule: None,
-                });
-            }
+        }
+        Ok((AdvisorVerdict::Deny { rule }, _)) => {
+            return ComposedOutcome::Decision(ComposedDecision::Deny {
+                reason: Reason::PolicyDenied,
+                deciding_rule: rule,
+            });
+        }
+        Err(AdvisorCallFailure::Unavailable) => {
+            return ComposedOutcome::DependencyUnavailable {
+                http_status: 503,
+                retry_after_secs: config.retry_after_secs(),
+                reason: Reason::DependencyUnavailable,
+            };
+        }
+        Err(AdvisorCallFailure::PolicyError) => {
+            return ComposedOutcome::Decision(ComposedDecision::Deny {
+                reason: Reason::PolicyError,
+                deciding_rule: None,
+            });
         }
     }
 

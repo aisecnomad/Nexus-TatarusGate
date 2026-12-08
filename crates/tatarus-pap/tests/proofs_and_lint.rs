@@ -699,3 +699,74 @@ fn pol070_currency_bypass_pol123_cross_tool_velocity_and_tools_list_floor_probes
         tatarus_pap::BundleSignError::Proof(ProofError::FloorMonotonicityViolation(_))
     ));
 }
+
+#[test]
+fn arithmetic_operand_evasion_and_nested_schema_decimal_are_caught_by_proofs() {
+    let keyring = make_keyring();
+    let finance = Namespace::parse("finance").unwrap();
+    let mut backend_with_vel = make_payments_backend(true);
+    let base_schema = generate_policy_schema_from_backends(&[&backend_with_vel]).unwrap();
+    let nested_schema = tatarus_policy::PolicySchema::parse(&format!(
+        "{}\n",
+        base_schema.text().replace(
+            "amount_usd?: decimal",
+            "amount?: Long,\n        currency?: String,\n        amount_usd?: decimal,\n        payment?: { val?: decimal, currency?: String }"
+        )
+    ))
+    .unwrap();
+
+    // 1. `context.input.amount + 1 > 100` without currency MUST fail POL-070 (`AG-AUD-004`, `NTG-SWARM-010`).
+    let inv_ok = TeamInventory::from_owned_backends([(finance.clone(), backend_with_vel.clone())]);
+    let arith_rule = r#"
+        @id("arith-no-currency")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            context.input has amount &&
+            (context.input.amount + 1) > 100
+        };
+    "#;
+    let err = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &nested_schema,
+        arith_rule,
+        &inv_ok,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { ref attribute, .. } if attribute == "amount"),
+        "expected arithmetic amount comparison to fail POL-070, got {err:?}"
+    );
+
+    // 2. Nested record `decimal` field `payment.val` (non-monetary leaf name!) MUST trigger
+    // POL-123 velocity-limit enforcement on FinancialTransaction tools without `cumulative_limit` (`NTG-SWARM-011`).
+    backend_with_vel.tools[0].cumulative_limit = None;
+    let inv_no_vel = TeamInventory::from_owned_backends([(finance.clone(), backend_with_vel)]);
+    let nested_decimal_rule = r#"
+        @id("nested-decimal-threshold")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            context.input has payment &&
+            context.input.payment has val &&
+            context.input.payment.val.lessThan(decimal("100.0000"))
+        };
+    "#;
+    let vel_err = prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &nested_schema,
+        nested_decimal_rule,
+        &inv_no_vel,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(vel_err, ProofError::ThresholdWithoutVelocityLimit { .. }),
+        "expected nested schema decimal comparison to fail POL-123, got {vel_err:?}"
+    );
+}

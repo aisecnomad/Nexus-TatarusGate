@@ -216,20 +216,20 @@ impl TraceContext {
     }
 
     /// Adds the keys to a `_meta` object that is being built. When
-    /// `include_baggage` is `false` (external/SaaS destinations, `OBS-126`),
-    /// W3C `baggage` is stripped so tenant/internal context never leaves the
-    /// cluster boundary.
-    pub(crate) fn write_into(&self, meta: &mut Object, include_baggage: bool) {
-        for (key, value) in [
-            ("traceparent", &self.traceparent),
-            ("tracestate", &self.tracestate),
-        ] {
-            if let Some(value) = value {
-                wire::put(meta, key, wire::text(value));
-            }
+    /// `include_internal_trace` is `false` (external/SaaS destinations, `OBS-126`,
+    /// `NTG-SWARM-030`), both W3C `baggage` and `tracestate` are stripped so
+    /// vendor/tenant internal context never leaves the cluster boundary.
+    pub(crate) fn write_into(&self, meta: &mut Object, include_internal_trace: bool) {
+        if let Some(traceparent) = &self.traceparent {
+            wire::put(meta, "traceparent", wire::text(traceparent));
         }
-        if include_baggage && let Some(baggage) = &self.baggage {
-            wire::put(meta, "baggage", wire::text(baggage));
+        if include_internal_trace {
+            if let Some(tracestate) = &self.tracestate {
+                wire::put(meta, "tracestate", wire::text(tracestate));
+            }
+            if let Some(baggage) = &self.baggage {
+                wire::put(meta, "baggage", wire::text(baggage));
+            }
         }
     }
 }

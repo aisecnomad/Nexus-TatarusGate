@@ -101,6 +101,7 @@ pub use review::{
 pub use rules::validate;
 pub use sign::{SignRegistryError, sign_registry};
 pub use spire::{
-    IMAGE_DIGEST_SELECTOR_PREFIX, SERVICE_ACCOUNT_SELECTOR_PREFIX, SpireRegistration,
+    CONTAINER_IMAGE_SELECTOR_PREFIX, ImageRepository, ImageRepositoryError,
+    MAX_IMAGE_REPOSITORY_LEN, SERVICE_ACCOUNT_SELECTOR_PREFIX, SpireRegistration,
     SpireRegistrationError,
 };

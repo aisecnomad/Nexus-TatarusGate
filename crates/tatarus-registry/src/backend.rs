@@ -229,6 +229,10 @@ pub struct BackendEntry {
     pub address: String,
     /// The audience of tokens for the backend.
     pub resource: ResourceUri,
+    /// Optional OCI container image repository (without tag or digest) paired with
+    /// [`Self::image_digest`] for SPIRE `k8s:container-image:` registration (`SUP-047`, `TG-AUD-032`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_repository: Option<crate::spire::ImageRepository>,
     /// Optional OCI container image SHA-256 digest bound into the backend's SPIRE
     /// registration (`SUP-047`, `RMP-051`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +268,7 @@ impl BackendEntry {
             spiffe_id,
             address: address.into(),
             resource,
+            image_repository: None,
             image_digest: None,
             review: None,
             agentic: None,
@@ -271,6 +276,25 @@ impl BackendEntry {
             instructions_pin: None,
             tools: Vec::new(),
         }
+    }
+
+    /// Records the OCI image repository bound into SPIRE registration (`SUP-047`, `TG-AUD-032`).
+    #[must_use]
+    pub fn with_image_repository(mut self, repository: crate::spire::ImageRepository) -> Self {
+        self.image_repository = Some(repository);
+        self
+    }
+
+    /// Records both the OCI image repository and digest bound into SPIRE registration (`SUP-047`, `TG-AUD-032`).
+    #[must_use]
+    pub fn with_image(
+        mut self,
+        repository: crate::spire::ImageRepository,
+        digest: tatarus_core::Sha256Digest,
+    ) -> Self {
+        self.image_repository = Some(repository);
+        self.image_digest = Some(digest);
+        self
     }
 
     /// Records the OCI image digest bound into SPIRE registration (`SUP-047`, `RMP-051`).

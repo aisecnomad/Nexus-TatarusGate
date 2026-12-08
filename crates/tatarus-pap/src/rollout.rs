@@ -264,6 +264,11 @@ pub enum RolloutError {
     /// `F105-4` / `AG-AUD-006`: DSSE policy bundle verification failed when staging a signed bundle.
     #[error("signed bundle verification failed: {0}")]
     BundleVerification(String),
+    /// `AG-AUD-006`: Unverified `stage_candidate(..., is_rollback: true)` refused when strict verified rollbacks are required.
+    #[error(
+        "rollback candidates must be staged via stage_verified_bundle with a two-signer platform envelope"
+    )]
+    UnverifiedRollbackRejected,
 }
 
 /// Staged policy rollout state machine (`POL-134..135`, `POL-141`, `MODE-168..170`, `MODE-181`).
@@ -279,6 +284,8 @@ pub struct RolloutPipeline {
     candidate_version: Option<BundleVersion>,
     candidate_semantics: u32,
     candidate_is_rollback: bool,
+    candidate_verified_rollback: bool,
+    require_verified_rollbacks: bool,
     stage: Option<RolloutStage>,
     stage_log: Vec<&'static str>,
 }
@@ -296,9 +303,20 @@ impl RolloutPipeline {
             candidate_version: None,
             candidate_semantics: 1,
             candidate_is_rollback: false,
+            candidate_verified_rollback: false,
+            require_verified_rollbacks: false,
             stage: None,
             stage_log: Vec::new(),
         }
+    }
+
+    /// Configures whether rollback candidates (`is_rollback == true`) MUST be staged
+    /// through [`Self::stage_verified_bundle`] (two-signer platform DSSE verification)
+    /// rather than raw [`Self::stage_candidate`] (`AG-AUD-006`).
+    #[must_use]
+    pub const fn with_require_verified_rollbacks(mut self, require: bool) -> Self {
+        self.require_verified_rollbacks = require;
+        self
     }
 
     /// Currently published bundle named in freshness timestamps (`MODE-168`, `MODE-181`).
@@ -332,13 +350,17 @@ impl RolloutPipeline {
         }
     }
 
-    /// Cryptographically verifies a signed DSSE policy bundle against `roots` and stages it,
-    /// deriving `version`, `annotation_semantics`, and `is_rollback` directly from the
-    /// two-signer-verified [`crate::bundle::PolicyBundleDocument`] (`F105-4`, `AG-AUD-006`).
+    /// Cryptographically verifies a signed DSSE **platform** policy bundle against `roots`
+    /// and stages it, deriving `version`, `annotation_semantics`, and `is_rollback` directly
+    /// from the two-signer-verified [`crate::bundle::PolicyBundleDocument`] (`F105-4`, `AG-AUD-006`).
+    ///
+    /// Rejects single-signer [`crate::bundle::PolicyBundleKind::Team`] bundles so a team
+    /// signer can never stage a fleet rollout or bypass canary via `is_rollback: true`.
     ///
     /// # Errors
-    /// Returns [`RolloutError::BundleVerification`] on DSSE/signer/schema failure or
-    /// [`RolloutError::CandidateVersionNotHigher`] if `doc.version <= last_published.version`.
+    /// Returns [`RolloutError::BundleVerification`] on DSSE/signer/schema failure or if
+    /// the envelope is not a platform bundle, or [`RolloutError::CandidateVersionNotHigher`]
+    /// if `doc.version <= last_published.version`.
     pub fn stage_verified_bundle(
         &mut self,
         envelope: &tatarus_crypto::dsse::Envelope,
@@ -347,9 +369,16 @@ impl RolloutPipeline {
     ) -> Result<crate::bundle::PolicyBundleDocument, RolloutError> {
         let (doc, _) = crate::bundle::verify_policy_bundle_envelope(envelope, roots, as_of)
             .map_err(|e| RolloutError::BundleVerification(e.to_string()))?;
-        self.stage_candidate(
+        if !matches!(doc.kind, crate::bundle::PolicyBundleKind::Platform { .. }) {
+            return Err(RolloutError::BundleVerification(
+                "fleet rollout requires a two-signer platform policy bundle, not a team bundle"
+                    .to_owned(),
+            ));
+        }
+        self.stage_candidate_inner(
             BundleVersion(doc.version),
             doc.annotation_semantics,
+            doc.is_rollback,
             doc.is_rollback,
         )?;
         Ok(doc)
@@ -358,15 +387,30 @@ impl RolloutPipeline {
     /// Registers a new candidate bundle version for staged rollout (`POL-134`).
     ///
     /// Prefer [`Self::stage_verified_bundle`] whenever a DSSE envelope is available so
-    /// `is_rollback` is derived directly from the signed document (`MODE-170`).
+    /// `is_rollback` is derived directly from the two-signer platform document (`MODE-170`).
     ///
     /// # Errors
-    /// Returns [`RolloutError::CandidateVersionNotHigher`] if `version <= last_published.version`.
+    /// Returns [`RolloutError::UnverifiedRollbackRejected`] if `is_rollback` is `true` while
+    /// [`Self::with_require_verified_rollbacks`] is enabled, or
+    /// [`RolloutError::CandidateVersionNotHigher`] if `version <= last_published.version`.
     pub fn stage_candidate(
         &mut self,
         version: BundleVersion,
         annotation_semantics: u32,
         is_rollback: bool,
+    ) -> Result<(), RolloutError> {
+        if self.require_verified_rollbacks && is_rollback {
+            return Err(RolloutError::UnverifiedRollbackRejected);
+        }
+        self.stage_candidate_inner(version, annotation_semantics, is_rollback, false)
+    }
+
+    fn stage_candidate_inner(
+        &mut self,
+        version: BundleVersion,
+        annotation_semantics: u32,
+        is_rollback: bool,
+        verified_rollback: bool,
     ) -> Result<(), RolloutError> {
         if version <= self.last_published.version {
             return Err(RolloutError::CandidateVersionNotHigher {
@@ -377,6 +421,7 @@ impl RolloutPipeline {
         self.candidate_version = Some(version);
         self.candidate_semantics = annotation_semantics;
         self.candidate_is_rollback = is_rollback;
+        self.candidate_verified_rollback = verified_rollback;
         self.stage = Some(RolloutStage::Staged);
         self.stage_log.clear();
         Ok(())
@@ -556,6 +601,9 @@ impl RolloutPipeline {
         };
 
         if self.candidate_is_rollback {
+            if self.require_verified_rollbacks && !self.candidate_verified_rollback {
+                return Err(RolloutError::UnverifiedRollbackRejected);
+            }
             match &self.stage {
                 Some(RolloutStage::Staged | RolloutStage::Linted | RolloutStage::Proved) => {}
                 other => {
