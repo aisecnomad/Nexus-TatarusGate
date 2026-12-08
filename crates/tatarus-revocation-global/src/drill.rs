@@ -16,13 +16,17 @@ pub const CROSS_CLUSTER_DRILL_INTERVAL: Duration = Duration::from_secs(60);
 pub const ROLLING_REPORT_WINDOW: Duration = Duration::from_secs(30 * 86_400);
 
 /// How old the newest drill sample may be for a report to pass (`CCA-023`):
-/// three drill intervals, so two missed drills in a row fail the gate. The
-/// specification asks for one result every 60 seconds and names no
-/// tolerance; this is the implementation's choice.
+/// three drill intervals. A drill at `t` keeps the gate open until `t + 180 s`
+/// inclusive, so the gate fails once the drills due at `t + 60 s`, `t + 120 s`
+/// and `t + 180 s` have all been missed. The specification asks for one
+/// result every 60 seconds and names no tolerance; this is the
+/// implementation's choice. Gaps earlier in the window do not fail the gate;
+/// [`KillDrillReport::largest_gap`] shows them.
 pub const DRILL_STALENESS_LIMIT: Duration = Duration::from_secs(3 * 60);
 
 /// Most samples kept (`CCA-023`): twice the number of 60-second drills in the
-/// rolling window. Past this the oldest samples are dropped first.
+/// rolling window. Past this the oldest sample that met the 5-second gate is
+/// dropped first, so a failure stays in the window until it ages out.
 pub const MAX_DRILL_SAMPLES: usize = 86_400;
 
 /// The latency recorded for a drill kill that some cluster never applied
@@ -92,20 +96,29 @@ pub struct KillDrillReport {
     /// How long before the report the newest sample was issued, or `None` if
     /// the report's clock reads earlier than that sample (`CCA-023`).
     pub newest_sample_age: Option<Duration>,
+    /// The longest time between two consecutive samples in the window, or
+    /// `None` with fewer than two samples. Above
+    /// [`CROSS_CLUSTER_DRILL_INTERVAL`] it shows drills that were missed.
+    pub largest_gap: Option<Duration>,
     /// Whether the newest sample is at most [`DRILL_STALENESS_LIMIT`] old
     /// (`CCA-023`).
     pub is_current: bool,
     /// Whether the drill shows the 5-second target met now: `max_ms <=
-    /// 5_000` (so every kill was applied everywhere within 5 seconds) and the
-    /// report [`Self::is_current`] (`RMP-065`, `DEP-268`, `CCA-023`).
+    /// 5_000` (so every kill in the window was applied everywhere within 5
+    /// seconds) and the report [`Self::is_current`] (`RMP-065`, `DEP-268`,
+    /// `CCA-023`).
     pub passes_five_second_target: bool,
 }
 
 /// Rolling 30-day cross-cluster kill drill tracker (`OPS-086`, `RMP-065`).
 ///
 /// Samples are kept in order of `issued_at`, whatever order they arrive in, so
-/// the 30-day eviction and the [`MAX_DRILL_SAMPLES`] bound always drop the
-/// oldest (`CCA-023`).
+/// the 30-day eviction drops the oldest, and the [`MAX_DRILL_SAMPLES`] bound
+/// drops the oldest sample that met the gate (`CCA-023`).
+///
+/// The window is measured on the clock passed in. A clock that jumps forward
+/// by 30 days evicts every sample, so the drill relies on the node's trusted
+/// time source.
 #[derive(Debug, Default)]
 pub struct CrossClusterKillDrill {
     samples: VecDeque<KillDrillSample>,
@@ -154,7 +167,12 @@ impl CrossClusterKillDrill {
         );
         self.evict_outside_window(now);
         while self.samples.len() > MAX_DRILL_SAMPLES {
-            let _ = self.samples.pop_front();
+            let drop_at = self
+                .samples
+                .iter()
+                .position(|kept| kept.meets_five_second_gate())
+                .unwrap_or(0);
+            let _ = self.samples.remove(drop_at);
         }
         Ok(())
     }
@@ -190,6 +208,12 @@ impl CrossClusterKillDrill {
         let max_ms = sorted.last().copied().unwrap_or(0);
         let limit_ms = u64::try_from(MAX_GLOBAL_KILL_PROPAGATION.as_millis()).unwrap_or(5_000);
         let newest_sample_age = (now.0 >= newest.0).then(|| now.since(newest));
+        let largest_gap = self
+            .samples
+            .iter()
+            .zip(self.samples.iter().skip(1))
+            .map(|(earlier, later)| later.issued_at.since(earlier.issued_at))
+            .max();
         let is_current = newest_sample_age.is_some_and(|age| age <= DRILL_STALENESS_LIMIT);
         Some(KillDrillReport {
             sample_count: n,
@@ -199,6 +223,7 @@ impl CrossClusterKillDrill {
             p99_ms,
             max_ms,
             newest_sample_age,
+            largest_gap,
             is_current,
             passes_five_second_target: max_ms <= limit_ms && is_current,
         })

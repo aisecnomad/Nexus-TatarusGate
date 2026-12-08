@@ -11,12 +11,12 @@ use std::time::Duration;
 use tatarus_core::{PersonId, Sha256Digest, Subject, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_revocation_global::{
-    ClusterRevocationNode, CrossClusterKillDrill, DRILL_STALENESS_LIMIT, GlobalRevocationTier,
-    GlobalTierError, KillDrillError, KillDrillSample, KillPropagationStatus, MAX_DRILL_SAMPLES,
-    MAX_PENDING_OUTBOX, MAX_REGION_NAME_LEN, NOT_APPLIED_LATENCY_MS, PartitionDeclaration,
-    PartitionModeController, PartitionModeError, PartitionReviewSignature, PartitionSignature,
-    ReviewRole, RevocationTarget, normalize_region_name, sign_partition_declaration,
-    sign_post_use_review,
+    ClusterRevocationNode, CrossClusterKillDrill, DRILL_STALENESS_LIMIT, Freshness,
+    GlobalRevocationTier, GlobalTierError, KillDrillError, KillDrillSample, KillPropagationStatus,
+    MAX_DRILL_SAMPLES, MAX_PENDING_OUTBOX, MAX_REGION_NAME_LEN, NOT_APPLIED_LATENCY_MS,
+    PartitionDeclaration, PartitionModeController, PartitionModeError, PartitionReviewSignature,
+    PartitionSignature, ReviewRole, RevocationTarget, normalize_region_name,
+    sign_partition_declaration, sign_post_use_review,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -167,6 +167,7 @@ fn a_report_whose_newest_sample_is_stale_does_not_pass() {
 
     let fresh = drill.rolling_report(at(limit)).unwrap();
     assert_eq!(fresh.newest_sample_age, Some(DRILL_STALENESS_LIMIT));
+    assert_eq!(fresh.largest_gap, None);
     assert!(fresh.is_current);
     assert!(fresh.passes_five_second_target);
 
@@ -228,19 +229,51 @@ fn samples_that_arrive_out_of_order_are_evicted_oldest_first() {
 }
 
 #[test]
-fn the_drill_keeps_at_most_max_drill_samples_and_drops_the_oldest() {
+fn the_drill_keeps_at_most_max_drill_samples_and_never_drops_a_failure_for_room() {
+    // A kill never applied and a slow one, then a flood of good samples.
     let mut drill = CrossClusterKillDrill::new();
-    let extra = 5_usize;
-    let total = MAX_DRILL_SAMPLES.checked_add(extra).unwrap();
-    let mut now = T0;
-    for i in 0..total {
-        now = T0.plus(Duration::from_secs(u64::try_from(i).unwrap()));
-        let latency = if i < extra { 9_000 } else { 100 };
-        drill.record_sample(sample(now, latency), now).unwrap();
+    drill
+        .record_sample(KillDrillSample::not_applied(T0), T0)
+        .unwrap();
+    drill.record_sample(sample(at(1), 9_000), at(1)).unwrap();
+    let mut now = at(1);
+    for i in 0..MAX_DRILL_SAMPLES {
+        now = at(u64::try_from(i).unwrap().checked_add(2).unwrap());
+        drill.record_sample(sample(now, 100), now).unwrap();
     }
     let report = drill.rolling_report(now).unwrap();
     assert_eq!(report.sample_count, MAX_DRILL_SAMPLES);
-    assert_eq!(report.max_ms, 100);
+    assert_eq!(report.not_applied_count, 1);
+    assert_eq!(report.max_ms, NOT_APPLIED_LATENCY_MS);
+    assert!(!report.passes_five_second_target);
+    // The two oldest good samples (at 2 s and 3 s) made the room.
+    assert_eq!(report.largest_gap, Some(Duration::from_secs(3)));
+}
+
+#[test]
+fn a_drill_of_failures_only_drops_the_oldest_past_the_bound() {
+    let mut drill = CrossClusterKillDrill::new();
+    drill.record_sample(sample(T0, 9_001), T0).unwrap();
+    let mut now = T0;
+    for i in 0..MAX_DRILL_SAMPLES {
+        now = at(u64::try_from(i).unwrap().checked_add(1).unwrap());
+        drill.record_sample(sample(now, 9_000), now).unwrap();
+    }
+    let report = drill.rolling_report(now).unwrap();
+    assert_eq!(report.sample_count, MAX_DRILL_SAMPLES);
+    assert_eq!(report.max_ms, 9_000);
+}
+
+#[test]
+fn the_report_shows_the_largest_gap_between_drills() {
+    let mut drill = CrossClusterKillDrill::new();
+    for seconds in [0, 60, 300, 360] {
+        drill
+            .record_sample(sample(at(seconds), 400), at(seconds))
+            .unwrap();
+    }
+    let report = drill.rolling_report(at(360)).unwrap();
+    assert_eq!(report.largest_gap, Some(Duration::from_secs(240)));
     assert!(report.passes_five_second_target);
 }
 
@@ -678,6 +711,11 @@ fn ended_unreviewed_uses_are_listed_and_do_not_block_a_renewal() {
     let outstanding = desk.ctrl.outstanding_reviews(ended);
     assert_eq!(outstanding.len(), 1);
     assert_eq!(outstanding[0].incident_id, INCIDENT);
+    // A declaration that has expired cannot be ended: it already has.
+    assert_eq!(
+        desk.ctrl.end_partition_mode("cluster-ap", ended),
+        Err(PartitionModeError::NotInPartitionMode)
+    );
 
     // The partition goes on: two people renew it before anyone can review.
     let renewal = PartitionDeclaration {
@@ -696,7 +734,61 @@ fn ended_unreviewed_uses_are_listed_and_do_not_block_a_renewal() {
     assert!(desk.ctrl.is_in_partition_mode("cluster-ap", ended));
     assert_eq!(desk.ctrl.outstanding_reviews(ended).len(), 1);
 
-    let when = ended.plus(Duration::from_secs(60));
+    // The first use cannot be reviewed while the renewal is in force, even
+    // though its own declaration has expired.
+    let during = ended.plus(Duration::from_secs(60));
+    let ic = review(
+        &desk.ic.0,
+        &desk.ic.1,
+        ReviewRole::IncidentCommander,
+        during,
+        REPORT,
+    );
+    let sec = review(
+        &desk.sec.0,
+        &desk.sec.1,
+        ReviewRole::SecurityReviewer,
+        during,
+        REPORT,
+    );
+    assert_eq!(
+        desk.ctrl
+            .record_post_use_review(INCIDENT, &ic, &sec, during),
+        Err(PartitionModeError::ReviewNotAfterModeEnded)
+    );
+    // Nor recorded during it, whenever it was signed.
+    let contact = ended.plus(Duration::from_secs(600));
+    assert_eq!(
+        desk.ctrl.record_post_use_review(
+            INCIDENT,
+            &review(
+                &desk.ic.0,
+                &desk.ic.1,
+                ReviewRole::IncidentCommander,
+                ended,
+                REPORT
+            ),
+            &review(
+                &desk.sec.0,
+                &desk.sec.1,
+                ReviewRole::SecurityReviewer,
+                ended,
+                REPORT
+            ),
+            before(contact)
+        ),
+        Err(PartitionModeError::ReviewNotAfterModeEnded)
+    );
+
+    // Contact returns: the renewal ends, and both uses can be reviewed.
+    desk.ctrl.end_partition_mode("cluster-ap", contact).unwrap();
+    let outstanding = desk.ctrl.outstanding_reviews(contact);
+    assert_eq!(outstanding.len(), 2);
+    let when = contact.plus(Duration::from_secs(60));
+    assert_eq!(
+        desk.ctrl.record_post_use_review(INCIDENT, &ic, &sec, when),
+        Err(PartitionModeError::ReviewNotAfterModeEnded)
+    );
     let ic = review(
         &desk.ic.0,
         &desk.ic.1,
@@ -714,5 +806,197 @@ fn ended_unreviewed_uses_are_listed_and_do_not_block_a_renewal() {
     desk.ctrl
         .record_post_use_review(INCIDENT, &ic, &sec, when)
         .unwrap();
-    assert!(desk.ctrl.outstanding_reviews(when).is_empty());
+    let outstanding = desk.ctrl.outstanding_reviews(when);
+    assert_eq!(outstanding.len(), 1);
+    assert_eq!(outstanding[0].incident_id, "INC-2026-301");
+}
+
+#[test]
+fn a_use_ended_when_contact_returned_is_reviewed_from_that_end() {
+    let mut desk = Desk::declared();
+    let contact = at(600);
+    desk.ctrl.end_partition_mode("cluster-ap", contact).unwrap();
+    assert_eq!(desk.ctrl.outstanding_reviews(contact).len(), 1);
+
+    let ic = review(
+        &desk.ic.0,
+        &desk.ic.1,
+        ReviewRole::IncidentCommander,
+        before(contact),
+        REPORT,
+    );
+    let sec = review(
+        &desk.sec.0,
+        &desk.sec.1,
+        ReviewRole::SecurityReviewer,
+        contact,
+        REPORT,
+    );
+    assert_eq!(
+        desk.ctrl
+            .record_post_use_review(INCIDENT, &ic, &sec, contact),
+        Err(PartitionModeError::ReviewNotAfterModeEnded)
+    );
+    // Signed long before the declared expiry, once the mode has ended.
+    let ic = review(
+        &desk.ic.0,
+        &desk.ic.1,
+        ReviewRole::IncidentCommander,
+        contact,
+        REPORT,
+    );
+    assert_eq!(
+        desk.ctrl.end_partition_mode("cluster-ap", contact),
+        Err(PartitionModeError::NotInPartitionMode)
+    );
+
+    // A new declaration is accepted at once for the next cut.
+    let next = PartitionDeclaration {
+        incident_id: "INC-2026-302".to_owned(),
+        declared_at: at(900),
+        expires_at: at(4_500),
+        ..declaration()
+    };
+    let signatures = [
+        sign_partition_declaration(desk.alice.0.clone(), &desk.alice.1, &next).unwrap(),
+        sign_partition_declaration(desk.bob.0.clone(), &desk.bob.1, &next).unwrap(),
+    ];
+    desk.ctrl
+        .activate_partition_mode(next, &signatures, at(900))
+        .unwrap();
+    assert_eq!(
+        desk.ctrl.end_partition_mode("cluster-eu", at(900)),
+        Err(PartitionModeError::NotInPartitionMode)
+    );
+
+    // The review signed between the two cuts is not recorded during the
+    // second, but is once it ends.
+    assert_eq!(
+        desk.ctrl
+            .record_post_use_review(INCIDENT, &ic, &sec, at(1_000)),
+        Err(PartitionModeError::ReviewNotAfterModeEnded)
+    );
+    desk.ctrl
+        .end_partition_mode("cluster-ap", at(1_200))
+        .unwrap();
+    assert!(
+        desk.ctrl
+            .record_post_use_review(INCIDENT, &ic, &sec, at(1_200))
+            .unwrap()
+            .is_review_complete()
+    );
+    let outstanding = desk.ctrl.outstanding_reviews(at(1_200));
+    assert_eq!(outstanding.len(), 1);
+    assert_eq!(outstanding[0].incident_id, "INC-2026-302");
+}
+
+// ---------------------------------------------------------------- F109-3
+
+fn five_regions(signer: &SigningKey) -> GlobalRevocationTier {
+    GlobalRevocationTier::new(
+        regions(&["r1", "r2", "r3", "r4", "r5"]),
+        signer.public_key().clone(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_read_served_by_a_quorum_that_reaches_the_head_makes_a_cluster_current() {
+    let signer = key();
+    let mut tier = five_regions(&signer);
+    let mut origin = ClusterRevocationNode::new("cluster-us");
+    let killed = principal(1);
+    let _ = origin.issue_kill(&mut tier, &signer, killed.clone(), T0);
+    assert_eq!(tier.head_sequence(), 1);
+
+    tier.simulate_region_loss("r4").unwrap();
+    tier.simulate_region_loss("r5").unwrap();
+    let read = tier.authoritative_read().unwrap();
+    assert_eq!((read.healthy_regions, read.quorum), (3, 3));
+    assert!(read.is_complete());
+
+    let mut late = ClusterRevocationNode::new("late-joiner");
+    assert_eq!(late.sync_from_global(&tier, at(1)).unwrap(), 1);
+    assert!(late.is_listed(&killed));
+    assert_eq!(late.last_global_sync(), Some(at(1)));
+    assert_eq!(late.global_head(), 1);
+    assert_eq!(late.global_freshness(at(1)), Freshness::Fresh);
+}
+
+#[test]
+fn a_read_below_the_read_quorum_applies_its_kills_but_is_not_contact() {
+    let signer = key();
+    let mut tier = five_regions(&signer);
+    let mut origin = ClusterRevocationNode::new("cluster-us");
+    let killed = principal(2);
+    let _ = origin.issue_kill(&mut tier, &signer, killed.clone(), T0);
+
+    let mut current = ClusterRevocationNode::new("cluster-eu");
+    current.sync_from_global(&tier, at(1)).unwrap();
+    assert_eq!(current.last_global_sync(), Some(at(1)));
+
+    for lost in ["r3", "r4", "r5"] {
+        tier.simulate_region_loss(lost).unwrap();
+    }
+    let read = tier.authoritative_read().unwrap();
+    assert_eq!((read.healthy_regions, read.quorum), (2, 3));
+    assert!(!read.is_complete());
+
+    // The audit's reproduction: a late joiner reads from too few regions.
+    let mut late = ClusterRevocationNode::new("late-joiner");
+    assert_eq!(late.sync_from_global(&tier, at(2)).unwrap(), 1);
+    assert!(late.is_listed(&killed));
+    assert_eq!(late.last_global_sync(), None);
+    assert_eq!(late.global_freshness(at(2)), Freshness::Unverified);
+
+    // A cluster that was current keeps its earlier sync and ages on.
+    current.sync_from_global(&tier, at(10)).unwrap();
+    assert_eq!(current.last_global_sync(), Some(at(1)));
+    assert_eq!(current.global_freshness(at(10)), Freshness::Restricted);
+
+    for lost in ["r1", "r2"] {
+        tier.simulate_region_loss(lost).unwrap();
+    }
+    assert_eq!(
+        late.sync_from_global(&tier, at(3)),
+        Err(GlobalTierError::QuorumUnavailable)
+    );
+}
+
+#[test]
+fn a_read_is_complete_only_with_every_sequence_up_to_the_head() {
+    let signer = key();
+    let mut tier = five_regions(&signer);
+    let mut origin = ClusterRevocationNode::new("cluster-us");
+    for n in 0..3 {
+        let _ = origin.issue_kill(&mut tier, &signer, principal(n), T0);
+    }
+    let full = tier.authoritative_read().unwrap();
+    assert_eq!(full.head_sequence, 3);
+    assert!(full.is_complete());
+
+    let mut missing_middle = full.clone();
+    missing_middle.entries.remove(1);
+    assert!(!missing_middle.is_complete());
+
+    let mut duplicated = full.clone();
+    duplicated.entries[1] = duplicated.entries[2].clone();
+    assert!(!duplicated.is_complete());
+
+    let mut missing_last = full.clone();
+    missing_last.entries.pop();
+    assert!(!missing_last.is_complete());
+
+    let mut short_of_head = full.clone();
+    short_of_head.head_sequence = 4;
+    assert!(!short_of_head.is_complete());
+
+    let mut below_quorum = full;
+    below_quorum.healthy_regions = below_quorum.quorum.checked_sub(1).unwrap();
+    assert!(!below_quorum.is_complete());
+
+    // An empty tier read by a quorum is complete.
+    let empty = five_regions(&signer).authoritative_read().unwrap();
+    assert_eq!(empty.head_sequence, 0);
+    assert!(empty.is_complete());
 }

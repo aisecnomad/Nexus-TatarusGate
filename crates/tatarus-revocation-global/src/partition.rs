@@ -98,6 +98,9 @@ pub enum PartitionModeError {
     /// `CCA-022`).
     #[error("the two review signatures cite different reconciliation reports")]
     ReconciliationReportMismatch,
+    /// The cluster is not in partition mode, so there is nothing to end.
+    #[error("the cluster is not in partition mode")]
+    NotInPartitionMode,
 }
 
 /// Partition-mode declaration signed by two distinct authorized operators (`OBS-161`).
@@ -239,6 +242,9 @@ pub struct PartitionReviewRecord {
     pub activated_at: UnixMillis,
     /// Expiry timestamp.
     pub expires_at: UnixMillis,
+    /// When the mode was ended early because contact returned, if it was
+    /// ([`PartitionModeController::end_partition_mode`]).
+    pub ended_at: Option<UnixMillis>,
     /// Whether the incident commander has signed off post-incident review (`OPS-121`).
     pub incident_commander_reviewed: Option<PersonId>,
     /// Whether security has signed off post-incident review (`OPS-121`).
@@ -248,6 +254,20 @@ pub struct PartitionReviewRecord {
 }
 
 impl PartitionReviewRecord {
+    /// When this use of partition mode ended: when contact returned, if it was
+    /// ended then, otherwise at its expiry.
+    #[must_use]
+    pub fn mode_ended_at(&self) -> UnixMillis {
+        self.ended_at.map_or(self.expires_at, |ended| {
+            UnixMillis(ended.0.min(self.expires_at.0))
+        })
+    }
+
+    /// Whether the mode was in force at `at`.
+    fn was_in_force_at(&self, at: UnixMillis) -> bool {
+        self.activated_at.0 <= at.0 && at.0 < self.mode_ended_at().0
+    }
+
     /// Returns `true` only once BOTH incident commander AND security have reviewed (`OPS-121`).
     #[must_use]
     pub const fn is_review_complete(&self) -> bool {
@@ -261,11 +281,19 @@ impl PartitionReviewRecord {
 /// Two people means two keys: signatures are counted by distinct `PersonId`
 /// and by distinct key, so one key registered under two names is one person.
 ///
+/// Partition mode ends at its expiry, or as soon as contact returns
+/// ([`Self::end_partition_mode`]). A cluster's admission also stops honouring
+/// it on its own once the cluster has completed a full sync after the mode was
+/// activated ([`crate::ClusterRevocationNode::admit`]).
+///
 /// A new activation is not held back by an outstanding review. The mode is
-/// renewed during a long partition by a new declaration, and a review can
-/// cite the reconciliation report only once contact has returned, so such a
-/// gate would block the renewal the specification allows. Outstanding reviews
-/// are listed by [`Self::outstanding_reviews`] instead (`CCA-022`).
+/// renewed during a long partition by a new declaration, and the reconciliation
+/// report a review cites exists only once contact has returned, so such a gate
+/// would block the renewal the specification allows. A review is refused
+/// while the cluster is in partition mode, under this declaration or a renewal,
+/// and outstanding reviews are listed by [`Self::outstanding_reviews`]
+/// (`CCA-022`). That the cited report exists and covers the use is for the
+/// caller to check: this controller holds only its digest.
 #[derive(Debug, Default)]
 pub struct PartitionModeController {
     authorized_operators: BTreeMap<PersonId, PublicKey>,
@@ -374,6 +402,7 @@ impl PartitionModeController {
             declared_by_keys: verified_keys.into_iter().collect(),
             activated_at: now,
             expires_at: declaration.expires_at,
+            ended_at: None,
             incident_commander_reviewed: None,
             security_reviewed: None,
             reconciliation_report: None,
@@ -383,6 +412,52 @@ impl PartitionModeController {
         self.active_partitions
             .insert(declaration.cluster_id.clone(), declaration);
         Ok(())
+    }
+
+    /// Ends `cluster_id`'s partition mode at `now` because contact with the
+    /// global tier has returned. The record keeps `now` as the end, so the
+    /// post-use review can follow, and a new declaration is needed for the
+    /// next partition.
+    ///
+    /// # Errors
+    /// Returns [`PartitionModeError::NotInPartitionMode`] if the cluster is not
+    /// in partition mode at `now`.
+    pub fn end_partition_mode(
+        &mut self,
+        cluster_id: &str,
+        now: UnixMillis,
+    ) -> Result<(), PartitionModeError> {
+        if !self.is_in_partition_mode(cluster_id, now) {
+            return Err(PartitionModeError::NotInPartitionMode);
+        }
+        let Some(declaration) = self.active_partitions.remove(cluster_id) else {
+            return Err(PartitionModeError::NotInPartitionMode);
+        };
+        if let Some(rec) = self.review_log.get_mut(&declaration.incident_id) {
+            rec.ended_at = Some(now);
+        }
+        Ok(())
+    }
+
+    /// When the partition mode `cluster_id` is in at `now` was activated, or
+    /// `None` if it is not in partition mode.
+    #[must_use]
+    pub fn partition_active_since(&self, cluster_id: &str, now: UnixMillis) -> Option<UnixMillis> {
+        if !self.is_in_partition_mode(cluster_id, now) {
+            return None;
+        }
+        let declaration = self.active_partitions.get(cluster_id)?;
+        self.review_log
+            .get(&declaration.incident_id)
+            .map(|rec| rec.activated_at)
+    }
+
+    /// Whether any declaration for `cluster_id` had partition mode in force at
+    /// `at`.
+    fn cluster_in_mode_at(&self, cluster_id: &str, at: UnixMillis) -> bool {
+        self.review_log
+            .values()
+            .any(|rec| rec.cluster_id == cluster_id && rec.was_in_force_at(at))
     }
 
     /// Returns `true` if `cluster_id` is currently inside an active, unexpired
@@ -398,7 +473,9 @@ impl PartitionModeController {
     ///
     /// Each reviewer must hold the review role they sign in
     /// ([`Self::grant_review_role`]), both must be dated after the mode ended
-    /// (its `expires_at`) and no later than `now`, and both must cite the same
+    /// ([`PartitionReviewRecord::mode_ended_at`]) and no later than `now`, the
+    /// cluster must not have been in partition mode, under any declaration, at
+    /// either review time or at `now`, and both must cite the same
     /// reconciliation report (`CCA-022`). A reviewer is a different person,
     /// with a different key, from the other reviewer and from every declarer.
     ///
@@ -476,10 +553,17 @@ impl PartitionModeController {
                 return Err(PartitionModeError::SelfReviewDisallowed);
             }
         }
+        let ended = rec.mode_ended_at();
         for sig in [incident_commander_sig, security_reviewer_sig] {
-            if sig.reviewed_at.0 < rec.expires_at.0 || sig.reviewed_at.0 > now.0 {
+            if sig.reviewed_at.0 < ended.0
+                || sig.reviewed_at.0 > now.0
+                || self.cluster_in_mode_at(&rec.cluster_id, sig.reviewed_at)
+            {
                 return Err(PartitionModeError::ReviewNotAfterModeEnded);
             }
+        }
+        if self.cluster_in_mode_at(&rec.cluster_id, now) {
+            return Err(PartitionModeError::ReviewNotAfterModeEnded);
         }
 
         let Some(rec) = self.review_log.get_mut(incident_id) else {
@@ -497,7 +581,7 @@ impl PartitionModeController {
     pub fn outstanding_reviews(&self, now: UnixMillis) -> Vec<&PartitionReviewRecord> {
         self.review_log
             .values()
-            .filter(|rec| rec.expires_at.0 <= now.0 && !rec.is_review_complete())
+            .filter(|rec| rec.mode_ended_at().0 <= now.0 && !rec.is_review_complete())
             .collect()
     }
 

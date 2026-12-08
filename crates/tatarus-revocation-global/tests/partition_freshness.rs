@@ -457,3 +457,88 @@ fn a_tree_without_a_start_time_or_a_clock_behind_the_last_sync_is_not_trusted() 
         );
     }
 }
+
+/// Partition mode ends as soon as contact returns: once the cluster has
+/// completed a full sync after the mode was activated, its admission no longer
+/// honours the mode, and a later cut needs a new declaration.
+#[test]
+fn partition_mode_ends_when_contact_returns() {
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let tier = tier(&signer);
+    let mut here = ClusterRevocationNode::new(HERE);
+    let synced = after(T0, 10);
+    here.sync_from_global(&tier, synced).unwrap();
+
+    let declared_at = after(synced, 40 * 60);
+    let mut partitions = declared(HERE, declared_at);
+    let caller = workload("caller");
+    let local_write =
+        |node: &ClusterRevocationNode, partitions: &PartitionModeController, now: UnixMillis| {
+            admit(
+                node,
+                partitions,
+                &caller,
+                Operation::HighImpact,
+                Some((HERE, after(synced, 5))),
+                now,
+            )
+        };
+    assert_eq!(
+        local_write(&here, &partitions, after(declared_at, 60)),
+        ClusterAdmission::AllowedInPartitionMode
+    );
+    assert_eq!(
+        partitions.partition_active_since(HERE, after(declared_at, 60)),
+        Some(declared_at)
+    );
+
+    // Contact returns ten minutes in, and the cluster syncs in full.
+    let contact = after(declared_at, 600);
+    here.sync_from_global(&tier, contact).unwrap();
+    // A second cut: twenty minutes after that sync, the hour-long declaration
+    // has not expired, but it no longer stands in for the ladder.
+    let second_cut = after(contact, 20 * 60);
+    assert!(partitions.is_in_partition_mode(HERE, second_cut));
+    assert_eq!(
+        local_write(&here, &partitions, second_cut),
+        ClusterAdmission::Stale(here.global_freshness(second_cut))
+    );
+    assert_eq!(here.global_freshness(second_cut), Freshness::Contained);
+
+    // Ending the mode records the end and frees the cluster for a new one.
+    partitions.end_partition_mode(HERE, contact).unwrap();
+    assert!(!partitions.is_in_partition_mode(HERE, contact));
+    assert_eq!(partitions.partition_active_since(HERE, contact), None);
+    let rec = partitions.review_records()[0];
+    assert_eq!(rec.ended_at, Some(contact));
+    assert_eq!(rec.mode_ended_at(), contact);
+    assert_eq!(
+        partitions.end_partition_mode(HERE, contact),
+        Err(tatarus_revocation_global::PartitionModeError::NotInPartitionMode)
+    );
+}
+
+/// A full sync at the very instant partition mode was activated is contact:
+/// the mode is not in force for it (the stricter reading of a tie).
+#[test]
+fn a_sync_at_the_instant_of_activation_counts_as_contact() {
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let tier = tier(&signer);
+    let mut here = ClusterRevocationNode::new(HERE);
+    let declared_at = after(T0, 10);
+    here.sync_from_global(&tier, declared_at).unwrap();
+    let partitions = declared(HERE, declared_at);
+    let caller = workload("caller");
+    let now = after(declared_at, 60);
+    assert_eq!(
+        admit(
+            &here,
+            &partitions,
+            &caller,
+            Operation::HighImpact,
+            Some((HERE, after(declared_at, 1))),
+            now,
+        ),
+        ClusterAdmission::Stale(Freshness::SustainedPartition)
+    );
+}

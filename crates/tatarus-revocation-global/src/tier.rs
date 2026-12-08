@@ -353,13 +353,32 @@ impl GlobalRevocationTier {
         Ok((entry, committed))
     }
 
+    /// The sequence of the last kill committed, or 0 before the first.
+    /// Sequences run from 1 with no gaps: one is spent only by a commit that
+    /// reached quorum.
+    #[must_use]
+    pub const fn head_sequence(&self) -> u64 {
+        self.next_sequence.saturating_sub(1)
+    }
+
     /// Reads the authoritative union of verified entries from all healthy regions
     /// (`DEP-074`, `DEP-207`: zero restore delay on whole-region loss).
     ///
     /// # Errors
     /// Returns [`GlobalTierError::QuorumUnavailable`] if zero healthy regions remain.
     pub fn authoritative_entries(&self) -> Result<Vec<SignedGlobalRevocation>, GlobalTierError> {
-        if self.healthy_region_count() == 0 {
+        self.authoritative_read().map(|read| read.entries)
+    }
+
+    /// Reads the union of verified entries from all healthy regions, with the
+    /// evidence needed to tell whether it is the whole list (`F109-3`): how
+    /// many healthy regions served it, the commit quorum, and the tier's head.
+    ///
+    /// # Errors
+    /// Returns [`GlobalTierError::QuorumUnavailable`] if zero healthy regions remain.
+    pub fn authoritative_read(&self) -> Result<AuthoritativeRead, GlobalTierError> {
+        let healthy_regions = self.healthy_region_count();
+        if healthy_regions == 0 {
             return Err(GlobalTierError::QuorumUnavailable);
         }
         let mut merged = BTreeMap::new();
@@ -372,7 +391,42 @@ impl GlobalRevocationTier {
                 }
             }
         }
-        Ok(merged.into_values().collect())
+        Ok(AuthoritativeRead {
+            entries: merged.into_values().collect(),
+            head_sequence: self.head_sequence(),
+            healthy_regions,
+            quorum: self.quorum_size(),
+        })
+    }
+}
+
+/// One read of the global tier, with the evidence needed to judge whether it
+/// is the whole authoritative list (`F109-3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthoritativeRead {
+    /// Verified entries in sequence order.
+    pub entries: Vec<SignedGlobalRevocation>,
+    /// The tier's head when it was read ([`GlobalRevocationTier::head_sequence`]).
+    pub head_sequence: u64,
+    /// Healthy regions that served the read.
+    pub healthy_regions: usize,
+    /// The commit quorum ([`GlobalRevocationTier::quorum_size`]).
+    pub quorum: usize,
+}
+
+impl AuthoritativeRead {
+    /// Whether this read is the whole list: a quorum of healthy regions
+    /// served it, so it meets every commit quorum, and it holds every
+    /// sequence from 1 to the head, each verified (`F109-3`).
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.healthy_regions >= self.quorum
+            && u64::try_from(self.entries.len()).is_ok_and(|n| n == self.head_sequence)
+            && self
+                .entries
+                .iter()
+                .zip(1_u64..)
+                .all(|(entry, expected)| entry.sequence == expected)
     }
 }
 
@@ -650,9 +704,10 @@ impl ClusterRevocationNode {
         if !self.connected_to_global {
             return Err(GlobalTierError::QuorumUnavailable);
         }
-        let entries = tier.authoritative_entries()?;
+        let read = tier.authoritative_read()?;
+        let complete = read.is_complete();
         let mut newly_applied = 0_usize;
-        for entry in entries {
+        for entry in read.entries {
             self.global_head = self.global_head.max(entry.sequence);
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 self.applied_sequences.entry(entry.sequence)
@@ -662,10 +717,17 @@ impl ClusterRevocationNode {
                 newly_applied = newly_applied.saturating_add(1);
             }
         }
-        // The read was the whole authoritative list, so the cluster is now
-        // current as of `now`. Only this full sync counts as contact with the
+        // Every entry read is applied: an extra revocation never widens access.
+        // But only a read that is the whole list makes the cluster current
+        // (`F109-3`), and only such a full sync counts as contact with the
         // global tier: committing a kill does not show what others committed.
-        self.last_global_sync = Some(now);
+        if complete {
+            self.global_head = self.global_head.max(read.head_sequence);
+            self.last_global_sync = Some(
+                self.last_global_sync
+                    .map_or(now, |prev| UnixMillis(prev.0.max(now.0))),
+            );
+        }
         Ok(newly_applied)
     }
 
@@ -739,7 +801,9 @@ impl ClusterRevocationNode {
     ///   issued elsewhere during the partition is not seen: that is the
     ///   exposure the two signers accepted. Calls on trees from other clusters
     ///   still follow the ladder, and partition mode never stands in for a
-    ///   cluster that has never synced.
+    ///   cluster that has never synced. Partition mode ends as soon as contact
+    ///   returns: once this cluster has completed a full sync after the mode
+    ///   was activated, it is no longer honoured, whatever its expiry.
     pub fn admit(
         &self,
         call: &ClusterCall<'_>,
@@ -759,10 +823,11 @@ impl ClusterRevocationNode {
         let tree_starts_here = call
             .tree
             .is_none_or(|tree| tree.origin_cluster == self.cluster_id);
-        if view.freshness != Freshness::Unverified
-            && tree_starts_here
-            && partitions.is_in_partition_mode(&self.cluster_id, now)
-        {
+        let partition_in_force = partitions
+            .partition_active_since(&self.cluster_id, now)
+            .zip(self.last_global_sync)
+            .is_some_and(|(since, synced)| synced.0 < since.0);
+        if view.freshness != Freshness::Unverified && tree_starts_here && partition_in_force {
             return ClusterAdmission::AllowedInPartitionMode;
         }
         ClusterAdmission::Stale(view.freshness)

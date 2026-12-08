@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 507 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 515 named tests.
 
 ## By section
 
@@ -3753,6 +3753,7 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
 - `tatarus-revocation-global::property_invariants::losing_any_single_region_preserves_all_committed_kills`
+- `tatarus-revocation-global::audit_regressions::a_read_served_by_a_quorum_that_reaches_the_head_makes_a_cluster_current`
 
 ### DEP-233: A kill that a lost cluster had forwarded is in the global list
 
@@ -3792,7 +3793,7 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails when any sample exceeds 5,000 ms, when some cluster never applied a drill kill, or when the newest sample is more than three drill intervals (180 s) old.
+**Shows.** CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails when any sample in the window exceeds 5,000 ms, when some cluster never applied a drill kill, or when the newest sample is more than three drill intervals (180 s) old. A flood of passing samples cannot push a failure out of the window, and the report gives the largest gap between drills.
 
 **Does not show.** Measured network propagation across live multi-region clusters.
 
@@ -3801,6 +3802,8 @@ Tests:
 - `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
 - `tatarus-revocation-global::audit_regressions::a_kill_some_cluster_never_applied_fails_the_gate`
 - `tatarus-revocation-global::audit_regressions::a_report_whose_newest_sample_is_stale_does_not_pass`
+- `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_never_drops_a_failure_for_room`
+- `tatarus-revocation-global::audit_regressions::the_report_shows_the_largest_gap_between_drills`
 
 ### OPS-026: A bypass cannot lift a revocation
 
@@ -3829,7 +3832,7 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** CrossClusterKillDrill enforces the 60-second schedule: a drill is due when the clock reads earlier than the last drill, and a sample dated after the current time is refused. It keeps samples in issue order, so samples older than 30 days are evicted whatever order they arrived in, keeps at most 86,400, and computes rolling p50/p95/p99 percentiles.
+**Shows.** CrossClusterKillDrill enforces the 60-second schedule: a drill is due when the clock reads earlier than the last drill, and a sample dated after the current time is refused. It keeps samples in issue order, so samples older than 30 days are evicted whatever order they arrived in, keeps at most 86,400 (dropping the oldest passing sample first), and computes rolling p50/p95/p99 percentiles.
 
 **Does not show.** Continuous scheduled execution against live remote clusters.
 
@@ -3839,15 +3842,16 @@ Tests:
 - `tatarus-revocation-global::audit_regressions::a_drill_sample_dated_in_the_future_is_refused_and_does_not_hold_off_the_drill`
 - `tatarus-revocation-global::audit_regressions::a_clock_behind_the_last_drill_makes_a_drill_due`
 - `tatarus-revocation-global::audit_regressions::samples_that_arrive_out_of_order_are_evicted_oldest_first`
-- `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_drops_the_oldest`
+- `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_never_drops_a_failure_for_room`
+- `tatarus-revocation-global::audit_regressions::a_drill_of_failures_only_drops_the_oldest_past_the_bound`
 
 ### OPS-121: Every use of partition mode is reviewed by the incident commander and security
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until an incident commander and security, each holding that review role, sign reviews dated after the mode ended and no later than they are recorded, both citing the same reconciliation report digest. Neither reviewer may be a declarer or hold a declarer's key, and the two reviewers may not share a key. Uses that have ended without a complete review are listed; they do not block a renewal.
+**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until an incident commander and security, each holding that review role, sign reviews dated after the mode ended and no later than they are recorded, both citing the same reconciliation report digest. A mode ends at its declared expiry, or earlier when end_partition_mode records that contact returned. No review is signed or recorded while partition mode is in force for that cluster, a renewal included. Neither reviewer may be a declarer or hold a declarer's key, and the two reviewers may not share a key. Uses that have ended without a complete review are listed; they do not block a renewal.
 
-**Does not show.** External ticketing/audit workflow integration. Partition mode ending as soon as contact returns is not modelled: a review can be recorded only from the declared expiry on.
+**Does not show.** External ticketing/audit workflow integration. Calling end_partition_mode when contact returns is the operator's duty; admission stops honouring the mode on its own once a full sync completes (RMP-059). Checking that the cited reconciliation report exists is the caller's duty.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
@@ -3856,6 +3860,7 @@ Tests:
 - `tatarus-revocation-global::audit_regressions::both_reviewers_must_cite_the_same_reconciliation_report`
 - `tatarus-revocation-global::audit_regressions::a_reviewer_who_shares_a_key_with_a_declarer_or_the_other_reviewer_is_refused`
 - `tatarus-revocation-global::audit_regressions::ended_unreviewed_uses_are_listed_and_do_not_block_a_renewal`
+- `tatarus-revocation-global::audit_regressions::a_use_ended_when_contact_returned_is_reviewed_from_that_end`
 
 ### CMP-067: The map from sub to a person is a single record that can be erased
 
@@ -4275,7 +4280,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode. A cluster cut off from the global tier follows the degradation ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores work only for trees that start in the cluster.
+**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode. A cluster cut off from the global tier follows the degradation ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores work only for trees that start in the cluster, until a full sync completes after the mode was activated. A sync is full only if a read quorum of regions served it and it holds every sequence up to the global head; a partial read still applies its kills but leaves the cluster's freshness as it was.
 
 **Does not show.** Live multi-cluster Enterprise deployment and network transport.
 
@@ -4285,6 +4290,10 @@ Tests:
 - `tatarus-revocation-global::partition_freshness::a_cluster_that_has_never_synced_admits_nothing`
 - `tatarus-revocation-global::partition_freshness::a_partitioned_cluster_follows_the_degradation_ladder`
 - `tatarus-revocation-global::partition_freshness::partition_mode_restores_local_trees_only_and_never_lifts_a_kill`
+- `tatarus-revocation-global::partition_freshness::partition_mode_ends_when_contact_returns`
+- `tatarus-revocation-global::partition_freshness::a_sync_at_the_instant_of_activation_counts_as_contact`
+- `tatarus-revocation-global::audit_regressions::a_read_below_the_read_quorum_applies_its_kills_but_is_not_contact`
+- `tatarus-revocation-global::audit_regressions::a_read_is_complete_only_with_every_sequence_up_to_the_head`
 
 ### RMP-062: Phase 2 exit: policy evaluation takes under 100 µs
 
