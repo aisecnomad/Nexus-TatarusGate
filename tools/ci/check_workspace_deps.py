@@ -91,6 +91,15 @@ def check_workspace(root: Path) -> list[str]:
     if not isinstance(ws_deps, dict):
         return [f"{root_manifest}: [workspace.dependencies] must be a table"]
 
+    if "patch" in root_doc:
+        errors.append("Cargo.toml:[patch] overrides are forbidden by workspace dependency policy")
+    if "replace" in root_doc:
+        errors.append("Cargo.toml:[replace] overrides are forbidden by workspace dependency policy")
+
+    manifests = _member_manifests(root, workspace)
+    member_dirs = {m.parent.resolve() for m in manifests}
+    third_party_ws_deps: set[str] = set()
+
     # 1. Validate [workspace.dependencies].
     for name, spec in sorted(ws_deps.items()):
         if isinstance(spec, str):
@@ -102,13 +111,33 @@ def check_workspace(root: Path) -> list[str]:
             errors.append(f"Cargo.toml:[workspace.dependencies].{name}: invalid dependency spec")
             continue
         if "path" in spec:
-            # Internal workspace crate.
+            # Internal workspace crate must resolve strictly to a declared workspace member
+            # and must not carry git/registry/default-features bypass keys.
+            raw_path = spec.get("path")
+            if not isinstance(raw_path, str):
+                errors.append(f"Cargo.toml:[workspace.dependencies].{name}: `path` must be a string")
+            else:
+                resolved = (root / raw_path).resolve()
+                if resolved not in member_dirs:
+                    errors.append(
+                        f"Cargo.toml:[workspace.dependencies].{name}: path `{raw_path}` is not a declared workspace member"
+                    )
+            for forbidden in ("git", "registry", "default-features", "default_features", "features"):
+                if forbidden in spec:
+                    errors.append(
+                        f"Cargo.toml:[workspace.dependencies].{name}: internal path dependency must not set `{forbidden}`"
+                    )
             continue
+        third_party_ws_deps.add(name)
         if "git" in spec:
             errors.append(f"Cargo.toml:[workspace.dependencies].{name}: git dependencies are forbidden")
         if "registry" in spec:
             errors.append(
                 f"Cargo.toml:[workspace.dependencies].{name}: custom registry `{spec['registry']}` is forbidden"
+            )
+        if "default_features" in spec:
+            errors.append(
+                f"Cargo.toml:[workspace.dependencies].{name}: legacy `default_features` key is forbidden; use `default-features = false`"
             )
         version = spec.get("version")
         if not isinstance(version, str) or not EXACT_VERSION_RE.match(version):
@@ -121,7 +150,6 @@ def check_workspace(root: Path) -> list[str]:
             )
 
     # 2. Validate every workspace member Cargo.toml.
-    manifests = _member_manifests(root, workspace)
     if not manifests:
         errors.append("Cargo.toml: no workspace member manifests matched [workspace].members")
         return errors
@@ -146,9 +174,20 @@ def check_workspace(root: Path) -> list[str]:
                     errors.append(f"{loc}: invalid dependency spec")
                     continue
                 if "path" in spec:
-                    # Internal workspace crate declared by relative path.
-                    if "features" in spec or "default-features" in spec:
-                        errors.append(f"{loc}: member must not set `features` or `default-features`")
+                    raw_path = spec.get("path")
+                    if not isinstance(raw_path, str):
+                        errors.append(f"{loc}: `path` must be a string")
+                    else:
+                        resolved = (manifest.parent / raw_path).resolve()
+                        if resolved not in member_dirs:
+                            errors.append(
+                                f"{loc}: path `{raw_path}` is not a declared workspace member"
+                            )
+                    for forbidden in ("git", "registry", "features", "default-features", "default_features"):
+                        if forbidden in spec:
+                            errors.append(
+                                f"{loc}: internal path dependency must not set `{forbidden}`"
+                            )
                     continue
                 if spec.get("workspace") is not True:
                     errors.append(
@@ -164,12 +203,28 @@ def check_workspace(root: Path) -> list[str]:
                         errors.append(
                             f"{loc}: member must not add `features = {spec['features']!r}`; declare the single feature set in [workspace.dependencies]"
                         )
-                if "default-features" in spec:
+                if "default-features" in spec or "default_features" in spec:
                     errors.append(
-                        f"{loc}: member must not override `default-features`; declare it in [workspace.dependencies]"
+                        f"{loc}: member must not override `default-features`/`default_features`; declare it in [workspace.dependencies]"
                     )
                 if spec.get("workspace") is True and name not in ws_deps:
                     errors.append(f"{loc}: `workspace = true` references `{name}` which is missing from [workspace.dependencies]")
+
+        # Reject member [features] entries that activate features on third-party workspace dependencies.
+        features_table = doc.get("features")
+        if isinstance(features_table, dict):
+            for feat_name, entries in sorted(features_table.items()):
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, str) or "/" not in entry:
+                        continue
+                    dep_part = entry.split("/", 1)[0].rstrip("?")
+                    dep_part = dep_part.removeprefix("dep:")
+                    if dep_part in third_party_ws_deps:
+                        errors.append(
+                            f"{rel}:[features].{feat_name}: must not activate third-party feature `{entry}`; declare features in [workspace.dependencies]"
+                        )
 
     return errors
 

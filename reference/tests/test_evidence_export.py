@@ -113,3 +113,12 @@ class ReceiptExport(unittest.TestCase):
         self.assertEqual(output.getvalue(), before)
         self.assertEqual(evidence.verify(self.db, self.key.public_key())[0], 3)
         self.assert_refused(self.export("--head", head))
+
+    def test_sync_anchor_refuses_live_receipt_truncation(self):
+        self.append()
+        self.append()
+        evidence.sync_anchor(self.db, self.key)
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("DELETE FROM receipt WHERE seq = 2")
+        with self.assertRaisesRegex(ValueError, "regressed below signed anchor"):
+            evidence.sync_anchor(self.db, self.key)

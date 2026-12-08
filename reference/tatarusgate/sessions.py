@@ -2,6 +2,7 @@
 
 import hashlib
 import http.client
+import threading
 import time
 from dataclasses import dataclass
 
@@ -52,12 +53,14 @@ class EdgeGrant:
 
 
 class SessionTrees:
-    def __init__(self, path, now):
+    def __init__(self, path, now, *, anchor_key=None):
         self.path = path
         self.now = now
+        self._anchor_key = anchor_key
         # Resident in-memory map of latest EdgeGrant per session handle so
         # background polling follows token refreshes instead of stalling on a
         # superseded fingerprint (TG-AUD-035). Never persisted to SQLite.
+        self._grants_lock = threading.Lock()
         self._live_grants: dict[str, EdgeGrant] = {}
         # Also install the schema on an existing reference evidence database.
         with evidence.transaction(path, write=True) as db:
@@ -91,7 +94,10 @@ class SessionTrees:
             owner, = db.execute("SELECT handle FROM idp_tree WHERE txn=?", (txn,)).fetchone()
             if owner != grant.handle:
                 raise ValueError("delegation tree already belongs to another session")
-        self._live_grants[grant.handle] = grant
+        with self._grants_lock:
+            existing = self._live_grants.get(grant.handle)
+            if existing is None or grant.issued > existing.issued:
+                self._live_grants[grant.handle] = grant
 
     def mint(self, grant, txn, issue):
         with evidence.transaction(self.path, write=True) as db:
@@ -142,8 +148,11 @@ class SessionTrees:
             db.execute("UPDATE idp_session SET closed=1 WHERE handle=?", (grant.handle,))
             db.execute("""INSERT OR IGNORE INTO revoked(txn)
                           SELECT txn FROM idp_tree WHERE handle=? AND expires>?""", (grant.handle, self.now()))
-            self._live_grants.pop(grant.handle, None)
-            return "inactive"
+            with self._grants_lock:
+                self._live_grants.pop(grant.handle, None)
+        if self._anchor_key is not None:
+            evidence.sync_anchor(self.path, self._anchor_key)
+        return "inactive"
 
     def scheduled_checks(self, grant, introspect, *, clock=time.monotonic, sleep=time.sleep):
         """Poll a session handle on monotonic deadlines, handing off across token refreshes until its last tree ends (TG-AUD-035)."""
@@ -153,20 +162,26 @@ class SessionTrees:
         while True:
             sleep(max(0, due - clock()))
             started = clock()
-            latest = self._live_grants.get(handle)
+            with self._grants_lock:
+                latest = self._live_grants.get(handle)
             if latest is not None and latest.issued > current.issued:
                 current = latest
             status = self.poll(current, introspect)
-            if status == "idle":
+            for _ in range(4):
+                if status != "idle":
+                    break
                 # TG-AUD-035: If a refreshed edge token superseded `current`
                 # mid-poll, hand off to the refreshed grant rather than stopping
                 # logout monitoring.
-                refreshed = self._live_grants.get(handle)
-                if refreshed is not None and refreshed.fingerprint != current.fingerprint:
-                    with evidence.transaction(self.path) as db:
-                        if self._has_live_handle(db, handle):
-                            current = refreshed
-                            status = self.poll(current, introspect)
+                with self._grants_lock:
+                    refreshed = self._live_grants.get(handle)
+                if refreshed is None or refreshed.fingerprint == current.fingerprint:
+                    break
+                with evidence.transaction(self.path) as db:
+                    if not self._has_live_handle(db, handle):
+                        break
+                current = refreshed
+                status = self.poll(current, introspect)
             yield started, status
             if status in ("idle", "inactive"):
                 return

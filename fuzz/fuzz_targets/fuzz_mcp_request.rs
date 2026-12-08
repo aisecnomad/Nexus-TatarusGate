@@ -40,11 +40,9 @@ fn build_headers(raw: &[u8]) -> HeaderMap {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let split = data.iter().position(|&b| b == 0).unwrap_or(0);
-    let (hdr_bytes, body_bytes) = if split < data.len() {
-        (&data[..split], &data[split + 1..])
-    } else {
-        (&[][..], data)
+    let (hdr_bytes, body_bytes) = match data.iter().position(|&b| b == 0) {
+        Some(split) => (&data[..split], &data[split + 1..]),
+        None => (&[][..], data),
     };
 
     let mut headers_variants = vec![build_headers(hdr_bytes)];

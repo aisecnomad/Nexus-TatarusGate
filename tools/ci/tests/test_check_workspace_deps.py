@@ -102,6 +102,39 @@ class CheckWorkspaceDeps(unittest.TestCase):
         errors = cwd.check_workspace(self.root)
         self.assertTrue(any("git dependencies are forbidden" in e for e in errors), errors)
 
+    def test_patch_snake_case_path_escape_and_member_feature_unification_fail(self):
+        # 1. [patch.crates-io] is rejected.
+        _write(
+            self.root / "Cargo.toml",
+            '[workspace]\nmembers = ["crates/*"]\n\n[workspace.dependencies]\n'
+            'serde = { version = "=1.0.229", default-features = false }\n\n'
+            '[patch.crates-io]\nserde = { git = "https://example.com/evil" }\n',
+        )
+        _write(
+            self.root / "crates" / "demo" / "Cargo.toml",
+            '[package]\nname = "demo"\nversion = "0.1.0"\n\n[dependencies]\nserde.workspace = true\n',
+        )
+        errors = cwd.check_workspace(self.root)
+        self.assertTrue(any("[patch]" in e for e in errors), errors)
+
+        # 2. Legacy snake_case `default_features = true` and member `[features]` unification fail.
+        _write(
+            self.root / "Cargo.toml",
+            '[workspace]\nmembers = ["crates/*"]\n\n[workspace.dependencies]\n'
+            'serde = { version = "=1.0.229", default-features = false }\n',
+        )
+        _write(
+            self.root / "crates" / "demo" / "Cargo.toml",
+            '[package]\nname = "demo"\nversion = "0.1.0"\n\n[dependencies]\n'
+            'serde = { workspace = true, default_features = true }\n'
+            'rogue = { path = "../../outside" }\n\n'
+            '[features]\ndefault = ["serde/derive"]\n',
+        )
+        errors = cwd.check_workspace(self.root)
+        self.assertTrue(any("default_features" in e for e in errors), errors)
+        self.assertTrue(any("not a declared workspace member" in e for e in errors), errors)
+        self.assertTrue(any("must not activate third-party feature" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

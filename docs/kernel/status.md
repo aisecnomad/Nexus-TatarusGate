@@ -250,7 +250,7 @@ service binaries, Helm packaging, and GPU/auditor inference services).
   response paths) live under [`fuzz/`](../../fuzz/README.md) and run on PRs and
   a weekly schedule via
   [`.github/workflows/fuzz.yml`](../../.github/workflows/fuzz.yml) alongside
-  the `67` `proptest!` suites; dedicated persistent corpus minimization,
+  the `68` `proptest!` suites; dedicated persistent corpus minimization,
   long-horizon production campaigns, and fuzzing of later-phase crates remain
   open.
 - **Live cluster operational gates:** `Verified CI` runs on every PR and push

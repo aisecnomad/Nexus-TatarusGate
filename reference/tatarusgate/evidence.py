@@ -124,17 +124,48 @@ def read_anchor(anchor_path, public_key):
 
 
 def sync_anchor(db_path, key, anchor_path=None):
-    """Snapshot the committed receipt head, active route, and revocation set into the signed anchor."""
+    """Snapshot the committed receipt head, active route, and revocation set into the signed anchor.
+
+    Enforces monotonicity against any existing signed anchor so a live SQLite
+    truncation, history rewrite, or active-route rollback cannot be re-signed.
+    Note: in the single-node reference rig, ``head.anchor.json`` sits alongside
+    ``audit.key`` on disk, so it detects SQLite-only tampering rather than a
+    full-filesystem attacker holding ``audit.key``.
+    """
     target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
     lock_path = target.with_suffix(".lock")
     with _ANCHOR_LOCK:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            prev = read_anchor(target, key.public_key()) if target.exists() else None
             with transaction(Path(db_path)) as conn:
                 tail = conn.execute("SELECT seq,body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
                 count, head = (0, GENESIS) if tail is None else (tail[0], digest(parse(tail[1])))
                 payload = _state_seal_payload(conn, count, head)
+                if prev is not None:
+                    if count < prev["count"]:
+                        raise ValueError("evidence receipt chain regressed below signed anchor")
+                    if prev["count"] > 0:
+                        prev_row = conn.execute(
+                            "SELECT body FROM receipt WHERE seq=?", (prev["count"],)
+                        ).fetchone()
+                        if prev_row is None or digest(parse(prev_row[0])) != prev["head"]:
+                            raise ValueError("evidence receipt chain diverged from signed anchor")
+                    if prev["active"] is not None:
+                        if payload["active"] is None or payload["active"][0] < prev["active"][0]:
+                            raise ValueError("active route generation regressed below signed anchor")
+                    # Ensure every signed local_revocation receipt remains enforced in `revoked`.
+                    signed_revs = {
+                        r["txn"]
+                        for (raw_body,) in conn.execute("SELECT body FROM receipt")
+                        if (r := parse(raw_body)).get("reason") == "local_revocation"
+                        and isinstance(r.get("txn"), str)
+                    }
+                    if signed_revs:
+                        present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
+                        if not signed_revs.issubset(present):
+                            raise ValueError("revoked table missing signed local_revocation entries")
             write_anchor(target, key, payload)
             return payload
         finally:
@@ -190,27 +221,41 @@ def verify_snapshot(conn, public_key, *, anchor_payload=None):
     return count, previous
 
 
+@contextmanager
+def _shared_anchor_lock(anchor_path):
+    if anchor_path is None:
+        yield
+        return
+    lock_path = Path(anchor_path).with_suffix(".lock")
+    with _ANCHOR_LOCK:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
 def verify(path, public_key, *, anchor_path=None):
-    anchor_payload = None
-    if anchor_path is not None:
-        anchor_payload = read_anchor(anchor_path, public_key)
-    with transaction(path) as conn:
-        return verify_snapshot(conn, public_key, anchor_payload=anchor_payload)
+    with _shared_anchor_lock(anchor_path):
+        anchor_payload = read_anchor(anchor_path, public_key) if anchor_path is not None else None
+        with transaction(path) as conn:
+            return verify_snapshot(conn, public_key, anchor_payload=anchor_payload)
 
 
 def export_verified(path, public_key, output, *, expected_head=None, anchor_path=None):
     """Authenticate the entire SQLite snapshot before writing its wire receipts."""
-    anchor_payload = None
-    if anchor_path is not None:
-        anchor_payload = read_anchor(anchor_path, public_key)
-    with transaction(path) as conn:
-        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-        if mode != "wal":
-            raise RuntimeError(f"expected WAL journal mode, got {mode!r}")
-        count, head = verify_snapshot(conn, public_key, anchor_payload=anchor_payload)
-        if expected_head is not None and head != expected_head:
-            raise ValueError("receipt head differs from the expected head")
-        # The read transaction keeps both scans on the same WAL snapshot.
-        for wire, in conn.execute("SELECT wire FROM receipt ORDER BY seq"):
-            output.write(wire + b"\n")
-    return count, head
+    with _shared_anchor_lock(anchor_path):
+        anchor_payload = read_anchor(anchor_path, public_key) if anchor_path is not None else None
+        with transaction(path) as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if mode != "wal":
+                raise RuntimeError(f"expected WAL journal mode, got {mode!r}")
+            count, head = verify_snapshot(conn, public_key, anchor_payload=anchor_payload)
+            if expected_head is not None and head != expected_head:
+                raise ValueError("receipt head differs from the expected head")
+            # The read transaction keeps both scans on the same WAL snapshot.
+            for wire, in conn.execute("SELECT wire FROM receipt ORDER BY seq"):
+                output.write(wire + b"\n")
+        return count, head

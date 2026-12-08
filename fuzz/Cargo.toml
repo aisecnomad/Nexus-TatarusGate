@@ -17,7 +17,7 @@ cargo-fuzz = true
 [dependencies]
 # The libFuzzer runtime and the `fuzz_target!` macro, exact-pinned like every
 # other dependency in this repository (see docs/how-to/add-a-dependency.md).
-http = "=1.6.0"
+http = { version = "=1.6.0", default-features = false, features = ["std"] }
 libfuzzer-sys = "=0.4.13"
 
 # The crates under test, from this checkout. `cargo fuzz` compiles them with

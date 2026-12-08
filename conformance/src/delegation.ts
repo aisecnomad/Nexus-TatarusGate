@@ -193,13 +193,13 @@ export function exchange(
     input.effect === "destructive" ||
     (input.actionClass === "external_sink" && tainted && tree.sensitive);
 
-  // TG-AUD-010: Refuse unverified caller-supplied approvalDigest when invoked from Gate 7.
+  // TG-AUD-010: Never trust an unverified caller-supplied approvalDigest; require a verified approval argument.
   let boundApproval: string | undefined;
-  if (verifiedApproval === null) {
+  if (verifiedApproval == null) {
     if (needsApproval || input.approvalDigest !== undefined) {
       return { ok: false, error: "approval_required", http: 403 };
     }
-  } else if (verifiedApproval !== undefined) {
+  } else {
     if (!SHA256_HEX.test(verifiedApproval.digest)) {
       return { ok: false, error: "approval_required", http: 403 };
     }
@@ -207,11 +207,6 @@ export function exchange(
       return { ok: false, error: "approval_required", http: 403 };
     }
     boundApproval = verifiedApproval.digest;
-  } else if (input.approvalDigest !== undefined) {
-    if (!SHA256_HEX.test(input.approvalDigest)) {
-      return { ok: false, error: "approval_required", http: 403 };
-    }
-    boundApproval = input.approvalDigest;
   }
   if (needsApproval && !boundApproval) {
     return { ok: false, error: "approval_required", http: 403 };

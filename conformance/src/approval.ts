@@ -45,11 +45,57 @@ export interface ApprovalSubjectV1 {
   preview: PreviewBindingV1;
 }
 
+const PREFIXED_SHA256_RE = /^sha256:[0-9a-f]{64}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
 /** Converts an `ApprovalSubjectV1` into the exact canonical JSON object hashed by `H`. */
 export function approvalSubjectV1ToJson(subject: ApprovalSubjectV1): Record<string, Json> {
+  if (subject.schema !== undefined && subject.schema !== APPROVAL_SUBJECT_V1_SCHEMA) {
+    throw new Error(`unexpected approval subject schema: ${subject.schema}`);
+  }
+  if (subject.actor_chain.length === 0 || subject.actor_chain.length > 32) {
+    throw new Error("actor_chain must contain 1..=32 entries");
+  }
+  if (subject.holding_rules.length === 0 || subject.holding_rules.length > 32) {
+    throw new Error("holding_rules must contain 1..=32 entries");
+  }
+  if (!Number.isSafeInteger(subject.expires_at_ms) || subject.expires_at_ms <= 0) {
+    throw new Error("expires_at_ms must be a positive safe integer");
+  }
+  if (
+    subject.arguments === null ||
+    typeof subject.arguments !== "object" ||
+    Array.isArray(subject.arguments)
+  ) {
+    throw new Error("arguments must be a JSON object");
+  }
+  if (!PREFIXED_SHA256_RE.test(subject.tool_pin)) {
+    throw new Error("tool_pin must be sha256:<64 lowercase hex>");
+  }
+  if (!subject.ticket_nonce || CONTROL_CHAR_RE.test(subject.ticket_nonce)) {
+    throw new Error("ticket_nonce must be non-empty without control characters");
+  }
+  if (
+    !subject.policy_version ||
+    Buffer.byteLength(subject.policy_version, "utf8") > 256 ||
+    CONTROL_CHAR_RE.test(subject.policy_version)
+  ) {
+    throw new Error("policy_version must be 1..=256 UTF-8 bytes without control characters");
+  }
+  if (
+    subject.idempotency_key !== null &&
+    (Buffer.byteLength(subject.idempotency_key, "utf8") > 256 ||
+      CONTROL_CHAR_RE.test(subject.idempotency_key))
+  ) {
+    throw new Error("idempotency_key must be <=256 UTF-8 bytes without control characters");
+  }
+
   const preview: Record<string, Json> = Object.create(null);
   preview.mode = subject.preview.mode;
   if (subject.preview.mode === "digest") {
+    if (!PREFIXED_SHA256_RE.test(subject.preview.digest)) {
+      throw new Error("preview.digest must be sha256:<64 lowercase hex>");
+    }
     preview.digest = subject.preview.digest;
     preview.enforced_at_commit = subject.preview.enforced_at_commit;
   }

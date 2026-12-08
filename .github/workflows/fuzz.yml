@@ -1,9 +1,9 @@
 # Continuous fuzzing for the untrusted parse surfaces.
 #
-# Five libFuzzer targets (fuzz/fuzz_targets/) drive the code that first
+# Six libFuzzer targets (fuzz/fuzz_targets/) drive the code that first
 # touches untrusted bytes: canonical-JSON parsing and canonicalisation
 # (tatarus-canon), JSON-Schema compile and validate (tatarus-schema), and
-# MCP SSE streams and tool-call responses (tatarus-mcp). Their bounds are
+# MCP SSE streams, client requests, and tool-call responses (tatarus-mcp). Their bounds are
 # the same limits the gateway applies; a crash, a hang or a stack overflow
 # is a finding, a clean refusal is not.
 #
@@ -86,7 +86,7 @@ jobs:
             echo "::error::Invalid fuzz budget seconds: $BUDGET_SECONDS (must be 1..3600)" >&2
             exit 1
           fi
-          for target in fuzz_canon_parse fuzz_schema_compile fuzz_schema_validate fuzz_mcp_sse fuzz_mcp_response; do
+          for target in fuzz_canon_parse fuzz_schema_compile fuzz_schema_validate fuzz_mcp_sse fuzz_mcp_request fuzz_mcp_response; do
             case "$target" in
               fuzz_schema_compile) max_len=131072 ;;
               fuzz_mcp_response)   max_len=4198400 ;;

@@ -488,12 +488,38 @@ test("delegation exchange enforces exp capping, sub binding, parent iat/exp boun
   assert.equal(tooDeep.ok, false);
   if (!tooDeep.ok) assert.equal(tooDeep.error, "hop_exhausted");
 
-  // Non-hex / arbitrary approvalDigest rejected
-  const badDigest = exchange(exchangeInput({ effect: "destructive", approvalDigest: "arbitrary-string" }));
+  // Non-hex / unverified / mismatched approvalDigest rejected (TG-AUD-010)
+  const badDigest = exchange(
+    exchangeInput({ effect: "destructive", approvalDigest: "arbitrary-string" }),
+    { digest: "arbitrary-string" },
+  );
   assert.equal(badDigest.ok, false);
   if (!badDigest.ok) assert.equal(badDigest.error, "approval_required");
 
-  const validDigest = exchange(exchangeInput({ effect: "destructive", approvalDigest: "a".repeat(64) }));
+  const omittedVerified = exchange(
+    exchangeInput({ effect: "destructive", approvalDigest: "a".repeat(64) }),
+  );
+  assert.equal(omittedVerified.ok, false);
+  if (!omittedVerified.ok) assert.equal(omittedVerified.error, "approval_required");
+
+  const nullVerified = exchange(
+    exchangeInput({ effect: "read_only", approvalDigest: "a".repeat(64) }),
+    null,
+  );
+  assert.equal(nullVerified.ok, false);
+  if (!nullVerified.ok) assert.equal(nullVerified.error, "approval_required");
+
+  const mismatchVerified = exchange(
+    exchangeInput({ effect: "destructive", approvalDigest: "a".repeat(64) }),
+    { digest: "b".repeat(64) },
+  );
+  assert.equal(mismatchVerified.ok, false);
+  if (!mismatchVerified.ok) assert.equal(mismatchVerified.error, "approval_required");
+
+  const validDigest = exchange(
+    exchangeInput({ effect: "destructive", approvalDigest: "a".repeat(64) }),
+    { digest: "a".repeat(64) },
+  );
   assert.equal(validDigest.ok, true);
 });
 
