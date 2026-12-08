@@ -4130,8 +4130,12 @@ evidence:
   covers: partial
   tests:
   - tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review
-  shows: PartitionModeController requires two distinct authorized PersonId signatures to declare partition
-    mode and rejects single or duplicate signers.
+  - tatarus-revocation-global::audit_regressions::one_key_registered_under_two_names_is_one_signer
+  - tatarus-revocation-global::audit_regressions::the_declaration_transcript_names_the_signer
+  shows: 'PartitionModeController requires signatures from two distinct authorized PersonIds holding two
+    distinct keys to declare partition mode. It rejects a single signer, a duplicate signer, one key registered
+    under two names, and a signature relabelled to another name: each signature covers the name of the
+    person who made it.'
   not_shown: Live multi-cluster operator workflow and hardware-backed approver authentication.
 - requirement: DEP-031
   covers: partial
@@ -4386,7 +4390,12 @@ evidence:
   covers: partial
   tests:
   - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
-  shows: GlobalRevocationTier refuses construction with fewer than three distinct regions.
+  - tatarus-revocation-global::audit_regressions::region_names_that_differ_only_in_case_or_spacing_are_one_region
+  - tatarus-revocation-global::audit_regressions::a_region_name_that_is_not_a_dns_label_is_refused
+  shows: 'GlobalRevocationTier refuses construction with fewer than three distinct regions. Region names
+    are compared after trimming and lowercasing, so case and spacing variants of one name count once,
+    and a name that is not a DNS label (1 to 63 ASCII letters, digits or hyphens, no leading or trailing
+    hyphen) is refused.'
   not_shown: Live three-region deployment topology check.
 - requirement: DEP-207
   covers: partial
@@ -4407,8 +4416,11 @@ evidence:
   covers: partial
   tests:
   - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
-  shows: A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal
-    to the operator at issue time.
+  - tatarus-revocation-global::audit_regressions::a_kill_issued_with_the_outbox_full_is_reported_held_and_reaches_every_cluster
+  shows: 'A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal
+    to the operator at issue time, or LocalOnlyOutboxFull when the bounded outbox is full. Either kind
+    is enforced locally at once, is pushed to the global tier when the cluster reconnects, and is then
+    listed by other clusters.'
   not_shown: Operator CLI/console warning presentation and retry reconciliation.
 - requirement: DEP-246
   covers: partial
@@ -4422,8 +4434,11 @@ evidence:
   tests:
   - tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles
   - tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling
-  shows: CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails
-    when any sample exceeds 5,000 ms.
+  - tatarus-revocation-global::audit_regressions::a_kill_some_cluster_never_applied_fails_the_gate
+  - tatarus-revocation-global::audit_regressions::a_report_whose_newest_sample_is_stale_does_not_pass
+  shows: 'CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails
+    when any sample exceeds 5,000 ms, when some cluster never applied a drill kill, or when the newest
+    sample is more than three drill intervals (180 s) old.'
   not_shown: Measured network propagation across live multi-region clusters.
 - requirement: OPS-026
   covers: partial
@@ -4445,16 +4460,31 @@ evidence:
   tests:
   - tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles
   - tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling
-  shows: CrossClusterKillDrill enforces the 60-second schedule, evicts samples older than 30 days, and
-    computes rolling p50/p95/p99 percentiles.
+  - tatarus-revocation-global::audit_regressions::a_drill_sample_dated_in_the_future_is_refused_and_does_not_hold_off_the_drill
+  - tatarus-revocation-global::audit_regressions::a_clock_behind_the_last_drill_makes_a_drill_due
+  - tatarus-revocation-global::audit_regressions::samples_that_arrive_out_of_order_are_evicted_oldest_first
+  - tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_drops_the_oldest
+  shows: 'CrossClusterKillDrill enforces the 60-second schedule: a drill is due when the clock reads earlier
+    than the last drill, and a sample dated after the current time is refused. It keeps samples in issue
+    order, so samples older than 30 days are evicted whatever order they arrived in, keeps at most 86,400,
+    and computes rolling p50/p95/p99 percentiles.'
   not_shown: Continuous scheduled execution against live remote clusters.
 - requirement: OPS-121
   covers: partial
   tests:
   - tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review
-  shows: Every partition-mode activation records a PartitionReviewRecord that remains incomplete until
-    both incident commander and security sign off.
-  not_shown: External ticketing/audit workflow integration.
+  - tatarus-revocation-global::audit_regressions::a_review_dated_inside_the_mode_or_in_the_future_is_refused
+  - tatarus-revocation-global::audit_regressions::a_reviewer_must_hold_the_role_they_sign_in
+  - tatarus-revocation-global::audit_regressions::both_reviewers_must_cite_the_same_reconciliation_report
+  - tatarus-revocation-global::audit_regressions::a_reviewer_who_shares_a_key_with_a_declarer_or_the_other_reviewer_is_refused
+  - tatarus-revocation-global::audit_regressions::ended_unreviewed_uses_are_listed_and_do_not_block_a_renewal
+  shows: 'Every partition-mode activation records a PartitionReviewRecord that remains incomplete until
+    an incident commander and security, each holding that review role, sign reviews dated after the mode
+    ended and no later than they are recorded, both citing the same reconciliation report digest. Neither
+    reviewer may be a declarer or hold a declarer''s key, and the two reviewers may not share a key. Uses
+    that have ended without a complete review are listed; they do not block a renewal.'
+  not_shown: 'External ticketing/audit workflow integration. Partition mode ending as soon as contact
+    returns is not modelled: a review can be recorded only from the declared expiry on.'
 - requirement: CMP-067
   covers: partial
   tests:
@@ -4900,8 +4930,11 @@ evidence:
   tests:
   - tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles
   - tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling
-  shows: CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded
-    cluster samples.
+  - tatarus-revocation-global::audit_regressions::a_kill_some_cluster_never_applied_fails_the_gate
+  - tatarus-revocation-global::audit_regressions::a_report_whose_newest_sample_is_stale_does_not_pass
+  shows: 'CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded
+    cluster samples, and the gate fails if some cluster never applied a drill kill or the newest sample
+    is more than 180 s old.'
   not_shown: Measured propagation in the multi-cluster reference deployment.
 - requirement: RMP-066
   covers: partial

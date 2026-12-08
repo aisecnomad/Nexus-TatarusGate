@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 491 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 507 named tests.
 
 ## By section
 
@@ -3407,12 +3407,14 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** PartitionModeController requires two distinct authorized PersonId signatures to declare partition mode and rejects single or duplicate signers.
+**Shows.** PartitionModeController requires signatures from two distinct authorized PersonIds holding two distinct keys to declare partition mode. It rejects a single signer, a duplicate signer, one key registered under two names, and a signature relabelled to another name: each signature covers the name of the person who made it.
 
 **Does not show.** Live multi-cluster operator workflow and hardware-backed approver authentication.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+- `tatarus-revocation-global::audit_regressions::one_key_registered_under_two_names_is_one_signer`
+- `tatarus-revocation-global::audit_regressions::the_declaration_transcript_names_the_signer`
 
 ### DEP-031: Policies, budgets, caches, taint state, keys, vault entries and audit partitions are per tenant
 
@@ -3731,12 +3733,14 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** GlobalRevocationTier refuses construction with fewer than three distinct regions.
+**Shows.** GlobalRevocationTier refuses construction with fewer than three distinct regions. Region names are compared after trimming and lowercasing, so case and spacing variants of one name count once, and a name that is not a DNS label (1 to 63 ASCII letters, digits or hyphens, no leading or trailing hyphen) is refused.
 
 **Does not show.** Live three-region deployment topology check.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::audit_regressions::region_names_that_differ_only_in_case_or_spacing_are_one_region`
+- `tatarus-revocation-global::audit_regressions::a_region_name_that_is_not_a_dns_label_is_refused`
 
 ### DEP-207: Loss of a region loses no revocation-list data and needs no restore
 
@@ -3765,12 +3769,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal to the operator at issue time.
+**Shows.** A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal to the operator at issue time, or LocalOnlyOutboxFull when the bounded outbox is full. Either kind is enforced locally at once, is pushed to the global tier when the cluster reconnects, and is then listed by other clusters.
 
 **Does not show.** Operator CLI/console warning presentation and retry reconciliation.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::audit_regressions::a_kill_issued_with_the_outbox_full_is_reported_held_and_reaches_every_cluster`
 
 ### DEP-246: One txn may make 200 calls by default
 
@@ -3787,13 +3792,15 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails when any sample exceeds 5,000 ms.
+**Shows.** CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails when any sample exceeds 5,000 ms, when some cluster never applied a drill kill, or when the newest sample is more than three drill intervals (180 s) old.
 
 **Does not show.** Measured network propagation across live multi-region clusters.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
 - `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
+- `tatarus-revocation-global::audit_regressions::a_kill_some_cluster_never_applied_fails_the_gate`
+- `tatarus-revocation-global::audit_regressions::a_report_whose_newest_sample_is_stale_does_not_pass`
 
 ### OPS-026: A bypass cannot lift a revocation
 
@@ -3822,24 +3829,33 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** CrossClusterKillDrill enforces the 60-second schedule, evicts samples older than 30 days, and computes rolling p50/p95/p99 percentiles.
+**Shows.** CrossClusterKillDrill enforces the 60-second schedule: a drill is due when the clock reads earlier than the last drill, and a sample dated after the current time is refused. It keeps samples in issue order, so samples older than 30 days are evicted whatever order they arrived in, keeps at most 86,400, and computes rolling p50/p95/p99 percentiles.
 
 **Does not show.** Continuous scheduled execution against live remote clusters.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
 - `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
+- `tatarus-revocation-global::audit_regressions::a_drill_sample_dated_in_the_future_is_refused_and_does_not_hold_off_the_drill`
+- `tatarus-revocation-global::audit_regressions::a_clock_behind_the_last_drill_makes_a_drill_due`
+- `tatarus-revocation-global::audit_regressions::samples_that_arrive_out_of_order_are_evicted_oldest_first`
+- `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_drops_the_oldest`
 
 ### OPS-121: Every use of partition mode is reviewed by the incident commander and security
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until both incident commander and security sign off.
+**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until an incident commander and security, each holding that review role, sign reviews dated after the mode ended and no later than they are recorded, both citing the same reconciliation report digest. Neither reviewer may be a declarer or hold a declarer's key, and the two reviewers may not share a key. Uses that have ended without a complete review are listed; they do not block a renewal.
 
-**Does not show.** External ticketing/audit workflow integration.
+**Does not show.** External ticketing/audit workflow integration. Partition mode ending as soon as contact returns is not modelled: a review can be recorded only from the declared expiry on.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+- `tatarus-revocation-global::audit_regressions::a_review_dated_inside_the_mode_or_in_the_future_is_refused`
+- `tatarus-revocation-global::audit_regressions::a_reviewer_must_hold_the_role_they_sign_in`
+- `tatarus-revocation-global::audit_regressions::both_reviewers_must_cite_the_same_reconciliation_report`
+- `tatarus-revocation-global::audit_regressions::a_reviewer_who_shares_a_key_with_a_declarer_or_the_other_reviewer_is_refused`
+- `tatarus-revocation-global::audit_regressions::ended_unreviewed_uses_are_listed_and_do_not_block_a_renewal`
 
 ### CMP-067: The map from sub to a person is a single record that can be erased
 
@@ -4308,13 +4324,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded cluster samples.
+**Shows.** CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded cluster samples, and the gate fails if some cluster never applied a drill kill or the newest sample is more than 180 s old.
 
 **Does not show.** Measured propagation in the multi-cluster reference deployment.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
 - `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
+- `tatarus-revocation-global::audit_regressions::a_kill_some_cluster_never_applied_fails_the_gate`
+- `tatarus-revocation-global::audit_regressions::a_report_whose_newest_sample_is_stale_does_not_pass`
 
 ### RMP-066: Phase 2 exit: the Cedar scenarios run in CI
 

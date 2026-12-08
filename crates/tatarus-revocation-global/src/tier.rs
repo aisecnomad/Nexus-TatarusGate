@@ -22,8 +22,38 @@ pub const MAX_GLOBAL_KILL_PROPAGATION: Duration = Duration::from_secs(5);
 /// Domain tag for signed global revocation entries.
 pub const GLOBAL_REVOCATION_DOMAIN: &[u8] = b"tatarus.revocation.global.entry.v1";
 
-/// Maximum offline revocation targets buffered in [`ClusterRevocationNode`] before failing closed (`AG-AUD-036`).
+/// Maximum offline revocation targets buffered in [`ClusterRevocationNode`]'s
+/// outbox (`AG-AUD-036`). A kill issued while the outbox is full is still
+/// enforced locally and still pushed by
+/// [`ClusterRevocationNode::reconcile_with_global`], but its receipt says
+/// [`KillPropagationStatus::LocalOnlyOutboxFull`] (`CCA-052`).
 pub const MAX_PENDING_OUTBOX: usize = 4_096;
+
+/// Longest region name accepted, in bytes: one DNS label (`CCA-024`).
+pub const MAX_REGION_NAME_LEN: usize = 63;
+
+/// The spelling a region name is compared in (`CCA-024`).
+///
+/// Surrounding white space is dropped and ASCII letters are lowercased, so
+/// `US-East-1`, `us-east-1` and ` US-EAST-1 ` are one region, not three
+/// failure domains. What remains must be a DNS label: 1 to
+/// [`MAX_REGION_NAME_LEN`] ASCII letters, digits or hyphens, not starting or
+/// ending with a hyphen. Anything else, including any character outside
+/// ASCII, is refused. This is the rule `tatarus-state-store` applies to zone
+/// names.
+#[must_use]
+pub fn normalize_region_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let is_label = !bytes.is_empty()
+        && bytes.len() <= MAX_REGION_NAME_LEN
+        && bytes.first() != Some(&b'-')
+        && bytes.last() != Some(&b'-')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+    is_label.then(|| trimmed.to_ascii_lowercase())
+}
 
 /// Target covered by a global revocation entry (`OPS-026`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -131,6 +161,10 @@ pub enum GlobalTierError {
     /// Fewer than [`MIN_GLOBAL_REGIONS`] (3) distinct regions were configured (`DEP-206`).
     #[error("global revocation tier requires at least 3 distinct regions (DEP-206)")]
     InsufficientRegions,
+    /// A region name is not a DNS label after trimming and ASCII lowercasing
+    /// (`CCA-024`): see [`normalize_region_name`].
+    #[error("region name is not a DNS label (CCA-024)")]
+    InvalidRegionName,
     /// Underlying cryptographic signing failed.
     #[error("revocation signing failed: {0}")]
     Sign(#[from] SignError),
@@ -143,7 +177,9 @@ pub enum GlobalTierError {
     /// Named region does not exist in this tier.
     #[error("unknown region")]
     UnknownRegion,
-    /// Cluster local revocation outbox reached capacity while disconnected (`AG-AUD-036`).
+    /// Cluster local revocation outbox reached capacity while disconnected
+    /// (`AG-AUD-036`). The kill is enforced locally and held for
+    /// [`ClusterRevocationNode::reconcile_with_global`] (`CCA-052`).
     #[error("cluster revocation outbox is full")]
     OutboxFull,
 }
@@ -169,8 +205,14 @@ pub enum KillPropagationStatus {
         committed_regions: usize,
     },
     /// Originating cluster accepted the kill locally, but could NOT reach global quorum;
-    /// explicitly flagged to the operator at issue time (`DEP-234`).
+    /// explicitly flagged to the operator at issue time (`DEP-234`). The kill
+    /// is queued in the outbox for [`ClusterRevocationNode::reconcile_with_global`].
     LocalOnlyNotYetGlobal,
+    /// As [`Self::LocalOnlyNotYetGlobal`], but the outbox already held
+    /// [`MAX_PENDING_OUTBOX`] kills (`AG-AUD-036`, `CCA-052`). The kill is
+    /// enforced locally and held apart, and `reconcile_with_global` pushes it
+    /// after the outbox. The operator is told the outbox is saturated.
+    LocalOnlyOutboxFull,
 }
 
 /// Receipt returned to an operator when issuing a kill in a cluster (`DEP-233`, `DEP-234`).
@@ -205,25 +247,27 @@ impl GlobalRevocationTier {
     /// Creates a global revocation tier spanning at least [`MIN_GLOBAL_REGIONS`] (3)
     /// distinct regions (`DEP-206`).
     ///
+    /// Region names are compared after [`normalize_region_name`], so case
+    /// variants of one name count once (`CCA-024`).
+    ///
     /// # Errors
-    /// Returns [`GlobalTierError::InsufficientRegions`] if fewer than 3 distinct
-    /// non-empty region identifiers are supplied.
+    /// Returns [`GlobalTierError::InvalidRegionName`] if a name is not a DNS
+    /// label, and [`GlobalTierError::InsufficientRegions`] if fewer than 3
+    /// distinct names remain.
     pub fn new(
         region_ids: impl IntoIterator<Item = String>,
         trusted_key: PublicKey,
     ) -> Result<Self, GlobalTierError> {
         let mut regions = BTreeMap::new();
         for rid in region_ids {
-            let trimmed = rid.trim().to_owned();
-            if !trimmed.is_empty() {
-                regions.insert(
-                    trimmed,
-                    RegionReplica {
-                        health: RegionHealth::Healthy,
-                        entries: BTreeMap::new(),
-                    },
-                );
-            }
+            let name = normalize_region_name(&rid).ok_or(GlobalTierError::InvalidRegionName)?;
+            regions.insert(
+                name,
+                RegionReplica {
+                    health: RegionHealth::Healthy,
+                    entries: BTreeMap::new(),
+                },
+            );
         }
         if regions.len() < MIN_GLOBAL_REGIONS {
             return Err(GlobalTierError::InsufficientRegions);
@@ -263,10 +307,14 @@ impl GlobalRevocationTier {
     /// Marks an entire region as lost (`DEP-074`, `DEP-207`), dropping its
     /// local replica while leaving all surviving regions intact with zero restore delay.
     ///
+    /// `region_id` is compared after [`normalize_region_name`].
+    ///
     /// # Errors
     /// Returns [`GlobalTierError::UnknownRegion`] if `region_id` is not registered.
     pub fn simulate_region_loss(&mut self, region_id: &str) -> Result<(), GlobalTierError> {
-        let Some(replica) = self.regions.get_mut(region_id) else {
+        let Some(replica) =
+            normalize_region_name(region_id).and_then(|name| self.regions.get_mut(&name))
+        else {
             return Err(GlobalTierError::UnknownRegion);
         };
         replica.health = RegionHealth::Lost;
@@ -393,6 +441,10 @@ pub struct ClusterRevocationNode {
     local_revocations: BTreeSet<RevocationTarget>,
     applied_sequences: BTreeMap<u64, UnixMillis>,
     pending_outbox: VecDeque<(RevocationTarget, UnixMillis)>,
+    /// Kills issued while the outbox was full, held for reconcile (`CCA-052`).
+    /// Not bounded, by design: a kill is never dropped. Kills are issued by
+    /// operators, so this grows only with the kill rate while cut off.
+    overflow: BTreeMap<RevocationTarget, UnixMillis>,
     last_global_sync: Option<UnixMillis>,
     global_head: u64,
 }
@@ -411,6 +463,7 @@ impl ClusterRevocationNode {
             local_revocations: BTreeSet::new(),
             applied_sequences: BTreeMap::new(),
             pending_outbox: VecDeque::new(),
+            overflow: BTreeMap::new(),
             last_global_sync: None,
             global_head: 0,
         }
@@ -439,35 +492,41 @@ impl ClusterRevocationNode {
         self.pending_outbox.len()
     }
 
-    fn enqueue_outbox(
+    /// Number of kills issued while the outbox was full, held for
+    /// [`Self::reconcile_with_global`] after the outbox (`CCA-052`).
+    #[must_use]
+    pub fn overflow_len(&self) -> usize {
+        self.overflow.len()
+    }
+
+    /// Holds a kill that did not reach the global tier until
+    /// [`Self::reconcile_with_global`] pushes it, and says where it is held.
+    fn hold_for_global(
         &mut self,
         target: RevocationTarget,
         issued_at: UnixMillis,
-    ) -> Result<(), GlobalTierError> {
+    ) -> KillPropagationStatus {
         if self.pending_outbox.iter().any(|(t, _)| t == &target) {
-            return Ok(());
+            return KillPropagationStatus::LocalOnlyNotYetGlobal;
         }
-        if self.pending_outbox.len() >= MAX_PENDING_OUTBOX {
-            return Err(GlobalTierError::OutboxFull);
+        if self.overflow.contains_key(&target) {
+            return KillPropagationStatus::LocalOnlyOutboxFull;
         }
-        self.pending_outbox.push_back((target, issued_at));
-        Ok(())
+        if self.pending_outbox.len() < MAX_PENDING_OUTBOX {
+            self.pending_outbox.push_back((target, issued_at));
+            return KillPropagationStatus::LocalOnlyNotYetGlobal;
+        }
+        self.overflow.insert(target, issued_at);
+        KillPropagationStatus::LocalOnlyOutboxFull
     }
 
-    /// Fallible kill dispatch that enforces locally immediately and returns
-    /// [`GlobalTierError::OutboxFull`] if disconnected/quorum-lost and the bounded local
-    /// outbox is already saturated (`AG-AUD-036`).
-    ///
-    /// # Errors
-    /// Returns [`GlobalTierError::OutboxFull`] when global propagation fails and `pending_outbox`
-    /// is at [`MAX_PENDING_OUTBOX`].
-    pub fn try_issue_kill(
+    fn dispatch_kill(
         &mut self,
         tier: &mut GlobalRevocationTier,
         signer: &dyn Signer,
         target: RevocationTarget,
         issued_at: UnixMillis,
-    ) -> Result<KillDispatchReceipt, GlobalTierError> {
+    ) -> KillDispatchReceipt {
         // Always enforce locally immediately.
         self.local_revocations.insert(target.clone());
 
@@ -480,27 +539,54 @@ impl ClusterRevocationNode {
                         committed_regions,
                     }
                 }
-                Err(_) => {
-                    self.enqueue_outbox(target.clone(), issued_at)?;
-                    KillPropagationStatus::LocalOnlyNotYetGlobal
-                }
+                Err(_) => self.hold_for_global(target.clone(), issued_at),
             }
         } else {
-            self.enqueue_outbox(target.clone(), issued_at)?;
-            KillPropagationStatus::LocalOnlyNotYetGlobal
+            self.hold_for_global(target.clone(), issued_at)
         };
 
-        Ok(KillDispatchReceipt {
+        KillDispatchReceipt {
             target,
             origin_cluster: self.cluster_id.clone(),
             issued_at,
             status,
-        })
+        }
+    }
+
+    /// Fallible kill dispatch that enforces locally immediately and returns
+    /// [`GlobalTierError::OutboxFull`] if disconnected/quorum-lost and the bounded local
+    /// outbox is already saturated (`AG-AUD-036`).
+    ///
+    /// The kill is enforced locally and held for [`Self::reconcile_with_global`]
+    /// either way: the error reports that the outbox is saturated, not that the
+    /// kill was dropped (`CCA-052`).
+    ///
+    /// # Errors
+    /// Returns [`GlobalTierError::OutboxFull`] when global propagation fails and `pending_outbox`
+    /// is at [`MAX_PENDING_OUTBOX`].
+    pub fn try_issue_kill(
+        &mut self,
+        tier: &mut GlobalRevocationTier,
+        signer: &dyn Signer,
+        target: RevocationTarget,
+        issued_at: UnixMillis,
+    ) -> Result<KillDispatchReceipt, GlobalTierError> {
+        let receipt = self.dispatch_kill(tier, signer, target, issued_at);
+        match receipt.status {
+            KillPropagationStatus::LocalOnlyOutboxFull => Err(GlobalTierError::OutboxFull),
+            KillPropagationStatus::GlobalCommitted { .. }
+            | KillPropagationStatus::LocalOnlyNotYetGlobal => Ok(receipt),
+        }
     }
 
     /// Issues a kill on this cluster, forwarding to the global tier if connected
     /// (`DEP-233`) or flagging [`KillPropagationStatus::LocalOnlyNotYetGlobal`]
     /// immediately to the operator and queuing into the bounded local outbox (`DEP-234`, `AG-AUD-036`).
+    ///
+    /// When the outbox is full the receipt says
+    /// [`KillPropagationStatus::LocalOnlyOutboxFull`], never the status of a
+    /// queued kill, and the kill is still pushed by
+    /// [`Self::reconcile_with_global`] (`CCA-052`).
     pub fn issue_kill(
         &mut self,
         tier: &mut GlobalRevocationTier,
@@ -508,19 +594,12 @@ impl ClusterRevocationNode {
         target: RevocationTarget,
         issued_at: UnixMillis,
     ) -> KillDispatchReceipt {
-        match self.try_issue_kill(tier, signer, target.clone(), issued_at) {
-            Ok(receipt) => receipt,
-            Err(_) => KillDispatchReceipt {
-                target,
-                origin_cluster: self.cluster_id.clone(),
-                issued_at,
-                status: KillPropagationStatus::LocalOnlyNotYetGlobal,
-            },
-        }
+        self.dispatch_kill(tier, signer, target, issued_at)
     }
 
     /// Reconciles buffered local-only revocations to the global tier once connectivity and quorum
-    /// return, then synchronizes remaining authoritative global entries (`AG-AUD-036`).
+    /// return, then synchronizes remaining authoritative global entries (`AG-AUD-036`). The
+    /// outbox is pushed first, then the kills issued while it was full (`CCA-052`).
     ///
     /// # Errors
     /// Returns [`GlobalTierError`] if disconnected or if global commit fails (leaving unpushed
@@ -540,6 +619,17 @@ impl ClusterRevocationNode {
                 tier.commit_global_kill(signer, &self.cluster_id, target, issued_at)?;
             self.applied_sequences.insert(entry.sequence, now);
             let _ = self.pending_outbox.pop_front();
+            pushed = pushed.saturating_add(1);
+        }
+        while let Some((target, issued_at)) = self
+            .overflow
+            .first_key_value()
+            .map(|(target, issued_at)| (target.clone(), *issued_at))
+        {
+            let (entry, _) =
+                tier.commit_global_kill(signer, &self.cluster_id, target.clone(), issued_at)?;
+            self.applied_sequences.insert(entry.sequence, now);
+            let _ = self.overflow.remove(&target);
             pushed = pushed.saturating_add(1);
         }
         let synced = self.sync_from_global(tier, now)?;
