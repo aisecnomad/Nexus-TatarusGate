@@ -43,6 +43,8 @@ pub use crate::b64::{
 use crate::rsa::RsaPublicKey;
 use crate::sig::{PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer};
 
+const MAX_HEADER_PARAMS: usize = 32;
+
 /// Why a compact JWS could not be made, was malformed or did not verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum JwsError {
@@ -280,9 +282,9 @@ pub(crate) fn verify_compact<'a>(
 ///
 /// # Errors
 /// [`JwsError::Signature`] first. Then [`JwsError::Header`] for a header that
-/// is not an object or repeats `alg` or `crit`, [`JwsError::AlgMismatch`] for
-/// an `alg` that is missing, not a string or not this key's, and
-/// [`JwsError::Critical`] for a `crit` member.
+/// is not an object, repeats a parameter or has more than 32 of them,
+/// [`JwsError::AlgMismatch`] for an `alg` that is missing, not a string or
+/// not this key's, and [`JwsError::Critical`] for a `crit` member.
 pub fn verify_compact_pinned<'a>(
     parts: &'a CompactParts,
     key: &PublicKey,
@@ -372,6 +374,9 @@ impl<'de> Deserialize<'de> for HeaderFacts {
                 while let Some(key) = map.next_key::<String>()? {
                     if !seen.insert(key.clone()) {
                         return Err(A::Error::custom("duplicate header parameter"));
+                    }
+                    if seen.len() > MAX_HEADER_PARAMS {
+                        return Err(A::Error::custom("too many header parameters"));
                     }
                     let val: Value = map.next_value()?;
                     match key.as_str() {
@@ -637,6 +642,23 @@ mod tests {
                 &key
             )
             .unwrap_err(),
+            JwsError::Header
+        );
+    }
+
+    /// `B8-001`: headers carry a handful of members; the cap of `MAX_HEADER_PARAMS`
+    /// refuses one that packs unique keys to burn memory and CPU before any is read.
+    #[test]
+    fn a_header_with_too_many_parameters_is_refused() {
+        let key = es256();
+        let mut params: Vec<String> = Vec::new();
+        params.push(r#""alg":"ES256""#.to_string());
+        for i in 0..MAX_HEADER_PARAMS {
+            params.push(format!(r#""x{i}":"v""#));
+        }
+        let header = format!("{{{}}}", params.join(","));
+        assert_eq!(
+            pinned(&signed_with_header(&key, header.as_bytes()), &key).unwrap_err(),
             JwsError::Header
         );
     }

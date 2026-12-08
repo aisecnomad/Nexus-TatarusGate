@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 507 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 4 full and 338 partial, over 571 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-cr
 | Enforcement modes | MODE | 182 | 0 | 27 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 20 |
-| Delegation | DEL | 124 | 4 | 44 |
+| Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 5 |
@@ -766,9 +766,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes.
+**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes. The service that composes the mint holds an intent only as a statement the Receipt WAL's reader attested: its record verified under a certified node audit key and its signer holds the grant to write dispatch intents. A record from a workload without that grant is refused by the reader and never reaches the service. The first record read for an operation is the one held. Any other record for the operation is refused, also one that says the same under another key and one whose call window no enforcement point writes. From then on every record offered for the operation is refused, the first too, and nothing is minted for it. An intent stays on record for one call window (one hour) past its call deadline and is then dropped, so a second intent written before the first one's deadline is never held, whenever it is read. An operation that two records were read for stays on record for two call windows and 60 seconds after the last of them was offered, so a record that was refused is not taken once the first has aged out. An intent whose deadline is not after its time, or is more than one hour after it, or whose time is more than 60 seconds ahead of the service's clock, is refused. The service keeps at most 262,144 intents, or the fewer it is set to keep, and refuses more until some age out; an intent refused for that leaves no trace and is taken when it is offered again. An exchange through the service that names an operation is refused without a held intent, and refused when the held intent is for another tree, user, caller, target or request, was not written as high-impact, or has less than two seconds left to its call deadline. The target is the resource, the Registry entry and the tool: an exchange that names another tool, or none, is refused, and with the intent's tool revoked the exchange is refused whichever tool it names. The token expires no later than the call deadline. One token is minted for an operation: a second exchange that names it is refused and charges nothing. A root mint that names an operation is refused and opens no tree: an intent names its tree, and the tree does not exist before its root is minted.
 
-**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The reader of intents is the test's: the WAL's replicas offer no read by operation, and verifying each intent's signature under a certified node audit key, and reading enough replicas to see every intent a quorum acknowledged, are not built. A high-impact call under no cumulative limit is minted without reading its intent, because the mint is not told that the call is high-impact.
+**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The WAL's replicas offer no read by operation, so what feeds the service its attested intents, and reading enough replicas to see every intent a quorum acknowledged, are not built. The core mint is not told that a call is high-impact, so it reads an intent only for a call under cumulative limits. The service makes up for it only for an exchange that names an operation: an exchange for a high-impact call that names none reads no intent. The intent's approval digest is not read. A second intent written after the first one's deadline and first read after the first has gone off the record is taken as a new intent by the service; a Receipt WAL replica refuses it. So is a record refused as a second intent while its own time was more than 60 seconds ahead of the service's clock, once the operation has gone off the record and that time has come; no replica stores such a record. The one-hour window and the limit of 262,144 intents are constants of the service and are not sized against a measured load. The limit is for the whole service: a workload that may write intents can fill the record, or write a second intent for an operation, and so stop mints. No share of the record for each writer is built.
 
 Tests:
 - `tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent`
@@ -776,6 +776,27 @@ Tests:
 - `tatarus-token::running_totals::a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent`
 - `tatarus-token::running_totals::an_operation_with_two_intents_has_none`
 - `tatarus-token::running_totals::the_intent_is_read_once_however_many_attempts_the_mint_takes`
+- `tatarus-token-service::attested_intent::an_intent_an_enforcement_point_signed_is_held`
+- `tatarus-token-service::attested_intent::an_intent_from_a_workload_that_may_not_write_intents_never_reaches_the_service`
+- `tatarus-token-service::attested_intent::the_first_intent_for_an_operation_is_the_one_held`
+- `tatarus-token-service::attested_intent::once_two_records_were_read_nothing_is_minted_for_the_operation`
+- `tatarus-token-service::attested_intent::one_token_is_minted_for_an_operation`
+- `tatarus-token-service::attested_intent::an_exchange_is_held_to_the_tool_and_the_registry_entry_of_its_intent`
+- `tatarus-token-service::attested_intent::a_token_for_a_call_does_not_outlive_the_calls_deadline`
+- `tatarus-token-service::attested_intent::no_more_intents_are_taken_than_the_service_is_set_to_keep`
+- `tatarus-token-service::attested_intent::a_call_whose_intent_found_no_room_is_refused_and_its_tree_is_not_charged`
+- `tatarus-token-service::attested_intent::an_intent_is_kept_one_call_window_past_its_deadline_and_then_dropped`
+- `tatarus-token-service::attested_intent::a_second_intent_written_before_the_first_ones_deadline_is_never_held`
+- `tatarus-token-service::attested_intent::an_intent_first_read_after_its_deadline_still_refuses_a_second_for_its_operation`
+- `tatarus-token-service::attested_intent::an_intent_with_a_window_no_enforcement_point_writes_is_refused`
+- `tatarus-token-service::lib::service::intent_store_tests::no_more_intents_are_taken_than_the_store_keeps_and_room_returns_as_they_age_out`
+- `tatarus-token-service::lib::service::intent_store_tests::once_two_records_were_read_for_an_operation_every_record_for_it_is_refused`
+- `tatarus-token-service::lib::service::intent_store_tests::a_record_refused_as_a_second_intent_is_not_taken_once_the_first_has_aged_out`
+- `tatarus-token-service::lib::service::intent_store_tests::a_second_record_with_a_window_nobody_writes_still_contradicts_the_first`
+- `tatarus-token-service::lib::service::intent_store_tests::an_intent_on_record_past_its_deadline_is_one_a_mint_refuses`
+- `tatarus-token-service::phase1_attack_matrix::operation_bound_exchange_requires_matching_durable_intent`
+- `tatarus-token-service::phase1_attack_matrix::operation_bound_exchange_rejects_every_intent_field_mismatch`
+- `tatarus-token-service::attested_intent::a_root_mint_that_names_an_operation_is_refused_and_opens_no_tree`
 
 ### LIFE-138: The mint log and the receipt carry the intent's operation ID, so the three records join
 
@@ -1589,7 +1610,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** Along random chains (hop budget 2 or 3, agents with two scope names), compared with its parent, a child never has more hops, never a scope outside the tree's ceiling, and never an `exp` past the tree's end, and its `sub`, `txn` and earlier actors are unchanged. At its own audience, every child's scope is within the scope of every earlier token of its lineage at that audience, and the lineage record it is minted with equals, for each audience, the nearest token's scope as the test works it out from the tokens. A round trip through another audience gains nothing: the reconciler's token holds `agent:invoke`, the summariser delegates back, and `agent:invoke agent:admin` or `agent:admin` at the reconciler is refused (`ScopeTooWide`) although the ceiling and the policy maximum there allow both. Two children of one token do not narrow each other, and the tree's ceiling is unchanged. A lineage record kept for another `jti`, naming another scope or none at the parent's audience, or naming more audiences than the parent's actor chain allows, is refused (`LineageMismatch`); a caller that is not the audience is refused for that first. A scope the parent holds at one audience gains nothing at another. `Lineage::root` makes a record only for a token with no actor chain, and every token `exchange` mints has one, so a child is never given a new lineage in place of its record. Eight tool servers, each a new audience, reach the deepest chain with nine audiences in its record; each record the last seven mints return is read back unchanged through `Lineage::new`, and from the end of the chain a wider scope at the first audience is `ScopeTooWide` and the same scope is `ChainTooDeep`. A child is refused its parent's `jti` (`JtiReused`, told `policy_error`), under which its record would replace the parent's. Through `mint`, the child's record is stored under its own `jti` in the commit that charges the tree, and it is the record the child's own exchange reads: the reconciler's mint toward the ERP tool reads it and returns a record of three audiences. A `jti` the store already keeps is refused with nothing written and the earlier token's record unchanged (`JtiTaken`, told `record_unavailable`, a 503). A parent whose record is missing is answered 503 (`LineageMissing`, told `dependency_unavailable`) and is never given a new lineage. Removing any one of these checks, or the child's own entry in its record, makes at least one of these tests fail.
 
-**Does not show.** The Token Service's database: the tests keep the records in an in-memory store, behind a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler allows the widening again: the record's integrity is the mint log's. Lifetime is not compared with the parent's (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
+**Does not show.** The Token Service's database: the tests keep the records in an in-memory store, behind a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler allows the widening again: the record's integrity is the mint log's. Lifetime is covered under DEL-074: a child expires no later than its parent. Typed grants (DEL-071) are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -1661,13 +1682,18 @@ Tests:
 
 ### DEL-074: Rejected alternative: child tokens are not capped at the parent's remaining lifetime
 
-Full; not security-critical; components at level library.
+Partial; not security-critical; components at level library.
 
-**Shows.** A parent with 5 seconds left yields a child that lives 60 seconds, past the parent's `exp`. What caps a child is the tree's record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds.
+**Shows.** No ceiling of 120 seconds exists, and the tree's lifetime is set by its record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds. A child's `exp` is the earliest of the lifetime asked for, 60 seconds, the tree's end and its parent's `exp`: a parent with 5 seconds left yields a child with 5. A parent in its last second is refused (`ParentExpired`), since the child would live less than a second, and the mint reads no record, draws no `jti` and commits nothing for it, so the tree is not charged. The parent's expiry is asked before the tree is read: a parent that expires with its tree is refused as `ParentExpired` in its last second and after it, and a tree cut short while the parent is still good is refused as `TreeEnded`.
+
+**Does not show.** That a child may outlive its parent, which is how this requirement's statement reads. The code caps a child at its parent's `exp`, as INV-02 vector 2.1 asks (ledger TG-AUD-011), and work that outlives one token is renewed. The specification's rejected alternative and INV-02 are not yet reconciled in the text (ledger CCA-025); that is a maintainer decision. The cap is on the exchange only: a renewal gives the successor up to 60 seconds, or what is left of the tree, whatever the renewed token had left, so a child given its parent's last five seconds is renewed to sixty. Whether INV-02 allows that is part of the same decision. Not shown either: the five-minute workflow with a model call that the verification names.
 
 Tests:
-- `tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime`
+- `tatarus-token::exchange_rules::a_child_expires_no_later_than_its_parent`
+- `tatarus-token::exchange_rules::a_parent_with_less_than_a_second_left_is_not_exchanged`
 - `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
+- `tatarus-token::exchange_rules::the_parents_expiry_is_asked_before_the_trees_end`
+- `tatarus-token::mint_transaction::a_caller_that_may_not_exchange_the_parent_causes_no_read`
 
 ### DEL-075: Hop spending follows what the callee is, never how it is reached
 
@@ -3429,12 +3455,14 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** PartitionModeController requires two distinct authorized PersonId signatures to declare partition mode and rejects single or duplicate signers.
+**Shows.** PartitionModeController requires signatures from two distinct authorized PersonIds holding two distinct keys to declare partition mode. It rejects a single signer, a duplicate signer, one key registered under two names, and a signature relabelled to another name: each signature covers the name of the person who made it.
 
 **Does not show.** Live multi-cluster operator workflow and hardware-backed approver authentication.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+- `tatarus-revocation-global::audit_regressions::one_key_registered_under_two_names_is_one_signer`
+- `tatarus-revocation-global::audit_regressions::the_declaration_transcript_names_the_signer`
 
 ### DEP-031: Policies, budgets, caches, taint state, keys, vault entries and audit partitions are per tenant
 
@@ -3753,12 +3781,14 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** GlobalRevocationTier refuses construction with fewer than three distinct regions.
+**Shows.** GlobalRevocationTier refuses construction with fewer than three distinct regions. Region names are compared after trimming and lowercasing, so case and spacing variants of one name count once, and a name that is not a DNS label (1 to 63 ASCII letters, digits or hyphens, no leading or trailing hyphen) is refused.
 
 **Does not show.** Live three-region deployment topology check.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::audit_regressions::region_names_that_differ_only_in_case_or_spacing_are_one_region`
+- `tatarus-revocation-global::audit_regressions::a_region_name_that_is_not_a_dns_label_is_refused`
 
 ### DEP-207: Loss of a region loses no revocation-list data and needs no restore
 
@@ -3771,6 +3801,7 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
 - `tatarus-revocation-global::property_invariants::losing_any_single_region_preserves_all_committed_kills`
+- `tatarus-revocation-global::audit_regressions::a_read_served_by_a_quorum_that_reaches_the_head_makes_a_cluster_current`
 
 ### DEP-233: A kill that a lost cluster had forwarded is in the global list
 
@@ -3787,12 +3818,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal to the operator at issue time.
+**Shows.** A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal to the operator at issue time, or LocalOnlyOutboxFull when the bounded outbox is full. Either kind is enforced locally at once, is pushed to the global tier when the cluster reconnects, and is then listed by other clusters.
 
 **Does not show.** Operator CLI/console warning presentation and retry reconciliation.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::audit_regressions::a_kill_issued_with_the_outbox_full_is_reported_held_and_reaches_every_cluster`
 
 ### DEP-246: One txn may make 200 calls by default
 
@@ -3809,24 +3841,29 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails when any sample exceeds 5,000 ms.
+**Shows.** CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails when any sample in the window exceeds 5,000 ms, when some cluster never applied a drill kill, or when the newest sample is more than three drill intervals (180 s) old. A flood of passing samples cannot push a failure out of the window, and the report gives the largest gap between drills.
 
 **Does not show.** Measured network propagation across live multi-region clusters.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
 - `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
+- `tatarus-revocation-global::audit_regressions::a_kill_some_cluster_never_applied_fails_the_gate`
+- `tatarus-revocation-global::audit_regressions::a_report_whose_newest_sample_is_stale_does_not_pass`
+- `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_never_drops_a_failure_for_room`
+- `tatarus-revocation-global::audit_regressions::the_report_shows_the_largest_gap_between_drills`
 
 ### OPS-026: A bypass cannot lift a revocation
 
 Partial; security-critical; components at level library.
 
-**Shows.** ClusterRevocationNode::is_revoked continues returning true for revoked targets even when break_glass_bypass is true.
+**Shows.** A ClusterRevocationNode list has no removal and no break-glass input, and ClusterRevocationNode::admit refuses a call on a listed target whatever the freshness, partition mode included.
 
 **Does not show.** End-to-end break-glass policy evaluation across all gateway gates.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::partition_freshness::partition_mode_restores_local_trees_only_and_never_lifts_a_kill`
 
 ### OPS-030: A bypass cannot release a credential outside its pinned origin
 
@@ -3843,24 +3880,41 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** CrossClusterKillDrill enforces the 60-second schedule, evicts samples older than 30 days, and computes rolling p50/p95/p99 percentiles.
+**Shows.** CrossClusterKillDrill enforces the 60-second schedule: a drill is due when the clock reads earlier than the last drill, and a sample dated after the current time is refused. It keeps samples in issue order, so samples older than 30 days are evicted whatever order they arrived in, keeps at most 86,400 (dropping the oldest passing sample first), and computes rolling p50/p95/p99 percentiles.
 
 **Does not show.** Continuous scheduled execution against live remote clusters.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
 - `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
+- `tatarus-revocation-global::audit_regressions::a_drill_sample_dated_in_the_future_is_refused_and_does_not_hold_off_the_drill`
+- `tatarus-revocation-global::audit_regressions::a_clock_behind_the_last_drill_makes_a_drill_due`
+- `tatarus-revocation-global::audit_regressions::samples_that_arrive_out_of_order_are_evicted_oldest_first`
+- `tatarus-revocation-global::audit_regressions::the_drill_keeps_at_most_max_drill_samples_and_never_drops_a_failure_for_room`
+- `tatarus-revocation-global::audit_regressions::a_drill_of_failures_only_drops_the_oldest_past_the_bound`
 
 ### OPS-121: Every use of partition mode is reviewed by the incident commander and security
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until both incident commander and security sign off.
+**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until an incident commander and security, each holding that review role, sign reviews dated after the mode ended, not before it was activated and no later than they are recorded, both citing the same reconciliation report digest, which may not be all zeros. A mode ends at its declared expiry, or earlier when end_partition_mode records that contact returned; it refuses an end before the activation. No review is signed or recorded while partition mode is in force for that cluster, a renewal included. Neither reviewer may be a declarer or hold a declarer's key, and the two reviewers may not share a key. Uses that have ended without a complete review are listed. They do not block a renewal, which is a declaration dated at or before the cluster's latest use expired, when end_partition_mode did not end that use. Any other declaration is refused until every earlier use for that cluster has been reviewed, including one dated back into a use that contact ended, or into an earlier use than the latest.
 
-**Does not show.** External ticketing/audit workflow integration.
+**Does not show.** External ticketing/audit workflow integration. Calling end_partition_mode when contact returns is the operator's duty; admission stops honouring the mode on its own once a full sync completes after the activation on the wall clock (RMP-059). A wall clock stepped back between activation and sync can hide that sync until the clock passes the activation again, so the declaration may still cover a new cut in that window, up to its expiry or end_partition_mode. Checking that the cited reconciliation report exists is the caller's duty.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+- `tatarus-revocation-global::audit_regressions::a_review_dated_inside_the_mode_or_in_the_future_is_refused`
+- `tatarus-revocation-global::audit_regressions::a_reviewer_must_hold_the_role_they_sign_in`
+- `tatarus-revocation-global::audit_regressions::both_reviewers_must_cite_the_same_reconciliation_report`
+- `tatarus-revocation-global::audit_regressions::a_reviewer_who_shares_a_key_with_a_declarer_or_the_other_reviewer_is_refused`
+- `tatarus-revocation-global::audit_regressions::ended_unreviewed_uses_are_listed_and_do_not_block_a_renewal`
+- `tatarus-revocation-global::audit_regressions::a_use_ended_when_contact_returned_is_reviewed_from_that_end`
+- `tatarus-revocation-global::audit_regressions::a_new_use_waits_for_the_review_of_an_earlier_use_that_has_ended`
+- `tatarus-revocation-global::audit_regressions::renewals_continue_a_use_and_a_declaration_after_it_ended_waits_for_its_review`
+- `tatarus-revocation-global::audit_regressions::a_declaration_dated_back_into_a_use_that_contact_ended_is_not_a_renewal`
+- `tatarus-revocation-global::audit_regressions::partition_mode_cannot_end_before_it_was_activated`
+- `tatarus-revocation-global::audit_regressions::a_review_that_cites_no_reconciliation_report_is_refused`
+- `tatarus-revocation-global::lib::partition::tests::a_review_dated_before_the_activation_is_refused`
 
 ### CMP-067: The map from sub to a person is a single record that can be erased
 
@@ -4280,13 +4334,27 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode.
+**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode. A cluster cut off from the global tier follows the degradation ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores work only for trees that start in the cluster, until a full sync completes after the mode was activated on the wall clock. A sync is full only if a read quorum of regions served it and it holds every sequence up to the global head; a partial read still applies its kills but leaves the cluster's freshness, and a partition mode in force, as they were. The age of the last full sync is the longer of the wall-clock age and the node's own monotonic time (CLOCK_BOOTTIME on Linux, so a suspended host counts the time it slept) since that sync: a wall clock held still does not keep a cut-off cluster fresh, a sync recorded on a clock that ran 600 s ahead leaves the cluster unverified until real time passes that reading or the next full sync on the corrected clock, and then shows its true age, not the 4 s the wall clock alone gives, and a clock stepped back after a sync does not lock out a cluster that keeps syncing. Whether a tree started before the sync is judged on the sync as its age dates it, so a stamp taken on a clock that ran ahead does not make a later tree live. A call that names no target is refused.
 
 **Does not show.** Live multi-cluster Enterprise deployment and network transport.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+- `tatarus-revocation-global::partition_freshness::a_cluster_that_has_never_synced_admits_nothing`
+- `tatarus-revocation-global::partition_freshness::a_partitioned_cluster_follows_the_degradation_ladder`
+- `tatarus-revocation-global::partition_freshness::partition_mode_restores_local_trees_only_and_never_lifts_a_kill`
+- `tatarus-revocation-global::partition_freshness::partition_mode_ends_when_contact_returns`
+- `tatarus-revocation-global::partition_freshness::a_sync_at_the_instant_of_activation_counts_as_contact`
+- `tatarus-revocation-global::audit_regressions::a_read_below_the_read_quorum_applies_its_kills_but_is_not_contact`
+- `tatarus-revocation-global::audit_regressions::a_read_is_complete_only_with_every_sequence_up_to_the_head`
+- `tatarus-revocation-global::audit_regressions::a_sync_on_a_clock_that_ran_ahead_does_not_make_the_cluster_read_younger`
+- `tatarus-revocation-global::audit_regressions::a_wall_clock_held_still_does_not_keep_the_cluster_fresh`
+- `tatarus-revocation-global::audit_regressions::a_full_sync_on_the_corrected_clock_ends_the_skew_lockout`
+- `tatarus-revocation-global::audit_regressions::a_clock_stepped_back_after_a_sync_does_not_lock_out_a_cluster_that_keeps_syncing`
+- `tatarus-revocation-global::partition_freshness::a_sync_stamped_on_a_clock_that_ran_ahead_does_not_make_a_later_tree_live`
+- `tatarus-revocation-global::partition_freshness::an_incomplete_read_does_not_end_partition_mode`
+- `tatarus-revocation-global::partition_freshness::a_call_that_names_no_target_is_refused`
 
 ### RMP-062: Phase 2 exit: policy evaluation takes under 100 µs
 
@@ -4326,13 +4394,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded cluster samples.
+**Shows.** CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded cluster samples, and the gate fails if some cluster never applied a drill kill or the newest sample is more than 180 s old.
 
 **Does not show.** Measured propagation in the multi-cluster reference deployment.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
 - `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
+- `tatarus-revocation-global::audit_regressions::a_kill_some_cluster_never_applied_fails_the_gate`
+- `tatarus-revocation-global::audit_regressions::a_report_whose_newest_sample_is_stale_does_not_pass`
 
 ### RMP-066: Phase 2 exit: the Cedar scenarios run in CI
 
