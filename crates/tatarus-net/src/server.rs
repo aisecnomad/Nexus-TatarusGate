@@ -607,8 +607,12 @@ impl ConnState {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        // Store `last_activity` (Release) *before* decrementing `in_flight`
+        // (AcqRel) so the supervisor reading `in_flight.load(Acquire) == 0`
+        // and then `last_activity.load(Acquire)` always observes the request
+        // completion timestamp rather than a stale earlier idle value.
         self.0.touch();
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
         self.0.wake.notify_one();
     }
 }
@@ -1482,6 +1486,18 @@ mod tests {
         // Long past both the first-request and the idle limit.
         assert!(closes(&lifetime().verdict(&state, None, at(300))).is_none());
         drop(request);
+        // Dropping `InFlight` must refresh `last_activity` before releasing the
+        // in-flight count (`NTG-SWARM-048`), even when time elapsed since `begin`.
+        assert_eq!(state.in_flight.load(Ordering::Acquire), 0);
+        let dropped_at = state.last_activity.load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = state.begin();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(second);
+        assert!(
+            state.last_activity.load(Ordering::Acquire) > dropped_at,
+            "InFlight::drop must advance last_activity on completion"
+        );
         // The idle clock starts when the response ends, which is now.
         assert!(closes(&lifetime().verdict(&state, None, at(30))).is_none());
         assert!(matches!(

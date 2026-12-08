@@ -1172,3 +1172,65 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         ReleaseOutcome::Outage(ref o) if o.detail == VaultError::Timeout
     ));
 }
+
+#[test]
+fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
+    use tatarus_vault::{DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential};
+    let sref = secret_ref(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "stripe/short",
+    );
+    let target = backend("stripe-api");
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        sref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "tiny!".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(60)),
+        },
+    );
+
+    let mut broker = VaultBroker::default();
+    broker.bind_secret_to_backend(&sref, target.clone());
+    let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Outage(ref o)
+            if o.detail == VaultError::NonCompliantCredential(CredentialError::InvalidSecretValue)
+    ));
+
+    let cred = EgressCredential::new(
+        "authorization",
+        "Bearer",
+        "canary/tok=42&x".to_owned(),
+        CredentialKind::ShortLivedAccessToken,
+        T0.plus(Duration::from_secs(60)),
+        T0,
+        DEFAULT_MAX_CREDENTIAL_TTL,
+    )
+    .unwrap();
+    let echoed =
+        r#"{"err":"header Bearer canary%2Ftok%3D42%26x and json \"canary\/tok=42\u0026x\" ok"}"#;
+    let scrubbed = cred.scrub_agent_visible_text(echoed);
+    assert!(!scrubbed.contains("canary"));
+    assert_eq!(
+        scrubbed.matches("[REDACTED_BROKERED_CREDENTIAL]").count(),
+        2
+    );
+}
