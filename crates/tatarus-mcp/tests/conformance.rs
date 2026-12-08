@@ -12,10 +12,10 @@ use tatarus_core::{Reason, Refusal, Stage, TicketId, ToolName};
 use tatarus_crypto::b64_encode;
 use tatarus_mcp::limits::MAX_HEADER_VALUE_BYTES;
 use tatarus_mcp::{
-    ApprovalLink, Era, HeaderBindings, HeaderFault, Implementation, Method, MirroredHeader, Pause,
-    Request, RequestError, RequestId, Revision, SessionId, SseParser, Upstream,
-    UrlElicitationSupport, classify, forward_tools_call, forward_tools_list, pause_reply,
-    refusal_reply,
+    AllowedOrigins, ApprovalLink, Era, HeaderBindings, HeaderFault, Implementation, Method,
+    MirroredHeader, OriginListError, Pause, Request, RequestError, RequestId, Revision, SessionId,
+    SseParser, Upstream, UrlElicitationSupport, classify, classify_for_route, forward_tools_call,
+    forward_tools_list, pause_reply, refusal_reply,
 };
 
 const PROTOCOL: &str = "2026-07-28";
@@ -444,6 +444,192 @@ fn a_protocol_version_header_that_differs_from_the_body_is_refused() {
             header: MirroredHeader::ProtocolVersion,
             fault: HeaderFault::Differs
         }
+    );
+}
+
+// ---- Origin (MED-057) -------------------------------------------------------
+
+/// The specification's request with one more header appended.
+fn spec_headers_with(name: &str, value: HeaderValue) -> HeaderMap {
+    let mut map = spec_headers();
+    map.append(HeaderName::from_bytes(name.as_bytes()).unwrap(), value);
+    map
+}
+
+/// As in the Python reference gateway (`protocol.py`, `read_rpc`), a route
+/// that lists no origin refuses every request that carries an `Origin`
+/// header, `null` included, with 403. The header's name is matched in any
+/// case. The check runs before the body is read, so there is no JSON-RPC
+/// reply, only the status.
+#[test]
+fn a_request_carrying_an_origin_is_refused_on_a_route_with_no_list() {
+    assert!(classify(&spec_headers(), SPEC_BODY.as_bytes()).is_ok());
+    for (name, value) in [
+        ("origin", "null"),
+        ("Origin", "https://evil.example"),
+        ("ORIGIN", "http://localhost:8080"),
+        ("origin", ""),
+    ] {
+        let map = spec_headers_with(name, HeaderValue::from_str(value).unwrap());
+        let Err(rejected) = classify(&map, SPEC_BODY.as_bytes()) else {
+            panic!("{name}: {value:?} was processed");
+        };
+        assert_eq!(rejected.reason(), Reason::RouteForbidden, "{value:?}");
+        let reply = rejected.reply(None);
+        assert_eq!(reply.status(), 403, "{value:?}");
+        assert_eq!(reply.body(), None, "{value:?}");
+    }
+}
+
+fn app_origin() -> AllowedOrigins {
+    AllowedOrigins::new(["https://app.example"]).unwrap()
+}
+
+fn origin_refused(map: &HeaderMap, origins: &AllowedOrigins) -> bool {
+    matches!(
+        classify_for_route(map, SPEC_BODY.as_bytes(), origins),
+        Err(rejected) if *rejected.error() == RequestError::OriginRefused
+    )
+}
+
+/// The verification of MED-057: on a route whose list holds one origin, a
+/// request with that origin and a request with no `Origin` header are
+/// processed, and a request with another origin is refused. The check comes
+/// before the body is read, as in the reference.
+#[test]
+fn on_a_route_with_one_origin_only_that_origin_is_processed() {
+    let origins = app_origin();
+    let listed = spec_headers_with("origin", HeaderValue::from_static("https://app.example"));
+    assert!(classify_for_route(&listed, SPEC_BODY.as_bytes(), &origins).is_ok());
+    assert!(classify_for_route(&spec_headers(), SPEC_BODY.as_bytes(), &origins).is_ok());
+
+    let other = spec_headers_with("origin", HeaderValue::from_static("https://evil.example"));
+    let rejected = classify_for_route(&other, SPEC_BODY.as_bytes(), &origins).unwrap_err();
+    assert_eq!(*rejected.error(), RequestError::OriginRefused);
+    assert_eq!(rejected.reason(), Reason::RouteForbidden);
+    assert_eq!(rejected.reply(None).status(), 403);
+    let rejected = classify_for_route(&other, b"{", &origins).unwrap_err();
+    assert_eq!(*rejected.error(), RequestError::OriginRefused);
+
+    // `classify` is the same check on a route that lists no origin.
+    assert_eq!(
+        *classify(&listed, SPEC_BODY.as_bytes()).unwrap_err().error(),
+        RequestError::OriginRefused
+    );
+}
+
+/// The value is compared with the list exactly, byte for byte: nothing is
+/// trimmed, case-folded or normalised, so only what a browser sends for a
+/// listed origin matches. A repeated header is refused even when every copy
+/// is on the list. The header's name is matched in any case.
+#[test]
+fn an_origin_is_compared_exactly() {
+    let origins = app_origin();
+    for value in [
+        "HTTPS://APP.EXAMPLE",
+        "https://App.example",
+        "https://app.example/",
+        "https://app.example:443",
+        "https://app.example/path",
+        " https://app.example",
+        "https://app.example ",
+        "http://app.example",
+        "https://app.example.evil.example",
+        "https://app.exampl",
+        "null",
+        "",
+    ] {
+        let map = spec_headers_with("origin", HeaderValue::from_str(value).unwrap());
+        assert!(origin_refused(&map, &origins), "{value:?}");
+    }
+    for raw in [
+        &b"https://app.example\x80"[..],
+        b"https://\xc3\xa9.example",
+        b"https://app.example\t",
+    ] {
+        let map = spec_headers_with("origin", HeaderValue::from_bytes(raw).unwrap());
+        assert!(origin_refused(&map, &origins), "{raw:?}");
+    }
+
+    let mut twice = spec_headers_with("origin", HeaderValue::from_static("https://app.example"));
+    twice.append(
+        HeaderName::from_bytes(b"Origin").unwrap(),
+        HeaderValue::from_static("https://app.example"),
+    );
+    assert!(origin_refused(&twice, &origins));
+
+    let upper = spec_headers_with("ORIGIN", HeaderValue::from_static("https://app.example"));
+    assert!(classify_for_route(&upper, SPEC_BODY.as_bytes(), &origins).is_ok());
+}
+
+/// A route's list holds serialised origins, `scheme://host[:port]` as a
+/// browser writes them, and never `null`: any page can send `null` from a
+/// sandboxed frame, so listing it would admit every site.
+#[test]
+fn a_route_list_holds_serialised_origins_and_never_null() {
+    for listed in [
+        vec!["https://app.example"],
+        vec!["http://localhost:8080", "https://[::1]:8443"],
+        vec![],
+    ] {
+        assert!(
+            AllowedOrigins::new(listed.iter().copied()).is_ok(),
+            "{listed:?}"
+        );
+    }
+    assert_eq!(
+        AllowedOrigins::new(Vec::<&str>::new()),
+        Ok(AllowedOrigins::none())
+    );
+    assert_eq!(
+        AllowedOrigins::new(["https://app.example", "null"]),
+        Err(OriginListError::Null)
+    );
+    for bad in [
+        "",
+        "app.example",
+        "https://",
+        "://app.example",
+        "1https://app.example",
+        "https://app.example/",
+        "https://app.example/path",
+        "https://app.example?q",
+        "https://app.example#f",
+        "https://user@app.example",
+        "HTTPS://app.example",
+        "https://App.example",
+        "https://app example",
+        "https://app.example\u{e9}",
+    ] {
+        assert_eq!(
+            AllowedOrigins::new([bad]),
+            Err(OriginListError::Malformed),
+            "{bad:?}"
+        );
+    }
+}
+
+/// A request with no body to classify, such as the GET that opens an event
+/// stream or the DELETE that ends a session, takes the same check.
+#[test]
+fn the_origin_check_stands_alone_for_a_request_without_a_body() {
+    let origins = app_origin();
+    assert!(origins.check(&HeaderMap::new()).is_ok());
+    assert!(
+        origins
+            .check(&headers(&[("origin", "https://app.example")]))
+            .is_ok()
+    );
+    let rejected = origins
+        .check(&headers(&[("origin", "https://evil.example")]))
+        .unwrap_err();
+    assert_eq!(*rejected.error(), RequestError::OriginRefused);
+    assert_eq!(rejected.id(), None);
+    assert_eq!(rejected.reply(None).status(), 403);
+    assert!(
+        AllowedOrigins::none()
+            .check(&headers(&[("origin", "null")]))
+            .is_err()
     );
 }
 

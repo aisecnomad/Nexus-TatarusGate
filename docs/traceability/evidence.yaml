@@ -3209,6 +3209,32 @@ evidence:
     level of primitives. No request reaches this parser through either of them.
 
     '
+- requirement: MED-057
+  covers: partial
+  tests:
+  - tatarus-mcp::conformance::a_request_carrying_an_origin_is_refused_on_a_route_with_no_list
+  - tatarus-mcp::conformance::on_a_route_with_one_origin_only_that_origin_is_processed
+  - tatarus-mcp::conformance::an_origin_is_compared_exactly
+  - tatarus-mcp::conformance::a_route_list_holds_serialised_origins_and_never_null
+  - tatarus-mcp::conformance::the_origin_check_stands_alone_for_a_request_without_a_body
+  - tatarus-mcp::lib::origin::tests::only_the_listed_text_itself_is_admitted
+  - tatarus-mcp::lib::origin::tests::an_empty_list_refuses_every_value
+  shows: '`classify_for_route` checks the `Origin` header against the route''s `AllowedOrigins` before
+    it reads the body. On a route whose list holds one origin, a request with that origin and a request
+    with no `Origin` header are processed and a request with another origin is refused with
+    `RequestError::OriginRefused` (403), which is the requirement''s verification. `classify` is the same
+    check on a route that lists no origin, so every request that carries `Origin`, `null` included, is
+    refused, as in the reference gateway. The value is compared byte for byte: other cases, a trailing
+    slash, an explicit port, white space, bytes outside visible ASCII and a repeated header are refused.
+    A route''s list refuses `null` and entries that are not serialised origins.
+
+    '
+  not_shown: 'The Engine and the PEP, which are the components the requirement names, are built to the
+    level of primitives: no data plane reads a route''s list from its configuration and calls this check,
+    and no request from a browser reaches it. The caller is told the reason `route_forbidden`, not the
+    reference gateway''s `origin_refused`, because the list of reasons in `tatarus-core` is closed.
+
+    '
 - requirement: MED-068
   covers: partial
   tests:
