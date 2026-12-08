@@ -51,6 +51,10 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 const MIN_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 /// The most often the refusals of a listener are written to the log.
 const REFUSAL_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+/// Hard upper bound on concurrent pre-authentication TLS handshakes (`TG-AUD-006`),
+/// ensuring stalled unauthenticated TCP connections cannot consume [`ServerLimits::max_connections`]
+/// slots needed by authenticated mTLS peers.
+pub const MAX_CONCURRENT_HANDSHAKES: usize = 256;
 
 /// The error type a response body may fail with.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
@@ -136,6 +140,21 @@ pub struct ServerLimits {
     pub shutdown_grace: Duration,
 }
 
+impl ServerLimits {
+    /// Maximum number of concurrent pre-authentication TLS handshakes allowed
+    /// at once (`TG-AUD-006`). For listeners with `max_connections >= 4`, caps
+    /// in-flight unauthenticated handshakes to `(max_connections / 4).clamp(2, 256)`
+    /// so stalled TCP connections cannot exhaust `max_connections`.
+    #[must_use]
+    pub fn handshake_budget(&self) -> usize {
+        if self.max_connections <= 3 {
+            self.max_connections
+        } else {
+            (self.max_connections / 4).clamp(2, MAX_CONCURRENT_HANDSHAKES)
+        }
+    }
+}
+
 impl Default for ServerLimits {
     fn default() -> Self {
         Self {
@@ -177,6 +196,8 @@ pub struct ShutdownReport {
 pub(crate) enum Refusal {
     /// The listener was full.
     ConnectionLimit,
+    /// The pre-authentication TLS handshake budget was full (`TG-AUD-006`).
+    HandshakeLimit,
     /// The peer already held its share.
     PeerLimit,
     /// The TLS handshake failed.
@@ -202,6 +223,7 @@ pub(crate) struct Refusals {
     /// When the next report is due, in milliseconds after `epoch`.
     next_report: AtomicU64,
     connection_limit: AtomicU64,
+    handshake_limit: AtomicU64,
     peer_limit: AtomicU64,
     handshake: AtomicU64,
     handshake_timeout: AtomicU64,
@@ -215,6 +237,7 @@ impl Refusals {
             epoch: Instant::now(),
             next_report: AtomicU64::new(0),
             connection_limit: AtomicU64::new(0),
+            handshake_limit: AtomicU64::new(0),
             peer_limit: AtomicU64::new(0),
             handshake: AtomicU64::new(0),
             handshake_timeout: AtomicU64::new(0),
@@ -226,6 +249,7 @@ impl Refusals {
     fn counter(&self, refusal: Refusal) -> &AtomicU64 {
         match refusal {
             Refusal::ConnectionLimit => &self.connection_limit,
+            Refusal::HandshakeLimit => &self.handshake_limit,
             Refusal::PeerLimit => &self.peer_limit,
             Refusal::Handshake => &self.handshake,
             Refusal::HandshakeTimeout => &self.handshake_timeout,
@@ -263,6 +287,7 @@ impl Refusals {
     /// Writes the counts since the last report, if there are any.
     pub(crate) fn report(&self) {
         let connection_limit = self.connection_limit.swap(0, Ordering::Relaxed);
+        let handshake_limit = self.handshake_limit.swap(0, Ordering::Relaxed);
         let peer_limit = self.peer_limit.swap(0, Ordering::Relaxed);
         let handshake = self.handshake.swap(0, Ordering::Relaxed);
         let handshake_timeout = self.handshake_timeout.swap(0, Ordering::Relaxed);
@@ -270,6 +295,7 @@ impl Refusals {
         let peer_unreadable = self.peer_unreadable.swap(0, Ordering::Relaxed);
         if [
             connection_limit,
+            handshake_limit,
             peer_limit,
             handshake,
             handshake_timeout,
@@ -283,6 +309,7 @@ impl Refusals {
         }
         tracing::warn!(
             connection_limit,
+            handshake_limit,
             peer_limit,
             handshake_failed = handshake,
             handshake_timed_out = handshake_timeout,
@@ -390,6 +417,7 @@ impl Drop for PeerSlot {
 /// The set of connections a listener is serving.
 pub(crate) struct Connections {
     permits: Arc<Semaphore>,
+    handshake_permits: Arc<Semaphore>,
     peers: Arc<PeerLimiter>,
     refusals: Arc<Refusals>,
     shutdown: watch::Sender<()>,
@@ -414,6 +442,9 @@ impl Connections {
             permits: Arc::new(Semaphore::new(
                 limits.max_connections.min(Semaphore::MAX_PERMITS),
             )),
+            handshake_permits: Arc::new(Semaphore::new(
+                limits.handshake_budget().min(Semaphore::MAX_PERMITS),
+            )),
             peers: PeerLimiter::new(limits.max_connections_per_peer),
             refusals: Arc::new(Refusals::new()),
             shutdown: watch::channel(()).0,
@@ -435,6 +466,20 @@ impl Connections {
             peers: self.peers.clone(),
             refusals: self.refusals.clone(),
         })
+    }
+
+    /// Acquires both a bounded pre-authentication TLS handshake permit and a
+    /// global connection slot (`TG-AUD-006`). If in-flight handshakes have
+    /// saturated [`ServerLimits::handshake_budget`], turns the unauthenticated
+    /// connection away immediately while preserving remaining `max_connections`
+    /// slots for established mTLS sessions.
+    pub(crate) fn admit_tls(&self) -> Option<(Admission, OwnedSemaphorePermit)> {
+        let Ok(handshake_permit) = self.handshake_permits.clone().try_acquire_owned() else {
+            self.refusals.note(Refusal::HandshakeLimit);
+            return None;
+        };
+        let admission = self.admit()?;
+        Some((admission, handshake_permit))
     }
 
     /// Counts a connection the caller turned away before it asked for a slot.
@@ -464,6 +509,7 @@ impl Connections {
     pub(crate) async fn drain(self, grace: Duration) -> ShutdownReport {
         let Self {
             permits: _,
+            handshake_permits: _,
             peers: _,
             refusals,
             shutdown,
@@ -992,9 +1038,9 @@ where
             () = connections.reap() => {}
             accepted = listener.accept() => match accepted {
                 Ok((tcp, remote)) => {
-                    // A refusal is counted inside `admit` and the connection
+                    // A refusal is counted inside `admit_tls` and the connection
                     // is dropped here: nothing is read, written or logged.
-                    let Some(admission) = connections.admit() else {
+                    let Some((admission, handshake_permit)) = connections.admit_tls() else {
                         continue;
                     };
                     connections.spawn(connection(
@@ -1004,6 +1050,7 @@ where
                         limits,
                         handler.clone(),
                         admission,
+                        handshake_permit,
                     ));
                 }
                 Err(error) => {
@@ -1054,6 +1101,7 @@ async fn connection<H, Fut, B>(
     limits: ServerLimits,
     handler: H,
     admission: Admission,
+    handshake_permit: OwnedSemaphorePermit,
 ) where
     H: Fn(Request<Incoming>, Arc<PeerIdentity>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
@@ -1075,6 +1123,9 @@ async fn connection<H, Fut, B>(
     // The bundle in force before the handshake: see `Vouching`.
     let trust = tls.trust_bundle_digest();
     let handshake = tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(tcp)).await;
+    // Release the pre-authentication handshake slot immediately so authenticated
+    // sessions never consume handshake capacity (`TG-AUD-006`).
+    drop(handshake_permit);
     let (stream, peer) = match handshake {
         Ok(Ok(accepted)) => accepted,
         Ok(Err(error)) => {

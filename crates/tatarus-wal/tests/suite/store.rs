@@ -663,3 +663,32 @@ async fn a_store_directory_that_others_can_read_is_refused() {
         StoreError::Log(LogError::InsecurePermissions)
     ));
 }
+
+#[tokio::test]
+async fn a_non_resolution_outcome_from_another_node_than_the_intent_is_refused() {
+    let w = world();
+    let other_id = crate::common::spiffe("gateway", "other-engine");
+    let other_node = w.pki.node(&other_id);
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open(&dir.path().join("wal"));
+
+    store.append(&w.intent(1)).await.unwrap();
+    let foreign_outcome = w.pki.verified(
+        &other_node,
+        &Statement::Outcome(outcome(&other_id, 1, NOW, Outcome::Committed)),
+    );
+    assert!(matches!(
+        store.append(&foreign_outcome).await.unwrap_err(),
+        StoreError::Conflict { .. }
+    ));
+
+    // Explicit resolution outcome written under Resolution authority is still accepted.
+    let resolution = w.pki.verified(
+        &other_node,
+        &Statement::Outcome(DispatchOutcome {
+            resolved_by: Some(Resolution::Person),
+            ..outcome(&other_id, 1, NOW, Outcome::Unknown)
+        }),
+    );
+    assert!(!store.append(&resolution).await.unwrap().duplicate);
+}

@@ -380,8 +380,14 @@ class DocPolicies(unittest.TestCase):
         for page, namespace, rules, text in self.bundles:
             self.assertIsNotNone(namespace, f"{page}: the first line does not name the team\n{text}")
             self.assertTrue(rules, f"{page}: no @id in\n{text}")
-            # Evaluating any request parses the bundle: a syntax error raises.
-            decide(text, ANY, tool(SEARCH), context())
+            _, errors = decide(text, ANY, tool(SEARCH), context())
+            self.assertEqual(errors, [], f"{page} ({namespace}): failed to parse or evaluate cleanly: {errors}\n{text}")
+        # Control: cedarpy reports syntax errors via diagnostics/exceptions rather than silently succeeding.
+        try:
+            _, bad_errors = decide("permit(principal, action, resource) when { ??? };", ANY, tool(SEARCH), context())
+        except Exception:
+            bad_errors = ["raised"]
+        self.assertTrue(bad_errors)
 
     def test_no_example_uses_a_name_the_schema_does_not_declare(self):
         gone = [

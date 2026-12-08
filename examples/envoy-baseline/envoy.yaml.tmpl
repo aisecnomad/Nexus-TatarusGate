@@ -52,6 +52,20 @@ static_resources:
                       mutations:
                         request_mutations:
                           - remove: authorization
+                          - remove: baggage
+                          - remove: x-forwarded-client-cert
+                          - remove: x-forwarded-for
+                          - remove: x-forwarded-host
+                          - remove: x-forwarded-proto
+                          - remove: x-forwarded-user
+                          - remove: x-forwarded-email
+                          - remove: x-tatarus-subject
+                          - remove: x-tatarus-txn
+                          - remove: x-tatarus-zone
+                          - remove: x-tatarus-taint
+                          - remove: x-tatarus-approved
+                          - remove: x-tatarus-operation-id
+                          - remove: x-tatarus-trace-id
                   - name: envoy.filters.http.ext_proc
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor

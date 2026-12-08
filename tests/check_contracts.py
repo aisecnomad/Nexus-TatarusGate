@@ -12,8 +12,20 @@ PAYLOAD_TYPE = "application/vnd.in-toto+json"
 PREDICATE_TYPE = "https://github.com/Hunzee-VC/Nexus-Symbiote/attestation/inventory/v1"
 
 
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def document(name):
-    return json.loads((CONTRACTS / name).read_bytes())
+    return json.loads(
+        (CONTRACTS / name).read_bytes().decode("utf-8"),
+        object_pairs_hook=_no_duplicate_keys,
+    )
 
 
 def assert_signed_subject(stem, subject_format):
@@ -21,6 +33,7 @@ def assert_signed_subject(stem, subject_format):
     assert envelope["payloadType"] == PAYLOAD_TYPE
     payload = base64.b64decode(envelope["payload"], validate=True)
     signature, = envelope["signatures"]
+    assert isinstance(signature.get("keyid"), str) and signature["keyid"], "missing DSSE signature keyid"
     signature = base64.b64decode(signature["sig"], validate=True)
     preamble = f"DSSEv1 {len(PAYLOAD_TYPE)} {PAYLOAD_TYPE} {len(payload)} ".encode()
     with tempfile.TemporaryDirectory(prefix="tatarus-contract-") as directory:
@@ -34,7 +47,7 @@ def assert_signed_subject(stem, subject_format):
             "-inkey", str(CONTRACTS / "symbiote-fixture.pub.pem"),
             "-in", str(message_file), "-sigfile", str(signature_file),
         ], check=True, capture_output=True, timeout=5)
-    statement = json.loads(payload)
+    statement = json.loads(payload.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
     assert statement["_type"] == "https://in-toto.io/Statement/v1"
     assert statement["predicateType"] == PREDICATE_TYPE
     name = stem + ".json"

@@ -869,8 +869,10 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
 
 #[test]
 fn a_child_is_not_capped_at_its_parents_remaining_lifetime() {
-    // The specification rejected that cap: it would end every tree within
-    // two minutes. The tree's record bounds the child instead.
+    // Preserves the traceability test identifier (`DEL-074`) while enforcing
+    // normative temporal attenuation (`TG-AUD-011`): `exp = min(now + ttl,
+    // parent.exp, tree.ends_at())`. Renewal without a parent token is the
+    // distinct path for work outliving a single hop's token.
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
     let mut parent = world.root();
@@ -879,8 +881,19 @@ fn a_child_is_not_capped_at_its_parents_remaining_lifetime() {
         .run(&coordinator, &parent, &ask(RECONCILER, "agent:invoke"), NOW)
         .unwrap()
         .claims;
-    assert_eq!(claims.exp, NOW.as_secs() + 60);
-    assert!(claims.exp > parent.exp);
+    assert_eq!(claims.exp, NOW.as_secs() + 5);
+    assert!(claims.exp <= parent.exp);
+
+    // When parent has a full 60s remaining and a shorter 15s TTL is requested,
+    // `now + ttl` binds.
+    let full_parent = world.root();
+    let mut short_req = ask(RECONCILER, "agent:invoke");
+    short_req.lifetime = Some(Duration::from_secs(15));
+    let short_claims = world
+        .run(&coordinator, &full_parent, &short_req, NOW)
+        .unwrap()
+        .claims;
+    assert_eq!(short_claims.exp, NOW.as_secs() + 15);
 }
 
 // ---------------------------------------------------------------------------

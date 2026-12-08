@@ -864,3 +864,84 @@ async fn tls_1_2_is_refused() {
     let report = server.stop().await;
     assert_eq!(report.connections_cut_off, 0);
 }
+
+#[tokio::test]
+async fn federated_trust_bundles_block_cross_domain_ca_impersonation() {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+    use tatarus_core::{ManualClock, SpiffeId, TrustDomain, UnixMillis};
+    use tatarus_devpki::{DevCa, LeafTemplate};
+    use tatarus_net::WorkloadIdentity;
+
+    let corp_td = TrustDomain::parse("corp.example").unwrap();
+    let partner_td = TrustDomain::parse("partner.example").unwrap();
+    let corp_ca = DevCa::generate(&corp_td).unwrap();
+    let partner_ca = DevCa::generate(&partner_td).unwrap();
+    let now = UnixMillis(1_795_478_400_000);
+    let hour = Duration::from_secs(3600);
+
+    let server_id = SpiffeId::parse("spiffe://corp.example/ns/core/sa/gateway").unwrap();
+    let mut server_tmpl = LeafTemplate::workload(&server_id, None, hour, now);
+    server_tmpl.dns_names = vec!["localhost".to_owned()];
+    let server_cert = corp_ca.issue_unchecked(&server_tmpl).unwrap();
+
+    let mut federated = BTreeMap::new();
+    federated.insert(corp_td.clone(), corp_ca.bundle_pem().as_bytes().to_vec());
+    federated.insert(
+        partner_td.clone(),
+        partner_ca.bundle_pem().as_bytes().to_vec(),
+    );
+
+    let server_identity = WorkloadIdentity::from_federated_pem(
+        server_cert.cert_chain_pem().as_bytes(),
+        server_cert.private_key_pem().as_bytes(),
+        &federated,
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let server_source = IdentitySource::fixed(server_identity, clock.clone());
+    let server = server_config(
+        server_source,
+        tatarus_net::ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([corp_td.clone(), partner_td.clone()]),
+            require_pod_uid: false,
+        },
+    )
+    .unwrap();
+
+    // 1. Legitimate `partner.example` SVID signed by `partner_ca` is ACCEPTED!
+    let honest_partner_id =
+        SpiffeId::parse("spiffe://partner.example/ns/ext/sa/connector").unwrap();
+    let honest_partner_cert = partner_ca
+        .issue_workload(&honest_partner_id, None, hour, now)
+        .unwrap();
+    let honest_res = handshake_rogue_client(
+        rogue_client(corp_ca.bundle_pem(), Some(&honest_partner_cert)),
+        &server,
+    )
+    .await;
+    assert!(
+        honest_res.established,
+        "honest federated partner SVID signed by its own CA must be accepted: {:?}",
+        honest_res.server
+    );
+
+    // 2. Rogue SVID claiming `spiffe://corp.example/ns/core/sa/admin` signed by `partner_ca`
+    //    MUST BE REFUSED (`TG-AUD-007` cross-domain CA impersonation blocked)!
+    let forged_corp_id = SpiffeId::parse("spiffe://corp.example/ns/core/sa/admin").unwrap();
+    let forged_template = LeafTemplate::workload(&forged_corp_id, None, hour, now);
+    let forged_by_partner_ca = partner_ca.issue_unchecked(&forged_template).unwrap();
+    let attack_res = handshake_rogue_client(
+        rogue_client(corp_ca.bundle_pem(), Some(&forged_by_partner_ca)),
+        &server,
+    )
+    .await;
+    assert!(
+        !attack_res.established,
+        "cross-domain SVID forged by partner CA must be rejected!"
+    );
+    assert!(matches!(
+        attack_res.server,
+        Err(HandshakeError::Certificate(_))
+    ));
+}

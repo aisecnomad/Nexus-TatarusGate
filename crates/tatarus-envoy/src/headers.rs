@@ -12,29 +12,77 @@ use tatarus_core::{ResourceUri, Sha256Digest, Txn};
 use thiserror::Error;
 
 /// Client-supplied headers that are always stripped at the Envoy edge so a
-/// caller cannot spoof identity, forwarding, tracing baggage (`OBS-126`), or
-/// internal TatarusGate headers.
+/// caller cannot spoof identity, forwarding, client-certificate metadata,
+/// Modern MCP header-bound parameters (`NTG-SWARM-006`), tracing baggage
+/// (`OBS-126`), or internal TatarusGate headers (`TG-AUD-002`, `AG-AUD-019`).
 pub const STRIPPED_UNTRUSTED_HEADERS: &[&str] = &[
     "authorization",
+    "proxy-authorization",
     "baggage",
+    "forwarded",
+    "x-forwarded",
     "x-forwarded-client-cert",
     "x-forwarded-for",
     "x-forwarded-host",
     "x-forwarded-proto",
     "x-forwarded-user",
     "x-forwarded-email",
+    "x-real-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "x-original-forwarded-for",
+    "x-originating-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-client-cert",
+    "x-ssl-client-cert",
+    "ssl-client-cert",
+    "x-original-url",
+    "x-rewrite-url",
     "x-tatarus-subject",
+    "x-tatarus-spiffe-id",
+    "x-tatarus-actor",
     "x-tatarus-txn",
     "x-tatarus-zone",
     "x-tatarus-taint",
     "x-tatarus-approved",
+    "x-tatarus-approval-ticket",
+    "x-tatarus-expected-preview-digest",
     "x-tatarus-operation-id",
     "x-tatarus-trace-id",
+    "mcp-method",
+    "mcp-name",
+    "mcp-protocol-version",
+    "mcp-session-id",
 ];
 
-/// Header prefixes stripped from untrusted inbound requests (e.g., partner
-/// message-signature headers).
-pub const STRIPPED_UNTRUSTED_PREFIXES: &[&str] = &["x-tatarus-partner-"];
+/// Header prefixes stripped from untrusted inbound requests, including internal
+/// TatarusGate headers (`x-tatarus-*`, `x-tatarus-partner-*`), proxy-forwarding
+/// headers (`x-forwarded-*`, `x-envoy-*`), and Modern MCP parameter headers
+/// (`mcp-*`, `mcp-param-*`).
+pub const STRIPPED_UNTRUSTED_PREFIXES: &[&str] = &[
+    "x-tatarus-",
+    "x-tatarus-partner-",
+    "x-forwarded-",
+    "x-envoy-",
+    "mcp-",
+];
+
+fn is_authorization_alias(lower: &str) -> bool {
+    let collapsed = lower.replace(['_', '-'], "");
+    collapsed == "authorization" || collapsed == "proxyauthorization"
+}
+
+fn is_untrusted_inbound_header(lower: &str) -> bool {
+    if is_authorization_alias(lower) {
+        return true;
+    }
+    let folded = lower.replace('_', "-");
+    STRIPPED_UNTRUSTED_HEADERS.contains(&folded.as_str())
+        || STRIPPED_UNTRUSTED_PREFIXES
+            .iter()
+            .any(|prefix| folded.starts_with(prefix))
+}
 
 /// Error returned when constructing an [`ExchangedCredential`] from an invalid
 /// header value.
@@ -136,7 +184,7 @@ impl fmt::Debug for HeaderMutation {
             .set_headers
             .iter()
             .map(|(k, v)| {
-                if k.eq_ignore_ascii_case("authorization") {
+                if is_authorization_alias(&k.to_ascii_lowercase()) {
                     (k.as_str(), "<redacted>")
                 } else {
                     (k.as_str(), v.as_str())
@@ -164,16 +212,17 @@ impl HeaderMutation {
         }
     }
 
-    /// Also adds any inbound header names matching [`STRIPPED_UNTRUSTED_PREFIXES`]
-    /// (such as `x-tatarus-partner-*`) to `remove_headers`.
+    /// Adds any inbound header names matching [`STRIPPED_UNTRUSTED_HEADERS`],
+    /// [`STRIPPED_UNTRUSTED_PREFIXES`], or underscore-folded/collapsed spellings
+    /// (such as `X_Tatarus_Subject`, `Mcp_Param_Amount`, `X_Envoy_Internal`, or
+    /// `Authoriza_tion`) to `remove_headers` (`TG-AUD-002`, `NTG-SWARM-006`).
     pub fn strip_untrusted_prefixes<S: AsRef<str>>(&mut self, inbound_header_names: &[S]) {
         for raw in inbound_header_names {
             let lower = raw.as_ref().trim().to_ascii_lowercase();
-            if STRIPPED_UNTRUSTED_PREFIXES
-                .iter()
-                .any(|prefix| lower.starts_with(prefix))
-                && !self.remove_headers.contains(&lower)
-            {
+            if lower.is_empty() {
+                continue;
+            }
+            if is_untrusted_inbound_header(&lower) && !self.remove_headers.contains(&lower) {
                 self.remove_headers.push(lower);
             }
         }
@@ -182,7 +231,8 @@ impl HeaderMutation {
     /// Injects the Gate 7 exchanged credential into the upstream
     /// `authorization` header (`MODE-086`, `MODE-088`), removing
     /// `"authorization"` from `remove_headers` so Envoy does not strip the
-    /// freshly injected credential.
+    /// freshly injected credential (while preserving removal of any smuggled
+    /// underscore variants such as `"authoriza_tion"`).
     pub fn set_authorization(&mut self, credential: &ExchangedCredential) {
         self.remove_headers
             .retain(|h| !h.eq_ignore_ascii_case("authorization"));
@@ -195,12 +245,13 @@ impl HeaderMutation {
     }
 
     /// Sets a non-secret metadata header (such as `x-tatarus-operation-id`).
-    /// Rejects control characters and non-ASCII bytes (`>= 0x80`) to prevent
-    /// HTTP header injection and removes `lower` from `remove_headers` if set.
+    /// Rejects `authorization` (and underscore/hyphen aliases), control
+    /// characters, and non-ASCII bytes (`>= 0x80`) to prevent HTTP header
+    /// injection, and removes `lower` from `remove_headers` if set.
     pub fn set_header(&mut self, name: &str, value: &str) -> bool {
         let lower = name.trim().to_ascii_lowercase();
         if lower.is_empty()
-            || lower.eq_ignore_ascii_case("authorization")
+            || is_authorization_alias(&lower)
             || lower.bytes().any(|b| b <= 0x20 || b >= 0x7F || b == b':')
             || value.bytes().any(|b| !(0x20..0x7F).contains(&b))
         {

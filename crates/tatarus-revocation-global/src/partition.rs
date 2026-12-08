@@ -18,6 +18,9 @@ pub const MAX_PARTITION_MODE_TTL: Duration = Duration::from_secs(4 * 3_600);
 /// Explicit domain separator for two-person partition-mode declarations (`OBS-161`).
 pub const PARTITION_DECLARATION_DOMAIN: &[u8] = b"tatarus.revocation.partition.mode.v1";
 
+/// Explicit domain separator for signed post-incident partition-mode reviews (`OPS-121`).
+pub const PARTITION_REVIEW_DOMAIN: &[u8] = b"tatarus.revocation.partition.review.v1";
+
 /// Errors returned when validating or activating partition mode (`OBS-161`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PartitionModeError {
@@ -42,6 +45,9 @@ pub enum PartitionModeError {
     /// Review record was not found.
     #[error("partition review record not found")]
     UnknownIncident,
+    /// An unexpired partition-mode declaration is already active for this cluster (`NTG-SWARM-032`).
+    #[error("an unexpired partition-mode declaration is already active for this cluster")]
+    PartitionAlreadyActive,
     /// An incident ID was already activated and cannot be overwritten (`OPS-121`).
     #[error("partition incident ID already exists and cannot be overwritten")]
     DuplicateIncident,
@@ -104,6 +110,58 @@ pub fn sign_partition_declaration(
     let transcript = declaration.signing_transcript();
     let signature = signer.sign(&transcript)?;
     Ok(PartitionSignature { person, signature })
+}
+
+/// Cryptographic signature over a post-incident partition-mode review sign-off (`OPS-121`, `AG-AUD-071`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionReviewSignature {
+    /// Authorized human reviewer (`PersonId`).
+    pub person: PersonId,
+    /// Reviewer role (`"incident_commander"` or `"security_reviewer"`).
+    pub role: String,
+    /// Authenticated timestamp of the sign-off.
+    pub reviewed_at: UnixMillis,
+    /// Raw signature bytes over [`post_use_review_transcript`].
+    pub signature: Vec<u8>,
+}
+
+/// Canonical length-framed transcript signed by an incident commander or security reviewer (`OPS-121`).
+#[must_use]
+pub fn post_use_review_transcript(
+    incident_id: &str,
+    role: &str,
+    person: &PersonId,
+    reviewed_at: UnixMillis,
+) -> Vec<u8> {
+    frame_fields(&[
+        PARTITION_REVIEW_DOMAIN,
+        incident_id.as_bytes(),
+        role.as_bytes(),
+        person.as_str().as_bytes(),
+        &reviewed_at.0.to_be_bytes(),
+    ])
+}
+
+/// Signs a post-incident partition-mode review sign-off (`OPS-121`).
+///
+/// # Errors
+/// Returns [`PartitionModeError::Sign`] if cryptographic signing fails.
+pub fn sign_post_use_review(
+    person: PersonId,
+    role: impl Into<String>,
+    reviewed_at: UnixMillis,
+    signer: &dyn Signer,
+    incident_id: &str,
+) -> Result<PartitionReviewSignature, PartitionModeError> {
+    let role = role.into();
+    let transcript = post_use_review_transcript(incident_id, &role, &person, reviewed_at);
+    let signature = signer.sign(&transcript)?;
+    Ok(PartitionReviewSignature {
+        person,
+        role,
+        reviewed_at,
+        signature,
+    })
 }
 
 /// Mandatory post-incident review record created for every partition-mode use (`OPS-121`).
@@ -172,7 +230,8 @@ impl PartitionModeController {
         {
             return Err(PartitionModeError::MalformedDeclaration);
         }
-        if declaration.expires_at.0 <= declaration.declared_at.0
+        if declaration.declared_at.0 > now.0
+            || declaration.expires_at.0 <= declaration.declared_at.0
             || declaration.expires_at.0 <= now.0
             || declaration.expires_at.since(declaration.declared_at) > MAX_PARTITION_MODE_TTL
         {
@@ -200,6 +259,13 @@ impl PartitionModeController {
         if self.review_log.contains_key(&declaration.incident_id) {
             return Err(PartitionModeError::DuplicateIncident);
         }
+        if self
+            .active_partitions
+            .get(&declaration.cluster_id)
+            .is_some_and(|d| now.0 < d.expires_at.0)
+        {
+            return Err(PartitionModeError::PartitionAlreadyActive);
+        }
 
         let record = PartitionReviewRecord {
             incident_id: declaration.incident_id.clone(),
@@ -226,28 +292,55 @@ impl PartitionModeController {
             .is_some_and(|d| now.0 >= d.declared_at.0 && now.0 < d.expires_at.0)
     }
 
-    /// Records incident commander + security post-use review sign-off (`OPS-121`).
+    /// Records cryptographically signed incident commander + security post-use review sign-off (`OPS-121`, `AG-AUD-071`).
     ///
     /// # Errors
-    /// Returns [`PartitionModeError`] if `incident_id` was never activated,
-    /// `incident_commander == security_reviewer`, or the review was already recorded.
+    /// Returns [`PartitionModeError`] if roles/metadata are invalid, reviewers match each other
+    /// or any operator who declared the incident, signatures fail verification under registered
+    /// operators, review timestamps predate activation, `incident_id` is unknown, or review is complete.
     pub fn record_post_use_review(
         &mut self,
         incident_id: &str,
-        incident_commander: PersonId,
-        security_reviewer: PersonId,
+        incident_commander_sig: &PartitionReviewSignature,
+        security_reviewer_sig: &PartitionReviewSignature,
     ) -> Result<&PartitionReviewRecord, PartitionModeError> {
-        if incident_commander == security_reviewer {
+        if incident_commander_sig.role != "incident_commander"
+            || security_reviewer_sig.role != "security_reviewer"
+        {
+            return Err(PartitionModeError::MalformedDeclaration);
+        }
+        if incident_commander_sig.person == security_reviewer_sig.person {
             return Err(PartitionModeError::SelfReviewDisallowed);
         }
+
+        for sig in [incident_commander_sig, security_reviewer_sig] {
+            let Some(pk) = self.authorized_operators.get(&sig.person) else {
+                return Err(PartitionModeError::InvalidSignature);
+            };
+            let transcript =
+                post_use_review_transcript(incident_id, &sig.role, &sig.person, sig.reviewed_at);
+            pk.verify(&transcript, &sig.signature)
+                .map_err(|_| PartitionModeError::InvalidSignature)?;
+        }
+
         let Some(rec) = self.review_log.get_mut(incident_id) else {
             return Err(PartitionModeError::UnknownIncident);
         };
         if rec.is_review_complete() {
             return Err(PartitionModeError::ReviewAlreadyRecorded);
         }
-        rec.incident_commander_reviewed = Some(incident_commander);
-        rec.security_reviewed = Some(security_reviewer);
+        if rec.declared_by.contains(&incident_commander_sig.person)
+            || rec.declared_by.contains(&security_reviewer_sig.person)
+        {
+            return Err(PartitionModeError::SelfReviewDisallowed);
+        }
+        if incident_commander_sig.reviewed_at.0 < rec.activated_at.0
+            || security_reviewer_sig.reviewed_at.0 < rec.activated_at.0
+        {
+            return Err(PartitionModeError::InvalidValidityWindow);
+        }
+        rec.incident_commander_reviewed = Some(incident_commander_sig.person.clone());
+        rec.security_reviewed = Some(security_reviewer_sig.person.clone());
         Ok(rec)
     }
 
