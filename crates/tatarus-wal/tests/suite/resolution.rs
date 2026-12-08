@@ -16,8 +16,8 @@ use tatarus_wal::{
 use tempfile::TempDir;
 
 use crate::common::{
-    HOUR, NOW, Node, Pki, engine, intent, op, outcome, pod, resolution, resolver,
-    sorted_and_refused, writers,
+    HOUR, NOW, Node, Pki, approval_use, engine, intent, key_id, op, outcome, pod, resolution,
+    resolver, sorted_and_refused, token_service, writers,
 };
 
 fn open(dir: &Path) -> (WalStore, StoreOpenReport) {
@@ -364,6 +364,125 @@ fn an_outcome_from_another_pod_closes_no_intent_either() {
         vec![
             FindingKind::IntentWithoutOutcome,
             FindingKind::OutcomeNodeDisagreement,
+        ]
+    );
+}
+
+#[test]
+fn an_outcome_closes_only_the_intents_of_the_pod_that_signed_it() {
+    let w = world();
+    // Pod A's intent reached two replicas. Pod B wrote an intent of its own
+    // for the same operation, and that the call never left, to the third,
+    // which held no intent for it. B is an enforcement point too, so both
+    // of its records are kept; they say nothing about the call A dispatched.
+    let dispatched = w.intent();
+    let claimed = w
+        .pki
+        .verified(&w.pod_b, &Statement::Intent(intent(&engine(), 1, NOW)));
+    let never_left = w.ended(&w.pod_b, Outcome::NotSent);
+    let records = vec![dispatched.clone(), claimed.clone(), never_left.clone()];
+    assert_eq!(
+        findings(records.clone(), &[], overdue()),
+        vec![
+            Finding {
+                kind: FindingKind::IntentWithoutOutcome,
+                operation_id: Some(op(1)),
+                records: digests(&[&dispatched]),
+            },
+            Finding {
+                kind: FindingKind::ConflictingIntents,
+                operation_id: Some(op(1)),
+                records: digests(&[&dispatched, &claimed]),
+            },
+        ]
+    );
+    // Before A's call must have ended, only the conflict is reported.
+    assert_eq!(
+        kinds(&findings(records.clone(), &[], NOW)),
+        vec![FindingKind::ConflictingIntents]
+    );
+
+    // An approval A used for the call is not accounted for by B's outcome.
+    let used = w.pki.verified(
+        &w.pki.node(&token_service()),
+        &Statement::ApprovalUse(approval_use(1, NOW, key_id())),
+    );
+    let with_approval: Vec<VerifiedRecord> =
+        records.iter().cloned().chain([used.clone()]).collect();
+    assert!(findings(with_approval, &[], overdue()).contains(&Finding {
+        kind: FindingKind::ApprovalUseWithoutOutcome,
+        operation_id: Some(op(1)),
+        records: digests(&[&used]),
+    }));
+
+    // Each pod's own outcome closes its own intent, and a person's decision
+    // closes them all.
+    let a_ended = w.ended(&w.pod_a, Outcome::NotSent);
+    let both: Vec<VerifiedRecord> = records.iter().cloned().chain([a_ended]).collect();
+    assert!(!kinds(&findings(both, &[], overdue())).contains(&FindingKind::IntentWithoutOutcome));
+    let decided = w.decided(Outcome::NotSent, overdue());
+    let settled: Vec<VerifiedRecord> = records.into_iter().chain([decided]).collect();
+    assert!(
+        !kinds(&findings(settled, &[], overdue())).contains(&FindingKind::IntentWithoutOutcome)
+    );
+}
+
+#[test]
+fn one_record_read_with_two_chains_is_read_the_same_in_either_order() {
+    let w = world();
+    // The chain is not part of the record a digest names. A key certified
+    // for two pods gives one intent two writers, and what a reader makes of
+    // it must not turn on which chain it met last.
+    let twice = w.pki.node_for_key(
+        w.pod_a.key.clone(),
+        &engine(),
+        Some(pod(3)),
+        NOW.minus(HOUR),
+        NOW.plus(HOUR.saturating_mul(9)),
+    );
+    let signed = w
+        .pki
+        .sign(&w.pod_a, &Statement::Intent(intent(&engine(), 1, NOW)));
+    let read_with = |node: &Node| {
+        signed
+            .clone()
+            .verify_with_chain(&node.chain, &w.pki.roots, NOW)
+            .unwrap()
+    };
+    let (as_a, as_third) = (read_with(&w.pod_a), read_with(&twice));
+    assert_eq!(as_a.digest(), as_third.digest());
+    assert_ne!(as_a.writer(), as_third.writer());
+
+    // Pod A's outcome closes the intent, in either order.
+    let ended = w.ended(&w.pod_a, Outcome::Committed);
+    let one_way = vec![as_a.clone(), as_third.clone(), ended.clone()];
+    let other_way = vec![as_third.clone(), as_a.clone(), ended];
+    assert_eq!(findings(one_way, &[1], overdue()), vec![]);
+    assert_eq!(findings(other_way, &[1], overdue()), vec![]);
+
+    // An outcome from a pod the intent was not read with is another
+    // instance's, in either order.
+    let stolen = w.ended(&w.pod_b, Outcome::NotSent);
+    let one_way = findings(
+        vec![as_a.clone(), as_third.clone(), stolen.clone()],
+        &[],
+        overdue(),
+    );
+    let other_way = findings(vec![as_third, as_a.clone(), stolen.clone()], &[], overdue());
+    assert_eq!(one_way, other_way);
+    assert_eq!(
+        one_way,
+        vec![
+            Finding {
+                kind: FindingKind::IntentWithoutOutcome,
+                operation_id: Some(op(1)),
+                records: digests(&[&as_a]),
+            },
+            Finding {
+                kind: FindingKind::OutcomeNodeDisagreement,
+                operation_id: Some(op(1)),
+                records: digests(&[&as_a, &stolen]),
+            },
         ]
     );
 }

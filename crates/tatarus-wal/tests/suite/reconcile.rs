@@ -596,6 +596,44 @@ fn a_mint_for_a_status_call_is_for_another_request_and_carries_no_approval() {
 }
 
 #[test]
+fn a_mint_for_a_status_call_is_not_the_mint_of_the_operation() {
+    let w = world();
+    let mut asked = mint(&token_service(), 2, Some(7), NOW);
+    asked.kind = MintKind::StatusLookup;
+    asked.request_digest = None;
+    let asked = w.pki.verified(&w.tokens, &Statement::Mint(asked));
+    let receipts = ReceiptSummary::new([op(7)]);
+
+    // A high-impact call was approved, the approval was used and the call
+    // committed. The only token on record is the one that asked the backend
+    // what became of it: the token the call itself was made with is missing.
+    let intent = w.high_impact_intent(7);
+    let committed = w.outcome(7, Outcome::Committed, NOW);
+    let records = vec![
+        intent.clone(),
+        w.approval(7, NOW),
+        committed.clone(),
+        asked.clone(),
+    ];
+    assert_eq!(
+        run(records, &receipts, &[], NOW),
+        vec![Finding {
+            kind: FindingKind::HighImpactWithoutMint,
+            operation_id: Some(op(7)),
+            records: digests(&[&intent, &committed]),
+        }]
+    );
+
+    // Nor does such a token show that an approved call was minted for: an
+    // approved call that never left the node, and for which somebody asked
+    // the backend, used no approval.
+    let not_sent = w.outcome(7, Outcome::NotSent, NOW);
+    let records = vec![w.high_impact_intent(7), not_sent, asked];
+    let report = run(records, &receipts, &[], NOW);
+    assert!(report.is_empty(), "{report:?}");
+}
+
+#[test]
 fn an_approval_digest_that_is_not_the_intents_is_reported() {
     let w = world();
     let intent = w.high_impact_intent(7);
