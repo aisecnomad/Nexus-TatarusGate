@@ -32,6 +32,7 @@ use crate::header::{
 use crate::jsonrpc::{Envelope, RequestId, parse_envelope};
 use crate::meta::{Cursor, ModernMeta, is_progress_token};
 use crate::method::Method;
+use crate::origin::AllowedOrigins;
 use crate::reply::APPROVAL_INPUT_KEY;
 use crate::revision::{Era, Revision};
 use crate::session::SessionId;
@@ -480,10 +481,32 @@ impl VerifiedToolsCall {
 /// What it returns when it cannot decide is a refusal: nothing here is
 /// guessed or defaulted.
 ///
+/// This is [`classify_for_route`] on a route that lists no origin, so a
+/// request that carries an `Origin` header is refused (`MED-057`).
+///
 /// # Errors
 /// A [`Rejected`] carrying the reason, and the request id when it could be
 /// read.
 pub fn classify(headers: &HeaderMap, body: &[u8]) -> Result<Classified, Rejected> {
+    classify_for_route(headers, body, &AllowedOrigins::none())
+}
+
+/// [`classify`] on a route whose `Origin` list is `origins`.
+///
+/// The `Origin` header is checked first, before the body is read, and a
+/// request that carries one not on the list is refused with
+/// [`RequestError::OriginRefused`] (`MED-057`). A request without the header
+/// is not affected. See [`AllowedOrigins`].
+///
+/// # Errors
+/// A [`Rejected`] carrying the reason, and the request id when it could be
+/// read. An `Origin` refusal has no request id: the body was not read.
+pub fn classify_for_route(
+    headers: &HeaderMap,
+    body: &[u8],
+    origins: &AllowedOrigins,
+) -> Result<Classified, Rejected> {
+    origins.check(headers)?;
     let envelope = parse_envelope(body)?;
     let id = envelope.id.clone();
     classify_envelope(headers, envelope).map_err(|error| Rejected::new(error, id))
