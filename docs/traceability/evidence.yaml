@@ -4829,9 +4829,9 @@ evidence:
   - tatarus-token-service::phase1_attack_matrix::state_isolation
   - tatarus-token-service::phase1_attack_matrix::hop_budget
   shows: |
-    All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, and `hop` / `hop_budget`) execute and pass without skipping across both `tatarus-token::phase1_attack_suite` and `tatarus-token-service::phase1_attack_matrix`.
+    All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, and `hop` / `hop_budget`) execute and pass without skipping across both `tatarus-token::phase1_attack_suite` and `tatarus-token-service::phase1_attack_matrix`. In the library suite, `registration_spoofing` refuses a token naming a key nobody pinned at the key lookup, and refuses a token naming the pinned key at the signature check, both when another key signed it and when the pinned key's signature is carried onto altered claims. `idp_termination` applies the IdP's end-of-session report with `TreeRecord::end_session` to a live tree: the next token is cut to the report, nothing is minted from then on, and a later report never reopens the session. `state_isolation` binds each of two replicas of one workload to its own pod and key, never the sibling's or the parent's, and refuses a caller that proved no key. Each of these assertions fails against a mutant that skips the signature check, ignores or overwrites the session end, binds one fixed key, or falls back to the parent's key.
   not_shown: |
-    End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service deployments is outside this library test suite.
+    End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service deployments is outside this library test suite. The revocation list belongs to the Token Service: the library suite's `revoked: true` is that list's answer taken as an input, and the real list is driven by `tatarus-token-service::phase1_attack_matrix::idp_termination`.
 - requirement: RMP-046
   covers: partial
   tests:
