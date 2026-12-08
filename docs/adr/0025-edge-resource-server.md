@@ -182,7 +182,7 @@ one implementation.
 - The edge hands the caller the verified token's issuer, subject, client,
   session and expiry. Exchanging the token at the Token Service, and never
   forwarding it, are the enforcement point's and the Token Service's
-  (IDN-021); the Token Service is on another branch.
+  (IDN-021), implemented in `crates/tatarus-token-service`.
 - `Admitted::expires_at` is the expiry of the token the session presented,
   which the third identity-provider signal (ADR 0024) bounds a tree by.
 

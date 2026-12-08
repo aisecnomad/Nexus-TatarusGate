@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 488 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 489 named tests.
 
 ## By section
 
@@ -135,12 +135,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `VaultBroker::release_for_egress` releases a credential for a valid unexpired delegation token or call handle matching tenant, audience and optional approval digest `H`, and refuses missing proof, expired token, revoked handle, consumed handle, audience mismatch and tenant mismatch with zero vault calls.
+**Shows.** `VaultBroker::release_for_egress` releases a credential only for a sealed `VerifiedReleaseProof` matching tenant, audience, server-side secret-to-backend binding, and optional approval digest `H`, refusing missing proof, expired token, revoked handle, consumed/replayed handle, audience mismatch, tenant mismatch, cross-backend secret misuse, and forbidden/injected egress headers with zero vault calls.
 
-**Does not show.** Cryptographic verification of the presented delegation token JWS and call-handle MAC inside the broker (the caller supplies already-verified proof structs).
+**Does not show.** Cryptographic verification of the presented delegation token JWS and call-handle MAC inside the broker (the caller supplies sealed verified proof objects produced by the token/handle verifier).
 
 Tests:
 - `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
+- `tatarus-vault::vault_broker_security::enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamping_and_header_denylist`
 
 ### ARCH-177: A released third-party credential is short-lived
 
@@ -4171,7 +4172,7 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** A Phase 2 Registry file carries `rfc8785-jcs-v2` tool pins verified on load, requires two distinct `registry_reviewer` signatures, admits third-party MCP servers on the `remote_saas_mcp` track (pinned HTTPS DNS origin, TLS SPKI or HTTPS OAuth issuer pin, Tier 2/3 only, Zone 3 only, tainted start, zero SPIFFE identity), emits SPIRE workload registrations carrying `k8s:pod-image-digest:sha256:<hex>` for workload entries while refusing entries lacking a digest and excluding remote entries, and implements gradual review expiry (30/14/7/1-day owner alerts, deployment blocking on due date, write-approval gate at +7 days, immediate quarantine for temporary exceptions and Tier 3, and owner + second-person signed review renewals).
+**Shows.** A Phase 2 Registry file carries `rfc8785-jcs-v2` tool pins verified on load, requires two distinct `registry_reviewer` signatures, admits third-party MCP servers on the `remote_saas_mcp` track (pinned HTTPS DNS origin, TLS SPKI or HTTPS OAuth issuer pin, Tier 2/3 only, Zone 3 only, tainted start, zero SPIFFE identity), emits SPIRE workload registrations carrying `k8s:container-image:<repo>@sha256:<hex>` for workload entries while refusing entries lacking a digest and excluding remote entries, and implements gradual review expiry (30/14/7/1-day owner alerts, deployment blocking on due date, write-approval gate at +7 days, immediate quarantine for temporary exceptions and Tier 3, and owner + second-person signed review renewals).
 
 **Does not show.** Live SPIRE Server registration reconciliation in a Kubernetes cluster, egress TLS SPKI pinning on a live connection, or human-approval ticket issuance in Phase 3a.
 

@@ -1,23 +1,23 @@
 # CI Gate Hardening and Measured Latency Requirements
 
-**Status:** Proposal  
-**Related:** Security invariants  
+**Status:** Active target specification — see the **Current Status** column below and [`tools/ci/README.md`](../tools/ci/README.md) for which gates currently block merges in `Verified CI`.
+**Related:** Security invariants (`docs/security-invariants.md`), [Kernel Status](kernel/status.md)
 
 ## Additional CI Gates
 
-| Gate | Requirement | Blocking? |
-|------|-------------|-----------|
-| Invariant vectors | All executable vectors in `security-invariants-expanded.md` must pass | Yes |
-| RustSec / cargo-deny | Zero vulnerabilities in the lockfile | Yes |
-| Independent receipt verification | Nexus-Symbiote verifier confirms receipts produced by the build | Yes |
-| Latency budget (hot path) | Warm gates 1–3 under 1 ms p99 and governed gates 1–5 under 5 ms p99 without relationship lookup or inspection | Yes (once rig exists) |
-| Kill-switch drill | p99 propagation ≤ 1 s on the reference multi-node rig | Yes (Phase 1+) |
-| Differential conformance | Rust and Go (or reference) produce identical decisions on the golden vectors | Yes |
-| Fuzz (JCS, policy) | 60 s fuzz runs with no panics or fixed-point violations | Yes |
+| Gate | Requirement | Target Blocking? | Current Status on `main` |
+|------|-------------|------------------|--------------------------|
+| Invariant vectors | Executable vectors across Rust workspace (`tatarus-token`, `tatarus-pep`, `tatarus-engine`, `tatarus-dataplane-diff`) and TypeScript conformance suite pass | Yes | **Active & blocking** in `Verified CI` (`rust`, `conformance`) |
+| RustSec / `cargo-deny` | Zero advisories, banned crates, or unapproved licences in root `Cargo.lock` | Yes | **Active & blocking** in `Verified CI` (`deny` job + weekly run) |
+| Independent receipt verification | Reference rig receipt chain verified by pinned Nexus-Symbiote verifier (`tools/ci/verify_receipts.sh` / `reference` lane) | Yes | **Active in `reference` lane** for reference rig; live Rust-service Symbiote binary replay remains open |
+| Latency budget (hot path) | Warm gates 1–3 under 1 ms p99 and governed gates 1–5 under 5 ms p99 without relationship lookup or inspection | Yes (once 8-vCPU rig exists) | **Open (not blocking)** — comparator (`tools/ci/reference_rig.py`) exists; dedicated 8-vCPU reference rig runs pending |
+| Kill-switch drill | p99 propagation <= 1 s on the reference multi-node rig | Yes (Phase 1+) | **Local rehearsal only** (`examples/revocation_latency.py`, `revocation-cluster.yml`); 30-day production rig drill open |
+| Differential conformance | Rust, Go (`controller/internal/jcs`, `contracts/jcs/go`), and Python (`contracts/jcs/python`, `reference/`) agree on shared canonical-JSON & token-profile vectors | Yes | **Active & blocking** in `Verified CI` (`contracts`, `controller`, `rust`, `reference`) |
+| Fuzz (`tatarus-canon`, `tatarus-schema`, `tatarus-mcp`) | libFuzzer targets (`fuzz/`) and Go JCS fuzzing run with zero panics or fixed-point violations | Advisory (Go JCS 20 s fuzzing blocks `controller`) | **Non-blocking** in `.github/workflows/fuzz.yml` (PR path-filtered + weekly); Go JCS 20 s fuzzing is **active & blocking** in `Verified CI` (`controller`) |
 
 ## Measured Latency Requirements
 
-These budgets are release gates once the reference rig is available:
+These budgets are release gates once the dedicated 8-vCPU reference rig is available:
 
 | Measurement | Specification target |
 | --- | --- |

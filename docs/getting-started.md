@@ -26,7 +26,7 @@ Install the enforcement point and Engine. The Helm chart deploys both in a singl
 ```bash
 # No Helm chart has been published yet. When one is, its repository URL will be
 # announced in this repository's releases. Do not add a chart repository from any other source.
-helm repo add tatarusgate <chart-repository-url>
+helm repo add tatarusgate "<chart-repository-url>"
 helm repo update
 
 # Install with a minimal values file
@@ -49,7 +49,7 @@ engine:
 
 keyManager:
   provider: aws-kms        # aws-kms | azure-keyvault | gcp-kms | pkcs11
-  keyArn: arn:aws:kms:us-east-1:123456789:key/example
+  keyArn: arn:aws:kms:us-east-1:123456789012:key/example
 
 revocation:
   replicas: 3              # across zones, on reserved capacity
@@ -140,15 +140,23 @@ unless { context.approved_rules.contains("demo::financial-needs-approval") };
 # permit refusal, annotation semantics, DSSE signatures, or VersionGuard state;
 # verify signed bundles with `tatarusctl policy verify`)
 cedar validate --schema tatarusgate-schema.cedarschema --policies team-policy.cedar
-tatarusctl policy verify bundle.json --schema bundle.schema.json --public-key key1.pub.pem
 
-# Build and sign a bundle [future]
+# Implemented today: verify a signed DSSE policy bundle against pinned trust roots
+tatarusctl policy verify \
+  --trust-roots trust-roots.json \
+  --trust-roots-digest "sha256:<64-hex-digest>" \
+  --bundle bundle.json \
+  --version-state version-guard.json \
+  --read-only-version-state
+
+# Build and sign a bundle with a hardware-backed KMS/HSM key (never store raw PEM
+# signing keys on developer laptops or CI runners in production) [future]
 tatarusctl policy build \
   --policies team-policy.cedar \
-  --sign-with key1.pem \
+  --signer-uri "awskms:///arn:aws:kms:us-east-1:123456789012:key/example" \
   --output bundle.tar.gz
 
-# Apply (requires a second signature for platform-floor changes) [future]
+# Apply (requires a second hardware-backed signature for platform-floor changes) [future]
 tatarusctl policy apply bundle.tar.gz --namespace my-team
 ```
 
@@ -161,29 +169,29 @@ Policy changes deploy through shadow evaluation first: the new bundle evaluates 
 An AgentBOM declares what an agent is — its tools, models, prompts, egress domains, and requested trust tier. It is a CycloneDX 1.7 JSON document inside a signed DSSE envelope.
 
 ```bash
-# Generate an AgentBOM from your agent's manifest
+# Generate and sign an AgentBOM using short-lived OIDC/KMS CI signing credentials [future]
 nexus-symbiote scan \
   --manifest agent-manifest.yaml \
-  --sign-with ci-key.pem \
+  --signer-uri "awskms:///arn:aws:kms:us-east-1:123456789012:key/ci-agentbom" \
   --output agentbom.json
 ```
 
 ### Register with the gateway **[future — `tatarusctl registry` CLI planned; library implemented in `tatarus-registry`]**
 
 ```bash
-# Submit the AgentBOM for review
+# Submit the AgentBOM for review [future]
 tatarusctl registry submit agentbom.json --namespace my-team
 
 # A security reviewer grants trust tier, autonomy level, and action classes
-# (requires two reviewers for high-impact grants)
+# (requires two hardware-token/KMS reviewers for high-impact grants) [future]
 tatarusctl registry approve assistant-v1 \
   --trust-tier 1 \
   --autonomy-level L3 \
   --action-classes read_only,additive_write \
-  --sign-with reviewer1.pem
+  --signer-uri "pkcs11:token=security-reviewer-1"
 ```
 
-The controller verifies the AgentBOM signature, checks that the image digest matches the SPIRE registration, and pins every tool definition by its `rfc8785-jcs-v2` hash.
+The controller verifies the AgentBOM signature, checks that the image digest matches the SPIRE registration (`k8s:container-image:<repo>@sha256:<hex>`), and pins every tool definition by its `rfc8785-jcs-v2` hash.
 
 ## Step 5: Route Traffic Through TatarusGate **[future]**
 

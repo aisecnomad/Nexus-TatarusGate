@@ -48,8 +48,11 @@ crate and its pull request.
   is not decided here. 0003 noted that the process boundary the specification
   puts between proxy and Engine is absent when the Engine is linked in, and
   that remains a security cost wherever the Engine is linked in.
-- The fork and Envoy adapters are not built in this release. A reader of the
-  deviations page should treat them as decided and not built.
+- The fork and Envoy adapters were not built in that initial Phase 0 release;
+  Phase 2 subsequently added `crates/tatarus-envoy` and the `tools/ci/agentgateway/`
+  thin-fork rehearsal (see [ADR 0026](0026-phase2-fork-retention.md) and
+  [Deviations D1](../kernel/deviations.md)), while live paired container
+  deployment remains open.
 
 ## Alternatives considered
 

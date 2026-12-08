@@ -13,7 +13,7 @@
 | `secrets` | always | gitleaks over every commit reachable from the checked-out ref (the PR merge commit, or `main`), binary fetched at a pinned version and SHA-256 |
 | `reference` | when `reference/tests` exists | the Python reference gateway tests; OAuth discovery on the pinned agentgateway release (binary fetched by `fetch_agentgateway.sh` at a pinned version and SHA-256); the local drill, and its exported receipt chain authenticated by Nexus-Symbiote at a pinned commit, and the shared tool-pin contract replayed through it, when those scripts exist |
 | `rust` | when a root `Cargo.toml` exists | fmt, clippy `-D warnings`, tests, build, rustdoc with warnings denied, licence review, cargo-deny when `deny.toml` exists |
-| `controller` | when `controller/go.mod` exists | gofmt, vet, race tests, no external dependencies, no command packages, shipped binaries import no differential package, canonical-JSON fuzzing |
+| `controller` | when `controller/go.mod` exists | gofmt, vet, race tests, no external dependencies, no command packages, no non-internal Go package across tracked Go modules imports a differential package (`check_go_differential.py`), canonical-JSON fuzzing |
 | `contracts` | when `tests/fixtures/contracts` exists | every `SHA256SUMS` manifest under it against its files; `tests/check_contracts.py` when present; the Python and Go canonical-JSON oracles under `contracts/jcs` when present |
 | `conformance` | when `conformance/package.json` exists | `npm ci --ignore-scripts`, `npm test` |
 | `deny` | when a root `Cargo.toml` exists | `deny.toml` is present, and cargo-deny 0.22.3, built from crates.io with `--locked`, passes advisories, bans, licences and sources with `--locked --all-features` |

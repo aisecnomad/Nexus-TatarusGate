@@ -1,6 +1,6 @@
 # Security Policy
 
-TatarusGate is at the design stage. No release has been published: there is no container image, package, Helm chart, or `tatarusctl` binary. A control described in the documentation is not a control that exists until its acceptance evidence is linked. This policy says how to report a vulnerability in what is in this repository, and what a release will have to meet before one is published.
+TatarusGate is in active pre-Release 1a development. No release has been published: there is no container image, package, Helm chart, or published `tatarusctl` release binary (although `crates/tatarusctl` builds from source in this workspace). A control described in the documentation is not a control that exists until its acceptance evidence is linked. This policy says how to report a vulnerability in what is in this repository, and what a release will have to meet before one is published.
 
 ## Reporting a vulnerability
 
@@ -17,16 +17,18 @@ Include:
 - Which part of the repository is affected
 - Your view of the severity, if you have one
 
-We aim to acknowledge a report within **48 hours** and to give an initial triage within **5 business days**. Those are targets for a project that does not yet have a release to patch.
+We aim to acknowledge a report within **48 hours** and to give an initial triage within **5 business days**. Remediation timelines for confirmed Critical and High issues will be tracked once the first packaged release ships; prior to Release 1a, fixes land directly on `main`.
 
 ## Scope
 
 In scope:
 
-- The reference gateway under `reference/`
-- The canonical-JSON contract and its oracles, when present
+- The 38-crate Rust kernel workspace under `crates/` (Engine, PEP, Policy, PAP, Token Service, Revocation, WAL, Audit Ledger, Registry, MCP, Envoy, Egress, Vault, Approval, Inspection, and `tatarusctl`)
+- The Go off-path controller and differential verifiers under `controller/` and `contracts/jcs/go`
+- The TypeScript decision conformance oracle under `conformance/` and JSON schemas under `schemas/`
+- The Python reference gateway under `reference/` and canonical-JSON oracle under `contracts/jcs/python`
+- The libFuzzer harness under `fuzz/` and CI/release workflows under `.github/workflows/` and `tools/ci/`
 - Policy examples and other documentation that a reader would copy into a deployment
-- The workflows in `.github/workflows/`
 - The design of the Engine, the Token Service, delegation, revocation, the receipt chain, approval, and the Registry, including defects in the specification text published from this repository
 
 Out of scope:
