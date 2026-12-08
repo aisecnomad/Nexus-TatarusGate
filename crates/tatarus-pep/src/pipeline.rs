@@ -4,6 +4,9 @@
 //! one dependency, and returns either the next step or a [`Refused`]. The
 //! match in every step lists every case; none has a branch that lets an
 //! unexpected answer through.
+//!
+//! **Known gap:** the reservation the limiter creates is not tracked until
+//! [`Verified::admit`] receives it. See its `Safety` section.
 
 use std::fmt;
 
@@ -195,6 +198,20 @@ impl<'c> Verified<'c> {
     /// the reservation to the request and releases it when the request is
     /// cancelled. From the returned [`Reserved`] on, this crate tracks the
     /// reservation.
+    ///
+    /// # Safety
+    ///
+    /// **Budget-reservation leak window.** The limiter allocates a
+    /// reservation before this method sees it. If the future that carries
+    /// the limiter's answer is cancelled between the allocation and this
+    /// call, the reservation leaks: no [`OrphanSink`] is told and
+    /// [`abandoned`](crate::abandoned) does not move. Adapters **must**
+    /// either:
+    ///
+    /// 1. Run the limiter request detached from the caller's cancellation
+    ///    token, or
+    /// 2. Use a limiter whose reservation is tied to the request and
+    ///    released on cancellation.
     ///
     /// # Errors
     /// Returns the limit that was hit. Admission that is down, late or
