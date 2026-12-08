@@ -154,6 +154,12 @@ pub enum RequestError {
     /// can be registered.
     #[error("the tool name is not a valid tool name")]
     BadToolName,
+    /// The request carries an `Origin` header that is not on the route's
+    /// list, carries it more than once, or with a value that is not visible
+    /// ASCII (`MED-057`). The reference gateway calls this refusal
+    /// `origin_refused`; the caller is told [`Reason::RouteForbidden`].
+    #[error("the Origin header is not on the route's list")]
+    OriginRefused,
     /// A mirrored header is missing, malformed or disagrees with the body.
     #[error("the header {} {}", .header.label(), .fault.label())]
     Header {
@@ -191,6 +197,7 @@ impl RequestError {
                 Reason::UnsupportedOperation
             }
             Self::BadToolName => Reason::ToolUnavailable,
+            Self::OriginRefused => Reason::RouteForbidden,
             Self::Header { fault, .. } => match fault {
                 HeaderFault::TooLong => Reason::TooLarge,
                 HeaderFault::Missing

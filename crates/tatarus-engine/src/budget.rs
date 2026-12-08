@@ -301,12 +301,67 @@ pub fn sign_window_reset_event(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Most distinct consumption timestamps one identity ledger keeps for window resets.
+const MAX_CONSUMED_TIMESTAMPS: usize = 4_096;
+
+#[derive(Debug, Clone)]
 struct IdentityLedger {
+    /// Settled units: always the sum of `consumed`.
     settled_units: u64,
     reserved_units: u64,
+    /// Live reservations on this key, including zero-unit ones that add nothing to
+    /// `reserved_units`: a key with any live reservation is never pruned.
+    live_reservations: u64,
     window_start: UnixMillis,
     last_reset_at: Option<UnixMillis>,
+    /// Settled units by the time they were consumed (milliseconds), so a window reset
+    /// clears only what predates `new_window_start`. Bounded by
+    /// [`MAX_CONSUMED_TIMESTAMPS`]: the oldest entry is folded into its successor, which
+    /// attributes that spend to a later time and can only keep more of it across a reset.
+    consumed: BTreeMap<i64, u64>,
+}
+
+impl IdentityLedger {
+    fn new(window_start: UnixMillis) -> Self {
+        Self {
+            settled_units: 0,
+            reserved_units: 0,
+            live_reservations: 0,
+            window_start,
+            last_reset_at: None,
+            consumed: BTreeMap::new(),
+        }
+    }
+
+    /// Records `units` as settled spend consumed at `at`.
+    fn record_settled(&mut self, at: UnixMillis, units: u64) {
+        self.settled_units = self.settled_units.saturating_add(units);
+        if units == 0 {
+            return;
+        }
+        let slot = self.consumed.entry(at.0).or_insert(0);
+        *slot = slot.saturating_add(units);
+        while self.consumed.len() > MAX_CONSUMED_TIMESTAMPS {
+            let Some((_, oldest)) = self.consumed.pop_first() else {
+                break;
+            };
+            if let Some(mut next) = self.consumed.first_entry() {
+                *next.get_mut() = next.get().saturating_add(oldest);
+            }
+        }
+    }
+
+    /// Starts a new window at `new_window_start`: clears spend consumed before it and keeps
+    /// spend consumed at or after it (`CCA-045`).
+    fn start_window(&mut self, new_window_start: UnixMillis) {
+        self.consumed = self.consumed.split_off(&new_window_start.0);
+        self.settled_units = self
+            .consumed
+            .values()
+            .fold(0_u64, |sum, units| sum.saturating_add(*units));
+        self.window_start = new_window_start;
+        self.last_reset_at = Some(new_window_start);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +369,7 @@ struct ActiveReservation {
     key: BudgetKey,
     txn_key: (String, String),
     reserved_units: u64,
+    reserved_at: UnixMillis,
 }
 
 #[derive(Debug, Default)]
@@ -396,15 +452,46 @@ impl BudgetLedger {
         self.default_policy
     }
 
+    /// Ledgers of `(tenant_id, subject)` across the identity and all of its pod replicas,
+    /// found by range over the `(tenant_id, subject, pod)` key order instead of a scan of
+    /// every identity.
+    fn identity_entries<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        subject: &'a Subject,
+    ) -> impl Iterator<Item = &'a IdentityLedger> {
+        let start = BudgetKey {
+            tenant_id: tenant_id.to_owned(),
+            subject: subject.clone(),
+            pod: None,
+        };
+        self.identities
+            .range(start..)
+            .take_while(move |(k, _)| k.tenant_id == tenant_id && &k.subject == subject)
+            .map(|(_, ledger)| ledger)
+    }
+
     fn aggregate_identity_used(&self, tenant_id: &str, subject: &Subject) -> Option<u64> {
         let mut sum: u64 = 0;
-        for (k, ledger) in &self.identities {
-            if k.tenant_id == tenant_id && &k.subject == subject {
-                let entry_used = ledger.settled_units.checked_add(ledger.reserved_units)?;
-                sum = sum.checked_add(entry_used)?;
-            }
+        for ledger in self.identity_entries(tenant_id, subject) {
+            let entry_used = ledger.settled_units.checked_add(ledger.reserved_units)?;
+            sum = sum.checked_add(entry_used)?;
         }
         Some(sum)
+    }
+
+    /// Drops the ledger of `key` once it holds nothing: no settled or reserved units, no
+    /// live reservation (even a zero-unit one, whose settlement must still be recorded)
+    /// and no applied reset whose watermark must keep rejecting stale events.
+    fn prune_if_idle(&mut self, key: &BudgetKey) {
+        if self.identities.get(key).is_some_and(|l| {
+            l.settled_units == 0
+                && l.reserved_units == 0
+                && l.live_reservations == 0
+                && l.last_reset_at.is_none()
+        }) {
+            self.identities.remove(key);
+        }
     }
 
     /// Total settled + currently reserved units for `key`.
@@ -421,6 +508,14 @@ impl BudgetLedger {
                 .get(key)
                 .map_or(0, |l| l.settled_units.saturating_add(l.reserved_units))
         }
+    }
+
+    /// Units still held by a live `reservation`, or `None` once it was settled or released.
+    #[must_use]
+    pub fn reserved_units(&self, reservation: Reservation) -> Option<u64> {
+        self.reservations
+            .get(&reservation.0)
+            .map(|active| active.reserved_units)
     }
 
     /// Calls counted so far for `(tenant_id, txn)`.
@@ -462,20 +557,15 @@ impl BudgetLedger {
 
         let agg_before = self.aggregate_identity_used(&key.tenant_id, &key.subject);
 
-        let ledger = self
-            .identities
-            .entry(key.clone())
-            .or_insert(IdentityLedger {
-                settled_units: 0,
-                reserved_units: 0,
-                window_start: now,
-                last_reset_at: None,
+        // A refused reservation must not leave an identity entry behind, so the ledger is
+        // only inserted once every check has passed.
+        let (settled_units, reserved_units, window_start) =
+            self.identities.get(key).map_or((0, 0, now), |l| {
+                (l.settled_units, l.reserved_units, l.window_start)
             });
 
         // Compute remaining seconds in the current window for Retry-After.
-        let window_end = ledger
-            .window_start
-            .plus(Duration::from_secs(u64::from(policy.window_secs)));
+        let window_end = window_start.plus(Duration::from_secs(u64::from(policy.window_secs)));
         let retry_after = if window_end.0 > now.0 {
             let rem_secs = window_end.since(now).as_secs();
             u32::try_from(rem_secs.clamp(1, u64::from(u32::MAX))).unwrap_or(1)
@@ -483,9 +573,8 @@ impl BudgetLedger {
             policy.window_secs.max(1)
         };
 
-        let Some(projected) = ledger
-            .settled_units
-            .checked_add(ledger.reserved_units)
+        let Some(projected) = settled_units
+            .checked_add(reserved_units)
             .and_then(|sum| sum.checked_add(estimated_units))
         else {
             return Err(BudgetDenyReason::IdentityBudgetExhausted {
@@ -504,7 +593,12 @@ impl BudgetLedger {
             });
         }
 
+        let ledger = self
+            .identities
+            .entry(key.clone())
+            .or_insert_with(|| IdentityLedger::new(now));
         ledger.reserved_units = ledger.reserved_units.saturating_add(estimated_units);
+        ledger.live_reservations = ledger.live_reservations.saturating_add(1);
         self.txn_calls
             .insert(txn_key.clone(), current_calls.saturating_add(1));
 
@@ -516,6 +610,7 @@ impl BudgetLedger {
                 key: key.clone(),
                 txn_key,
                 reserved_units: estimated_units,
+                reserved_at: now,
             },
         );
         Ok(Reservation(id))
@@ -529,7 +624,9 @@ impl BudgetLedger {
         };
         if let Some(ledger) = self.identities.get_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
+            ledger.live_reservations = ledger.live_reservations.saturating_sub(1);
         }
+        self.prune_if_idle(&active.key);
         let remove_txn = if let Some(calls) = self.txn_calls.get_mut(&active.txn_key) {
             *calls = calls.saturating_sub(1);
             *calls == 0
@@ -564,16 +661,24 @@ impl BudgetLedger {
         let mut within_key_cap = true;
         if let Some(ledger) = self.identities.get_mut(&active.key) {
             ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
+            ledger.live_reservations = ledger.live_reservations.saturating_sub(1);
             within_key_cap = ledger
                 .settled_units
                 .checked_add(actual_units)
                 .and_then(|s| s.checked_add(ledger.reserved_units))
                 .is_some_and(|total| total <= policy.unit_cap);
-            ledger.settled_units = ledger.settled_units.saturating_add(actual_units);
+            // Spend counts from when it was reserved, but never before the ledger's
+            // current window began. A reservation that straddles a signed window
+            // reset is therefore kept when the reset is applied before the
+            // settlement and cleared when it is applied after; the engine has no
+            // settlement-time clock to attribute it more precisely.
+            let consumed_at = active.reserved_at.max(ledger.window_start);
+            ledger.record_settled(consumed_at, actual_units);
         }
         let within_identity_cap = self
             .aggregate_identity_used(&active.key.tenant_id, &active.key.subject)
             .is_some_and(|agg| agg <= identity_policy.unit_cap);
+        self.prune_if_idle(&active.key);
         within_key_cap && within_identity_cap
     }
 
@@ -720,13 +825,8 @@ impl BudgetLedger {
         let ledger = self
             .identities
             .entry(event.key.clone())
-            .or_insert(IdentityLedger {
-                settled_units: 0,
-                reserved_units: 0,
-                window_start: event.recorded_at,
-                last_reset_at: None,
-            });
-        ledger.settled_units = ledger.settled_units.saturating_add(event.delta_units);
+            .or_insert_with(|| IdentityLedger::new(event.recorded_at));
+        ledger.record_settled(event.recorded_at, event.delta_units);
         Ok(())
     }
 
@@ -735,6 +835,10 @@ impl BudgetLedger {
     /// ONLY accepted when signed by the Token Service authority key, and strictly
     /// monotonic against any previously applied reset timestamp for `event.key`.
     /// An enrolled node key is ALWAYS rejected even if its signature is cryptographically valid!
+    ///
+    /// The reset clears only spend consumed before `new_window_start`: a consume event or a
+    /// local settlement timestamped at or after it that was applied ahead of a reordered
+    /// reset keeps counting in the new window (`CCA-045`).
     ///
     /// # Errors
     /// Returns [`BudgetStateError`] if the authority key is unset, the signer is
@@ -772,25 +876,153 @@ impl BudgetLedger {
                         .last_reset_at
                         .is_none_or(|prev| prev.0 < event.new_window_start.0)
                 {
-                    pod_ledger.settled_units = 0;
-                    pod_ledger.window_start = event.new_window_start;
-                    pod_ledger.last_reset_at = Some(event.new_window_start);
+                    pod_ledger.start_window(event.new_window_start);
                 }
             }
         }
 
-        let ledger = self
-            .identities
+        self.identities
             .entry(event.key.clone())
-            .or_insert(IdentityLedger {
-                settled_units: 0,
-                reserved_units: 0,
-                window_start: event.new_window_start,
-                last_reset_at: None,
-            });
-        ledger.settled_units = 0;
-        ledger.window_start = event.new_window_start;
-        ledger.last_reset_at = Some(event.new_window_start);
+            .or_insert_with(|| IdentityLedger::new(event.new_window_start))
+            .start_window(event.new_window_start);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use tatarus_core::PodUid;
+
+    const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+    fn key(tenant: &str, subject: &str, pod: Option<&str>) -> BudgetKey {
+        BudgetKey {
+            tenant_id: tenant.to_owned(),
+            subject: Subject::parse(subject).unwrap(),
+            pod: pod.map(|p| PodUid::parse(p).unwrap()),
+        }
+    }
+
+    fn txn() -> Txn {
+        Txn::parse("del-00000000-0000-4000-8000-000000000401").unwrap()
+    }
+
+    fn small_ledger() -> BudgetLedger {
+        BudgetLedger::new(BudgetPolicy {
+            unit_cap: 100,
+            txn_call_cap: 10,
+            window_secs: 60,
+        })
+    }
+
+    #[test]
+    fn refused_reserve_leaves_no_identity_entry() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        assert!(
+            ledger
+                .reserve(&k, &txn(), 101, OutageShare::CONNECTED, T0)
+                .is_err()
+        );
+        assert!(ledger.identities.is_empty());
+    }
+
+    #[test]
+    fn idle_identity_entries_are_pruned_on_release_and_settle_but_resets_are_kept() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let r = ledger
+            .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert_eq!(ledger.identities.len(), 1);
+        assert!(ledger.release(r));
+        assert!(ledger.identities.is_empty());
+
+        // Settled spend is real usage and stays.
+        let r = ledger
+            .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 10));
+        assert_eq!(ledger.identities.len(), 1);
+
+        // An entry carrying a reset watermark is never pruned.
+        let mut ledger = small_ledger();
+        ledger.identities.insert(
+            k.clone(),
+            IdentityLedger {
+                last_reset_at: Some(T0),
+                ..IdentityLedger::new(T0)
+            },
+        );
+        let r = ledger
+            .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.release(r));
+        assert_eq!(ledger.identities.len(), 1);
+    }
+
+    #[test]
+    fn identity_entry_survives_while_a_zero_unit_reservation_is_live() {
+        for (actual, within_cap) in [(90_u64, true), (101, false)] {
+            let mut ledger = small_ledger();
+            let k = key("tenant-a", "usr_0000000000000001", None);
+            let zero = ledger
+                .reserve(&k, &txn(), 0, OutageShare::CONNECTED, T0)
+                .unwrap();
+            let ten = ledger
+                .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+                .unwrap();
+            assert!(ledger.release(ten));
+            // The zero-unit reservation still references the key, so the entry stays.
+            assert_eq!(ledger.identities.len(), 1);
+            assert_eq!(ledger.settle(zero, actual), within_cap);
+            assert_eq!(ledger.total_used(&k), actual);
+            // Once nothing references the key and it holds spend, it stays for the window.
+            assert_eq!(ledger.identities.len(), 1);
+        }
+    }
+
+    #[test]
+    fn identity_aggregate_spans_pod_replicas_of_that_identity_only() {
+        let mut ledger = small_ledger();
+        let ident = key("tenant-a", "usr_0000000000000001", None);
+        let pod_a = key("tenant-a", "usr_0000000000000001", Some("pod-a"));
+        let pod_b = key("tenant-a", "usr_0000000000000001", Some("pod-b"));
+        let other_subject = key("tenant-a", "usr_0000000000000002", Some("pod-a"));
+        let other_tenant = key("tenant-b", "usr_0000000000000001", None);
+        for (k, units) in [
+            (&pod_a, 10),
+            (&pod_b, 20),
+            (&other_subject, 30),
+            (&other_tenant, 40),
+        ] {
+            ledger
+                .reserve(k, &txn(), units, OutageShare::CONNECTED, T0)
+                .unwrap();
+        }
+        assert_eq!(ledger.total_used(&ident), 30);
+        assert_eq!(ledger.total_used(&pod_a), 10);
+        assert_eq!(ledger.total_used(&other_tenant), 40);
+    }
+
+    #[test]
+    fn consumption_timestamps_stay_bounded_and_folding_never_drops_spend() {
+        let mut ledger = IdentityLedger::new(T0);
+        let extra = 10_i64;
+        let total = i64::try_from(MAX_CONSUMED_TIMESTAMPS).unwrap() + extra;
+        for i in 0..total {
+            ledger.record_settled(UnixMillis(T0.0 + i), 1);
+        }
+        assert_eq!(ledger.consumed.len(), MAX_CONSUMED_TIMESTAMPS);
+        assert_eq!(ledger.settled_units, u64::try_from(total).unwrap());
+        // A window starting inside the folded range keeps the folded spend (over-counts,
+        // never under-counts), while one past every timestamp clears all of it.
+        let mut early = ledger.clone();
+        early.start_window(UnixMillis(T0.0 + 1));
+        assert_eq!(early.settled_units, u64::try_from(total).unwrap());
+        ledger.start_window(UnixMillis(T0.0 + total));
+        assert_eq!(ledger.settled_units, 0);
     }
 }

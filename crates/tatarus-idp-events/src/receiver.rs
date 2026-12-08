@@ -7,7 +7,7 @@ use std::time::Duration;
 use tatarus_core::{Namespace, UnixMillis, UserHandle};
 
 use crate::config::{Cause, IssuerName, ReceiverConfig};
-use crate::ports::{RevocationSink, SubjectResolver, UserRevocation};
+use crate::ports::{RevocationSink, ScimLookup, SubjectResolver, UserRevocation};
 use crate::rejection::{DeferReason, Deferral, Rejection};
 use crate::replay::{ReplayKey, ReplayStore, Seen};
 use crate::token::{Refusal, verify_event};
@@ -206,16 +206,27 @@ impl<R: SubjectResolver, S: RevocationSink, P: ReplayStore> Receiver<R, S, P> {
         let identity = match event.subject() {
             crate::EventSubject::Identity(identity) => identity,
             crate::EventSubject::Scim(resource) => {
-                let Ok(identity) =
-                    self.resolver
-                        .enrolled_scim_user(issuer.tenant(), issuer.issuer(), resource)
-                else {
-                    self.refund_write(issuer.issuer(), per_minute);
-                    return Delivery::Unavailable(Dependency::SubjectResolver);
+                let identity = match self.resolver.enrolled_scim_user(
+                    issuer.tenant(),
+                    issuer.issuer(),
+                    resource,
+                ) {
+                    Ok(ScimLookup::Enrolled(identity)) => identity,
+                    Ok(ScimLookup::NotEnrolled) => {
+                        return Delivery::Rejected(Rejection::SubjectNotEnrolled);
+                    }
+                    Err(_) => {
+                        self.refund_write(issuer.issuer(), per_minute);
+                        return Delivery::Unavailable(Dependency::SubjectResolver);
+                    }
                 };
                 if !issuer.speaks_for(identity.issuer()) {
-                    self.refund_write(issuer.issuer(), per_minute);
-                    return Delivery::Rejected(Rejection::SubjectIssuerNotAllowed);
+                    // `CCA-027`: The enrolled SCIM mapping is receiver-side state, not a
+                    // malformed transmitter token; fail retryably (503) so fixing the
+                    // enrollment table allows the transmitter's retry to land the kill,
+                    // while intentionally NOT refunding the per-minute write quota so a
+                    // compromised transmitter cannot flood cross-issuer SETs free of rate limits.
+                    return Delivery::Unavailable(Dependency::SubjectResolver);
                 }
                 mapped = identity;
                 &mapped

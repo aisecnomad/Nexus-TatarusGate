@@ -19,7 +19,7 @@ from tatarusgate.backend import CatalogServer
 from tatarusgate.gateway import Server
 from tatarusgate.identity import AUDIENCE, ISSUER, LEAF_AUDIENCE, LEAF_ISSUER, authenticate
 from tatarusgate.policy import Policy
-from tatarusgate.protocol import VERSION
+from tatarusgate.protocol import MAX_BODY, VERSION
 
 
 def tls_request(uri, port, ca, certificate=None, method="GET", *, headers=None, body=None):
@@ -32,7 +32,14 @@ def tls_request(uri, port, ca, certificate=None, method="GET", *, headers=None, 
         # Route the advertised DNS name to the test listener. TLS still verifies that name.
         with patch.object(conn, "_create_connection",
                           side_effect=lambda *_: socket.create_connection(("127.0.0.1", port), timeout=3)):
-            conn.request(method, target.path, body=body, headers=headers or {})
+            if isinstance(headers, list):
+                # A list of pairs is sent as it stands, so that a name can be sent twice.
+                conn.putrequest(method, target.path)
+                for name, value in headers:
+                    conn.putheader(name, value)
+                conn.endheaders(body)
+            else:
+                conn.request(method, target.path, body=body, headers=headers or {})
             reply = conn.getresponse()
             return reply.status, reply.headers, reply.read()
     finally:
@@ -93,6 +100,42 @@ class Discovery(unittest.TestCase):
                     code, _, body = self.oauth_request(resource, port, cert, "POST",
                                                        headers={**headers, **change}, body=LIST)
                     self.assertEqual((code, json.loads(body)), (status, {"error": reason}))
+
+    def test_authenticated_listeners_refuse_a_repeated_header_and_an_oversized_body(self):
+        parent, leaf = self.parent_and_leaf()
+        for resource, port, cert, token in (
+            (AUDIENCE, self.server.server_port, self.client / "client", parent),
+            (LEAF_AUDIENCE, self.backend.server_port, self.node / "egress", leaf),
+        ):
+            headers = [("Authorization", "Bearer " + token), ("Content-Type", "application/json"),
+                       ("MCP-Protocol-Version", VERSION)]
+            sized = headers + [("Content-Length", str(len(LIST)))]
+            # The request as it stands is served, so each refusal below is for the one change.
+            code, _, _ = self.oauth_request(resource, port, cert, "POST", headers=sized, body=LIST)
+            self.assertEqual(code, 200)
+            # Each of these names decides who is calling or how the body is read. Two values
+            # for one of them are two requests in one, and a reader that takes the first and
+            # one that takes the last would disagree about which.
+            for name, second in (("Authorization", "Bearer " + token),
+                                 ("Content-Type", "application/json"),
+                                 ("MCP-Protocol-Version", VERSION),
+                                 ("Content-Length", str(len(LIST)))):
+                with self.subTest(resource=resource, repeated=name):
+                    code, _, body = self.oauth_request(resource, port, cert, "POST",
+                                                       headers=sized + [(name, second)], body=LIST)
+                    self.assertEqual((code, json.loads(body)), (400, {"error": "ambiguous_header"}))
+            # A body one byte over the limit is refused on its declared length, before a byte
+            # of it is read: only the short body is ever sent here.
+            with self.subTest(resource=resource, body="one byte over the limit"):
+                over = headers + [("Content-Length", str(MAX_BODY + 1))]
+                code, _, body = self.oauth_request(resource, port, cert, "POST", headers=over, body=LIST)
+                self.assertEqual((code, json.loads(body)), (413, {"error": "size_limit"}))
+            # A body of exactly the limit is read: the same request, padded with spaces.
+            with self.subTest(resource=resource, body="at the limit"):
+                padded = LIST + b" " * (MAX_BODY - len(LIST))
+                at = headers + [("Content-Length", str(MAX_BODY))]
+                code, _, _ = self.oauth_request(resource, port, cert, "POST", headers=at, body=padded)
+                self.assertEqual(code, 200)
 
     def test_follow_resource_challenge_on_both_listeners(self):
         parent, leaf = self.parent_and_leaf()

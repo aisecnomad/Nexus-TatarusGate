@@ -126,7 +126,10 @@ export function isTainted(tree: Tree): boolean {
  * Exchange parent for one narrower, key-bound token.
  * The caller cannot choose the actor, the issuer, or a tenant.
  */
-export function exchange(input: ExchangeInput): ExchangeResult {
+export function exchange(
+  input: ExchangeInput,
+  verifiedApproval?: { digest: string } | null,
+): ExchangeResult {
   const { parent, tree } = input;
   const parentThumbprint = parent.cnf["x5t#S256"];
   if (!input.presenterThumbprint || !parentThumbprint || !constantTimeEqual(input.presenterThumbprint, parentThumbprint)) {
@@ -166,8 +169,8 @@ export function exchange(input: ExchangeInput): ExchangeResult {
     return { ok: false, error: "invalid_target", http: 403 };
   }
 
-  const root = tree.rootScopes[input.newAudience] ?? [];
-  const max = tree.policyMax[input.newAudience] ?? [];
+  const root = Object.hasOwn(tree.rootScopes, input.newAudience) ? (tree.rootScopes[input.newAudience] ?? []) : [];
+  const max = Object.hasOwn(tree.policyMax, input.newAudience) ? (tree.policyMax[input.newAudience] ?? []) : [];
   if (input.newAudience === parent.aud && !subset(input.requestedScopes, parent.scope.split(" ").filter(Boolean))) {
     return { ok: false, error: "widened", http: 403 };
   }
@@ -189,15 +192,31 @@ export function exchange(input: ExchangeInput): ExchangeResult {
   const needsApproval =
     input.effect === "destructive" ||
     (input.actionClass === "external_sink" && tainted && tree.sensitive);
-  if (input.approvalDigest !== undefined && !SHA256_HEX.test(input.approvalDigest)) {
-    return { ok: false, error: "approval_required", http: 403 };
+
+  // TG-AUD-010: Never trust an unverified caller-supplied approvalDigest; require a verified approval argument.
+  let boundApproval: string | undefined;
+  if (verifiedApproval == null) {
+    if (needsApproval || input.approvalDigest !== undefined) {
+      return { ok: false, error: "approval_required", http: 403 };
+    }
+  } else {
+    if (!SHA256_HEX.test(verifiedApproval.digest)) {
+      return { ok: false, error: "approval_required", http: 403 };
+    }
+    if (input.approvalDigest !== undefined && !constantTimeEqual(input.approvalDigest, verifiedApproval.digest)) {
+      return { ok: false, error: "approval_required", http: 403 };
+    }
+    boundApproval = verifiedApproval.digest;
   }
-  if (needsApproval && !input.approvalDigest) {
+  if (needsApproval && !boundApproval) {
     return { ok: false, error: "approval_required", http: 403 };
   }
 
   const hops = spendsHop(input.calleeKind) ? parent.hops_left - 1 : parent.hops_left;
   const childExp = Math.min(parent.exp, tree.expiresAt, input.now + input.ttlSeconds, input.now + MAX_TOKEN_TTL_SECONDS);
+  if (childExp <= input.now) {
+    return { ok: false, error: "expired", http: 401 };
+  }
   const token: Token = {
     iss: parent.iss,
     sub: parent.sub,
@@ -213,7 +232,7 @@ export function exchange(input: ExchangeInput): ExchangeResult {
     cnf: { "x5t#S256": input.childThumbprint },
     act: { sub: input.exchangerSpiffeId, act: parent.act },
   };
-  if (input.approvalDigest) token.approval = input.approvalDigest;
+  if (boundApproval) token.approval = boundApproval;
   return { ok: true, token, tainted };
 }
 

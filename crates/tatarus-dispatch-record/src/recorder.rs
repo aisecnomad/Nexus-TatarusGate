@@ -379,7 +379,7 @@ struct Written {
 /// It has no public constructor: the one place that builds it is
 /// [`DispatchRecorder::dispatch`], after the intent reached a quorum.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// fn forge(
 ///     payload: Vec<u8>,
 ///     open: tatarus_dispatch_record::OpenIntent,

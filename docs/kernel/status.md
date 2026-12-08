@@ -186,8 +186,9 @@ refused band and the 4,096-character raw number token ceiling are now enforced
 across `tatarus-canon`, the Go controller and JCS contract oracle
 (`controller/internal/jcs`, `contracts/jcs/go`), and the Python reference
 gateway and JCS oracle (`reference/tatarusgate/protocol.py`,
-`contracts/jcs/python`), verified against `tests/fixtures/numbers/vectors.json`
-in CI. What remains unverified here is a live differential replay against an
+`contracts/jcs/python`), verified against
+`crates/tatarus-canon/tests/fixtures/numbers/vectors.json` in CI. What remains
+unverified here is a live differential replay against an
 external Nexus-Symbiote verifier binary (whose plain-digit refusal from 2^53 up
 was reported by the Go session rather than executed in this repository) and a
 post-V9 rerun of the 645,388-input `tools/differential` corpus.
@@ -244,11 +245,12 @@ service binaries, Helm packaging, and GPU/auditor inference services).
   closed by design.
 - **Real-disk power-cut durability:** `fsync` ordering is tested by fault
   injection, not by a physical power cut.
-- **Continuous fuzzing:** Five `libFuzzer` targets covering untrusted parse
-  surfaces (`tatarus-canon`, `tatarus-schema`, `tatarus-mcp`) live under
-  [`fuzz/`](../../fuzz/README.md) and run on PRs and a weekly schedule via
+- **Continuous fuzzing:** Six `libFuzzer` targets covering untrusted parse
+  surfaces (`tatarus-canon`, `tatarus-schema`, `tatarus-mcp` request, SSE, and
+  response paths) live under [`fuzz/`](../../fuzz/README.md) and run on PRs and
+  a weekly schedule via
   [`.github/workflows/fuzz.yml`](../../.github/workflows/fuzz.yml) alongside
-  the `67` `proptest!` suites; dedicated persistent corpus minimization,
+  the `68` `proptest!` suites; dedicated persistent corpus minimization,
   long-horizon production campaigns, and fuzzing of later-phase crates remain
   open.
 - **Live cluster operational gates:** `Verified CI` runs on every PR and push

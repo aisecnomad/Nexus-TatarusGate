@@ -2,113 +2,155 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tatarusgate.example/schemas/delegation-token.json",
   "title": "TatarusGate delegation token claims",
+  "description": "Wire JSON claims for Nexus TatarusGate RFC 9068 at+jwt delegation tokens, aligned with crates/tatarus-token/src/wire.rs. Absent optional claims (act, approval) MUST be omitted rather than serialized as null.",
   "type": "object",
   "additionalProperties": false,
   "required": ["iss", "sub", "client_id", "aud", "iat", "exp", "jti", "txn", "scope", "hops_left", "pod_uid", "cnf"],
   "properties": {
-    "iss": { "type": "string", "format": "uri" },
+    "iss": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[^\\s#?]+$"
+    },
     "sub": {
       "type": "string",
-      "minLength": 1,
       "pattern": "^(usr_[0-9a-f]{16}|spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+)$",
-      "description": "Opaque originating principal. Never an email or display name."
+      "description": "Opaque originating principal (usr_<16hex> user handle or SPIFFE ID for service principals). Never an email address or human name."
     },
-    "client_id": { "type": "string", "minLength": 1 },
-    "aud": { "type": "string", "format": "uri", "description": "Exactly one audience." },
-    "iat": { "type": "integer", "minimum": 1 },
-    "exp": { "type": "integer", "minimum": 1, "description": "At most 60 seconds after iat." },
-    "jti": { "type": "string", "minLength": 1 },
-    "txn": { "type": "string", "pattern": "^del-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
-    "scope": { "type": "string", "description": "Meaningful only at aud." },
-    "hops_left": { "type": "integer", "minimum": 0, "maximum": 3 },
-    "pod_uid": { "type": "string", "minLength": 1 },
+    "client_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+    },
+    "aud": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[^\\s#?]+$",
+      "description": "Exactly one canonical backend resource URI."
+    },
+    "iat": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "exp": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 9007199254740991,
+      "description": "Whole Unix seconds; strictly greater than iat and at most 60 seconds after iat."
+    },
+    "jti": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "txn": {
+      "type": "string",
+      "pattern": "^del-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "scope": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9:_.-]+( [A-Za-z0-9:_.-]+)*$",
+      "description": "Space-separated scopes meaningful only at aud."
+    },
+    "hops_left": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3
+    },
+    "pod_uid": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
     "cnf": {
       "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "x5t#S256": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
-        "jkt": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }
-      },
+      "description": "Exactly one SHA-256 sender-constraint confirmation thumbprint (43 unpadded base64url chars): mTLS X.509-SVID x5t#S256 or DPoP jkt.",
       "oneOf": [
-        { "required": ["x5t#S256"] },
-        { "required": ["jkt"] }
+        {
+          "additionalProperties": false,
+          "required": ["x5t#S256"],
+          "properties": {
+            "x5t#S256": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "required": ["jkt"],
+          "properties": {
+            "jkt": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        }
       ]
     },
-    "act": { "$ref": "#/$defs/actor" },
-    "approval": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "H, present only on an approved mint." }
+    "act": {
+      "$ref": "#/$defs/actor1",
+      "description": "RFC 8693 nested actor chain (absent only on edge-minted root tokens; bounded to MAX_ACTOR_DEPTH = 8)."
+    },
+    "approval": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 digest H of the approved subject, present only on an approved mint."
+    }
   },
   "$defs": {
-    "actor": { "$ref": "#/$defs/actor1" },
+    "spiffeId": {
+      "type": "string",
+      "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$"
+    },
     "actor1": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
-      "properties": {
-        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
-        "act": { "$ref": "#/$defs/actor2" }
-      }
+      "properties": { "sub": { "$ref": "#/$defs/spiffeId" }, "act": { "$ref": "#/$defs/actor2" } }
     },
     "actor2": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
-      "properties": {
-        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
-        "act": { "$ref": "#/$defs/actor3" }
-      }
+      "properties": { "sub": { "$ref": "#/$defs/spiffeId" }, "act": { "$ref": "#/$defs/actor3" } }
     },
     "actor3": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
-      "properties": {
-        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
-        "act": { "$ref": "#/$defs/actor4" }
-      }
+      "properties": { "sub": { "$ref": "#/$defs/spiffeId" }, "act": { "$ref": "#/$defs/actor4" } }
     },
     "actor4": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
-      "properties": {
-        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
-        "act": { "$ref": "#/$defs/actor5" }
-      }
+      "properties": { "sub": { "$ref": "#/$defs/spiffeId" }, "act": { "$ref": "#/$defs/actor5" } }
     },
     "actor5": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
-      "properties": {
-        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
-        "act": { "$ref": "#/$defs/actor6" }
-      }
+      "properties": { "sub": { "$ref": "#/$defs/spiffeId" }, "act": { "$ref": "#/$defs/actor6" } }
     },
     "actor6": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
-      "properties": {
-        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
-        "act": { "$ref": "#/$defs/actor7" }
-      }
+      "properties": { "sub": { "$ref": "#/$defs/spiffeId" }, "act": { "$ref": "#/$defs/actor7" } }
     },
     "actor7": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
-      "properties": {
-        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" },
-        "act": { "$ref": "#/$defs/actor8" }
-      }
+      "properties": { "sub": { "$ref": "#/$defs/spiffeId" }, "act": { "$ref": "#/$defs/actor8" } }
     },
     "actor8": {
       "type": "object",
       "additionalProperties": false,
       "required": ["sub"],
-      "properties": {
-        "sub": { "type": "string", "minLength": 1, "pattern": "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" }
-      }
+      "properties": { "sub": { "$ref": "#/$defs/spiffeId" } }
     }
   }
 }

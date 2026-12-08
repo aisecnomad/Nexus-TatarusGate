@@ -48,8 +48,10 @@
 //!
 //! Every tool carries the definition the reviewers approved and its [`pin`]. A loaded
 //! registry has checked that the pin is the digest of the definition. The gateway serves the
-//! approved definition and never the server's live text, and [`Registry::check_tools_list`]
-//! decides, for each definition a server serves, whether it is still the approved one.
+//! approved definition and never the server's live text, and [`Registry::check_tools_list_at`]
+//! decides, for each definition a server serves, whether it is still the approved one. The
+//! check takes the time of the question, because a backend whose review has lapsed is
+//! quarantined and nothing it serves is the approved definition any more.
 //!
 //! # Security considerations
 //!
@@ -101,6 +103,7 @@ pub use review::{
 pub use rules::validate;
 pub use sign::{SignRegistryError, sign_registry};
 pub use spire::{
-    IMAGE_DIGEST_SELECTOR_PREFIX, SERVICE_ACCOUNT_SELECTOR_PREFIX, SpireRegistration,
+    CONTAINER_IMAGE_SELECTOR_PREFIX, ImageRepository, ImageRepositoryError,
+    MAX_IMAGE_REPOSITORY_LEN, SERVICE_ACCOUNT_SELECTOR_PREFIX, SpireRegistration,
     SpireRegistrationError,
 };

@@ -61,6 +61,10 @@ pub struct TokenFacts {
     /// used to decide V23 `SessionCutoff` revocation without relying on a
     /// renewed child token's `iat` (`NTG-SWARM-003`).
     pub session_started_at: Option<tatarus_core::UnixMillis>,
+    /// Optional authenticated workload SPIFFE ID echoed from the verified token
+    /// (`act.sub` / audience binding), cross-checked against [`crate::Caller::Workload`]
+    /// at gate 2 to reject misdirected verifier answers (`TG-AUD-081`).
+    pub actor: Option<tatarus_core::SpiffeId>,
 }
 
 impl TokenFacts {
@@ -71,6 +75,7 @@ impl TokenFacts {
             txn,
             subject,
             session_started_at: None,
+            actor: None,
         }
     }
 
@@ -78,6 +83,13 @@ impl TokenFacts {
     #[must_use]
     pub const fn with_session_started_at(mut self, started_at: tatarus_core::UnixMillis) -> Self {
         self.session_started_at = Some(started_at);
+        self
+    }
+
+    /// Binds these verified token facts to the presenting workload's SPIFFE ID (`TG-AUD-081`).
+    #[must_use]
+    pub fn with_actor(mut self, actor: tatarus_core::SpiffeId) -> Self {
+        self.actor = Some(actor);
         self
     }
 }
@@ -101,6 +113,10 @@ pub enum TokenAnswer {
 
 /// A budget reservation made at gate 3. The value is the adapter's own
 /// handle; this crate only carries it to whoever must settle or release it.
+///
+/// Adapters MUST mint unpredictable, non-sequential capability handles (never
+/// bare counters) and validate tenant/subject ownership on settle/release
+/// (`TG-AUD-094`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Reservation(pub u64);
 

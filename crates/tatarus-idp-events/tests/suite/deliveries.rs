@@ -3,7 +3,7 @@
 use serde_json::json;
 use tatarus_core::UnixMillis;
 use tatarus_idp_events::event_types::{CAEP_SESSION_REVOKED, RISC_ACCOUNT_PURGED, SCIM_DEACTIVATE};
-use tatarus_idp_events::{Cause, Delivery};
+use tatarus_idp_events::{Cause, Delivery, Dependency};
 
 use crate::common::*;
 
@@ -371,20 +371,20 @@ fn scim_lookup_is_scoped_to_the_transmitter_and_tenant_and_uses_only_an_enrolled
 
 #[test]
 fn unmapped_and_out_of_scope_scim_resources_make_no_write() {
-    use tatarus_idp_events::{Dependency, Rejection};
+    use tatarus_idp_events::Rejection;
     let h = Harness::new();
     for (uri, result) in [
         (
             "/Users/unknown",
-            Delivery::Unavailable(Dependency::SubjectResolver),
+            Delivery::Rejected(Rejection::SubjectNotEnrolled),
         ),
         (
             "/Groups/directory-42",
-            Delivery::Unavailable(Dependency::SubjectResolver),
+            Delivery::Rejected(Rejection::SubjectNotEnrolled),
         ),
         (
             "/Users/misconfigured",
-            Delivery::Rejected(Rejection::SubjectIssuerNotAllowed),
+            Delivery::Unavailable(Dependency::SubjectResolver),
         ),
         (
             "https://example.invalid/Users/42",
@@ -494,4 +494,160 @@ fn an_explicit_generic_event_keeps_its_registered_issuer_subject_profile() {
         h.sink.writes()[0].user,
         handle_of(ENTRA_TENANT, ENTRA, "person")
     );
+}
+
+#[test]
+fn zero_negative_and_ancient_caep_event_timestamps_are_rejected() {
+    // Covers `CCA-029`: zero, negative, or far-past `event_timestamp` values must
+    // be rejected as `MalformedClaims` instead of writing a narrowed revocation cutoff.
+    use tatarus_idp_events::Rejection;
+    let h = Harness::new();
+    let key = &keys().okta_current;
+    for (idx, bad_ts) in [0_i64, -5_i64, NOW_SECS - 7 * 86_400]
+        .into_iter()
+        .enumerate()
+    {
+        let mut c = claims(
+            OKTA,
+            CAEP_SESSION_REVOKED,
+            iss_sub(OKTA_USERS, "u-ts-check"),
+            &format!("bad-ts-{idx}"),
+        );
+        c["events"][CAEP_SESSION_REVOKED]["event_timestamp"] = json!(bad_ts);
+        assert_eq!(
+            h.receive(&sign(key, &header(key), &c)),
+            Delivery::Rejected(Rejection::MalformedClaims),
+            "event_timestamp={bad_ts} must be rejected"
+        );
+    }
+    assert!(h.sink.writes().is_empty());
+}
+
+#[test]
+fn tg_aud_034_scim_not_enrolled_is_terminal_without_budget_refund_while_outage_retries() {
+    use std::sync::atomic::Ordering;
+    use tatarus_idp_events::push::{MEDIA_TYPE, PATH, handle};
+    use tatarus_idp_events::{
+        DeferReason, Deferral, Dependency, MemoryReplayStore, Receiver, ReceiverConfig, Rejection,
+    };
+
+    let mut okta = okta_spec();
+    okta.writes_per_minute = Some(1);
+    let cfg = ReceiverConfig::new(AUDIENCE, vec![okta]).unwrap();
+    let resolver = Resolver::default();
+    let sink = Sink::default();
+    let receiver = Receiver::new(cfg, &resolver, &sink, MemoryReplayStore::default());
+
+    let enrolled = sign(
+        &keys().okta_current,
+        &header(&keys().okta_current),
+        &claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim","uri":"/Users/directory-42"}),
+            "scim-enrolled",
+        ),
+    );
+    let unenrolled = sign(
+        &keys().okta_current,
+        &header(&keys().okta_current),
+        &claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim","uri":"/Users/unknown"}),
+            "scim-unenrolled",
+        ),
+    );
+
+    // 1. Outage returns 503 and refunds the write budget so the retry succeeds.
+    resolver.down.store(true, Ordering::SeqCst);
+    let req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(PATH)
+        .header(http::header::CONTENT_TYPE, MEDIA_TYPE)
+        .body(bytes::Bytes::from(enrolled.clone()))
+        .unwrap();
+    let (resp, delivery) = handle(&receiver, &req, now());
+    assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        delivery,
+        Some(Delivery::Unavailable(Dependency::SubjectResolver))
+    );
+    resolver.down.store(false, Ordering::SeqCst);
+
+    // 2. Unenrolled SCIM returns terminal 400 (NOT infinite 503) and does NOT refund budget.
+    let req_unenrolled = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(PATH)
+        .header(http::header::CONTENT_TYPE, MEDIA_TYPE)
+        .body(bytes::Bytes::from(unenrolled))
+        .unwrap();
+    let (resp, delivery) = handle(&receiver, &req_unenrolled, now());
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        delivery,
+        Some(Delivery::Rejected(Rejection::SubjectNotEnrolled))
+    );
+
+    // Budget was consumed by NotEnrolled, so the immediate next delivery hits WriteBudget.
+    assert!(matches!(
+        receiver.receive(enrolled.as_bytes(), now()),
+        Delivery::Deferred(Deferral {
+            reason: DeferReason::WriteBudget,
+            ..
+        })
+    ));
+    // Once budget refills 60 s later, the enrolled SCIM deactivation succeeds.
+    accepted(receiver.receive(enrolled.as_bytes(), UnixMillis::from_secs(NOW_SECS + 60)));
+    assert_eq!(sink.writes().len(), 1);
+}
+
+#[test]
+fn out_of_scope_scim_mismatch_consumes_write_budget_without_refund() {
+    use tatarus_idp_events::{
+        DeferReason, Deferral, Dependency, MemoryReplayStore, Receiver, ReceiverConfig,
+    };
+
+    let mut okta = okta_spec();
+    okta.writes_per_minute = Some(1);
+    let cfg = ReceiverConfig::new(AUDIENCE, vec![okta]).unwrap();
+    let resolver = Resolver::default();
+    let sink = Sink::default();
+    let receiver = Receiver::new(cfg, &resolver, &sink, MemoryReplayStore::default());
+
+    let misconfigured = sign(
+        &keys().okta_current,
+        &header(&keys().okta_current),
+        &claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim","uri":"/Users/misconfigured"}),
+            "scim-cross-issuer-1",
+        ),
+    );
+    let misconfigured_2 = sign(
+        &keys().okta_current,
+        &header(&keys().okta_current),
+        &claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim","uri":"/Users/misconfigured"}),
+            "scim-cross-issuer-2",
+        ),
+    );
+
+    // First delivery returns retryable 503 (`CCA-027`) without refunding write budget.
+    assert_eq!(
+        receiver.receive(misconfigured.as_bytes(), now()),
+        Delivery::Unavailable(Dependency::SubjectResolver)
+    );
+    // Immediate flood from the same transmitter is throttled by WriteBudget.
+    assert!(matches!(
+        receiver.receive(misconfigured_2.as_bytes(), now()),
+        Delivery::Deferred(Deferral {
+            reason: DeferReason::WriteBudget,
+            ..
+        })
+    ));
+    assert!(sink.writes().is_empty());
 }

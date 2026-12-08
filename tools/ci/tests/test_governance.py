@@ -236,6 +236,7 @@ class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
     def test_the_dependency_policy_runs_whole(self):
         runs = [line.strip() for line in self.job("deny") if line.strip().startswith("run:")]
         self.assertEqual(runs, [
+            "run: python3 tools/ci/check_workspace_deps.py",
             'run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }',
             'run: test -f fuzz/deny.toml || { echo "::error::fuzz/deny.toml is missing; the fuzz workspace needs its dependency policy"; exit 1; }',
             "run: cargo install --locked --version 0.22.3 cargo-deny",
@@ -338,9 +339,18 @@ RUST_GATES = [
         "        shell: bash",
         "        run: |",
         "          set -euo pipefail",
-        "          cargo test --locked -p tatarus-exchange-proof --test exchange -- --exact --ignored postgres::durable_nonce_consumption \\",
+        "          cargo test --locked -p tatarus-exchange-proof --test exchange -- --exact --ignored \\",
+        "            postgres::durable_nonce_consumption \\",
+        "            postgres::caller_expiry_cannot_steer_the_collection_cutoff \\",
+        "            postgres::collector_clock_cannot_move_the_watermark_past_the_database_clock \\",
+        "            postgres::a_collected_nonce_cannot_be_replayed \\",
+        "            postgres::the_documented_repair_lowers_a_raised_watermark \\",
         '            | tee "$RUNNER_TEMP/exchange-proof-postgres.log"',
         "          grep -Fx 'test postgres::durable_nonce_consumption ... ok' \"$RUNNER_TEMP/exchange-proof-postgres.log\"",
+        "          grep -Fx 'test postgres::caller_expiry_cannot_steer_the_collection_cutoff ... ok' \"$RUNNER_TEMP/exchange-proof-postgres.log\"",
+        "          grep -Fx 'test postgres::collector_clock_cannot_move_the_watermark_past_the_database_clock ... ok' \"$RUNNER_TEMP/exchange-proof-postgres.log\"",
+        "          grep -Fx 'test postgres::a_collected_nonce_cannot_be_replayed ... ok' \"$RUNNER_TEMP/exchange-proof-postgres.log\"",
+        "          grep -Fx 'test postgres::the_documented_repair_lowers_a_raised_watermark ... ok' \"$RUNNER_TEMP/exchange-proof-postgres.log\"",
     ],
     [
         "      - name: Authenticate the native replay client and wait for PostgreSQL replication",
@@ -414,6 +424,10 @@ DENY = (
     ],
     [
         CHECKOUT,
+        [
+            "      - name: Workspace pins, single declaration and no member-level features",
+            "        run: python3 tools/ci/check_workspace_deps.py",
+        ],
         [
             "      - name: deny.toml is present",
             '        run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }',
@@ -674,6 +688,9 @@ REFERENCE = (
             '          healthy="$RUNNER_TEMP/tatarus-policy-healthy"',
             '          "$verifier/bin/python" -I tests/verify_symbiote.py "$healthy/receipts.jsonl" "$healthy/audit.pub" --expected-count 10',
             '          "$verifier/bin/python" -I tests/verify_symbiote.py "$healthy/canary/receipts.jsonl" "$healthy/canary/audit.pub" --expected-count 13',
+            '          fixture="$GITHUB_WORKSPACE/tests/fixtures/contracts/reference-receipts"',
+            '          (cd "$fixture" && sha256sum --check --strict SHA256SUMS)',
+            '          "$verifier/bin/python" -I tests/verify_symbiote.py "$fixture/reference-receipts.jsonl" "$fixture/reference-audit.pub.pem" --expected-count 7',
         ],
         [
             "      - name: Replay the shared tool-pin contract with the pinned verifier",

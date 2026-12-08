@@ -310,21 +310,21 @@ impl Registry {
             .get(tool_position)
     }
 
-    /// Emits SPIRE workload registrations carrying each workload entry's OCI image digest
-    /// (`SUP-047`, `SUP-048`, `RMP-051`).
+    /// Emits SPIRE workload registrations carrying each workload entry's OCI image
+    /// repository and digest (`SUP-047`, `SUP-048`, `RMP-051`, `TG-AUD-032`).
     ///
-    /// Every agent and backend (workload track) MUST carry an `image_digest` and a
-    /// canonical `/ns/<ns>/sa/<sa>` SPIFFE ID; a workload entry lacking either causes
-    /// this call to fail closed. `remote_saas_mcp` entries hold no workload identity
-    /// (`SUP-048`) and are never emitted.
+    /// Every agent and backend (workload track) MUST carry an `image_repository`,
+    /// an `image_digest`, and a canonical `/ns/<ns>/sa/<sa>` SPIFFE ID; a workload
+    /// entry lacking any of these causes this call to fail closed. `remote_saas_mcp`
+    /// entries hold no workload identity (`SUP-048`) and are never emitted.
     ///
-    /// For deployment/upgrade reconciliation gated on active review status at a specific
-    /// instant (`MED-023`, `MED-026`, `MED-027`, `TG-AUD-031`), prefer
-    /// [`Registry::spire_registrations_at`].
+    /// Note: this unclocked helper does not filter out entries whose review has
+    /// lapsed (`MED-023`, `MED-026`, `MED-027`, `TG-AUD-031`, `AG-AUD-007`).
+    /// Deployment/upgrade controllers MUST use [`Registry::spire_registrations_at`].
     ///
     /// # Errors
     /// Returns [`SpireRegistrationError`] if any workload-track entry omits its OCI image
-    /// digest or lacks a canonical `/ns/<ns>/sa/<sa>` workload SPIFFE path.
+    /// repository or digest, or lacks a canonical `/ns/<ns>/sa/<sa>` workload SPIFFE path.
     pub fn spire_registrations(&self) -> Result<Vec<SpireRegistration>, SpireRegistrationError> {
         let mut out = Vec::with_capacity(
             self.file
@@ -333,6 +333,12 @@ impl Registry {
                 .saturating_add(self.file.backends.len()),
         );
         for agent in &self.file.agents {
+            let Some(repo) = agent.image_repository.clone() else {
+                return Err(SpireRegistrationError::MissingImageRepository {
+                    kind: EntryKind::Agent,
+                    name: agent.name.as_str().to_owned(),
+                });
+            };
             let Some(digest) = agent.image_digest else {
                 return Err(SpireRegistrationError::MissingImageDigest {
                     kind: EntryKind::Agent,
@@ -343,10 +349,17 @@ impl Registry {
                 EntryKind::Agent,
                 agent.name.clone(),
                 agent.spiffe_id.clone(),
+                repo,
                 digest,
             )?);
         }
         for backend in &self.file.backends {
+            let Some(repo) = backend.image_repository.clone() else {
+                return Err(SpireRegistrationError::MissingImageRepository {
+                    kind: EntryKind::Backend,
+                    name: backend.name.as_str().to_owned(),
+                });
+            };
             let Some(digest) = backend.image_digest else {
                 return Err(SpireRegistrationError::MissingImageDigest {
                     kind: EntryKind::Backend,
@@ -357,6 +370,7 @@ impl Registry {
                 EntryKind::Backend,
                 backend.name.clone(),
                 backend.spiffe_id.clone(),
+                repo,
                 digest,
             )?);
         }
@@ -366,12 +380,14 @@ impl Registry {
     /// Emits SPIRE workload registrations for deployment/upgrade reconciliation at `now`,
     /// including only workload entries whose review status permits deployments
     /// (`review_status(now).deployments_allowed()`, `MED-023`, `MED-026`, `MED-027`,
-    /// `TG-AUD-031`) and failing closed if any eligible entry omits its OCI image digest
-    /// or canonical `/ns/<ns>/sa/<sa>` SPIFFE path.
+    /// `TG-AUD-031`) and failing closed if any eligible entry omits its OCI image
+    /// repository, OCI image digest, or canonical `/ns/<ns>/sa/<sa>` SPIFFE path
+    /// (`TG-AUD-032`).
     ///
     /// # Errors
     /// Returns [`SpireRegistrationError`] if any deployment-eligible workload entry lacks
-    /// an OCI image digest or canonical `/ns/<ns>/sa/<sa>` SPIFFE path.
+    /// an OCI image repository, an OCI image digest, or a canonical `/ns/<ns>/sa/<sa>`
+    /// SPIFFE path.
     pub fn spire_registrations_at(
         &self,
         now: UnixMillis,
@@ -381,6 +397,12 @@ impl Registry {
             if !agent.review_status(now).deployments_allowed() {
                 continue;
             }
+            let Some(repo) = agent.image_repository.clone() else {
+                return Err(SpireRegistrationError::MissingImageRepository {
+                    kind: EntryKind::Agent,
+                    name: agent.name.as_str().to_owned(),
+                });
+            };
             let Some(digest) = agent.image_digest else {
                 return Err(SpireRegistrationError::MissingImageDigest {
                     kind: EntryKind::Agent,
@@ -391,6 +413,7 @@ impl Registry {
                 EntryKind::Agent,
                 agent.name.clone(),
                 agent.spiffe_id.clone(),
+                repo,
                 digest,
             )?);
         }
@@ -398,6 +421,12 @@ impl Registry {
             if !backend.review_status(now).deployments_allowed() {
                 continue;
             }
+            let Some(repo) = backend.image_repository.clone() else {
+                return Err(SpireRegistrationError::MissingImageRepository {
+                    kind: EntryKind::Backend,
+                    name: backend.name.as_str().to_owned(),
+                });
+            };
             let Some(digest) = backend.image_digest else {
                 return Err(SpireRegistrationError::MissingImageDigest {
                     kind: EntryKind::Backend,
@@ -408,6 +437,7 @@ impl Registry {
                 EntryKind::Backend,
                 backend.name.clone(),
                 backend.spiffe_id.clone(),
+                repo,
                 digest,
             )?);
         }
@@ -416,11 +446,11 @@ impl Registry {
 
     /// Emits the SPIRE registration for a single workload `spiffe_id` for deployment/upgrade
     /// at `now`, refusing entries whose review date has elapsed (`MED-023`, `MED-026`,
-    /// `MED-027`) or that lack an OCI image digest (`SUP-047`).
+    /// `MED-027`) or that lack an OCI image repository or digest (`SUP-047`, `TG-AUD-032`).
     ///
     /// # Errors
     /// Returns [`SpireRegistrationError`] if the SPIFFE ID is unknown, the entry's review
-    /// blocks deployments/upgrades, or the entry lacks an OCI image digest.
+    /// blocks deployments/upgrades, or the entry lacks an OCI image repository or digest.
     pub fn spire_registration_for(
         &self,
         spiffe_id: &SpiffeId,
@@ -433,6 +463,12 @@ impl Registry {
                     name: agent.name.as_str().to_owned(),
                 });
             }
+            let Some(repo) = agent.image_repository.clone() else {
+                return Err(SpireRegistrationError::MissingImageRepository {
+                    kind: EntryKind::Agent,
+                    name: agent.name.as_str().to_owned(),
+                });
+            };
             let Some(digest) = agent.image_digest else {
                 return Err(SpireRegistrationError::MissingImageDigest {
                     kind: EntryKind::Agent,
@@ -443,6 +479,7 @@ impl Registry {
                 EntryKind::Agent,
                 agent.name.clone(),
                 agent.spiffe_id.clone(),
+                repo,
                 digest,
             );
         }
@@ -458,6 +495,12 @@ impl Registry {
                     name: backend.name.as_str().to_owned(),
                 });
             }
+            let Some(repo) = backend.image_repository.clone() else {
+                return Err(SpireRegistrationError::MissingImageRepository {
+                    kind: EntryKind::Backend,
+                    name: backend.name.as_str().to_owned(),
+                });
+            };
             let Some(digest) = backend.image_digest else {
                 return Err(SpireRegistrationError::MissingImageDigest {
                     kind: EntryKind::Backend,
@@ -468,6 +511,7 @@ impl Registry {
                 EntryKind::Backend,
                 backend.name.clone(),
                 backend.spiffe_id.clone(),
+                repo,
                 digest,
             );
         }

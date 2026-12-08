@@ -279,8 +279,10 @@ dependencies = [
 name = "tatarus-fuzz"
 version = "0.1.0"
 dependencies = [
+ "http",
  "libfuzzer-sys",
  "tatarus-canon",
+ "tatarus-core",
  "tatarus-mcp",
  "tatarus-schema",
 ]

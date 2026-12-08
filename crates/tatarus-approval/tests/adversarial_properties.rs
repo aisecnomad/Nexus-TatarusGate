@@ -67,7 +67,7 @@ fn ecdsa_malleable_twin_signature_cannot_replay_an_assertion_or_satisfy_second_a
         Ticket::register(world.default_spec(vec![hold]), &world.registry, &exclusions).unwrap();
     let code = entry_key.code_for(ticket.h());
 
-    let (challenge_id, _) = ticket.issue_challenge(T0).unwrap();
+    let (challenge_id, _) = ticket.issue_challenge(&rule_id, T0).unwrap();
     let alice = world
         .registry
         .approver_by_person(&PersonId::parse("person:alice").unwrap())
@@ -170,7 +170,7 @@ fn assertion_verified_against_unregistered_or_rotated_credential_is_refused_by_a
     let rule_id = hold.rule.clone();
     let mut ticket =
         Ticket::register(world.default_spec(vec![hold]), &world.registry, &exclusions).unwrap();
-    let (challenge_id, _) = ticket.issue_challenge(T0).unwrap();
+    let (challenge_id, _) = ticket.issue_challenge(&rule_id, T0).unwrap();
 
     // Forge an ApproverEntry claiming `person:alice` with a rogue ES256 key not in `world.registry`.
     let rogue_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
@@ -240,7 +240,7 @@ fn intercepted_assertion_after_wrong_entry_code_cannot_be_replayed_with_guessed_
         Ticket::register(world.default_spec(vec![hold]), &world.registry, &exclusions).unwrap();
     let real_code = entry_key.code_for(ticket.h());
 
-    let (challenge_id, _) = ticket.issue_challenge(T0).unwrap();
+    let (challenge_id, _) = ticket.issue_challenge(&rule_id, T0).unwrap();
     let alice = world
         .registry
         .approver_by_person(&PersonId::parse("person:alice").unwrap())
@@ -370,7 +370,7 @@ proptest! {
         // Drive ticket into one of the 4 terminal states: Redeemed, Denied, Expired, Void.
         match terminal_choice {
             0 => {
-                let (ch, _) = ticket.issue_challenge(T0).unwrap();
+                let (ch, _) = ticket.issue_challenge(&rule_id, T0).unwrap();
                 let req = world.registry.approver_by_person(&PersonId::parse("person:requester").unwrap()).unwrap();
                 let cred = &req.credentials[0];
                 let b = build_es256_assertion(&world.rp, &world.keys.requester, &ch, ticket.h(), UP_UV, 1);
@@ -400,7 +400,7 @@ proptest! {
                 ticket.deny(&PersonId::parse("person:requester").unwrap(), &rule_id, &world.registry, &exclusions, now).unwrap();
             }
             2 => {
-                let exp_res = ticket.issue_challenge(T0.plus(Duration::from_secs(3600)));
+                let exp_res = ticket.issue_challenge(&rule_id, T0.plus(Duration::from_secs(3600)));
                 prop_assert!(exp_res.is_err());
             }
             _ => {
@@ -427,7 +427,7 @@ proptest! {
 
         for op in extra_ops {
             match op {
-                0 => { prop_assert!(ticket.issue_challenge(now).is_err()); }
+                0 => { prop_assert!(ticket.issue_challenge(&rule_id, now).is_err()); }
                 1 => { prop_assert!(ticket.deny(&PersonId::parse("person:requester").unwrap(), &rule_id, &world.registry, &exclusions, now).is_err()); }
                 2 => { ticket.deactivate_person(&PersonId::parse("person:requester").unwrap(), &world.registry); }
                 3 => {

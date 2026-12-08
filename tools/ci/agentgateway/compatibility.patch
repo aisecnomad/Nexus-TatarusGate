@@ -356,7 +356,7 @@ new file mode 100644
 index 00000000..734be1a2
 --- /dev/null
 +++ b/crates/tatarus-vector-map/src/lib.rs
-@@ -0,0 +1,694 @@
+@@ -0,0 +1,755 @@
 +//! Clean-room permissive (`Apache-2.0 OR MIT`) linear-scan map replacement for `vector-map`.
 +
 +#![forbid(unsafe_code)]
@@ -780,6 +780,9 @@ index 00000000..734be1a2
 +	use std::fmt;
 +	use std::marker::PhantomData;
 +
++	/// Upper bound on deserialized entries to prevent quadratic O(N^2) CPU exhaustion.
++	const MAX_DESERIALIZE_ENTRIES: usize = 4096;
++
 +	impl<K, V> Serialize for VecMap<K, V>
 +	where
 +		K: Serialize,
@@ -808,9 +811,14 @@ index 00000000..734be1a2
 +		}
 +
 +		fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-+			let cap = access.size_hint().unwrap_or(0).min(4096);
++			let cap = access.size_hint().unwrap_or(0).min(MAX_DESERIALIZE_ENTRIES);
 +			let mut map = VecMap::with_capacity(cap);
 +			while let Some((k, v)) = access.next_entry()? {
++				if map.len() >= MAX_DESERIALIZE_ENTRIES {
++					return Err(serde::de::Error::custom(
++						"VecMap exceeds maximum deserialized entry limit",
++					));
++				}
 +				if map.contains_key(&k) {
 +					return Err(serde::de::Error::custom("duplicate key in VecMap"));
 +				}
@@ -1006,6 +1014,59 @@ index 00000000..734be1a2
 +
 +		let err = VecMap::<String, i32>::deserialize(DupDeserializer).unwrap_err();
 +		assert!(err.to_string().contains("duplicate key in VecMap"), "{err}");
++	}
++
++	#[cfg(feature = "serde_impl")]
++	#[test]
++	fn serde_deserialize_rejects_oversized_map() {
++		use serde::de::value::Error as DeError;
++		use serde::de::{Deserializer, IntoDeserializer, MapAccess, Visitor};
++		use serde::Deserialize;
++
++		struct OversizedMapAccess(usize);
++		impl<'de> MapAccess<'de> for OversizedMapAccess {
++			type Error = DeError;
++			fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
++				&mut self,
++				seed: K,
++			) -> Result<Option<K::Value>, Self::Error> {
++				if self.0 > 4096 {
++					Ok(None)
++				} else {
++					let idx = self.0;
++					self.0 += 1;
++					seed.deserialize(idx.into_deserializer()).map(Some)
++				}
++			}
++			fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
++				&mut self,
++				seed: V,
++			) -> Result<V::Value, Self::Error> {
++				seed.deserialize(1i32.into_deserializer())
++			}
++		}
++
++		struct OversizedDeserializer;
++		impl<'de> Deserializer<'de> for OversizedDeserializer {
++			type Error = DeError;
++			fn deserialize_any<V: Visitor<'de>>(self, _v: V) -> Result<V::Value, Self::Error> {
++				unreachable!()
++			}
++			fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
++				visitor.visit_map(OversizedMapAccess(0))
++			}
++			serde::forward_to_deserialize_any! {
++				bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
++				bytes byte_buf option unit unit_struct newtype_struct seq tuple
++				tuple_struct struct enum identifier ignored_any
++			}
++		}
++
++		let err = VecMap::<usize, i32>::deserialize(OversizedDeserializer).unwrap_err();
++		assert!(
++			err.to_string().contains("exceeds maximum deserialized entry limit"),
++			"{err}"
++		);
 +	}
 +
 +	#[cfg(feature = "expose_pair_of_slices")]

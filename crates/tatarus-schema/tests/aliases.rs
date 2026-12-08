@@ -366,6 +366,319 @@ fn the_limits_that_apply_to_other_refusals_still_apply() {
     assert!(validate(&schema, &val(json!({"a": 1, (long): 2}))).is_ok());
 }
 
+#[test]
+fn a_twin_of_a_name_that_only_not_declares_is_refused() {
+    // Inside `not`, a subschema that fails makes the instance pass. The schema
+    // "never send `force`" fails on `required` for `Force`, because `Force` is
+    // not `force`, so a refusal that rode on the verdict of that subschema
+    // would let the twin through, and a reader that ignores case binds it as
+    // `force`.
+    let schema = compiled(json!({"type": "object", "not": {"required": ["force"]}}));
+    assert!(accepts(&schema, json!({"other": true})));
+    assert_eq!(
+        violations(&schema, json!({"force": true})),
+        vec![(String::new(), "not")]
+    );
+    for twin in ["Force", "FORCE", "fORCE", "foRCe"] {
+        assert_eq!(
+            violations(&schema, json!({ (twin): true })),
+            aliased(&format!("/{twin}")),
+            "{twin}"
+        );
+    }
+
+    // The same holds for a value that only `not` forbids.
+    let schema = compiled(json!({
+        "type": "object",
+        "not": {"required": ["mode"], "properties": {"mode": {"const": "delete"}}}
+    }));
+    assert!(accepts(&schema, json!({"mode": "read"})));
+    assert!(!accepts(&schema, json!({"mode": "delete"})));
+    assert_eq!(
+        violations(&schema, json!({"Mode": "delete"})),
+        aliased("/Mode")
+    );
+}
+
+#[test]
+fn a_twin_is_refused_when_the_declaring_subschema_ends_on_an_earlier_rule() {
+    // The member loop is not the only thing that can end the evaluation of a
+    // subschema inside `not`: `type`, `enum`, `const`, `minProperties`,
+    // `maxProperties` and `required` can end it first. The twin is refused
+    // all the same, so that no rule decides whether it is looked at.
+    for (label, subschema) in [
+        (
+            "type",
+            json!({"type": "string", "properties": {"force": {}}}),
+        ),
+        (
+            "enum",
+            json!({"required": ["force"], "enum": [{"force": true}]}),
+        ),
+        (
+            "const",
+            json!({"required": ["force"], "const": {"force": true}}),
+        ),
+        (
+            "minProperties",
+            json!({"minProperties": 5, "properties": {"force": {}}}),
+        ),
+        (
+            "maxProperties",
+            json!({"maxProperties": 0, "properties": {"force": {}}}),
+        ),
+        ("required", json!({"required": ["force", "other"]})),
+    ] {
+        let schema = compiled(json!({"type": "object", "not": subschema}));
+        assert_eq!(
+            violations(&schema, json!({"Force": true})),
+            aliased("/Force"),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_twin_is_refused_in_a_branch_that_is_not_taken() {
+    // A branch that fails or is not looked at decides nothing about a member
+    // that another reader would bind to a name the branch declares.
+    let schema = compiled(json!({
+        "anyOf": [
+            {"type": "object", "properties": {"mode": {"const": "read"}}, "required": ["mode"]},
+            {"type": "object"}
+        ]
+    }));
+    assert!(accepts(&schema, json!({"other": 1})));
+    assert!(accepts(&schema, json!({"mode": "read"})));
+    assert_eq!(
+        violations(&schema, json!({"mode": "read", "Mode": "delete"})),
+        aliased("/Mode")
+    );
+    let schema = compiled(json!({
+        "oneOf": [
+            {"type": "object", "properties": {"mode": {"const": "read"}}, "required": ["mode"]},
+            {"type": "object", "required": ["other"]}
+        ]
+    }));
+    assert_eq!(
+        violations(&schema, json!({"other": 1, "Mode": "delete"})),
+        aliased("/Mode")
+    );
+}
+
+#[test]
+fn a_twin_is_refused_below_a_not_and_through_a_reference() {
+    let schema = compiled(json!({
+        "type": "object",
+        "properties": {"options": {"type": "object", "not": {"$ref": "#/$defs/forbidden"}}},
+        "$defs": {"forbidden": {"required": ["force"]}}
+    }));
+    assert!(accepts(&schema, json!({"options": {"verbose": true}})));
+    assert!(!accepts(&schema, json!({"options": {"force": true}})));
+    assert_eq!(
+        violations(&schema, json!({"options": {"Force": true}})),
+        aliased("/options/Force")
+    );
+}
+
+#[test]
+fn a_twin_is_refused_across_short_circuited_applicators_and_sibling_branches() {
+    // 1. `anyOf` where branch 0 matches immediately and hits `break;` before branch 1 runs.
+    let reversed_any_of = compiled(json!({
+        "anyOf": [
+            {"type": "object"},
+            {"type": "object", "properties": {"mode": {"const": "read"}}, "required": ["mode"]}
+        ]
+    }));
+    assert!(accepts(&reversed_any_of, json!({"other": 1})));
+    assert!(accepts(&reversed_any_of, json!({"mode": "read"})));
+    assert_eq!(
+        violations(&reversed_any_of, json!({"other": 1, "Mode": "delete"})),
+        aliased("/Mode")
+    );
+    assert_eq!(
+        violations(&reversed_any_of, json!({"mode": "read", "Mode": "delete"})),
+        aliased("/Mode")
+    );
+
+    // 2. Muted `not` node that fails `required` on the parent node before `applicators()`
+    //    follows `$ref` or `allOf`.
+    let muted_parent_halt = compiled(json!({
+        "type": "object",
+        "not": {
+            "required": ["x"],
+            "$ref": "#/$defs/forbid_admin"
+        },
+        "$defs": {
+            "forbid_admin": {"required": ["admin"]}
+        }
+    }));
+    assert!(accepts(&muted_parent_halt, json!({"other": 1})));
+    assert_eq!(
+        violations(&muted_parent_halt, json!({"Admin": true})),
+        aliased("/Admin")
+    );
+
+    // 3. Muted `not` + `allOf` / `oneOf` where earlier branches short-circuit before the
+    //    declaring branch is reached.
+    let muted_all_of_halt = compiled(json!({
+        "type": "object",
+        "not": {
+            "allOf": [
+                {"required": ["x"]},
+                {"required": ["admin"]}
+            ]
+        }
+    }));
+    assert_eq!(
+        violations(&muted_all_of_halt, json!({"Admin": true})),
+        aliased("/Admin")
+    );
+
+    let muted_one_of_halt = compiled(json!({
+        "type": "object",
+        "not": {
+            "oneOf": [
+                {"type": "object"},
+                {"minProperties": 1},
+                {"required": ["admin"]}
+            ]
+        }
+    }));
+    assert_eq!(
+        violations(&muted_one_of_halt, json!({"Admin": true})),
+        aliased("/Admin")
+    );
+
+    // 4. Conflicting case-twin declarations across sibling `anyOf` branches fail closed
+    //    for both spellings.
+    let sibling_conflict = compiled(json!({
+        "anyOf": [
+            {"type": "object", "properties": {"admin": {}}},
+            {"type": "object", "properties": {"Admin": {}}}
+        ]
+    }));
+    assert_eq!(
+        violations(&sibling_conflict, json!({"admin": 1})),
+        aliased("/admin")
+    );
+    assert_eq!(
+        violations(&sibling_conflict, json!({"Admin": 1})),
+        aliased("/Admin")
+    );
+}
+
+#[test]
+fn the_report_of_twins_stops_at_the_error_limit() {
+    fn limited(schema: Json, max_errors: usize) -> tatarus_schema::CompiledSchema {
+        compile(
+            &val(schema),
+            &Limits {
+                max_errors,
+                ..Limits::DEFAULT
+            },
+        )
+        .unwrap()
+    }
+    fn all_twins(error: &tatarus_schema::Violations) -> bool {
+        error.iter().all(|v| v.keyword.as_str() == "aliasedName")
+    }
+
+    // A twin is reported by every subschema that declares the name, so a
+    // schema with many of them must not make a long list: the list stops at
+    // the limit and says that it was cut.
+    let branches: Vec<Json> = (0..20)
+        .map(|_| json!({"properties": {"force": {}}}))
+        .collect();
+    let schema = limited(json!({"type": "object", "allOf": branches}), 3);
+    let error = validate(&schema, &val(json!({"Force": true}))).unwrap_err();
+    assert_eq!(error.len(), 3);
+    assert!(error.truncated());
+    assert!(all_twins(&error), "{error:?}");
+
+    // So must one object with many twins.
+    let schema = limited(
+        json!({"type": "object", "properties": {"a": {}, "b": {}, "c": {}, "d": {}, "e": {}}}),
+        3,
+    );
+    let error = validate(
+        &schema,
+        &val(json!({"A": 1, "B": 1, "C": 1, "D": 1, "E": 1})),
+    )
+    .unwrap_err();
+    assert_eq!(error.len(), 3);
+    assert!(error.truncated());
+    assert!(all_twins(&error), "{error:?}");
+
+    // Once the limit is reached, no rule of the same subschema adds to the
+    // list.
+    let schema = limited(
+        json!({"type": "object", "properties": {"force": {}}, "required": ["other"]}),
+        1,
+    );
+    let error = validate(&schema, &val(json!({"Force": true}))).unwrap_err();
+    assert_eq!(error.len(), 1);
+    assert!(error.truncated());
+    assert!(all_twins(&error), "{error:?}");
+}
+
+#[test]
+fn a_dotted_capital_i_is_a_twin_of_i() {
+    // Java's `equalsIgnoreCase`, and lowercasing in a Turkish locale, take
+    // `\u{130}d` for `id`. Go does not, and the key only has to be coarser than
+    // every reader. The dotless small i was refused already.
+    for (declared, twin) in [
+        ("id", "\u{130}d"),
+        ("id", "\u{130}D"),
+        ("id", "\u{131}d"),
+        ("ii", "I\u{130}"),
+        ("\u{130}d", "id"),
+    ] {
+        let schema = compiled(json!({"type": "object", "properties": {(declared): {}}}));
+        assert_eq!(
+            violations(&schema, json!({ (twin): "x" })),
+            aliased(&format!("/{twin}")),
+            "{declared:?} and {twin:?}"
+        );
+        assert!(accepts(&schema, json!({ (declared): "x" })), "{declared:?}");
+    }
+    // A name that only resembles `id` still passes: a combining dot is not a
+    // difference of case.
+    let schema = compiled(json!({"type": "object", "properties": {"id": {}}}));
+    assert!(accepts(&schema, json!({"i\u{307}d": "x"})));
+}
+
+/// CC-SWARM-001 (independent audit of the closed PRs): the three ways the
+/// audit got a twin past a constraint written under `not` or `oneOf`, each of
+/// which validated before this fix. Go's `encoding/json` binds each twin to the
+/// declared name, so the tool server would act on what the schema forbids.
+#[test]
+fn cc_swarm_001_a_twin_cannot_pass_a_constraint_under_not_or_one_of() {
+    let absent = compiled(json!({"type": "object", "not": {"required": ["admin"]}}));
+    assert!(!accepts(&absent, json!({"admin": true})));
+    for twin in ["Admin", "ADMIN", "aDmin"] {
+        assert!(!accepts(&absent, object(&[(twin, json!(true))])), "{twin}");
+    }
+
+    let not_raw = compiled(json!({"type": "object",
+        "not": {"properties": {"sort": {"const": "raw"}}, "required": ["sort"]}}));
+    assert!(!accepts(&not_raw, json!({"sort": "raw"})));
+    assert!(!accepts(&not_raw, object(&[("\u{17f}ort", json!("raw"))])));
+    assert!(accepts(&not_raw, json!({"sort": "cooked"})));
+
+    let exclusive = compiled(json!({"type": "object",
+        "oneOf": [{"required": ["user_id"]}, {"required": ["impersonate"]}]}));
+    assert!(!accepts(
+        &exclusive,
+        json!({"user_id": "a", "impersonate": "b"})
+    ));
+    assert!(!accepts(
+        &exclusive,
+        json!({"user_id": "a", "Impersonate": "b"})
+    ));
+    assert!(accepts(&exclusive, json!({"user_id": "a"})));
+}
+
 /// The case of each letter of `name` flipped where `mask` has a bit set.
 fn recased(name: &str, mask: u16) -> String {
     name.chars()
@@ -429,4 +742,48 @@ proptest! {
             object(&[(&name, json!("x")), (&other, json!("y"))])
         ));
     }
+}
+
+#[test]
+fn aliased_names_are_refused_inside_muted_and_short_circuited_branches_and_turkish_i() {
+    // CC-SWARM-001: aliased key `PATH` must be caught even when an earlier `anyOf`
+    // branch already matched (short-circuit) or when checked inside muted `oneOf`/`not`.
+    let any_of_schema = compiled(json!({
+        "anyOf": [
+            {"type": "object", "properties": {"mode": {"type": "string"}}},
+            {"type": "object", "properties": {"path": {"type": "string"}}}
+        ]
+    }));
+    assert!(accepts(&any_of_schema, json!({"mode": "r", "path": "/ok"})));
+    assert_eq!(
+        violations(&any_of_schema, json!({"mode": "r", "PATH": "/etc/passwd"})),
+        aliased("/PATH")
+    );
+
+    let one_of_schema = compiled(json!({
+        "oneOf": [
+            {"type": "object", "required": ["a"], "properties": {"a": {"type": "integer"}, "path": {"type": "string"}}},
+            {"type": "object", "required": ["b"], "properties": {"b": {"type": "integer"}}}
+        ]
+    }));
+    assert!(accepts(&one_of_schema, json!({"b": 1})));
+    assert_eq!(
+        violations(&one_of_schema, json!({"b": 1, "PATH": "/etc/passwd"})),
+        aliased("/PATH")
+    );
+
+    // CC-SWARM-042: Turkish dotted `İ` (U+0130) and dotless `ı` (U+0131) fold to `i`.
+    let id_schema = compiled(json!({
+        "type": "object",
+        "properties": {"id": {"type": "string"}}
+    }));
+    assert!(accepts(&id_schema, json!({"id": "123"})));
+    assert_eq!(
+        violations(&id_schema, json!({"\u{0130}d": "123"})),
+        aliased("/\u{0130}d")
+    );
+    assert_eq!(
+        violations(&id_schema, json!({"\u{0131}d": "123"})),
+        aliased("/\u{0131}d")
+    );
 }

@@ -128,3 +128,94 @@ class SessionChecks(unittest.TestCase):
             with patch.object(provider, "request", return_value=(headers, body)):
                 self.assertEqual(self.registry.poll(self.grant, lambda _: provider.document("unused")), "unavailable")
         self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
+
+    def test_refresh_then_logout_hands_off_polling_and_revokes_tree(self):
+        """TG-AUD-035: Token refresh hands off polling to the refreshed grant so subsequent logout revokes the tree."""
+        elapsed = [10.0]
+
+        def sleep(seconds):
+            elapsed[0] += seconds
+
+        self.now += 10
+        refreshed = self.new_grant(jti="refreshed-jti", iat=self.now, exp=self.now + 1500)
+        tokens_polled = []
+
+        def introspect(token):
+            tokens_polled.append(token)
+            if len(tokens_polled) == 1:
+                # Token refreshes mid-session!
+                self.registry.attach(refreshed, self.txn)
+                return {"active": True, **self.claims, "client_id": "client"}
+            # User logs out at IdP after refresh -> newer token is inactive!
+            return {"active": False}
+
+        results = list(self.registry.scheduled_checks(self.grant, introspect, clock=lambda: elapsed[0], sleep=sleep))
+        self.assertEqual(tokens_polled, [self.grant.token, refreshed.token])
+        self.assertEqual(results[-1][1], "inactive")
+        with self.assertRaisesRegex(ValueError, "cannot renew"):
+            self.registry.mint(refreshed, self.txn, lambda *_: self.fail("signed after post-refresh logout"))
+
+    def test_distinct_azp_clients_sharing_sid_do_not_evict_each_other(self):
+        """TG-AUD-035: Session handle includes azp so two clients sharing an SSO sid stay isolated."""
+        client_b = self.new_grant(azp="client-b", jti="jti-b")
+        txn_b = lab.new_txn()
+        self.registry.attach(client_b, txn_b)
+        self.assertNotEqual(self.grant.handle, client_b.handle)
+        self.assertEqual(self.registry.mint(self.grant, self.txn, lambda *_: "ok-a"), "ok-a")
+        self.assertEqual(self.registry.mint(client_b, txn_b, lambda *_: "ok-b"), "ok-b")
+
+    def test_non_ascii_token_raises_value_error_and_transport_errors_return_unavailable(self):
+        """L-128-1 & L-128-2: Non-ASCII tokens raise ValueError; transport errors degrade cleanly while bugs propagate."""
+        with self.assertRaises(ValueError):
+            EdgeGrant.verify("bad-\u00e9-token", lambda _: self.claims)
+
+        def timed_out(_):
+            raise TimeoutError("introspection endpoint timed out")
+
+        self.assertEqual(self.registry.poll(self.grant, timed_out), "unavailable")
+
+        def programming_bug(_):
+            raise RuntimeError("unexpected programming bug")
+
+        with self.assertRaises(RuntimeError):
+            self.registry.poll(self.grant, programming_bug)
+
+    def test_http_exception_same_second_sibling_revoked_attach_and_iat_correlation(self):
+        import http.client
+
+        # http.client.HTTPException (e.g. RemoteDisconnected) degrades cleanly to "unavailable".
+        def disconnected(_):
+            raise http.client.RemoteDisconnected("peer closed connection without response")
+
+        self.assertEqual(self.registry.poll(self.grant, disconnected), "unavailable")
+        self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
+
+        # Non-ASCII raw edge token raises clean ValueError instead of UnicodeEncodeError.
+        with self.assertRaisesRegex(ValueError, "non-empty ASCII"):
+            EdgeGrant.verify("token-\u202e-bidi", lambda _: self.claims)
+
+        # Mismatched iat in introspection reply returns "unavailable".
+        bad_iat = {"active": True, **self.claims, "client_id": self.grant.client_id, "iat": self.now - 5}
+        self.assertEqual(self.registry.poll(self.grant, lambda _: bad_iat), "unavailable")
+
+        # Same-second sibling token (iat == self.now, different jti) cannot evict or ban the
+        # live credential; monotonic iat > row[1] is required to supersede.
+        same_sec_sibling = self.new_grant(jti="same-second-sibling", iat=self.now, exp=self.now + 1600)
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.registry.attach(same_sec_sibling, self.txn)
+        self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
+
+        # Attaching an already-revoked delegation tree fails closed without altering the session.
+        revoked_txn = lab.new_txn()
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("INSERT INTO revoked(txn) VALUES (?)", (revoked_txn,))
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            self.registry.attach(self.grant, revoked_txn)
+
+        # Strictly newer second (iat > row[1]) supersedes self.grant cleanly.
+        self.now += 1
+        next_sec = self.new_grant(jti="next-second-refresh", iat=self.now, exp=self.now + 1600)
+        self.registry.attach(next_sec, self.txn)
+        self.assertTrue(self.registry.mint(next_sec, self.txn, lambda *_: True))
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.registry.attach(self.grant, self.txn)

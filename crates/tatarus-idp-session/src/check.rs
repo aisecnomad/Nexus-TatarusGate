@@ -32,11 +32,12 @@ where
     I: Introspector + ?Sized,
     S: TreeRevocationSink + ?Sized,
 {
-    let answer = match introspector.introspect(&session.identity().key) {
+    let generation = session.token_generation();
+    let answer = match introspector.introspect_generation(&session.identity().key, generation) {
         Ok(reply) => judge(&reply, &session.identity().expect, now),
         Err(_) => Answer::Failed(CheckFailure::NoAnswer),
     };
-    let trees_ended = match session.record(answer, now) {
+    let trees_ended = match session.record_for_generation(generation, answer, now) {
         Effect::None => 0,
         Effect::EndTrees(trees) => trees.len(),
     };

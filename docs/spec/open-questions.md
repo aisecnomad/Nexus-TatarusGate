@@ -4,15 +4,15 @@ The specification depends on material it names and does not contain, and it leav
 
 ## Resolved
 
-**C-2. Licence.** The source says "Core (MIT)" in the capability table and "TatarusGate's own code is Apache-2.0" in the licence section. The repository `LICENSE` is MIT, and the licence section of the published specification now says MIT. Model weights stay as the source describes them: the default bundle may contain Apache-2.0 and MIT models, and Llama or Gemma weights are opt-in.
+**C-2. Licence.** The source says "Core (MIT)" in the capability table and "TatarusGate's own code is Apache-2.0" in the licence section. The repository `LICENSE` is MIT, and the licence section of the published specification now says MIT (recorded in [ADR 0016](../adr/0016-licence.md), pending maintainer confirmation). Model weights stay as the source describes them: the default bundle may contain Apache-2.0 and MIT models, and Llama or Gemma weights are opt-in.
 
 ## Open, because the source does not contain the answer
 
 **C-1. Missing tabs.** The source refers to a Control matrix, a Configuration reference, a Fork decision record, and an Open questions section. None of those tabs are in the source. The opening guarantee is conditional on the Control matrix acceptance tests passing, and several later sections point at the same tabs. Until the owner supplies them, those conditions cannot be checked from this repository. This file does not invent the tests, the configuration keys, or the fork record.
 
-**C-3. JSON-RPC `-32080`.** The source uses `-32080` for a policy or inspection refusal. That value sits inside the range `-32020` to `-32099`, which MCP 2026-07-28 reserves. The code to use instead is not chosen. A provisional `-32603` on one branch is not a decision.
+**C-3. JSON-RPC `-32080`.** The source uses `-32080` for a policy or inspection refusal. That value sits inside the range `-32020` to `-32099`, which MCP 2026-07-28 reserves. The published Rust implementation currently emits `-32080` from one constant in `tatarus-core` per [ADR 0013](../adr/0013-mcp-mediation.md) and [Deviation D14](../kernel/deviations.md), while replacement of `-32080` in the specification itself remains an open owner choice.
 
-**C-4. Tool-pin allowlist.** The source refuses a tool descriptor whose top-level field is outside its list. MCP descriptors carry `icons` and `execution`. Whether those fields are pinned, dropped, or refused is not chosen. Refusing them makes a conformant tool unregisterable. Dropping them means the pin does not cover them.
+**C-4. Tool-pin allowlist.** The source refuses a tool descriptor whose top-level field is outside its list. MCP descriptors carry `icons` and `execution`. While the source specification text has not been amended, subsequent implementation decision [ADR 0019](../adr/0019-unsupported-tool-members.md) adopts fail-closed refusal of unsupported descriptor members in `tatarus-registry`, `reference/`, and `controller/internal/jcs` (`HashToolDefinition`) until explicitly pinned.
 
 **C-5. Who approves a taint hold.** The taint rules do not name the approver. Leaving the approval with the subject is a risk when the subject is the person being deceived. Whether an exfiltration hold requires a group approver, and who that group is, is not chosen.
 
@@ -38,16 +38,16 @@ The specification depends on material it names and does not contain, and it leav
 
 **C-16. Schedule.** The source says the schedule is not yet estimated and is set at the Phase 0 exit. No estimate is added here.
 
-**C-17. Where the Engine runs.** The source says the Engine is a separate process on a local socket with a peer-credential check. Whether a linked library is acceptable for Standalone is not chosen. A later session vote on the shape of the enforcement point was still open when this list was written.
+**C-17. Where the Engine runs.** The source says the Engine is a separate process on a local socket with a peer-credential check. Subsequent session vote `V7` (`Library`) and [ADR 0018](../adr/0018-the-decision-path-is-a-library.md) ([Deviations D1–D2](../kernel/deviations.md)) settled that the decision path is built as a shared Rust library (`tatarus-pep`/`tatarus-engine`), while whether production deployments isolate the Engine behind a local socket or link it in process for Standalone remains a deployment/specification choice.
 
 ## Owner decisions that are not specification defects
 
 These are not gaps in a sentence. They are choices only the maintainer can make.
 
-- Whether this publication of the specification should remain public. It is published because the work that produced this pull request was asked to publish it. Reverting the publication is the maintainer's decision.
+- Whether this publication of the specification should remain public. Reverting or restricting publication is the maintainer's decision.
 - Whether the maintainer controls `tatarusgate.dev`. Examples in this repository do not use that domain. The Kubernetes API group is undecided.
-- Who merged pull request #4, and whether the rule is a merge commit or a squash. The ledger says both.
-- Whether MIT code may sit inside an Apache-2.0 fork of agentgateway.
+- Whether the repository merge convention is merge commits or squashes.
+- Whether MIT code may sit inside an Apache-2.0 fork of agentgateway (see [ADR 0026](../adr/0026-phase2-fork-retention.md)).
 - How the Go controller is integrated: a thin fork of the upstream controller, or an import of a pinned release.
 - Who the compliance owner is, and who the accountable AI owner is.
 - Team size and calendar. The specification defers the estimate to the Phase 0 exit.

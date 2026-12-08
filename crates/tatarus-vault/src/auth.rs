@@ -201,6 +201,13 @@ where
     sha256_fn(&transcript)
 }
 
+/// Validates a `CallHandleProof::handle_id` or `DelegationTokenProof::token_id`
+/// against length (`1..=MAX_REF_LEN`) and visible ASCII characters (`CCA-015`).
+#[must_use]
+pub fn is_valid_proof_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_REF_LEN && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// Who is requesting the credential release (`PRIN-133`, `ARCH-072`, `ARCH-178`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallerRole {
@@ -313,5 +320,54 @@ impl ReleaseProof {
             Self::DelegationToken(t) => t.approval_digest,
             Self::CallHandle(h) => h.approval_digest,
         }
+    }
+}
+
+/// Cryptographic verifier boundary producing a sealed [`VerifiedReleaseProof`]
+/// (`F101-3`, `TG-AUD-019`).
+///
+/// Production adapters implement this trait using signature-verified delegation
+/// tokens (`tatarus-token::verify`) and server-side authenticated dispatch-record
+/// call handles so raw callers cannot fabricate mutable [`ReleaseProof`] structs.
+pub trait ReleaseProofVerifier {
+    /// Verifies `raw_proof` at `now` and returns the authenticated [`ReleaseProof`]
+    /// if valid, or `None` if signature, key binding, revocation, or handle lookup fails.
+    fn verify_proof(&self, raw_proof: &str, now: UnixMillis) -> Option<ReleaseProof>;
+}
+
+/// Cryptographically authenticated [`ReleaseProof`] sealed against external
+/// struct fabrication (`F101-3`, `TG-AUD-019`).
+///
+/// Outside `tatarus-vault`, a `VerifiedReleaseProof` can ONLY be produced by
+/// [`VerifiedReleaseProof::verify`] through a [`ReleaseProofVerifier`]:
+///
+/// ```compile_fail,E0451
+/// fn forge(inner: tatarus_vault::ReleaseProof) -> tatarus_vault::VerifiedReleaseProof {
+///     tatarus_vault::VerifiedReleaseProof { inner }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedReleaseProof {
+    inner: ReleaseProof,
+}
+
+impl VerifiedReleaseProof {
+    /// Verifies `raw_proof` through `verifier` at `now`, returning a sealed
+    /// [`VerifiedReleaseProof`] on success.
+    #[must_use]
+    pub fn verify(
+        verifier: &dyn ReleaseProofVerifier,
+        raw_proof: &str,
+        now: UnixMillis,
+    ) -> Option<Self> {
+        verifier
+            .verify_proof(raw_proof, now)
+            .map(|inner| Self { inner })
+    }
+
+    /// Read-only view of the authenticated [`ReleaseProof`].
+    #[must_use]
+    pub const fn as_proof(&self) -> &ReleaseProof {
+        &self.inner
     }
 }

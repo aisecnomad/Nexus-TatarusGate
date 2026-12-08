@@ -1,0 +1,74 @@
+{
+  "schema": "tatarusgate/approval-digest-vectors/v1",
+  "description": "Cross-language known-answer vectors pinning normative H = SHA-256(JCS(tatarusgate/approval-subject/v1)) across Rust, TypeScript, and Go (CCA-036).",
+  "vectors": [
+    {
+      "id": "digest_with_user_sub",
+      "subject": {
+        "schema": "tatarusgate/approval-subject/v1",
+        "backend": "ledger",
+        "tool": "transfer_funds",
+        "tool_pin": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "arguments": {
+          "amount_minor": 250000,
+          "currency": "USD",
+          "destination": "acct_991",
+          "idempotencyKey": "idem-001"
+        },
+        "idempotency_key": "idem-001",
+        "target": "https://mcp.eval.example/ledger",
+        "sub": "usr_1111111111111111",
+        "actor_chain": [
+          "spiffe://eval.example/ns/finance/sa/reconciler",
+          "spiffe://eval.example/ns/finance/sa/linked-worker"
+        ],
+        "txn": "del-abababab-abab-4bab-8bab-abababababab",
+        "policy_version": "floor:v1+finance:v4",
+        "holding_rules": [
+          "finance::audit_dual",
+          "finance::wire_over_100k"
+        ],
+        "ticket_nonce": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+        "expires_at_ms": 1800000900000,
+        "preview": {
+          "mode": "digest",
+          "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "enforced_at_commit": true
+        }
+      },
+      "canonical_json": "{\"actor_chain\":[\"spiffe://eval.example/ns/finance/sa/reconciler\",\"spiffe://eval.example/ns/finance/sa/linked-worker\"],\"arguments\":{\"amount_minor\":250000,\"currency\":\"USD\",\"destination\":\"acct_991\",\"idempotencyKey\":\"idem-001\"},\"backend\":\"ledger\",\"expires_at_ms\":1800000900000,\"holding_rules\":[\"finance::audit_dual\",\"finance::wire_over_100k\"],\"idempotency_key\":\"idem-001\",\"policy_version\":\"floor:v1+finance:v4\",\"preview\":{\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"enforced_at_commit\":true,\"mode\":\"digest\"},\"schema\":\"tatarusgate/approval-subject/v1\",\"sub\":\"usr_1111111111111111\",\"target\":\"https://mcp.eval.example/ledger\",\"ticket_nonce\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"tool\":\"transfer_funds\",\"tool_pin\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"txn\":\"del-abababab-abab-4bab-8bab-abababababab\"}",
+      "expected_h": "sha256:37287eb5d0fb42e9cae53e2aaf0bc620ce4632db7263b45e0cbff29ab42d61e4"
+    },
+    {
+      "id": "not_supported_with_service_sub",
+      "subject": {
+        "schema": "tatarusgate/approval-subject/v1",
+        "backend": "ledger",
+        "tool": "transfer_funds",
+        "tool_pin": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "arguments": {
+          "amount_minor": 50000,
+          "memo": "Q4 close"
+        },
+        "idempotency_key": null,
+        "target": "https://mcp.eval.example/ledger",
+        "sub": "spiffe://eval.example/ns/finance/sa/nightly-batch",
+        "actor_chain": [
+          "spiffe://eval.example/ns/finance/sa/reconciler"
+        ],
+        "txn": "del-cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd",
+        "policy_version": "floor:v2+finance:v7",
+        "holding_rules": [
+          "finance::batch_wire"
+        ],
+        "ticket_nonce": "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+        "expires_at_ms": 1800001800000,
+        "preview": {
+          "mode": "not_supported"
+        }
+      },
+      "canonical_json": "{\"actor_chain\":[\"spiffe://eval.example/ns/finance/sa/reconciler\"],\"arguments\":{\"amount_minor\":50000,\"memo\":\"Q4 close\"},\"backend\":\"ledger\",\"expires_at_ms\":1800001800000,\"holding_rules\":[\"finance::batch_wire\"],\"idempotency_key\":null,\"policy_version\":\"floor:v2+finance:v7\",\"preview\":{\"mode\":\"not_supported\"},\"schema\":\"tatarusgate/approval-subject/v1\",\"sub\":\"spiffe://eval.example/ns/finance/sa/nightly-batch\",\"target\":\"https://mcp.eval.example/ledger\",\"ticket_nonce\":\"9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f\",\"tool\":\"transfer_funds\",\"tool_pin\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"txn\":\"del-cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd\"}",
+      "expected_h": "sha256:0971392da5c8993de531442b59930ef154780d2c453a3dddfbac15b101896c43"
+    }
+  ]
+}

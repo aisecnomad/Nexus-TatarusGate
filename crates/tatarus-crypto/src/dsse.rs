@@ -83,6 +83,20 @@ pub struct Envelope {
     pub signatures: Vec<EnvelopeSignature>,
 }
 
+impl std::fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Envelope")
+            .field("payload_type", &self.payload_type)
+            .field("payload_len", &self.payload.len())
+            .field(
+                "payload_digest",
+                &crate::sha256(&self.payload).to_prefixed(),
+            )
+            .field("signatures", &self.signatures)
+            .finish()
+    }
+}
+
 /// One signature in an [`Envelope`].
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct EnvelopeSignature {
@@ -93,16 +107,6 @@ pub struct EnvelopeSignature {
     /// The signature over [`pae`] of the envelope's type and payload.
     #[serde(with = "base64_standard")]
     pub sig: Vec<u8>,
-}
-
-impl fmt::Debug for Envelope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Envelope")
-            .field("payload_type", &self.payload_type)
-            .field("payload_len", &self.payload.len())
-            .field("signatures", &self.signatures)
-            .finish()
-    }
 }
 
 impl fmt::Debug for EnvelopeSignature {
@@ -371,6 +375,10 @@ impl fmt::Debug for VerifiedEnvelope {
         f.debug_struct("VerifiedEnvelope")
             .field("payload_type", &self.payload_type)
             .field("payload_len", &self.payload.len())
+            .field(
+                "payload_digest",
+                &crate::sha256(&self.payload).to_prefixed(),
+            )
             .field("signers", &self.signers)
             .field("invalid_signatures", &self.invalid_signatures)
             .field("unknown_keys", &self.unknown_keys)
@@ -1047,5 +1055,20 @@ mod tests {
             let verified = verify(&parsed, &resolver(&[&key]), 300).unwrap();
             prop_assert_eq!(verified.payload(), payload.as_slice());
         }
+    }
+
+    #[test]
+    fn debug_formatting_redacts_payload_and_signature_bytes() {
+        let key = ed25519();
+        let secret_payload = b"sensitive-dispatch-intent-body-marker";
+        let envelope = sign(TYPE, secret_payload, &[&key]).unwrap();
+        let verified = verify(&envelope, &resolver(&[&key]), 1024).unwrap();
+        let shown = format!("{envelope:?} {envelope:#?} {verified:?} {verified:#?}");
+        assert!(shown.contains("payload_digest"));
+        assert!(shown.contains("payload_len"));
+        assert!(shown.contains("sig_len"));
+        assert!(!shown.contains("sensitive-dispatch-intent-body-marker"));
+        assert!(!shown.contains(&format!("{:?}", &secret_payload[..8])));
+        assert!(!shown.contains(&format!("{:?}", &envelope.signatures[0].sig[..8])));
     }
 }

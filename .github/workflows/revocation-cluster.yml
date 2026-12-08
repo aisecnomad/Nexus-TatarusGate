@@ -51,9 +51,15 @@ jobs:
       - name: Download the pinned kind executable
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
             --output "$RUNNER_TEMP/kind-linux-amd64" \
             https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          # Checked here, before the file is made executable, against the one
+          # digest the rehearsal script pins. The script checks it again
+          # before it runs the file.
+          kind_digest=$(sed -n 's/^kind_digest=\([0-9a-f]\{64\}\)$/\1/p' examples/revocation-cluster/run.sh)
+          [[ "$kind_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "run.sh pins no kind digest" >&2; exit 1; }
+          printf '%s  %s\n' "$kind_digest" "$RUNNER_TEMP/kind-linux-amd64" | sha256sum --check --strict
           chmod u+x "$RUNNER_TEMP/kind-linux-amd64"
       - name: Verify deny after the durable commit on both workers
         run: |

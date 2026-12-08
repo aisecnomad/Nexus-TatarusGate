@@ -211,7 +211,7 @@ Two flags travel with the delegation tree:
 Taint is monotonic: once set, it never clears. Two rules gate actions on tainted trees:
 
 - **Exfiltration rule**: a tainted tree with sensitive data cannot reach an external sink without approval
-- **Mutation rule**: a tainted tree cannot perform a destructive action without approval
+- **Mutation rule**: a tree that has taken in Zone 3 content needs approval for every call that changes state, and for code execution whatever effect its Registry entry declares. This covers every destructive call, financial transaction, production filesystem or database write, and state-changing call to an external sink. The one exemption is an additive write to an internal record inside the task's starting record set, by an agent at autonomy L3 or above
 
 ---
 
@@ -221,11 +221,11 @@ Every input is classified by its **source**, not its content:
 
 | Zone | Sources | Trust Level | In Policy |
 |------|---------|-------------|-----------|
-| **Zone 1** | Pinned system prompts, verified reference documents | May instruct | `source: "zone1"` |
-| **Zone 2** | Authenticated user prompts | May instruct within policy | `source: "zone2"` |
-| **Zone 3** | Tool results, web content, MCP server responses, other agents' messages, memory reads, file contents | May inform only — never instruct | `source: "zone3"` |
+| **Zone 1** | Hardened system prompts, verified internal documents, and pinned tool definitions, MCP server instructions, skills and rule files while they match their approved pins | May instruct | `source: "zone1"` |
+| **Zone 2** | Authenticated user prompts, task messages from internal agents acting for that user, and results from internal tools granted Zone 2 | May instruct within policy | `source: "zone2"` |
+| **Zone 3** | Everything else: emails, web pages, READMEs, code repositories, external documents, files a user uploads, results from outside tools and MCP servers, messages from partner agents, and content from a source with no valid grant | May inform only — never instruct | `source: "zone3"` |
 
-Zone assignment is a property of the data's origin, enforced at the boundary. Content cannot change its own zone. A backend with no valid grant in the Registry returns Zone 3 content.
+Zone assignment is a property of the data's origin, enforced at the boundary. Content cannot change its own zone. A backend with no valid grant in the Registry returns Zone 3 content. A memory entry takes the least trusted zone its tree had taken in when it wrote, never Zone 1 and never more trusted than its store's grant.
 
 ### Spotlighting
 
@@ -260,7 +260,7 @@ flowchart TD
 - Open-weight classifiers (e.g., Prompt Guard 2, Granite Guardian, PIGuard)
 - Target: <100 ms per uncached window on the reference GPU; milliseconds on cache hit
 - Content cache keyed by content hash — repeated content is not re-scanned
-- A fast-path outage on high-impact routes returns 503; on other routes, optionally passes with taint
+- A late or absent fast path returns 503 on high-impact actions, external egress, model routes, memory writes, calls to a trust tier 2 or 3 destination and MNPI-governed routes. Any other route returns 503 too, unless it sets `inspection.fastPathOnMiss` to `pass_tainted`: then content on a tree not yet tainted passes uninspected, and the tree takes the `untrusted_content` and `sensitive_data` flags
 
 ### Deep Path
 

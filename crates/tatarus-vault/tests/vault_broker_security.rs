@@ -28,6 +28,17 @@ fn secret_ref(kind: ExternalVaultKind, tenant: &str, path: &str) -> VaultSecretR
     VaultSecretRef::new(kind, tenant, path).unwrap()
 }
 
+/// Test-only transcript commitment (distinct inputs map to distinct 32-byte digests).
+fn deterministic_digest(transcript: &[u8]) -> Sha256Digest {
+    let mut acc = [0_u8; 32];
+    for chunk in transcript.chunks(32) {
+        for (slot, &b) in acc.iter_mut().zip(chunk) {
+            *slot = slot.wrapping_mul(31).wrapping_add(b);
+        }
+    }
+    Sha256Digest::from_bytes(acc)
+}
+
 fn valid_token(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
     ReleaseProof::DelegationToken(DelegationTokenProof {
         token_id: "jti_01".to_owned(),
@@ -86,6 +97,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
             secret_ref: Some(&sref),
             proof: Some(&tok),
             required_approval_digest: None,
+            action_digest: None,
         },
         &mut vault,
         T0,
@@ -120,6 +132,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&handle),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -140,6 +153,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: None,
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -163,6 +177,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&expired_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -195,6 +210,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&revoked_handle),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -218,6 +234,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&cross_tenant),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -241,6 +258,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&wrong_aud),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -264,6 +282,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 secret_ref: Some(&sref),
                 proof: Some(&tok),
                 required_approval_digest: Some(req_digest),
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -318,6 +337,7 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
                 secret_ref: Some(&sref),
                 proof: Some(&tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -341,6 +361,7 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
             secret_ref: Some(&sref),
             proof: Some(&tok),
             required_approval_digest: None,
+            action_digest: None,
         },
         &mut vault,
         T0,
@@ -414,6 +435,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
                 secret_ref: Some(&sref_refresh),
                 proof: Some(&tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -437,6 +459,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
                 secret_ref: Some(&sref_long),
                 proof: Some(&tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -498,6 +521,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: None,
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -518,6 +542,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&tool_ref),
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -537,6 +562,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&model_ref),
                 proof: Some(&model_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -559,6 +585,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&tool_ref),
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_secs(1)),
@@ -581,6 +608,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&tool_ref),
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_secs(2)),
@@ -602,6 +630,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&model_ref),
                 proof: Some(&model_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(MODEL_ROUTE_OUTAGE_LEASE),
@@ -623,6 +652,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&model_ref),
                 proof: Some(&model_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_millis(60_001)),
@@ -716,6 +746,7 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
         secret_ref: Some(&sref),
         proof: Some(&proof),
         required_approval_digest: None,
+        action_digest: None,
     };
     let expires_at = T0.plus(Duration::from_secs(10));
     let mut vault = InMemoryExternalVault::new();
@@ -803,6 +834,7 @@ fn raw_vault_reply_and_stored_secret_redact_debug_and_zeroize_headers() {
             secret_ref: Some(&sref),
             proof: Some(&tok),
             required_approval_digest: None,
+            action_digest: None,
         },
         &mut vault,
         T0,
@@ -886,7 +918,9 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         },
     );
 
-    let mut broker = VaultBroker::default().with_strict_backend_binding(true);
+    let mut broker = VaultBroker::default()
+        .with_strict_backend_binding(true)
+        .with_approval_hasher(deterministic_digest);
     broker.bind_secret_to_backend(&stripe_ref, stripe_backend.clone());
 
     let weather_tok = valid_token("tenant-a", "weather-api", T0.plus(Duration::from_secs(60)));
@@ -900,6 +934,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&weather_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -921,6 +956,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&unbound_ref),
                 proof: Some(&weather_tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -937,19 +973,11 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     //    approval parity, stateful single-use `CallHandle` replay tracking, and clamping tool
     //    credential `expires_at` to `proof.expires_at()`.
     let action_digest = Sha256Digest::from_bytes([0x5A; 32]);
-    let deterministic_digest_fn = |transcript: &[u8]| -> Sha256Digest {
-        // Test-only transcript commitment (distinct inputs map to distinct 32-byte digests).
-        let mut acc = [0_u8; 32];
-        for (i, &b) in transcript.iter().enumerate() {
-            acc[i % 32] = acc[i % 32].wrapping_mul(31).wrapping_add(b);
-        }
-        Sha256Digest::from_bytes(acc)
-    };
     let expected_h = broker.bind_route_approval_action_with(
         stripe_backend.clone(),
         &stripe_ref,
         &action_digest,
-        deterministic_digest_fn,
+        deterministic_digest,
     );
     assert_eq!(
         expected_h,
@@ -958,7 +986,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             &stripe_backend,
             &stripe_ref,
             &action_digest,
-            deterministic_digest_fn,
+            deterministic_digest,
         )
     );
     // Changing backend or secret_path changes the domain-separated approval transcript!
@@ -969,11 +997,12 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             &weather_backend,
             &stripe_ref,
             &action_digest,
-            deterministic_digest_fn,
+            deterministic_digest,
         )
     );
 
-    // Caller omitting `required_approval_digest: None` cannot bypass server-side approval policy!
+    // Caller omitting `required_approval_digest: None` cannot bypass server-side approval policy,
+    // with or without action data (`CCA-005`).
     let unapproved_tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(30)));
     assert!(matches!(
         broker.release_for_egress(
@@ -985,6 +1014,29 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&unapproved_tok),
                 required_approval_digest: None,
+                action_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            ..
+        }
+    ));
+
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&unapproved_tok),
+                required_approval_digest: None,
+                action_digest: Some(action_digest),
             },
             &mut vault,
             T0,
@@ -1009,6 +1061,35 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         already_consumed: false,
         approval_digest: Some(expected_h),
     });
+    // A pinned digest admits only the action it was derived from (`CCA-005`): the same approved
+    // handle is refused with no action data and with a different action digest, and neither
+    // refusal consumes the handle or reaches the vault.
+    let other_action = Sha256Digest::from_bytes([0xA5; 32]);
+    for presented_action in [None, Some(other_action)] {
+        assert!(matches!(
+            broker.release_for_egress(
+                &CredentialReleaseRequest {
+                    caller_role: CallerRole::EgressGateway,
+                    route_kind: RouteKind::ToolBackend,
+                    target_backend: &stripe_backend,
+                    requires_brokered_credential: true,
+                    secret_ref: Some(&stripe_ref),
+                    proof: Some(&approved_handle),
+                    required_approval_digest: Some(expected_h),
+                    action_digest: presented_action,
+                },
+                &mut vault,
+                T0,
+            ),
+            ReleaseOutcome::Denied {
+                http_status: 403,
+                detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+                ..
+            }
+        ));
+    }
+    assert_eq!(vault.fetch_count, 0);
+
     let ReleaseOutcome::Released { credential, .. } = broker.release_for_egress(
         &CredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
@@ -1018,6 +1099,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             secret_ref: Some(&stripe_ref),
             proof: Some(&approved_handle),
             required_approval_digest: None,
+            action_digest: Some(action_digest),
         },
         &mut vault,
         T0,
@@ -1037,6 +1119,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&approved_handle),
                 required_approval_digest: None,
+                action_digest: Some(action_digest),
             },
             &mut vault,
             T0.plus(Duration::from_secs(1)),
@@ -1081,6 +1164,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut slow_vault,
             T0,
@@ -1123,6 +1207,7 @@ fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
                 secret_ref: Some(&sref),
                 proof: Some(&tok),
                 required_approval_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,

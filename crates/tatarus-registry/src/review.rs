@@ -93,8 +93,18 @@ impl ReviewStatus {
         matches!(self, Self::Quarantined)
     }
 
-    /// Whether calling a tool with `effect` now requires human approval due to
-    /// review expiry (`MED-024`).
+    /// Whether the entry's tools may still be invoked (not quarantined).
+    #[must_use]
+    pub const fn tools_allowed(self) -> bool {
+        !self.tools_hidden()
+    }
+
+    /// Whether calling an **allowed** tool with `effect` requires human approval
+    /// due to review expiry (`MED-024`).
+    ///
+    /// Callers MUST check [`Self::tools_hidden`] / [`Self::tools_allowed`] first:
+    /// a [`Self::Quarantined`] entry's tools are denied outright and hidden, not
+    /// eligible for approval.
     #[must_use]
     pub const fn tool_requires_approval(self, effect: Effect) -> bool {
         match self {

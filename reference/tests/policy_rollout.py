@@ -48,6 +48,7 @@ def canary_state(stable, baseline):
     (root / "audit.pub").write_bytes(lab.pub(signer))
     lab.write_secret(node / "arguments.key", os.urandom(32))
     evidence.initialize(node / "evidence.db")
+    evidence.sync_anchor(node / "evidence.db", signer, anchor_path=node / evidence.ANCHOR_FILENAME)
     install(root, baseline)
     return root
 

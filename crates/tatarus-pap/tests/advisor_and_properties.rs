@@ -174,16 +174,18 @@ fn advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_dea
         })
     ));
 
-    // 4. Cedar RequireApproval + Advisor `allow` (`POL-031`):
-    //    Advisor is called once (`POL-043`), its request contains `ADVISOR_REQUEST_SCHEMA` (`POL-029`),
-    //    and its `allow` does NOT lift Cedar's `platform::floor-hold-over-500`!
+    // 4. Cedar RequireApproval + Advisor `allow` (`POL-031`, `POL-047`, `AG-AUD-027`):
+    //    Advisor is called on Pass 1 (`POL-043`) AND re-consulted in Step 5 (`POL-047`)
+    //    with simulated approvals before opening a ticket, its request contains
+    //    `ADVISOR_REQUEST_SCHEMA` (`POL-029`), and its `allow` does NOT lift Cedar's
+    //    `platform::floor-hold-over-500`!
     let held_by_floor = make_refund_input("750.0000");
     let out_held = evaluate_with_advisor(
         &store,
         &held_by_floor,
         Some((&same_host, &allow_all_advisor)),
     );
-    assert_eq!(allow_all_advisor.call_count(), 1);
+    assert_eq!(allow_all_advisor.call_count(), 2);
     let sent_json: serde_json::Value =
         serde_json::from_slice(allow_all_advisor.last_request.borrow().as_ref().unwrap()).unwrap();
     assert_eq!(sent_json["schema"], ADVISOR_REQUEST_SCHEMA);
@@ -562,4 +564,80 @@ fn advisor_enforces_shared_step3_step5_budget_and_preapproved_collision_denial()
             ..
         })
     ));
+
+    // 4. AG-AUD-027: When Cedar returns RequireApproval and Pass-1 Advisor returns
+    // NoObjection, Step 5 (`POL-047`) MUST still re-consult the Advisor with the
+    // simulated post-approval input and deny at once if Pass-2 Advisor denies.
+    let floor_hold_cedar = r#"
+        @id("floor-hold-over-500")
+        @effect("require_approval")
+        @approvers("group:finance-leads")
+        @rota("finance-oncall")
+        @approver_count("1")
+        @code_mode("compare")
+        forbid (principal, action, resource)
+        when {
+            if context.input has amount_usd then
+                context.input.amount_usd.greaterThan(decimal("500.0000"))
+            else
+                true
+        }
+        unless { context.approved_rules.contains("platform::floor-hold-over-500") };
+    "#;
+    let (store_with_hold, _) =
+        tatarus_pap::prove_platform_bundle(&tatarus_pap::proofs::PlatformProofInput {
+            trust_domain: &keyring.trust_domain,
+            version: BundleVersion(2),
+            schema: &schema,
+            floor_cedar: floor_hold_cedar,
+            teams: &[(Namespace::parse("finance").unwrap(), team_cedar.to_owned())],
+            previous_floor: None,
+            floor_exceptions: &[],
+            distinct_signer_count: 2,
+            inventory: &inventory,
+            recorded_corpus: &[],
+        })
+        .unwrap();
+    let held_by_cedar = make_refund_input("750.0000");
+    let pass_calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let pass_calls_cb = std::sync::Arc::clone(&pass_calls);
+    let post_approval_denying_advisor = StubAdvisor::new(move |req| {
+        let n = pass_calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let body = if n == 0 {
+            json!({
+                "schema": ADVISOR_RESPONSE_SCHEMA,
+                "decision": "allow"
+            })
+        } else {
+            let parsed: serde_json::Value = serde_json::from_slice(req.canonical_bytes()).unwrap();
+            let approved = parsed["context"]["approved_rules"].as_array().unwrap();
+            assert!(
+                approved
+                    .iter()
+                    .any(|r| r == "platform::floor-hold-over-500"),
+                "Step 5 must simulate Cedar hold satisfaction on Pass-2 advisor call"
+            );
+            json!({
+                "schema": ADVISOR_RESPONSE_SCHEMA,
+                "decision": "deny",
+                "rule": "opa::post-approval-block"
+            })
+        };
+        Ok(AdvisorReply {
+            raw_body: serde_json::to_vec(&body).unwrap(),
+            elapsed_ms: 1,
+        })
+    });
+    assert!(matches!(
+        evaluate_with_advisor(
+            &store_with_hold,
+            &held_by_cedar,
+            Some((&cfg, &post_approval_denying_advisor))
+        ),
+        ComposedOutcome::Decision(ComposedDecision::Deny {
+            reason: tatarus_core::Reason::PolicyDenied,
+            deciding_rule: Some(ref r),
+        }) if r.as_str() == "opa::post-approval-block"
+    ));
+    assert_eq!(pass_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

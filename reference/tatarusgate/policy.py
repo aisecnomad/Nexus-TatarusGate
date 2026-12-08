@@ -20,8 +20,6 @@ class Policy:
 
     def check(self, claims):
         scopes = claims["scope"].split()
-        if CATALOG_SCOPE not in scopes:
-            raise Refusal(403, "insufficient_scope")
         request = {
             "principal": {"type": "Agent", "id": claims["act"]["sub"]},
             "action": {"type": "Action", "id": "read"},
@@ -38,6 +36,8 @@ class Policy:
             if errors:
                 raise Refusal(403, "policy_error")
             if not allowed:
+                if layer == "floor" and CATALOG_SCOPE not in scopes:
+                    raise Refusal(403, "insufficient_scope")
                 raise Refusal(403, layer + "_deny")
 
     def decision(self, claims):

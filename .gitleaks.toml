@@ -27,6 +27,23 @@ regexes = [
 '''^sk-live-0123456789abcdef$''',
 ]
 
+[[rules.allowlists]]
+description = "Synthetic token body in the secret-prefix scanner regression tests"
+condition = "AND"
+paths = ['''(^|/)crates/tatarus-inspection/src/fast_path\.rs$''']
+regexTarget = "secret"
+regexes = ['''^A1b2C3d4E5f6G7h8I9j0K1l2M3n4$''']
+
+[[rules.allowlists]]
+description = "Synthetic key material and a hexadecimal run in the SPIRE rehearsal log-redaction tests"
+condition = "AND"
+paths = ['''(^|/)tools/ci/tests/test_spire_rehearsal_log\.py$''']
+regexTarget = "secret"
+regexes = [
+'''^MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgVcB/UNPxalR9zDYAjQIfjojUDiQuGnSJrFEEzZPT$''',
+'''^abcdef0123456789abcdef01$''',
+]
+
 [[rules]]
 id = "jwt"
 
@@ -36,3 +53,47 @@ condition = "AND"
 paths = ['''(^|/)crates/tatarus-crypto/src/jws\.rs$''']
 regexTarget = "secret"
 regexes = ['''^eyJhbGciOiJFUzI1NiJ9\.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ\.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q$''']
+
+[[rules.allowlists]]
+description = "Synthetic three-part JWT (header alg HS256, payload sub 1234567890, signature text) in the secret-prefix scanner regression tests"
+condition = "AND"
+paths = ['''(^|/)crates/tatarus-inspection/src/fast_path\.rs$''']
+regexTarget = "secret"
+regexes = ['''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.c2lnbmF0dXJlLXNpZ25hdHVyZQ$''']
+
+[[rules.allowlists]]
+description = "Synthetic unsigned token in the SPIRE rehearsal log-redaction tests"
+condition = "AND"
+paths = ['''(^|/)tools/ci/tests/test_spire_rehearsal_log\.py$''']
+regexTarget = "secret"
+regexes = ['''^eyJhbGciOiJFUzI1NiJ9\.eyJzdWIiOiJzcGlmZmU6Ly9leGFtcGxlIn0\.c2lnbmF0dXJlLWJ5dGVzLWhlcmU$''']
+
+[[rules.allowlists]]
+description = "Synthetic HS256 JWT in historical CCA-001 test fixture commit cebb7ae4dc"
+condition = "AND"
+commits = ["cebb7ae4dc9d4bbde6c94d383eb0a5e1920a32a1"]
+paths = ['''(^|/)crates/tatarus-inspection/tests/adversarial_security\.rs$''']
+regexTarget = "secret"
+regexes = ['''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.abcdefghijklmnop$''']
+
+[[rules]]
+id = "github-pat"
+
+[[rules.allowlists]]
+description = "Synthetic GitHub PAT prefix test string in historical CCA-001 fixture commit cebb7ae4dc"
+condition = "AND"
+commits = ["cebb7ae4dc9d4bbde6c94d383eb0a5e1920a32a1"]
+paths = ['''(^|/)crates/tatarus-inspection/tests/adversarial_security\.rs$''']
+regexTarget = "secret"
+regexes = ['''^ghp_1234567890abcdefghijklmnopqrstuvwx99$''']
+
+[[rules]]
+id = "slack-bot-token"
+
+[[rules.allowlists]]
+description = "Synthetic Slack bot token prefix test string in historical CCA-001 fixture commit cebb7ae4dc"
+condition = "AND"
+commits = ["cebb7ae4dc9d4bbde6c94d383eb0a5e1920a32a1"]
+paths = ['''(^|/)crates/tatarus-inspection/tests/adversarial_security\.rs$''']
+regexTarget = "secret"
+regexes = ['''^xoxb-123456789012-123456789012-abcdefgh$''']

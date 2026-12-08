@@ -1,6 +1,8 @@
 package jcs_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -557,9 +559,23 @@ func TestEmbeddedMarshalerStructsDoNotPanicOrBypassUTF8(t *testing.T) {
 }
 
 func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
-	longNum := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling) + "]"
-	if _, err := jcs.CanonicalizeJSON([]byte(longNum), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
-		t.Fatalf("expected ErrUnsafeInteger for oversized number spelling, got %v", err)
+	// The ceiling counts the whole token, whatever its shape: the prefix, then
+	// zeros up to MaxNumberSpelling characters, is accepted; one more is refused.
+	for _, shape := range []struct{ prefix, canonical string }{
+		{"1.", "[1]"},
+		{"-1.", "[-1]"},
+		{"-0.", "[0]"},
+		{"1e", "[1]"},
+	} {
+		zeros := jcs.MaxNumberSpelling - len(shape.prefix)
+		exact := "[" + shape.prefix + strings.Repeat("0", zeros) + "]"
+		if out, err := jcs.CanonicalizeJSON([]byte(exact), jcs.ParseOptions{MaxBytes: 1 << 20}); err != nil || string(out) != shape.canonical {
+			t.Fatalf("%d-char %q… literal: got out=%q err=%v, want %s", jcs.MaxNumberSpelling, shape.prefix, out, err, shape.canonical)
+		}
+		over := "[" + shape.prefix + strings.Repeat("0", zeros+1) + "]"
+		if _, err := jcs.CanonicalizeJSON([]byte(over), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
+			t.Fatalf("%d-char %q… literal: expected ErrUnsafeInteger, got %v", jcs.MaxNumberSpelling+1, shape.prefix, err)
+		}
 	}
 
 	if _, err := jcs.CanonicalizeJSON([]byte(`[1,2,3,4]`), jcs.ParseOptions{MaxNodes: 4}); !errors.Is(err, jcs.ErrTooManyNodes) {
@@ -568,34 +584,138 @@ func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
 }
 
 func TestSharedVectors(t *testing.T) {
-	vecPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json")
+	for _, vecPath := range []string{
+		filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json"),
+		filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json"),
+	} {
+		raw, err := os.ReadFile(vecPath)
+		if err != nil {
+			t.Fatalf("read shared vectors (%s): %v", vecPath, err)
+		}
+		var doc struct {
+			Vectors []struct {
+				Input     string `json:"input"`
+				Accepted  bool   `json:"accepted"`
+				Canonical string `json:"canonical"`
+			} `json:"vectors"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal shared vectors (%s): %v", vecPath, err)
+		}
+		if len(doc.Vectors) == 0 {
+			t.Fatalf("expected non-empty shared vectors list (%s)", vecPath)
+		}
+		for i, vec := range doc.Vectors {
+			out, err := jcs.CanonicalizeJSON([]byte(vec.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
+			if vec.Accepted {
+				if err != nil {
+					t.Errorf("%s vector[%d] %s: expected acceptance %q, got err=%v", vecPath, i, vec.Input, vec.Canonical, err)
+				} else if string(out) != vec.Canonical {
+					t.Errorf("%s vector[%d] %s: got %q, want %q", vecPath, i, vec.Input, string(out), vec.Canonical)
+				}
+			} else if err == nil {
+				t.Errorf("%s vector[%d] %s: expected refusal, got %q", vecPath, i, vec.Input, string(out))
+			}
+		}
+	}
+}
+
+// TestSharedCrateNumberVectorsAndLengthCeiling replays crates/tatarus-canon/tests/fixtures/numbers/vectors.json
+// and the exact 4,096/4,097-character raw number token boundary (CCA-053).
+func TestSharedCrateNumberVectorsAndLengthCeiling(t *testing.T) {
+	vecPath := filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json")
 	raw, err := os.ReadFile(vecPath)
 	if err != nil {
-		t.Fatalf("read shared vectors: %v", err)
+		t.Fatalf("read crate number vectors: %v", err)
 	}
 	var doc struct {
 		Vectors []struct {
 			Input     string `json:"input"`
 			Accepted  bool   `json:"accepted"`
 			Canonical string `json:"canonical"`
+			Note      string `json:"note"`
 		} `json:"vectors"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal shared vectors: %v", err)
+		t.Fatalf("unmarshal crate number vectors: %v", err)
 	}
-	if len(doc.Vectors) == 0 {
-		t.Fatal("expected non-empty shared vectors list")
+	if len(doc.Vectors) < 40 {
+		t.Fatalf("expected >= 40 crate number vectors, got %d", len(doc.Vectors))
 	}
 	for i, vec := range doc.Vectors {
 		out, err := jcs.CanonicalizeJSON([]byte(vec.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
 		if vec.Accepted {
 			if err != nil {
-				t.Errorf("vector[%d] %s: expected acceptance %q, got err=%v", i, vec.Input, vec.Canonical, err)
-			} else if string(out) != vec.Canonical {
-				t.Errorf("vector[%d] %s: got %q, want %q", i, vec.Input, string(out), vec.Canonical)
+				t.Errorf("crate number vector[%d] %s (%s): expected acceptance %q, got err=%v", i, vec.Input, vec.Note, vec.Canonical, err)
+				continue
+			}
+			if string(out) != vec.Canonical {
+				t.Errorf("crate number vector[%d] %s (%s): got %q, want %q", i, vec.Input, vec.Note, string(out), vec.Canonical)
+				continue
+			}
+			again, err := jcs.CanonicalizeJSON(out, jcs.ParseOptions{MaxBytes: 1 << 20})
+			if err != nil || string(again) != string(out) {
+				t.Errorf("crate number vector[%d] %s not a fixed point: again=%q err=%v", i, vec.Input, string(again), err)
 			}
 		} else if err == nil {
-			t.Errorf("vector[%d] %s: expected refusal, got %q", i, vec.Input, string(out))
+			t.Errorf("crate number vector[%d] %s (%s): expected refusal, got %q", i, vec.Input, vec.Note, string(out))
+		}
+	}
+
+	// Exact 4,096-character raw number token boundary: 4,096 accepted, 4,097 refused.
+	if jcs.MaxNumberSpelling != 4096 {
+		t.Fatalf("expected MaxNumberSpelling == 4096, got %d", jcs.MaxNumberSpelling)
+	}
+	at4096 := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling-2) + "]"
+	got, err := jcs.CanonicalizeJSON([]byte(at4096), jcs.ParseOptions{MaxBytes: 1 << 20})
+	if err != nil || string(got) != "[1]" {
+		t.Fatalf("4096-char number literal failed: got=%q err=%v", string(got), err)
+	}
+	at4096NegZero := "[-0." + strings.Repeat("0", jcs.MaxNumberSpelling-3) + "]"
+	gotNeg, err := jcs.CanonicalizeJSON([]byte(at4096NegZero), jcs.ParseOptions{MaxBytes: 1 << 20})
+	if err != nil || string(gotNeg) != "[0]" {
+		t.Fatalf("4096-char -0.0 literal failed: got=%q err=%v", string(gotNeg), err)
+	}
+	over4097 := "[1." + strings.Repeat("0", jcs.MaxNumberSpelling-1) + "]"
+	if out, err := jcs.CanonicalizeJSON([]byte(over4097), jcs.ParseOptions{MaxBytes: 1 << 20}); !errors.Is(err, jcs.ErrUnsafeInteger) {
+		t.Fatalf("4097-char number literal must return ErrUnsafeInteger, got out=%q err=%v", string(out), err)
+	}
+}
+
+// TestApprovalDigestV1GoldenVectors verifies cross-language parity of canonical
+// approval subject serialization and SHA-256 H against Rust and TypeScript (CCA-036).
+func TestApprovalDigestV1GoldenVectors(t *testing.T) {
+	vecPath := filepath.Join("..", "..", "..", "crates", "tatarus-approval", "tests", "fixtures", "approval_digest_v1.json")
+	raw, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatalf("read approval digest vectors: %v", err)
+	}
+	var doc struct {
+		Vectors []struct {
+			ID            string          `json:"id"`
+			Subject       json.RawMessage `json:"subject"`
+			CanonicalJSON string          `json:"canonical_json"`
+			ExpectedH     string          `json:"expected_h"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal approval digest vectors: %v", err)
+	}
+	if len(doc.Vectors) < 2 {
+		t.Fatalf("expected >= 2 approval digest vectors, got %d", len(doc.Vectors))
+	}
+	for _, vec := range doc.Vectors {
+		canonBytes, err := jcs.CanonicalizeJSON(vec.Subject, jcs.ParseOptions{MaxBytes: 1 << 20})
+		if err != nil {
+			t.Fatalf("vector %s: canonicalize failed: %v", vec.ID, err)
+		}
+		if string(canonBytes) != vec.CanonicalJSON {
+			t.Errorf("vector %s canonical mismatch:\n got: %s\nwant: %s", vec.ID, string(canonBytes), vec.CanonicalJSON)
+		}
+		sum := sha256.Sum256(canonBytes)
+		gotH := "sha256:" + hex.EncodeToString(sum[:])
+		if gotH != vec.ExpectedH {
+			t.Errorf("vector %s digest H mismatch:\n got: %s\nwant: %s", vec.ID, gotH, vec.ExpectedH)
 		}
 	}
 }

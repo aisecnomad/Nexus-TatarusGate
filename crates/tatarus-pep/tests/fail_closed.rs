@@ -1709,3 +1709,54 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn token_facts_actor_mismatch_is_refused_and_decide_watched_reports_orphans() {
+    let other_actor =
+        tatarus_core::SpiffeId::parse("spiffe://corp.example/ns/agents/sa/impostor").unwrap();
+    let call = ordinary_call();
+    let mismatch_script = Script {
+        token: Ok(TokenAnswer::Valid(facts().with_actor(other_actor))),
+        ..Script::allowing()
+    };
+    let seen = refused(&call, mismatch_script);
+    assert_eq!(
+        seen,
+        local(
+            Reason::InvalidToken,
+            Stage::VerifyTokens,
+            Budget::Untouched,
+            1
+        )
+    );
+
+    // Matching actor succeeds through `decide_watched`, and dropping the returned
+    // `Forward` delivers an `Orphan` carrying the Gate 3 reservation and operation.
+    let Some(Caller::Workload {
+        id: matching_actor, ..
+    }) = call.caller.as_ref()
+    else {
+        panic!("expected workload caller");
+    };
+    let matching_actor = matching_actor.clone();
+    let mut ports = Script {
+        token: Ok(TokenAnswer::Valid(facts().with_actor(matching_actor))),
+        ..Script::allowing()
+    };
+    let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink: tatarus_pep::OrphanSink = {
+        let reported = std::sync::Arc::clone(&reported);
+        std::sync::Arc::new(move |orphan| {
+            reported.lock().unwrap().push(orphan);
+            Ok(())
+        })
+    };
+    let verdict = tatarus_pep::decide_watched(&call, &mut ports, sink);
+    assert!(matches!(verdict, Verdict::Forward(_)));
+    drop(verdict);
+    let orphans = reported.lock().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0].budget(), Budget::Release(RESERVATION));
+    assert_eq!(orphans[0].operation(), Some(&operation()));
+    assert_eq!(orphans[0].outcome(), Some(Outcome::NotSent));
+}

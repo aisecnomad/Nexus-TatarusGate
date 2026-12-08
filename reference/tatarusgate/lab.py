@@ -111,6 +111,7 @@ def init(root, *, reviewers=None):
         signatures.append(sign(payload, reviewer))
     (node / "route.json").write_bytes(rfc8785.dumps({"payload": payload, "signatures": signatures}))
     evidence.initialize(node / "evidence.db")
+    evidence.sync_anchor(node / "evidence.db", signer, anchor_path=node / evidence.ANCHOR_FILENAME)
 
 
 def new_txn() -> str:

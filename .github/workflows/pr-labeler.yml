@@ -63,6 +63,10 @@ jobs:
 
           # Labeler reads branch predicates from the event and changed files by
           # PR number. Give each invocation only those GitHub-issued fields.
+          # The script is run directly, not as an action, so the defaults in
+          # the action's action.yml are not applied: every input it needs is
+          # set here. INPUT_DOT=true makes its globs match paths that begin
+          # with a dot, which the rules for `.github/**` need.
           status=0
           while IFS= read -r metadata; do
             printf '%s\n' "$metadata" > "$RUNNER_TEMP/label-event.json"

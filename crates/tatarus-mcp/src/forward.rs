@@ -425,21 +425,25 @@ mod tests {
             .expect("verified");
         let gw = Implementation::new("tatarus-gate", "0.1.0").expect("gw");
 
-        // Internal upstream retains validated baggage.
+        // Internal upstream retains validated baggage and tracestate.
         let internal = Upstream::new(Revision::V2026_07_28, None, &gw);
         assert!(!internal.is_external_destination());
         let fwd_in = forward_tools_call(&verified, &internal).expect("forward internal");
         let parsed_in = parse(fwd_in.body(), &Limits::DEFAULT).expect("json");
+        let in_meta = parsed_in
+            .get("params")
+            .and_then(|p| p.get("_meta"))
+            .expect("_meta");
         assert_eq!(
-            parsed_in
-                .get("params")
-                .and_then(|p| p.get("_meta"))
-                .and_then(|m| m.get("baggage"))
-                .and_then(Value::as_str),
+            in_meta.get("baggage").and_then(Value::as_str),
             Some("tenant=finance,clearance=high")
         );
+        assert_eq!(
+            in_meta.get("tracestate").and_then(Value::as_str),
+            Some("vendor=ok")
+        );
 
-        // External / third-party SaaS upstream strips W3C baggage while keeping traceparent/tracestate.
+        // External / third-party SaaS upstream strips both W3C baggage and tracestate while keeping traceparent (`OBS-126`, `NTG-SWARM-030`).
         let external = Upstream::new(Revision::V2026_07_28, None, &gw).with_external_destination();
         assert!(external.is_external_destination());
         let fwd_ext = forward_tools_call(&verified, &external).expect("forward external");
@@ -449,13 +453,10 @@ mod tests {
             .and_then(|p| p.get("_meta"))
             .expect("_meta");
         assert!(ext_meta.get("baggage").is_none());
+        assert!(ext_meta.get("tracestate").is_none());
         assert_eq!(
             ext_meta.get("traceparent").and_then(Value::as_str),
             Some("00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01")
-        );
-        assert_eq!(
-            ext_meta.get("tracestate").and_then(Value::as_str),
-            Some("vendor=ok")
         );
     }
 }

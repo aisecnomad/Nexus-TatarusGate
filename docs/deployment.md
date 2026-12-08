@@ -1,5 +1,7 @@
 # Deployment, Operations & Availability
 
+> **Status — Pre-Release Target Architecture:** TatarusGate is in active pre-Release 1a development. No packaged release, Helm chart, or production deployment runbook bundle has been published yet (see [Kernel Status](kernel/status.md) and [SECURITY.md](../SECURITY.md)). The topologies, availability budgets, and drills below specify the target operational contract.
+>
 > This document is for the engineer who deploys, operates, and gets paged for TatarusGate. It covers topologies, state stores, availability targets, failure behaviour, performance, cost, operations procedures, runbooks, drills, disaster recovery, and overload protection.
 >
 > For system design details, see [Architecture](architecture.md). For release phasing, see [Roadmap](roadmap.md).
@@ -80,7 +82,7 @@ Availability is **derived from dependencies**, not asserted. A call succeeds onl
 | Token Service (incl. record reads) | 99.99% | Yes | Yes | Yes |
 | PostgreSQL write path | 99.99% | Yes | Yes | Yes |
 | Fast-path service | 99.98% | Yes | Yes | Yes |
-| Vault / vault adapter | 99.99% | Within a lease | Yes | Yes |
+| Vault / vault adapter | 99.99% | Within a 60 s lease (excluded from product) | Yes | Yes |
 | Relationship store | 99.99% | No | Yes | Yes |
 | Revocation freshness | 99.99% | No | No | Yes |
 | Receipt WAL | 99.99% | No | No | Yes |
@@ -88,14 +90,16 @@ Availability is **derived from dependencies**, not asserted. A call succeeds onl
 
 ### Derived Availability
 
-| Route Class | Derived | Target | Allowed Downtime (30 days) |
-|------------|---------|--------|---------------------------|
-| Model / read-only | 99.95% | **99.95%** | 22 minutes |
-| Governed tool calls | 99.93% | **99.9%** | 43 minutes |
-| High-impact calls | 99.86% | **99.85%** | 65 minutes |
+| Route Class | Product Formula (Independent) | Derived | Target SLA | Allowed Downtime per 30 Days (from Target SLA, 43,200 min) |
+|------------|-------------------------------|---------|------------|------------------------------------------------------------|
+| Model / read-only | `0.9999^3 * 0.9998` (Vault rides 60 s lease) | 99.95% (`99.9500%`) | **99.95%** | ~22 minutes (exact: 21.6 min) |
+| Governed tool calls | `0.9999^5 * 0.9998` | 99.93% (`99.9300%`) | **99.9%** | ~43 minutes (exact: 43.2 min; Derived = 30.2 min) |
+| High-impact calls | `0.9999^7 * 0.9998 * 0.9995` | 99.86% (`99.8600%`) | **99.85%** | ~65 minutes (exact: 64.8 min; Derived = 60.5 min) |
 
 **Notes:**
-- **Key manager and SPIRE are absent** from the model — each tolerates an outage far longer than its own recovery time.
+- **Model / read-only excludes Vault lease outages** because model routes ride through one 60 s cached lease (`Vault / vault adapter`), yielding `0.9999^3 * 0.9998 = 99.9500%` (including Vault synchronously would give `99.9400%`).
+- **Allowed Downtime is computed from the rounded Target SLA**, not the raw Derived product, leaving operational headroom above the independent-failure product.
+- **External exclusions:** Upstream model providers, third-party SaaS backends, enterprise IdPs, key manager, and SPIRE are absent from the product — key manager and SPIRE tolerate outages longer than their recovery times, while external providers have their own SLAs.
 - **Deep path is counted at its worst.** Hold mode and the approval fallback absorb slowness and short outages, so the real high-impact figure is better than the product.
 - **99.99% is not promised per call.** A chain of fail-closed services cannot reach four nines; the document does not pretend otherwise.
 - Each budget is an operating objective with an **owner**, a **burn-rate alert**, and a **fault-injection test**.
@@ -216,6 +220,7 @@ Where **lambda** is the call rate:
 |-----------|--------|
 | **Graceful drain** | On shutdown, a node stops taking new streams, tells clients to reconnect, drains for up to 10 minutes, then resets remaining with a retryable error. |
 | **Upgrade order** | Resource definitions → controller → trust services + Engines → enforcement points at **5% → 25% → 100%**, with a 30-minute bake at each step and automatic halt when an availability budget is burning. The controller serves enforcement points one version behind. A rollback test runs on each release. |
+| **Envoy configuration audit** | On an existing Envoy estate, audit each Envoy's running configuration (`tatarus_envoy::audit_envoy_config`) after every change to it, and before its first governed request. It is the only check on the `ext_proc` header and trailer processing modes: Envoy reports only the body modes on a stream, so the per-stream audit takes the other two on the adapter's word. |
 | **Staged enforcement** | A new tunable control ships off → audit mode for 2 weeks → enforces. Tunable: inspection verdicts, taint rules, team policy, AgentBOM verification. **Foundations have no audit mode:** authentication, token checks, default deny, pins, revocation, receipts, and the Receipt WAL enforce from the first request. |
 | **Break-glass** | Two platform administrators. Expires within 60 minutes. Pages security. Can set aside team policy and inspection verdicts on named routes. **Cannot:** lift a revocation, skip authentication or token check, switch off receipts or the Receipt WAL, approve on anyone's behalf, release a credential outside its pinned origin, or change the platform floor. Alert at 50 minutes. |
 

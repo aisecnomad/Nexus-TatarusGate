@@ -12,6 +12,7 @@ categories.workspace = true
 
 [dependencies]
 cedar-policy.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tatarus-canon.workspace = true

@@ -26,6 +26,18 @@ use crate::config::{Cause, IssuerName};
 #[error("a dependency of the receiver is unavailable")]
 pub struct Unavailable;
 
+/// Result of looking up an enrolled SCIM user resource in the Token Service
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScimLookup {
+    /// The SCIM resource is enrolled and resolves to this identity-provider
+    /// subject.
+    Enrolled(IdpSubject),
+    /// The directory answered and has no enrollment for this
+    /// `(tenant, transmitter, resource)` tuple.
+    NotEnrolled,
+}
+
 /// Maps a person, as an identity provider names them, to their opaque
 /// handle in a tenant.
 ///
@@ -45,16 +57,19 @@ pub trait SubjectResolver: Send + Sync {
     /// Look up the canonical OIDC identity for an enrolled SCIM User. Key the lookup
     /// by tenant, pinned transmitter and exact relative path. Never fetch that path.
     ///
+    /// Implementations must handle SCIM lookup explicitly (returning
+    /// [`ScimLookup::NotEnrolled`] when absent) rather than defaulting to
+    /// unavailable.
+    ///
     /// # Errors
-    /// Return [`Unavailable`] for missing enrollment or an unavailable store so delivery can retry.
+    /// Return [`Unavailable`] only when the enrollment store cannot answer so
+    /// delivery can retry.
     fn enrolled_scim_user(
         &self,
-        _tenant: &Namespace,
-        _transmitter: &str,
-        _resource: &ScimUserResource,
-    ) -> Result<IdpSubject, Unavailable> {
-        Err(Unavailable)
-    }
+        tenant: &Namespace,
+        transmitter: &str,
+        resource: &ScimUserResource,
+    ) -> Result<ScimLookup, Unavailable>;
 }
 
 /// A user entry to write to a tenant's revocation list.
@@ -112,7 +127,7 @@ impl<T: SubjectResolver + ?Sized> SubjectResolver for &T {
         tenant: &Namespace,
         transmitter: &str,
         resource: &ScimUserResource,
-    ) -> Result<IdpSubject, Unavailable> {
+    ) -> Result<ScimLookup, Unavailable> {
         (**self).enrolled_scim_user(tenant, transmitter, resource)
     }
 }
@@ -127,7 +142,7 @@ impl<T: SubjectResolver + ?Sized> SubjectResolver for Arc<T> {
         tenant: &Namespace,
         transmitter: &str,
         resource: &ScimUserResource,
-    ) -> Result<IdpSubject, Unavailable> {
+    ) -> Result<ScimLookup, Unavailable> {
         (**self).enrolled_scim_user(tenant, transmitter, resource)
     }
 }

@@ -87,10 +87,19 @@ export interface GateStep {
   detail: string;
 }
 
+export type RetryAfterContract = "present" | "absent";
+
+export function retryAfterFor(http: number): RetryAfterContract {
+  // TG-AUD-041: HTTP 429 and 503 outages carry Retry-After; 504 (outcome_unknown)
+  // and all non-retryable verdicts explicitly omit Retry-After.
+  return http === 429 || http === 503 ? "present" : "absent";
+}
+
 export interface Decision {
   steps: GateStep[];
   decision: "allow" | "deny" | "require_approval" | "unavailable" | "unknown";
   http: number;
+  retryAfter: RetryAfterContract;
   reason: string;
   rule?: string;
   token?: Token;
@@ -102,6 +111,19 @@ export interface Decision {
   holds: string[];
   outcome?: string;
 }
+
+const RESERVED_GATEWAY_FACT_KEYS = new Set([
+  "tainted",
+  "sensitive",
+  "trust_tier",
+  "high_impact",
+  "external_egress",
+  "memory_write",
+  "model_route",
+  "mnpi",
+  "new_delegation",
+  "freshness_age_seconds",
+]);
 
 const GATE_NAMES = [
   "Authenticate",
@@ -190,45 +212,85 @@ function argumentsJson(args: Record<string, unknown>): ApprovalSubject["argument
   return out;
 }
 
-function actorChainHasLoneSurrogate(actor: ApprovalSubject["actorChain"] | undefined): boolean {
-  let current = actor;
-  let depth = 0;
-  while (current && depth < 16) {
-    if (typeof current.sub === "string" && !current.sub.isWellFormed()) return true;
-    current = current.act;
-    depth += 1;
+const MAX_SURROGATE_SCAN_DEPTH = 64;
+
+function valueHasLoneSurrogate(value: unknown, seen = new Set<object>(), depth = 0): boolean {
+  if (typeof value === "string") return !value.isWellFormed();
+  if (value === null || typeof value !== "object") return false;
+  if (depth >= MAX_SURROGATE_SCAN_DEPTH) return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (valueHasLoneSurrogate(item, seen, depth + 1)) return true;
+    }
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (!key.isWellFormed()) return true;
+    const prop = Object.getOwnPropertyDescriptor(value, key)?.value;
+    if (valueHasLoneSurrogate(prop, seen, depth + 1)) return true;
   }
   return false;
 }
 
 function hasLoneSurrogate(call: Call): boolean {
-  for (const key of Object.keys(call.arguments)) {
-    if (!key.isWellFormed()) return true;
-    const value = Object.getOwnPropertyDescriptor(call.arguments, key)?.value;
-    if (typeof value === "string" && !value.isWellFormed()) return true;
+  return valueHasLoneSurrogate(call);
+}
+
+function actorChainsEqual(
+  left: ApprovalSubject["actorChain"] | undefined,
+  right: ApprovalSubject["actorChain"] | undefined,
+): boolean {
+  let a: unknown = left;
+  let b: unknown = right;
+  const seenA = new Set<object>();
+  const seenB = new Set<object>();
+  while (a !== undefined || b !== undefined) {
+    if (a === undefined || b === undefined || a === null || b === null) return false;
+    if (typeof a !== "object" || typeof b !== "object") return false;
+    if (seenA.has(a) || seenB.has(b)) return false;
+    seenA.add(a);
+    seenB.add(b);
+    const nodeA = a as { sub?: unknown; act?: unknown };
+    const nodeB = b as { sub?: unknown; act?: unknown };
+    if (typeof nodeA.sub !== "string" || typeof nodeB.sub !== "string") return false;
+    if (nodeA.sub !== nodeB.sub) return false;
+    a = nodeA.act;
+    b = nodeB.act;
   }
-  if (!call.spotlightSeed.isWellFormed()) return true;
-  for (const block of call.zones) {
-    if (!block.text.isWellFormed()) return true;
+  return true;
+}
+
+const NON_STRING_SENTINEL = "[non-string]";
+const ILL_FORMED_PREFIX = "[ill-formed-utf16:";
+const ESCAPED_PREFIX = "[escaped:";
+
+function safeReceiptString(value: unknown): string {
+  if (typeof value !== "string") {
+    return NON_STRING_SENTINEL;
   }
-  if (call.approval) {
-    const strings = [
-      call.approval.toolPin,
-      call.approval.idempotencyKey,
-      call.approval.target,
-      call.approval.policyVersion,
-      call.approval.nonce,
-      call.approval.previewDigest,
-      call.approval.presentedDigest,
-      call.approval.code?.key,
-      call.approval.code?.presented,
-    ];
-    for (const s of strings) {
-      if (typeof s === "string" && !s.isWellFormed()) return true;
+  if (!value.isWellFormed()) {
+    const parts: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      parts.push(value.charCodeAt(i).toString(16).padStart(4, "0"));
     }
-    if (actorChainHasLoneSurrogate(call.approval.actorChain)) return true;
+    return `${ILL_FORMED_PREFIX}${parts.join("")}]`;
   }
-  return false;
+  if (
+    value === NON_STRING_SENTINEL ||
+    value.startsWith(ILL_FORMED_PREFIX) ||
+    value.startsWith(ESCAPED_PREFIX)
+  ) {
+    return `${ESCAPED_PREFIX}${value}]`;
+  }
+  return value;
+}
+
+function hasMalformedReceiptFields(call: Call): boolean {
+  const fields: unknown[] = [call.traceId, call.txn, call.sub, call.actor, call.tool];
+  if (call.prevHash !== undefined) fields.push(call.prevHash);
+  return fields.some((v) => typeof v !== "string");
 }
 
 function criticalInspection(call: Call): boolean {
@@ -258,13 +320,13 @@ export function decide(call: Call): Decision {
   const receiptFor = (decision: Decision["decision"], http: number, reason: string): SealedReceipt =>
     sealReceipt({
       seq: call.seq ?? 1,
-      prev: call.prevHash ?? GENESIS,
+      prev: safeReceiptString(call.prevHash ?? GENESIS),
       time: call.now,
-      traceId: call.traceId,
-      txn: call.txn,
-      sub: call.sub,
-      actor: call.actor,
-      tool: call.tool,
+      traceId: safeReceiptString(call.traceId),
+      txn: safeReceiptString(call.txn),
+      sub: safeReceiptString(call.sub),
+      actor: safeReceiptString(call.actor),
+      tool: safeReceiptString(call.tool),
       decision,
       reason,
       http,
@@ -288,6 +350,7 @@ export function decide(call: Call): Decision {
       steps,
       decision,
       http,
+      retryAfter: retryAfterFor(http),
       reason,
       rule,
       token,
@@ -338,7 +401,7 @@ export function decide(call: Call): Decision {
   if (call.bytes > call.limit) {
     return finish(4, "stop", "too_large", "The body is over the route limit.", "deny", 413);
   }
-  if (call.duplicateKeys || !call.headerAgrees || hasLoneSurrogate(call)) {
+  if (call.duplicateKeys || !call.headerAgrees || hasLoneSurrogate(call) || hasMalformedReceiptFields(call)) {
     return finish(4, "stop", "malformed", "Duplicate keys, lone surrogates, or a header that disagrees with the body.", "deny", 400);
   }
   if (!call.schemaOk) {
@@ -349,13 +412,25 @@ export function decide(call: Call): Decision {
   }
   pass(4, "Canonical request, schema and pin agree.");
 
+  // TG-AUD-044: Keep caller arguments and gateway-verified facts in separate null-prototype maps.
   const attributes: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(call.arguments)) {
-    attributes[key] = Object.getOwnPropertyDescriptor(call.arguments, key)?.value;
+    if (!RESERVED_GATEWAY_FACT_KEYS.has(key)) {
+      attributes[key] = Object.getOwnPropertyDescriptor(call.arguments, key)?.value;
+    }
   }
-  attributes.tainted = tainted ? 1 : 0;
-  attributes.sensitive = call.sensitive ? 1 : 0;
-  const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes };
+  const facts: Record<string, unknown> = Object.create(null);
+  facts.tainted = tainted ? 1 : 0;
+  facts.sensitive = call.sensitive ? 1 : 0;
+  facts.trust_tier = call.trustTier;
+  facts.high_impact = call.highImpact ? 1 : 0;
+  facts.external_egress = call.externalEgress ? 1 : 0;
+  facts.memory_write = call.memoryWrite ? 1 : 0;
+  facts.model_route = call.modelRoute ? 1 : 0;
+  facts.mnpi = call.mnpi ? 1 : 0;
+  facts.new_delegation = call.newDelegation ? 1 : 0;
+  facts.freshness_age_seconds = call.freshnessAgeSeconds;
+  const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes, facts };
   const policy = evaluatePolicy(policyInput, call.rules, call.advisor);
   if (policy.kind === "deny") {
     rule = policy.ruleId;
@@ -424,8 +499,10 @@ export function decide(call: Call): Decision {
       call.approval &&
       (call.approval.actorChain.sub !== call.actor ||
         !call.approval.target ||
-        (call.presented !== null && call.approval.target !== call.presented.expectedAud) ||
-        (call.exchange !== undefined && call.approval.target !== call.exchange.newAudience))
+        (call.exchange !== undefined
+          ? call.approval.target !== call.exchange.newAudience ||
+            !actorChainsEqual(call.approval.actorChain.act, call.exchange.parent.act)
+          : call.presented !== null && call.approval.target !== call.presented.expectedAud))
     ) {
       return finish(7, "stop", "approval_mismatch", "The approval actor chain or target does not match this call.", "deny", 403);
     }
@@ -438,6 +515,7 @@ export function decide(call: Call): Decision {
         steps,
         decision: "require_approval",
         http: 403,
+        retryAfter: retryAfterFor(403),
         reason: "approval_pending",
         rule: holds[0],
         ...(digest === undefined ? {} : { digest }),
@@ -463,6 +541,10 @@ export function decide(call: Call): Decision {
     notes.push("Approval checked again at the mint. H matches the stored request.");
   }
 
+  if (holds.length === 0 && call.exchange?.approvalDigest !== undefined) {
+    return finish(7, "stop", "approval_mismatch", "An unheld call cannot mint an approval-bound token.", "deny", 403);
+  }
+
   if (holds.length > 0 && call.exchange) {
     if (!call.exchange.approvalDigest || !digest || !constantTimeEqual(call.exchange.approvalDigest, digest)) {
       return finish(7, "stop", "approval_mismatch", "The exchange approval digest does not match H.", "deny", 403);
@@ -474,7 +556,17 @@ export function decide(call: Call): Decision {
   }
 
   if (call.exchange) {
-    const exchanged = exchange(call.exchange);
+    if (
+      call.exchange.parent.sub !== call.sub ||
+      call.exchange.tree.sub !== call.sub ||
+      call.exchange.parent.txn !== call.txn ||
+      call.exchange.tree.txn !== call.txn ||
+      call.exchange.now !== call.now ||
+      call.exchange.audienceIdentity !== call.actor
+    ) {
+      return finish(7, "stop", "actor_mismatch", "The exchange subject, delegation tree, clock, or audience identity disagrees with the call.", "deny", 403);
+    }
+    const exchanged = exchange(call.exchange, digest !== undefined ? { digest } : null);
     if (!exchanged.ok) {
       return finish(7, "stop", exchanged.error, "The token exchange refused. Authority did not narrow.", "deny", exchanged.http);
     }
@@ -496,6 +588,7 @@ export function decide(call: Call): Decision {
       steps,
       decision: "unknown",
       http: 504,
+      retryAfter: retryAfterFor(504),
       reason: "outcome_unknown",
       rule,
       token,
@@ -517,6 +610,7 @@ export function decide(call: Call): Decision {
     steps,
     decision: "allow",
     http: 200,
+    retryAfter: retryAfterFor(200),
     reason: outcome ?? "forwarded",
     rule,
     token,

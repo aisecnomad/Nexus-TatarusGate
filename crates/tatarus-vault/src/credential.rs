@@ -18,12 +18,6 @@ pub const MAX_SHORT_LIVED_CREDENTIAL_TTL: Duration = Duration::from_secs(15 * 60
 /// 5 minutes.
 pub const DEFAULT_MAX_CREDENTIAL_TTL: Duration = Duration::from_secs(5 * 60);
 
-/// Minimum accepted brokered credential secret length in bytes (`NTG-SWARM-048`).
-///
-/// Prevents degenerate 1–5 byte secrets whose scrubbed representations would be
-/// either weak or indistinguishable from ordinary response tokens.
-pub const MIN_CREDENTIAL_SECRET_LEN: usize = 6;
-
 /// Classification of a credential returned by an external vault (`ARCH-177`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialKind {
@@ -133,8 +127,7 @@ impl EgressCredential {
         if !header_prefix.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(CredentialError::InvalidHeaderName);
         }
-        if secret.len() < MIN_CREDENTIAL_SECRET_LEN || !secret.bytes().all(|b| b.is_ascii_graphic())
-        {
+        if secret.len() < MIN_SECRET_LEN || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(CredentialError::InvalidSecretValue);
         }
         if expires_at.0 <= now.0 {
@@ -203,53 +196,13 @@ impl EgressCredential {
         Zeroizing::new(self.format_egress_header_value())
     }
 
-    /// Defense-in-depth egress scrubber (`PRIN-133`, `ARCH-072`, `NTG-SWARM-048`):
-    /// if a third-party upstream API echoes the injected credential back in a
-    /// response body or error message — raw, RFC 3986 percent-encoded,
-    /// JSON-escaped, or RFC 4648 Base64-encoded — scrubs every occurrence in a
-    /// single left-to-right pass before any byte is delivered to the agent.
+    /// Defense-in-depth egress scrubber (`PRIN-133`, `ARCH-072`): if a
+    /// third-party upstream API echoes the injected credential back verbatim or
+    /// in JSON-escaped, URL-percent-encoded, HTML-entity, or Base64 form, scrubs
+    /// every occurrence before any byte is delivered to the agent.
     #[must_use]
     pub fn scrub_agent_visible_text(&self, text: &str) -> String {
-        const PLACEHOLDER: &str = "[REDACTED_BROKERED_CREDENTIAL]";
-        if self.secret.is_empty() || text.is_empty() {
-            return text.to_owned();
-        }
-        let needles = scrub_needles(self.secret.as_str());
-        let mut cursor = 0usize;
-        let mut out: Option<String> = None;
-
-        while cursor < text.len() {
-            let tail = text.get(cursor..).unwrap_or("");
-            let mut best: Option<(usize, usize)> = None;
-            for needle in &needles {
-                if let Some(rel) = tail.find(needle.as_str()) {
-                    let replace_longer = match best {
-                        None => true,
-                        Some((best_rel, best_len)) => {
-                            rel < best_rel || (rel == best_rel && needle.len() > best_len)
-                        }
-                    };
-                    if replace_longer {
-                        best = Some((rel, needle.len()));
-                    }
-                }
-            }
-            let Some((rel, matched_len)) = best else {
-                break;
-            };
-            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buf.push_str(tail.get(..rel).unwrap_or(""));
-            buf.push_str(PLACEHOLDER);
-            cursor = cursor.saturating_add(rel).saturating_add(matched_len);
-        }
-
-        match out {
-            Some(mut buf) => {
-                buf.push_str(text.get(cursor..).unwrap_or(""));
-                buf
-            }
-            None => text.to_owned(),
-        }
+        scrub_secret_variants(text, self.secret.as_str(), "[REDACTED_BROKERED_CREDENTIAL]")
     }
 
     /// Internal clone used ONLY inside the vault broker for bounded model-route
@@ -266,108 +219,370 @@ impl EgressCredential {
     }
 }
 
-fn scrub_needles(raw: &str) -> Vec<Zeroizing<String>> {
-    let mut candidates: Vec<Zeroizing<String>> = Vec::with_capacity(10);
-    let mut push_unique = |val: String| {
-        if !val.is_empty() && !candidates.iter().any(|existing| existing.as_str() == val) {
-            candidates.push(Zeroizing::new(val));
-        }
-    };
-    push_unique(raw.to_owned());
-    push_unique(percent_encode(raw, false));
-    push_unique(percent_encode(raw, true));
-    push_unique(json_escape(raw, false, false));
-    push_unique(json_escape(raw, true, false));
-    push_unique(json_escape(raw, false, true));
-    push_unique(json_escape(raw, true, true));
-    push_unique(encode_base64(raw.as_bytes(), false, true));
-    push_unique(encode_base64(raw.as_bytes(), false, false));
-    push_unique(encode_base64(raw.as_bytes(), true, true));
-    push_unique(encode_base64(raw.as_bytes(), true, false));
-    candidates
-}
+/// Minimum allowed length (in bytes) of a brokered secret (`MIN_SECRET_LEN = 8`),
+/// blocking weak 1-character secrets and preventing false-positive scrubbing.
+pub const MIN_SECRET_LEN: usize = 8;
 
-fn percent_encode(raw: &str, uppercase: bool) -> String {
-    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    let table = if uppercase { HEX_UPPER } else { HEX_LOWER };
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            let hi = usize::from(byte >> 4);
-            let lo = usize::from(byte & 0x0F);
-            out.push(char::from(table.get(hi).copied().unwrap_or(b'0')));
-            out.push(char::from(table.get(lo).copied().unwrap_or(b'0')));
+/// Compatibility alias for [`MIN_SECRET_LEN`].
+pub const MIN_CREDENTIAL_SECRET_LEN: usize = MIN_SECRET_LEN;
+
+/// Scrubs verbatim, JSON-escaped, URL-percent-encoded (upper/lower), HTML-entity,
+/// and Base64 (standard & URL-safe, padded & unpadded) representations of `secret`,
+/// plus a decoded-text fallback catching mixed `\u00XX` / `%XX` / HTML obfuscation.
+///
+/// Matches are collected strictly against the original `text` and merged before a
+/// single output pass so inserted `replacement` placeholders are never re-scanned
+/// (preventing placeholder corruption or exponential expansion when `secret` is a
+/// substring of `replacement`).
+///
+/// Every secret-derived candidate needle and matched decode buffer is wrapped in
+/// [`Zeroizing`], and span allocation is deferred until a decoded match is
+/// actually detected so benign responses incur zero span-table amplification.
+pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str) -> String {
+    if secret.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+
+    let raw_candidates = [
+        Zeroizing::new(secret.to_owned()),
+        Zeroizing::new(json_escape_inner(secret)),
+        Zeroizing::new(percent_encode_non_unreserved(secret, true)),
+        Zeroizing::new(percent_encode_non_unreserved(secret, false)),
+        Zeroizing::new(percent_encode_all(secret, true)),
+        Zeroizing::new(percent_encode_all(secret, false)),
+        Zeroizing::new(html_escape(secret)),
+        Zeroizing::new(base64_encode(secret.as_bytes(), false, true)),
+        Zeroizing::new(base64_encode(secret.as_bytes(), false, false)),
+        Zeroizing::new(base64_encode(secret.as_bytes(), true, true)),
+        Zeroizing::new(base64_encode(secret.as_bytes(), true, false)),
+    ];
+    let mut candidates: Vec<Zeroizing<String>> = Vec::with_capacity(raw_candidates.len());
+    for candidate in raw_candidates {
+        if !candidate.is_empty() && !candidates.iter().any(|c| c.as_str() == candidate.as_str()) {
+            candidates.push(candidate);
         }
     }
-    out
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for needle in &candidates {
+        for (start, matched) in text.match_indices(needle.as_str()) {
+            let end = start.saturating_add(matched.len());
+            if start < end {
+                ranges.push((start, end));
+            }
+        }
+    }
+
+    // Fallback: only decode escapes when `text` actually contains an escape introducer
+    // (`%`, `\`, or `&`), and compute the 16x source-span map ONLY when a decoded
+    // occurrence of `secret` is actually found (eliminating 34x benign-path amplification).
+    if has_escape_introducer(text) {
+        let decoded_once = Zeroizing::new(decode_common_escapes(text));
+        if decoded_once.contains(secret) {
+            drop(decoded_once);
+            let (decoded, spans) = decode_common_escapes_with_spans(text);
+            let decoded = Zeroizing::new(decoded);
+            let mut found_decoded_span = false;
+            let mut cursor = 0_usize;
+            while let Some(rel) = decoded.get(cursor..).and_then(|s| s.find(secret)) {
+                let m_start = cursor.saturating_add(rel);
+                let m_end = m_start.saturating_add(secret.len());
+                if let (Some(&(src_start, _)), Some(&(_, src_end))) =
+                    (spans.get(m_start), spans.get(m_end.saturating_sub(1)))
+                    && src_start < src_end
+                    && text.is_char_boundary(src_start)
+                    && text.is_char_boundary(src_end)
+                {
+                    ranges.push((src_start, src_end));
+                    found_decoded_span = true;
+                }
+                cursor = m_end;
+            }
+            if !found_decoded_span {
+                return replacement.to_owned();
+            }
+        } else if ranges.is_empty() && has_escape_introducer(&decoded_once) {
+            // Also fail closed on double-encoded escapes in the untouched text.
+            let decoded_twice = Zeroizing::new(decode_common_escapes(&decoded_once));
+            if decoded_twice.contains(secret) {
+                return replacement.to_owned();
+            }
+        }
+    }
+
+    if ranges.is_empty() {
+        return text.to_owned();
+    }
+
+    // Sort and merge strictly overlapping spans so overlapping candidate encodings
+    // (e.g., padded and unpadded base64) collapse to one replacement while adjacent
+    // distinct occurrences remain distinct.
+    ranges.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some((_, prev_end)) = merged.last_mut()
+            && start < *prev_end
+        {
+            *prev_end = (*prev_end).max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+
+    let mut rebuilt = String::with_capacity(text.len());
+    let mut pos = 0_usize;
+    for (start, end) in merged {
+        if let Some(prefix) = text.get(pos..start) {
+            if untouched_slice_reveals_secret(prefix, secret) {
+                return replacement.to_owned();
+            }
+            rebuilt.push_str(prefix);
+            rebuilt.push_str(replacement);
+            pos = end;
+        }
+    }
+    if let Some(tail) = text.get(pos..) {
+        if untouched_slice_reveals_secret(tail, secret) {
+            return replacement.to_owned();
+        }
+        rebuilt.push_str(tail);
+    }
+    rebuilt
 }
 
-fn json_escape(raw: &str, escape_slash: bool, escape_html: bool) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+fn has_escape_introducer(text: &str) -> bool {
+    text.as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'%' | b'\\' | b'&'))
+}
+
+fn untouched_slice_reveals_secret(slice: &str, secret: &str) -> bool {
+    if slice.is_empty() {
+        return false;
+    }
+    if slice.contains(secret) {
+        return true;
+    }
+    if !has_escape_introducer(slice) {
+        return false;
+    }
+    let once = Zeroizing::new(decode_common_escapes(slice));
+    if once.contains(secret) {
+        return true;
+    }
+    if !has_escape_introducer(&once) {
+        return false;
+    }
+    let twice = Zeroizing::new(decode_common_escapes(&once));
+    twice.contains(secret)
+}
+
+fn json_escape_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_mul(2));
+    for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            '/' if escape_slash => out.push_str("\\/"),
-            '<' if escape_html => out.push_str("\\u003c"),
-            '>' if escape_html => out.push_str("\\u003e"),
-            '&' if escape_html => out.push_str("\\u0026"),
-            other => out.push(other),
+            '/' => out.push_str("\\/"),
+            _ => out.push(ch),
         }
     }
     out
 }
 
-fn encode_base64(bytes: &[u8], url_safe: bool, padded: bool) -> String {
-    const STD_ALPHA: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const URL_ALPHA: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let alpha = if url_safe { URL_ALPHA } else { STD_ALPHA };
+fn percent_encode_non_unreserved(s: &str, upper: bool) -> String {
+    let mut out = String::with_capacity(s.len().saturating_mul(3));
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            push_pct(&mut out, b, upper);
+        }
+    }
+    out
+}
+
+fn percent_encode_all(s: &str, upper: bool) -> String {
+    let mut out = String::with_capacity(s.len().saturating_mul(3));
+    for b in s.bytes() {
+        push_pct(&mut out, b, upper);
+    }
+    out
+}
+
+fn push_pct(out: &mut String, b: u8, upper: bool) {
+    let hex = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    out.push('%');
+    if let Some(&hi) = hex.get(usize::from(b >> 4)) {
+        out.push(char::from(hi));
+    }
+    if let Some(&lo) = hex.get(usize::from(b & 0x0f)) {
+        out.push(char::from(lo));
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_mul(6));
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn base64_encode(input: &[u8], url_safe: bool, pad: bool) -> String {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let table = if url_safe { URL } else { STD };
     let mut out = String::with_capacity(
-        bytes
+        input
             .len()
+            .saturating_mul(4)
             .saturating_div(3)
-            .saturating_add(1)
-            .saturating_mul(4),
+            .saturating_add(4),
     );
-    for chunk in bytes.chunks(3) {
-        match *chunk {
-            [b0, b1, b2] => {
-                let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-                for shift in [18u8, 12, 6, 0] {
-                    let idx = usize::try_from((n >> shift) & 0x3F).unwrap_or(0);
-                    out.push(char::from(alpha.get(idx).copied().unwrap_or(b'A')));
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        for shift in [18_u32, 12, 6, 0] {
+            if let Some(&ch) = table.get(usize::try_from((n >> shift) & 0x3f).unwrap_or(0)) {
+                out.push(char::from(ch));
+            }
+        }
+    }
+    match rem {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            for shift in [18_u32, 12] {
+                if let Some(&ch) = table.get(usize::try_from((n >> shift) & 0x3f).unwrap_or(0)) {
+                    out.push(char::from(ch));
                 }
             }
-            [b0, b1] => {
-                let n = (u32::from(b0) << 16) | (u32::from(b1) << 8);
-                for shift in [18u8, 12, 6] {
-                    let idx = usize::try_from((n >> shift) & 0x3F).unwrap_or(0);
-                    out.push(char::from(alpha.get(idx).copied().unwrap_or(b'A')));
-                }
-                if padded {
-                    out.push('=');
+            if pad {
+                out.push_str("==");
+            }
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            for shift in [18_u32, 12, 6] {
+                if let Some(&ch) = table.get(usize::try_from((n >> shift) & 0x3f).unwrap_or(0)) {
+                    out.push(char::from(ch));
                 }
             }
-            [b0] => {
-                let n = u32::from(b0) << 16;
-                for shift in [18u8, 12] {
-                    let idx = usize::try_from((n >> shift) & 0x3F).unwrap_or(0);
-                    out.push(char::from(alpha.get(idx).copied().unwrap_or(b'A')));
-                }
-                if padded {
-                    out.push_str("==");
+            if pad {
+                out.push('=');
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+const HTML_ENTITIES: [(&[u8], char); 8] = [
+    (b"&amp;", '&'),
+    (b"&lt;", '<'),
+    (b"&gt;", '>'),
+    (b"&quot;", '"'),
+    (b"&apos;", '\''),
+    (b"&#39;", '\''),
+    (b"&#x27;", '\''),
+    (b"&#X27;", '\''),
+];
+
+fn decode_next_escape(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+    let &b = bytes.get(i)?;
+    if b == b'&'
+        && let Some(rest) = bytes.get(i..)
+        && let Some((pat, ch)) = HTML_ENTITIES.iter().find(|(pat, _)| rest.starts_with(pat))
+    {
+        return Some((*ch, i.saturating_add(pat.len())));
+    }
+    if b == b'\\'
+        && let Some(&next) = bytes.get(i.saturating_add(1))
+    {
+        match next {
+            b'"' | b'\\' | b'/' => return Some((char::from(next), i.saturating_add(2))),
+            b'u' => {
+                if let Some(hex_slice) = bytes.get(i.saturating_add(2)..i.saturating_add(6))
+                    && hex_slice.iter().all(u8::is_ascii_hexdigit)
+                    && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+                    && let Ok(code) = u32::from_str_radix(hex_str, 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    return Some((ch, i.saturating_add(6)));
                 }
             }
             _ => {}
         }
+    } else if b == b'%'
+        && let Some(hex_slice) = bytes.get(i.saturating_add(1)..i.saturating_add(3))
+        && hex_slice.iter().all(u8::is_ascii_hexdigit)
+        && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+        && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        && (val.is_ascii_graphic() || val == b' ')
+    {
+        return Some((char::from(val), i.saturating_add(3)));
+    }
+    None
+}
+
+fn decode_common_escapes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if let Some((ch, end)) = decode_next_escape(bytes, i) {
+            out.push(ch);
+            i = end;
+            continue;
+        }
+        if let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
     }
     out
+}
+
+fn decode_common_escapes_with_spans(text: &str) -> (String, Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if let Some((ch, end)) = decode_next_escape(bytes, i) {
+            out.push(ch);
+            for _ in 0..ch.len_utf8() {
+                spans.push((i, end));
+            }
+            i = end;
+            continue;
+        }
+        if let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) {
+            let len = ch.len_utf8();
+            let end = i.saturating_add(len);
+            out.push(ch);
+            for _ in 0..len {
+                spans.push((i, end));
+            }
+            i = end;
+        } else {
+            break;
+        }
+    }
+    (out, spans)
 }
 
 fn forbidden_credential_header(folded_lower: &str) -> bool {
@@ -442,6 +657,22 @@ mod tests {
             Err(CredentialError::InvalidSecretValue)
         ));
 
+        // Short secrets below MIN_SECRET_LEN (including 7-byte boundary) are rejected.
+        for short in ["", "a", "123456", "1234567"] {
+            assert!(matches!(
+                EgressCredential::new(
+                    "authorization",
+                    "Bearer",
+                    short.to_owned(),
+                    CredentialKind::ShortLivedAccessToken,
+                    T0.plus(Duration::from_secs(60)),
+                    T0,
+                    DEFAULT_MAX_CREDENTIAL_TTL,
+                ),
+                Err(CredentialError::InvalidSecretValue)
+            ));
+        }
+
         let cred = EgressCredential::new(
             "Authorization",
             "Bearer",
@@ -459,77 +690,91 @@ mod tests {
             cred.scrub_agent_visible_text("upstream echoed canary_tok_987654321 in error"),
             "upstream echoed [REDACTED_BROKERED_CREDENTIAL] in error"
         );
+    }
 
-        // Reject degenerate short secrets (< MIN_CREDENTIAL_SECRET_LEN).
-        for short in ["a", "12345"] {
-            assert_eq!(
-                EgressCredential::new(
-                    "authorization",
-                    "Bearer",
-                    short.to_owned(),
-                    CredentialKind::ShortLivedAccessToken,
-                    T0.plus(Duration::from_secs(60)),
-                    T0,
-                    DEFAULT_MAX_CREDENTIAL_TTL,
-                )
-                .unwrap_err(),
-                CredentialError::InvalidSecretValue
-            );
-        }
-
-        // Scrub percent-encoded, JSON-escaped, and Base64-encoded echoes without double-scrubbing.
-        let tricky = EgressCredential::new(
-            "x-api-key",
-            "",
-            "sec+ret/\"<tag>&\\9".to_owned(),
+    #[test]
+    fn egress_credential_scrubs_percent_json_go_html_and_base64_encodings() {
+        let secret = "sk/a&b<c>\"'9876";
+        let cred = EgressCredential::new(
+            "authorization",
+            "Bearer",
+            secret.to_owned(),
             CredentialKind::ShortLivedApiKey,
             T0.plus(Duration::from_secs(60)),
             T0,
             DEFAULT_MAX_CREDENTIAL_TTL,
         )
         .unwrap();
-        let raw_echo = "raw=sec+ret/\"<tag>&\\9";
-        let pct_lower = "pct=sec%2bret%2f%22%3ctag%3e%26%5c9";
-        let pct_upper = "pctu=sec%2Bret%2F%22%3Ctag%3E%26%5C9";
-        let json_std = "json=\"sec+ret/\\\"<tag>&\\\\9\"";
-        let json_slash = "jsons=\"sec+ret\\/\\\"<tag>&\\\\9\"";
-        let json_go = "jsong=\"sec+ret/\\\"\\u003ctag\\u003e\\u0026\\\\9\"";
-        let b64_std = format!(
-            "b64={}",
-            encode_base64(tricky.secret.as_bytes(), false, true)
-        );
-        let b64_url = format!(
-            "b64u={}",
-            encode_base64(tricky.secret.as_bytes(), true, false)
-        );
-        for sample in [
-            raw_echo, pct_lower, pct_upper, json_std, json_slash, json_go, &b64_std, &b64_url,
+        let pct_upper = percent_encode_non_unreserved(secret, true);
+        let pct_lower = percent_encode_non_unreserved(secret, false);
+        let json_slash = json_escape_inner(secret);
+        let json_go = "sk/a\\u0026b\\u003cc\\u003e\\\"'9876";
+        let html = html_escape(secret);
+        let b64_std = base64_encode(secret.as_bytes(), false, true);
+        let b64_url = base64_encode(secret.as_bytes(), true, false);
+
+        for (label, encoded) in [
+            ("pct_upper", pct_upper.as_str()),
+            ("pct_lower", pct_lower.as_str()),
+            ("json_slash", json_slash.as_str()),
+            ("json_go", json_go),
+            ("html", html.as_str()),
+            ("b64_std", b64_std.as_str()),
+            ("b64_url", b64_url.as_str()),
         ] {
-            let scrubbed = tricky.scrub_agent_visible_text(sample);
-            assert!(
-                scrubbed.contains("[REDACTED_BROKERED_CREDENTIAL]"),
-                "missed encoded echo in scrubbed sample"
-            );
-            assert!(
-                !scrubbed.contains("ret") && !scrubbed.contains("c2Vj"),
-                "leak survived scrubbing"
+            let out = cred.scrub_agent_visible_text(&format!("echo:{encoded}:end"));
+            assert_eq!(
+                out, "echo:[REDACTED_BROKERED_CREDENTIAL]:end",
+                "encoding {label} leaked"
             );
         }
+        // Signed hex escapes (`\u+041`, `%+A`) must not be decoded as valid hex.
+        assert_eq!(decode_common_escapes("\\u+041%+A"), "\\u+041%+A");
+    }
 
-        // Secret matching a substring of the redaction sentinel does not double-redact.
-        let sentinel_sub = EgressCredential::new(
-            "x-api-key",
-            "",
-            "BROKER".to_owned(),
-            CredentialKind::ShortLivedApiKey,
-            T0.plus(Duration::from_secs(60)),
-            T0,
-            DEFAULT_MAX_CREDENTIAL_TTL,
-        )
-        .unwrap();
+    #[test]
+    fn scrub_secret_variants_never_rescans_inserted_replacement_placeholder() {
+        // Secrets that are substrings of the replacement marker (length >= MIN_SECRET_LEN)
+        // must be redacted once in place without re-scanning the inserted marker,
+        // without exponential growth, and without clobbering surrounding text.
+        for (case_idx, marker_substr) in ["REDACTED", "CREDENTIAL", "BROKERED_CREDENTIAL"]
+            .iter()
+            .enumerate()
+        {
+            let out = scrub_secret_variants(
+                &format!("before {marker_substr} middle {marker_substr} after"),
+                marker_substr,
+                "[REDACTED_BROKERED_CREDENTIAL]",
+            );
+            assert_eq!(
+                out,
+                "before [REDACTED_BROKERED_CREDENTIAL] middle [REDACTED_BROKERED_CREDENTIAL] after",
+                "case index {case_idx} must not trigger placeholder re-scan"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_secret_variants_handles_padded_base64_percent_space_and_double_escapes() {
+        // Overlapping padded & unpadded base64 must merge to one marker with no stray `=` padding.
+        let secret = "a/b&c 1234"; // 10 bytes -> padded base64 ends with "=="
+        let padded = base64_encode(secret.as_bytes(), false, true);
+        assert!(padded.ends_with("=="));
         assert_eq!(
-            sentinel_sub.scrub_agent_visible_text("leaked BROKER and QlJPS0VS ok"),
-            "leaked [REDACTED_BROKERED_CREDENTIAL] and [REDACTED_BROKERED_CREDENTIAL] ok"
+            scrub_secret_variants(&format!("b64={padded}!"), secret, "[REDACTED]"),
+            "b64=[REDACTED]!"
+        );
+
+        // Mixed escape including %20 space must decode and redact in place.
+        assert_eq!(
+            scrub_secret_variants("mixed=a%2Fb&amp;c%20\\u0031234 ok", secret, "[REDACTED]"),
+            "mixed=[REDACTED] ok"
+        );
+
+        // Double-encoded escape fails closed cleanly.
+        assert_eq!(
+            scrub_secret_variants("dbl=a%252Fb%2526c%25201234", secret, "[REDACTED]"),
+            "[REDACTED]"
         );
     }
 }

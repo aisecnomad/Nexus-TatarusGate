@@ -81,6 +81,22 @@ class NumberProfile(unittest.TestCase):
                     parse(over_bound)
                 self.assertEqual((refusal.exception.status, refusal.exception.reason), (400, "invalid_json"))
 
+    def test_crate_number_vectors_parity(self):
+        crate_vectors = ROOT / "crates" / "tatarus-canon" / "tests" / "fixtures" / "numbers" / "vectors.json"
+        contract = json.loads(crate_vectors.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(contract["vectors"]), 40)
+        for index, vector in enumerate(contract["vectors"]):
+            raw = vector["input"].encode("utf-8")
+            with self.subTest(index=index, input=vector["input"]):
+                if vector["accepted"]:
+                    canonical = rfc8785.dumps(parse(raw)).decode("utf-8")
+                    self.assertEqual(canonical, vector["canonical"])
+                    self.assertEqual(rfc8785.dumps(parse(canonical.encode("utf-8"))).decode("utf-8"), canonical)
+                else:
+                    with self.assertRaises(Refusal) as refusal:
+                        parse(raw)
+                    self.assertEqual((refusal.exception.status, refusal.exception.reason), (400, "invalid_json"))
+
     def test_rpc_keeps_id_type_and_rejects_invalid_numbers_before_admission(self):
         template = b'{"jsonrpc":"2.0","method":"tools/list","id":%s}'
         self.assertIs(type(rpc(template % b"17", {})["id"]), int)

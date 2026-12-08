@@ -10,7 +10,7 @@
 //! | Module | Contents |
 //! |---|---|
 //! | [`config`] | Envoy 1.40+ filter/route conformance verifier (`audit_envoy_config`) and per-stream `ext_proc` self-audit (`audit_stream_settings`) |
-//! | [`headers`] | Credential-safe [`ExchangedCredential`] and [`HeaderMutation`] with CRLF rejection and `Debug` redaction |
+//! | [`headers`] | Credential-safe [`ExchangedCredential`] and [`HeaderMutation`] with CRLF rejection, `Debug` redaction and zeroization, and the [`InboundHeaderNames`] every entry point strips by |
 //! | [`server`] | [`check_ext_authz`], [`process_ext_proc_request`], [`process_ext_proc_response`] and [`run_envoy_request_path`] built directly on [`tatarus_pep`] |
 //!
 //! # Security invariants enforced by construction
@@ -33,6 +33,17 @@
 //!    `Cleared::revocation` succeeds. If token exchange fails, `Forward` is
 //!    closed as `NotSent` and the caller receives `503` (on outage/timeout) or
 //!    `403` (on malformed credential).
+//! 4. **Nothing on the request path is opt-in (`CCA-047`, `CCA-054`,
+//!    `CCA-011`).** Every request-path entry point takes the
+//!    [`DispatchIntentPort`] and the [`InboundHeaderNames`], so the Receipt
+//!    WAL intent is always recorded before the token exchange (`INV-03`) and
+//!    the inbound prefixes and separator or CGI spellings are always
+//!    stripped. The
+//!    `Ports` object must also be a [`RouteAudiencePort`], and a binding
+//!    whose audience is not the Registry's for the call's route, or a hop
+//!    budget the Engine-resolved target cannot spend, is refused before
+//!    either. The exchanged credential is not `Clone` and is wiped from
+//!    memory when dropped.
 //!
 //! # Where the specification leaves a choice
 //!
@@ -89,14 +100,12 @@ pub use config::{
     required_inspection_deadline, required_route_deadline,
 };
 pub use headers::{
-    CredentialError, ExchangedCredential, HeaderMutation, STRIPPED_UNTRUSTED_HEADERS,
-    STRIPPED_UNTRUSTED_PREFIXES,
+    CredentialError, ExchangedCredential, HeaderMutation, InboundHeaderNames,
+    MissingInboundHeaders, STRIPPED_UNTRUSTED_HEADERS, STRIPPED_UNTRUSTED_PREFIXES,
 };
 pub use server::{
     DispatchIntentPort, DispatchIntentRequest, EnvoyForward, EnvoyImmediateResponse,
     ExchangeBinding, ExtAuthzOutcome, ExtProcRequestOutcome, ExtProcResponseOutcome,
-    TokenExchangePort, TokenExchangeRefusal, TokenExchangeRequest, check_ext_authz,
-    check_ext_authz_with_headers, process_ext_proc_request, process_ext_proc_request_with_headers,
-    process_ext_proc_request_with_intent, process_ext_proc_response, run_envoy_request_path,
-    run_envoy_request_path_with_headers, run_envoy_request_path_with_intent,
+    RouteAudiencePort, TokenExchangePort, TokenExchangeRefusal, TokenExchangeRequest,
+    check_ext_authz, process_ext_proc_request, process_ext_proc_response, run_envoy_request_path,
 };
