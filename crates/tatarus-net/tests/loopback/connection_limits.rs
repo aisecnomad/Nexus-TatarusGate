@@ -804,6 +804,11 @@ fn the_defaults_bound_what_one_peer_can_hold() {
     // Workload certificates last an hour in the specification.
     assert!(limits.max_connection_age <= Duration::from_secs(60 * 60));
     assert_eq!(limits.handshake_budget(), 256);
+    assert!(limits.max_handshakes_per_remote > 0);
+    assert!(
+        limits.max_handshakes_per_remote.saturating_mul(4) <= limits.handshake_budget(),
+        "one remote may not hold more than a quarter of the handshake budget"
+    );
 }
 
 #[tokio::test]
@@ -861,67 +866,51 @@ async fn stalled_handshakes_are_bounded_below_max_connections_and_do_not_starve_
 }
 
 #[tokio::test]
-async fn per_ip_handshake_budget_isolates_peers_and_client_hello_timeout_recovers_fast() {
+async fn one_remote_address_cannot_fill_the_pre_handshake_budget_and_starve_new_peers() {
+    // The defaults a production listener runs with: a budget of 256
+    // pre-handshake sockets, and a five second handshake timeout.
     let limits = ServerLimits::default();
     assert_eq!(limits.handshake_budget(), 256);
-    assert_eq!(limits.per_ip_handshake_budget(), 32);
-    assert_eq!(limits.client_hello_timeout(), Duration::from_secs(1));
-
     let bench = Bench::describing(limits).await;
     let addr = bench.server.addr;
 
-    // 1. Open 256 silent TCP sockets from 127.0.0.1 (sending zero TLS bytes).
-    //    Per-IP budget caps 127.0.0.1 at 32 slots; the global 256 budget stays mostly free!
-    let mut flood = Vec::with_capacity(256);
-    for _ in 0..256 {
-        if let Ok(tcp) = TcpStream::connect(addr).await {
-            flood.push(tcp);
-        }
+    // One host opens as many silent TCP connections as the whole budget and
+    // sends nothing. Its per-remote cap admits only a few of them to the
+    // budget; the rest are closed at accept, so this host cannot fill it.
+    let mut silent = Vec::new();
+    for _ in 0..limits.handshake_budget() {
+        silent.push(TcpStream::connect(addr).await.unwrap());
     }
+    // Let the accept loop take them all.
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // 2. A legitimate mTLS peer connecting from a distinct source IP (127.0.0.2)
-    //    MUST complete its full handshake and receive HTTP 200 immediately despite the flood!
-    let other_agent = bench.client("other-agent");
-    let sock = tokio::net::TcpSocket::new_v4().unwrap();
-    sock.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0))
-        .unwrap();
-    let tcp_other = tokio::time::timeout(Duration::from_millis(500), sock.connect(addr))
-        .await
-        .expect("connect from 127.0.0.2 timed out during 127.0.0.1 flood")
-        .unwrap();
-    let mut cfg = (*other_agent.rustls_config()).clone();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // A legitimate peer on another address still completes its handshake and
+    // is served, although the silent sockets are still open.
+    // 127.0.0.2 is on the loopback /8, which Linux routes to `lo` by default.
+    // macOS configures only 127.0.0.1 unless the alias is added first.
+    let other = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(other).unwrap();
+    let tcp = socket.connect(addr).await.unwrap();
+    let tls = bench.client("watcher");
+    let mut config = (*tls.rustls_config()).clone();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
-    let mut tls_other = tokio::time::timeout(
-        Duration::from_millis(500),
-        tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp_other),
-    )
-    .await
-    .expect("mTLS handshake from 127.0.0.2 was starved by 127.0.0.1 flood")
-    .unwrap();
-    tls_other
-        .write_all(b"GET /from-other-ip HTTP/1.1\r\nHost: b\r\nConnection: close\r\n\r\n")
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET /new-peer HTTP/1.1\r\nHost: b\r\n\r\n")
         .await
         .unwrap();
     let mut head = [0_u8; 12];
-    tokio::time::timeout(PATIENCE, tls_other.read_exact(&mut head))
+    tokio::time::timeout(PATIENCE, stream.read_exact(&mut head))
         .await
-        .unwrap()
+        .expect("a new peer was starved by another address's silent sockets")
         .unwrap();
     assert_eq!(&head, b"HTTP/1.1 200");
     assert_eq!(bench.server.calls(), 1);
-
-    // 3. The 1s ClientHello timeout evicts 127.0.0.1's silent sockets well before the
-    //    5s tls_handshake_timeout, allowing 127.0.0.1 to complete a clean mTLS request.
-    tokio::time::sleep(Duration::from_millis(1_250)).await;
-    let recovered = tokio::time::timeout(
-        Duration::from_millis(500),
-        held_http1(addr, &bench.client("agent")),
-    )
-    .await
-    .expect("127.0.0.1 failed to recover after 1s ClientHello timeout");
-    assert_eq!(bench.server.calls(), 2);
-
-    drop((flood, tls_other, recovered));
+    drop((silent, stream));
     bench.server.stop().await;
 }

@@ -3,7 +3,7 @@
 use serde_json::json;
 use tatarus_core::UnixMillis;
 use tatarus_idp_events::event_types::{CAEP_SESSION_REVOKED, RISC_ACCOUNT_PURGED, SCIM_DEACTIVATE};
-use tatarus_idp_events::{Cause, Delivery};
+use tatarus_idp_events::{Cause, Delivery, Dependency};
 
 use crate::common::*;
 

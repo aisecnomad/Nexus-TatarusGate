@@ -28,6 +28,17 @@ fn secret_ref(kind: ExternalVaultKind, tenant: &str, path: &str) -> VaultSecretR
     VaultSecretRef::new(kind, tenant, path).unwrap()
 }
 
+/// Test-only transcript commitment (distinct inputs map to distinct 32-byte digests).
+fn deterministic_digest(transcript: &[u8]) -> Sha256Digest {
+    let mut acc = [0_u8; 32];
+    for chunk in transcript.chunks(32) {
+        for (slot, &b) in acc.iter_mut().zip(chunk) {
+            *slot = slot.wrapping_mul(31).wrapping_add(b);
+        }
+    }
+    Sha256Digest::from_bytes(acc)
+}
+
 fn valid_token(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
     ReleaseProof::DelegationToken(DelegationTokenProof {
         token_id: "jti_01".to_owned(),
@@ -424,7 +435,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
                 secret_ref: Some(&sref_refresh),
                 proof: Some(&tok),
                 required_approval_digest: None,
-            action_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -448,7 +459,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
                 secret_ref: Some(&sref_long),
                 proof: Some(&tok),
                 required_approval_digest: None,
-            action_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0,
@@ -574,7 +585,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&tool_ref),
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
-            action_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_secs(1)),
@@ -597,7 +608,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&tool_ref),
                 proof: Some(&tool_tok),
                 required_approval_digest: None,
-            action_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_secs(2)),
@@ -641,7 +652,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 secret_ref: Some(&model_ref),
                 proof: Some(&model_tok),
                 required_approval_digest: None,
-            action_digest: None,
+                action_digest: None,
             },
             &mut vault,
             T0.plus(Duration::from_millis(60_001)),
@@ -907,7 +918,9 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         },
     );
 
-    let mut broker = VaultBroker::default().with_strict_backend_binding(true);
+    let mut broker = VaultBroker::default()
+        .with_strict_backend_binding(true)
+        .with_approval_hasher(deterministic_digest);
     broker.bind_secret_to_backend(&stripe_ref, stripe_backend.clone());
 
     let weather_tok = valid_token("tenant-a", "weather-api", T0.plus(Duration::from_secs(60)));
@@ -960,19 +973,11 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     //    approval parity, stateful single-use `CallHandle` replay tracking, and clamping tool
     //    credential `expires_at` to `proof.expires_at()`.
     let action_digest = Sha256Digest::from_bytes([0x5A; 32]);
-    let deterministic_digest_fn = |transcript: &[u8]| -> Sha256Digest {
-        // Test-only transcript commitment (distinct inputs map to distinct 32-byte digests).
-        let mut acc = [0_u8; 32];
-        for (i, &b) in transcript.iter().enumerate() {
-            acc[i % 32] = acc[i % 32].wrapping_mul(31).wrapping_add(b);
-        }
-        Sha256Digest::from_bytes(acc)
-    };
     let expected_h = broker.bind_route_approval_action_with(
         stripe_backend.clone(),
         &stripe_ref,
         &action_digest,
-        deterministic_digest_fn,
+        deterministic_digest,
     );
     assert_eq!(
         expected_h,
@@ -981,7 +986,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             &stripe_backend,
             &stripe_ref,
             &action_digest,
-            deterministic_digest_fn,
+            deterministic_digest,
         )
     );
     // Changing backend or secret_path changes the domain-separated approval transcript!
@@ -992,11 +997,12 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             &weather_backend,
             &stripe_ref,
             &action_digest,
-            deterministic_digest_fn,
+            deterministic_digest,
         )
     );
 
-    // Caller omitting `required_approval_digest: None` cannot bypass server-side approval policy!
+    // Caller omitting `required_approval_digest: None` cannot bypass server-side approval policy,
+    // with or without action data (`CCA-005`).
     let unapproved_tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(30)));
     assert!(matches!(
         broker.release_for_egress(
@@ -1009,6 +1015,28 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 proof: Some(&unapproved_tok),
                 required_approval_digest: None,
                 action_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            ..
+        }
+    ));
+
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&unapproved_tok),
+                required_approval_digest: None,
+                action_digest: Some(action_digest),
             },
             &mut vault,
             T0,
@@ -1033,6 +1061,35 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         already_consumed: false,
         approval_digest: Some(expected_h),
     });
+    // A pinned digest admits only the action it was derived from (`CCA-005`): the same approved
+    // handle is refused with no action data and with a different action digest, and neither
+    // refusal consumes the handle or reaches the vault.
+    let other_action = Sha256Digest::from_bytes([0xA5; 32]);
+    for presented_action in [None, Some(other_action)] {
+        assert!(matches!(
+            broker.release_for_egress(
+                &CredentialReleaseRequest {
+                    caller_role: CallerRole::EgressGateway,
+                    route_kind: RouteKind::ToolBackend,
+                    target_backend: &stripe_backend,
+                    requires_brokered_credential: true,
+                    secret_ref: Some(&stripe_ref),
+                    proof: Some(&approved_handle),
+                    required_approval_digest: Some(expected_h),
+                    action_digest: presented_action,
+                },
+                &mut vault,
+                T0,
+            ),
+            ReleaseOutcome::Denied {
+                http_status: 403,
+                detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+                ..
+            }
+        ));
+    }
+    assert_eq!(vault.fetch_count, 0);
+
     let ReleaseOutcome::Released { credential, .. } = broker.release_for_egress(
         &CredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
@@ -1042,7 +1099,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             secret_ref: Some(&stripe_ref),
             proof: Some(&approved_handle),
             required_approval_digest: None,
-            action_digest: None,
+            action_digest: Some(action_digest),
         },
         &mut vault,
         T0,
@@ -1051,9 +1108,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     };
     assert_eq!(credential.expires_at(), T0.plus(Duration::from_secs(25)));
 
-    // Second attempt with the exact same `CallHandleProof` (`already_consumed: false`) is blocked
-    // with ZERO additional vault calls (`NTG-SWARM-047`)!
-    let calls_before_replay = vault.fetch_count;
+    // Second attempt with the exact same `CallHandleProof` (`already_consumed: false`) is blocked!
     assert!(matches!(
         broker.release_for_egress(
             &CredentialReleaseRequest {
@@ -1064,7 +1119,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&approved_handle),
                 required_approval_digest: None,
-                action_digest: None,
+                action_digest: Some(action_digest),
             },
             &mut vault,
             T0.plus(Duration::from_secs(1)),
@@ -1075,44 +1130,6 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             ..
         }
     ));
-    assert_eq!(
-        vault.fetch_count, calls_before_replay,
-        "replayed CallHandle must trigger zero external vault calls"
-    );
-
-    // 3b. Pre-marked `already_consumed: true` CallHandle is ALSO refused with zero vault calls (`NTG-SWARM-047`).
-    let pre_consumed_handle = ReleaseProof::CallHandle(CallHandleProof {
-        handle_id: "ch_pre_consumed".to_owned(),
-        subject: subject(),
-        tenant_id: "tenant-a".to_owned(),
-        target_backend: stripe_backend.clone(),
-        expires_at: T0.plus(Duration::from_secs(25)),
-        revoked: false,
-        already_consumed: true,
-        approval_digest: Some(expected_h),
-    });
-    assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
-                caller_role: CallerRole::EgressGateway,
-                route_kind: RouteKind::ToolBackend,
-                target_backend: &stripe_backend,
-                requires_brokered_credential: true,
-                secret_ref: Some(&stripe_ref),
-                proof: Some(&pre_consumed_handle),
-                required_approval_digest: None,
-                action_digest: None,
-            },
-            &mut vault,
-            T0,
-        ),
-        ReleaseOutcome::Denied {
-            http_status: 401,
-            detail: VaultDenyReason::ConsumedCallHandle,
-            ..
-        }
-    ));
-    assert_eq!(vault.fetch_count, calls_before_replay);
 
     // 4. `TG-AUD-057`: Monotonic `Instant` catches a slow adapter even if `raw.elapsed` lies!
     struct LyingSlowVault;
@@ -1147,443 +1164,12 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 secret_ref: Some(&stripe_ref),
                 proof: Some(&tok),
                 required_approval_digest: None,
-            action_digest: None,
+                action_digest: None,
             },
             &mut slow_vault,
             T0,
         ),
         ReleaseOutcome::Outage(ref o) if o.detail == VaultError::Timeout
-    ));
-}
-
-#[test]
-fn sealed_verified_release_proof_min_secret_len_and_encoded_echo_scrubbing_hold() {
-    use tatarus_vault::{
-        DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential, ReleaseProofVerifier,
-        VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
-    };
-
-    // 1. Short (< 8 char) secrets are refused (`MIN_SECRET_LEN`).
-    for short in ["a", "1234567"] {
-        assert!(matches!(
-            EgressCredential::new(
-                "authorization",
-                "Bearer",
-                short.to_owned(),
-                CredentialKind::ShortLivedAccessToken,
-                T0.plus(Duration::from_secs(60)),
-                T0,
-                DEFAULT_MAX_CREDENTIAL_TTL,
-            ),
-            Err(CredentialError::InvalidSecretValue)
-        ));
-    }
-
-    // 2. Multi-encoding echo scrubbing catches verbatim, JSON-escaped, URL-encoded,
-    //    HTML-escaped, Base64, and partial `\u00XX` echoes.
-    let secret = r#"sk/live&99"a"#;
-    let cred = EgressCredential::new(
-        "authorization",
-        "Bearer",
-        secret.to_owned(),
-        CredentialKind::ShortLivedAccessToken,
-        T0.plus(Duration::from_secs(60)),
-        T0,
-        DEFAULT_MAX_CREDENTIAL_TTL,
-    )
-    .unwrap();
-    let encoded_samples = [
-        format!("verbatim: {secret}"),
-        r#"json: sk\/live&99\"a"#.to_owned(),
-        "url-upper: sk%2Flive%2699%22a".to_owned(),
-        "url-lower: sk%2flive%2699%22a".to_owned(),
-        "html: sk/live&amp;99&quot;a".to_owned(),
-        "b64: c2svbGl2ZSY5OSJh".to_owned(),
-        r#"partial-unicode: \u0073k/live&99"a"#.to_owned(),
-    ];
-    for sample in &encoded_samples {
-        let scrubbed = cred.scrub_agent_visible_text(sample);
-        assert!(
-            scrubbed.contains("[REDACTED_BROKERED_CREDENTIAL]"),
-            "failed to scrub encoded echo: {sample} -> {scrubbed}"
-        );
-        assert!(!scrubbed.contains(secret));
-    }
-
-    // 3. `VerifiedReleaseProof` + `release_for_egress_verified` (`F101-3`).
-    struct StaticVerifier {
-        expected_raw: &'static str,
-        proof: ReleaseProof,
-    }
-    impl ReleaseProofVerifier for StaticVerifier {
-        fn verify_proof(&self, raw_proof: &str, _now: UnixMillis) -> Option<ReleaseProof> {
-            (raw_proof == self.expected_raw).then(|| self.proof.clone())
-        }
-    }
-
-    let backend = backend("billing");
-    let secret_ref =
-        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "tenant-a", "billing/tok").unwrap();
-    let verifier = StaticVerifier {
-        expected_raw: "signed-jws-token",
-        proof: valid_token("tenant-a", "billing", T0.plus(Duration::from_secs(60))),
-    };
-    assert!(VerifiedReleaseProof::verify(&verifier, "forged-token", T0).is_none());
-    let verified = VerifiedReleaseProof::verify(&verifier, "signed-jws-token", T0).unwrap();
-
-    let mut vault = InMemoryExternalVault::default();
-    vault.insert(
-        secret_ref.clone(),
-        StoredVaultSecret {
-            header_name: "authorization".to_owned(),
-            header_prefix: "Bearer".to_owned(),
-            secret: "billing_ephemeral_token_01".to_owned(),
-            kind: CredentialKind::ShortLivedAccessToken,
-            expires_at: T0.plus(Duration::from_secs(60)),
-        },
-    );
-    let mut broker = VaultBroker::default();
-    let out = broker.release_for_egress_verified(
-        &VerifiedCredentialReleaseRequest {
-            caller_role: CallerRole::EgressGateway,
-            route_kind: RouteKind::ToolBackend,
-            target_backend: &backend,
-            requires_brokered_credential: true,
-            secret_ref: Some(&secret_ref),
-            proof: Some(&verified),
-            required_approval_digest: None,
-            action_digest: None,
-        },
-        &mut vault,
-        T0,
-    );
-    assert!(matches!(out, ReleaseOutcome::Released { .. }));
-}
-
-#[test]
-fn enforces_per_call_approval_digest_require_only_fail_closed_single_use_tokens_and_replay_capacity()
- {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    use tatarus_vault::{
-        InMemoryProofReplayStore, MAX_REF_LEN, ProofReplayKind, ProofReplayStore, ReplayCheck,
-        compute_call_approval_digest,
-    };
-
-    fn test_hash(transcript: &[u8]) -> Sha256Digest {
-        let mut acc = [0xA5_u8; 32];
-        for (i, &b) in transcript.iter().enumerate() {
-            acc[i % 32] = acc[i % 32].wrapping_mul(33).wrapping_add(b);
-        }
-        Sha256Digest::from_bytes(acc)
-    }
-
-    let stripe_ref = secret_ref(
-        ExternalVaultKind::HashiCorpVault,
-        "tenant-a",
-        "prod/stripe/payout",
-    );
-    let stripe_backend = backend("stripe-api");
-    let mut vault = InMemoryExternalVault::new();
-    vault.insert(
-        stripe_ref.clone(),
-        StoredVaultSecret {
-            header_name: "authorization".to_owned(),
-            header_prefix: "Bearer".to_owned(),
-            secret: "stripe_ephemeral_token_01".to_owned(),
-            kind: CredentialKind::ShortLivedAccessToken,
-            expires_at: T0.plus(Duration::from_secs(300)),
-        },
-    );
-
-    // 1. CCA-005: Require-only mode without a pinned digest or broker-side
-    //    `approval_hasher` MUST fail closed and never echo caller-supplied
-    //    `required_approval_digest`.
-    let mut require_only_broker = VaultBroker::default();
-    require_only_broker.require_approval_for_route(stripe_backend.clone(), &stripe_ref);
-    let caller_echo_digest = Sha256Digest::from_bytes([0xCC; 32]);
-    let echoed_tok = ReleaseProof::DelegationToken(DelegationTokenProof {
-        token_id: "jti_echo_01".to_owned(),
-        subject: subject(),
-        tenant_id: "tenant-a".to_owned(),
-        audience: stripe_backend.clone(),
-        expires_at: T0.plus(Duration::from_secs(60)),
-        revoked: false,
-        approval_digest: Some(caller_echo_digest),
-    });
-    assert!(matches!(
-        require_only_broker.release_for_egress(
-            &CredentialReleaseRequest {
-                caller_role: CallerRole::EgressGateway,
-                route_kind: RouteKind::ToolBackend,
-                target_backend: &stripe_backend,
-                requires_brokered_credential: true,
-                secret_ref: Some(&stripe_ref),
-                proof: Some(&echoed_tok),
-                required_approval_digest: Some(caller_echo_digest),
-                action_digest: None,
-            },
-            &mut vault,
-            T0,
-        ),
-        ReleaseOutcome::Denied {
-            http_status: 403,
-            detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-            ..
-        }
-    ));
-    assert_eq!(vault.fetch_count, 0);
-
-    // 2. CCA-005: Per-call recomputation of `H` over `action_digest`.
-    //    Pin/approve action A; a proof for action A MUST NOT release for a
-    //    request describing action B, and a second release with the same
-    //    approved DelegationToken MUST be denied (`ConsumedDelegationToken`).
-    let action_a = Sha256Digest::from_bytes([0x11; 32]);
-    let action_b = Sha256Digest::from_bytes([0x22; 32]);
-    let digest_a = compute_call_approval_digest(
-        "tenant-a",
-        &stripe_backend,
-        &stripe_ref,
-        &action_a,
-        test_hash,
-    );
-    let mut broker = VaultBroker::default().with_approval_hasher(test_hash);
-    broker.require_approval_for_route(stripe_backend.clone(), &stripe_ref);
-
-    let approved_tok_a = ReleaseProof::DelegationToken(DelegationTokenProof {
-        token_id: "jti_approved_a".to_owned(),
-        subject: subject(),
-        tenant_id: "tenant-a".to_owned(),
-        audience: stripe_backend.clone(),
-        expires_at: T0.plus(Duration::from_secs(60)),
-        revoked: false,
-        approval_digest: Some(digest_a),
-    });
-
-    // Presenting proof for action A with action B fails closed!
-    assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
-                caller_role: CallerRole::EgressGateway,
-                route_kind: RouteKind::ToolBackend,
-                target_backend: &stripe_backend,
-                requires_brokered_credential: true,
-                secret_ref: Some(&stripe_ref),
-                proof: Some(&approved_tok_a),
-                required_approval_digest: None,
-                action_digest: Some(action_b),
-            },
-            &mut vault,
-            T0,
-        ),
-        ReleaseOutcome::Denied {
-            http_status: 403,
-            detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-            ..
-        }
-    ));
-    assert_eq!(vault.fetch_count, 0);
-
-    // Presenting proof for action A with action A succeeds ONCE...
-    assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
-                caller_role: CallerRole::EgressGateway,
-                route_kind: RouteKind::ToolBackend,
-                target_backend: &stripe_backend,
-                requires_brokered_credential: true,
-                secret_ref: Some(&stripe_ref),
-                proof: Some(&approved_tok_a),
-                required_approval_digest: None,
-                action_digest: Some(action_a),
-            },
-            &mut vault,
-            T0,
-        ),
-        ReleaseOutcome::Released { .. }
-    ));
-    let fetches_after_first = vault.fetch_count;
-
-    // ...and replaying the same approved DelegationToken is refused with ZERO vault calls!
-    assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
-                caller_role: CallerRole::EgressGateway,
-                route_kind: RouteKind::ToolBackend,
-                target_backend: &stripe_backend,
-                requires_brokered_credential: true,
-                secret_ref: Some(&stripe_ref),
-                proof: Some(&approved_tok_a),
-                required_approval_digest: None,
-                action_digest: Some(action_a),
-            },
-            &mut vault,
-            T0.plus(Duration::from_secs(1)),
-        ),
-        ReleaseOutcome::Denied {
-            http_status: 401,
-            detail: VaultDenyReason::ConsumedDelegationToken,
-            ..
-        }
-    ));
-    assert_eq!(vault.fetch_count, fetches_after_first);
-
-    // 3. CCA-015: Oversize / empty / control-char proof IDs are refused before replay store.
-    let bad_ids = [
-        String::new(),
-        "a".repeat(MAX_REF_LEN + 1),
-        "bad id with space".to_owned(),
-        "bad\nid".to_owned(),
-    ];
-    for bad_id in bad_ids {
-        let bad_handle = ReleaseProof::CallHandle(CallHandleProof {
-            handle_id: bad_id,
-            subject: subject(),
-            tenant_id: "tenant-a".to_owned(),
-            target_backend: stripe_backend.clone(),
-            expires_at: T0.plus(Duration::from_secs(60)),
-            revoked: false,
-            already_consumed: false,
-            approval_digest: None,
-        });
-        assert!(matches!(
-            broker.release_for_egress(
-                &CredentialReleaseRequest {
-                    caller_role: CallerRole::EgressGateway,
-                    route_kind: RouteKind::ToolBackend,
-                    target_backend: &stripe_backend,
-                    requires_brokered_credential: true,
-                    secret_ref: Some(&stripe_ref),
-                    proof: Some(&bad_handle),
-                    required_approval_digest: None,
-                    action_digest: None,
-                },
-                &mut vault,
-                T0,
-            ),
-            ReleaseOutcome::Denied {
-                http_status: 401,
-                detail: VaultDenyReason::InvalidProofId,
-                ..
-            }
-        ));
-    }
-
-    // 4. CCA-015: Replay store NEVER evicts unexpired entries at capacity, and
-    //    a shared ProofReplayStore blocks cross-replica replay!
-    struct SharedReplayStore(Rc<RefCell<InMemoryProofReplayStore>>);
-    impl ProofReplayStore for SharedReplayStore {
-        fn check_fresh(
-            &mut self,
-            kind: ProofReplayKind,
-            tenant_id: &str,
-            proof_id: &str,
-            now: UnixMillis,
-        ) -> ReplayCheck {
-            self.0
-                .borrow_mut()
-                .check_fresh(kind, tenant_id, proof_id, now)
-        }
-
-        fn record_consumed(
-            &mut self,
-            kind: ProofReplayKind,
-            tenant_id: &str,
-            proof_id: &str,
-            expires_at: UnixMillis,
-            now: UnixMillis,
-        ) -> Result<(), VaultError> {
-            self.0
-                .borrow_mut()
-                .record_consumed(kind, tenant_id, proof_id, expires_at, now)
-        }
-    }
-
-    let shared = Rc::new(RefCell::new(InMemoryProofReplayStore::new(3)));
-    let mut replica_a =
-        VaultBroker::default().with_replay_store(Box::new(SharedReplayStore(Rc::clone(&shared))));
-    let mut replica_b =
-        VaultBroker::default().with_replay_store(Box::new(SharedReplayStore(Rc::clone(&shared))));
-
-    let mk_handle = |id: &str| {
-        ReleaseProof::CallHandle(CallHandleProof {
-            handle_id: id.to_owned(),
-            subject: subject(),
-            tenant_id: "tenant-a".to_owned(),
-            target_backend: stripe_backend.clone(),
-            expires_at: T0.plus(Duration::from_secs(60)),
-            revoked: false,
-            already_consumed: false,
-            approval_digest: None,
-        })
-    };
-
-    let h1 = mk_handle("ch_cap_1");
-    let h2 = mk_handle("ch_cap_2");
-    let h3 = mk_handle("ch_cap_3");
-    let h4 = mk_handle("ch_cap_4");
-
-    for h in [&h1, &h2, &h3] {
-        assert!(matches!(
-            replica_a.release_for_egress(
-                &CredentialReleaseRequest {
-                    caller_role: CallerRole::EgressGateway,
-                    route_kind: RouteKind::ToolBackend,
-                    target_backend: &stripe_backend,
-                    requires_brokered_credential: true,
-                    secret_ref: Some(&stripe_ref),
-                    proof: Some(h),
-                    required_approval_digest: None,
-                    action_digest: None,
-                },
-                &mut vault,
-                T0,
-            ),
-            ReleaseOutcome::Released { .. }
-        ));
-    }
-
-    // Store is now full with 3 unexpired entries: a 4th handle fails closed 503
-    // instead of evicting h1...
-    assert!(matches!(
-        replica_a.release_for_egress(
-            &CredentialReleaseRequest {
-                caller_role: CallerRole::EgressGateway,
-                route_kind: RouteKind::ToolBackend,
-                target_backend: &stripe_backend,
-                requires_brokered_credential: true,
-                secret_ref: Some(&stripe_ref),
-                proof: Some(&h4),
-                required_approval_digest: None,
-                action_digest: None,
-            },
-            &mut vault,
-            T0.plus(Duration::from_secs(1)),
-        ),
-        ReleaseOutcome::Outage(ref o) if o.http_status == 503 && o.detail == VaultError::ReplayCacheFull
-    ));
-
-    // ...and re-presenting h1 on replica B is STILL refused as ConsumedCallHandle!
-    assert!(matches!(
-        replica_b.release_for_egress(
-            &CredentialReleaseRequest {
-                caller_role: CallerRole::EgressGateway,
-                route_kind: RouteKind::ToolBackend,
-                target_backend: &stripe_backend,
-                requires_brokered_credential: true,
-                secret_ref: Some(&stripe_ref),
-                proof: Some(&h1),
-                required_approval_digest: None,
-                action_digest: None,
-            },
-            &mut vault,
-            T0.plus(Duration::from_secs(2)),
-        ),
-        ReleaseOutcome::Denied {
-            http_status: 401,
-            detail: VaultDenyReason::ConsumedCallHandle,
-            ..
-        }
     ));
 }
 

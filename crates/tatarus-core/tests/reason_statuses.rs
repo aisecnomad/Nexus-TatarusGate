@@ -23,8 +23,11 @@
 //!
 //! `Reason` is `#[non_exhaustive]`, so a test in another crate cannot match it
 //! exhaustively. A reason added to the enum and to every `match` but not to
-//! `Reason::ALL` is therefore not seen here, or by any other test that walks
-//! `ALL`.
+//! `Reason::ALL` would therefore not be seen here, or by any other test that
+//! walks `ALL`. The test inside the crate,
+//! `all_names_every_reason_once_in_declaration_order`, is what catches that:
+//! its `match` has no wildcard arm, so the new reason does not compile until
+//! it is named there, and the names must equal `ALL`.
 
 use std::collections::BTreeSet;
 

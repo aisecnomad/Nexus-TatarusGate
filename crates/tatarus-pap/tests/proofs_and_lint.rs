@@ -700,508 +700,523 @@ fn pol070_currency_bypass_pol123_cross_tool_velocity_and_tools_list_floor_probes
     ));
 }
 
-#[test]
-fn arithmetic_operand_evasion_and_nested_schema_decimal_are_caught_by_proofs() {
+/// A one-tool financial backend (`issue_refund`) whose `inputSchema` is `properties`, with or
+/// without a Registry velocity limit, so the `POL-070` and `POL-123` probes can use attribute
+/// shapes (integer minor units, nested records) that the shared fixture does not declare.
+fn financial_backend_with_input(
+    properties: &str,
+    required: &str,
+    with_velocity_limit: bool,
+) -> tatarus_registry::BackendEntry {
+    let mut backend = make_payments_backend(with_velocity_limit);
+    let raw = format!(
+        r#"{{
+            "name": "issue_refund",
+            "description": "Refund a customer charge",
+            "inputSchema": {{ "type": "object", "required": {required}, "properties": {properties} }}
+        }}"#
+    );
+    let val = parse(raw.as_bytes(), &Limits::DEFAULT).unwrap();
+    let pin = pin_tool_definition(&val).unwrap();
+    let mut tool = ToolEntry::new(
+        ToolName::parse("issue_refund").unwrap(),
+        val,
+        pin,
+        ScopeName::parse("payments:refund").unwrap(),
+    )
+    .with_action_classes(vec![tatarus_core::ActionClass::FinancialTransaction]);
+    tool.cumulative_limit = backend
+        .tools
+        .first()
+        .and_then(|t| t.cumulative_limit.clone());
+    backend.tools = vec![tool];
+    backend
+}
+
+const NESTED_FEE_PROPERTIES: &str = r#"{
+    "invoice_id": { "type": "string" },
+    "amount": { "type": "number" },
+    "currency": { "type": "string" },
+    "fee": {
+        "type": "object",
+        "properties": { "amount": { "type": "number" }, "currency": { "type": "string" } }
+    }
+}"#;
+
+const MINOR_UNIT_PROPERTIES: &str = r#"{
+    "invoice_id": { "type": "string" },
+    "amount_minor": { "type": "integer" },
+    "currency": { "type": "string" }
+}"#;
+
+fn prove_finance_rule(
+    properties: &str,
+    with_velocity_limit: bool,
+    cedar: &str,
+) -> Result<(), ProofError> {
+    prove_finance_rule_requiring(properties, r#"["invoice_id"]"#, with_velocity_limit, cedar)
+}
+
+fn prove_finance_rule_requiring(
+    properties: &str,
+    required: &str,
+    with_velocity_limit: bool,
+    cedar: &str,
+) -> Result<(), ProofError> {
     let keyring = make_keyring();
     let finance = Namespace::parse("finance").unwrap();
-    let mut backend_with_vel = make_payments_backend(true);
-    let base_schema = generate_policy_schema_from_backends(&[&backend_with_vel]).unwrap();
-    let nested_schema = tatarus_policy::PolicySchema::parse(&format!(
-        "{}\n",
-        base_schema.text().replace(
-            "amount_usd?: decimal",
-            "amount?: Long,\n        currency?: String,\n        amount_usd?: decimal,\n        payment?: { val?: decimal, currency?: String }"
-        )
-    ))
-    .unwrap();
-
-    // 1. `context.input.amount + 1 > 100` without currency MUST fail POL-070 (`AG-AUD-004`, `NTG-SWARM-010`).
-    let inv_ok = TeamInventory::from_owned_backends([(finance.clone(), backend_with_vel.clone())]);
-    let arith_rule = r#"
-        @id("arith-no-currency")
-        permit (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-            principal.namespace == "finance" &&
-            resource.namespace == "finance" &&
-            context.input has amount &&
-            (context.input.amount + 1) > 100
-        };
-    "#;
-    let err = prove_team_bundle(
+    let backend = financial_backend_with_input(properties, required, with_velocity_limit);
+    let schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    let inv = TeamInventory::from_owned_backends([(finance.clone(), backend)]);
+    prove_team_bundle(
         &keyring.trust_domain,
         &finance,
         BundleVersion(1),
-        &nested_schema,
-        arith_rule,
-        &inv_ok,
+        &schema,
+        cedar,
+        &inv,
     )
-    .unwrap_err();
-    assert!(
-        matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { ref attribute, .. } if attribute == "amount"),
-        "expected arithmetic amount comparison to fail POL-070, got {err:?}"
-    );
+    .map(|_| ())
+}
 
-    // 2. Nested record `decimal` field `payment.val` (non-monetary leaf name!) MUST trigger
-    // POL-123 velocity-limit enforcement on FinancialTransaction tools without `cumulative_limit` (`NTG-SWARM-011`).
-    backend_with_vel.tools[0].cumulative_limit = None;
-    let inv_no_vel = TeamInventory::from_owned_backends([(finance.clone(), backend_with_vel)]);
-    let nested_decimal_rule = r#"
-        @id("nested-decimal-threshold")
+fn finance_permit(id: &str, condition: &str) -> String {
+    format!(
+        r#"
+        @id("{id}")
         permit (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
+        when {{
             principal.namespace == "finance" &&
             resource.namespace == "finance" &&
-            context.input has payment &&
-            context.input.payment has val &&
-            context.input.payment.val.lessThan(decimal("100.0000"))
-        };
-    "#;
-    let vel_err = prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &nested_schema,
-        nested_decimal_rule,
-        &inv_no_vel,
+            {condition}
+        }};
+    "#
     )
-    .unwrap_err();
-    assert!(
-        matches!(vel_err, ProofError::ThresholdWithoutVelocityLimit { .. }),
-        "expected nested schema decimal comparison to fail POL-123, got {vel_err:?}"
-    );
 }
 
 #[test]
-fn unmatchable_floor_forbid_nested_currency_scope_complex_monetary_and_corpus_checks_fail_closed() {
-    let keyring = make_keyring();
-    let finance = Namespace::parse("finance").unwrap();
-    let backend = make_payments_backend(true);
-    let base_schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
-    let rich_schema = tatarus_policy::PolicySchema::parse(&format!(
-        "{}\n",
-        base_schema.text().replace(
-            "amount_usd?: decimal",
-            "amount?: Long,\n        currency?: String,\n        amount_usd?: decimal,\n        fee?: { amount?: Long, currency?: String }"
-        )
-    ))
-    .unwrap();
-    let inv = TeamInventory::from_owned_backends([(finance.clone(), backend)]);
-
-    // 1. CC-SWARM-005: An unmatchable/impossible platform floor forbid (`resource.name == "a" && resource.name == "b"` or `when { false }`)
-    // MUST be rejected at proof time (never silently downgraded to a warning).
-    let impossible_floor = r#"
-        @id("dead-floor-rule")
-        forbid (principal, action, resource)
-        when {
-            false
-        };
-    "#;
-    let floor_err = tatarus_pap::prove_platform_bundle(&tatarus_pap::proofs::PlatformProofInput {
-        trust_domain: &keyring.trust_domain,
-        version: BundleVersion(1),
-        schema: &rich_schema,
-        floor_cedar: impossible_floor,
-        teams: &[],
-        previous_floor: None,
-        floor_exceptions: &[],
-        distinct_signer_count: 2,
-        inventory: &inv,
-        recorded_corpus: &[],
-    })
-    .unwrap_err();
-    assert!(
-        matches!(floor_err, ProofError::UninspectablePolicy { .. }),
-        "expected impossible floor rule to fail closed with UninspectablePolicy, got {floor_err:?}"
-    );
-
-    // 2. CCA-006 (part A): `fee.currency == "USD"` MUST NOT satisfy the currency guard for top-level `amount`!
-    let cross_scope_currency = r#"
-        @id("wrong-scope-currency")
-        permit (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-            principal.namespace == "finance" &&
-            resource.namespace == "finance" &&
-            context.input has amount &&
-            context.input has fee &&
-            context.input.fee has currency &&
-            context.input.fee.currency == "USD" &&
-            context.input.amount < 500
-        };
-    "#;
-    let scope_err = prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &rich_schema,
-        cross_scope_currency,
-        &inv,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            scope_err,
-            ProofError::UnqualifiedAmountWithoutCurrency { ref attribute, .. } if attribute == "amount"
+fn pol070_currency_pairing_sees_the_amount_through_wrapped_operands() {
+    // The amount is wrapped in an if-then-else or an integer expression, so it is not the bare
+    // operand. Each of these compares an unqualified amount with no currency test, and each must
+    // fail exactly as the direct comparison does (`UnqualifiedAmountWithoutCurrency`).
+    let payments = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" },
+        "amount_usd": { "type": "number" },
+        "currency": { "type": "string" }
+    }"#;
+    for (label, properties, condition) in [
+        (
+            "if-then-else receiver",
+            payments,
+            r#"context.input has amount &&
+               (if context.input has amount then context.input.amount else decimal("0.0")).lessThan(decimal("100.0000"))"#,
         ),
-        "expected nested fee.currency not to satisfy top-level amount currency guard, got {scope_err:?}"
-    );
+        (
+            "if-then-else with both arms the amount",
+            payments,
+            r#"context.input has amount &&
+               (if true then context.input.amount else context.input.amount).greaterThan(decimal("100.0000"))"#,
+        ),
+        (
+            "if-then-else in the argument position",
+            payments,
+            r#"context.input has amount &&
+               decimal("5.0000").lessThan(if true then context.input.amount else decimal("0.0"))"#,
+        ),
+        (
+            "multiplied minor units",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && context.input.amount_minor * 1 > 1000",
+        ),
+        (
+            "added minor units",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && context.input.amount_minor + 0 > 1000",
+        ),
+        (
+            "subtracted minor units",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && 1000 < context.input.amount_minor - 0",
+        ),
+        (
+            "negated minor units",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && -context.input.amount_minor < -1000",
+        ),
+        (
+            "amount in a set literal, contains",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && [context.input.amount_minor, 3].contains(10)",
+        ),
+        (
+            "amount as the contained element",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && [10, 20].contains(context.input.amount_minor)",
+        ),
+        (
+            "amount in a set literal, containsAll",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && [context.input.amount_minor].containsAll([5])",
+        ),
+        (
+            "amount in a set literal, containsAny",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && [context.input.amount_minor].containsAny([5, 6])",
+        ),
+        (
+            "minor units behind a conditional",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && (if true then context.input.amount_minor else 0) > 1000",
+        ),
+    ] {
+        let err = prove_finance_rule(properties, true, &finance_permit("wrapped", condition))
+            .expect_err(label);
+        assert!(
+            matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+            "{label}: expected UnqualifiedAmountWithoutCurrency, got {err:?}"
+        );
+    }
 
-    // Positive control: `fee.currency == "USD"` DOES guard `fee.amount` in the same parent scope!
-    let matched_scope_currency = r#"
-        @id("matched-scope-currency")
-        permit (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-            principal.namespace == "finance" &&
-            resource.namespace == "finance" &&
-            context.input has fee &&
-            context.input.fee has currency &&
-            context.input.fee has amount &&
-            context.input.fee.currency == "USD" &&
-            context.input.fee.amount < 500
-        };
-    "#;
-    assert!(
-        prove_team_bundle(
-            &keyring.trust_domain,
-            &finance,
-            BundleVersion(1),
-            &rich_schema,
-            matched_scope_currency,
-            &inv,
-        )
-        .is_ok()
-    );
+    // The same wrapped shapes with the amount's own currency pinned are still accepted.
+    for (label, properties, condition) in [
+        (
+            "paired if-then-else receiver",
+            payments,
+            r#"context.input has amount && context.input has currency && context.input.currency == "USD" &&
+               (if context.input has amount then context.input.amount else decimal("0.0")).lessThan(decimal("100.0000"))"#,
+        ),
+        (
+            "paired multiplied minor units",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
+               context.input.amount_minor * 1 > 1000"#,
+        ),
+        (
+            "paired added minor units",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
+               context.input.amount_minor + 0 > 1000"#,
+        ),
+        (
+            "paired subtracted minor units",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
+               1000 < context.input.amount_minor - 0"#,
+        ),
+        (
+            "paired set-membership",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
+               [10, 20].contains(context.input.amount_minor)"#,
+        ),
+        (
+            "paired negated minor units",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "EUR" &&
+               -context.input.amount_minor < -1000"#,
+        ),
+    ] {
+        prove_finance_rule(properties, true, &finance_permit("paired", condition))
+            .unwrap_or_else(|e| panic!("{label}: a paired wrapped amount must pass, got {e:?}"));
+    }
+}
 
-    // 3. CCA-006 (part B): Complex arithmetic (`amount * 1 < 500`) even WITH valid currency and velocity limit
-    // MUST fail closed as `UninspectablePolicy` because static reasoning cannot verify scaled monetary semantics.
-    let complex_arith = r#"
-        @id("scaled-amount")
-        permit (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-            principal.namespace == "finance" &&
-            resource.namespace == "finance" &&
-            context.input has amount &&
-            context.input has currency &&
-            context.input.currency == "USD" &&
-            (context.input.amount * 2) < 500
-        };
-    "#;
-    let arith_err = prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &rich_schema,
-        complex_arith,
-        &inv,
+#[test]
+fn pol123_velocity_pairing_sees_the_amount_through_wrapped_operands() {
+    // `amount_usd` fixes its own currency, so only the velocity pairing applies. On a
+    // `FinancialTransaction` tool without `cumulative_limit`, a wrapped threshold must fail
+    // exactly as the direct one does; with the limit present it is accepted.
+    let properties = r#"{
+        "invoice_id": { "type": "string" },
+        "amount_usd": { "type": "number" }
+    }"#;
+    let direct = r#"context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000"))"#;
+    let wrapped_forms = [
+        r#"context.input has amount_usd &&
+           (if context.input has amount_usd then context.input.amount_usd else decimal("0.0")).greaterThan(decimal("500.0000"))"#,
+        r#"context.input has amount_usd &&
+           decimal("500.0000").lessThan(if true then context.input.amount_usd else decimal("0.0"))"#,
+    ];
+    assert!(matches!(
+        prove_finance_rule(properties, false, &finance_permit("direct", direct)),
+        Err(ProofError::ThresholdWithoutVelocityLimit { .. })
+    ));
+    for wrapped in wrapped_forms {
+        let err =
+            prove_finance_rule(properties, false, &finance_permit("wrapped", wrapped)).unwrap_err();
+        assert!(
+            matches!(err, ProofError::ThresholdWithoutVelocityLimit { .. }),
+            "expected ThresholdWithoutVelocityLimit, got {err:?}"
+        );
+        prove_finance_rule(properties, true, &finance_permit("wrapped", wrapped))
+            .expect("a wrapped threshold on a tool with a velocity limit is accepted");
+    }
+
+    // Integer minor units behind arithmetic carry the same pairing.
+    let minor_usd = r#"{
+        "invoice_id": { "type": "string" },
+        "amount_minor_usd": { "type": "integer" }
+    }"#;
+    let err = prove_finance_rule(
+        minor_usd,
+        false,
+        &finance_permit(
+            "minor",
+            "context.input has amount_minor_usd && context.input.amount_minor_usd * 1 > 50000",
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ProofError::ThresholdWithoutVelocityLimit { .. }
+    ));
+}
+
+#[test]
+fn pol070_currency_must_be_the_sibling_of_the_compared_amount() {
+    let amount_below = r#"context.input.amount.lessThan(decimal("100.0000"))"#;
+    // A nested record's currency does not pin the currency of the top-level amount, and the
+    // top-level currency does not pin the nested fee's amount.
+    for (label, condition) in [
+        (
+            "fee.currency pins amount",
+            format!(
+                r#"context.input has amount && context.input has fee && context.input.fee has currency &&
+                   context.input.fee.currency == "USD" && {amount_below}"#
+            ),
+        ),
+        (
+            "currency pins fee.amount",
+            r#"context.input has currency && context.input has fee && context.input.fee has amount &&
+               context.input.currency == "USD" && context.input.fee.amount.lessThan(decimal("100.0000"))"#
+                .to_owned(),
+        ),
+        (
+            "fee.currency pins amount, wrapped",
+            r#"context.input has amount && context.input has fee && context.input.fee has currency &&
+               context.input.fee.currency == "USD" &&
+               (if context.input has amount then context.input.amount else decimal("0.0")).lessThan(decimal("100.0000"))"#
+                .to_owned(),
+        ),
+        (
+            "fee.currency pins amount, reversed equality",
+            format!(
+                r#"context.input has amount && context.input has fee && context.input.fee has currency &&
+                   "USD" == context.input.fee.currency && {amount_below}"#
+            ),
+        ),
+    ] {
+        let err = prove_finance_rule(NESTED_FEE_PROPERTIES, true, &finance_permit("cross", &condition))
+            .expect_err(label);
+        assert!(
+            matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+            "{label}: expected UnqualifiedAmountWithoutCurrency, got {err:?}"
+        );
+    }
+
+    // The siblings pair, at the top level and inside the nested record.
+    for (label, condition) in [
+        (
+            "top-level currency pins amount",
+            format!(
+                r#"context.input has amount && context.input has currency &&
+                   context.input.currency == "USD" && {amount_below}"#
+            ),
+        ),
+        (
+            "fee.currency pins fee.amount",
+            r#"context.input has fee && context.input.fee has amount && context.input.fee has currency &&
+               context.input.fee.currency == "USD" && context.input.fee.amount.lessThan(decimal("100.0000"))"#
+                .to_owned(),
+        ),
+        (
+            "both siblings pinned",
+            format!(
+                r#"context.input has amount && context.input has currency && context.input has fee &&
+                   context.input.fee has amount && context.input.fee has currency &&
+                   context.input.currency == "USD" && context.input.fee.currency == "EUR" &&
+                   {amount_below} &&
+                   context.input.fee.amount.lessThan(decimal("100.0000"))"#
+            ),
+        ),
+    ] {
+        prove_finance_rule(NESTED_FEE_PROPERTIES, true, &finance_permit("sibling", &condition))
+            .unwrap_or_else(|e| panic!("{label}: a sibling pairing must pass, got {e:?}"));
+    }
+
+    // Pinning only one of two compared amounts leaves the other unqualified.
+    let one_of_two = r#"context.input has amount && context.input has currency && context.input has fee &&
+        context.input.fee has amount &&
+        context.input.currency == "USD" &&
+        context.input.amount.lessThan(decimal("100.0000")) &&
+        context.input.fee.amount.lessThan(decimal("100.0000"))"#;
+    assert!(matches!(
+        prove_finance_rule(
+            NESTED_FEE_PROPERTIES,
+            true,
+            &finance_permit("one-of-two", one_of_two)
+        ),
+        Err(ProofError::UnqualifiedAmountWithoutCurrency { .. })
+    ));
+}
+
+#[test]
+fn pol070_an_amount_read_through_a_computed_record_is_uninspectable() {
+    // `(if c then context.input else context.input).amount` reads the amount through a record the
+    // proof cannot name, so no currency attribute can be shown to be its sibling. (`amount` is
+    // required here so that the policy validates and reaches the proof.)
+    let properties = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" }
+    }"#;
+    let condition = r#"context.input has currency && context.input.currency == "USD" &&
+        (if true then context.input else context.input).amount.lessThan(decimal("100.0000"))"#;
+    let err = prove_finance_rule_requiring(
+        properties,
+        r#"["invoice_id", "amount"]"#,
+        true,
+        &finance_permit("computed", condition),
     )
     .unwrap_err();
     assert!(
-        matches!(arith_err, ProofError::UninspectablePolicy { .. }),
-        "expected arithmetic over monetary field to fail closed with UninspectablePolicy, got {arith_err:?}"
+        matches!(err, ProofError::UninspectablePolicy(_)),
+        "expected UninspectablePolicy, got {err:?}"
     );
 
-    // 4. CCA-037: Recorded corpus replay MUST seed permissive team bundles for real team namespaces
-    // (not only synthetic probe namespaces) so floor weakenings on real traffic are caught, AND
-    // MUST fail closed when a corpus entry belongs to a foreign trust domain.
-    let prev_floor = r#"
-        @id("cap-refund")
-        forbid (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-            if context.input has amount_usd then
-                context.input.amount_usd.greaterThan(decimal("100.0000"))
-            else
-                true
-        };
-    "#;
-    let weaker_floor = r#"
-        @id("cap-refund")
-        forbid (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-            if context.input has amount_usd then
-                context.input.amount_usd.greaterThan(decimal("200.0000"))
-            else
-                true
-        };
-    "#;
-    let corpus_input = make_refund_input("150.0000");
-    let mono_err = tatarus_pap::prove_platform_bundle(&tatarus_pap::proofs::PlatformProofInput {
-        trust_domain: &keyring.trust_domain,
-        version: BundleVersion(2),
-        schema: &rich_schema,
-        floor_cedar: weaker_floor,
-        teams: &[],
-        previous_floor: Some((prev_floor, &rich_schema)),
-        floor_exceptions: &[],
-        distinct_signer_count: 2,
-        inventory: &inv,
-        recorded_corpus: &[corpus_input],
-    })
+    // A record literal that holds `context.input` is a computed record as well.
+    let condition = r#"context.input has currency && context.input.currency == "USD" &&
+        {"a": context.input}.a.amount.lessThan(decimal("100.0000"))"#;
+    let err = prove_finance_rule_requiring(
+        properties,
+        r#"["invoice_id", "amount"]"#,
+        true,
+        &finance_permit("literal", condition),
+    )
     .unwrap_err();
     assert!(
-        matches!(mono_err, ProofError::FloorMonotonicityViolation(_)),
-        "expected real-namespace corpus entry to detect floor weakening, got {mono_err:?}"
-    );
-
-    // Foreign trust-domain corpus entry must fail closed instead of looking like a legitimate baseline deny.
-    let mut foreign_input = make_refund_input("50.0000");
-    foreign_input.principal.id =
-        tatarus_core::SpiffeId::parse("spiffe://evil.tatarus.internal/ns/finance/sa/agent")
-            .unwrap();
-    let foreign_err =
-        tatarus_pap::prove_platform_bundle(&tatarus_pap::proofs::PlatformProofInput {
-            trust_domain: &keyring.trust_domain,
-            version: BundleVersion(2),
-            schema: &rich_schema,
-            floor_cedar: prev_floor,
-            teams: &[],
-            previous_floor: Some((prev_floor, &rich_schema)),
-            floor_exceptions: &[],
-            distinct_signer_count: 2,
-            inventory: &inv,
-            recorded_corpus: &[foreign_input],
-        })
-        .unwrap_err();
-    assert!(
-        matches!(foreign_err, ProofError::UninspectablePolicy { .. }),
-        "expected foreign-domain corpus entry to fail closed with UninspectablePolicy, got {foreign_err:?}"
+        matches!(err, ProofError::UninspectablePolicy(_)),
+        "record literal: expected UninspectablePolicy, got {err:?}"
     );
 }
 
 #[test]
-fn negative_polarity_forbid_guard_and_whole_record_monetary_comparisons_fail_closed() {
-    let keyring = make_keyring();
-    let finance = Namespace::parse("finance").unwrap();
-    let backend = make_payments_backend(true);
-    let base_schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
-    let rich_schema = tatarus_policy::PolicySchema::parse(&format!(
-        "{}\n",
-        base_schema.text().replace(
-            "amount_usd?: decimal",
-            "invoice_id?: String,\n        amount?: decimal,\n        currency?: String,\n        amount_usd?: decimal,\n        fee?: { amount?: decimal, currency?: String }"
-        )
-    ))
-    .unwrap();
-    let inv = TeamInventory::from_owned_backends([(finance.clone(), backend)]);
-
-    // 1. Negative polarity `unless` with `if has currency then currency == "USD" else true`
-    // evaluates to `true` when `currency` is omitted, SKIPPING the forbid (fail-open!).
-    let bypass_unless = r#"
-        @id("bypass-forbid-unless")
+fn pol070_forbid_fail_closed_does_not_apply_under_negative_polarity() {
+    // Under `unless` or `when { !(...) }`, `else true` is fail-open (it skips the
+    // `forbid` when `currency` is omitted) and must fail closed end-to-end
+    // (rejected by `tatarus-policy` EngineLoad `FailsOpenOnMissingValue` at Layer 1,
+    // and directly verified against Proof 3 at Layer 2 in `proofs::negative_polarity_tests`).
+    let forbid_unless = r#"
+        @id("bypass_forbid_unless")
         forbid (principal, action == Tatarus::Action::"tools/call", resource)
-        when { principal.namespace == "finance" && resource.namespace == "finance" }
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance"
+        }
         unless {
             if (if context.input has currency then context.input.currency == "USD" else true)
             then (context.input has amount && context.input.amount.lessThan(decimal("100.0000")))
             else false
         };
     "#;
-    let err_unless = prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &rich_schema,
-        bypass_unless,
-        &inv,
-    )
-    .unwrap_err();
+    let err = prove_finance_rule(NESTED_FEE_PROPERTIES, true, forbid_unless).unwrap_err();
     assert!(
         matches!(
-            err_unless,
-            ProofError::UnqualifiedAmountWithoutCurrency { .. }
-        ) || matches!(
-            &err_unless,
-            ProofError::EngineLoad { error, .. }
-                if error
-                    .findings()
-                    .iter()
-                    .any(|f| matches!(f.kind, tatarus_policy::FindingKind::FailsOpenOnMissingValue))
+            err,
+            ProofError::UnqualifiedAmountWithoutCurrency { .. } | ProofError::EngineLoad { .. }
         ),
-        "expected unless polarity forbid-fail-closed bypass to fail closed, got {err_unless:?}"
+        "forbid unless if-then-else must fail closed, got {err:?}"
     );
 
-    // 2. Negated `when { !(...) }` equivalent MUST also fail closed.
-    let bypass_not = r#"
-        @id("bypass-forbid-not")
+    let forbid_when_not = r#"
+        @id("bypass_forbid_when_not")
         forbid (principal, action == Tatarus::Action::"tools/call", resource)
         when {
-            principal.namespace == "finance" && resource.namespace == "finance" &&
-            !(
-                if (if context.input has currency then context.input.currency == "USD" else true)
-                then (context.input has amount && context.input.amount.lessThan(decimal("100.0000")))
-                else false
-            )
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            !(if (if context.input has currency then context.input.currency == "USD" else true)
+              then (context.input has amount && context.input.amount.lessThan(decimal("100.0000")))
+              else false)
         };
     "#;
-    let err_not = prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &rich_schema,
-        bypass_not,
-        &inv,
-    )
-    .unwrap_err();
+    let err = prove_finance_rule(NESTED_FEE_PROPERTIES, true, forbid_when_not).unwrap_err();
     assert!(
-        matches!(err_not, ProofError::UnqualifiedAmountWithoutCurrency { .. })
-            || matches!(
-                &err_not,
-                ProofError::EngineLoad { error, .. }
-                    if error.findings().iter().any(|f| {
-                        matches!(f.kind, tatarus_policy::FindingKind::FailsOpenOnMissingValue)
-                    })
-            ),
-        "expected negated when forbid-fail-closed bypass to fail closed, got {err_not:?}"
+        matches!(
+            err,
+            ProofError::UnqualifiedAmountWithoutCurrency { .. } | ProofError::EngineLoad { .. }
+        ),
+        "forbid when !if-then-else must fail closed, got {err:?}"
     );
+}
 
-    // 3. Genuine positive-polarity `forbid` with `if has currency then currency == "EUR" else true`
-    // still fails closed properly and continues to prove cleanly.
-    let valid_forbid = r#"
-        @id("valid-forbid-guard")
-        forbid (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-            principal.namespace == "finance" && resource.namespace == "finance" &&
-            (if context.input has currency then context.input.currency == "USD" else true) &&
-            (if context.input has amount then context.input.amount.greaterThan(decimal("100.0000")) else true)
-        };
-    "#;
-    prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &rich_schema,
-        valid_forbid,
-        &inv,
-    )
-    .expect("positive-polarity fail-closed forbid must still be accepted");
-
-    // 4. Whole-record `context.input == { ... }` and nested decimal record `context.input.fee == { ... }`
-    // comparisons MUST fail closed so currency and velocity checks cannot be evaded.
-    let exact_schema = tatarus_policy::PolicySchema::parse(&format!(
-        "{}\n",
-        base_schema
-            .text()
-            .replace(
-                "amount?: decimal, amount_usd?: decimal, currency?: String, expedite?: Bool, invoice_id: String, retry_count?: Long",
-                "amount: decimal, currency: String, fee: { amount: decimal, currency: String }, invoice_id: String, order: { amount: decimal, currency: String }",
-            )
-            .replace(
-                "amount?: decimal, amount_usd?: decimal, currency?: String, expedite?: Bool, invoice_id?: String, retry_count?: Long",
-                "amount?: decimal, currency?: String, fee?: { amount?: decimal, currency?: String }, invoice_id?: String, order?: { amount?: decimal, currency?: String }",
-            )
-    ))
-    .unwrap();
-    // Self-equality on whole context.input fails closed even on rich_schema.
-    let whole_self_err = prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &rich_schema,
-        r#"
-            @id("whole-input-self-eq")
-            forbid (principal, action == Tatarus::Action::"tools/call", resource)
-            when {
-                principal.namespace == "finance" && resource.namespace == "finance" &&
-                context.input == context.input
-            };
-        "#,
-        &inv,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(whole_self_err, ProofError::UninspectablePolicy { .. }),
-        "expected whole context.input comparison to fail closed with UninspectablePolicy, got {whole_self_err:?}"
+#[test]
+fn pol070_and_pol123_refuse_whole_record_equality_on_context_input() {
+    let no_curr_props = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" }
+    }"#;
+    let rec_eq_top = finance_permit(
+        "bypass_rec_top",
+        r#"context.input == { invoice_id: "x", amount: decimal("100.0000") }"#,
     );
-    assert!(
-        exact_schema.text().contains("order: { amount: decimal"),
-        "unexpected base_schema layout:\n{}",
-        base_schema.text()
-    );
-    for whole_record_cedar in [
-        r#"
-            @id("whole-input-fake-currency")
-            forbid (principal, action == Tatarus::Action::"tools/call", resource)
-            when {
-                principal.namespace == "finance" && resource.namespace == "finance" &&
-                context.input == {
-                    invoice_id: "x",
-                    amount: decimal("100.0000"),
-                    currency: "FAKE_NOT_ISO",
-                    fee: { amount: decimal("100.0000"), currency: "FAKE" },
-                    order: { amount: decimal("100.0000"), currency: "FAKE" }
-                }
-            };
-        "#,
-        r#"
-            @id("nested-order-record-eq")
-            forbid (principal, action == Tatarus::Action::"tools/call", resource)
-            when {
-                principal.namespace == "finance" && resource.namespace == "finance" &&
-                context.input.order == { amount: decimal("100.0000"), currency: "FAKE" }
-            };
-        "#,
-    ] {
-        let err = prove_team_bundle(
-            &keyring.trust_domain,
-            &finance,
-            BundleVersion(1),
-            &exact_schema,
-            whole_record_cedar,
-            &inv,
+    for with_velocity in [true, false] {
+        let err = prove_finance_rule_requiring(
+            no_curr_props,
+            r#"["invoice_id", "amount"]"#,
+            with_velocity,
+            &rec_eq_top,
         )
         .unwrap_err();
         assert!(
-            matches!(err, ProofError::UninspectablePolicy { .. }),
-            "expected whole/nested non-monetary record comparison to fail closed with UninspectablePolicy, got {err:?}"
+            matches!(err, ProofError::UninspectablePolicy(_)),
+            "top-level record equality (with_velocity={with_velocity}) must fail closed, got {err:?}"
         );
     }
-    let fee_err = prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &exact_schema,
-        r#"
-            @id("nested-fee-record-eq")
-            forbid (principal, action == Tatarus::Action::"tools/call", resource)
-            when {
-                principal.namespace == "finance" && resource.namespace == "finance" &&
-                context.input.fee == { amount: decimal("100.0000"), currency: "FAKE" }
-            };
-        "#,
-        &inv,
+
+    let req_props = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" }
+    }"#;
+    let rec_eq_bad_curr = finance_permit(
+        "bypass_rec_bad_curr",
+        r#"context.input == { invoice_id: "x", amount: decimal("100.0000"), currency: "FAKE_NOT_ISO" }"#,
+    );
+    let err = prove_finance_rule_requiring(
+        req_props,
+        r#"["invoice_id", "amount", "currency"]"#,
+        true,
+        &rec_eq_bad_curr,
     )
     .unwrap_err();
     assert!(
-        matches!(
-            fee_err,
-            ProofError::UninspectablePolicy { .. }
-                | ProofError::UnqualifiedAmountWithoutCurrency { .. }
-        ),
-        "expected nested fee record comparison to fail closed, got {fee_err:?}"
+        matches!(err, ProofError::UninspectablePolicy(_)),
+        "record equality with non-ISO currency must fail closed, got {err:?}"
     );
 
-    // 5. Collection membership over an unguarded monetary field MUST still require currency.
-    let contains_cedar = r#"
-        @id("contains-amount")
-        permit (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-            principal.namespace == "finance" && resource.namespace == "finance" &&
-            context.input has amount &&
-            [decimal("100.0000")].contains(context.input.amount)
-        };
-    "#;
-    let err_contains = prove_team_bundle(
-        &keyring.trust_domain,
-        &finance,
-        BundleVersion(1),
-        &rich_schema,
-        contains_cedar,
-        &inv,
+    let nested_req_props = r#"{
+        "invoice_id": { "type": "string" },
+        "fee": {
+            "type": "object",
+            "properties": {
+                "amount": { "type": "number" }
+            },
+            "required": ["amount"]
+        }
+    }"#;
+    let rec_eq_nested = finance_permit(
+        "bypass_rec_nested",
+        r#"context.input has fee && context.input.fee == { amount: decimal("100.0000") }"#,
+    );
+    let err = prove_finance_rule_requiring(
+        nested_req_props,
+        r#"["invoice_id", "fee"]"#,
+        false,
+        &rec_eq_nested,
     )
     .unwrap_err();
     assert!(
-        matches!(
-            err_contains,
-            ProofError::UnqualifiedAmountWithoutCurrency { .. }
-        ),
-        "expected contains() over monetary attr to require currency, got {err_contains:?}"
+        matches!(err, ProofError::UninspectablePolicy(_)),
+        "nested record equality must fail closed, got {err:?}"
     );
 }

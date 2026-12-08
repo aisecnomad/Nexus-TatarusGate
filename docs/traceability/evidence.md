@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 344 of 3,889 requirements have an entry (305 of 2,757 security-critical): 4 full and 340 partial, over 603 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 626 named tests.
 
 ## By section
 
@@ -24,7 +24,7 @@ Branch `main`. 344 of 3,889 requirements have an entry (305 of 2,757 security-cr
 | Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 6 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
@@ -2148,12 +2148,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Comparing unqualified `context.input.amount` without an ISO 4217 `currency` equality check fails with `UnqualifiedAmountWithoutCurrency`; pairing `currency == "EUR"` or using `amount_usd` passes.
+**Shows.** Comparing unqualified `context.input.amount` without an ISO 4217 `currency` equality check fails with `UnqualifiedAmountWithoutCurrency`; pairing `currency == "EUR"` or using `amount_usd` passes. The amount is found wherever it sits in a comparison operand: inside an `if`, under addition, subtraction, multiplication or negation of integer minor units, or in a set that `contains`, `containsAll` or `containsAny` tests, it is refused without its currency and accepted with it. The currency must be the attribute beside the amount: `context.input.fee.currency` does not pair `context.input.amount`, and `context.input.currency` does not pair `context.input.fee.amount`. An amount read through a record computed from `context` by an `if` or a record literal fails with `UninspectablePolicy`.
 
-**Does not show.** Runtime currency conversion at Gate 4.
+**Does not show.** Runtime currency conversion at Gate 4. An amount that is not an operand of a comparison, a `decimal` ordering method or a set-membership method (for example one passed to a method not listed here) is not inspected.
 
 Tests:
 - `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+- `tatarus-pap::proofs_and_lint::pol070_an_amount_read_through_a_computed_record_is_uninspectable`
+- `tatarus-pap::proofs_and_lint::pol070_currency_must_be_the_sibling_of_the_compared_amount`
+- `tatarus-pap::proofs_and_lint::pol070_currency_pairing_sees_the_amount_through_wrapped_operands`
 
 ### POL-075: A trust tier runs from 0 to 3
 
@@ -2194,12 +2197,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A policy defining a per-call monetary threshold on a `FinancialTransaction` tool whose Registry `ToolEntry` has `cumulative_limit: None` is rejected with `ThresholdWithoutVelocityLimit`.
+**Shows.** A policy defining a per-call monetary threshold on a `FinancialTransaction` tool whose Registry `ToolEntry` has `cumulative_limit: None` is rejected with `ThresholdWithoutVelocityLimit`, also when the amount is wrapped in an `if` or in integer arithmetic inside the comparison, or sits in a set that `contains`, `containsAll` or `containsAny` tests.
 
 **Does not show.** PostgreSQL running-total enforcement in the Token Service (`POL-124..125`).
 
 Tests:
 - `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+- `tatarus-pap::proofs_and_lint::pol123_velocity_pairing_sees_the_amount_through_wrapped_operands`
 
 ### POL-125: The running total is reserved in the same transaction as the mint
 
@@ -2601,6 +2605,46 @@ Partial; not security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding`
+
+### MED-026: A temporary exception is quarantined immediately when its review date expires
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** With a test clock, a backend recorded as a temporary exception is not quarantined one millisecond before its review date and is quarantined at that date and after it. From then on `Registry::check_tools_list_at` answers `HiddenQuarantined` for every definition that still matches its pin, and the pin gate lists none of them and refuses a call to each (`Reason::ToolUnavailable` at `Stage::Validate`). The gate records one `DriftKind::BackendQuarantined` finding for the backend, even when the server's list is empty, and still reports a drifted, unregistered or unpinnable definition, a duplicate and an unnamed one as such: a quarantine hides what would have been visible and removes no evidence. A quarantined backend is never reported as an exact match, even one that registers and serves nothing.
+
+**Does not show.** The controller, which the requirement names beside the Registry, does not read these verdicts, and no request reaches the gate through the Engine or the PEP: both are built to the level of primitives.
+
+Tests:
+- `tatarus-registry::suite::drift::a_matching_pin_does_not_outlive_the_review_of_a_temporary_exception`
+- `tatarus-registry::suite::drift::a_quarantined_backend_still_reports_a_change_as_a_change`
+- `tatarus-registry::suite::drift::a_quarantined_backend_still_reports_a_definition_it_cannot_judge_as_invalid`
+- `tatarus-registry::suite::drift::backend_quarantined_at_follows_the_review_schedule_and_knows_no_stranger`
+- `tatarus-registry::lib::drift::tests::a_quarantined_list_is_never_exact_even_when_nothing_is_registered_or_served`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_temporary_exception_serves_and_runs_nothing_from_its_review_date`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_still_reports_a_drifted_definition_as_drifted`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_still_reports_an_unregistered_tool_and_an_unpinnable_one`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_still_reports_a_duplicate_and_an_unnamed_definition`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_that_serves_nothing_is_still_reported_once`
+
+### MED-027: A trust tier 3 entry is quarantined immediately when its review date expires
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** With a test clock, a trust tier 3 internal backend is served and callable one millisecond before its review date and hidden and refused from that date, in the Registry and at the pin gate. At the pin gate a `remote_saas_mcp` server behaves the same way from its review date. A tier 3 internal backend that records no review is hidden and refused at every time, in the Registry and at the gate; a `remote_saas_mcp` server that records no review is hidden at the Registry and hidden and refused at the gate, at every time. An ordinary tier 1 backend stays served and callable at its review date, eight days later and a year later: its gradual expiry blocks deployments and asks for approval of writes elsewhere and does not quarantine it.
+
+**Does not show.** An entry of trust tier 2 is not exercised; the tier 1 entry stands for the ordinary tiers. The controller and the two Engine-side components are as for `MED-026`.
+
+Tests:
+- `tatarus-registry::suite::drift::a_tier_3_entry_is_quarantined_from_its_review_date`
+- `tatarus-registry::suite::drift::a_tier_3_entry_without_a_review_is_quarantined_at_every_time`
+- `tatarus-registry::suite::drift::gradual_review_expiry_of_an_ordinary_entry_is_not_a_quarantine`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_trust_tier_3_backend_serves_and_runs_nothing_from_its_review_date`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_trust_tier_3_backend_that_records_no_review_serves_and_runs_nothing_at_any_time`
+- `tatarus-dataplane-diff::pin_gate_quarantine::gradual_expiry_of_an_ordinary_entry_does_not_hide_its_tools`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_remote_saas_mcp_server_serves_and_runs_nothing_from_its_review_date`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_remote_saas_mcp_server_that_records_no_review_serves_and_runs_nothing_at_any_time`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_remote_saas_mcp_server_in_good_standing_serves_and_runs_its_pinned_tool`
+- `tatarus-registry::phase2_rmp051::remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invariants`
 
 ### MED-052: A request with duplicate keys is rejected
 
@@ -4426,12 +4470,13 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** In process, against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice` under `rfc8785-jcs-v2`, mutating `issue_refund`'s `description` at the server causes `mediate_tools_list` (`Registry::check_tools_list` + `tatarus_mcp::filter_tools_list`) to flag `DriftedFromApprovedPin` and hide `issue_refund` while still serving `get_invoice`, and causes `mediate_tool_call` to refuse `issue_refund` with `Reason::ToolUnavailable` (`403`) at `Stage::Validate`.
+**Shows.** In process, against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice` under `rfc8785-jcs-v2`, mutating `issue_refund`'s `description` at the server causes `mediate_tools_list` (`Registry::check_tools_list_at` + `tatarus_mcp::filter_tools_list`) to flag `DriftedFromApprovedPin` and hide `issue_refund` while still serving `get_invoice`, and causes `mediate_tool_call` to refuse `issue_refund` with `Reason::ToolUnavailable` (`403`) at `Stage::Validate`. Both gates take the time of the question: a backend whose review has lapsed is quarantined, and the same gates then hide and refuse every tool it serves even when each definition still matches its pin (see `MED-026` and `MED-027`).
 
 **Does not show.** Requests through the deployed fork and plain Envoy listeners to a changed MCP tool server, including backend confirmation that neither data plane dispatched a denied call.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::changed_tool_definition_at_server_is_caught_on_list_and_call`
+- `tatarus-dataplane-diff::pin_gate_quarantine::a_temporary_exception_serves_and_runs_nothing_from_its_review_date`
 
 ### RMP-064: Phase 2 exit: the conformance matrix runs on the fork and on plain Envoy
 

@@ -91,6 +91,12 @@ development CA signs any pod UID, so the cap is not a security control there.
 | R4 | Info | An explicit empty `action_classes` list reads as every high-impact class, the same as an absent list; `tatarus-core`'s `ActionClasses::try_from` refuses an empty list as a mistake. | None. | Make the registry refuse an explicit empty list at decode. |
 | R5 | Info | `Registry::load` exists on Unix only, because `tatarus_trust::VersionGuard` does. | None. | A guard for other platforms. |
 
+## tatarus-crypto
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| C1 | Low | An ES256 token has a second spelling that verifies: `(r, s)` and `(r, n - s)` both do, and `verify_compact_pinned` accepts both, for a token that the product mints as well as for a third party's. A replay cache, a one-use check or a revocation list keyed on the token text, on its signature, or on a hash of either does not see the second spelling. No list in the workspace is keyed on token text: the replay stores key on a `jti` held next to the key or issuer that vouches for it, and the revocation list holds selectors (a tenant, a user, a workload), not tokens. An Ed25519 or RS256 signature has one spelling (pinned for Ed25519 by `an_ed25519_signature_has_one_spelling`). Two places hash the text. The `ath` of a DPoP proof and of an exchange proof binds the proof to the string that was presented, as RFC 9449 defines it, so a second spelling fails the binding. `tatarus-federation` records `credential_digest`, a digest of the presented text, as evidence; two spellings of one credential give two digests there. Pinned by `an_es256_token_has_a_second_spelling_that_also_verifies`. | Key such a list on `VerifiedCompact::token_digest()` (the key that verified the token and the bytes it signed) or on `jti` next to the issuer, never on the text and never on the signed bytes alone, which two issuers can share. Review rule for every consumer of a token. Read `credential_digest` as naming a presentation, not a credential. | The Token Service mints low-S signatures, and the product's own verifier refuses high-S for tokens whose issuer is the product. Third-party tokens stay lenient. `tatarus-federation` records `VerifiedCompact::token_digest()`, and `tatarus-idp-events` takes its `signed_digest` from `VerifiedCompact::signed_digest()` so that the value has one definition. |
+
 ## tatarus-idp-events
 
 The identity-provider event receiver (ADR 0023). Its own review and mutation
@@ -145,6 +151,19 @@ Gates 1 and 2 for a user's token at the edge (ADR 0025).
 | E5 | Low | A hold covers the user and the client as well as the session (ADR 0025, R3). Once one session of a user with one client uses DPoP, the user's other sessions with that client cannot use bearer tokens until the hold lapses, even on another device. | Have every instance of a client use DPoP. | None needed: it fails toward DPoP. |
 | E6 | Low | A key rotation at an identity provider needs a configuration change first; until it is made, tokens under the new `kid` are refused with `401`. | Pin the next key before the provider switches to it. | Signed key updates through the trust bundle, as for other pinned keys. |
 | E7 | Info | The gate returns the verified subject, client, session and expiry; while `tatarus-token-service` and `tatarus-pep` are merged on `main` as libraries, wiring `Gate::admit` into the networked edge proxy ahead of the Token Service exchange remains deployment integration. | None. | Wire `Gate::admit` into the deployed enforcement point's request path ahead of the exchange. |
+
+## tatarus-federation
+
+Adapters that turn a credential from Entra, Okta, Keycloak, AWS or Google Cloud
+into a `FederatedIdentity` and an `ExchangeBootstrap` (RMP-032, RMP-034). All
+three entries are inferred from the code and the dependency graph; no test pins
+them.
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| FED1 | Medium | Nothing calls the crate (M-146-1). No crate in the workspace depends on it (`cargo tree --workspace -i tatarus-federation` lists no dependant), and `FederationRouter::bootstrap_exchange` and `ExchangeBootstrap` have no consumer. The Token Service's exchange takes no `ExchangeBootstrap`, so no federated credential reaches it through this code. | Do not count the Entra and Okta flows of RMP-032, or RMP-034, as controls that are enforced. A Keycloak user's token is checked at the edge by `tatarus-edge-auth`, which does not use this crate. | Have the Token Service's exchange take an `ExchangeBootstrap`, with end-to-end tests that refuse a provider that is not configured and a bootstrap for another tenant. |
+| FED2 | Low | The AWS adapter does not verify anything AWS signed (L-146-2). AWS STS answers `GetCallerIdentity` to a signed request; it does not issue a signed token. `AwsStsAdapter::verify` therefore checks a JWS made by a bridge, under that bridge's pinned keys (`AwsStsConfig::keys`). Whether the caller holds the AWS role is decided by the bridge, which is not in this repository. The adapter is as strong as the bridge and its signing key, and no stronger. The crate's own documentation calls every credential "cryptographically verified" without saying this. | Treat the bridge as a component of the trust boundary and review it as one. It must send the caller's signed `GetCallerIdentity` request to AWS STS itself, over TLS to a pinned regional endpoint; require a signed header that names this audience, so that a request made for another service cannot be replayed to it; take `account` and `arn` from the answer of STS, never from the caller; sign a short `exp`; and keep its signing key in an HSM or a KMS. Pin the keys of that bridge only. | A bridge in this repository with those checks under test, or a token that AWS signs itself, verified under keys pinned for the account's issuer. |
+| FED3 | Info | A credential whose `aud` is an array is refused as malformed by all five adapters (L-146-1): each reads `aud` as one string. This fails closed. Keycloak issues an array when a token has more than one audience. | Configure the provider to issue one audience for this resource. | Accept an array of exactly one member, and keep refusing more than one. |
 
 ## controller/pkg/rollout (dormant)
 

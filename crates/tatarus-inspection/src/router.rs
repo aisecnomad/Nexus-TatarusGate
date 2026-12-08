@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use crate::fast_path::{FindingCategory, InspectionAction};
 use crate::normalize::normalize_for_screening;
+use crate::streaming::DEFAULT_MAX_TOOL_CALL_BYTES;
 
 /// Maximum byte length of the short reason returned by an auditor (`INS-154`).
 pub const MAX_AUDITOR_REASON_BYTES: usize = 256;
@@ -38,13 +39,30 @@ pub const DEFAULT_PENDING_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
 /// Default capacity of a [`PendingAuditTicketStore`].
 pub const DEFAULT_MAX_PENDING_TICKETS: usize = 4_096;
 
-/// Default maximum live/retained tickets per delegation transaction (`Txn`) so
-/// a single caller cannot exhaust the global ticket store (`CCA-013`).
-pub const DEFAULT_MAX_TICKETS_PER_TXN: usize = 64;
+/// Default number of unexpired tickets, including terminal (redeemed or voided)
+/// tombstones, one delegation transaction may hold in a
+/// [`PendingAuditTicketStore`]. The store knows no identity beyond [`Txn`], so
+/// this bounds what a single transaction can take from the shared capacity.
+///
+/// Tombstones count until they expire, so a transaction that opens more than this
+/// many audit-lane tickets within one ticket lifetime is refused with
+/// `TicketTxnQuotaExceeded` even if every earlier ticket is spent; a delegation
+/// tree may make many more calls than this (`callsPerTxn` defaults to 200), so a
+/// deployment whose trees open audit-lane tickets at that rate must raise the limit
+/// with `PendingAuditTicketStore::with_limits`. No production caller constructs the
+/// store yet.
+pub const DEFAULT_MAX_PENDING_TICKETS_PER_TXN: usize = 16;
 
-/// Maximum canonical request payload size accepted by [`PendingAuditTicket::mint`]
-/// (`1 MiB`; `CCA-013`).
-pub const MAX_PENDING_TICKET_REQUEST_BYTES: usize = 1024 * 1024;
+/// Default total request bytes a [`PendingAuditTicketStore`] may retain
+/// across all tickets (`64 MiB`). Bounds the request bytes a caller can pin by
+/// cycling through many [`Txn`] values, which the per-transaction quota cannot
+/// see. It counts request lengths, not allocator memory, so the process can hold
+/// somewhat more than this.
+pub const DEFAULT_MAX_PENDING_TICKET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum canonical request size a [`PendingAuditTicket`] will hold. Matches
+/// the streaming tool-call bound, so any request the gateway can assemble fits.
+pub const MAX_TICKET_REQUEST_BYTES: usize = DEFAULT_MAX_TOOL_CALL_BYTES;
 
 /// Risk-router mode configured per route (`INS-133`, `INS-134`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -94,9 +112,6 @@ pub enum RouterError {
     /// Model family identifier was blank.
     #[error("model family identifier must not be empty")]
     EmptyModelFamily,
-    /// Registry-pinned model family is unknown (fail closed; `CC-SWARM-028`).
-    #[error("registry-pinned model family is unknown (fail closed)")]
-    UnknownModelFamily,
     /// Pending ticket cannot be redeemed in its current state.
     #[error("pending audit ticket is not redeemable (state: {0:?})")]
     TicketNotRedeemable(PendingTicketState),
@@ -114,31 +129,38 @@ pub enum RouterError {
     /// Ticket TTL was zero or negative (`expires_at <= created_at`).
     #[error("pending audit ticket TTL must be positive")]
     InvalidTicketTtl,
-    /// Request payload exceeded [`MAX_PENDING_TICKET_REQUEST_BYTES`] (`CCA-013`).
-    #[error("pending audit ticket request payload {len} bytes exceeds limit of {max} bytes")]
-    RequestTooLarge {
-        /// Supplied payload byte length.
-        len: usize,
-        /// Configured ceiling.
-        max: usize,
-    },
     /// Duplicate ticket ID submitted to [`PendingAuditTicketStore`].
     #[error("pending audit ticket `{0}` already exists in store")]
     DuplicateTicketId(TicketId),
     /// Ticket ID does not exist in [`PendingAuditTicketStore`].
     #[error("pending audit ticket `{0}` not found in store")]
     UnknownTicketId(TicketId),
-    /// Per-transaction quota reached in [`PendingAuditTicketStore`] (`CCA-013`).
-    #[error("pending audit ticket per-txn quota reached (max_per_txn={max_per_txn})")]
-    TxnTicketQuotaExceeded {
-        /// Configured per-`Txn` ceiling.
-        max_per_txn: usize,
-    },
     /// [`PendingAuditTicketStore`] capacity reached.
     #[error("pending audit ticket store full (max_tickets={max_tickets})")]
     TicketStoreFull {
         /// Configured store capacity.
         max_tickets: usize,
+    },
+    /// Request bytes exceed [`MAX_TICKET_REQUEST_BYTES`].
+    #[error("pending audit ticket request is {len} bytes, above the {max} byte limit")]
+    TicketRequestTooLarge {
+        /// Offered request length.
+        len: usize,
+        /// Maximum accepted request length.
+        max: usize,
+    },
+    /// The delegation transaction already holds its quota of unexpired tickets
+    /// (terminal tombstones included).
+    #[error("delegation transaction already holds {max_per_txn} pending audit tickets")]
+    TicketTxnQuotaExceeded {
+        /// Configured per-transaction ticket quota.
+        max_per_txn: usize,
+    },
+    /// Accepting the ticket would exceed the store's retained-bytes budget.
+    #[error("pending audit ticket store request-byte budget of {max_bytes} bytes exhausted")]
+    TicketBytesBudgetExceeded {
+        /// Configured retained-bytes budget.
+        max_bytes: usize,
     },
 }
 
@@ -535,87 +557,13 @@ pub fn is_bare_confirmation(text: &str) -> bool {
     })
 }
 
-/// Registry-pinned base model family for fail-closed `INS-153` auditor
-/// distinctness (`CC-SWARM-028`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelFamily {
-    /// Anthropic Claude family.
-    AnthropicClaude,
-    /// OpenAI GPT / o-series family.
-    OpenAiGpt,
-    /// Google Gemini / Gemma family.
-    GoogleGemini,
-    /// Meta Llama family.
-    MetaLlama,
-    /// Mistral / Mixtral family.
-    Mistral,
-    /// Alibaba Qwen family.
-    AlibabaQwen,
-    /// DeepSeek family.
-    DeepSeek,
-    /// xAI Grok family.
-    XaiGrok,
-    /// Cohere Command family.
-    CohereCommand,
-    /// IBM Granite family.
-    IbmGranite,
-    /// Amazon Nova / Titan family.
-    AmazonBedrock,
-    /// Microsoft Phi family.
-    MicrosoftPhi,
-    /// Explicit registry-pinned custom family identifier.
-    Custom(String),
-    /// Unclassified / unknown family — always rejected fail-closed (`CC-SWARM-028`).
-    Unknown,
-}
-
-/// Enforces `INS-153` against registry-pinned [`ModelFamily`] values, failing
-/// closed on [`ModelFamily::Unknown`] or matching families (`CC-SWARM-028`).
-///
-/// # Errors
-/// Returns [`RouterError::UnknownModelFamily`], [`RouterError::EmptyModelFamily`],
-/// or [`RouterError::SameModelFamily`].
-pub fn verify_distinct_pinned_model_family(
-    agent_family: &ModelFamily,
-    auditor_family: &ModelFamily,
-) -> Result<(), RouterError> {
-    if matches!(agent_family, ModelFamily::Unknown)
-        || matches!(auditor_family, ModelFamily::Unknown)
-    {
-        return Err(RouterError::UnknownModelFamily);
-    }
-    if let (ModelFamily::Custom(a), ModelFamily::Custom(b)) = (agent_family, auditor_family) {
-        return verify_distinct_model_family(a, b);
-    }
-    if let ModelFamily::Custom(a) = agent_family
-        && a.trim().is_empty()
-    {
-        return Err(RouterError::EmptyModelFamily);
-    }
-    if let ModelFamily::Custom(b) = auditor_family
-        && b.trim().is_empty()
-    {
-        return Err(RouterError::EmptyModelFamily);
-    }
-    if agent_family == auditor_family {
-        return Err(RouterError::SameModelFamily {
-            agent_family: format!("{agent_family:?}"),
-            auditor_family: format!("{auditor_family:?}"),
-        });
-    }
-    Ok(())
-}
-
 /// Enforces `INS-153`: the auditor model must belong to a different model
-/// family than the audited agent's model (`AG-AUD-060`, `CC-SWARM-028`).
+/// family than the audited agent's model (`AG-AUD-060`).
 ///
-/// Extracts the **complete set** of canonical model lineages mentioned anywhere
-/// in each identifier (`claude-3-5-sonnet`, `anthropic/claude-3-7-sonnet`,
-/// `gpt-4o`, `o3-mini`, `deepseek-r1-distill-llama-70b` -> `{deepseek, meta-llama}`,
-/// `DeepSeek-R1-Distill-Qwen-32B` -> `{deepseek, alibaba-qwen}`) and rejects
-/// whenever the lineage sets intersect so distilled or fine-tuned auditors
-/// built on the agent's base weights are rejected.
+/// Maps provider/versioned model identifiers (`claude-3-5-sonnet`,
+/// `anthropic/claude-3-7-sonnet`, `gpt-4o`, `gpt-4o-mini`, `o3-mini`,
+/// `gemini-2.5-pro`, `qwen2.5-72b`, etc.) to their canonical family root so two
+/// variants or versions of the same vendor family are rejected.
 ///
 /// # Errors
 /// Returns [`RouterError::EmptyModelFamily`] or [`RouterError::SameModelFamily`].
@@ -692,17 +640,7 @@ fn canonical_model_families(raw: &str) -> Option<BTreeSet<String>> {
         if seg.starts_with("nova") || seg.starts_with("titan") {
             families.insert("amazon-bedrock".to_owned());
         }
-        if seg == "microsoft" || seg.starts_with("phi") {
-            families.insert("microsoft-phi".to_owned());
-        }
-        if seg == "nvidia" || seg.starts_with("nemotron") {
-            families.insert("nvidia-nemotron".to_owned());
-        }
-        if seg.starts_with("falcon") {
-            families.insert("tii-falcon".to_owned());
-        }
     }
-
     if !families.is_empty() {
         return Some(families);
     }
@@ -1059,25 +997,19 @@ impl fmt::Debug for PendingAuditTicket {
 
 impl PendingAuditTicket {
     /// Mints a new `AuditPending` ticket bound to `txn`, `created_at + ttl`,
-    /// and the exact canonical request bytes (`INS-174`, `INS-179`, `CCA-013`).
+    /// and the exact canonical request bytes (`INS-174`, `INS-179`).
     ///
     /// # Errors
     /// Returns [`RouterError::InvalidTicketTtl`] when `ttl` is zero or causes
-    /// `expires_at <= created_at`, or [`RouterError::RequestTooLarge`] when
-    /// `request_bytes.len()` exceeds [`MAX_PENDING_TICKET_REQUEST_BYTES`].
+    /// `expires_at <= created_at`, and [`RouterError::TicketRequestTooLarge`]
+    /// when `request_bytes` is longer than [`MAX_TICKET_REQUEST_BYTES`].
     pub fn mint(
         ticket_id: TicketId,
         txn: Txn,
-        request_bytes: Vec<u8>,
+        mut request_bytes: Vec<u8>,
         created_at: UnixMillis,
         ttl: Duration,
     ) -> Result<Self, RouterError> {
-        if request_bytes.len() > MAX_PENDING_TICKET_REQUEST_BYTES {
-            return Err(RouterError::RequestTooLarge {
-                len: request_bytes.len(),
-                max: MAX_PENDING_TICKET_REQUEST_BYTES,
-            });
-        }
         if ttl.is_zero() {
             return Err(RouterError::InvalidTicketTtl);
         }
@@ -1085,6 +1017,18 @@ impl PendingAuditTicket {
         if expires_at <= created_at {
             return Err(RouterError::InvalidTicketTtl);
         }
+        if request_bytes.len() > MAX_TICKET_REQUEST_BYTES {
+            return Err(RouterError::TicketRequestTooLarge {
+                len: request_bytes.len(),
+                max: MAX_TICKET_REQUEST_BYTES,
+            });
+        }
+        // The store charges the request's length, which is the bound that
+        // `MAX_TICKET_REQUEST_BYTES` advertises, not the buffer's capacity, so the
+        // charge does not depend on the allocator. A reused caller buffer can carry
+        // slack: `shrink_to_fit` releases it, though it promises only to get as
+        // close to the length as it can.
+        request_bytes.shrink_to_fit();
         let request_digest = sha256(&request_bytes);
         Ok(Self {
             ticket_id,
@@ -1121,6 +1065,15 @@ impl PendingAuditTicket {
         self.expires_at
     }
 
+    /// Bytes the store charges for the stored request: its length, the bound
+    /// `MAX_TICKET_REQUEST_BYTES` advertises. The charge is an accounting figure,
+    /// not a measure of allocator memory: `mint` shrinks the buffer's slack, but
+    /// only as close to the length as the allocator allows. Voided and redeemed
+    /// tickets release their payload, so only live payloads count.
+    pub(crate) fn retained_request_bytes(&self) -> usize {
+        self.request_bytes.len()
+    }
+
     /// SHA-256 digest of the stored request bytes.
     #[must_use]
     pub const fn request_digest(&self) -> Sha256Digest {
@@ -1133,14 +1086,6 @@ impl PendingAuditTicket {
         self.state
     }
 
-    /// Allocated heap capacity currently held for the buffered canonical
-    /// request bytes (drops to `0` once redeemed, voided, or promoted;
-    /// `CCA-013`).
-    #[must_use]
-    pub const fn buffered_request_capacity(&self) -> usize {
-        self.request_bytes.capacity()
-    }
-
     /// Records the deep-path auditor verdict when it arrives (`INS-177`, `INS-182`, `INS-183`).
     pub fn record_verdict(&mut self, clock: &dyn Clock, verdict: AuditVerdict) {
         if self.state != PendingTicketState::AuditPending {
@@ -1148,19 +1093,16 @@ impl PendingAuditTicket {
         }
         if clock.now() >= self.expires_at {
             self.state = PendingTicketState::Voided;
-            let _ = std::mem::take(&mut self.request_bytes);
+            self.request_bytes = Vec::new();
             return;
         }
         self.state = match verdict {
             AuditVerdict::Aligned => PendingTicketState::Redeemable,
             AuditVerdict::NotAligned => {
-                let _ = std::mem::take(&mut self.request_bytes);
+                self.request_bytes = Vec::new();
                 PendingTicketState::Voided
             }
-            AuditVerdict::Unsure => {
-                let _ = std::mem::take(&mut self.request_bytes);
-                PendingTicketState::PromotedToApproval
-            }
+            AuditVerdict::Unsure => PendingTicketState::PromotedToApproval,
         };
     }
 
@@ -1190,7 +1132,7 @@ impl PendingAuditTicket {
         let now = clock.now();
         if now >= self.expires_at {
             self.state = PendingTicketState::Voided;
-            let _ = std::mem::take(&mut self.request_bytes);
+            self.request_bytes = Vec::new();
             return Err(RouterError::TicketExpired {
                 expires_at: self.expires_at,
                 now,
@@ -1210,12 +1152,11 @@ impl PendingAuditTicket {
             }
             RetryPolicyCheck::RequireApproval => {
                 self.state = PendingTicketState::PromotedToApproval;
-                let _ = std::mem::take(&mut self.request_bytes);
                 Ok(TicketRedemption::PromotedToApproval)
             }
             RetryPolicyCheck::Deny => {
                 self.state = PendingTicketState::Voided;
-                let _ = std::mem::take(&mut self.request_bytes);
+                self.request_bytes = Vec::new();
                 Ok(TicketRedemption::VoidedOnRetry)
             }
         }
@@ -1223,42 +1164,68 @@ impl PendingAuditTicket {
 }
 
 /// Authoritative single-use registry of [`PendingAuditTicket`]s enforcing
-/// unique ticket IDs, bounded global and per-`Txn` capacity (`CCA-013`),
-/// expiry eviction, and single-redemption state transitions (`#87-M3`, `TG-AUD-019`).
+/// unique ticket IDs, bounded capacity, a per-transaction quota, a retained-bytes
+/// budget, expiry eviction, and single-redemption state transitions
+/// (`#87-M3`, `TG-AUD-019`).
+///
+/// The delegation [`Txn`] is the only caller identity the store sees, so the
+/// per-transaction quota limits one transaction, and the retained-bytes budget
+/// limits the memory of callers that rotate through many transactions. Keying
+/// quotas by principal needs the caller to pass one in.
+///
+/// Every insert prunes expired tickets first, so a ticket that expired and was
+/// pruned by a later insert reports [`RouterError::UnknownTicketId`] rather than
+/// [`RouterError::TicketExpired`] when redeemed; both outcomes deny.
 #[derive(Debug)]
 pub struct PendingAuditTicketStore {
     max_tickets: usize,
-    max_per_txn: usize,
+    max_tickets_per_txn: usize,
+    max_retained_bytes: usize,
     tickets: BTreeMap<TicketId, PendingAuditTicket>,
 }
 
 impl Default for PendingAuditTicketStore {
     fn default() -> Self {
-        Self::with_limits(DEFAULT_MAX_PENDING_TICKETS, DEFAULT_MAX_TICKETS_PER_TXN)
+        Self::new(DEFAULT_MAX_PENDING_TICKETS)
     }
 }
 
 impl PendingAuditTicketStore {
-    /// Creates an empty ticket store bounded at `max_tickets` globally and at
-    /// `min(DEFAULT_MAX_TICKETS_PER_TXN, max_tickets.max(1))` per `Txn` (`CCA-013`).
+    /// Creates an empty ticket store bounded at `max_tickets`, with the default
+    /// per-transaction quota and retained-bytes budget.
     #[must_use]
     pub const fn new(max_tickets: usize) -> Self {
-        let per_txn = if max_tickets < DEFAULT_MAX_TICKETS_PER_TXN {
-            if max_tickets == 0 { 0 } else { max_tickets }
-        } else {
-            DEFAULT_MAX_TICKETS_PER_TXN
-        };
-        Self::with_limits(max_tickets, per_txn)
+        Self::with_limits(
+            max_tickets,
+            DEFAULT_MAX_PENDING_TICKETS_PER_TXN,
+            DEFAULT_MAX_PENDING_TICKET_BYTES,
+        )
     }
 
-    /// Creates an empty ticket store with explicit global and per-`Txn` limits (`CCA-013`).
+    /// Creates an empty ticket store with explicit limits: total tickets,
+    /// unexpired tickets (terminal tombstones included) per [`Txn`], and total
+    /// retained request bytes. A limit of zero refuses every ticket
+    /// (fail closed), so it is a valid way to switch the audit lane off.
     #[must_use]
-    pub const fn with_limits(max_tickets: usize, max_per_txn: usize) -> Self {
+    pub const fn with_limits(
+        max_tickets: usize,
+        max_tickets_per_txn: usize,
+        max_retained_bytes: usize,
+    ) -> Self {
         Self {
             max_tickets,
-            max_per_txn,
+            max_tickets_per_txn,
+            max_retained_bytes,
             tickets: BTreeMap::new(),
         }
+    }
+
+    /// Total request bytes charged to the tickets in the store.
+    pub(crate) fn retained_request_bytes(&self) -> usize {
+        self.tickets
+            .values()
+            .map(PendingAuditTicket::retained_request_bytes)
+            .fold(0usize, usize::saturating_add)
     }
 
     /// Number of tickets currently tracked in the store.
@@ -1273,25 +1240,18 @@ impl PendingAuditTicketStore {
         self.tickets.is_empty()
     }
 
-    /// Total allocated request-payload buffer capacity currently held across
-    /// all tickets in the store (`CCA-013`).
-    #[must_use]
-    pub fn total_buffered_capacity(&self) -> usize {
-        self.tickets
-            .values()
-            .map(PendingAuditTicket::buffered_request_capacity)
-            .fold(0usize, usize::saturating_add)
-    }
-
     /// Inserts a newly minted [`PendingAuditTicket`], pruning expired entries
-    /// first when either the per-`Txn` quota or global capacity is saturated.
+    /// first.
     ///
     /// # Errors
     /// Returns [`RouterError::DuplicateTicketId`] if `ticket_id` already exists
     /// (including already-redeemed tickets still within TTL, preventing replay),
-    /// [`RouterError::TxnTicketQuotaExceeded`] when the caller's `Txn` has
-    /// reached its per-transaction quota (`CCA-013`), or
-    /// [`RouterError::TicketStoreFull`] when global capacity is saturated.
+    /// [`RouterError::TicketStoreFull`] when capacity is saturated,
+    /// [`RouterError::TicketTxnQuotaExceeded`] when the ticket's transaction
+    /// already holds its quota of unexpired tickets (redeemed and voided
+    /// tombstones included), or
+    /// [`RouterError::TicketBytesBudgetExceeded`] when the ticket's request bytes
+    /// would exceed the retained-bytes budget, or when that budget is zero.
     pub fn insert(
         &mut self,
         clock: &dyn Clock,
@@ -1300,24 +1260,34 @@ impl PendingAuditTicketStore {
         if self.tickets.contains_key(ticket.ticket_id()) {
             return Err(RouterError::DuplicateTicketId(ticket.ticket_id().clone()));
         }
-        let txn_count = |tickets: &BTreeMap<TicketId, PendingAuditTicket>, txn: &Txn| {
-            tickets.values().filter(|t| t.txn() == txn).count()
-        };
-        if txn_count(&self.tickets, ticket.txn()) >= self.max_per_txn
-            || self.tickets.len() >= self.max_tickets
+        let now = clock.now();
+        self.tickets.retain(|_, t| now < t.expires_at);
+        if self.tickets.len() >= self.max_tickets {
+            return Err(RouterError::TicketStoreFull {
+                max_tickets: self.max_tickets,
+            });
+        }
+        let txn_tickets = self
+            .tickets
+            .values()
+            .filter(|t| t.txn == ticket.txn)
+            .count();
+        if txn_tickets >= self.max_tickets_per_txn {
+            return Err(RouterError::TicketTxnQuotaExceeded {
+                max_per_txn: self.max_tickets_per_txn,
+            });
+        }
+        // A zero budget refuses every ticket, including an empty request that
+        // would otherwise charge nothing.
+        if self.max_retained_bytes == 0
+            || self
+                .retained_request_bytes()
+                .saturating_add(ticket.retained_request_bytes())
+                > self.max_retained_bytes
         {
-            let now = clock.now();
-            self.tickets.retain(|_, t| now < t.expires_at);
-            if txn_count(&self.tickets, ticket.txn()) >= self.max_per_txn {
-                return Err(RouterError::TxnTicketQuotaExceeded {
-                    max_per_txn: self.max_per_txn,
-                });
-            }
-            if self.tickets.len() >= self.max_tickets {
-                return Err(RouterError::TicketStoreFull {
-                    max_tickets: self.max_tickets,
-                });
-            }
+            return Err(RouterError::TicketBytesBudgetExceeded {
+                max_bytes: self.max_retained_bytes,
+            });
         }
         self.tickets.insert(ticket.ticket_id().clone(), ticket);
         Ok(())
@@ -1694,6 +1664,99 @@ mod tests {
             Err(RouterError::TicketExpired { .. })
         ));
         assert_eq!(ticket3.state(), PendingTicketState::Voided);
+    }
+
+    #[test]
+    fn a_ticket_is_charged_for_its_request_length_not_its_buffer_capacity() {
+        // Built as a struct literal, not by `mint`, which shrinks the slack only as
+        // far as the allocator allows: the charge must be the request's length even
+        // when the buffer carries more.
+        let request = vec![7u8; 16];
+        let mut buffer = Vec::with_capacity(1 << 20);
+        buffer.extend_from_slice(&request);
+        let ticket = PendingAuditTicket {
+            ticket_id: ticket_id(1),
+            txn: txn_id(1),
+            created_at: UnixMillis(10_000),
+            expires_at: UnixMillis(20_000),
+            request_digest: sha256(&request),
+            request_bytes: buffer,
+            state: PendingTicketState::AuditPending,
+        };
+        assert_eq!(ticket.retained_request_bytes(), 16);
+    }
+
+    #[test]
+    fn mint_gives_back_the_slack_of_a_reused_request_buffer() {
+        // The charge is the request's length, so the memory behind it has to follow:
+        // `mint` shrinks the buffer. Without the shrink this buffer keeps its 1 MiB.
+        let mut buffer = Vec::with_capacity(1 << 20);
+        buffer.extend_from_slice(&[7u8; 16]);
+        let ticket = PendingAuditTicket::mint(
+            ticket_id(1),
+            txn_id(1),
+            buffer,
+            UnixMillis(10_000),
+            DEFAULT_PENDING_TICKET_TTL,
+        )
+        .unwrap();
+        assert_eq!(ticket.retained_request_bytes(), 16);
+        assert!(ticket.request_bytes.capacity() < 1024);
+    }
+
+    #[test]
+    fn voided_and_redeemed_tickets_release_their_request_bytes() {
+        let clock = ManualClock::new(UnixMillis(10_000));
+        let txn = txn_id(1);
+        let mint = |n: u8| {
+            PendingAuditTicket::mint(
+                ticket_id(n),
+                txn.clone(),
+                vec![7u8; 4_096],
+                clock.now(),
+                DEFAULT_PENDING_TICKET_TTL,
+            )
+            .unwrap()
+        };
+
+        let mut not_aligned = mint(1);
+        assert!(not_aligned.retained_request_bytes() >= 4_096);
+        not_aligned.record_verdict(&clock, AuditVerdict::NotAligned);
+        assert_eq!(not_aligned.retained_request_bytes(), 0);
+
+        let mut denied = mint(2);
+        denied.record_verdict(&clock, AuditVerdict::Aligned);
+        denied.redeem(&clock, &txn, RetryPolicyCheck::Deny).unwrap();
+        assert_eq!(denied.retained_request_bytes(), 0);
+
+        let mut redeemed = mint(3);
+        redeemed.record_verdict(&clock, AuditVerdict::Aligned);
+        redeemed
+            .redeem(&clock, &txn, RetryPolicyCheck::Allow)
+            .unwrap();
+        assert_eq!(redeemed.retained_request_bytes(), 0);
+
+        let mut expired_verdict = mint(4);
+        let mut expired_redeem = mint(5);
+        expired_redeem.record_verdict(&clock, AuditVerdict::Aligned);
+        clock.advance(DEFAULT_PENDING_TICKET_TTL + Duration::from_secs(1));
+        expired_verdict.record_verdict(&clock, AuditVerdict::Aligned);
+        assert_eq!(expired_verdict.retained_request_bytes(), 0);
+        assert!(
+            expired_redeem
+                .redeem(&clock, &txn, RetryPolicyCheck::Allow)
+                .is_err()
+        );
+        assert_eq!(expired_redeem.retained_request_bytes(), 0);
+
+        // The store's budget accounting follows the release.
+        let mut store = PendingAuditTicketStore::with_limits(8, 8, 8_192);
+        store.insert(&clock, mint(6)).unwrap();
+        assert!(store.retained_request_bytes() >= 4_096);
+        store
+            .record_verdict(&clock, &ticket_id(6), AuditVerdict::NotAligned)
+            .unwrap();
+        assert_eq!(store.retained_request_bytes(), 0);
     }
 
     #[test]

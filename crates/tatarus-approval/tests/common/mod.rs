@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use tatarus_approval::{
-    ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode, HoldingRule, PreviewBinding,
-    RelyingParty, SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
+    ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode,
+    DEFAULT_DISTINCT_PERSON_ACROSS_RULES, HoldingRule, PreviewBinding, RelyingParty,
+    SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
 };
 use tatarus_canon::{Limits, Object, Value, canonical_bytes_of, parse};
 use tatarus_core::{
@@ -55,10 +56,9 @@ pub(crate) struct TestWorld {
     pub(crate) alice_user: UserHandle,
     pub(crate) bob_user: UserHandle,
     pub(crate) linked_user_handle: UserHandle,
-    base_file: RegistryFile,
+    file: RegistryFile,
     roots: TrustRoots,
-    rev_a_key: SigningKey,
-    rev_b_key: SigningKey,
+    reviewers: [SigningKey; 2],
     _dir: TempDir,
 }
 
@@ -362,7 +362,8 @@ impl TestWorld {
             });
         file.generated_at = T0;
 
-        let signers: [&dyn Signer; 2] = [&rev_a_key, &rev_b_key];
+        let reviewers = [rev_a_key, rev_b_key];
+        let signers: [&dyn Signer; 2] = [&reviewers[0], &reviewers[1]];
         let envelope = sign_registry(&file, &signers).unwrap();
         let env_bytes = canonical_bytes_of(&envelope).unwrap();
 
@@ -379,19 +380,21 @@ impl TestWorld {
             alice_user,
             bob_user,
             linked_user_handle,
-            base_file: file,
+            file,
             roots,
-            rev_a_key,
-            rev_b_key,
+            reviewers,
             _dir: dir,
         }
     }
 
-    pub(crate) fn rebuild_registry(&self, mutate: impl FnOnce(&mut RegistryFile)) -> Registry {
-        let mut file = self.base_file.clone();
+    /// Loads a successor Registry (next version, same reviewers and roots) after
+    /// `edit` changed the file, so a test can model an operator removing or
+    /// rebinding an approver's credential while a ticket is in flight.
+    pub(crate) fn registry_with(&self, edit: impl FnOnce(&mut RegistryFile)) -> Registry {
+        let mut file = self.file.clone();
         file.version = file.version.saturating_add(1);
-        mutate(&mut file);
-        let signers: [&dyn Signer; 2] = [&self.rev_a_key, &self.rev_b_key];
+        edit(&mut file);
+        let signers: [&dyn Signer; 2] = [&self.reviewers[0], &self.reviewers[1]];
         let envelope = sign_registry(&file, &signers).unwrap();
         let env_bytes = canonical_bytes_of(&envelope).unwrap();
         let dir = TempDir::new().unwrap();
@@ -453,6 +456,7 @@ impl TestWorld {
             async_ttl: None,
             max_wrong_code_attempts: 3,
             min_read_duration: Duration::from_secs(3),
+            distinct_person_across_rules: DEFAULT_DISTINCT_PERSON_ACROSS_RULES,
         }
     }
 }

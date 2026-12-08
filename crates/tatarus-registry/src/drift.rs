@@ -40,6 +40,12 @@ pub enum ToolVerdict {
     HiddenUnregistered,
     /// The definition cannot be judged. See [`InvalidReason`].
     HiddenInvalid(InvalidReason),
+    /// The name is registered and the pin of the definition equals the registered pin, but the
+    /// review schedule of the backend has quarantined it (`MED-026`, `MED-027`): the reviewers'
+    /// approval no longer stands, so none of its tools may be shown or called. A definition that
+    /// would have been judged otherwise keeps that verdict, so a change at a quarantined backend
+    /// is still reported as a change.
+    HiddenQuarantined,
 }
 
 impl ToolVerdict {
@@ -64,6 +70,7 @@ pub struct ServedTool {
 pub struct ToolsListVerdict {
     served: Vec<ServedTool>,
     not_served: Vec<ToolName>,
+    quarantined: bool,
 }
 
 impl ToolsListVerdict {
@@ -98,10 +105,24 @@ impl ToolsListVerdict {
     }
 
     /// Whether the list matches the registered tools exactly: every definition visible and
-    /// no registered tool missing.
+    /// no registered tool missing. A quarantined backend is never exact, not even one that
+    /// registers no tool and serves none, because nothing it serves may be shown
+    /// ([`ToolsListVerdict::quarantined`]).
     #[must_use]
     pub fn is_exact(&self) -> bool {
-        self.not_served.is_empty() && self.served.iter().all(|served| served.verdict.is_visible())
+        !self.quarantined
+            && self.not_served.is_empty()
+            && self.served.iter().all(|served| served.verdict.is_visible())
+    }
+
+    /// Whether the backend's review schedule had quarantined it at the time of the check
+    /// (`MED-026`, `MED-027`). No definition of a quarantined backend is visible, whatever
+    /// its pin: one that matches its pin says [`ToolVerdict::HiddenQuarantined`], and every
+    /// other definition keeps the verdict it would have had, so a drifted, unregistered or
+    /// unpinnable definition is still reported as such.
+    #[must_use]
+    pub const fn quarantined(&self) -> bool {
+        self.quarantined
     }
 }
 
@@ -112,9 +133,26 @@ fn served_name(definition: &Value) -> Option<ToolName> {
 }
 
 impl Registry {
-    /// Checks the definitions that `backend` served in one `tools/list` answer.
+    /// Whether the review schedule of `backend` has quarantined it at `now` (`MED-026`,
+    /// `MED-027`): a temporary exception or a trust tier 3 entry whose review date has passed,
+    /// or one that records no review at all. `backend` is an internal `BackendEntry` or a
+    /// `remote_saas_mcp` server. A backend the Registry does not know is not quarantined; it
+    /// has no registered tools, so nothing it serves is visible anyway.
     ///
-    /// Each served definition gets one verdict, in order:
+    /// The gradual expiry of an ordinary entry (`MED-023`, `MED-024`) is not a quarantine.
+    #[must_use]
+    pub fn backend_quarantined_at(&self, backend: &BackendName, now: UnixMillis) -> bool {
+        self.backend_by_name(backend)
+            .is_some_and(|entry| entry.review_status(now).tools_hidden())
+            || self
+                .remote_saas_mcp_by_name(backend)
+                .is_some_and(|entry| entry.review_status(now).tools_hidden())
+    }
+
+    /// Checks the definitions that `backend` served in one `tools/list` answer at `now`.
+    ///
+    /// `backend` is an internal `BackendEntry` or a `remote_saas_mcp` server. Each served
+    /// definition gets one verdict, in order:
     ///
     /// 1. No usable name: [`InvalidReason::NoUsableName`].
     /// 2. Its name is on the list more than once: [`InvalidReason::DuplicateName`], for every
@@ -122,30 +160,22 @@ impl Registry {
     /// 3. The name is not registered at `backend`: [`ToolVerdict::HiddenUnregistered`].
     /// 4. It cannot be pinned: [`InvalidReason::NotPinnable`].
     /// 5. Its pin differs from the registered pin: [`ToolVerdict::HiddenDrifted`].
-    /// 6. Otherwise [`ToolVerdict::Visible`].
+    /// 6. Its pin equals the registered pin: [`ToolVerdict::Visible`], unless the review
+    ///    schedule of the backend has quarantined it at `now` (see
+    ///    [`Registry::backend_quarantined_at`]; `MED-026`, `MED-027`, `AG-AUD-007`,
+    ///    `AG-AUD-008`), in which case [`ToolVerdict::HiddenQuarantined`].
     ///
-    /// A backend the Registry does not know has no registered tools, so nothing it serves is
-    /// visible. The caller bounds the list: the size of a response is limited where it is
-    /// read, and the work here is one pin per definition.
+    /// A quarantine hides a definition that would have been visible and changes no other
+    /// verdict, so a drifted definition at a quarantined backend is still reported as drifted;
+    /// [`ToolsListVerdict::quarantined`] says the backend as a whole is quarantined. A backend
+    /// the Registry does not know has no registered tools, so nothing it serves is visible.
+    /// The caller bounds the list: the size of a response is limited where it is read, and the
+    /// work here is one pin per definition.
     ///
     /// The check never fails open. A definition that could not be examined is hidden, and a
-    /// caller that cannot match a position to a verdict must hide the definition.
-    ///
-    /// Note: this unclocked helper does not evaluate review-expiry quarantine (`MED-026`,
-    /// `MED-027`, `AG-AUD-007`). Runtime callers with a clock MUST use
-    /// [`Registry::check_tools_list_at`].
-    #[deprecated(
-        note = "use check_tools_list_at(backend, served, now) so review-expiry quarantine (MED-026/MED-027) is enforced"
-    )]
-    #[must_use]
-    pub fn check_tools_list(&self, backend: &BackendName, served: &[Value]) -> ToolsListVerdict {
-        self.check_tools_list_inner(backend, served, false)
-    }
-
-    /// Checks the definitions that `backend` (internal `BackendEntry` or
-    /// `remote_saas_mcp` server) served at `now`, hiding every served tool when
-    /// the entry's review schedule has quarantined it (`MED-026`, `MED-027`,
-    /// `AG-AUD-007`, `AG-AUD-008`).
+    /// caller that cannot match a position to a verdict must hide the definition. There is
+    /// no check without a clock: a pin that matches says what the reviewers approved, and
+    /// whether the approval still stands depends on when it is asked.
     #[must_use]
     pub fn check_tools_list_at(
         &self,
@@ -153,12 +183,7 @@ impl Registry {
         served: &[Value],
         now: UnixMillis,
     ) -> ToolsListVerdict {
-        let quarantined = self
-            .backend_by_name(backend)
-            .is_some_and(|entry| entry.review_status(now).tools_hidden())
-            || self
-                .remote_saas_mcp_by_name(backend)
-                .is_some_and(|entry| entry.review_status(now).tools_hidden());
+        let quarantined = self.backend_quarantined_at(backend, now);
         self.check_tools_list_inner(backend, served, quarantined)
     }
 
@@ -184,12 +209,14 @@ impl Registry {
                     Some(name) if occurrences.get(name).copied().unwrap_or(0) > 1 => {
                         ToolVerdict::HiddenInvalid(InvalidReason::DuplicateName)
                     }
-                    Some(_) if quarantined => ToolVerdict::HiddenUnregistered,
                     Some(name) => match self.tool(backend, name) {
                         None => ToolVerdict::HiddenUnregistered,
                         Some(registered) => match pin_tool_definition(definition) {
                             Err(error) => {
                                 ToolVerdict::HiddenInvalid(InvalidReason::NotPinnable(error))
+                            }
+                            Ok(pin) if pin == registered.pin && quarantined => {
+                                ToolVerdict::HiddenQuarantined
                             }
                             Ok(pin) if pin == registered.pin => ToolVerdict::Visible,
                             Ok(_) => ToolVerdict::HiddenDrifted,
@@ -224,6 +251,25 @@ impl Registry {
         ToolsListVerdict {
             served: verdicts,
             not_served,
+            quarantined,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolsListVerdict;
+
+    #[test]
+    fn a_quarantined_list_is_never_exact_even_when_nothing_is_registered_or_served() {
+        // Nothing to hide, but the backend is still under quarantine, and `is_exact` must not
+        // read as "all is well" for it.
+        let empty = |quarantined| ToolsListVerdict {
+            served: Vec::new(),
+            not_served: Vec::new(),
+            quarantined,
+        };
+        assert!(empty(false).is_exact());
+        assert!(!empty(true).is_exact());
     }
 }

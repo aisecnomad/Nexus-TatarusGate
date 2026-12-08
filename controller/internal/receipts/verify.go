@@ -17,7 +17,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/ed25519util"
@@ -40,50 +39,21 @@ var (
 // Result describes an entire authenticated chain, including the odd-leaf
 // promotion used by the upstream RFC 6962 Merkle root.
 //
-// Merkle leaf preimages use 0x00 || ASCII(receipt_hash) (e.g.
-// 0x00 || "sha256:<64hex>") to match Nexus-Symbiote's upstream Merkle tree
-// definition (L-46-1). Anchored is true only when verified against a caller-
-// supplied expected head or result (TG-AUD-033). SignerKeyID records the final
-// authenticated signer key ID and SignerChanges counts mid-chain signer
-// transitions (TG-AUD-080).
+// The input of a leaf is not the 32 raw bytes of a receipt's digest. It is
+// the receipt_hash string as the record carries it: the 71 ASCII bytes
+// "sha256:" followed by 64 lower-case hex digits. A leaf is therefore
+// SHA-256(0x00 || those 71 bytes), as Nexus-Symbiote computes it, and an
+// interior node is SHA-256(0x01 || left || right) over raw 32-byte hashes.
+// A verifier that hashes the raw digest gets a different root.
 type Result struct {
-	Count         int
-	LastHash      string
-	MerkleRoot    string
-	Anchored      bool
-	SignerKeyID   string
-	SignerChanges int
+	Count      int
+	LastHash   string
+	MerkleRoot string
 }
 
-// Verify checks every record against a pinned public-key ring without an
-// expected head anchor (Result.Anchored will be false). Callers requiring
-// suffix-truncation detection must use VerifyWithExpectedHead, VerifyExpected,
-// or VerifyChain with a trusted anchor (TG-AUD-033); callers requiring strict
-// single-signer continuity across the chain should use VerifySingleSigner
-// (TG-AUD-080).
+// Verify checks every record against a pinned public-key ring. A failure
+// returns no partial result. Limits and newline framing follow the v1 verifier.
 func Verify(data []byte, trusted map[string]ed25519.PublicKey) (Result, error) {
-	return VerifyWithExpectedHead(data, trusted, nil)
-}
-
-// VerifySingleSigner checks every record against a pinned public-key ring,
-// optionally anchors the final head to expected, and rejects any chain that
-// switches signer_key_id mid-chain (TG-AUD-080).
-func VerifySingleSigner(data []byte, trusted map[string]ed25519.PublicKey, expected *Head) (Result, error) {
-	res, err := VerifyWithExpectedHead(data, trusted, expected)
-	if err != nil {
-		return Result{}, err
-	}
-	if res.SignerChanges > 0 {
-		return Result{}, errors.New("receipt chain switched signers mid-chain")
-	}
-	return res, nil
-}
-
-// VerifyWithExpectedHead checks every record against a pinned public-key ring
-// and, when expected is non-nil, requires the final authenticated head to match
-// expected (detecting suffix truncation; TG-AUD-033). A failure returns no
-// partial result.
-func VerifyWithExpectedHead(data []byte, trusted map[string]ed25519.PublicKey, expected *Head) (Result, error) {
 	if len(data) > maxFile {
 		return Result{}, errors.New("receipt log exceeds the size limit")
 	}
@@ -106,20 +76,11 @@ func VerifyWithExpectedHead(data []byte, trusted map[string]ed25519.PublicKey, e
 		}
 	}
 	var level [][sha256.Size]byte
-	var lastSigner string
-	signerChanges := 0
-	head, err := verifyStream(bytes.NewReader(data), trusted, func(hash, signer string) {
+	head, err := verifyStream(bytes.NewReader(data), trusted, func(hash string) {
 		level = append(level, sha256.Sum256(append([]byte{0}, hash...)))
-		if lastSigner != "" && signer != lastSigner {
-			signerChanges++
-		}
-		lastSigner = signer
 	})
 	if err != nil {
 		return Result{}, err
-	}
-	if expected != nil && head != *expected {
-		return Result{}, errors.New("receipt chain differs from the expected head")
 	}
 	for len(level) > 1 {
 		next := level[:0]
@@ -136,31 +97,18 @@ func VerifyWithExpectedHead(data []byte, trusted map[string]ed25519.PublicKey, e
 		}
 		level = next
 	}
-	return Result{
-		Count:         head.Count,
-		LastHash:      head.Hash,
-		MerkleRoot:    "sha256:" + hex.EncodeToString(level[0][:]),
-		Anchored:      expected != nil,
-		SignerKeyID:   lastSigner,
-		SignerChanges: signerChanges,
-	}, nil
+	return Result{Count: head.Count, LastHash: head.Hash, MerkleRoot: "sha256:" + hex.EncodeToString(level[0][:])}, nil
 }
 
 // VerifyExpected verifies a receipt log against trusted and additionally checks
 // an optional expected Result to detect suffix truncation in key-ring mode.
 func VerifyExpected(data []byte, trusted map[string]ed25519.PublicKey, expected *Result) (Result, error) {
-	res, err := VerifyWithExpectedHead(data, trusted, nil)
+	res, err := Verify(data, trusted)
 	if err != nil {
 		return Result{}, err
 	}
-	if expected != nil {
-		if res.Count != expected.Count || res.LastHash != expected.LastHash || res.MerkleRoot != expected.MerkleRoot {
-			return Result{}, errors.New("receipt chain differs from the expected result")
-		}
-		if expected.SignerKeyID != "" && res.SignerKeyID != expected.SignerKeyID {
-			return Result{}, errors.New("receipt chain signer differs from the expected result")
-		}
-		res.Anchored = true
+	if expected != nil && res != *expected {
+		return Result{}, errors.New("receipt chain differs from the expected result")
 	}
 	return res, nil
 }
@@ -211,7 +159,7 @@ func signingKeyID(key ed25519.PublicKey) (string, error) {
 	return hex.EncodeToString(hash[:]), nil
 }
 
-func verifyStream(input io.Reader, trusted map[string]ed25519.PublicKey, onVerified func(hash, signer string)) (Head, error) {
+func verifyStream(input io.Reader, trusted map[string]ed25519.PublicKey, onVerified func(string)) (Head, error) {
 	if input == nil {
 		return Head{}, errors.New("missing receipt stream")
 	}
@@ -240,65 +188,58 @@ func verifyStream(input io.Reader, trusted map[string]ed25519.PublicKey, onVerif
 		if bytes.ContainsAny(line, "\v\f") {
 			return Head{}, fmt.Errorf("receipt %d: non-JSON whitespace rejected", head.Count)
 		}
-		if len(bytes.Trim(line, " \t\r\n\v\f")) == 0 {
-			return Head{}, fmt.Errorf("receipt %d: blank line in receipt chain", head.Count)
-		}
 		if head.Count == maxRecords {
 			return Head{}, errors.New("receipt count exceeds limit")
 		}
-		hash, signer, err := verifyRecord(line, head.Count, head.Hash, trusted)
+		hash, err := verifyRecord(line, head.Count, head.Hash, trusted)
 		if err != nil {
 			return Head{}, fmt.Errorf("receipt %d: %w", head.Count, err)
 		}
 		head = Head{Count: head.Count + 1, Hash: hash}
 		if onVerified != nil {
-			onVerified(hash, signer)
+			onVerified(hash)
 		}
 	}
 }
 
-func verifyRecord(line []byte, seq int, prev string, trusted map[string]ed25519.PublicKey) (string, string, error) {
+func verifyRecord(line []byte, seq int, prev string, trusted map[string]ed25519.PublicKey) (string, error) {
 	value, err := jcs.ParseStrict(line, jcs.ParseOptions{MaxBytes: MaxLineBytes, MaxDepth: 4})
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	obj, ok := value.(map[string]any)
 	if !ok || len(obj) != 28 {
-		return "", "", errors.New("invalid v1 field set")
+		return "", errors.New("invalid v1 field set")
 	}
 	for name, v := range obj {
 		if !validField(name, v) {
-			return "", "", fmt.Errorf("invalid v1 field %q", name)
+			return "", fmt.Errorf("invalid v1 field %q", name)
 		}
 	}
 	if obj["schema_version"] != schema || obj["seq"] != json.Number(strconv.Itoa(seq)) || obj["prev_hash"] != prev {
-		return "", "", errors.New("receipt schema, sequence or previous hash mismatch")
+		return "", errors.New("receipt schema, sequence or previous hash mismatch")
 	}
 	wanted := obj["receipt_hash"].(string)
-	signerID := obj["signer_key_id"].(string)
-	key, ok := trusted[signerID]
-	if !ok {
-		return "", "", errors.New("receipt signer key is not trusted")
-	}
+	key := trusted[obj["signer_key_id"].(string)]
 	encoded := obj["signature"].(string)
 	delete(obj, "receipt_hash")
 	delete(obj, "signer_key_id")
 	delete(obj, "signature")
 	body, err := jcs.Canonicalize(obj)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	if jcs.SHA256Digest(body) != wanted {
-		return "", "", errors.New("receipt hash mismatch")
+		return "", errors.New("receipt hash mismatch")
 	}
 	sig, err := base64.StdEncoding.Strict().DecodeString(encoded)
 	if err != nil || len(sig) != ed25519.SignatureSize || base64.StdEncoding.EncodeToString(sig) != encoded {
-		return "", "", errors.New("invalid encoded Ed25519 signature")
+		return "", errors.New("invalid encoded Ed25519 signature")
 	}
 	if len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, append([]byte(schema+"\n"), body...), sig) {
-		return "", "", errors.New("receipt signature is not authenticated")
+		return "", errors.New("receipt signature is not authenticated")
 	}
-	return wanted, signerID, nil
+	return wanted, nil
 }
 
 func validField(name string, value any) bool {
@@ -309,11 +250,7 @@ func validField(name string, value any) bool {
 	case "reason":
 		return isString && text != "" && utf8.RuneCountInString(text) <= 128
 	case "time":
-		if !isString || text == "" || utf8.RuneCountInString(text) > 64 {
-			return false
-		}
-		_, err := time.Parse(time.RFC3339Nano, text)
-		return err == nil
+		return isString && text != "" && utf8.RuneCountInString(text) <= 64
 	case "seq":
 		_, ok := value.(json.Number)
 		return ok

@@ -17,7 +17,7 @@ pub mod advisor;
 pub mod budget;
 pub mod engine;
 
-pub use advisor::{AdvisorFailure, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
+pub use advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
 pub use budget::{
     BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy, BudgetStateError,
     DEFAULT_RESERVATION_TTL, DEFAULT_TXN_CALL_CAP, MAX_CONSUME_FUTURE_SKEW_MS, MAX_TRACKED_TXNS,

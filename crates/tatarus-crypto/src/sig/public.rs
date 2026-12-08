@@ -440,6 +440,36 @@ mod tests {
         ed().verify(MESSAGE, &hex::decode(ED_SIG).unwrap()).unwrap();
     }
 
+    /// An Ed25519 signature is `R || S` with `S` below the order `L` of the
+    /// group. `S + L` satisfies the same equation, and a verifier that does
+    /// not reduce-check `S` accepts it as a second spelling of the signature.
+    /// This one does not (RFC 8032, section 5.1.7), which is why only ES256
+    /// has two spellings here.
+    #[test]
+    fn an_ed25519_signature_has_one_spelling() {
+        // L = 2^252 + 27742317777372353535851937790883648493, little-endian.
+        const L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let signature = hex::decode(ED_SIG).unwrap();
+        ed().verify(MESSAGE, &signature).unwrap();
+
+        let mut twin = signature.clone();
+        let mut carry = 0_u16;
+        for (byte, order) in twin[32..].iter_mut().zip(L) {
+            let sum = u16::from(*byte) + u16::from(order) + carry;
+            *byte = u8::try_from(sum & 0xff).unwrap();
+            carry = sum >> 8;
+        }
+        // `S` is below `L` and `2L` is below `2^256`, so the sum fits.
+        assert_eq!(carry, 0);
+        assert_ne!(twin, signature);
+        assert_eq!(twin[..32], signature[..32]);
+        assert_eq!(ed().verify(MESSAGE, &twin), Err(SignatureError::Invalid));
+    }
+
     #[test]
     fn der_is_refused_by_verify_and_fixed_is_refused_by_verify_es256_der() {
         let der = hex::decode(P256_SIG_DER).unwrap();

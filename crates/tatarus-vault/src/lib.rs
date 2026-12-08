@@ -25,17 +25,17 @@ pub mod credential;
 
 pub use auth::{
     CallHandleProof, CallerRole, DelegationTokenProof, ExternalVaultKind, MAX_REF_LEN,
-    ReleaseProof, ReleaseProofVerifier, SecretRefError, VaultSecretRef, VerifiedReleaseProof,
-    compute_call_approval_digest, encode_call_approval_transcript, is_valid_proof_id,
+    ReleaseProof, SecretRefError, VaultSecretRef, compute_call_approval_digest,
+    encode_call_approval_transcript,
 };
 pub use broker::{
-    CredentialReleaseRequest, DEFAULT_VAULT_RETRY_AFTER_SECS, ExternalVaultPort,
-    InMemoryExternalVault, InMemoryProofReplayStore, MAX_MODEL_LEASES, MAX_TRACKED_CALL_HANDLES,
-    MODEL_ROUTE_OUTAGE_LEASE, ProofReplayKind, ProofReplayStore, RawVaultReply, ReleaseOutcome,
-    ReplayCheck, RouteKind, StoredVaultSecret, VAULT_DEADLINE, VaultBroker, VaultDenyReason,
-    VaultError, VaultOutage, VerifiedCredentialReleaseRequest,
+    ApprovalHasher, CredentialReleaseRequest, DEFAULT_VAULT_RETRY_AFTER_SECS, ExternalVaultPort,
+    InMemoryExternalVault, MAX_MODEL_LEASES, MAX_SINGLE_USE_PROOF_LIFETIME,
+    MAX_TRACKED_CALL_HANDLES, MAX_TRACKED_PER_TENANT, MODEL_ROUTE_OUTAGE_LEASE, RawVaultReply,
+    ReleaseOutcome, RouteKind, StoredVaultSecret, VAULT_DEADLINE, VaultBroker, VaultDenyReason,
+    VaultError, VaultOutage,
 };
 pub use credential::{
     CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,
-    MAX_SHORT_LIVED_CREDENTIAL_TTL, MIN_SECRET_LEN,
+    MAX_SHORT_LIVED_CREDENTIAL_TTL,
 };

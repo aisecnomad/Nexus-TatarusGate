@@ -48,8 +48,10 @@
 //!
 //! Every tool carries the definition the reviewers approved and its [`pin`]. A loaded
 //! registry has checked that the pin is the digest of the definition. The gateway serves the
-//! approved definition and never the server's live text, and [`Registry::check_tools_list`]
-//! decides, for each definition a server serves, whether it is still the approved one.
+//! approved definition and never the server's live text, and [`Registry::check_tools_list_at`]
+//! decides, for each definition a server serves, whether it is still the approved one. The
+//! check takes the time of the question, because a backend whose review has lapsed is
+//! quarantined and nothing it serves is the approved definition any more.
 //!
 //! # Security considerations
 //!

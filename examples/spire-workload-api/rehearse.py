@@ -24,10 +24,66 @@ VERSION = "1.16.0"
 ARCHIVE_SHA256 = "7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5"
 
 
+# What a failure may print goes to a public CI log. The credentials here are disposable, and
+# the habit of printing them is not one to keep, so everything shaped like one is masked:
+# a compact JWT, a run of hexadecimal (an identifier or a join token) together with whatever
+# base64 follows it, and a run of base64 (key or certificate material) that mixes upper case,
+# lower case and digits. A path is what makes the log worth reading, so a run that starts
+# with "/" is read one segment at a time: a segment is masked only if it is shaped like a
+# credential itself.
+JWT_LIKE = r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
+CREDENTIAL_LIKE = re.compile(
+    rf"(?P<jwt>{JWT_LIKE})"
+    r"|(?P<path>(?:/[A-Za-z0-9._+=-]+)+/?)"
+    r"|(?P<hex>[A-Fa-f0-9-]{24,}[A-Za-z0-9+/_-]*={0,2})"
+    r"|(?P<base64>[A-Za-z0-9+/_-]{32,}={0,2})")
+HEX_RUN = re.compile(r"[A-Fa-f0-9-]{24,}")
+CREDENTIAL_WORDS = ("token", "private", "secret", "password", "bearer")
+
+
+def _mixed(text):
+    return (any(c.isupper() for c in text) and any(c.islower() for c in text)
+            and any(c.isdigit() for c in text))
+
+
+def _hex_run(text):
+    # At least sixteen hexadecimal digits: a line of dashes is not an identifier.
+    return any(sum(c != "-" for c in run) >= 16 for run in HEX_RUN.findall(text))
+
+
+def _segment(segment):
+    if re.search(JWT_LIKE, segment) or _hex_run(segment) or (len(segment) >= 20 and _mixed(segment)):
+        return "<redacted>"
+    return segment
+
+
+def redact(text):
+    def mask(match):
+        run = match[0]
+        if match["path"]:
+            return "/".join(_segment(segment) for segment in run.split("/"))
+        if match["hex"] and not _hex_run(run):
+            return run
+        if match["base64"] and not _mixed(run):
+            return run
+        return "<redacted>"
+    return CREDENTIAL_LIKE.sub(mask, text)
+
+
+def log_tail(text, lines=8):
+    """The last `lines` lines of a log that may be printed: none that names a credential,
+    and nothing in the others that is shaped like one."""
+    kept = [line for line in text.splitlines()
+            if not any(word in line.lower() for word in CREDENTIAL_WORDS)]
+    return [redact(line) for line in kept[-lines:]]
+
+
 def run(args, timeout=5):
     result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
-        reason = re.sub(r"(?i)[a-f0-9-]{24,}", "<redacted>", result.stderr[:600])
+        # Masked before it is cut: a credential cut at the limit could leave a remainder too
+        # short to be recognised.
+        reason = redact(result.stderr)[:600]
         raise RuntimeError(f"{Path(args[0]).name} {args[1]} failed: {reason.strip()}")
     return result.stdout
 
@@ -322,9 +378,7 @@ def main():
             for name in ("server", "agent"):
                 log = directory / f"{name}.log"
                 if log.exists():
-                    lines = [line for line in log.read_text().splitlines()
-                             if "token" not in line.lower() and "private" not in line.lower()]
-                    print("\n".join(lines[-8:]), file=sys.stderr)
+                    print("\n".join(log_tail(log.read_text())), file=sys.stderr)
             parser.exit(1, f"SPIRE rehearsal: {error}\n")
 
 
