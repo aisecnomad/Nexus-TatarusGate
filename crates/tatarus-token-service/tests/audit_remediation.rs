@@ -24,7 +24,7 @@ use tatarus_token::{MAX_PINNED_KEYS, MAX_TARGETS};
 use tatarus_token_service::{
     CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry, MintError,
     RenewalRequest, ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest,
-    SUPERSEDED_KEY_GRACE, TokenService,
+    SUPERSEDED_KEY_GRACE, SignedEntryCatalog, TokenService, sign_minimal_entry_catalog,
 };
 
 fn thumbprint(peer: &PeerIdentity) -> Confirmation {
@@ -724,4 +724,238 @@ fn an_entry_declaring_another_namespace_is_not_admitted() {
         world.try_load_catalog(&mislabelled_agent),
         Err(CatalogError::NamespaceMismatch(entry)) if entry == name("specialist-agent")
     ));
+}
+
+/// `CCA-026`: one workload is not both an edge initiator and a forwarding gateway. The first
+/// starts trees and the second vouches for the actor of an exchange; one identity with both
+/// could open a tree and then speak for any agent in it.
+#[test]
+fn a_workload_is_not_both_an_edge_initiator_and_a_forwarding_gateway() {
+    let world = Phase1World::new();
+    let mut doc = world.default_catalog_doc();
+    doc.forwarding_gateways.insert(world.edge_spiffe.clone());
+    assert!(matches!(
+        world.try_load_catalog(&doc),
+        Err(CatalogError::DuplicateWorkloadIdentity(id)) if id == world.edge_spiffe
+    ));
+}
+
+/// `CCA-026`: the entry file carries each agent's grants and its state isolation, which two
+/// reviewers sign (Architecture specification, "Roots and state isolation"). A caller cannot ask
+/// for fewer: one reviewer's signature does not load, whatever minimum is passed.
+#[test]
+fn an_entry_file_signed_by_one_reviewer_is_not_loaded() {
+    let world = Phase1World::new();
+    let doc = world.default_catalog_doc();
+    let payload = tatarus_canon::canonical_bytes_of(&doc).unwrap();
+    let one: [&dyn tatarus_crypto::Signer; 1] = [&world.reviewer_a_key];
+    let envelope =
+        tatarus_trust::sign_statement(tatarus_trust::payload_type::REGISTRY, &payload, &one)
+            .unwrap();
+    let bytes = tatarus_canon::canonical_bytes_of(&envelope).unwrap();
+
+    for asked in [0, 1, 2] {
+        assert!(
+            matches!(
+                SignedEntryCatalog::load_from_bytes(&bytes, &world.roots, asked, T0),
+                Err(CatalogError::SignatureVerification(
+                    tatarus_trust::StatementError::InsufficientSigners {
+                        required: 2,
+                        found: 1
+                    }
+                ))
+            ),
+            "a minimum of {asked} was asked for"
+        );
+    }
+    // The signing helper verifies what it signs, so it does not emit such a file either.
+    assert!(sign_minimal_entry_catalog(&doc, &world.roots, &one, 1, T0).is_err());
+
+    // Two reviewers load, and the catalog says how many signed. A caller may ask for more.
+    let (bytes, loaded) = world.sign_and_load_catalog(&doc);
+    assert_eq!(loaded.reviewers(), 2);
+    assert!(matches!(
+        SignedEntryCatalog::load_from_bytes(&bytes, &world.roots, 3, T0),
+        Err(CatalogError::SignatureVerification(
+            tatarus_trust::StatementError::InsufficientSigners {
+                required: 3,
+                found: 2
+            }
+        ))
+    ));
+}
+
+/// `F118-3`: a grant toward an agent names only scopes that agent accepts, as a grant toward a
+/// backend names only scopes the backend supports. Before, any scope name could be granted
+/// toward an agent, and it then set the ceiling of every tree that reached it.
+#[test]
+fn a_grant_toward_an_agent_names_only_scopes_the_agent_accepts() {
+    let world = Phase1World::new();
+
+    // The planner is granted a payment scope at the specialist, which accepts delegation only.
+    let mut widened = world.default_catalog_doc();
+    let planner = widened
+        .agents
+        .iter_mut()
+        .find(|entry| entry.name == name("planner-agent"))
+        .unwrap();
+    planner
+        .allowed_targets
+        .get_mut(&name("specialist-agent"))
+        .unwrap()
+        .extend(scopes(&["payments:refund"]));
+    assert!(matches!(
+        world.try_load_catalog(&widened),
+        Err(CatalogError::InvalidGrantTarget { agent, backend })
+            if agent == name("planner-agent") && backend == name("specialist-agent")
+    ));
+
+    // An agent that declares no scope accepts none.
+    let mut undeclared = world.default_catalog_doc();
+    undeclared
+        .agents
+        .iter_mut()
+        .find(|entry| entry.name == name("specialist-agent"))
+        .unwrap()
+        .supported_scopes
+        .clear();
+    assert!(matches!(
+        world.try_load_catalog(&undeclared),
+        Err(CatalogError::InvalidGrantTarget { agent, backend })
+            if agent == name("planner-agent") && backend == name("specialist-agent")
+    ));
+
+    // The file as shipped declares what each called agent accepts, and loads.
+    assert!(world.try_load_catalog(&world.default_catalog_doc()).is_ok());
+}
+
+/// `F118-3`: a candidate agent is held to the rules the file's own entries are: its namespace
+/// is its identity's, and its grants name registered targets and scopes they accept.
+#[test]
+fn a_candidate_agent_is_held_to_the_rules_of_the_file() {
+    let world = Phase1World::new();
+    let (_, catalog) = world.sign_and_load_catalog(&world.default_catalog_doc());
+    let candidate = || tatarus_token_service::MinimalAgentEntry {
+        name: name("reporting-agent"),
+        namespace: tatarus_core::Namespace::parse("finance").unwrap(),
+        spiffe_id: spiffe("finance", "reporting-agent"),
+        resource_uri: None,
+        image_digest: sha256(b"reporting-image-v1"),
+        state_isolation: Some(StateIsolation::PerTxnPod),
+        max_hops: Some(1),
+        supported_scopes: scopes(&[]),
+        allowed_targets: [(name("ledger-mcp"), scopes(&["ledger:read"]))].into(),
+    };
+    assert_eq!(catalog.check_agent_admission(&candidate()), Ok(()));
+
+    let mut mislabelled = candidate();
+    mislabelled.namespace = tatarus_core::Namespace::parse("billing").unwrap();
+    assert_eq!(
+        catalog.check_agent_admission(&mislabelled),
+        Err(CatalogError::NamespaceMismatch(name("reporting-agent")))
+    );
+
+    let grant_refused = |target: &str, scope: &str| {
+        let mut entry = candidate();
+        entry.allowed_targets = [(name(target), scopes(&[scope]))].into();
+        assert_eq!(
+            catalog.check_agent_admission(&entry),
+            Err(CatalogError::InvalidGrantTarget {
+                agent: name("reporting-agent"),
+                backend: name(target),
+            }),
+            "{scope} at {target}"
+        );
+    };
+    // A backend that is not registered, a scope a backend does not support, a scope an agent
+    // does not accept, and the candidate itself, which is not registered yet.
+    grant_refused("unknown-mcp", "ledger:read");
+    grant_refused("ledger-mcp", "payments:refund");
+    grant_refused("specialist-agent", "payments:refund");
+    grant_refused("reporting-agent", "a2a:invoke");
+}
+
+/// `F118-6`: the store holds the trees that are live, not every tree there has been. A tree that
+/// has ended goes with the lineage records of its tokens when the next tree is opened, and what
+/// it leaves behind is refused as it was before.
+#[test]
+fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+    let edge = edge_peer(&world);
+    let open = |svc: &mut TokenService, n: u32, tag: &[u8], now: UnixMillis| {
+        support::mint_root(
+            svc,
+            &world,
+            service_root(
+                &world,
+                "planner-agent",
+                &pod(n),
+                cnf_for(tag),
+                "ledger-mcp",
+                &["ledger:read"],
+            ),
+            &rev,
+            now,
+        )
+        .unwrap()
+    };
+
+    // One tree with a root and a renewal: two lineage records.
+    let first = open(&mut svc, 61, b"pod-61", T0);
+    svc.renew(
+        renewal(&first.compact_jws, "ledger-mcp", &edge),
+        &world.roots,
+        &rev,
+        T0.plus(Duration::from_secs(5)),
+    )
+    .unwrap();
+    let ends_at = svc.txn_record(&first.claims.txn).unwrap().expires_at;
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (1, 2));
+
+    // A second tree, opened a millisecond before the first ends, drops nothing.
+    let just_before = ends_at.minus(Duration::from_millis(1));
+    let second = open(&mut svc, 62, b"pod-62", just_before);
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (2, 3));
+
+    // What the ended tree is told does not depend on whether it has been dropped yet.
+    let refused = |svc: &mut TokenService| {
+        svc.renew(
+            renewal(&first.compact_jws, "ledger-mcp", &edge),
+            &world.roots,
+            &rev,
+            ends_at,
+        )
+        .unwrap_err()
+    };
+    let before = refused(&mut svc);
+
+    // The first tree has ended. Nothing is dropped behind a caller's back, and a scheduler may
+    // ask; the tree that is live stays, with its record.
+    assert_eq!(svc.drop_ended_trees(just_before), 0);
+    assert_eq!(svc.drop_ended_trees(ends_at), 1);
+    assert_eq!(svc.drop_ended_trees(ends_at), 0);
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (1, 1));
+    assert!(svc.txn_record(&first.claims.txn).is_none());
+    assert!(svc.txn_record(&second.claims.txn).is_some());
+    assert_eq!(refused(&mut svc), before);
+
+    // Opening a tree makes the room itself.
+    let after_second = svc
+        .txn_record(&second.claims.txn)
+        .unwrap()
+        .expires_at
+        .plus(Duration::from_secs(1));
+    let third = open(&mut svc, 63, b"pod-63", after_second);
+    let held = svc.store_size();
+    assert_eq!((held.trees, held.lineages), (1, 1));
+    assert!(svc.txn_record(&third.claims.txn).is_some());
+
+    // A pod's binding is not dropped with its tree: a pod that held one tree's state does not
+    // serve another.
+    assert_eq!(held.pod_bindings, 3);
 }

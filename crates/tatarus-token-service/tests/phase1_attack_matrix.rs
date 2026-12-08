@@ -246,6 +246,7 @@ impl Phase1World {
             image_digest: sha256(b"specialist-image-v1"),
             state_isolation: Some(StateIsolation::SingleUser),
             max_hops: Some(2),
+            supported_scopes: BTreeSet::from([delegate_scope.clone()]),
             allowed_targets: BTreeMap::from([
                 (
                     BackendName::parse("payments-mcp").unwrap(),
@@ -266,6 +267,7 @@ impl Phase1World {
             image_digest: sha256(b"sub-specialist-image-v1"),
             state_isolation: Some(StateIsolation::PerTxnPod),
             max_hops: Some(2),
+            supported_scopes: BTreeSet::from([delegate_scope.clone()]),
             allowed_targets: BTreeMap::from([(
                 BackendName::parse("ledger-mcp").unwrap(),
                 BTreeSet::from([ledger_read.clone()]),
@@ -280,6 +282,8 @@ impl Phase1World {
             image_digest: sha256(b"planner-image-v1"),
             state_isolation: Some(StateIsolation::PerTxnPod),
             max_hops: Some(2),
+            // Nothing in the file calls the planner.
+            supported_scopes: BTreeSet::new(),
             allowed_targets: BTreeMap::from([
                 (
                     BackendName::parse("specialist-agent").unwrap(),
@@ -559,6 +563,7 @@ fn registration_spoofing() {
         image_digest: sha256(b"evil-image"),
         state_isolation: Some(StateIsolation::PerRequest),
         max_hops: Some(1),
+        supported_scopes: BTreeSet::new(),
         allowed_targets: BTreeMap::new(),
     };
     assert_eq!(
@@ -761,6 +766,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         image_digest: sha256(b"support-agent-v1"),
         state_isolation: Some(StateIsolation::PerRequest),
         max_hops: Some(2),
+        supported_scopes: BTreeSet::new(),
         allowed_targets: BTreeMap::from([
             (
                 BackendName::parse("support-mcp").unwrap(),

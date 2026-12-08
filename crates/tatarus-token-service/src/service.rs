@@ -574,10 +574,70 @@ pub enum MintError {
 struct TransactionalStore {
     trees: BTreeMap<Txn, (TreeRecord, Version, TxnRecord)>,
     lineages: BTreeMap<Jti, (Lineage, IssuedTokenMeta)>,
+    /// The tokens of each tree, so that their lineage records go when the tree does.
+    tokens: BTreeMap<Txn, Vec<Jti>>,
+    /// The trees by the time they end, so that the ended ones are found without reading every
+    /// tree.
+    ends: BTreeSet<(UnixMillis, Txn)>,
     intents: BTreeMap<OperationId, Intent>,
     totals: BTreeMap<TotalKey, (Vec<Reservation>, Version)>,
     reserved_ops: BTreeSet<OperationId>,
-    mint_log: Vec<MintRecord>,
+}
+
+impl TransactionalStore {
+    /// Stores a new tree with the lineage record of its root token.
+    fn open_tree(
+        &mut self,
+        tree: TreeRecord,
+        record: TxnRecord,
+        root: Jti,
+        lineage: Lineage,
+        meta: IssuedTokenMeta,
+    ) {
+        let txn = record.txn.clone();
+        self.ends.insert((record.expires_at, txn.clone()));
+        self.tokens.insert(txn.clone(), vec![root.clone()]);
+        self.trees.insert(txn, (tree, Version(1), record));
+        self.lineages.insert(root, (lineage, meta));
+    }
+
+    /// Stores the lineage record of a token minted in `txn`.
+    fn add_token(&mut self, txn: &Txn, jti: Jti, lineage: Lineage, meta: IssuedTokenMeta) {
+        self.tokens
+            .entry(txn.clone())
+            .or_default()
+            .push(jti.clone());
+        self.lineages.insert(jti, (lineage, meta));
+    }
+
+    /// Drops every tree that has ended by `now`, with the lineage records of its tokens, and
+    /// says how many trees went.
+    ///
+    /// A tree's end is fixed when it is opened and no token outlives it, so nothing can be
+    /// minted from what is dropped: a parent whose tree is gone is refused as one whose tree
+    /// has ended is. Each tree mints at most [`CALLS_PER_TREE`] tokens, so the records held are
+    /// bounded by the trees that are live.
+    ///
+    /// Reservations against cumulative limits are kept, with the operations that made them:
+    /// their windows outlast a tree, and an operation that reserved once must not reserve again.
+    fn drop_ended_trees(&mut self, now: UnixMillis) -> usize {
+        let mut dropped = 0_usize;
+        while self
+            .ends
+            .first()
+            .is_some_and(|(ends_at, _)| *ends_at <= now)
+        {
+            let Some((_, txn)) = self.ends.pop_first() else {
+                break;
+            };
+            self.trees.remove(&txn);
+            for jti in self.tokens.remove(&txn).unwrap_or_default() {
+                self.lineages.remove(&jti);
+            }
+            dropped = dropped.saturating_add(1);
+        }
+        dropped
+    }
 }
 
 struct ActiveMintSession<'a> {
@@ -690,9 +750,11 @@ impl MintPorts for ActiveMintSession<'_> {
             }
         }
 
-        self.store.lineages.insert(
+        self.store.add_token(
+            &txn,
             child_jti,
-            (commit.lineage.clone(), self.pending_meta.clone()),
+            commit.lineage.clone(),
+            self.pending_meta.clone(),
         );
         Ok(Committed::Stored)
     }
@@ -726,10 +788,24 @@ impl MintPorts for ActiveMintSession<'_> {
             approval_h: entry.claims.approval,
             request_digest: req_digest,
         };
-        self.store.mint_log.push(rec.clone());
         self.recorded = Some(rec);
         Ok(())
     }
+}
+
+/// How much the service holds in memory: for an operator's gauge, and to show what is dropped.
+///
+/// A mint record is not held: each mint hands its record to the caller in
+/// [`MintedToken::mint_record`], and the Receipt WAL is where it is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreSize {
+    /// Delegation trees: the live ones, and the ended ones not dropped yet.
+    pub trees: usize,
+    /// Lineage records, one for each token of those trees.
+    pub lineages: usize,
+    /// Pods bound to a tree or to a user. A binding is kept for the life of the process:
+    /// dropping one would let a pod that held one tree's state serve another.
+    pub pod_bindings: usize,
 }
 
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
@@ -909,7 +985,30 @@ impl TokenService {
         Ok(())
     }
 
-    /// Looks up a [`TxnRecord`] by [`Txn`] (`RMP-031`).
+    /// Drops every delegation tree that has ended by `now`, with the lineage records of its
+    /// tokens, and says how many trees went.
+    ///
+    /// [`mint_root`](Self::mint_root) does this before it opens a tree, so the store does not
+    /// grow with the trees that have ever been opened. A host with long quiet periods may also
+    /// call it on a timer. Nothing can be minted from what is dropped: a tree's end is fixed
+    /// when it is opened, no token outlives its tree, and a parent whose tree is gone is refused
+    /// as one whose tree has ended is.
+    pub fn drop_ended_trees(&mut self, now: UnixMillis) -> usize {
+        self.store.drop_ended_trees(now)
+    }
+
+    /// How much the service holds in memory.
+    #[must_use]
+    pub fn store_size(&self) -> StoreSize {
+        StoreSize {
+            trees: self.store.trees.len(),
+            lineages: self.store.lineages.len(),
+            pod_bindings: self.pod_isolation.len(),
+        }
+    }
+
+    /// Looks up a [`TxnRecord`] by [`Txn`] (`RMP-031`). A tree that ended and was dropped is not
+    /// found.
     #[must_use]
     pub fn txn_record(&self, txn: &Txn) -> Option<&TxnRecord> {
         self.store.trees.get(txn).map(|(_, _, r)| r)
@@ -1077,6 +1176,9 @@ impl TokenService {
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
+        // Every tree that is opened makes room first, so the store holds the live trees and not
+        // every tree there has been. An ended tree mints nothing, so this refuses nobody.
+        self.store.drop_ended_trees(now);
         // A revoked edge workload, or one in a revoked tenant, starts no tree (`REV-016`, `REV-020`).
         revocations.check_workload(&req.edge_caller)?;
         let client_id = BackendName::parse(&req.client_id)
@@ -1304,9 +1406,7 @@ impl TokenService {
         if let Some((pod, state)) = pod_binding {
             self.pod_isolation.insert(pod, state);
         }
-        self.store.trees.insert(txn, (tree, Version(1), record));
-        self.store.lineages.insert(jti, (lineage, meta));
-        self.store.mint_log.push(mint_record.clone());
+        self.store.open_tree(tree, record, jti, lineage, meta);
 
         Ok(MintedToken {
             compact_jws,
@@ -1908,8 +2008,7 @@ impl TokenService {
             ..prev_meta
         };
         self.store
-            .lineages
-            .insert(jti.clone(), (next_lineage, next_meta));
+            .add_token(&prev.txn, jti.clone(), next_lineage, next_meta);
 
         let mint_record = MintRecord {
             operation_id: op_id,
@@ -1926,7 +2025,6 @@ impl TokenService {
             approval_h: prev.approval,
             request_digest: req_digest,
         };
-        self.store.mint_log.push(mint_record.clone());
 
         Ok(MintedToken {
             compact_jws,
