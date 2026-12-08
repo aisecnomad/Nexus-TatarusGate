@@ -130,6 +130,12 @@ Gates 1 and 2 for a user's token at the edge (ADR 0025).
 | E6 | Low | A key rotation at an identity provider needs a configuration change first; until it is made, tokens under the new `kid` are refused with `401`. | Pin the next key before the provider switches to it. | Signed key updates through the trust bundle, as for other pinned keys. |
 | E7 | Info | The gate returns the verified subject, client, session and expiry; while `tatarus-token-service` and `tatarus-pep` are merged on `main` as libraries, wiring `Gate::admit` into the networked edge proxy ahead of the Token Service exchange remains deployment integration. | None. | Wire `Gate::admit` into the deployed enforcement point's request path ahead of the exchange. |
 
+## controller/pkg/rollout (dormant)
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| D-ROLL-1 | Medium | DORMANT (2026-12-07, M-140-1): the rollout Controller has no production caller — no Go file imports `controller/pkg/rollout`, and `controller/pkg/reconcile` runs its own unrelated policy-version rollout. RMP-002 is scaffolding, not a live control. | Do not rely on it as an enforcement control until it is wired into an enforcement path. | Wire `NewController` into the enforcement path. (M-140-2 fixed 2026-12-07: the audit window is now measured on the Controller's own monotonic clock, not caller-supplied wall clock.) |
+
 ## The workspace as a whole
 
 From the [security review](security-review.md), which has the evidence and the
