@@ -17,8 +17,10 @@ pub use partition::{
     PartitionReviewRecord, PartitionReviewSignature, PartitionSignature,
     post_use_review_transcript, sign_partition_declaration, sign_post_use_review,
 };
+pub use tatarus_revocation::{Freshness, Operation};
 pub use tier::{
-    ClusterRevocationNode, GLOBAL_REVOCATION_DOMAIN, GlobalRevocationTier, GlobalTierError,
-    KillDispatchReceipt, KillPropagationStatus, MAX_GLOBAL_KILL_PROPAGATION, MAX_PENDING_OUTBOX,
-    MIN_GLOBAL_REGIONS, RegionHealth, RevocationTarget, SignedGlobalRevocation,
+    ClusterAdmission, ClusterCall, ClusterRevocationNode, GLOBAL_REVOCATION_DOMAIN,
+    GlobalRevocationTier, GlobalRevocationView, GlobalTierError, KillDispatchReceipt,
+    KillPropagationStatus, MAX_GLOBAL_KILL_PROPAGATION, MAX_PENDING_OUTBOX, MIN_GLOBAL_REGIONS,
+    RegionHealth, RevocationTarget, SignedGlobalRevocation, TreeFacts,
 };

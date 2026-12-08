@@ -2573,6 +2573,7 @@ dependencies = [
  "serde",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-revocation",
  "thiserror",
 ]
 

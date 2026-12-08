@@ -8,7 +8,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tatarus_core::{KeyId, SpiffeId, Subject, Txn, UnixMillis};
 use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields};
+use tatarus_revocation::{Freshness, Operation};
 use thiserror::Error;
+
+use crate::partition::PartitionModeController;
 
 /// Minimum number of distinct regions required for the global revocation tier (`DEP-206`).
 pub const MIN_GLOBAL_REGIONS: usize = 3;
@@ -325,8 +328,64 @@ impl GlobalRevocationTier {
     }
 }
 
+/// The authenticated delegation tree a call runs under, taken from the verified
+/// token and the tree's record, never from the caller's own claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeFacts<'a> {
+    /// The cluster where the tree started.
+    pub origin_cluster: &'a str,
+    /// When the tree started, or `None` if its record does not say.
+    pub started_at: Option<UnixMillis>,
+}
+
+/// One call, as the revocation gate of a cluster in the global tier sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterCall<'a> {
+    /// Every revocation target the call carries: its tree, workload and
+    /// principal. A kill on any of them refuses the call.
+    pub targets: &'a [RevocationTarget],
+    /// The revocation class of the operation, from the signed Registry.
+    pub operation: Operation,
+    /// The tree the call runs under, or `None` for a call that starts a new
+    /// tree in this cluster.
+    pub tree: Option<TreeFacts<'a>>,
+}
+
+/// What a cluster knows about a call's targets, and how current that
+/// knowledge is (`RMP-059`, `DEP-268`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalRevocationView {
+    /// A kill on this cluster's list matches one of the call's targets.
+    pub listed: bool,
+    /// The age of this cluster's last full sync with the global tier, on the
+    /// degradation ladder. A cluster that has never synced is
+    /// [`Freshness::Unverified`].
+    pub freshness: Freshness,
+}
+
+/// The revocation gate's answer for one call in a cluster of the global tier.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterAdmission {
+    /// The cluster's view of the global list is current enough for the call.
+    Allowed,
+    /// The call runs only because two people declared partition mode for this
+    /// cluster. Its receipt must carry the partition-mode flag.
+    AllowedInPartitionMode,
+    /// A kill on this cluster's list matches the call. Nothing lifts this.
+    Revoked,
+    /// The cluster's view of the global list is too old for the operation.
+    Stale(Freshness),
+}
+
 /// Per-cluster revocation view participating in the global tier (`RMP-059`,
 /// `DEP-233`, `DEP-234`, `DEP-268`, `OPS-026`).
+///
+/// A cluster never answers "not revoked" on its own: its list holds only the
+/// kills it has seen. [`Self::admit`] grades the call against the age of the
+/// last full sync with the global tier, so a cluster that is cut off follows the
+/// degradation ladder and one that has never synced refuses everything
+/// (`CC-SWARM-014`).
 #[derive(Debug)]
 pub struct ClusterRevocationNode {
     cluster_id: String,
@@ -334,10 +393,16 @@ pub struct ClusterRevocationNode {
     local_revocations: BTreeSet<RevocationTarget>,
     applied_sequences: BTreeMap<u64, UnixMillis>,
     pending_outbox: VecDeque<(RevocationTarget, UnixMillis)>,
+    last_global_sync: Option<UnixMillis>,
+    global_head: u64,
 }
 
 impl ClusterRevocationNode {
     /// Creates a new cluster revocation node connected to the global tier.
+    ///
+    /// The node has not synced yet, so its freshness is
+    /// [`Freshness::Unverified`] and [`Self::admit`] refuses every call until
+    /// the first [`Self::sync_from_global`] succeeds.
     #[must_use]
     pub fn new(cluster_id: impl Into<String>) -> Self {
         Self {
@@ -346,6 +411,8 @@ impl ClusterRevocationNode {
             local_revocations: BTreeSet::new(),
             applied_sequences: BTreeMap::new(),
             pending_outbox: VecDeque::new(),
+            last_global_sync: None,
+            global_head: 0,
         }
     }
 
@@ -496,6 +563,7 @@ impl ClusterRevocationNode {
         let entries = tier.authoritative_entries()?;
         let mut newly_applied = 0_usize;
         for entry in entries {
+            self.global_head = self.global_head.max(entry.sequence);
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 self.applied_sequences.entry(entry.sequence)
             {
@@ -504,7 +572,40 @@ impl ClusterRevocationNode {
                 newly_applied = newly_applied.saturating_add(1);
             }
         }
+        // The read was the whole authoritative list, so the cluster is now
+        // current as of `now`. Only this full sync counts as contact with the
+        // global tier: committing a kill does not show what others committed.
+        self.last_global_sync = Some(now);
         Ok(newly_applied)
+    }
+
+    /// When this cluster last read the whole authoritative list, if ever.
+    #[must_use]
+    pub const fn last_global_sync(&self) -> Option<UnixMillis> {
+        self.last_global_sync
+    }
+
+    /// The highest global sequence number this cluster has applied. The
+    /// heartbeat a cluster sends its gateways carries it.
+    #[must_use]
+    pub const fn global_head(&self) -> u64 {
+        self.global_head
+    }
+
+    /// Classifies the age of the last full sync with the global tier on the
+    /// degradation ladder (`DEP-268`).
+    ///
+    /// A cluster that has never synced, or whose clock reads earlier than its
+    /// last sync, cannot know its age and is [`Freshness::Unverified`].
+    #[must_use]
+    pub fn global_freshness(&self, now: UnixMillis) -> Freshness {
+        Freshness::at_gateway(self.sync_age(now))
+    }
+
+    fn sync_age(&self, now: UnixMillis) -> Option<Duration> {
+        self.last_global_sync
+            .filter(|synced| now.0 >= synced.0)
+            .map(|synced| now.since(synced))
     }
 
     /// Timestamp when `sequence` was applied on this cluster, if applied.
@@ -513,12 +614,77 @@ impl ClusterRevocationNode {
         self.applied_sequences.get(&sequence).copied()
     }
 
-    /// Checks whether `target` is revoked (`OPS-026`).
+    /// Whether `target` is on this cluster's list (`OPS-026`).
     ///
-    /// A break-glass bypass NEVER lifts or suspends a revocation entry!
+    /// This is membership only. `false` says nothing about kills committed in
+    /// other clusters that this one has not seen, so it never admits a call on
+    /// its own: use [`Self::admit`]. Nothing removes an entry, and no
+    /// break-glass bypass reaches this list.
     #[must_use]
-    pub fn is_revoked(&self, target: &RevocationTarget, break_glass_bypass: bool) -> bool {
-        let _bypass_cannot_lift_revocation = break_glass_bypass;
+    pub fn is_listed(&self, target: &RevocationTarget) -> bool {
         self.local_revocations.contains(target)
+    }
+
+    /// What this cluster knows about `targets` at `now`.
+    #[must_use]
+    pub fn view(&self, targets: &[RevocationTarget], now: UnixMillis) -> GlobalRevocationView {
+        GlobalRevocationView {
+            listed: targets.iter().any(|target| self.is_listed(target)),
+            freshness: self.global_freshness(now),
+        }
+    }
+
+    /// The revocation gate for one call in this cluster (`RMP-059`, `DEP-268`,
+    /// `OBS-161`, `OPS-026`).
+    ///
+    /// - A listed target refuses the call, whatever else holds.
+    /// - Otherwise the age of the last full sync with the global tier decides,
+    ///   by the same ladder a gateway follows: past 5 seconds only read-only
+    ///   calls and additive internal writes on trees that started before that
+    ///   sync run, past 15 minutes only read-only calls, and a cluster that has
+    ///   never synced runs nothing.
+    /// - While two people have declared partition mode for this cluster, a
+    ///   call on a tree that started here, or one that starts a new tree here,
+    ///   runs whatever its class, and must be flagged in its receipt. A kill
+    ///   issued elsewhere during the partition is not seen: that is the
+    ///   exposure the two signers accepted. Calls on trees from other clusters
+    ///   still follow the ladder, and partition mode never stands in for a
+    ///   cluster that has never synced.
+    pub fn admit(
+        &self,
+        call: &ClusterCall<'_>,
+        partitions: &PartitionModeController,
+        now: UnixMillis,
+    ) -> ClusterAdmission {
+        let view = self.view(call.targets, now);
+        if view.listed {
+            return ClusterAdmission::Revoked;
+        }
+        if view
+            .freshness
+            .permits(call.operation, self.tree_predates_sync(call.tree, now))
+        {
+            return ClusterAdmission::Allowed;
+        }
+        let tree_starts_here = call
+            .tree
+            .is_none_or(|tree| tree.origin_cluster == self.cluster_id);
+        if view.freshness != Freshness::Unverified
+            && tree_starts_here
+            && partitions.is_in_partition_mode(&self.cluster_id, now)
+        {
+            return ClusterAdmission::AllowedInPartitionMode;
+        }
+        ClusterAdmission::Stale(view.freshness)
+    }
+
+    /// Whether the tree is live: it started before the last full sync, so every
+    /// kill committed before it started is on this cluster's list.
+    fn tree_predates_sync(&self, tree: Option<TreeFacts<'_>>, now: UnixMillis) -> bool {
+        self.sync_age(now).is_some()
+            && self
+                .last_global_sync
+                .zip(tree.and_then(|tree| tree.started_at))
+                .is_some_and(|(synced, started)| (1..synced.0).contains(&started.0))
     }
 }

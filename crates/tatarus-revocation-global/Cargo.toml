@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
+tatarus-revocation.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

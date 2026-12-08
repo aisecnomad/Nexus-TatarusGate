@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 488 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 491 named tests.
 
 ## By section
 
@@ -3799,12 +3799,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** ClusterRevocationNode::is_revoked continues returning true for revoked targets even when break_glass_bypass is true.
+**Shows.** A ClusterRevocationNode list has no removal and no break-glass input, and ClusterRevocationNode::admit refuses a call on a listed target whatever the freshness, partition mode included.
 
 **Does not show.** End-to-end break-glass policy evaluation across all gateway gates.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::partition_freshness::partition_mode_restores_local_trees_only_and_never_lifts_a_kill`
 
 ### OPS-030: A bypass cannot release a credential outside its pinned origin
 
@@ -4258,13 +4259,16 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode.
+**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode. A cluster cut off from the global tier follows the degradation ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores work only for trees that start in the cluster.
 
 **Does not show.** Live multi-cluster Enterprise deployment and network transport.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+- `tatarus-revocation-global::partition_freshness::a_cluster_that_has_never_synced_admits_nothing`
+- `tatarus-revocation-global::partition_freshness::a_partitioned_cluster_follows_the_degradation_ladder`
+- `tatarus-revocation-global::partition_freshness::partition_mode_restores_local_trees_only_and_never_lifts_a_kill`
 
 ### RMP-062: Phase 2 exit: policy evaluation takes under 100 µs
 

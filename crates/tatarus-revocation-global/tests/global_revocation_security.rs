@@ -77,13 +77,15 @@ fn requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills(
     let sync_ap_at = T0.plus(Duration::from_millis(1_420));
     assert_eq!(cluster_eu.sync_from_global(&tier, sync_eu_at).unwrap(), 1);
     assert_eq!(cluster_ap.sync_from_global(&tier, sync_ap_at).unwrap(), 1);
-    assert!(cluster_eu.is_revoked(&target_tree, false));
-    assert!(cluster_ap.is_revoked(&target_tree, false));
+    assert!(cluster_eu.is_listed(&target_tree));
+    assert!(cluster_ap.is_listed(&target_tree));
     assert!(cluster_ap.applied_at(seq).unwrap().since(T0) <= Duration::from_secs(5));
 
-    // 3. Break-glass bypass NEVER lifts or suspends a revocation (`OPS-026`).
-    assert!(cluster_eu.is_revoked(&target_tree, true));
-    assert!(cluster_ap.is_revoked(&target_tree, true));
+    // 3. Nothing lifts or suspends a revocation: the list has no removal and
+    // no break-glass input (`OPS-026`). `partition_freshness` shows that
+    // `admit` refuses a listed call whatever the freshness or partition mode.
+    assert!(cluster_eu.is_listed(&target_tree));
+    assert!(cluster_ap.is_listed(&target_tree));
 
     // 4. Cut AP cluster off from global tier and issue a local kill: MUST be flagged `LocalOnlyNotYetGlobal` at issue time (`DEP-234`, `RMP-059`).
     cluster_ap.set_global_connectivity(false);
@@ -97,10 +99,10 @@ fn requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills(
         receipt_local.status,
         KillPropagationStatus::LocalOnlyNotYetGlobal
     );
-    // Still enforced locally on AP immediately, even under bypass!
-    assert!(cluster_ap.is_revoked(&target_workload, true));
+    // Still enforced locally on AP immediately.
+    assert!(cluster_ap.is_listed(&target_workload));
     // And EU did not receive the local-only kill yet.
-    assert!(!cluster_eu.is_revoked(&target_workload, false));
+    assert!(!cluster_eu.is_listed(&target_workload));
 }
 
 #[test]
@@ -238,7 +240,7 @@ fn cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percenti
     )
     .unwrap();
     let _ = node.issue_kill(&mut tier, &tier_signer, sub_target.clone(), T0);
-    assert!(node.is_revoked(&sub_target, true));
+    assert!(node.is_listed(&sub_target));
 }
 
 #[test]
@@ -263,7 +265,7 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
     let receipt = cluster_ap.issue_kill(&mut tier, &tier_signer, offline_target.clone(), T0);
     assert_eq!(receipt.status, KillPropagationStatus::LocalOnlyNotYetGlobal);
     assert_eq!(cluster_ap.pending_outbox_len(), 1);
-    assert!(!cluster_eu.is_revoked(&offline_target, false));
+    assert!(!cluster_eu.is_listed(&offline_target));
 
     // Reconnect and reconcile: offline kill propagates globally and reaches EU!
     cluster_ap.set_global_connectivity(true);
@@ -278,7 +280,7 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
             .unwrap(),
         1
     );
-    assert!(cluster_eu.is_revoked(&offline_target, false));
+    assert!(cluster_eu.is_listed(&offline_target));
 
     // Bounded capacity fails closed with OutboxFull without dropping local enforcement.
     cluster_ap.set_global_connectivity(false);
@@ -305,7 +307,7 @@ fn offline_outbox_reconciles_bounded_and_partition_rejects_future_overwrite_and_
         .unwrap_err();
     assert_eq!(overflow_err, GlobalTierError::OutboxFull);
     // Locally still revoked even when global outbox is full!
-    assert!(cluster_ap.is_revoked(&overflow_tgt, true));
+    assert!(cluster_ap.is_listed(&overflow_tgt));
 
     // 2. `NTG-SWARM-032` & `AG-AUD-071`: Future declared_at, active partition overwrite, forged/declarer self-review.
     let alice_k = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();

@@ -4429,8 +4429,9 @@ evidence:
   covers: partial
   tests:
   - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
-  shows: ClusterRevocationNode::is_revoked continues returning true for revoked targets even when break_glass_bypass
-    is true.
+  - tatarus-revocation-global::partition_freshness::partition_mode_restores_local_trees_only_and_never_lifts_a_kill
+  shows: A ClusterRevocationNode list has no removal and no break-glass input, and ClusterRevocationNode::admit
+    refuses a call on a listed target whatever the freshness, partition mode included.
   not_shown: End-to-end break-glass policy evaluation across all gateway gates.
 - requirement: OPS-030
   covers: partial
@@ -4850,8 +4851,13 @@ evidence:
   tests:
   - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
   - tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review
+  - tatarus-revocation-global::partition_freshness::a_cluster_that_has_never_synced_admits_nothing
+  - tatarus-revocation-global::partition_freshness::a_partitioned_cluster_follows_the_degradation_ladder
+  - tatarus-revocation-global::partition_freshness::partition_mode_restores_local_trees_only_and_never_lifts_a_kill
   shows: GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs
-    two-person entry into partition mode.
+    two-person entry into partition mode. A cluster cut off from the global tier follows the degradation
+    ladder on the age of its last full sync, one that never synced admits nothing, and partition mode restores
+    work only for trees that start in the cluster.
   not_shown: Live multi-cluster Enterprise deployment and network transport.
 - requirement: RMP-062
   covers: partial
