@@ -85,7 +85,9 @@ fn fresh_guard(authority: &Authority) -> (AuthenticatedTimeGuard, ManualClock) {
 fn the_default_skew_is_the_specifications_500_ms() {
     assert_eq!(MAX_AUTH_TIME_SKEW, millis(500));
     let mut guard = AuthenticatedTimeGuard::new(CLUSTER, MAX_AUTH_TIME_SKEW);
-    let kind = TimeSourceKind::SignedFreshnessStatement;
+    let key = nts_key();
+    guard.register_nts_key(key.clone());
+    let kind = TimeSourceKind::AuthenticatedNts { server_key_id: key };
     let local = t_now();
     assert!(matches!(
         guard.accept_time_sample(&kind, local.plus(millis(501)), local),
@@ -186,6 +188,42 @@ fn only_an_authenticated_time_sample_can_mark_the_node_stale() {
     ));
     assert!(guard.clock_stale());
     assert_eq!(guard.freshness_at(t_now()), Freshness::Restricted);
+}
+
+/// A bare time labelled as a signed statement is the caller's word, not a
+/// verified statement. It is refused, so it neither marks the node stale nor
+/// counts as authority contact that would keep a real heartbeat from marking
+/// it.
+#[test]
+fn a_bare_sample_labelled_as_a_signed_statement_is_refused() {
+    let authority = Authority::new();
+    let (mut guard, _monotonic) = fresh_guard(&authority);
+    let kind = TimeSourceKind::SignedFreshnessStatement;
+    assert!(matches!(
+        guard.accept_time_sample(&kind, seconds_after_now(5), t_now()),
+        Err(TimeError::UnauthenticatedSource)
+    ));
+    assert!(
+        !guard.clock_stale(),
+        "a mislabelled sample marked the node stale"
+    );
+
+    // A host clock ten minutes ahead, and a mislabelled sample that agrees
+    // with it. A real heartbeat then refutes that clock and marks it stale.
+    let ahead = seconds_after_now(600);
+    assert!(matches!(
+        guard.accept_time_sample(&kind, ahead, ahead),
+        Err(TimeError::UnauthenticatedSource)
+    ));
+    let next = authority.statement(seconds_after_now(1), 501, 7);
+    assert!(matches!(
+        guard.accept_freshness_statement(&next, &authority.roots, ahead),
+        Err(TimeError::ExcessiveSkew { .. })
+    ));
+    assert!(
+        guard.clock_stale(),
+        "a mislabelled sample kept a real heartbeat from marking the clock stale"
+    );
 }
 
 #[test]

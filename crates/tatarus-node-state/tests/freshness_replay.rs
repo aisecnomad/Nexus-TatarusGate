@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tatarus_crypto::sha256;
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_node_state::time::{
     FRESHNESS_BUNDLE_VERSION_KIND, FRESHNESS_REVOCATION_SEQ_KIND, FRESHNESS_TIME_KIND,
 };
@@ -236,7 +236,12 @@ fn a_time_sample_older_than_the_recorded_time_is_refused_after_a_restart() {
     let path = state.path().join("versions.json");
 
     let mut node = restarted_node(&authority, &path);
-    let kind = TimeSourceKind::SignedFreshnessStatement;
+    let key = SigningKey::generate(SignatureAlgorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .key_id();
+    node.register_nts_key(key.clone());
+    let kind = TimeSourceKind::AuthenticatedNts { server_key_id: key };
     let result = node.accept_time_sample(&kind, t_old(), t_old());
     assert!(matches!(result, Err(TimeError::Rollback)), "{result:?}");
     node.accept_time_sample(&kind, t_now().plus(SECOND), t_now().plus(SECOND))

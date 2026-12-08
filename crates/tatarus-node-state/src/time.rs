@@ -325,8 +325,16 @@ impl AuthenticatedTimeGuard {
 
     /// Validates an offered time sample against authentication, skew, and monotonicity rules.
     ///
+    /// A signed freshness statement's time enters only through
+    /// [`Self::accept_freshness_statement`], which verifies it. Offered here
+    /// as a bare time labelled [`TimeSourceKind::SignedFreshnessStatement`],
+    /// it is only the caller's word, and is refused: otherwise a mislabelled
+    /// sample could mark the node stale, or count as authority contact that
+    /// keeps a real heartbeat from marking it.
+    ///
     /// # Errors
-    /// Refuses unauthenticated sources, unregistered NTS keys, excessive skew, or backward time jumps.
+    /// Refuses unauthenticated sources, unregistered NTS keys, a bare sample
+    /// labelled as a signed statement, excessive skew, or backward time jumps.
     pub fn accept_time_sample(
         &mut self,
         kind: &TimeSourceKind,
@@ -338,7 +346,9 @@ impl AuthenticatedTimeGuard {
             TimeSourceKind::AuthenticatedNts { server_key_id } => {
                 self.trusted_nts_keys.contains(server_key_id)
             }
-            TimeSourceKind::SignedFreshnessStatement => true,
+            TimeSourceKind::SignedFreshnessStatement => {
+                return Err(TimeError::UnauthenticatedSource);
+            }
         };
         self.check_time_sample(kind, sample_time, local_now)
             .inspect_err(|error| self.note_refuted_clock(error, authenticated, sample_time))?;
@@ -350,6 +360,14 @@ impl AuthenticatedTimeGuard {
     /// 500 ms marks itself stale" (`CCA-020`). Only an authenticated time newer
     /// than every one the guard accepted counts: a replayed older statement
     /// would always disagree with a correct clock.
+    ///
+    /// A sample from a registered NTS server counts as authority contact
+    /// here. A heartbeat older than it that disagrees with the host clock is
+    /// refused without marking the node stale, so a heartbeat delayed in
+    /// transit does not degrade a node whose clock is right. The cost: a host
+    /// clock and a trusted NTS server that are wrong together keep the mark
+    /// unset. The ladder still ages on the monotonic clock from the last
+    /// accepted heartbeat, so the node steps down all the same.
     fn note_refuted_clock(&mut self, error: &TimeError, authenticated: bool, at: UnixMillis) {
         let newest = [self.last_authority_at, self.last_verified_at, self.floor]
             .into_iter()

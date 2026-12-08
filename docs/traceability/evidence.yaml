@@ -4666,7 +4666,10 @@ evidence:
   - tatarus-node-state::authenticated_clock::a_replayed_older_statement_does_not_mark_the_node_stale
   - tatarus-node-state::authenticated_clock::a_replayed_newest_statement_does_not_restart_the_age
   - tatarus-node-state::authenticated_clock::a_replayed_newest_statement_does_not_clear_a_refuted_clock
-  shows: AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 500 ms, verifies
+  - tatarus-node-state::authenticated_clock::a_bare_sample_labelled_as_a_signed_statement_is_refused
+  shows: AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 500 ms, refuses
+    a bare time sample labelled as a signed statement (a statement's time enters only through a verified
+    envelope), verifies
     DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback,
     and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained)
     when statements are withheld, stopping high-impact and destructive operations first. With a durable
