@@ -3,10 +3,9 @@
 // foundations from audit or off modes (RMP-003).
 //
 // DORMANT (2026-12-07, M-140-1): this package has no production caller on
-// main — single commit e5c1ba65 (PR #140, 6 files, no caller file) and no Go
-// file imports controller/pkg/rollout. RMP-002 is scaffolding, not a live
-// control. Do not rely on it until it is wired into an enforcement path.
-// See docs/kernel/known-limits.md.
+// main — no Go file outside rollout_test.go imports controller/pkg/rollout.
+// RMP-002 is scaffolding, not a live control. Do not rely on it until it is
+// wired into an enforcement path. See docs/kernel/known-limits.md.
 //
 // Per ADR-0001 and ADR-M001, this Go package lives strictly in the off-path
 // control plane with zero third-party dependencies and holds no signing keys.
@@ -45,6 +44,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -63,6 +63,13 @@ const (
 	// DefaultMaxAuditEvents bounds in-memory would-be-refusal audit records per
 	// control so an adversarial traffic burst cannot exhaust control-plane RAM.
 	DefaultMaxAuditEvents = 1024
+
+	// MaxAuditFieldBytes caps RequestID and WouldRefuseReason strings recorded in
+	// AuditRecord so oversized caller inputs cannot amplify ring-buffer memory.
+	MaxAuditFieldBytes = 512
+
+	// MaxRolloutReasonBytes caps RollbackEvent.Reason strings emitted by triggers.
+	MaxRolloutReasonBytes = 1024
 )
 
 var (
@@ -208,24 +215,25 @@ type ControlState struct {
 }
 
 type controlEntry struct {
-	id              string
-	class           ControlClass
-	stage           Stage
-	auditPeriod     time.Duration
-	rollbackTarget  Stage
-	trigger         RollbackTrigger
-	registeredAt    time.Time
-	lastTransition  time.Time
-	auditStartedAt  time.Time
+	id             string
+	class          ControlClass
+	stage          Stage
+	auditPeriod    time.Duration
+	rollbackTarget Stage
+	trigger        RollbackTrigger
+	triggerGen     uint64
+	registeredAt   time.Time
+	lastTransition time.Time
+	auditStartedAt time.Time
 	// auditStartedMono is the Controller-clock reading captured when the
 	// control entered StageAudit. The promotion window is measured from
 	// this reading, never from a caller-supplied timestamp (M-140-2).
 	auditStartedMono time.Time
-	enforcedAt      time.Time
-	auditEvents     []AuditRecord
-	auditEventCount uint64
-	rollbackCount   uint64
-	lastRollback    *RollbackEvent
+	enforcedAt       time.Time
+	auditEvents      []AuditRecord
+	auditEventCount  uint64
+	rollbackCount    uint64
+	lastRollback     *RollbackEvent
 }
 
 // Clock returns the Controller's own reading of the current time. The audit
@@ -447,6 +455,7 @@ func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now ti
 	}
 	entry.stage = StageEnforce
 	entry.trigger = trigger
+	entry.triggerGen++
 	entry.enforcedAt = utc
 	entry.lastTransition = utc
 	return nil
@@ -473,6 +482,7 @@ func (c *Controller) Disable(id string, now time.Time) error {
 	}
 	entry.stage = StageOff
 	entry.trigger = nil
+	entry.triggerGen++
 	entry.auditStartedAt = time.Time{}
 	entry.auditStartedMono = time.Time{}
 	entry.lastTransition = utc
@@ -480,10 +490,9 @@ func (c *Controller) Disable(id string, now time.Time) error {
 }
 
 // CheckRollback evaluates an enforcing control's RollbackTrigger against
-// snapshot. If the trigger fires, the control automatically transitions to its
-// configured RollbackTarget (resetting AuditStartedAt when rolling back to
-// StageAudit so it cannot immediately re-enforce without a fresh audit window)
-// and returns the RollbackEvent.
+// snapshot. The user-supplied RollbackTrigger is invoked outside c.mu so a
+// trigger inspecting Controller state (State, AuditEvents, ControlIDs) cannot
+// deadlock and slow triggers cannot stall concurrent Evaluate calls.
 func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*RollbackEvent, error) {
 	if snapshot.ObservedAt.IsZero() {
 		return nil, ErrClockRollback
@@ -491,32 +500,64 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 	utc := snapshot.ObservedAt.UTC()
 	snapshot.ObservedAt = utc
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
 	entry, ok := c.controls[id]
 	if !ok {
+		c.mu.RUnlock()
 		return nil, ErrControlNotFound
 	}
 	if entry.class == ClassPhase0Foundation {
+		c.mu.RUnlock()
 		return nil, ErrFoundationHasNoAuditMode
 	}
 	if entry.stage != StageEnforce {
+		c.mu.RUnlock()
+		return nil, nil
+	}
+	if utc.Before(entry.lastTransition) {
+		c.mu.RUnlock()
+		return nil, ErrClockRollback
+	}
+	trigger := entry.trigger
+	gen := entry.triggerGen
+	c.mu.RUnlock()
+
+	if trigger == nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		entry, ok = c.controls[id]
+		if !ok {
+			return nil, ErrControlNotFound
+		}
+		if entry.stage != StageEnforce || entry.trigger != nil {
+			return nil, nil
+		}
+		if utc.Before(entry.lastTransition) {
+			return nil, ErrClockRollback
+		}
+		return c.applyRollbackLocked(entry, "missing rollback trigger", utc), nil
+	}
+
+	shouldRollback, reason := trigger(snapshot)
+	if !shouldRollback {
+		return nil, nil
+	}
+	reason = truncateUTF8(strings.TrimSpace(reason), MaxRolloutReasonBytes)
+	if reason == "" {
+		reason = "rollback trigger fired"
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok = c.controls[id]
+	if !ok {
+		return nil, ErrControlNotFound
+	}
+	if entry.stage != StageEnforce || entry.triggerGen != gen {
 		return nil, nil
 	}
 	if utc.Before(entry.lastTransition) {
 		return nil, ErrClockRollback
-	}
-	if entry.trigger == nil {
-		// Defensive fail-safe: an enforcing control without a trigger rolls back immediately.
-		return c.applyRollbackLocked(entry, "missing rollback trigger", utc), nil
-	}
-	shouldRollback, reason := entry.trigger(snapshot)
-	if !shouldRollback {
-		return nil, nil
-	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = "rollback trigger fired"
 	}
 	return c.applyRollbackLocked(entry, reason, utc), nil
 }
@@ -531,6 +572,7 @@ func (c *Controller) applyRollbackLocked(entry *controlEntry, reason string, now
 	}
 	entry.stage = entry.rollbackTarget
 	entry.trigger = nil
+	entry.triggerGen++
 	entry.lastTransition = now
 	if entry.rollbackTarget == StageAudit {
 		entry.auditStartedAt = now
@@ -562,6 +604,8 @@ func (c *Controller) Evaluate(
 		return EvaluationResult{}, ErrClockRollback
 	}
 	utc := now.UTC()
+	boundedReqID := truncateUTF8(requestID, MaxAuditFieldBytes)
+	boundedReason := truncateUTF8(refuseReason, MaxAuditFieldBytes)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.controls[id]
@@ -579,8 +623,8 @@ func (c *Controller) Evaluate(
 			entry.auditEventCount++
 			rec := AuditRecord{
 				ControlID:         entry.id,
-				RequestID:         requestID,
-				WouldRefuseReason: refuseReason,
+				RequestID:         boundedReqID,
+				WouldRefuseReason: boundedReason,
 				ObservedAt:        utc,
 			}
 			if len(entry.auditEvents) >= c.maxAuditEvents {
@@ -593,7 +637,7 @@ func (c *Controller) Evaluate(
 				Stage:       StageAudit,
 				Allow:       true,
 				WouldRefuse: true,
-				RefuseCode:  refuseReason,
+				RefuseCode:  boundedReason,
 			}, nil
 		}
 		return EvaluationResult{
@@ -606,7 +650,7 @@ func (c *Controller) Evaluate(
 				Stage:       entry.stage,
 				Allow:       false,
 				WouldRefuse: true,
-				RefuseCode:  refuseReason,
+				RefuseCode:  boundedReason,
 			}, nil
 		}
 		return EvaluationResult{
@@ -981,6 +1025,9 @@ func validateControlID(id string) error {
 	if len(id) == 0 || len(id) > 128 {
 		return ErrInvalidControlID
 	}
+	if strings.Trim(id, ".") == "" {
+		return ErrInvalidControlID
+	}
 	for i := 0; i < len(id); i++ {
 		b := id[i]
 		isLower := b >= 'a' && b <= 'z'
@@ -991,4 +1038,18 @@ func validateControlID(id string) error {
 		}
 	}
 	return nil
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

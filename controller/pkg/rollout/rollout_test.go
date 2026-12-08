@@ -3,6 +3,7 @@ package rollout
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -457,5 +458,76 @@ func TestParseControlSpecStrictlyRejectsSmugglingAndMalformedInputs(t *testing.T
 				t.Fatalf("ParseControlSpecStrictly(%s) = %v, want %v", tc.name, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestCheckRollbackTriggerCanInspectControllerWithoutDeadlockAndBoundsStrings(t *testing.T) {
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+
+	for _, badID := range []string{".", "..", "..."} {
+		if err := c.RegisterTunable(badID, MinAuditPeriod, StageAudit, baseTime); !errors.Is(err, ErrInvalidControlID) {
+			t.Fatalf("RegisterTunable(%q) = %v, want ErrInvalidControlID", badID, err)
+		}
+	}
+
+	const ctrl = "reentrant_trigger_probe"
+	if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	tAudit := baseTime.Add(time.Hour)
+	fc.set(tAudit)
+	if err := c.EnterAudit(ctrl, tAudit); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+
+	// Oversized UTF-8 strings in Evaluate are truncated cleanly on rune boundaries.
+	hugeReq := strings.Repeat("r", MaxAuditFieldBytes-1) + "é" + strings.Repeat("x", 64)
+	hugeReason := strings.Repeat("w", MaxAuditFieldBytes-1) + "é" + strings.Repeat("y", 64)
+	res, err := c.Evaluate(ctrl, hugeReq, true, hugeReason, tAudit.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if len(res.RefuseCode) > MaxAuditFieldBytes {
+		t.Fatalf("RefuseCode len = %d, want <= %d", len(res.RefuseCode), MaxAuditFieldBytes)
+	}
+	events, err := c.AuditEvents(ctrl)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("AuditEvents: len=%d err=%v", len(events), err)
+	}
+	if len(events[0].RequestID) != MaxAuditFieldBytes-1 || len(events[0].WouldRefuseReason) != MaxAuditFieldBytes-1 {
+		t.Fatalf("expected UTF-8 rune-safe truncation at %d bytes, got req=%d reason=%d",
+			MaxAuditFieldBytes-1, len(events[0].RequestID), len(events[0].WouldRefuseReason))
+	}
+
+	tEnforce := tAudit.Add(MinAuditPeriod)
+	fc.set(tEnforce)
+	reentrantTrigger := func(s TelemetrySnapshot) (bool, string) {
+		if _, err := c.State(ctrl); err != nil {
+			t.Errorf("reentrant State failed: %v", err)
+		}
+		if _, err := c.AuditEvents(ctrl); err != nil {
+			t.Errorf("reentrant AuditEvents failed: %v", err)
+		}
+		_ = c.ControlIDs()
+		return true, strings.Repeat("z", MaxRolloutReasonBytes+200)
+	}
+	if err := c.PromoteToEnforce(ctrl, reentrantTrigger, tEnforce); err != nil {
+		t.Fatalf("PromoteToEnforce: %v", err)
+	}
+
+	ev, err := c.CheckRollback(ctrl, TelemetrySnapshot{
+		ObservedAt:    tEnforce.Add(time.Minute),
+		TotalRequests: 100,
+		Errors:        50,
+	})
+	if err != nil || ev == nil {
+		t.Fatalf("CheckRollback = (%v, %v), want rollback event", ev, err)
+	}
+	if len(ev.Reason) != MaxRolloutReasonBytes {
+		t.Fatalf("RollbackEvent.Reason len = %d, want %d", len(ev.Reason), MaxRolloutReasonBytes)
 	}
 }
