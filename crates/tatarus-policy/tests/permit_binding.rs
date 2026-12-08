@@ -9,8 +9,8 @@
 mod common;
 
 use common::{
-    HOLD_OVER_500, PERMIT_REFUNDS, expect_allow, expect_deny, expect_holds, input, namespace,
-    refund, rule, schema, source, store, trust_domain,
+    HOLD_OVER_500, PERMIT_REFUNDS, decimal, expect_allow, expect_deny, expect_holds, input,
+    namespace, refund, rule, schema, source, store, trust_domain,
 };
 use serde_json::{Value, json};
 use tatarus_core::{
@@ -208,12 +208,12 @@ fn an_input_without_a_canonical_form_is_never_covered() {
 
 #[test]
 fn an_allow_for_an_input_that_has_no_canonical_form_is_a_deny() {
-    // `dry_run` is a Boolean in the schema, and the zone of `note` is a
-    // Long. Cedar accepts a Long of 2^53 + 1. The canonical form refuses it,
-    // so no permit could be bound to the request, and it is not allowed.
+    // `count` is a Long in the schema. Cedar accepts a Long of 2^53 + 1. The
+    // canonical form refuses it, so no permit could be bound to the request,
+    // and it is not allowed.
     let store = store("", &[("finance", PERMIT_REFUNDS)]);
     let mut call = input();
-    call.context.arg_zones = json!({ "note": 9_007_199_254_740_993_i64 });
+    call.context.input = json!({ "count": 9_007_199_254_740_993_i64 });
     let denial = expect_deny(evaluate(&store, &call));
     assert_eq!(denial.reason(), Reason::PolicyError);
     assert_eq!(
@@ -221,7 +221,7 @@ fn an_allow_for_an_input_that_has_no_canonical_form_is_a_deny() {
         &DenialDetail::RequestInvalid(RequestFault::NotCanonical)
     );
     // The largest integer that canonical JSON keeps exact is allowed.
-    call.context.arg_zones = json!({ "note": 9_007_199_254_740_991_i64 });
+    call.context.input = json!({ "count": 9_007_199_254_740_991_i64 });
     let permit = expect_allow(evaluate(&store, &call));
     assert!(permit.covers(&call));
 }
@@ -233,7 +233,7 @@ fn a_number_from_2_to_the_53_reaches_policy_as_a_float_or_not_at_all() {
     // as far as policy.
     assert!(
         tatarus_canon::parse(
-            br#"{"note": 9007199254740992}"#,
+            br#"{"count": 9007199254740992}"#,
             &tatarus_canon::Limits::DEFAULT,
         )
         .is_err()
@@ -245,9 +245,9 @@ fn a_number_from_2_to_the_53_reaches_policy_as_a_float_or_not_at_all() {
     // backend.
     let store = store("", &[("finance", PERMIT_REFUNDS)]);
     let parsed =
-        tatarus_canon::parse(br#"{"note": 1e21}"#, &tatarus_canon::Limits::DEFAULT).unwrap();
+        tatarus_canon::parse(br#"{"count": 1e21}"#, &tatarus_canon::Limits::DEFAULT).unwrap();
     let mut call = input();
-    call.context.arg_zones = tatarus_canon::to_serde_json(&parsed).unwrap();
+    call.context.input = tatarus_canon::to_serde_json(&parsed).unwrap();
     let denial = expect_deny(evaluate(&store, &call));
     assert!(
         matches!(denial.detail(), DenialDetail::RequestInvalid(_)),
@@ -256,11 +256,11 @@ fn a_number_from_2_to_the_53_reaches_policy_as_a_float_or_not_at_all() {
     );
     // The control: the largest integer that is held as an integer is allowed.
     let parsed = tatarus_canon::parse(
-        br#"{"note": 9007199254740991}"#,
+        br#"{"count": 9007199254740991}"#,
         &tatarus_canon::Limits::DEFAULT,
     )
     .unwrap();
-    call.context.arg_zones = tatarus_canon::to_serde_json(&parsed).unwrap();
+    call.context.input = tatarus_canon::to_serde_json(&parsed).unwrap();
     let permit = expect_allow(evaluate(&store, &call));
     assert!(permit.covers(&call));
 }
@@ -274,7 +274,10 @@ fn nobody_is_asked_to_approve_an_input_that_has_no_canonical_form() {
     let mut call = refund("500.0100");
     // Held, as the control shows.
     expect_holds(evaluate(&store, &call));
-    call.context.arg_zones = json!({ "amount_usd": 2, "note": 9_007_199_254_740_993_i64 });
+    call.context.input = json!({
+        "amount_usd": decimal("500.0100"),
+        "count": 9_007_199_254_740_993_i64
+    });
     let denial = expect_deny(evaluate(&store, &call));
     assert_eq!(
         denial.detail(),

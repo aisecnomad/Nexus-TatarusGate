@@ -507,6 +507,69 @@ fn issue_time_and_expiry_are_enforced_before_and_after_storage() {
 }
 
 #[test]
+fn bounded_future_clock_skew_within_500ms_is_admitted_and_over_bound_is_rejected() {
+    let domain = TrustDomain::parse("proof.test").unwrap();
+    let ca = DevCa::generate(&domain).unwrap();
+    let actor = SpiffeId::parse("spiffe://proof.test/ns/finance/sa/agent").unwrap();
+    let pod = PodUid::parse("7adca999-f6f4-45dc-846e-9ce753bd5615").unwrap();
+    let token_service = SpiffeId::parse("spiffe://proof.test/ns/trust/sa/exchange").unwrap();
+    // Issue SVIDs starting 10s earlier so sub-second negative offsets stay within SVID validity.
+    let svid_start = NOW.minus(Duration::from_secs(10));
+    let agent = ca
+        .issue_workload(&actor, Some(&pod), Duration::from_secs(3600), svid_start)
+        .unwrap();
+    let server = ca
+        .issue_workload(&token_service, None, Duration::from_secs(3600), svid_start)
+        .unwrap();
+    let identity = WorkloadIdentity::from_pem(
+        server.cert_chain_pem().as_bytes(),
+        server.private_key_pem().as_bytes(),
+        ca.bundle_pem().as_bytes(),
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(NOW));
+    let service = IdentitySource::fixed(identity, clock.clone());
+    let target = ResourceUri::parse("https://tools.proof.test/catalog").unwrap();
+    let method = Method::POST;
+    let request = ExchangeRequest::new(&target, &method, BODY, TOKEN).unwrap();
+    let leaf = CertificateDer::from(agent.certificate_der().to_vec());
+    let signer = key(&agent);
+    let nonces = Nonces::default();
+
+    // Proof issued at NOW (claims.iat = 1_800_000_000): 400ms skew <= 500ms succeeds.
+    let proof_within = sign(&signer, &leaf, &request, NOW).unwrap();
+    clock.set(NOW.minus(Duration::from_millis(400)));
+    assert_eq!(
+        verify_and_consume(
+            &service,
+            &actor,
+            &pod,
+            std::slice::from_ref(&leaf),
+            &proof_within,
+            &request,
+            &nonces
+        ),
+        Ok(())
+    );
+
+    // 501ms ahead of verifier clock exceeds MAX_CLOCK_SKEW (500ms) -> ProofError::Time.
+    let proof_over = sign(&signer, &leaf, &request, NOW).unwrap();
+    clock.set(NOW.minus(Duration::from_millis(501)));
+    assert_eq!(
+        verify_and_consume(
+            &service,
+            &actor,
+            &pod,
+            std::slice::from_ref(&leaf),
+            &proof_over,
+            &request,
+            &nonces
+        ),
+        Err(ProofError::Time)
+    );
+}
+
+#[test]
 #[ignore = "release-only measurement of agent signing and Token Service verification"]
 #[allow(clippy::print_stdout)]
 fn high_assurance_cost() {

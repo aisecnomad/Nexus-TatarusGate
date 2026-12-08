@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -275,19 +275,54 @@ fn retryable_accept_error(error: &std::io::Error) -> bool {
     )
 }
 
+/// Acquires the revocation authority mutex, recovering from poisoning rather
+/// than terminating the operator listener.
+///
+/// # Invariants
+/// `Authority::commit_entry` durably appends to the signed revocation journal
+/// first and performs only panic-free in-memory bookkeeping afterwards
+/// (`saturating_add`, `BTreeMap::insert`, `Vec::push`), and entries are
+/// strictly append-only/monotonic. Recovering a poisoned guard therefore keeps
+/// `entries`/`revoked` coherent with the journal without dropping revocations,
+/// whereas dropping the listener would block emergency kill submissions.
+fn lock_authority(state: &Mutex<Authority>) -> MutexGuard<'_, Authority> {
+    match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("warning: recovering poisoned revocation authority mutex");
+            poisoned.into_inner()
+        }
+    }
+}
+
+const fn operator_uid_allowed(peer_uid: u32, expected_uid: u32) -> bool {
+    peer_uid == expected_uid || peer_uid == 0
+}
+
+fn verify_operator_peer_cred(stream: &UnixStream, expected_uid: u32) -> Result<()> {
+    let cred = stream
+        .peer_cred()
+        .context("inspect operator socket peer credentials")?;
+    ensure!(
+        operator_uid_allowed(cred.uid(), expected_uid),
+        "operator socket peer uid {} does not match authority uid {} or root (0)",
+        cred.uid(),
+        expected_uid
+    );
+    Ok(())
+}
+
 async fn submit(
     stream: UnixStream,
     state: Arc<Mutex<Authority>>,
     updates: watch::Sender<()>,
     drill_timing: bool,
 ) -> Result<()> {
+    verify_operator_peer_cred(&stream, geteuid().as_raw())?;
     let mut io = BufReader::new(stream);
     let request: KillRequest = read(&mut io).await?;
     let result = tokio::task::spawn_blocking(move || {
-        let committed = state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("authority state unavailable"))?
-            .commit_with_timing(request, drill_timing)?;
+        let committed = lock_authority(&state).commit_with_timing(request, drill_timing)?;
         updates.send_replace(());
         Ok::<_, anyhow::Error>(committed)
     })
@@ -319,9 +354,7 @@ async fn stream_entries(
     let can_resume = {
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
-            let state = state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
+            let state = lock_authority(&state);
             Ok::<_, anyhow::Error>(state.can_resume(&Head {
                 sequence: cursor,
                 hash: after_hash,
@@ -340,9 +373,7 @@ async fn stream_entries(
         loop {
             let state = state.clone();
             let event = tokio::task::spawn_blocking(move || {
-                let state = state
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
+                let state = lock_authority(&state);
                 state.stream_event_after(cursor, last_signed_time)
             })
             .await??;
@@ -370,13 +401,8 @@ async fn stream_entries(
 async fn serve_pull(stream: UnixStream, state: Arc<Mutex<Authority>>) -> Result<()> {
     let mut io = BufReader::new(stream);
     let request = read(&mut io).await?;
-    let page = tokio::task::spawn_blocking(move || {
-        let state = state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
-        state.pull_page(&request)
-    })
-    .await??;
+    let page =
+        tokio::task::spawn_blocking(move || lock_authority(&state).pull_page(&request)).await??;
 
     // The snapshot is bounded and no journal lock is held during socket writes.
     timeout(PULL_TIMEOUT, async {
@@ -462,6 +488,66 @@ mod tests {
 
         request.head.hash = Some("0".repeat(64));
         assert!(authority.pull_page(&request)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn poisoned_authority_mutex_recovers_for_subsequent_kills_and_pulls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("revocations");
+        Authority::initialize(&path)?;
+        let key = signing_key_from_seed(&[95; 32])?;
+        let authority = Authority::open(&path, "local", key, signing_key_from_seed(&[96; 32])?)?;
+        let shared = Arc::new(Mutex::new(authority));
+
+        let poisoned_handle = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let _guard = shared.lock();
+                panic!("simulated handler panic while holding authority mutex");
+            })
+        };
+        assert!(poisoned_handle.join().is_err());
+
+        {
+            let mut guard = lock_authority(&shared);
+            guard.kill(Kill::operator(
+                Selector {
+                    tenant: "drill".into(),
+                    kind: Kind::Transaction,
+                    value: "txn-after-panic".into(),
+                },
+                "test-operator",
+                "drill",
+            ))?;
+            let page = guard
+                .pull_page(&PullRequest {
+                    head: Head::default(),
+                    challenge: [7; 32],
+                })?
+                .context("expected pull page after mutex poison recovery")?;
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(
+                page.entries[0].body.payload.selector.value,
+                "txn-after-panic"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn operator_socket_verifies_peer_uid_matches_authority_uid() -> Result<()> {
+        let (_client, server) = UnixStream::pair()?;
+        let own_uid = geteuid().as_raw();
+        verify_operator_peer_cred(&server, own_uid)?;
+        let wrong_uid = if own_uid == u32::MAX { 1 } else { own_uid + 1 };
+        if own_uid != 0 {
+            assert!(verify_operator_peer_cred(&server, wrong_uid).is_err());
+        }
+        assert!(operator_uid_allowed(1000, 1000));
+        assert!(operator_uid_allowed(0, 1000));
+        assert!(!operator_uid_allowed(1001, 1000));
         Ok(())
     }
 }
