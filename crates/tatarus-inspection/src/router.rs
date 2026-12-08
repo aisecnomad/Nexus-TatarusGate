@@ -54,8 +54,10 @@ pub const DEFAULT_MAX_PENDING_TICKETS: usize = 4_096;
 pub const DEFAULT_MAX_PENDING_TICKETS_PER_TXN: usize = 16;
 
 /// Default total request bytes a [`PendingAuditTicketStore`] may retain
-/// across all tickets (`64 MiB`). Bounds the memory a caller can pin by cycling
-/// through many [`Txn`] values, which the per-transaction quota cannot see.
+/// across all tickets (`64 MiB`). Bounds the request bytes a caller can pin by
+/// cycling through many [`Txn`] values, which the per-transaction quota cannot
+/// see. It counts request lengths, not allocator memory, so the process can hold
+/// somewhat more than this.
 pub const DEFAULT_MAX_PENDING_TICKET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum canonical request size a [`PendingAuditTicket`] will hold. Matches
@@ -1064,8 +1066,10 @@ impl PendingAuditTicket {
     }
 
     /// Bytes the store charges for the stored request: its length, the bound
-    /// `MAX_TICKET_REQUEST_BYTES` advertises. Voided and redeemed tickets release
-    /// their payload, so only live payloads count.
+    /// `MAX_TICKET_REQUEST_BYTES` advertises. The charge is an accounting figure,
+    /// not a measure of allocator memory: `mint` shrinks the buffer's slack, but
+    /// only as close to the length as the allocator allows. Voided and redeemed
+    /// tickets release their payload, so only live payloads count.
     pub(crate) fn retained_request_bytes(&self) -> usize {
         self.request_bytes.len()
     }
@@ -1247,7 +1251,7 @@ impl PendingAuditTicketStore {
     /// already holds its quota of unexpired tickets (redeemed and voided
     /// tombstones included), or
     /// [`RouterError::TicketBytesBudgetExceeded`] when the ticket's request bytes
-    /// would exceed the retained-bytes budget.
+    /// would exceed the retained-bytes budget, or when that budget is zero.
     pub fn insert(
         &mut self,
         clock: &dyn Clock,
@@ -1273,10 +1277,13 @@ impl PendingAuditTicketStore {
                 max_per_txn: self.max_tickets_per_txn,
             });
         }
-        if self
-            .retained_request_bytes()
-            .saturating_add(ticket.retained_request_bytes())
-            > self.max_retained_bytes
+        // A zero budget refuses every ticket, including an empty request that
+        // would otherwise charge nothing.
+        if self.max_retained_bytes == 0
+            || self
+                .retained_request_bytes()
+                .saturating_add(ticket.retained_request_bytes())
+                > self.max_retained_bytes
         {
             return Err(RouterError::TicketBytesBudgetExceeded {
                 max_bytes: self.max_retained_bytes,
@@ -1661,8 +1668,9 @@ mod tests {
 
     #[test]
     fn a_ticket_is_charged_for_its_request_length_not_its_buffer_capacity() {
-        // Built as a struct literal, not by `mint`, which drops the slack: the
-        // charge must be the request's length even when the buffer carries more.
+        // Built as a struct literal, not by `mint`, which shrinks the slack only as
+        // far as the allocator allows: the charge must be the request's length even
+        // when the buffer carries more.
         let request = vec![7u8; 16];
         let mut buffer = Vec::with_capacity(1 << 20);
         buffer.extend_from_slice(&request);
@@ -1679,7 +1687,25 @@ mod tests {
     }
 
     #[test]
-    fn voided_and_redeemed_tickets_release_request_byte_capacity() {
+    fn mint_gives_back_the_slack_of_a_reused_request_buffer() {
+        // The charge is the request's length, so the memory behind it has to follow:
+        // `mint` shrinks the buffer. Without the shrink this buffer keeps its 1 MiB.
+        let mut buffer = Vec::with_capacity(1 << 20);
+        buffer.extend_from_slice(&[7u8; 16]);
+        let ticket = PendingAuditTicket::mint(
+            ticket_id(1),
+            txn_id(1),
+            buffer,
+            UnixMillis(10_000),
+            DEFAULT_PENDING_TICKET_TTL,
+        )
+        .unwrap();
+        assert_eq!(ticket.retained_request_bytes(), 16);
+        assert!(ticket.request_bytes.capacity() < 1024);
+    }
+
+    #[test]
+    fn voided_and_redeemed_tickets_release_their_request_bytes() {
         let clock = ManualClock::new(UnixMillis(10_000));
         let txn = txn_id(1);
         let mint = |n: u8| {

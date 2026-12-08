@@ -182,4 +182,9 @@ fn zero_limits_refuse_every_ticket() {
         no_bytes.insert(&clock, mint(&clock, 3, &t, 8)),
         Err(RouterError::TicketBytesBudgetExceeded { max_bytes: 0 })
     );
+    // An empty request charges nothing, so only the zero budget itself refuses it.
+    assert_eq!(
+        no_bytes.insert(&clock, mint(&clock, 4, &t, 0)),
+        Err(RouterError::TicketBytesBudgetExceeded { max_bytes: 0 })
+    );
 }

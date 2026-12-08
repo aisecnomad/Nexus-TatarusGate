@@ -2092,10 +2092,11 @@ mod tests {
     }
 
     #[test]
-    fn secret_prefix_scanners_scale_linearly_on_repeated_prefix_input() {
-        // Quadratic code takes tens of seconds at this size; linear code takes far
-        // less. One absolute bound sits between the two. A ratio of two timed runs
-        // let scheduler noise on a loaded runner fail linear code.
+    fn secret_prefix_scanners_stay_under_a_bound_on_repeated_prefix_input() {
+        // One absolute bound, not a proof of linear growth. Quadratic code takes
+        // tens of seconds at this size; linear code takes far less, so the bound
+        // catches a gross regression. A ratio of two timed runs let scheduler noise
+        // on a loaded runner fail linear code, so no ratio is asserted.
         let bound = std::time::Duration::from_secs(2);
         for unit in ["ghp_", "github_pat_", "xoxb-", "sk-", "eyJ.", "eyJ.a."] {
             let large = scan_wall_time(unit, 32_000, 3);
