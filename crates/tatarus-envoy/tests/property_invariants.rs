@@ -34,6 +34,11 @@ fn valid_config(
             processing_mode: ProcessingMode::buffered(),
             observability_mode: false,
             allow_mode_override,
+            disable_immediate_response: false,
+            status_on_error: Some(503),
+            mutation_rejection_is_error: true,
+            processing_request_modifier: false,
+            on_processing_response: false,
             message_timeout: Some(Duration::from_millis(timeout_ms)),
             route_uses_inline_deep_path: inline_deep_path,
             route_uses_hold_mode: hold_mode,
@@ -242,6 +247,8 @@ proptest! {
             route: "tools".to_owned(),
             processing_mode: Some(mode),
             failure_mode_allow: override_fails_open,
+            grpc_service_overridden: false,
+            processing_request_modifier: false,
         });
         let expected_ok = every_part_processed(&mode) && override_fails_open != Some(true);
         let audited = audit_envoy_config(&cfg);

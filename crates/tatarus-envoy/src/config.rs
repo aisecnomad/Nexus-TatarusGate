@@ -6,8 +6,12 @@
 //! filter, `allow_mode_override = false`, a [`ProcessingMode`] that hands
 //! every part of the request AND the response to `ext_proc` (so Gate 8 runs),
 //! valid body buffering, timeouts strictly greater than all applicable
-//! inspection and exchange deadlines, `ext_authz` answering an authorizer
-//! failure with `503`, and Envoy-native stripping of inbound `Authorization`.
+//! inspection and exchange deadlines, `ext_authz` and `ext_proc` answering a
+//! failure of their server with `503`, an `ext_proc` that cannot ignore the
+//! processing server's refusals (`disable_immediate_response = false`), fails
+//! the call on a header mutation its rules refuse, and has no extension that
+//! rewrites what passes between Envoy and the processing server, and
+//! Envoy-native stripping of inbound `Authorization`.
 //! [`audit_envoy_config`] checks a live Envoy configuration snapshot and
 //! returns every violation (`MODE-085`); [`audit_stream_settings`] checks the
 //! per-stream settings presented to `ext_proc` before any credential is
@@ -223,7 +227,25 @@ pub struct ExtProcRouteOverride {
     pub processing_mode: Option<ProcessingMode>,
     /// `overrides.failure_mode_allow`, when set.
     pub failure_mode_allow: Option<bool>,
+    /// Whether `overrides.grpc_service` sends this route's calls to a
+    /// processing server other than the filter's. Must be `false`: the audit
+    /// cannot tell that server is the Engine's enforcement point.
+    pub grpc_service_overridden: bool,
+    /// Whether `overrides.processing_request_modifier` is set. Must be
+    /// `false` (see [`ExtProcConfig::processing_request_modifier`]).
+    pub processing_request_modifier: bool,
 }
+
+/// Status Envoy's `ext_proc` filter returns when the processing server errs,
+/// fails to answer or cannot be reached and `status_on_error` is not set
+/// (`504` on a message timeout).
+pub const ENVOY_EXT_PROC_DEFAULT_STATUS_ON_ERROR: u16 = 500;
+
+/// Status a governed route's `ext_proc` must return when the processing
+/// server errs, fails to answer or cannot be reached: a dependency failure is
+/// `503` (the Engine's 20 ms deadline: "a governed call that misses the
+/// deadline gets 503").
+pub const REQUIRED_EXT_PROC_STATUS_ON_ERROR: u16 = 503;
 
 /// Status Envoy's `ext_authz` filter returns when the authorization server
 /// errs or cannot be reached and `status_on_error` is not set.
@@ -262,6 +284,28 @@ pub struct ExtProcConfig {
     /// Must be `false`: `ext_proc` processing mode must not be dynamically
     /// downgraded per message (`MODE-081`, `MODE-082`).
     pub allow_mode_override: bool,
+    /// `disable_immediate_response`. Must be `false`. When `true`, Envoy
+    /// ignores the processing server's `immediate_response`, which is how
+    /// every refusal at gates 4 to 8 is sent ([`crate::EnvoyImmediateResponse`]):
+    /// it closes the processing stream and lets the call continue unprocessed.
+    pub disable_immediate_response: bool,
+    /// `status_on_error`; `None` means Envoy's default
+    /// ([`ENVOY_EXT_PROC_DEFAULT_STATUS_ON_ERROR`]). Must be
+    /// [`REQUIRED_EXT_PROC_STATUS_ON_ERROR`].
+    pub status_on_error: Option<u16>,
+    /// `mutation_rules.disallow_is_error`; `false` when `mutation_rules` is
+    /// not set. Must be `true`: otherwise Envoy drops a header mutation its
+    /// rules refuse (for example a removal of an `x-envoy-` header) without an
+    /// error, and the call goes upstream with the header the processing server
+    /// meant to strip (`MODE-087`, `MODE-088`).
+    pub mutation_rejection_is_error: bool,
+    /// Whether `processing_request_modifier` is set. Must be `false`: the
+    /// extension rewrites each `ProcessingRequest` before the processing server
+    /// sees it, so the gates would rule on something other than the call.
+    pub processing_request_modifier: bool,
+    /// Whether `on_processing_response` is set. Must be `false`: the extension
+    /// runs on each answer from the processing server before Envoy acts on it.
+    pub on_processing_response: bool,
     /// Explicit per-message timeout; `None` means Envoy's 200 ms default was
     /// inherited (`MODE-079`).
     pub message_timeout: Option<Duration>,
@@ -412,6 +456,38 @@ pub enum ConfigViolation {
         /// What the override breaks on that route.
         violation: Box<ConfigViolation>,
     },
+    /// `ext_proc` ignores the processing server's immediate responses, so no
+    /// refusal at gates 4 to 8 would stop the call.
+    #[error(
+        "ext_proc has disable_immediate_response=true; every refusal would be ignored and the call forwarded"
+    )]
+    ExtProcImmediateResponseDisabled,
+    /// `ext_proc` answers a processing-server failure with a status other than
+    /// `503` (Envoy's default is `500`, or `504` on a timeout).
+    #[error("ext_proc status_on_error is {status}; a processing-server failure must return 503")]
+    ExtProcErrorStatusNot503 {
+        /// Effective `status_on_error`.
+        status: u16,
+    },
+    /// A header mutation that Envoy's `mutation_rules` refuse would be dropped
+    /// without an error.
+    #[error(
+        "ext_proc mutation_rules do not set disallow_is_error=true; a refused header mutation would be dropped silently"
+    )]
+    ExtProcMutationRejectionSilent,
+    /// An `ext_proc` extension that rewrites what the processing server sees
+    /// or what Envoy does with its answer is configured.
+    #[error(
+        "ext_proc {field} is configured; nothing may stand between Envoy and the processing server"
+    )]
+    ExtProcDecoratorConfigured {
+        /// The Envoy field that is set.
+        field: &'static str,
+    },
+    /// A per-route override sends the route's calls to another processing
+    /// server.
+    #[error("a per-route override replaces ext_proc's grpc_service")]
+    ExtProcServiceOverridden,
     /// `ext_authz` answers an authorization-server failure with a status
     /// other than `503` (Envoy's default is `403`), so an outage would look
     /// like a refusal.
@@ -521,6 +597,31 @@ pub fn audit_envoy_config(
         violations.push(ConfigViolation::ExtProcFailsOpen);
     }
     check_processing_mode(&config.ext_proc.processing_mode, &mut violations);
+    if config.ext_proc.disable_immediate_response {
+        violations.push(ConfigViolation::ExtProcImmediateResponseDisabled);
+    }
+    let ext_proc_error_status = config
+        .ext_proc
+        .status_on_error
+        .unwrap_or(ENVOY_EXT_PROC_DEFAULT_STATUS_ON_ERROR);
+    if ext_proc_error_status != REQUIRED_EXT_PROC_STATUS_ON_ERROR {
+        violations.push(ConfigViolation::ExtProcErrorStatusNot503 {
+            status: ext_proc_error_status,
+        });
+    }
+    if !config.ext_proc.mutation_rejection_is_error {
+        violations.push(ConfigViolation::ExtProcMutationRejectionSilent);
+    }
+    if config.ext_proc.processing_request_modifier {
+        violations.push(ConfigViolation::ExtProcDecoratorConfigured {
+            field: "processing_request_modifier",
+        });
+    }
+    if config.ext_proc.on_processing_response {
+        violations.push(ConfigViolation::ExtProcDecoratorConfigured {
+            field: "on_processing_response",
+        });
+    }
     if config.ext_proc.observability_mode {
         violations.push(ConfigViolation::ObservabilityModeEnabled);
     }
@@ -553,6 +654,14 @@ pub fn audit_envoy_config(
         let mut on_route = Vec::new();
         if route_override.failure_mode_allow == Some(true) {
             on_route.push(ConfigViolation::ExtProcFailsOpen);
+        }
+        if route_override.grpc_service_overridden {
+            on_route.push(ConfigViolation::ExtProcServiceOverridden);
+        }
+        if route_override.processing_request_modifier {
+            on_route.push(ConfigViolation::ExtProcDecoratorConfigured {
+                field: "processing_request_modifier",
+            });
         }
         if let Some(mode) = &route_override.processing_mode {
             check_processing_mode(mode, &mut on_route);
@@ -694,6 +803,11 @@ mod tests {
                 processing_mode: ProcessingMode::buffered(),
                 observability_mode: false,
                 allow_mode_override: false,
+                disable_immediate_response: false,
+                status_on_error: Some(503),
+                mutation_rejection_is_error: true,
+                processing_request_modifier: false,
+                on_processing_response: false,
                 message_timeout: Some(Duration::from_millis(1_600)),
                 route_uses_inline_deep_path: true,
                 route_uses_hold_mode: false,
@@ -957,6 +1071,81 @@ mod tests {
         }
     }
 
+    /// Review of CC-SWARM-004: ext_proc settings outside `processing_mode`
+    /// that let a call through unmediated, hide an outage, or put something
+    /// between Envoy and the processing server.
+    #[test]
+    fn ext_proc_settings_that_bypass_or_disguise_mediation_are_refused() {
+        let only = |cfg: &EnvoyRuntimeConfig| audit_envoy_config(cfg).unwrap_err();
+
+        let mut cfg = valid_config();
+        cfg.ext_proc.disable_immediate_response = true;
+        assert_eq!(
+            only(&cfg),
+            vec![ConfigViolation::ExtProcImmediateResponseDisabled]
+        );
+
+        for (status, effective) in [
+            (None, 500),
+            (Some(500), 500),
+            (Some(504), 504),
+            (Some(403), 403),
+        ] {
+            let mut cfg = valid_config();
+            cfg.ext_proc.status_on_error = status;
+            assert_eq!(
+                only(&cfg),
+                vec![ConfigViolation::ExtProcErrorStatusNot503 { status: effective }]
+            );
+        }
+
+        let mut cfg = valid_config();
+        cfg.ext_proc.mutation_rejection_is_error = false;
+        assert_eq!(
+            only(&cfg),
+            vec![ConfigViolation::ExtProcMutationRejectionSilent]
+        );
+
+        let mut cfg = valid_config();
+        cfg.ext_proc.processing_request_modifier = true;
+        cfg.ext_proc.on_processing_response = true;
+        assert_eq!(
+            only(&cfg),
+            vec![
+                ConfigViolation::ExtProcDecoratorConfigured {
+                    field: "processing_request_modifier",
+                },
+                ConfigViolation::ExtProcDecoratorConfigured {
+                    field: "on_processing_response",
+                },
+            ]
+        );
+
+        let mut cfg = valid_config();
+        cfg.ext_proc.route_overrides = vec![ExtProcRouteOverride {
+            route: "tools".to_owned(),
+            processing_mode: None,
+            failure_mode_allow: None,
+            grpc_service_overridden: true,
+            processing_request_modifier: true,
+        }];
+        assert_eq!(
+            only(&cfg),
+            vec![
+                ConfigViolation::ExtProcOverrideWeakensRoute {
+                    route: "tools".to_owned(),
+                    violation: Box::new(ConfigViolation::ExtProcServiceOverridden),
+                },
+                ConfigViolation::ExtProcOverrideWeakensRoute {
+                    route: "tools".to_owned(),
+                    violation: Box::new(ConfigViolation::ExtProcDecoratorConfigured {
+                        field: "processing_request_modifier",
+                    }),
+                },
+            ]
+        );
+    }
+
     #[test]
     fn per_route_override_cannot_weaken_the_governed_mode() {
         let weakened = |cfg: &EnvoyRuntimeConfig| -> Vec<(String, ConfigViolation)> {
@@ -985,11 +1174,15 @@ mod tests {
                     ..ProcessingMode::buffered()
                 }),
                 failure_mode_allow: None,
+                grpc_service_overridden: false,
+                processing_request_modifier: false,
             },
             ExtProcRouteOverride {
                 route: "tools-closed".to_owned(),
                 processing_mode: None,
                 failure_mode_allow: Some(false),
+                grpc_service_overridden: false,
+                processing_request_modifier: false,
             },
         ];
         assert!(audit_envoy_config(&cfg).is_ok());
@@ -1004,11 +1197,15 @@ mod tests {
                     ..ProcessingMode::buffered()
                 }),
                 failure_mode_allow: None,
+                grpc_service_overridden: false,
+                processing_request_modifier: false,
             },
             ExtProcRouteOverride {
                 route: "tools-open".to_owned(),
                 processing_mode: None,
                 failure_mode_allow: Some(true),
+                grpc_service_overridden: false,
+                processing_request_modifier: false,
             },
         ];
         let found = weakened(&cfg);
@@ -1043,6 +1240,8 @@ mod tests {
                     ..ProcessingMode::buffered()
                 }),
                 failure_mode_allow: None,
+                grpc_service_overridden: false,
+                processing_request_modifier: false,
             }];
             assert_eq!(
                 weakened(&cfg),
@@ -1063,6 +1262,8 @@ mod tests {
             route: "tools-buffered".to_owned(),
             processing_mode: Some(ProcessingMode::buffered()),
             failure_mode_allow: None,
+            grpc_service_overridden: false,
+            processing_request_modifier: false,
         }];
         assert_eq!(
             weakened(&cfg),

@@ -115,6 +115,12 @@ fn template_config(processing_mode: ProcessingMode) -> EnvoyRuntimeConfig {
             processing_mode,
             observability_mode: false,
             allow_mode_override: false,
+            disable_immediate_response: false,
+            // The template sets no ext_proc status_on_error: Envoy's 500.
+            status_on_error: None,
+            mutation_rejection_is_error: sets("disallow_is_error: true"),
+            processing_request_modifier: false,
+            on_processing_response: false,
             message_timeout: Some(Duration::from_secs(2)),
             route_uses_inline_deep_path: true,
             route_uses_hold_mode: false,
@@ -141,14 +147,20 @@ fn wire_rehearsal_template_skips_the_response_and_the_audit_refuses_it() {
         "the template skips the response, so the audit must name it: {errs:?}"
     );
     assert!(errs.contains(&ConfigViolation::ExtAuthzErrorStatusNot503 { status: 403 }));
+    assert!(errs.contains(&ConfigViolation::ExtProcErrorStatusNot503 { status: 500 }));
+    assert!(errs.contains(&ConfigViolation::ExtProcMutationRejectionSilent));
 
     // The same mode carried by a per-route override is refused on that route.
     let mut routed = template_config(ProcessingMode::buffered());
     routed.ext_authz.status_on_error = Some(503);
+    routed.ext_proc.status_on_error = Some(503);
+    routed.ext_proc.mutation_rejection_is_error = true;
     routed.ext_proc.route_overrides.push(ExtProcRouteOverride {
         route: "one_local_route".to_owned(),
         processing_mode: Some(mode),
         failure_mode_allow: None,
+        grpc_service_overridden: false,
+        processing_request_modifier: false,
     });
     let errs = audit_envoy_config(&routed).unwrap_err();
     assert!(errs.iter().all(|e| matches!(

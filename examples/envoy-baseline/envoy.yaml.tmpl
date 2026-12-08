@@ -2,14 +2,19 @@
 #
 # This is NOT a governed-route configuration. Its ext_proc filter skips the
 # response (response_header_mode: SKIP, response_body_mode: NONE) and the
-# trailers, so Gate 8 never sees the backend's answer, and its ext_authz filter
-# keeps Envoy's default 403 when the authorizer fails. tatarus_envoy's
-# audit_envoy_config refuses it (ResponseNotProcessed, RequestNotProcessed,
-# ExtAuthzErrorStatusNot503); see crates/tatarus-envoy/tests/wire_rehearsal_template.rs.
+# trailers, so Gate 8 never sees the backend's answer. Its ext_authz and
+# ext_proc filters keep Envoy's default 403 and 500 when their server fails,
+# and a header mutation its default rules refuse is dropped silently.
+# tatarus_envoy's audit_envoy_config refuses it (ResponseNotProcessed,
+# RequestNotProcessed, ExtAuthzErrorStatusNot503, ExtProcErrorStatusNot503,
+# ExtProcMutationRejectionSilent); see
+# crates/tatarus-envoy/tests/wire_rehearsal_template.rs.
 # A governed route sends every part of both messages to the processing server
 # (headers and trailers SEND; bodies BUFFERED, or FULL_DUPLEX_STREAMED with the
-# server holding the body), sets ext_authz status_on_error to 503, and
-# replaces the request body with the Engine-authorised payload.
+# server holding the body), sets status_on_error to 503 on both filters, sets
+# ext_proc mutation_rules.disallow_is_error to true, leaves
+# disable_immediate_response false, and replaces the request body with the
+# Engine-authorised payload.
 static_resources:
   listeners:
     - name: first_party

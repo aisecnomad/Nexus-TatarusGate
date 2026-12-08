@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 497 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 498 named tests.
 
 ## By section
 
@@ -338,7 +338,7 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** `audit_envoy_config` checks an `EnvoyRuntimeConfig` snapshot against version, failure mode, all six `ext_proc` processing modes (request and response header, body and trailer), observability mode, per-message timeout, inbound `Authorization` stripping, `ext_authz` `status_on_error` (must be 503), per-route bypass overrides and per-route `ext_proc` overrides (named by route), returning every concrete `ConfigViolation` found.
+**Shows.** `audit_envoy_config` checks an `EnvoyRuntimeConfig` snapshot against version, failure mode, all six `ext_proc` processing modes (request and response header, body and trailer), observability mode, per-message timeout, inbound `Authorization` stripping, `ext_authz` and `ext_proc` `status_on_error` (must be 503), `ext_proc` `disable_immediate_response` (must be false, or every refusal is ignored), `mutation_rules.disallow_is_error` (must be true), `processing_request_modifier` and `on_processing_response` (must be unset), per-route bypass overrides and per-route `ext_proc` overrides (named by route, including a `grpc_service` or `processing_request_modifier` override), returning every concrete `ConfigViolation` found.
 
 **Does not show.** Polling a running Envoy instance's `/config_dump` admin endpoint and wiring violations to an external alerting backend.
 
@@ -348,6 +348,7 @@ Tests:
 - `tatarus-envoy::lib::config::tests::audit_refuses_config_that_skips_the_response_like_the_wire_rehearsal_template`
 - `tatarus-envoy::lib::config::tests::per_route_override_cannot_weaken_the_governed_mode`
 - `tatarus-envoy::lib::config::tests::ext_authz_must_answer_an_authorizer_failure_with_503`
+- `tatarus-envoy::lib::config::tests::ext_proc_settings_that_bypass_or_disguise_mediation_are_refused`
 - `tatarus-envoy::property_invariants::envoy_version_floor_is_strictly_1_40`
 
 ### MODE-086: On Envoy the processing server exchanges the token at gate 7 and replaces Authorization
