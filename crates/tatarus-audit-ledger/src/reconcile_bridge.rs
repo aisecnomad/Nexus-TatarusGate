@@ -14,7 +14,7 @@ use tatarus_wal::reconcile::{
     Finding, FindingKind, RECEIPT_GRACE, ReceiptSummary, UnverifiedRecord, VerifiedRecords,
     reconcile,
 };
-use tatarus_wal::{VerifiedRecord, WalRecord};
+use tatarus_wal::{VerifiedRecord, WalAccess, WalRecord};
 
 use crate::chain::{AuditLedger, ReceiptBody, ReceiptDecision};
 
@@ -28,7 +28,8 @@ pub enum AuditAlertKind {
     RequestWithoutReceipt,
     /// `OBS-080` & `OBS-051`: A dispatch intent has no closing outcome past its deadline + grace.
     IntentWithoutOutcome,
-    /// `OBS-081`: A WAL record (such as a dispatch intent) failed cryptographic signature/chain verification.
+    /// `OBS-081`: A WAL record (such as a dispatch intent) failed cryptographic signature/chain
+    /// verification, or was signed by a workload that may not write that kind of record.
     InvalidRecordSignature,
     /// A WAL integrity finding without a dedicated alert classification.
     StructuralDiscrepancy,
@@ -68,9 +69,18 @@ impl LedgerReconciliationReport {
 
 /// Verifies raw [`WalRecord`]s via `verify_record`, partitions verified vs [`UnverifiedRecord`]s,
 /// and reconciles them against `ledger` at timestamp `now` (`OBS-051`, `OBS-076..081`).
+///
+/// `writers` is the grant of each kind of statement to the workload that may write it: the
+/// one the WAL replicas are configured with. The ledger applies it again to the key that
+/// signed each record and does not rely on a replica having applied it. A record with a
+/// good signature from a workload that has no grant for its kind (a mint record or an
+/// approval use signed by an enforcement point, say) is reported with the records that did
+/// not verify (`OBS-081`) and is never joined, so it cannot stand in for a record that is
+/// missing.
 pub fn reconcile_ledger_and_wal<F>(
     ledger: &AuditLedger,
     raw_wal_records: &[WalRecord],
+    writers: &WalAccess,
     mut verify_record: F,
     now: UnixMillis,
 ) -> LedgerReconciliationReport
@@ -87,12 +97,10 @@ where
         }
     }
 
-    reconcile_verified_records(
-        ledger,
-        &VerifiedRecords::from_verified(verified_list),
-        &unverified_list,
-        now,
-    )
+    let (verified, not_granted) = VerifiedRecords::from_verified(verified_list, writers);
+    unverified_list.extend(not_granted);
+
+    reconcile_verified_records(ledger, &verified, &unverified_list, now)
 }
 
 fn is_valid_execution_receipt(receipt: &ReceiptBody) -> bool {

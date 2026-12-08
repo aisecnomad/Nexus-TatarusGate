@@ -104,7 +104,7 @@ async fn high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_
 
     let recorded = rig.recorder.dispatch(fwd, facts()).await.unwrap();
     let (payload, open) = recorded.into_parts();
-    let intent_digest = open.intent().expect("intent durable").digest;
+    let intent_digest = open.intent().expect("intent durable").digest();
     assert_eq!(open.operation(), &operation());
 
     // Simulate transmitting the payload to the backend only after Recorded is obtained.
@@ -186,7 +186,7 @@ async fn high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_
     let mut records = rig.replicas.verified(&rig.pki.roots);
     records.push(mint_for_high_impact(&rig));
     records.push(approval_for_high_impact(&rig));
-    let all = tatarus_wal::reconcile::VerifiedRecords::from_verified(records);
+    let all = common::sort(records);
     let receipts = ReceiptSummary::new([operation()]);
     let later = NOW.plus(HOUR);
     let findings = reconcile(
@@ -279,7 +279,7 @@ async fn wal_quorum_shortfall_refuses_dispatch_and_close_record_clears_minority_
     // Once WAL quorum recovers, retrying the close record closes the minority intent cleanly.
     rig.replicas.set_all(Mode::Ack);
     let durable = rig.recorder.retry(&close).await.expect("close succeeds");
-    assert!(durable.acks.len() >= 2);
+    assert!(durable.acks().len() >= 2);
 
     let sorted_after = rig.replicas.sorted(&rig.pki.roots);
     let findings = reconcile(
@@ -523,7 +523,7 @@ async fn outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_
     // Before retry: reconciliation flags IntentWithoutOutcome after call_deadline + 5 min.
     let mut records = rig.replicas.verified(&rig.pki.roots);
     records.push(mint_for_high_impact(&rig));
-    let before = tatarus_wal::reconcile::VerifiedRecords::from_verified(records);
+    let before = common::sort(records);
     let findings_before = reconcile(
         &before.intents,
         &before.outcomes,
@@ -558,14 +558,14 @@ async fn outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_
     rig.replicas.set_all(Mode::Ack);
     let d1 = rig.recorder.retry(&pending).await.unwrap();
     let d2 = rig.recorder.retry(&pending).await.unwrap();
-    assert_eq!(d1.digest, d2.digest);
-    assert_eq!(rig.replicas.holders(&d1.digest), 3);
+    assert_eq!(d1.digest(), d2.digest());
+    assert_eq!(rig.replicas.holders(&d1.digest()), 3);
 
     // Reconciliation now reports zero findings.
     let mut records_after = rig.replicas.verified(&rig.pki.roots);
     records_after.push(mint_for_high_impact(&rig));
     records_after.push(approval_for_high_impact(&rig));
-    let after = tatarus_wal::reconcile::VerifiedRecords::from_verified(records_after);
+    let after = common::sort(records_after);
     let findings_after = reconcile(
         &after.intents,
         &after.outcomes,
@@ -695,8 +695,7 @@ async fn state_changing_or_high_impact_policy_skips_harmless_and_records_externa
 }
 
 #[tokio::test]
-async fn rotate_signer_allows_open_inflight_outcomes_to_close_across_key_expiry_and_rejects_invalid_rotations()
- {
+async fn rotate_signer_rejects_invalid_rotations_and_a_key_with_no_pod_cannot_close_past_expiry() {
     let rig = rig();
 
     // Wrong node identity is rejected.
@@ -725,8 +724,11 @@ async fn rotate_signer_allows_open_inflight_outcomes_to_close_across_key_expiry_
         .unwrap()
         .into_parts();
 
-    // Rotate to an extended key before advancing past the original 9-hour expiry,
-    // then advance past original expiry: open intent STILL closes cleanly!
+    // The certificates of this rig name no pod, so the renewed key is
+    // another instance of the node, and a replica holds an operation to the
+    // instance that wrote its intent. Past the old key's expiry nothing can
+    // sign the outcome of the open call: it is reported as unrecorded, and
+    // not signed by a key whose record every replica would refuse.
     let rotated_node = rig
         .pki
         .node_with_window(&engine(), NOW, NOW.plus(HOUR.saturating_mul(24)));
@@ -734,13 +736,29 @@ async fn rotate_signer_allows_open_inflight_outcomes_to_close_across_key_expiry_
     rig.recorder.rotate_signer(rotated_signer).unwrap();
 
     rig.clock.advance(HOUR.saturating_mul(10));
+    let outcome_rec = committed(open).await;
+    let OutcomeRecord::Unrecorded(pending) = outcome_rec else {
+        panic!("an outcome was recorded under another instance's key: {outcome_rec:?}");
+    };
+    assert_eq!(
+        pending.cause(),
+        &UnrecordedCause::Signing(tatarus_wal::SignerError::KeyNotInForce)
+    );
+    assert!(!pending.is_retryable());
+    let stored = rig.replicas.stored_by_a_real_replica(&rig.pki.roots).await;
+    assert_eq!(stored.len(), 1, "only the intent was written");
+    assert!(stored.iter().all(Result::is_ok), "{stored:?}");
+}
+
+/// Ends `open` as a call the backend committed, with its response released.
+async fn committed(open: tatarus_dispatch_record::OpenIntent) -> OutcomeRecord {
     let answered = open.answered();
     let reply = Ok(ResponseReply {
         tag: echo(answered.tag()),
         operation: operation(),
         answer: ResponseAnswer::Release(b"{\"status\":\"ok\"}".to_vec()),
     });
-    let (_, outcome_rec) = answered
+    let (_, record) = answered
         .record(
             BackendResult {
                 outcome: BackendOutcome::Committed,
@@ -750,5 +768,101 @@ async fn rotate_signer_allows_open_inflight_outcomes_to_close_across_key_expiry_
         )
         .await
         .into_parts();
-    assert!(matches!(outcome_rec, OutcomeRecord::Durable(_)));
+    record
+}
+
+/// The writers of the intent and the outcome the replicas hold.
+fn writers_of_the_call(rig: &common::Rig) -> (tatarus_wal::Writer, tatarus_wal::Writer) {
+    let records = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!((records.intents.len(), records.outcomes.len()), (1, 1));
+    (
+        records.intents[0].writer().clone(),
+        records.outcomes[0].writer().clone(),
+    )
+}
+
+#[tokio::test]
+async fn an_outcome_written_after_a_key_renewal_is_one_a_replica_stores() {
+    // No pod is named, so each key is an instance of its own. The call is
+    // open when the key is renewed, and the old key is still in force when
+    // it ends: the key that signed the intent signs the outcome.
+    let rig = rig();
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_, open) = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .unwrap()
+        .into_parts();
+    let renewed = rig
+        .pki
+        .node_with_window(&engine(), NOW, NOW.plus(HOUR.saturating_mul(24)));
+    rig.recorder
+        .rotate_signer(rig.pki.signer_at(&renewed, NOW))
+        .unwrap();
+    rig.clock.advance(Duration::from_secs(30));
+
+    assert!(matches!(committed(open).await, OutcomeRecord::Durable(_)));
+    let (of_intent, of_outcome) = writers_of_the_call(&rig);
+    assert_eq!(of_intent, of_outcome);
+    let stored = rig.replicas.stored_by_a_real_replica(&rig.pki.roots).await;
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(Result::is_ok), "{stored:?}");
+
+    // A call opened after the renewal is written by the renewed key, start
+    // to end.
+    let later = rig_call(&rig).await;
+    assert!(matches!(committed(later).await, OutcomeRecord::Durable(_)));
+}
+
+/// Opens one more call on `rig`.
+async fn rig_call(rig: &common::Rig) -> tatarus_dispatch_record::OpenIntent {
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_, open) = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .unwrap()
+        .into_parts();
+    open
+}
+
+#[tokio::test]
+async fn a_key_renewed_for_the_same_pod_closes_a_call_past_the_old_keys_expiry() {
+    // The certificates name the pod, so the renewed key is the same
+    // instance and signs the outcome of a call the old key opened, after
+    // the old key has expired (`NTG-SWARM-045`).
+    let mut rig = rig();
+    let pod = tatarus_core::PodUid::parse("0b1e6c1c-4f0a-4c57-9a55-0d7c1f2e3a41").unwrap();
+    let first = rig.pki.node_for_pod(
+        &engine(),
+        &pod,
+        NOW.minus(HOUR),
+        NOW.plus(HOUR.saturating_mul(9)),
+    );
+    rig.recorder = DispatchRecorder::new(
+        rig.replicas.client(2, GENEROUS),
+        rig.pki.signer(&first),
+        rig.clock.clone(),
+        RecorderConfig::default(),
+    );
+    let open = rig_call(&rig).await;
+
+    let renewed = rig
+        .pki
+        .node_for_pod(&engine(), &pod, NOW, NOW.plus(HOUR.saturating_mul(24)));
+    rig.recorder
+        .rotate_signer(rig.pki.signer_at(&renewed, NOW))
+        .unwrap();
+    rig.clock.advance(HOUR.saturating_mul(10));
+
+    assert!(matches!(committed(open).await, OutcomeRecord::Durable(_)));
+    let (of_intent, of_outcome) = writers_of_the_call(&rig);
+    assert_eq!(of_intent, of_outcome);
+    assert_eq!(of_outcome.pod_uid(), Some(&pod));
+    let stored = rig.replicas.stored_by_a_real_replica(&rig.pki.roots).await;
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(Result::is_ok), "{stored:?}");
 }

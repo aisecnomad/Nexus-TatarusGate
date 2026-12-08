@@ -4,6 +4,7 @@
 //! crate, so that every hash in the product goes through one audited module.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -17,9 +18,45 @@ pub struct DigestParseError;
 ///
 /// Uppercase hexadecimal is rejected, so a digest has one spelling and can be
 /// compared as text wherever it has been serialised.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Sha256Digest([u8; 32]);
+
+/// Equality reads all 32 bytes of both digests and has no early exit.
+///
+/// A digest is a public value, and most comparisons of one need only the right answer.
+/// Some compare against the digest of something secret, so equality does not stop at
+/// the first byte that differs.
+///
+/// What this does not give:
+///
+/// - **A guarantee from the compiler.** The loop is plain code and nothing tells the
+///   compiler to keep it as written. The comparison the workspace audits is
+///   `tatarus_crypto::ct::constant_time_eq`; it cannot be used here, because that crate
+///   depends on this one. Where a comparison must hold against an attacker who measures
+///   time, compare the bytes ([`Sha256Digest::as_bytes`]) with that function.
+/// - **Ordering.** `PartialOrd` and `Ord` are derived and stop at the first byte that
+///   differs, so a lookup in an ordered map keyed by a digest takes time that depends on
+///   the bytes.
+impl PartialEq for Sha256Digest {
+    fn eq(&self, other: &Self) -> bool {
+        let mut acc = 0u8;
+        for (a, b) in self.0.iter().zip(other.0.iter()) {
+            acc |= a ^ b;
+        }
+        acc == 0
+    }
+}
+
+impl Eq for Sha256Digest {}
+
+/// Written by hand because equality is: the two must agree, and here they do, since both
+/// are functions of the 32 bytes and nothing else.
+impl Hash for Sha256Digest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl Sha256Digest {
     /// The algorithm prefix used where a digest must name its algorithm.
@@ -156,5 +193,64 @@ mod tests {
             assert!(Sha256Digest::from_hex(bad).is_err(), "{bad:?}");
         }
         assert!(Sha256Digest::from_prefixed(EMPTY_SHA256).is_err());
+    }
+
+    #[test]
+    fn a_difference_in_any_bit_of_any_byte_is_unequal() {
+        let reference = Sha256Digest::from_bytes([0x5A; 32]);
+        assert_eq!(reference, Sha256Digest::from_bytes([0x5A; 32]));
+        for position in 0..32 {
+            for bit in 0..8_u32 {
+                let mut bytes = [0x5A_u8; 32];
+                bytes[position] ^= 1_u8.rotate_left(bit);
+                let other = Sha256Digest::from_bytes(bytes);
+                assert_ne!(reference, other, "byte {position} bit {bit}");
+                assert_ne!(other, reference, "byte {position} bit {bit}");
+            }
+        }
+    }
+
+    #[test]
+    fn differences_that_cancel_under_addition_do_not_cancel_here() {
+        // Two bytes changed by opposite amounts: a sum of differences would be zero.
+        let mut bytes = [0x10_u8; 32];
+        bytes[3] = 0x11;
+        bytes[20] = 0x0F;
+        assert_ne!(
+            Sha256Digest::from_bytes([0x10; 32]),
+            Sha256Digest::from_bytes(bytes)
+        );
+    }
+
+    #[test]
+    fn equality_hashing_and_ordering_agree() {
+        use std::cmp::Ordering;
+        use std::collections::{BTreeSet, HashSet};
+
+        let digests: Vec<Sha256Digest> = (0..=255_u8)
+            .flat_map(|value| {
+                let mut first = [0_u8; 32];
+                first[0] = value;
+                let mut last = [0_u8; 32];
+                last[31] = value;
+                [
+                    Sha256Digest::from_bytes(first),
+                    Sha256Digest::from_bytes(last),
+                ]
+            })
+            .collect();
+        for a in &digests {
+            for b in &digests {
+                assert_eq!(a == b, a.cmp(b) == Ordering::Equal);
+                assert_eq!(a == b, a.as_bytes() == b.as_bytes());
+            }
+        }
+        // 256 digests that differ in the first byte and 256 in the last: the all-zero one
+        // is in both, so 511 are distinct, to a hash set and to an ordered set alike.
+        let hashed: HashSet<Sha256Digest> = digests.iter().copied().collect();
+        let ordered: BTreeSet<Sha256Digest> = digests.iter().copied().collect();
+        assert_eq!(hashed.len(), 511);
+        assert_eq!(ordered.len(), 511);
+        assert!(digests.iter().all(|d| hashed.contains(d)));
     }
 }
