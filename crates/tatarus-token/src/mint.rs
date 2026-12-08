@@ -5,8 +5,8 @@
 //! [`MintPorts`], the Token Service's own stores:
 //!
 //! 1. Make the rules' first checks, which need nothing stored: the caller is
-//!    registered, the parent has not expired, and the caller is the parent's
-//!    audience. A caller that fails them causes no read.
+//!    registered, the parent has at least a second left, and the caller is
+//!    the parent's audience. A caller that fails them causes no read.
 //! 2. Where the call is under cumulative limits ([`Limit`]), read its
 //!    dispatch intent from the Receipt WAL ([`Intent`]), once, and refuse the
 //!    call unless the intent is durable and is for this call: the same tree,
@@ -66,7 +66,10 @@
 //! specification); the mint log is the Receipt WAL's mint record, and the
 //! dispatch intent its intent record, both of which `tatarus-wal` defines.
 //! The reader of intents is not built: the WAL's replicas offer no read by
-//! operation yet, and the reader must also verify each intent's signature.
+//! operation yet. What the reader hands over must be verified: the Token
+//! Service takes an intent only as a statement the WAL's reader attested,
+//! signed under a certified node audit key by a workload granted to write
+//! intents.
 //! The revocation list and the tree's taint are read
 //! by the caller before [`mint`] and passed in [`MintInputs`]: reading them
 //! inside the same transaction as the tree's record is not built. Releasing
@@ -115,9 +118,9 @@ pub struct Snapshot {
 ///
 /// The store keeps a tree's record at least until the tree ends, and every
 /// lineage record at least as long as its tree's. No token outlives its tree,
-/// and [`mint`] reads only for a parent that has not expired, so a record
-/// that is not found was lost: [`mint`] answers it as an outage, never as a
-/// refusal of a token the issuer signed.
+/// and [`mint`] reads only for a parent with at least a second left, so a
+/// record that is not found was lost: [`mint`] answers it as an outage, never
+/// as a refusal of a token the issuer signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stored {
     /// The tree's record and the parent's lineage record.
