@@ -39,7 +39,9 @@ pub struct AuthorityCapacity {
     pub max_entries: usize,
     /// Entries reserved exclusively for [`KillOrigin::Operator`] kills (`<= max_entries`).
     pub operator_reserve: usize,
-    /// Maximum [`KillOrigin::Automated`] entries any single tenant may occupy.
+    /// Maximum [`KillOrigin::Automated`] entries any single tenant may occupy. A tenant
+    /// reaches it only while the automated pool has more than that free: see
+    /// [`Authority::kill`].
     pub per_tenant_automated_cap: usize,
 }
 
@@ -667,20 +669,34 @@ impl Authority {
         self.capacity.max_entries.saturating_sub(self.entries.len())
     }
 
-    /// Return remaining automated slots available to `tenant` under V22 pool and per-tenant caps.
+    /// Return the automated slots that are free: what is left of the automated pool, or of the
+    /// journal where operator kills have taken more than their reserve.
+    ///
+    /// An operator's gauge: no automated revocation lands once this is zero, and the entries of
+    /// a journal are not released.
     #[must_use]
-    pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
-        let total_remaining = self.capacity.max_entries.saturating_sub(self.entries.len());
-        let pool_remaining = self
+    pub fn remaining_automated_pool_slots(&self) -> usize {
+        let journal = self.capacity.max_entries.saturating_sub(self.entries.len());
+        let pool = self
             .capacity
             .automated_pool_limit()
             .saturating_sub(self.automated_total);
-        let tenant_used = self.automated_by_tenant.get(tenant).copied().unwrap_or(0);
-        let tenant_remaining = self
-            .capacity
-            .per_tenant_automated_cap
-            .saturating_sub(tenant_used);
-        total_remaining.min(pool_remaining).min(tenant_remaining)
+        journal.min(pool)
+    }
+
+    /// Return how many more automated writes `tenant` would be admitted for, with no other
+    /// tenant writing in between (see [`Self::kill`] for the rule).
+    #[must_use]
+    pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
+        let used = self.automated_by_tenant.get(tenant).copied().unwrap_or(0);
+        let under_cap = self.capacity.per_tenant_automated_cap.saturating_sub(used);
+        // Each write adds one to what the tenant holds and takes one from what is free, and
+        // the tenant must hold fewer than are free: half the difference, rounded up.
+        let fair_share = self
+            .remaining_automated_pool_slots()
+            .saturating_sub(used)
+            .div_ceil(2);
+        under_cap.min(fair_share)
     }
 
     fn check_admission(&self, kill: &Kill) -> Result<()> {
@@ -691,8 +707,9 @@ impl Authority {
         match kill.origin {
             KillOrigin::Operator => Ok(()),
             KillOrigin::Automated => {
+                let free = self.remaining_automated_pool_slots();
                 ensure!(
-                    self.automated_total < self.capacity.automated_pool_limit(),
+                    free > 0,
                     "automated revocation pool exhausted; remaining capacity reserved for operator kills"
                 );
                 let tenant_used = self
@@ -704,6 +721,14 @@ impl Authority {
                     tenant_used < self.capacity.per_tenant_automated_cap,
                     "per-tenant automated revocation capacity exhausted"
                 );
+                // The cap alone isolates tenants only while there are few of them: enough
+                // tenants, each within its cap, are the whole pool. So a tenant also holds
+                // fewer than are free. The last of the pool then goes to the tenants that hold
+                // least, and one that holds nothing is admitted while a slot is free.
+                ensure!(
+                    tenant_used < free,
+                    "tenant holds as many automated revocations as the pool has free; the rest is kept for tenants that hold fewer"
+                );
                 Ok(())
             }
         }
@@ -713,6 +738,13 @@ impl Authority {
     ///
     /// Returns the existing commit idempotently when the selector is already persistently
     /// revoked or already covered by an equal or newer session cutoff.
+    ///
+    /// An operator kill is admitted while the journal has room. An automated write is admitted
+    /// while the automated pool has a free slot, its tenant is under
+    /// [`AuthorityCapacity::per_tenant_automated_cap`], and its tenant holds fewer automated
+    /// entries than the pool has free. The last rule is what keeps tenants apart when there are
+    /// many: no tenant is refused while it holds less than is left, so tenants within their caps
+    /// cannot leave nothing for one that has written nothing.
     pub fn kill(&mut self, kill: Kill) -> Result<Record<Kill>> {
         self.commit_entry(kill, false).map(|(record, _)| record)
     }
