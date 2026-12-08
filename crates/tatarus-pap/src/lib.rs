@@ -20,8 +20,12 @@
 //!    - **Non-skippable guarded forbids (`POL-055`, `POL-056`, `POL-063`)**: Every
 //!      restricting rule guards every optional attribute it reads without `||`
 //!      short-circuit bypasses, pairs unqualified `amount` comparisons with an
-//!      ISO 4217 currency check (`POL-070`), and pairs financial per-call
-//!      thresholds with Registry velocity limits (`POL-123`).
+//!      ISO 4217 check on the `currency` attribute beside the amount, in the same
+//!      `context.input` record (`POL-070`), and pairs financial per-call
+//!      thresholds with Registry velocity limits (`POL-123`). Both look for the
+//!      amount anywhere in a comparison operand, so wrapping it in arithmetic or
+//!      an `if` does not hide it, and refuse an attribute read from a record the
+//!      proof cannot name.
 //! 3. **Two-signer DSSE bundles & anti-rollback (`POL-131`, `POL-139`, `POL-140`,
 //!    `MODE-153..159`)**: Platform bundles require at least two distinct human
 //!    signers holding [`tatarus_trust::Role::PolicySigner`] over canonical RFC 8785

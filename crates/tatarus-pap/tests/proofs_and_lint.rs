@@ -699,3 +699,350 @@ fn pol070_currency_bypass_pol123_cross_tool_velocity_and_tools_list_floor_probes
         tatarus_pap::BundleSignError::Proof(ProofError::FloorMonotonicityViolation(_))
     ));
 }
+
+/// A one-tool financial backend (`issue_refund`) whose `inputSchema` is `properties`, with or
+/// without a Registry velocity limit, so the `POL-070` and `POL-123` probes can use attribute
+/// shapes (integer minor units, nested records) that the shared fixture does not declare.
+fn financial_backend_with_input(
+    properties: &str,
+    required: &str,
+    with_velocity_limit: bool,
+) -> tatarus_registry::BackendEntry {
+    let mut backend = make_payments_backend(with_velocity_limit);
+    let raw = format!(
+        r#"{{
+            "name": "issue_refund",
+            "description": "Refund a customer charge",
+            "inputSchema": {{ "type": "object", "required": {required}, "properties": {properties} }}
+        }}"#
+    );
+    let val = parse(raw.as_bytes(), &Limits::DEFAULT).unwrap();
+    let pin = pin_tool_definition(&val).unwrap();
+    let mut tool = ToolEntry::new(
+        ToolName::parse("issue_refund").unwrap(),
+        val,
+        pin,
+        ScopeName::parse("payments:refund").unwrap(),
+    )
+    .with_action_classes(vec![tatarus_core::ActionClass::FinancialTransaction]);
+    tool.cumulative_limit = backend
+        .tools
+        .first()
+        .and_then(|t| t.cumulative_limit.clone());
+    backend.tools = vec![tool];
+    backend
+}
+
+const NESTED_FEE_PROPERTIES: &str = r#"{
+    "invoice_id": { "type": "string" },
+    "amount": { "type": "number" },
+    "currency": { "type": "string" },
+    "fee": {
+        "type": "object",
+        "properties": { "amount": { "type": "number" }, "currency": { "type": "string" } }
+    }
+}"#;
+
+const MINOR_UNIT_PROPERTIES: &str = r#"{
+    "invoice_id": { "type": "string" },
+    "amount_minor": { "type": "integer" },
+    "currency": { "type": "string" }
+}"#;
+
+fn prove_finance_rule(
+    properties: &str,
+    with_velocity_limit: bool,
+    cedar: &str,
+) -> Result<(), ProofError> {
+    prove_finance_rule_requiring(properties, r#"["invoice_id"]"#, with_velocity_limit, cedar)
+}
+
+fn prove_finance_rule_requiring(
+    properties: &str,
+    required: &str,
+    with_velocity_limit: bool,
+    cedar: &str,
+) -> Result<(), ProofError> {
+    let keyring = make_keyring();
+    let finance = Namespace::parse("finance").unwrap();
+    let backend = financial_backend_with_input(properties, required, with_velocity_limit);
+    let schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    let inv = TeamInventory::from_owned_backends([(finance.clone(), backend)]);
+    prove_team_bundle(
+        &keyring.trust_domain,
+        &finance,
+        BundleVersion(1),
+        &schema,
+        cedar,
+        &inv,
+    )
+    .map(|_| ())
+}
+
+fn finance_permit(id: &str, condition: &str) -> String {
+    format!(
+        r#"
+        @id("{id}")
+        permit (principal, action == Tatarus::Action::"tools/call", resource)
+        when {{
+            principal.namespace == "finance" &&
+            resource.namespace == "finance" &&
+            {condition}
+        }};
+    "#
+    )
+}
+
+#[test]
+fn pol070_currency_pairing_sees_the_amount_through_wrapped_operands() {
+    // The amount is wrapped in an if-then-else or an integer expression, so it is not the bare
+    // operand. Each of these compares an unqualified amount with no currency test, and each must
+    // fail exactly as the direct comparison does (`UnqualifiedAmountWithoutCurrency`).
+    let payments = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" },
+        "amount_usd": { "type": "number" },
+        "currency": { "type": "string" }
+    }"#;
+    for (label, properties, condition) in [
+        (
+            "if-then-else receiver",
+            payments,
+            r#"context.input has amount &&
+               (if context.input has amount then context.input.amount else decimal("0.0")).lessThan(decimal("100.0000"))"#,
+        ),
+        (
+            "if-then-else with both arms the amount",
+            payments,
+            r#"context.input has amount &&
+               (if true then context.input.amount else context.input.amount).greaterThan(decimal("100.0000"))"#,
+        ),
+        (
+            "if-then-else in the argument position",
+            payments,
+            r#"context.input has amount &&
+               decimal("5.0000").lessThan(if true then context.input.amount else decimal("0.0"))"#,
+        ),
+        (
+            "multiplied minor units",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && context.input.amount_minor * 1 > 1000",
+        ),
+        (
+            "added minor units",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && context.input.amount_minor + 0 > 1000",
+        ),
+        (
+            "subtracted minor units",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && 1000 < context.input.amount_minor - 0",
+        ),
+        (
+            "negated minor units",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && -context.input.amount_minor < -1000",
+        ),
+        (
+            "minor units behind a conditional",
+            MINOR_UNIT_PROPERTIES,
+            "context.input has amount_minor && (if true then context.input.amount_minor else 0) > 1000",
+        ),
+    ] {
+        let err = prove_finance_rule(properties, true, &finance_permit("wrapped", condition))
+            .expect_err(label);
+        assert!(
+            matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+            "{label}: expected UnqualifiedAmountWithoutCurrency, got {err:?}"
+        );
+    }
+
+    // The same wrapped shapes with the amount's own currency pinned are still accepted.
+    for (label, properties, condition) in [
+        (
+            "paired if-then-else receiver",
+            payments,
+            r#"context.input has amount && context.input has currency && context.input.currency == "USD" &&
+               (if context.input has amount then context.input.amount else decimal("0.0")).lessThan(decimal("100.0000"))"#,
+        ),
+        (
+            "paired multiplied minor units",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "USD" &&
+               context.input.amount_minor * 1 > 1000"#,
+        ),
+        (
+            "paired negated minor units",
+            MINOR_UNIT_PROPERTIES,
+            r#"context.input has amount_minor && context.input has currency && context.input.currency == "EUR" &&
+               -context.input.amount_minor < -1000"#,
+        ),
+    ] {
+        prove_finance_rule(properties, true, &finance_permit("paired", condition))
+            .unwrap_or_else(|e| panic!("{label}: a paired wrapped amount must pass, got {e:?}"));
+    }
+}
+
+#[test]
+fn pol123_velocity_pairing_sees_the_amount_through_wrapped_operands() {
+    // `amount_usd` fixes its own currency, so only the velocity pairing applies. On a
+    // `FinancialTransaction` tool without `cumulative_limit`, a wrapped threshold must fail
+    // exactly as the direct one does; with the limit present it is accepted.
+    let properties = r#"{
+        "invoice_id": { "type": "string" },
+        "amount_usd": { "type": "number" }
+    }"#;
+    let direct = r#"context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000"))"#;
+    let wrapped_forms = [
+        r#"context.input has amount_usd &&
+           (if context.input has amount_usd then context.input.amount_usd else decimal("0.0")).greaterThan(decimal("500.0000"))"#,
+        r#"context.input has amount_usd &&
+           decimal("500.0000").lessThan(if true then context.input.amount_usd else decimal("0.0"))"#,
+    ];
+    assert!(matches!(
+        prove_finance_rule(properties, false, &finance_permit("direct", direct)),
+        Err(ProofError::ThresholdWithoutVelocityLimit { .. })
+    ));
+    for wrapped in wrapped_forms {
+        let err =
+            prove_finance_rule(properties, false, &finance_permit("wrapped", wrapped)).unwrap_err();
+        assert!(
+            matches!(err, ProofError::ThresholdWithoutVelocityLimit { .. }),
+            "expected ThresholdWithoutVelocityLimit, got {err:?}"
+        );
+        prove_finance_rule(properties, true, &finance_permit("wrapped", wrapped))
+            .expect("a wrapped threshold on a tool with a velocity limit is accepted");
+    }
+
+    // Integer minor units behind arithmetic carry the same pairing.
+    let minor_usd = r#"{
+        "invoice_id": { "type": "string" },
+        "amount_minor_usd": { "type": "integer" }
+    }"#;
+    let err = prove_finance_rule(
+        minor_usd,
+        false,
+        &finance_permit(
+            "minor",
+            "context.input has amount_minor_usd && context.input.amount_minor_usd * 1 > 50000",
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ProofError::ThresholdWithoutVelocityLimit { .. }
+    ));
+}
+
+#[test]
+fn pol070_currency_must_be_the_sibling_of_the_compared_amount() {
+    let amount_below = r#"context.input.amount.lessThan(decimal("100.0000"))"#;
+    // A nested record's currency does not pin the currency of the top-level amount, and the
+    // top-level currency does not pin the nested fee's amount.
+    for (label, condition) in [
+        (
+            "fee.currency pins amount",
+            format!(
+                r#"context.input has amount && context.input has fee && context.input.fee has currency &&
+                   context.input.fee.currency == "USD" && {amount_below}"#
+            ),
+        ),
+        (
+            "currency pins fee.amount",
+            r#"context.input has currency && context.input has fee && context.input.fee has amount &&
+               context.input.currency == "USD" && context.input.fee.amount.lessThan(decimal("100.0000"))"#
+                .to_owned(),
+        ),
+        (
+            "fee.currency pins amount, wrapped",
+            r#"context.input has amount && context.input has fee && context.input.fee has currency &&
+               context.input.fee.currency == "USD" &&
+               (if context.input has amount then context.input.amount else decimal("0.0")).lessThan(decimal("100.0000"))"#
+                .to_owned(),
+        ),
+        (
+            "fee.currency pins amount, reversed equality",
+            format!(
+                r#"context.input has amount && context.input has fee && context.input.fee has currency &&
+                   "USD" == context.input.fee.currency && {amount_below}"#
+            ),
+        ),
+    ] {
+        let err = prove_finance_rule(NESTED_FEE_PROPERTIES, true, &finance_permit("cross", &condition))
+            .expect_err(label);
+        assert!(
+            matches!(err, ProofError::UnqualifiedAmountWithoutCurrency { .. }),
+            "{label}: expected UnqualifiedAmountWithoutCurrency, got {err:?}"
+        );
+    }
+
+    // The siblings pair, at the top level and inside the nested record.
+    for (label, condition) in [
+        (
+            "top-level currency pins amount",
+            format!(
+                r#"context.input has amount && context.input has currency &&
+                   context.input.currency == "USD" && {amount_below}"#
+            ),
+        ),
+        (
+            "fee.currency pins fee.amount",
+            r#"context.input has fee && context.input.fee has amount && context.input.fee has currency &&
+               context.input.fee.currency == "USD" && context.input.fee.amount.lessThan(decimal("100.0000"))"#
+                .to_owned(),
+        ),
+        (
+            "both siblings pinned",
+            format!(
+                r#"context.input has amount && context.input has currency && context.input has fee &&
+                   context.input.fee has amount && context.input.fee has currency &&
+                   context.input.currency == "USD" && context.input.fee.currency == "EUR" &&
+                   {amount_below} &&
+                   context.input.fee.amount.lessThan(decimal("100.0000"))"#
+            ),
+        ),
+    ] {
+        prove_finance_rule(NESTED_FEE_PROPERTIES, true, &finance_permit("sibling", &condition))
+            .unwrap_or_else(|e| panic!("{label}: a sibling pairing must pass, got {e:?}"));
+    }
+
+    // Pinning only one of two compared amounts leaves the other unqualified.
+    let one_of_two = r#"context.input has amount && context.input has currency && context.input has fee &&
+        context.input.fee has amount &&
+        context.input.currency == "USD" &&
+        context.input.amount.lessThan(decimal("100.0000")) &&
+        context.input.fee.amount.lessThan(decimal("100.0000"))"#;
+    assert!(matches!(
+        prove_finance_rule(
+            NESTED_FEE_PROPERTIES,
+            true,
+            &finance_permit("one-of-two", one_of_two)
+        ),
+        Err(ProofError::UnqualifiedAmountWithoutCurrency { .. })
+    ));
+}
+
+#[test]
+fn pol070_an_amount_read_through_a_computed_record_is_uninspectable() {
+    // `(if c then context.input else context.input).amount` reads the amount through a record the
+    // proof cannot name, so no currency attribute can be shown to be its sibling. (`amount` is
+    // required here so that the policy validates and reaches the proof.)
+    let properties = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" }
+    }"#;
+    let condition = r#"context.input has currency && context.input.currency == "USD" &&
+        (if true then context.input else context.input).amount.lessThan(decimal("100.0000"))"#;
+    let err = prove_finance_rule_requiring(
+        properties,
+        r#"["invoice_id", "amount"]"#,
+        true,
+        &finance_permit("computed", condition),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProofError::UninspectablePolicy(_)),
+        "expected UninspectablePolicy, got {err:?}"
+    );
+}
