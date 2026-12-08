@@ -105,10 +105,14 @@ impl ToolsListVerdict {
     }
 
     /// Whether the list matches the registered tools exactly: every definition visible and
-    /// no registered tool missing.
+    /// no registered tool missing. A quarantined backend is never exact, not even one that
+    /// registers no tool and serves none, because nothing it serves may be shown
+    /// ([`ToolsListVerdict::quarantined`]).
     #[must_use]
     pub fn is_exact(&self) -> bool {
-        self.not_served.is_empty() && self.served.iter().all(|served| served.verdict.is_visible())
+        !self.quarantined
+            && self.not_served.is_empty()
+            && self.served.iter().all(|served| served.verdict.is_visible())
     }
 
     /// Whether the backend's review schedule had quarantined it at the time of the check
@@ -249,5 +253,23 @@ impl Registry {
             not_served,
             quarantined,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolsListVerdict;
+
+    #[test]
+    fn a_quarantined_list_is_never_exact_even_when_nothing_is_registered_or_served() {
+        // Nothing to hide, but the backend is still under quarantine, and `is_exact` must not
+        // read as "all is well" for it.
+        let empty = |quarantined| ToolsListVerdict {
+            served: Vec::new(),
+            not_served: Vec::new(),
+            quarantined,
+        };
+        assert!(empty(false).is_exact());
+        assert!(!empty(true).is_exact());
     }
 }

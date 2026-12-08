@@ -3204,9 +3204,11 @@ evidence:
   - tatarus-registry::suite::drift::a_quarantined_backend_still_reports_a_change_as_a_change
   - tatarus-registry::suite::drift::a_quarantined_backend_still_reports_a_definition_it_cannot_judge_as_invalid
   - tatarus-registry::suite::drift::backend_quarantined_at_follows_the_review_schedule_and_knows_no_stranger
+  - tatarus-registry::lib::drift::tests::a_quarantined_list_is_never_exact_even_when_nothing_is_registered_or_served
   - tatarus-dataplane-diff::pin_gate_quarantine::a_temporary_exception_serves_and_runs_nothing_from_its_review_date
   - tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_still_reports_a_drifted_definition_as_drifted
   - tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_still_reports_an_unregistered_tool_and_an_unpinnable_one
+  - tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_still_reports_a_duplicate_and_an_unnamed_definition
   - tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_backend_that_serves_nothing_is_still_reported_once
   shows: 'With a test clock, a backend recorded as a temporary exception is not quarantined one millisecond
     before its review date and is quarantined at that date and after it. From then on `Registry::check_tools_list_at`
@@ -3214,7 +3216,8 @@ evidence:
     of them and refuses a call to each (`Reason::ToolUnavailable` at `Stage::Validate`). The gate records
     one `DriftKind::BackendQuarantined` finding for the backend, even when the server''s list is empty,
     and still reports a drifted, unregistered or unpinnable definition, a duplicate and an unnamed one as
-    such: a quarantine hides what would have been visible and removes no evidence.
+    such: a quarantine hides what would have been visible and removes no evidence. A quarantined backend
+    is never reported as an exact match, even one that registers and serves nothing.
 
     '
   not_shown: 'The controller, which the requirement names beside the Registry, does not read these verdicts,
@@ -3233,10 +3236,13 @@ evidence:
   - tatarus-dataplane-diff::pin_gate_quarantine::a_quarantined_remote_saas_mcp_server_serves_and_runs_nothing_from_its_review_date
   - tatarus-dataplane-diff::pin_gate_quarantine::a_remote_saas_mcp_server_that_records_no_review_serves_and_runs_nothing_at_any_time
   - tatarus-dataplane-diff::pin_gate_quarantine::a_remote_saas_mcp_server_in_good_standing_serves_and_runs_its_pinned_tool
-  shows: 'With a test clock, a trust tier 3 backend is served and callable one millisecond before its review
-    date and hidden and refused from that date, in the Registry and at the pin gate, for an internal backend
-    and for a `remote_saas_mcp` server alike. A tier 3 backend, or a `remote_saas_mcp` server, that records
-    no review is hidden and refused at every time. An ordinary tier 1 backend stays served and callable
+  - tatarus-registry::phase2_rmp051::remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invariants
+  shows: 'With a test clock, a trust tier 3 internal backend is served and callable one millisecond before
+    its review date and hidden and refused from that date, in the Registry and at the pin gate. At the pin
+    gate a `remote_saas_mcp` server behaves the same way from its review date. A tier 3 internal backend
+    that records no review is hidden and refused at every time, in the Registry and at the gate; a `remote_saas_mcp`
+    server that records no review is hidden at the Registry and hidden and refused at the gate, at every
+    time. An ordinary tier 1 backend stays served and callable
     at its review date, eight days later and a year later: its gradual expiry blocks deployments and asks
     for approval of writes elsewhere and does not quarantine it.
 

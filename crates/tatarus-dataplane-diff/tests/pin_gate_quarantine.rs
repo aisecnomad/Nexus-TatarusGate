@@ -424,6 +424,41 @@ fn a_quarantined_backend_still_reports_an_unregistered_tool_and_an_unpinnable_on
 }
 
 #[test]
+fn a_quarantined_backend_still_reports_a_duplicate_and_an_unnamed_definition() {
+    // A definition with no usable name, or one served twice, is `HiddenInvalid` whatever the
+    // review state, so the gate keeps reporting it as malformed beside the backend finding.
+    let (_dir, registry) = lapsed_registry();
+
+    let outcome = ask(&registry, &[definition(), definition()], due());
+    assert!(!outcome.listed && !outcome.callable);
+    assert_eq!(
+        outcome.findings,
+        vec![
+            about_the_backend(),
+            about_the_tool(DriftKind::MalformedOrDuplicate),
+            about_the_tool(DriftKind::MalformedOrDuplicate),
+        ]
+    );
+
+    let mut unnamed = definition().as_object().unwrap().clone();
+    unnamed.remove("name");
+    let outcome = ask(&registry, &[Value::Object(unnamed)], due());
+    assert!(!outcome.listed && !outcome.callable);
+    assert_eq!(
+        outcome.findings,
+        vec![
+            about_the_backend(),
+            DriftFinding {
+                backend: backend_name(),
+                tool: None,
+                kind: DriftKind::MalformedOrDuplicate,
+            },
+            about_the_tool(DriftKind::MissingRegisteredTool),
+        ]
+    );
+}
+
+#[test]
 fn a_quarantined_backend_that_serves_nothing_is_still_reported_once() {
     // The finding belongs to the backend, not to a tool: an empty list, or a list of strangers,
     // must not make a lapsed review invisible, and a long list must not repeat it.
