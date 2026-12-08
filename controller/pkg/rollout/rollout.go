@@ -70,6 +70,12 @@ const (
 
 	// MaxRolloutReasonBytes caps RollbackEvent.Reason strings emitted by triggers.
 	MaxRolloutReasonBytes = 1024
+
+	// MaxCallerClockSkew is the furthest a caller-supplied timestamp may run
+	// ahead of the Controller's own clock before it is refused. Recorded
+	// timestamps feed the non-decrease checks, so an unbounded future value
+	// would wedge every later call made with the true time.
+	MaxCallerClockSkew = 5 * time.Minute
 )
 
 var (
@@ -96,8 +102,12 @@ var (
 	// attempted before MinAuditPeriod has elapsed in StageAudit.
 	ErrAuditWindowIncomplete = errors.New("rollout: two-week audit window has not yet elapsed (RMP-002)")
 	// ErrClockRollback is returned when a supplied timestamp is zero or precedes
-	// the control's last state-transition timestamp (fail closed).
+	// the control's last state-transition timestamp (fail closed). Disable and
+	// automatic rollback are exempt from the non-decrease check.
 	ErrClockRollback = errors.New("rollout: non-monotonic or zero timestamp refused")
+	// ErrClockAhead is returned when a supplied timestamp is more than
+	// MaxCallerClockSkew ahead of the Controller's own clock (fail closed).
+	ErrClockAhead = errors.New("rollout: timestamp ahead of controller clock beyond permitted skew refused")
 	// ErrMissingRollbackTrigger is returned when promotion to StageEnforce is
 	// attempted without an automatic rollback predicate attached (RMP-002).
 	ErrMissingRollbackTrigger = errors.New("rollout: automatic rollback trigger is required to enforce (RMP-002)")
@@ -260,6 +270,27 @@ func (c *Controller) now() time.Time {
 	return time.Now()
 }
 
+// checkNotAhead refuses a caller-supplied timestamp that runs further ahead
+// of the Controller's own clock than MaxCallerClockSkew. It keeps a future
+// value from being recorded as a transition time, which would make the
+// non-decrease checks refuse every later call made with the true time.
+func (c *Controller) checkNotAhead(utc time.Time) error {
+	if utc.After(c.now().Add(MaxCallerClockSkew)) {
+		return ErrClockAhead
+	}
+	return nil
+}
+
+// notBefore returns t, or floor when t precedes it. Disable and automatic
+// rollback only move a control toward less enforcement, so a stale timestamp
+// must not block them; the recorded transition time still never moves back.
+func notBefore(t, floor time.Time) time.Time {
+	if t.Before(floor) {
+		return floor
+	}
+	return t
+}
+
 // NewController creates a rollout Controller pre-populated with all canonical
 // Phase 0 foundation controls pinned to StageAlwaysEnforce.
 func NewController(now time.Time) (*Controller, error) {
@@ -310,6 +341,9 @@ func (c *Controller) RegisterFoundation(id string, now time.Time) error {
 	defer c.mu.Unlock()
 	if _, exists := c.controls[id]; exists {
 		return ErrControlAlreadyRegistered
+	}
+	if err := c.checkNotAhead(utc); err != nil {
+		return err
 	}
 	c.controls[id] = &controlEntry{
 		id:             id,
@@ -365,6 +399,9 @@ func (c *Controller) RegisterTunable(
 		}
 		return ErrControlAlreadyRegistered
 	}
+	if err := c.checkNotAhead(utc); err != nil {
+		return err
+	}
 	c.controls[id] = &controlEntry{
 		id:             id,
 		class:          ClassTunable,
@@ -398,6 +435,9 @@ func (c *Controller) EnterAudit(id string, now time.Time) error {
 	}
 	if utc.Before(entry.lastTransition) {
 		return ErrClockRollback
+	}
+	if err := c.checkNotAhead(utc); err != nil {
+		return err
 	}
 	entry.stage = StageAudit
 	entry.auditStartedAt = utc
@@ -453,6 +493,9 @@ func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now ti
 			entry.auditPeriod,
 		)
 	}
+	if err := c.checkNotAhead(utc); err != nil {
+		return err
+	}
 	entry.stage = StageEnforce
 	entry.trigger = trigger
 	entry.triggerGen++
@@ -477,9 +520,11 @@ func (c *Controller) Disable(id string, now time.Time) error {
 	if entry.class == ClassPhase0Foundation {
 		return ErrFoundationHasNoAuditMode
 	}
-	if utc.Before(entry.lastTransition) {
-		return ErrClockRollback
+	if err := c.checkNotAhead(utc); err != nil {
+		return err
 	}
+	// Disabling only reduces enforcement, so a stale timestamp never blocks it.
+	utc = notBefore(utc, entry.lastTransition)
 	entry.stage = StageOff
 	entry.trigger = nil
 	entry.triggerGen++
@@ -514,9 +559,9 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 		c.mu.RUnlock()
 		return nil, nil
 	}
-	if utc.Before(entry.lastTransition) {
+	if err := c.checkNotAhead(utc); err != nil {
 		c.mu.RUnlock()
-		return nil, ErrClockRollback
+		return nil, err
 	}
 	trigger := entry.trigger
 	gen := entry.triggerGen
@@ -531,9 +576,6 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 		}
 		if entry.stage != StageEnforce || entry.trigger != nil {
 			return nil, nil
-		}
-		if utc.Before(entry.lastTransition) {
-			return nil, ErrClockRollback
 		}
 		return c.applyRollbackLocked(entry, "missing rollback trigger", utc), nil
 	}
@@ -556,13 +598,13 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 	if entry.stage != StageEnforce || entry.triggerGen != gen {
 		return nil, nil
 	}
-	if utc.Before(entry.lastTransition) {
-		return nil, ErrClockRollback
-	}
 	return c.applyRollbackLocked(entry, reason, utc), nil
 }
 
 func (c *Controller) applyRollbackLocked(entry *controlEntry, reason string, now time.Time) *RollbackEvent {
+	// Automatic rollback must always be able to run: a stale snapshot time is
+	// clamped to the last transition instead of refusing the rollback.
+	now = notBefore(now, entry.lastTransition)
 	event := RollbackEvent{
 		ControlID:  entry.id,
 		FromStage:  entry.stage,

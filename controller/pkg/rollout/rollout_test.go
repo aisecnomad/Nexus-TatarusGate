@@ -531,3 +531,196 @@ func TestCheckRollbackTriggerCanInspectControllerWithoutDeadlockAndBoundsStrings
 		t.Fatalf("RollbackEvent.Reason len = %d, want %d", len(ev.Reason), MaxRolloutReasonBytes)
 	}
 }
+
+// auditedAndEnforcing returns a Controller whose tunable control ctrl has
+// completed a genuine 14-day audit window on the injected clock and been
+// promoted at the true time, plus the fake clock positioned at that time.
+func auditedAndEnforcing(t *testing.T, ctrl string) (*Controller, *fakeClock, time.Time) {
+	t.Helper()
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+	if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	if err := c.EnterAudit(ctrl, baseTime); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+	tPromote := baseTime.Add(MinAuditPeriod)
+	fc.set(tPromote)
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), tPromote); err != nil {
+		t.Fatalf("PromoteToEnforce: %v", err)
+	}
+	return c, fc, tPromote
+}
+
+func TestFutureCallerTimeCannotWedgeDisableOrRollback(t *testing.T) {
+	// CCA-048 regression: a future caller-supplied `now` used to be recorded
+	// as lastTransition, after which every real-time Disable and CheckRollback
+	// failed with ErrClockRollback while enforcement continued.
+	const ctrl = "wedge_probe"
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+	if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	if err := c.EnterAudit(ctrl, baseTime); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+	tTrue := baseTime.Add(MinAuditPeriod)
+	fc.set(tTrue)
+
+	// A promotion stamped far in the future is refused and leaves the stage
+	// untouched; the true-time promotion then succeeds.
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), tTrue.Add(400*24*time.Hour)); !errors.Is(err, ErrClockAhead) {
+		t.Fatalf("future-stamped promote = nil; want ErrClockAhead")
+	}
+	if st, _ := c.State(ctrl); st.Stage != StageAudit {
+		t.Fatalf("stage after refused promote = %v, want %v", st.Stage, StageAudit)
+	}
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), tTrue); err != nil {
+		t.Fatalf("true-time promote: %v", err)
+	}
+
+	// Real-time Disable succeeds.
+	fc.set(tTrue.Add(time.Hour))
+	if err := c.Disable(ctrl, tTrue.Add(time.Hour)); err != nil {
+		t.Fatalf("Disable at true time = %v, want success", err)
+	}
+	if st, _ := c.State(ctrl); st.Stage != StageOff {
+		t.Fatalf("stage after Disable = %v, want %v", st.Stage, StageOff)
+	}
+}
+
+func TestFutureCallerTimeRefusedOnEveryTimestampedEntryPoint(t *testing.T) {
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+	future := baseTime.Add(15 * 24 * time.Hour)
+
+	if err := c.RegisterFoundation("future_foundation", future); !errors.Is(err, ErrClockAhead) {
+		t.Fatalf("RegisterFoundation with future now succeeded")
+	}
+	if err := c.RegisterTunable("future_tunable", MinAuditPeriod, StageAudit, future); !errors.Is(err, ErrClockAhead) {
+		t.Fatalf("RegisterTunable with future now succeeded")
+	}
+	if _, err := c.State("future_tunable"); !errors.Is(err, ErrControlNotFound) {
+		t.Fatalf("refused registration left a control behind: %v", err)
+	}
+
+	const ctrl = "future_enter_audit"
+	if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	if err := c.EnterAudit(ctrl, future); !errors.Is(err, ErrClockAhead) {
+		t.Fatalf("EnterAudit with future now succeeded")
+	}
+	if st, _ := c.State(ctrl); st.Stage != StageOff {
+		t.Fatalf("stage after refused EnterAudit = %v, want %v", st.Stage, StageOff)
+	}
+	// The refused call must not have poisoned the transition timestamp.
+	if err := c.EnterAudit(ctrl, baseTime.Add(time.Minute)); err != nil {
+		t.Fatalf("true-time EnterAudit after refused future call: %v", err)
+	}
+}
+
+func TestFutureCallerTimeCannotPoisonDisableOrRollbackTimestamp(t *testing.T) {
+	const ctrl = "future_disable_probe"
+	c, fc, tPromote := auditedAndEnforcing(t, ctrl)
+
+	// A future-stamped Disable is refused and does not change the stage.
+	future := tPromote.Add(400 * 24 * time.Hour)
+	if err := c.Disable(ctrl, future); !errors.Is(err, ErrClockAhead) {
+		t.Fatalf("Disable with future now succeeded")
+	}
+	if st, _ := c.State(ctrl); st.Stage != StageEnforce {
+		t.Fatalf("stage after refused Disable = %v, want %v", st.Stage, StageEnforce)
+	}
+
+	// A future-stamped telemetry snapshot cannot trigger rollback either.
+	ev, err := c.CheckRollback(ctrl, TelemetrySnapshot{ObservedAt: future, TotalRequests: 1000, Errors: 500})
+	if !errors.Is(err, ErrClockAhead) || ev != nil {
+		t.Fatalf("CheckRollback with future ObservedAt = (%+v, %v), want refusal", ev, err)
+	}
+
+	// Real-time rollback still works afterwards.
+	fc.set(tPromote.Add(time.Hour))
+	ev, err = c.CheckRollback(ctrl, TelemetrySnapshot{ObservedAt: tPromote.Add(time.Hour), TotalRequests: 1000, Errors: 500})
+	if err != nil || ev == nil {
+		t.Fatalf("true-time CheckRollback = (%+v, %v), want rollback event", ev, err)
+	}
+}
+
+func TestDisableAndRollbackAreNotBlockedByStaleTimestamp(t *testing.T) {
+	// Disable and automatic rollback only move toward less enforcement, so a
+	// timestamp inside the tolerated skew that is older than lastTransition
+	// must not block them, and lastTransition must never move backwards.
+	const skew = time.Minute
+
+	t.Run("disable", func(t *testing.T) {
+		const ctrl = "stale_disable_probe"
+		fc := &fakeClock{t: baseTime}
+		c, err := NewControllerWithClock(baseTime, fc.Now)
+		if err != nil {
+			t.Fatalf("NewControllerWithClock: %v", err)
+		}
+		if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageAudit, baseTime); err != nil {
+			t.Fatalf("RegisterTunable: %v", err)
+		}
+		if err := c.EnterAudit(ctrl, baseTime); err != nil {
+			t.Fatalf("EnterAudit: %v", err)
+		}
+		tTrue := baseTime.Add(MinAuditPeriod)
+		fc.set(tTrue)
+		ahead := tTrue.Add(skew)
+		if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), ahead); err != nil {
+			t.Fatalf("PromoteToEnforce(ahead): %v", err)
+		}
+		if err := c.Disable(ctrl, tTrue); err != nil {
+			t.Fatalf("Disable(stale) = %v, want success", err)
+		}
+		st, _ := c.State(ctrl)
+		if st.Stage != StageOff || st.LastTransition.Before(ahead) {
+			t.Fatalf("state after Disable(stale) = %+v", st)
+		}
+	})
+
+	t.Run("rollback", func(t *testing.T) {
+		const ctrl = "stale_rollback_probe"
+		fc := &fakeClock{t: baseTime}
+		c, err := NewControllerWithClock(baseTime, fc.Now)
+		if err != nil {
+			t.Fatalf("NewControllerWithClock: %v", err)
+		}
+		if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageAudit, baseTime); err != nil {
+			t.Fatalf("RegisterTunable: %v", err)
+		}
+		if err := c.EnterAudit(ctrl, baseTime); err != nil {
+			t.Fatalf("EnterAudit: %v", err)
+		}
+		tTrue := baseTime.Add(MinAuditPeriod)
+		fc.set(tTrue)
+		// Promotion recorded slightly ahead of the controller clock.
+		ahead := tTrue.Add(skew)
+		if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), ahead); err != nil {
+			t.Fatalf("PromoteToEnforce(ahead): %v", err)
+		}
+		// Telemetry observed at the true time is older than lastTransition
+		// but must still be able to trip the automatic rollback.
+		ev, err := c.CheckRollback(ctrl, TelemetrySnapshot{ObservedAt: tTrue, TotalRequests: 1000, Errors: 500})
+		if err != nil || ev == nil {
+			t.Fatalf("CheckRollback(stale) = (%+v, %v), want rollback event", ev, err)
+		}
+		st, _ := c.State(ctrl)
+		if st.Stage != StageAudit || st.LastTransition.Before(ahead) {
+			t.Fatalf("state after stale rollback = %+v", st)
+		}
+	})
+}
