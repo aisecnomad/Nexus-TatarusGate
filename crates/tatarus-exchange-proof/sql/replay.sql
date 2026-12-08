@@ -6,6 +6,11 @@
 -- To recover if an operator ever needs to inspect or repair the watermark
 -- during an offline maintenance window, only the schema migration owner holds
 -- direct UPDATE privileges on `tatarus_proof.collection`.
+-- An installation created before expiries were bounded may hold rows whose
+-- `expires_ms` lies far in the future. They are harmless to `collect()` but
+-- cannot be collected; the owner repairs them offline, for example with
+--   DELETE FROM tatarus_proof.nonce WHERE expires_ms >= 4102444800000;
+-- and may then add the table's expiry CHECK constraint.
 BEGIN;
 CREATE SCHEMA tatarus_proof;
 REVOKE ALL ON SCHEMA tatarus_proof FROM PUBLIC;
@@ -13,7 +18,7 @@ REVOKE ALL ON SCHEMA tatarus_proof FROM PUBLIC;
 CREATE TABLE tatarus_proof.nonce (
     actor_hash bytea NOT NULL CHECK (octet_length(actor_hash) = 32),
     jti uuid NOT NULL,
-    expires_ms bigint NOT NULL CHECK (expires_ms >= 0),
+    expires_ms bigint NOT NULL CHECK (expires_ms >= 0 AND expires_ms < 4102444800000),
     PRIMARY KEY (actor_hash, jti)
 );
 CREATE INDEX nonce_expiry ON tatarus_proof.nonce (expires_ms);
@@ -40,7 +45,10 @@ END
 $$;
 
 -- The shared row lock admits concurrent consumers and serializes collection
--- against admission. A retained watermark survives pruning and restart.
+-- against admission. A retained watermark survives pruning and restart. The
+-- caller supplies the expiry, so it is bounded by the database clock: a proof
+-- lives at most 60 s, and the extra 60 s absorbs clock disagreement between the
+-- Token Service and the database.
 CREATE FUNCTION tatarus_proof.consume(actor text, nonce_id uuid, expiry bigint)
 RETURNS boolean LANGUAGE plpgsql STRICT SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -53,6 +61,9 @@ BEGIN
     END IF;
     IF octet_length(actor) NOT BETWEEN 1 AND 2048 OR expiry < 0 THEN
         RAISE EXCEPTION 'invalid replay admission' USING ERRCODE = '22023';
+    END IF;
+    IF expiry > (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint + 120000 THEN
+        RAISE EXCEPTION 'proof expiry beyond the token lifetime' USING ERRCODE = '22023';
     END IF;
     SELECT through_ms INTO STRICT watermark FROM tatarus_proof.collection
         WHERE singleton FOR SHARE;
@@ -67,8 +78,10 @@ END
 $$;
 
 -- A privileged collector supplies its authenticated time. Each transaction
--- bounds its writes and rejects unbounded future cutoffs (`TG-AUD-066`) so an
--- erroneous collector clock (e.g. year 2100) cannot permanently brick `consume`.
+-- bounds its writes and rejects cutoffs beyond the database clock plus 60 s
+-- (`TG-AUD-066`) so an erroneous collector clock (e.g. year 2100) cannot
+-- permanently brick `consume`. The cap never reads stored expiries, which a
+-- caller influences.
 CREATE FUNCTION tatarus_proof.collect(cutoff bigint)
 RETURNS bigint LANGUAGE plpgsql STRICT SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
@@ -81,10 +94,7 @@ BEGIN
         OR current_setting('synchronous_commit') NOT IN ('on', 'remote_apply') THEN
         RAISE EXCEPTION 'durable proof replay collection unavailable' USING ERRCODE = '55000';
     END IF;
-    SELECT greatest(
-        (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint + 60000,
-        COALESCE((SELECT max(expires_ms) FROM tatarus_proof.nonce), -1) + 60000
-    ) INTO STRICT max_cutoff;
+    max_cutoff := (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint + 60000;
     IF cutoff < 0 OR cutoff > max_cutoff THEN
         RAISE EXCEPTION 'invalid replay collection time' USING ERRCODE = '22023';
     END IF;

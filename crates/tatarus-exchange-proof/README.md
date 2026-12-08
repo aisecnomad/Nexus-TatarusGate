@@ -19,7 +19,7 @@ The agent calls `sign` with its SVID signer. The service builds a fresh `Exchang
 
 ## PostgreSQL admission
 
-Install `sql/replay.sql` once under the migration owner in the Token Service database. Grant the runtime role schema `USAGE` and `EXECUTE` on `tatarus_proof.consume(text, uuid, bigint)`. Grant `EXECUTE` on `tatarus_proof.collect(bigint)` to the maintenance role. Both functions use a fixed search path, and the database tables stay private to their owner.
+Install `sql/replay.sql` once under the migration owner in the Token Service database. Grant the runtime role schema `USAGE` and `EXECUTE` on `tatarus_proof.consume(text, uuid, bigint)`. Grant `EXECUTE` on `tatarus_proof.collect(bigint)` to the maintenance role. Both functions use a fixed search path, and the database tables stay private to their owner. `consume` refuses an expiry more than 120 s past the database clock, and `collect` refuses a cutoff more than 60 s past it, so neither a caller-chosen expiry nor a collector clock error can move the collection watermark beyond the present.
 
 A service implementation of `ReplayStore` calls the following statement with driver parameters on its authenticated, fenced database connection. The function verifies that fsync is enabled and synchronous commit is set to `on` or `remote_apply`. A true result and a durable commit admit the nonce. A false result denotes a duplicate. A missing row, database error, deadline or uncertain commit refuses the exchange.
 

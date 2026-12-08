@@ -159,10 +159,8 @@ impl ReplayStore for Database {
     }
 }
 
-#[test]
-#[ignore = "starts a digest-pinned PostgreSQL container; required in Verified CI"]
-fn durable_nonce_consumption() {
-    let db = Database::start();
+/// Installs the migration and the two least-privilege roles.
+fn install(db: &Database) {
     db.must_sql(SCHEMA);
     db.must_sql(
         "CREATE ROLE proof_writer; CREATE ROLE proof_collector;
@@ -170,6 +168,57 @@ fn durable_nonce_consumption() {
         GRANT EXECUTE ON FUNCTION tatarus_proof.consume(text, uuid, bigint) TO proof_writer;
         GRANT EXECUTE ON FUNCTION tatarus_proof.collect(bigint) TO proof_collector;",
     );
+}
+
+/// The database enforces its own clock, so the lab runs at wall-clock time.
+fn wall_clock() -> UnixMillis {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    UnixMillis::from_secs(i64::try_from(secs).unwrap())
+}
+
+impl Lab {
+    fn at(now: UnixMillis) -> Self {
+        let domain = TrustDomain::parse("proof.test").unwrap();
+        let ca = DevCa::generate(&domain).unwrap();
+        let actor = SpiffeId::parse("spiffe://proof.test/ns/finance/sa/agent").unwrap();
+        let pod = PodUid::parse("7adca999-f6f4-45dc-846e-9ce753bd5615").unwrap();
+        let token_service = SpiffeId::parse("spiffe://proof.test/ns/trust/sa/exchange").unwrap();
+        let valid_for = Duration::from_secs(3600);
+        let agent = ca
+            .issue_workload(&actor, Some(&pod), valid_for, now)
+            .unwrap();
+        let server = ca
+            .issue_workload(&token_service, None, valid_for, now)
+            .unwrap();
+        let identity = WorkloadIdentity::from_pem(
+            server.cert_chain_pem().as_bytes(),
+            server.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        Self {
+            ca,
+            actor,
+            pod,
+            service: IdentitySource::fixed(identity, clock.clone()),
+            clock,
+            signer: key(&agent),
+            leaf: CertificateDer::from(agent.certificate_der().to_vec()),
+            target: ResourceUri::parse("https://tools.proof.test/catalog").unwrap(),
+            method: Method::POST,
+        }
+    }
+}
+
+#[test]
+#[ignore = "starts a digest-pinned PostgreSQL container; required in Verified CI"]
+fn durable_nonce_consumption() {
+    let db = Database::start();
+    install(&db);
     assert_eq!(
         db.must_sql("SHOW fsync; SHOW synchronous_commit; SHOW listen_addresses;")
             .trim(),
@@ -192,8 +241,9 @@ fn durable_nonce_consumption() {
         .status
         .success()
     );
-    let lab = Lab::new();
-    let proof = lab.proof();
+    let now = wall_clock();
+    let lab = Lab::at(now);
+    let proof = sign(&lab.signer, &lab.leaf, &lab.request(), now).unwrap();
     let winners = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..8 {
@@ -212,7 +262,7 @@ fn durable_nonce_consumption() {
         lab.check(&proof, &lab.request(), &db),
         Err(ProofError::Replay(ReplayError::AlreadyUsed))
     );
-    let expiry = NOW.plus(Duration::from_secs(60)).as_millis();
+    let expiry = now.plus(Duration::from_secs(60)).as_millis();
     assert_eq!(
         db.must_sql(&format!(
             "SET ROLE proof_collector; SELECT tatarus_proof.collect({expiry});"
@@ -228,8 +278,94 @@ fn durable_nonce_consumption() {
         db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;"),
         "0"
     );
-    let fresh = NOW.plus(Duration::from_secs(61));
+    let fresh = now.plus(Duration::from_secs(1));
     lab.clock.set(fresh);
     let next = sign(&lab.signer, &lab.leaf, &lab.request(), fresh).unwrap();
     assert_eq!(lab.check(&next, &lab.request(), &db), Ok(()));
+}
+
+#[test]
+#[ignore = "starts a digest-pinned PostgreSQL container; required in Verified CI"]
+fn caller_expiry_cannot_steer_the_collection_cutoff() {
+    const NOW_MS: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+    let db = Database::start();
+    install(&db);
+    let consume = |expiry: &str| {
+        db.sql(
+            &format!(
+                "SET ROLE proof_writer;
+                SELECT tatarus_proof.consume('issuer', gen_random_uuid(), {expiry});"
+            ),
+            &[],
+        )
+    };
+    let rows = || db.must_sql("SELECT count(*) FROM tatarus_proof.nonce;");
+
+    // The writer cannot admit an expiry beyond a proof lifetime on the database clock.
+    for expiry in [
+        "9223372036854775807".to_owned(),
+        "4000000000000000000".to_owned(),
+        format!("{NOW_MS} + 300000"),
+    ] {
+        let refused = consume(&expiry);
+        assert!(!refused.status.success(), "admitted expiry {expiry}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("proof expiry beyond"),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
+    assert_eq!(rows(), "0");
+    // The owner-level table constraint is a second barrier.
+    assert!(
+        !db.sql(
+            "INSERT INTO tatarus_proof.nonce VALUES
+                (sha256('a'), gen_random_uuid(), 4000000000000000000);",
+            &[]
+        )
+        .status
+        .success()
+    );
+
+    // Rows stored before the bound existed (installed by an older migration)
+    // must neither raise the collection cap nor make collection fail.
+    db.must_sql(&format!(
+        "ALTER TABLE tatarus_proof.nonce DROP CONSTRAINT nonce_expires_ms_check;
+        INSERT INTO tatarus_proof.nonce VALUES
+            (sha256('b'), gen_random_uuid(), 4000000000000000000),
+            (sha256('c'), gen_random_uuid(), 9223372036854775807),
+            (sha256('d'), gen_random_uuid(), {NOW_MS} - 1000);"
+    ));
+    let collect = |cutoff: &str| {
+        db.sql(
+            &format!("SET ROLE proof_collector; SELECT tatarus_proof.collect({cutoff});"),
+            &[],
+        )
+    };
+    let refused = collect("3000000000000000000");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("invalid replay collection time"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(
+        db.must_sql("SELECT through_ms FROM tatarus_proof.collection;"),
+        "-1"
+    );
+    let collected = collect(NOW_MS);
+    assert!(
+        collected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&collected.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&collected.stdout).trim(), "1");
+    // Admission is still open for ordinary proofs after the rejected cutoff.
+    let admitted = consume(&format!("{NOW_MS} + 60000"));
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&admitted.stdout).trim(), "t");
 }
