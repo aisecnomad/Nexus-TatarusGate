@@ -43,6 +43,8 @@ pub use crate::b64::{
 use crate::rsa::RsaPublicKey;
 use crate::sig::{PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer};
 
+const MAX_HEADER_PARAMS: usize = 32;
+
 /// Why a compact JWS could not be made, was malformed or did not verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum JwsError {
@@ -372,6 +374,9 @@ impl<'de> Deserialize<'de> for HeaderFacts {
                 while let Some(key) = map.next_key::<String>()? {
                     if !seen.insert(key.clone()) {
                         return Err(A::Error::custom("duplicate header parameter"));
+                    }
+                    if seen.len() > MAX_HEADER_PARAMS {
+                        return Err(A::Error::custom("too many header parameters"));
                     }
                     let val: Value = map.next_value()?;
                     match key.as_str() {
