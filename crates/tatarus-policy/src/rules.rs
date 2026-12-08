@@ -67,6 +67,15 @@ const RESERVED_WORDS: [&str; 9] = [
     "true", "false", "if", "then", "else", "in", "is", "like", "has",
 ];
 
+/// Names that a JavaScript program treats specially when it keys an object by
+/// a name it was given: assigning to `__proto__` changes the object's
+/// prototype, and `constructor` and `prototype` lead to the prototype of every
+/// object. This library keys nothing on them, but the same rule files and the
+/// same argument names reach implementations in other languages, and no tool
+/// needs one of these as an argument that a rule reads. Refusing them here
+/// keeps the languages from disagreeing about which rules are valid.
+const UNSAFE_MEMBER_NAMES: [&str; 3] = ["__proto__", "constructor", "prototype"];
+
 /// Why a JSON rule does not compile.
 ///
 /// No variant repeats a value from the rule, except [`RuleError::Json`],
@@ -116,7 +125,8 @@ pub enum RuleError {
     )]
     UnknownConditionKey,
     /// An argument name is not an identifier (`[A-Za-z_][A-Za-z0-9_]*`), is
-    /// a word Cedar reserves, or is too long.
+    /// a word Cedar reserves, is `__proto__`, `constructor` or `prototype`, or
+    /// is too long.
     #[error("an argument name is not an identifier")]
     InvalidArgumentName,
     /// An ordering comparison on a string or a boolean, or a comparison of a
@@ -754,7 +764,7 @@ fn is_argument_name(name: &str) -> bool {
         && name.len() <= MAX_ARGUMENT_NAME_BYTES
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         && !RESERVED_WORDS.contains(&name)
-        && !matches!(name, "__proto__" | "constructor" | "prototype")
+        && !UNSAFE_MEMBER_NAMES.contains(&name)
 }
 
 /// Writes a number with exactly four fraction digits. See [`NUMBER_LIMIT`]
@@ -1074,6 +1084,9 @@ when { if context.input has amount_usd then context.input.amount_usd.lessThanOrE
             "if",
             "true",
             "like",
+            "__proto__",
+            "constructor",
+            "prototype",
             "x then true else true } when { true",
             "caf\\u00e9",
             long.as_str(),
@@ -1094,6 +1107,9 @@ when { if context.input has amount_usd then context.input.amount_usd.lessThanOrE
             "A1",
             "principal",
             "context",
+            "__proto",
+            "constructors",
+            "prototype_id",
             at_limit.as_str(),
         ] {
             let json = format!(
@@ -1381,19 +1397,5 @@ when { if context.input has amount_usd then context.input.amount_usd.lessThanOrE
             message.bytes().all(|b| b == b' ' || b.is_ascii_graphic()),
             "{message:?}"
         );
-    }
-
-    #[test]
-    fn prototype_pollution_argument_names_are_refused() {
-        for name in ["__proto__", "constructor", "prototype"] {
-            let json = format!(
-                r#"{{"id": "x", "when": {{"arguments.{name}": {{"eq": "pollute"}}}}, "effect": "forbid"}}"#
-            );
-            assert_eq!(
-                compile_text(&json).unwrap_err(),
-                RuleError::InvalidArgumentName,
-                "expected InvalidArgumentName for {name}"
-            );
-        }
     }
 }

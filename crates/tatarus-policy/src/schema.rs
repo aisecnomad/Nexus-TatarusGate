@@ -9,7 +9,7 @@
 //! Architecture specification, "Rules that hold everywhere": "Policies are
 //! validated against a strict schema".
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -18,8 +18,9 @@ use cedar_policy::{
     EntityId, EntityTypeName, EntityUid, PolicySet, Schema, SchemaFragment, ValidationMode,
     Validator,
 };
-use serde_json::Value as JsonValue;
+use serde_json::{Map, Value};
 use tatarus_core::limits::MIB;
+use tatarus_core::limits::implementation::JSON_MAX_DEPTH;
 
 use crate::text::sanitize;
 
@@ -40,6 +41,36 @@ pub const MAX_SCHEMA_BYTES: usize = 4 * MIB;
 const AGENT_TYPE: &str = "Tatarus::Agent";
 const TOOL_TYPE: &str = "Tatarus::Tool";
 const ACTION_TYPE: &str = "Tatarus::Action";
+
+/// The deepest nesting of `{` and `<` that schema text may have.
+///
+/// Cedar reads a schema recursively, and text nested a few hundred levels deep
+/// aborts the process on a stack overflow instead of returning an error. A
+/// schema that passes the check of argument types nests [`JSON_MAX_DEPTH`] + 1
+/// levels at the most: the namespace and the context record around an argument
+/// record that is `JSON_MAX_DEPTH - 1` deep. The margin keeps the check of
+/// argument types, which says what is wrong, ahead of this one for any schema
+/// near that depth.
+pub const MAX_SCHEMA_NESTING: usize = JSON_MAX_DEPTH + 8;
+
+/// The type of the context of both actions, as [`BASE_SCHEMA`] names it.
+const CONTEXT_TYPE: &str = "CallContext";
+
+/// The common type that a schema may bind to `tools/list` instead of
+/// [`CONTEXT_TYPE`]: the same record with every tool argument optional, at
+/// every level, because a `tools/list` request carries no arguments
+/// (AG-AUD-026). `PolicySchema::parse` accepts it in that form only.
+const LIST_CONTEXT_TYPE: &str = "ListContext";
+
+/// The two attributes of the context in which a schema may differ from
+/// [`BASE_SCHEMA`], and the only two places that hold tool arguments.
+const ARGUMENT_RECORDS: [&str; 2] = ["input", "arg_zones"];
+
+/// The scalar types an argument may have: what a JSON string, integer and
+/// boolean become, and the decimal that a caller writes in Cedar's extension
+/// form. The names are the ones the base schema uses, which no declaration of
+/// a schema that is otherwise the base can shadow.
+const ARGUMENT_SCALARS: [&str; 4] = ["String", "Long", "Bool", "decimal"];
 
 /// The base schema: the entities, actions and context attributes this library
 /// fills on every request, with an empty `input` record and an empty
@@ -153,6 +184,13 @@ pub enum SchemaError {
         /// The largest size accepted.
         max: usize,
     },
+    /// The text nests `{` or `<` deeper than [`MAX_SCHEMA_NESTING`]. Cedar
+    /// would follow it recursively and could abort the process.
+    #[error("schema text nests deeper than {max} levels")]
+    TooDeep {
+        /// The deepest nesting accepted.
+        max: usize,
+    },
     /// The text is not a Cedar schema.
     #[error("schema does not parse: {0}")]
     Parse(String),
@@ -161,14 +199,19 @@ pub enum SchemaError {
     /// refused.
     #[error("schema raises a warning and is refused: {0}")]
     Warning(String),
-    /// The schema declares an action other than `tools/call` and
-    /// `tools/list`, or lacks one of them.
+    /// The schema lacks `tools/call` or `tools/list`. An action beyond these
+    /// two is refused earlier, as [`SchemaError::ExceedsBase`].
     #[error("schema must declare exactly the actions tools/call and tools/list in Tatarus")]
     Actions,
     /// The schema lacks a fixed entity type or attribute, declares one as
     /// optional, or gives one another type.
     #[error("schema does not cover the fixed entities and context attributes: {0}")]
     DoesNotCoverBase(String),
+    /// The schema declares something that this library never fills in a
+    /// request, or gives a tool argument a type that a request cannot carry.
+    /// The text names where, as a JSON pointer into the schema's JSON form.
+    #[error("schema goes beyond the base schema: {0}")]
+    ExceedsBase(String),
     /// A name or policy text built into this library did not parse. This
     /// cannot happen for a correct build and is reported instead of panicking.
     #[error("internal error while preparing the schema: {0}")]
@@ -178,6 +221,7 @@ pub enum SchemaError {
 struct Inner {
     text: String,
     validator: Validator,
+    declared: Declared,
     agent_type: EntityTypeName,
     tool_type: EntityTypeName,
     tools_call: EntityUid,
@@ -196,8 +240,8 @@ pub struct PolicySchema {
 }
 
 impl PolicySchema {
-    /// Parses a schema in the Cedar schema syntax and checks that it covers
-    /// the base schema.
+    /// Parses a schema in the Cedar schema syntax and checks that it is the
+    /// base schema, except for the types of tool arguments.
     ///
     /// A richer schema keeps every declaration of [`BASE_SCHEMA`] and replaces
     /// the empty `input` and `arg_zones` records with records that declare
@@ -205,10 +249,30 @@ impl PolicySchema {
     /// (`amount_usd?: decimal`): strict validation then forces every policy
     /// that reads it to guard the read.
     ///
+    /// `tools/list` may have a context type of its own, `ListContext`, which is
+    /// `CallContext` with every attribute of `input` optional, at every level
+    /// of a record: a `tools/list` request carries no arguments. It must
+    /// otherwise be `CallContext` exactly, `arg_zones` included, and only
+    /// `tools/list` may use it.
+    ///
+    /// Nothing else may be added. The comparison is on what the declarations
+    /// mean, so comments, white space and the order of declarations may
+    /// differ, but a schema that adds an entity relation (`entity Agent in
+    /// [Group]`), tags, an annotation, an attribute, an entity type, a common
+    /// type or a namespace is refused. Requests never fill any of these, so a
+    /// `forbid` over one of them would pass strict validation and never match.
+    ///
+    /// An argument is a `String`, `Long`, `Bool` or `decimal`, a set of such
+    /// a type, or a record of them, written with these plain names and nested
+    /// no deeper than a request may be ([`JSON_MAX_DEPTH`] levels, counting
+    /// the record itself). An entity or another named type is refused: the
+    /// value would be built from an argument that the model chose.
+    ///
     /// # Errors
     /// Returns [`SchemaError`] when the text is too large, does not parse,
-    /// raises a warning, declares other actions, or does not declare every
-    /// fixed attribute as required and at its expected type.
+    /// raises a warning, declares other actions, does not declare every fixed
+    /// attribute as required and at its expected type, or goes beyond the base
+    /// schema as described above.
     pub fn parse(text: &str) -> Result<Self, SchemaError> {
         if text.len() > MAX_SCHEMA_BYTES {
             return Err(SchemaError::TooLarge {
@@ -216,20 +280,30 @@ impl PolicySchema {
                 max: MAX_SCHEMA_BYTES,
             });
         }
-        prescan_schema_text(text)?;
-
+        if nests_deeper_than(text, MAX_SCHEMA_NESTING) {
+            return Err(SchemaError::TooDeep {
+                max: MAX_SCHEMA_NESTING,
+            });
+        }
+        // One parse feeds both the validator and the comparison with the base
+        // schema, so what is compared is what is used.
         let (fragment, warnings) = SchemaFragment::from_cedarschema_str(text)
             .map_err(|e| SchemaError::Parse(sanitize(&e.to_string())))?;
         if let Some(warning) = warnings.into_iter().next() {
             return Err(SchemaError::Warning(sanitize(&warning.to_string())));
         }
-
-        let json = fragment
+        let mut document = fragment
             .clone()
             .to_json_value()
             .map_err(|e| SchemaError::Parse(sanitize(&e.to_string())))?;
-        validate_schema_surface(&json)?;
-
+        let base = base_document()?;
+        // The one declaration that the base schema lacks and a schema may
+        // have: it is checked here and taken out, so that what remains is
+        // compared with the base schema as a whole.
+        fold_list_context(&mut document)?;
+        // Before Cedar resolves anything: it follows chains of declarations
+        // recursively too, and a few thousand of them abort the process.
+        check_declared_names(&document, &base, "", 3)?;
         let schema = Schema::from_schema_fragments([fragment])
             .map_err(|e| SchemaError::Parse(sanitize(&e.to_string())))?;
 
@@ -257,11 +331,18 @@ impl PolicySchema {
         if let Some(error) = result.validation_errors().next() {
             return Err(SchemaError::DoesNotCoverBase(sanitize(&error.to_string())));
         }
+        // Read before the shape check takes the document, and used only after
+        // that check has passed, so that a schema of the wrong shape is still
+        // refused for the reason that says so.
+        let declared = Declared::of(&document);
+        check_shape(document, base)?;
+        let declared = declared.ok_or(SchemaError::Internal("declared names"))?;
 
         Ok(Self {
             inner: Arc::new(Inner {
                 text: text.to_owned(),
                 validator,
+                declared,
                 agent_type: EntityTypeName::from_str(AGENT_TYPE)
                     .map_err(|_| SchemaError::Internal("agent type name"))?,
                 tool_type: EntityTypeName::from_str(TOOL_TYPE)
@@ -293,6 +374,14 @@ impl PolicySchema {
         &self.inner.validator
     }
 
+    /// Whether the schema declares the attribute that a path from a variable
+    /// names: `["context", "input", "amount_usd"]`, or `["principal",
+    /// "namespace"]`. A `has` test of a name that is not declared is false for
+    /// every request this library builds.
+    pub(crate) fn declares(&self, path: &[String]) -> bool {
+        self.inner.declared.declares(path)
+    }
+
     pub(crate) fn agent_type(&self) -> &EntityTypeName {
         &self.inner.agent_type
     }
@@ -310,6 +399,82 @@ impl PolicySchema {
     }
 }
 
+/// Every name that a policy may test with `has`, as a tree that follows the
+/// schema: the variables `principal`, `action`, `resource` and `context`, then
+/// the attributes of what each one holds, then theirs in turn. A value that is
+/// not a record has no names under it.
+///
+/// It is built from the schema's JSON form, which [`check_shape`] has shown to
+/// be the base schema except for the argument records, so what it follows is
+/// the base schema's own structure and the argument records.
+#[derive(Debug, Default)]
+struct Declared(BTreeMap<String, Declared>);
+
+impl Declared {
+    fn of(document: &Value) -> Option<Self> {
+        let namespace = document.get(CEDAR_NAMESPACE)?;
+        let common = namespace.get("commonTypes")?.as_object()?;
+        let entities = namespace.get("entityTypes")?;
+        let entity = |name: &str| Self::of_type(entities.get(name)?.get("shape")?, common, 0);
+        Some(Self(BTreeMap::from([
+            ("principal".to_owned(), entity("Agent")?),
+            ("action".to_owned(), Self::default()),
+            ("resource".to_owned(), entity("Tool")?),
+            (
+                "context".to_owned(),
+                Self::of_type(common.get(CONTEXT_TYPE)?, common, 0)?,
+            ),
+        ])))
+    }
+
+    /// The names under one type in Cedar's JSON form. A record has a child for
+    /// each attribute. A name that the schema defines as a type, such as `Tree`,
+    /// is followed to its definition. Everything else ends the path: a scalar,
+    /// a set, an extension type, and a kind of type that a later Cedar adds, so
+    /// that a name under one of those is not declared.
+    ///
+    /// `None` when the types nest deeper than a schema that passed
+    /// [`check_shape`] can.
+    fn of_type(declared: &Value, common: &Map<String, Value>, depth: usize) -> Option<Self> {
+        if depth > MAX_SCHEMA_NESTING {
+            return None;
+        }
+        let below = depth.saturating_add(1);
+        let members = declared.as_object()?;
+        match members.get("type")?.as_str()? {
+            "Record" => {
+                let mut names = BTreeMap::new();
+                for (name, attribute) in members.get("attributes")?.as_object()? {
+                    names.insert(name.clone(), Self::of_type(attribute, common, below)?);
+                }
+                Some(Self(names))
+            }
+            "EntityOrCommon" => {
+                match members
+                    .get("name")?
+                    .as_str()
+                    .and_then(|name| common.get(name))
+                {
+                    Some(definition) => Self::of_type(definition, common, below),
+                    None => Some(Self::default()),
+                }
+            }
+            _ => Some(Self::default()),
+        }
+    }
+
+    fn declares(&self, path: &[String]) -> bool {
+        let mut node = self;
+        for name in path {
+            let Some(next) = node.0.get(name) else {
+                return false;
+            };
+            node = next;
+        }
+        true
+    }
+}
+
 impl fmt::Debug for PolicySchema {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PolicySchema")
@@ -318,416 +483,304 @@ impl fmt::Debug for PolicySchema {
     }
 }
 
-/// Maximum delimiter nesting depth (`{}`, `()`, `[]`, `<>`) permitted in a
-/// Cedar schema before invoking the Cedar parser, preventing stack exhaustion
-/// on deeply nested `Set<Set<...>>` or record types (`CC-SWARM-018`).
-pub const MAX_SCHEMA_NESTING: usize = 32;
+/// Checks that a schema, in the JSON form that Cedar gives it, is the base
+/// schema except for the two argument records, and that those records declare
+/// only types that a request can carry.
+///
+/// The probe has already shown that the fixed attributes exist with their
+/// types. What it cannot show is that nothing else exists: a relation, a tag
+/// or an attribute that requests never fill makes a `forbid` over it inert.
+/// Equality of the whole document, without the two records, closes that for
+/// every kind of declaration at once, including kinds that a later Cedar adds.
+fn check_shape(mut document: Value, mut base: Value) -> Result<(), SchemaError> {
+    if take_argument_records(&mut base).is_none() {
+        return Err(SchemaError::Internal("argument records of the base schema"));
+    }
+    let Some(records) = take_argument_records(&mut document) else {
+        return Err(SchemaError::ExceedsBase(sanitize(&format!(
+            "/{CEDAR_NAMESPACE}/commonTypes/{CONTEXT_TYPE} does not hold the records {} and {}",
+            ARGUMENT_RECORDS[0], ARGUMENT_RECORDS[1]
+        ))));
+    };
+    if document != base {
+        return Err(SchemaError::ExceedsBase(sanitize(&format!(
+            "{} differs from the base schema",
+            first_difference(&base, &document)
+        ))));
+    }
+    // The probe has shown that both are records, so each is checked from its
+    // first level.
+    for (name, record) in ARGUMENT_RECORDS.into_iter().zip(&records) {
+        check_argument_type(record, 1)
+            .map_err(|why| SchemaError::ExceedsBase(sanitize(&format!("{name}: {why}"))))?;
+    }
+    Ok(())
+}
 
-const BASE_AGENT_ATTRS: [&str; 5] = [
-    "autonomy_level",
-    "entry",
-    "namespace",
-    "trust_domain",
-    "trust_tier",
-];
-
-const BASE_TOOL_ATTRS: [&str; 8] = [
-    "agentic",
-    "backend",
-    "classes",
-    "effect",
-    "high_impact",
-    "name",
-    "namespace",
-    "server_trust_tier",
-];
-
-const BASE_TREE_ATTRS: [&str; 2] = ["sensitive_data", "untrusted_content"];
-
-const BASE_CONTEXT_ATTRS: [&str; 13] = [
-    "approved_rules",
-    "arg_zones",
-    "boundary",
-    "high_assurance",
-    "hops_left",
-    "input",
-    "key_custody",
-    "mode",
-    "record_in_task_scope",
-    "scope",
-    "sub",
-    "sub_is_user",
-    "tree",
-];
-
-/// Pre-scans raw Cedar schema text before calling the Cedar parser (`CC-SWARM-018`):
-/// - rejects characters outside printable ASCII (`0x20..=0x7E`), `\t`, `\n`, `\r`;
-/// - enforces `MAX_SCHEMA_NESTING` across `{}` / `()` / `[]` / `<>` outside
-///   quoted string literals and `//` line comments so deeply nested `Set<Set<...>>`
-///   cannot trigger a stack-overflow abort inside `cedar-policy`.
-fn prescan_schema_text(text: &str) -> Result<(), SchemaError> {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut in_line_comment = false;
-
-    while let Some(&b) = bytes.get(i) {
-        if !matches!(b, 0x20..=0x7E | b'\t' | b'\n' | b'\r') {
-            return Err(SchemaError::Parse(
-                "schema text must contain printable ASCII, tab, or newline characters only"
-                    .to_owned(),
-            ));
+/// Checks a `ListContext` declaration, if the schema has one, and rewrites the
+/// document as if `tools/list` used `CallContext`, which the base schema
+/// declares for both actions.
+///
+/// `ListContext` must be the record that `CallContext` is, member for member,
+/// except that every attribute of `input`, and of every record inside it, is
+/// optional; `arg_zones` must be the same. A type that differed in anything
+/// else could declare what requests never carry, which is what the comparison
+/// with the base schema refuses. `tools/list`, and only it, must use it, as
+/// `{"type": "ListContext"}`.
+fn fold_list_context(document: &mut Value) -> Result<(), SchemaError> {
+    let exceeds = |why: &str| {
+        SchemaError::ExceedsBase(sanitize(&format!(
+            "/{CEDAR_NAMESPACE}/commonTypes/{LIST_CONTEXT_TYPE} {why}"
+        )))
+    };
+    let Some(namespace) = document
+        .get_mut(CEDAR_NAMESPACE)
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let Some(common) = namespace
+        .get_mut("commonTypes")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let Some(list) = common.remove(LIST_CONTEXT_TYPE) else {
+        return Ok(());
+    };
+    let Some(call) = common.get(CONTEXT_TYPE) else {
+        return Err(exceeds("is declared without CallContext"));
+    };
+    let [input, _] = ARGUMENT_RECORDS;
+    let (mut call_rest, mut list_rest) = (call.clone(), list);
+    let (Some(call_input), Some(list_input)) = (
+        take_attribute(&mut call_rest, input),
+        take_attribute(&mut list_rest, input),
+    ) else {
+        return Err(exceeds("or CallContext has no `input` record"));
+    };
+    if list_rest != call_rest {
+        return Err(exceeds("differs from CallContext in more than `input`"));
+    }
+    if list_input != optional_everywhere(&call_input) {
+        return Err(exceeds(
+            "`input` is not that of CallContext with every attribute optional",
+        ));
+    }
+    let actions = namespace
+        .get_mut("actions")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| exceeds("is declared and no action uses it"))?;
+    let list_context = serde_json::json!({ "type": LIST_CONTEXT_TYPE });
+    for (name, action) in actions.iter_mut() {
+        let Some(context) = action
+            .get_mut("appliesTo")
+            .and_then(|applies| applies.get_mut("context"))
+        else {
+            continue;
+        };
+        let uses_list_context = *context == list_context;
+        if uses_list_context != (name == ACTION_TOOLS_LIST) {
+            return Err(exceeds("is not the context of `tools/list` alone"));
         }
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
+        if uses_list_context {
+            *context = serde_json::json!({ "type": CONTEXT_TYPE });
+        }
+    }
+    Ok(())
+}
+
+/// Removes one attribute from a record type in Cedar's JSON form.
+fn take_attribute(record: &mut Value, name: &str) -> Option<Value> {
+    record.get_mut("attributes")?.as_object_mut()?.remove(name)
+}
+
+/// A record type in Cedar's JSON form with every attribute optional, at every
+/// level of a record, as `tatarus-pap` writes the `input` of `ListContext`.
+/// Any other type is returned as it is, a set included: its elements are
+/// values, not attributes that a request may leave out.
+fn optional_everywhere(declared: &Value) -> Value {
+    let mut out = declared.clone();
+    if out.get("type").and_then(Value::as_str) == Some("Record")
+        && let Some(attributes) = out.get_mut("attributes").and_then(Value::as_object_mut)
+    {
+        for attribute in attributes.values_mut() {
+            let mut optional = optional_everywhere(attribute);
+            if let Some(members) = optional.as_object_mut() {
+                members.insert("required".to_owned(), Value::Bool(false));
             }
-            i = i.saturating_add(1);
-            continue;
+            *attribute = optional;
         }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i = i.saturating_add(1);
-            continue;
+    }
+    out
+}
+
+/// A member name as a segment of a JSON pointer.
+fn pointer_segment(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
+/// Refuses a namespace, a kind of declaration or a declared name that the base
+/// schema does not have, looking `levels` deep: namespaces, then `entityTypes`,
+/// `commonTypes` and `actions`, then the names under each.
+///
+/// This is the part of the comparison with the base schema that does not need
+/// a built schema, so it can run before Cedar builds one.
+fn check_declared_names(
+    supplied: &Value,
+    base: &Value,
+    pointer: &str,
+    levels: usize,
+) -> Result<(), SchemaError> {
+    let (Some(supplied), Some(base)) = (supplied.as_object(), base.as_object()) else {
+        return Ok(());
+    };
+    for (name, declared) in supplied {
+        let here = format!("{pointer}/{}", pointer_segment(name));
+        let Some(expected) = base.get(name) else {
+            return Err(SchemaError::ExceedsBase(sanitize(&format!(
+                "{here} is not declared by the base schema"
+            ))));
+        };
+        if levels > 1 {
+            check_declared_names(declared, expected, &here, levels.saturating_sub(1))?;
         }
-        if b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
-            in_line_comment = true;
-            i = i.saturating_add(2);
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'(' | b'[' | b'<' => {
-                depth = depth.saturating_add(1);
-                if depth > MAX_SCHEMA_NESTING {
-                    return Err(SchemaError::Parse(format!(
-                        "schema nesting depth exceeds maximum of {MAX_SCHEMA_NESTING}"
-                    )));
+    }
+    Ok(())
+}
+
+/// Whether schema text nests `{` and `<` deeper than `max` levels. A string
+/// and a `//` comment are skipped, as Cedar's lexer skips them, so a bracket
+/// in either does not count. The count can only be too high for text that
+/// Cedar would reject, never too low for text that Cedar reads.
+fn nests_deeper_than(text: &str, max: usize) -> bool {
+    let mut depth = 0_usize;
+    let mut bytes = text.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => loop {
+                // A string ends at the next quote that no backslash escapes.
+                match bytes.next() {
+                    Some(b'\\') => {
+                        bytes.next();
+                    }
+                    Some(b'"') | None => break,
+                    Some(_) => {}
+                }
+            },
+            b'/' if bytes.peek() == Some(&b'/') => {
+                // A comment ends at `\n` or at `\r`, as in Cedar's lexer.
+                for inside in bytes.by_ref() {
+                    if inside == b'\n' || inside == b'\r' {
+                        break;
+                    }
                 }
             }
-            b'}' | b')' | b']' | b'>' => {
-                depth = depth.saturating_sub(1);
+            b'{' | b'<' => {
+                depth = depth.saturating_add(1);
+                if depth > max {
+                    return true;
+                }
             }
+            b'}' | b'>' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        i = i.saturating_add(1);
     }
-    Ok(())
+    false
 }
 
-/// Validates that the parsed Cedar schema JSON strictly conforms to
-/// [`BASE_SCHEMA`]'s entity/action/context surface (`CC-SWARM-040`):
-/// - only the `Tatarus` namespace is declared;
-/// - `entityTypes` is strictly `{"Agent", "Tool"}` with no `memberOfTypes`,
-///   `enum`, or `tags`, and only the fixed `BASE_SCHEMA` attributes;
-/// - `actions` is strictly `{"tools/call", "tools/list"}` applying only to
-///   `principalTypes: ["Agent"]`, `resourceTypes: ["Tool"]`, with no `memberOf`
-///   and only the fixed `BASE_SCHEMA` context attributes;
-/// - every type inside `input`, `arg_zones`, and `commonTypes` uses only
-///   `String`, `Long`, `Boolean`, `Extension("decimal")`, `Set`, `Record`
-///   (with `additionalAttributes != true`), or `commonTypes` aliases (never
-///   entity references or other extension types).
-fn validate_schema_surface(json: &JsonValue) -> Result<(), SchemaError> {
-    let Some(root_map) = json.as_object() else {
-        return Err(SchemaError::DoesNotCoverBase(
-            "schema root is not a JSON object".to_owned(),
-        ));
-    };
-    if root_map.len() != 1 || !root_map.contains_key(CEDAR_NAMESPACE) {
-        return Err(SchemaError::DoesNotCoverBase(
-            "schema must declare only the Tatarus namespace".to_owned(),
-        ));
-    }
-    let Some(ns) = root_map.get(CEDAR_NAMESPACE).and_then(JsonValue::as_object) else {
-        return Err(SchemaError::DoesNotCoverBase(
-            "Tatarus namespace declaration is malformed".to_owned(),
-        ));
-    };
-
-    let empty_map = serde_json::Map::new();
-    let common_types = ns
-        .get("commonTypes")
-        .and_then(JsonValue::as_object)
-        .unwrap_or(&empty_map);
-    let Some(entity_types) = ns.get("entityTypes").and_then(JsonValue::as_object) else {
-        return Err(SchemaError::DoesNotCoverBase(
-            "schema must declare Agent and Tool entityTypes".to_owned(),
-        ));
-    };
-    let entity_keys: BTreeSet<&str> = entity_types.keys().map(String::as_str).collect();
-    let expected_entities: BTreeSet<&str> = ["Agent", "Tool"].into_iter().collect();
-    if entity_keys != expected_entities {
-        return Err(SchemaError::DoesNotCoverBase(
-            "schema must declare only the Agent and Tool entity types".to_owned(),
-        ));
-    }
-
-    for (entity_name, expected_attrs) in [
-        ("Agent", &BASE_AGENT_ATTRS[..]),
-        ("Tool", &BASE_TOOL_ATTRS[..]),
-    ] {
-        let Some(entity_def) = entity_types.get(entity_name).and_then(JsonValue::as_object) else {
-            return Err(SchemaError::DoesNotCoverBase(format!(
-                "entity {entity_name} declaration is malformed"
-            )));
-        };
-        if entity_def
-            .get("memberOfTypes")
-            .and_then(JsonValue::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-        {
-            return Err(SchemaError::DoesNotCoverBase(format!(
-                "entity {entity_name} must not declare memberOfTypes"
-            )));
-        }
-        if entity_def.contains_key("tags") {
-            return Err(SchemaError::DoesNotCoverBase(format!(
-                "entity {entity_name} must not declare tags"
-            )));
-        }
-        if entity_def.contains_key("enum") {
-            return Err(SchemaError::DoesNotCoverBase(format!(
-                "entity {entity_name} must not be an enum entity"
-            )));
-        }
-        let shape = entity_def.get("shape").ok_or_else(|| {
-            SchemaError::DoesNotCoverBase(format!("entity {entity_name} is missing a shape"))
-        })?;
-        validate_exact_record_keys(shape, common_types, expected_attrs, entity_name)?;
-    }
-
-    let Some(actions) = ns.get("actions").and_then(JsonValue::as_object) else {
-        return Err(SchemaError::Actions);
-    };
-    let action_keys: BTreeSet<&str> = actions.keys().map(String::as_str).collect();
-    let expected_actions: BTreeSet<&str> =
-        [ACTION_TOOLS_CALL, ACTION_TOOLS_LIST].into_iter().collect();
-    if action_keys != expected_actions {
-        return Err(SchemaError::Actions);
-    }
-
-    for action_name in [ACTION_TOOLS_CALL, ACTION_TOOLS_LIST] {
-        let Some(act_def) = actions.get(action_name).and_then(JsonValue::as_object) else {
-            return Err(SchemaError::Actions);
-        };
-        if act_def
-            .get("memberOf")
-            .and_then(JsonValue::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-        {
-            return Err(SchemaError::DoesNotCoverBase(format!(
-                "action {action_name} must not declare memberOf groups"
-            )));
-        }
-        let Some(applies) = act_def.get("appliesTo").and_then(JsonValue::as_object) else {
-            return Err(SchemaError::DoesNotCoverBase(format!(
-                "action {action_name} is missing appliesTo"
-            )));
-        };
-        let principals: Option<Vec<&str>> = applies
-            .get("principalTypes")
-            .and_then(JsonValue::as_array)
-            .map(|a| a.iter().filter_map(JsonValue::as_str).collect());
-        let resources: Option<Vec<&str>> = applies
-            .get("resourceTypes")
-            .and_then(JsonValue::as_array)
-            .map(|a| a.iter().filter_map(JsonValue::as_str).collect());
-        if principals.as_deref() != Some(&["Agent"]) || resources.as_deref() != Some(&["Tool"]) {
-            return Err(SchemaError::DoesNotCoverBase(format!(
-                "action {action_name} must apply exclusively to Agent -> Tool"
-            )));
-        }
-        let context = applies.get("context").ok_or_else(|| {
-            SchemaError::DoesNotCoverBase(format!("action {action_name} is missing context"))
-        })?;
-        let ctx_attrs =
-            validate_exact_record_keys(context, common_types, &BASE_CONTEXT_ATTRS, "context")?;
-        if let Some(tree_ty) = ctx_attrs.get("tree") {
-            validate_exact_record_keys(tree_ty, common_types, &BASE_TREE_ATTRS, "context.tree")?;
-        }
-        if let Some(input_ty) = ctx_attrs.get("input") {
-            validate_safe_value_type(input_ty, common_types, 0)?;
-        }
-        if let Some(arg_zones_ty) = ctx_attrs.get("arg_zones") {
-            validate_safe_value_type(arg_zones_ty, common_types, 0)?;
-        }
-    }
-
-    for (name, ty) in common_types {
-        validate_safe_value_type(ty, common_types, 0).map_err(|_| {
-            SchemaError::DoesNotCoverBase(format!(
-                "commonType `{}` uses a disallowed entity or extension type",
-                sanitize(name)
-            ))
-        })?;
-    }
-
-    Ok(())
+/// The base schema in the JSON form that Cedar gives it.
+fn base_document() -> Result<Value, SchemaError> {
+    let (fragment, _warnings) = SchemaFragment::from_cedarschema_str(BASE_SCHEMA)
+        .map_err(|_| SchemaError::Internal("base schema"))?;
+    fragment
+        .to_json_value()
+        .map_err(|_| SchemaError::Internal("base schema document"))
 }
 
-fn resolve_type_ref<'a>(
-    mut ty: &'a JsonValue,
-    common_types: &'a serde_json::Map<String, JsonValue>,
-) -> Result<&'a serde_json::Map<String, JsonValue>, SchemaError> {
-    for _ in 0..=MAX_SCHEMA_NESTING {
-        let Some(obj) = ty.as_object() else {
-            return Err(SchemaError::DoesNotCoverBase(
-                "type definition is not a JSON object".to_owned(),
-            ));
-        };
-        if let Some(kind) = obj.get("type").and_then(JsonValue::as_str) {
-            if kind == "EntityOrCommon"
-                && let Some(name) = obj.get("name").and_then(JsonValue::as_str)
-                && let Some(target) = common_types.get(name)
-            {
-                ty = target;
-                continue;
-            }
-            if let Some(target) = common_types.get(kind) {
-                ty = target;
-                continue;
-            }
-        }
-        return Ok(obj);
-    }
-    Err(SchemaError::Parse(
-        "commonType reference cycle or excessive depth".to_owned(),
-    ))
+/// Removes the two argument records from the context type of a schema and
+/// returns them, in the order of [`ARGUMENT_RECORDS`]. `None` when the schema
+/// does not have the context type where the base schema has it.
+fn take_argument_records(document: &mut Value) -> Option<[Value; 2]> {
+    let attributes = document
+        .get_mut(CEDAR_NAMESPACE)?
+        .get_mut("commonTypes")?
+        .get_mut(CONTEXT_TYPE)?
+        .get_mut("attributes")?
+        .as_object_mut()?;
+    let [first, second] = ARGUMENT_RECORDS;
+    Some([attributes.remove(first)?, attributes.remove(second)?])
 }
 
-fn validate_exact_record_keys<'a>(
-    ty: &'a JsonValue,
-    common_types: &'a serde_json::Map<String, JsonValue>,
-    expected_sorted: &[&str],
-    label: &str,
-) -> Result<&'a serde_json::Map<String, JsonValue>, SchemaError> {
-    let obj = resolve_type_ref(ty, common_types)?;
-    if obj.get("type").and_then(JsonValue::as_str) != Some("Record") {
-        return Err(SchemaError::DoesNotCoverBase(format!(
-            "{label} must be a Record"
-        )));
+/// The first place where two documents differ, as a JSON pointer. The path
+/// follows members that both documents have, so its length is bounded by the
+/// depth of the base schema and not by the schema that was supplied.
+fn first_difference(base: &Value, supplied: &Value) -> String {
+    let mut pointer = String::new();
+    let (mut base, mut supplied) = (base, supplied);
+    while let (Value::Object(in_base), Value::Object(in_supplied)) = (base, supplied) {
+        let differing = in_supplied
+            .iter()
+            .find(|(key, value)| in_base.get(*key) != Some(*value))
+            .map(|(key, _)| key)
+            .or_else(|| in_base.keys().find(|key| !in_supplied.contains_key(*key)));
+        let Some(key) = differing else { break };
+        pointer.push('/');
+        pointer.push_str(&pointer_segment(key));
+        match (in_base.get(key), in_supplied.get(key)) {
+            (Some(next_base), Some(next_supplied)) => {
+                base = next_base;
+                supplied = next_supplied;
+            }
+            _ => break,
+        }
     }
-    if obj.get("additionalAttributes").and_then(JsonValue::as_bool) == Some(true) {
-        return Err(SchemaError::DoesNotCoverBase(format!(
-            "{label} must not permit additionalAttributes"
-        )));
-    }
-    let Some(attrs) = obj.get("attributes").and_then(JsonValue::as_object) else {
-        return Err(SchemaError::DoesNotCoverBase(format!(
-            "{label} is missing attributes"
-        )));
-    };
-    let actual: BTreeSet<&str> = attrs.keys().map(String::as_str).collect();
-    let expected: BTreeSet<&str> = expected_sorted.iter().copied().collect();
-    if actual != expected {
-        return Err(SchemaError::DoesNotCoverBase(format!(
-            "{label} attributes do not match BASE_SCHEMA"
-        )));
-    }
-    Ok(attrs)
+    pointer
 }
 
-fn validate_safe_value_type(
-    ty: &JsonValue,
-    common_types: &serde_json::Map<String, JsonValue>,
-    depth: usize,
-) -> Result<(), SchemaError> {
-    if depth > MAX_SCHEMA_NESTING {
-        return Err(SchemaError::Parse(format!(
-            "schema type nesting depth exceeds maximum of {MAX_SCHEMA_NESTING}"
-        )));
+/// Checks the type of an argument, or of a part of one, in Cedar's JSON form.
+///
+/// Every member of the form is checked against a short list, so a member that
+/// a later Cedar adds (an annotation, an open record) refuses the schema
+/// instead of passing unread. `depth` counts the record itself as 1, as
+/// `check_bounds` in the request code counts the JSON object.
+fn check_argument_type(declared: &Value, depth: usize) -> Result<(), String> {
+    if depth > JSON_MAX_DEPTH {
+        return Err(format!(
+            "a type is nested deeper than the {JSON_MAX_DEPTH} levels a request may have"
+        ));
     }
-    let Some(obj) = ty.as_object() else {
-        return Err(SchemaError::DoesNotCoverBase(
-            "schema type entry is malformed".to_owned(),
-        ));
+    let Some(members) = declared.as_object() else {
+        return Err("a type is not an object".to_owned());
     };
-    let Some(kind) = obj.get("type").and_then(JsonValue::as_str) else {
-        return Err(SchemaError::DoesNotCoverBase(
-            "schema type entry is missing `type`".to_owned(),
-        ));
+    // `required` is the one member that the JSON form adds to the type of an
+    // attribute.
+    if members
+        .get("required")
+        .is_some_and(|flag| !flag.is_boolean())
+    {
+        return Err("`required` is not a boolean".to_owned());
+    }
+    let (allowed, kind): (&[&str], _) = match members.get("type").and_then(Value::as_str) {
+        Some("EntityOrCommon") => (&["type", "name", "required"], "name"),
+        Some("Set") => (&["type", "element", "required"], "element"),
+        Some("Record") => (&["type", "attributes", "required"], "attributes"),
+        _ => return Err("a type is not a scalar, a set or a record".to_owned()),
     };
-    match kind {
-        "String" | "Long" | "Boolean" | "decimal" => Ok(()),
-        "Extension" => {
-            if obj.get("name").and_then(JsonValue::as_str) == Some("decimal") {
-                Ok(())
-            } else {
-                Err(SchemaError::DoesNotCoverBase(
-                    "only the `decimal` extension type is permitted in policy schemas".to_owned(),
-                ))
-            }
-        }
-        "Set" => {
-            let elem = obj.get("element").ok_or_else(|| {
-                SchemaError::DoesNotCoverBase("Set type is missing `element`".to_owned())
-            })?;
-            validate_safe_value_type(elem, common_types, depth.saturating_add(1))
-        }
-        "Record" => {
-            if obj.get("additionalAttributes").and_then(JsonValue::as_bool) == Some(true) {
-                return Err(SchemaError::DoesNotCoverBase(
-                    "Record types must not enable additionalAttributes".to_owned(),
-                ));
-            }
-            if let Some(attrs) = obj.get("attributes").and_then(JsonValue::as_object) {
-                for attr_ty in attrs.values() {
-                    validate_safe_value_type(attr_ty, common_types, depth.saturating_add(1))?;
-                }
-            }
-            Ok(())
-        }
-        "EntityOrCommon" => {
-            let Some(name) = obj.get("name").and_then(JsonValue::as_str) else {
-                return Err(SchemaError::DoesNotCoverBase(
-                    "EntityOrCommon reference is missing `name`".to_owned(),
-                ));
-            };
-            if matches!(
-                name,
-                "String"
-                    | "Long"
-                    | "Bool"
-                    | "Boolean"
-                    | "decimal"
-                    | "__cedar::String"
-                    | "__cedar::Long"
-                    | "__cedar::Bool"
-                    | "__cedar::decimal"
-            ) {
-                Ok(())
-            } else if let Some(target) = common_types.get(name) {
-                validate_safe_value_type(target, common_types, depth.saturating_add(1))
-            } else {
-                Err(SchemaError::DoesNotCoverBase(format!(
-                    "entity or extension reference `{}` is not permitted in value positions",
-                    sanitize(name)
-                )))
-            }
-        }
-        other => {
-            if matches!(
-                other,
-                "Bool" | "__cedar::String" | "__cedar::Long" | "__cedar::Bool" | "__cedar::decimal"
-            ) {
-                Ok(())
-            } else if let Some(target) = common_types.get(other) {
-                validate_safe_value_type(target, common_types, depth.saturating_add(1))
-            } else {
-                Err(SchemaError::DoesNotCoverBase(format!(
-                    "disallowed schema type `{}`",
-                    sanitize(other)
-                )))
-            }
-        }
+    if let Some(extra) = members.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("`{extra}` is not part of an argument type"));
+    }
+    match (kind, members.get(kind)) {
+        ("name", Some(Value::String(name))) if ARGUMENT_SCALARS.contains(&name.as_str()) => Ok(()),
+        ("name", Some(Value::String(name))) => Err(format!(
+            "`{name}` is not one of {}: an argument is never an entity or another named type",
+            ARGUMENT_SCALARS.join(", ")
+        )),
+        ("element", Some(element)) => check_argument_type(element, depth.saturating_add(1)),
+        ("attributes", Some(Value::Object(attributes))) => attributes
+            .values()
+            .try_for_each(|attribute| check_argument_type(attribute, depth.saturating_add(1))),
+        _ => Err("a type is incomplete".to_owned()),
     }
 }
 
@@ -743,6 +796,8 @@ pub fn base_schema() -> Result<PolicySchema, SchemaError> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -900,8 +955,8 @@ mod tests {
             r#"action "tools/call", "tools/list", "resources/read""#,
         );
         assert_eq!(
-            PolicySchema::parse(&extra).unwrap_err(),
-            SchemaError::Actions
+            goes_beyond_at(&extra),
+            Ok("/Tatarus/actions/resources~1read is not declared by the base schema".to_owned())
         );
         let missing = BASE_SCHEMA.replace(
             r#"action "tools/call", "tools/list""#,
@@ -927,74 +982,542 @@ mod tests {
         );
     }
 
+    /// `BASE_SCHEMA` with the one place that holds `old` changed to `new`.
+    fn base_with(old: &str, new: &str) -> String {
+        assert_eq!(BASE_SCHEMA.matches(old).count(), 1, "{old:?}");
+        BASE_SCHEMA.replacen(old, new, 1)
+    }
+
+    /// Where `parse` says that a schema goes beyond the base schema. A schema
+    /// that is refused for another reason, or accepted, gives `Err` with what
+    /// happened, so that a test cannot pass because of the wrong refusal.
+    fn goes_beyond_at(text: &str) -> Result<String, String> {
+        match PolicySchema::parse(text) {
+            Err(SchemaError::ExceedsBase(place)) => Ok(place),
+            other => Err(format!("{:?}", other.map(|_| ()))),
+        }
+    }
+
+    #[test]
+    fn a_schema_that_declares_what_requests_never_carry_is_refused() {
+        // Requests build `Agent` and `Tool` with no parents and no tags and
+        // fill nothing but the fixed attributes. A schema that declares more
+        // lets a forbid over it pass strict validation and never match, which
+        // fails open on a rule that looks like it stops something. Each case
+        // says where the first difference from the base schema is.
+        let agent_end = "    autonomy_level: Long,\n  };";
+        let tool_end = "    agentic: Bool,\n  };";
+        let context_end = "    approved_rules: Set<String>,\n  };";
+        for (what, text, place) in [
+            (
+                "a parent of Agent that is a declared type",
+                base_with("  entity Agent = {", "  entity Agent in [Tool] = {"),
+                "/Tatarus/entityTypes/Agent/memberOfTypes",
+            ),
+            (
+                "a parent of Agent that is a new type",
+                base_with(
+                    "  entity Agent = {",
+                    "  entity Quarantine;\n  entity Agent in [Quarantine] = {",
+                ),
+                "/Tatarus/entityTypes/Quarantine",
+            ),
+            (
+                "tags on Agent",
+                base_with(agent_end, "    autonomy_level: Long,\n  } tags String;"),
+                "/Tatarus/entityTypes/Agent/tags",
+            ),
+            (
+                "tags on Tool",
+                base_with(tool_end, "    agentic: Bool,\n  } tags String;"),
+                "/Tatarus/entityTypes/Tool/tags",
+            ),
+            (
+                "an entity type that nothing uses",
+                base_with("  type Tree = {", "  entity Group;\n  type Tree = {"),
+                "/Tatarus/entityTypes/Group",
+            ),
+            (
+                "an enumerated entity type",
+                base_with(
+                    "  type Tree = {",
+                    "  entity Level enum [\"low\", \"high\"];\n  type Tree = {",
+                ),
+                "/Tatarus/entityTypes/Level",
+            ),
+            (
+                "an extra attribute of Agent",
+                base_with(
+                    agent_end,
+                    "    autonomy_level: Long,\n    quarantined?: Bool,\n  };",
+                ),
+                "/Tatarus/entityTypes/Agent/shape/attributes/quarantined",
+            ),
+            (
+                "an extra attribute of Tool",
+                base_with(tool_end, "    agentic: Bool,\n    owner?: String,\n  };"),
+                "/Tatarus/entityTypes/Tool/shape/attributes/owner",
+            ),
+            (
+                "an extra attribute of the tree",
+                base_with(
+                    "    sensitive_data: Bool,\n  };",
+                    "    sensitive_data: Bool,\n    secret?: Bool,\n  };",
+                ),
+                "/Tatarus/commonTypes/Tree/attributes/secret",
+            ),
+            (
+                "an extra attribute of the context",
+                base_with(
+                    context_end,
+                    "    approved_rules: Set<String>,\n    extra?: String,\n  };",
+                ),
+                "/Tatarus/commonTypes/CallContext/attributes/extra",
+            ),
+            (
+                "a common type",
+                base_with(
+                    "  type Tree = {",
+                    "  type Money = decimal;\n  type Tree = {",
+                ),
+                "/Tatarus/commonTypes/Money",
+            ),
+            (
+                "another namespace",
+                format!("{BASE_SCHEMA}\nnamespace Other {{ entity Thing; }}\n"),
+                "/Other",
+            ),
+            (
+                "an entity type outside any namespace",
+                format!("entity Outside;\n{BASE_SCHEMA}"),
+                "/",
+            ),
+            (
+                "an annotation",
+                base_with("  entity Tool = {", "  @doc(\"tools\")\n  entity Tool = {"),
+                "/Tatarus/entityTypes/Tool/annotations",
+            ),
+            (
+                "an action that applies to another principal",
+                base_with("principal: [Agent],", "principal: [Agent, Tool],"),
+                "/Tatarus/actions/tools~1call/appliesTo/principalTypes",
+            ),
+        ] {
+            let found = goes_beyond_at(&text).unwrap_or_else(|got| panic!("{what}: {got}"));
+            assert!(found.starts_with(place), "{what}: {found}");
+        }
+    }
+
+    /// `BASE_SCHEMA` with typed arguments and `tools/list` bound to a
+    /// `ListContext` built from `list_context`, which receives the text of
+    /// `CallContext`'s attributes and may change it.
+    fn split_schema(call_input: &str, list_input: &str, edit: impl Fn(String) -> String) -> String {
+        let call_context = BASE_SCHEMA
+            .split("  type CallContext = {")
+            .nth(1)
+            .and_then(|rest| rest.split("  };").next())
+            .unwrap()
+            .to_owned();
+        let list_context = edit(
+            call_context
+                .replace("input: {},", &format!("input: {list_input},"))
+                .replace("arg_zones: {},", "arg_zones: { amount_usd?: Long },"),
+        );
+        base_with(
+            "  action \"tools/call\", \"tools/list\" appliesTo {\n    principal: [Agent],\n    resource: [Tool],\n    context: CallContext,\n  };",
+            &format!(
+                "  type ListContext = {{{list_context}  }};\n\n  action \"tools/call\" appliesTo {{\n    principal: [Agent],\n    resource: [Tool],\n    context: CallContext,\n  }};\n\n  action \"tools/list\" appliesTo {{\n    principal: [Agent],\n    resource: [Tool],\n    context: ListContext,\n  }};"
+            ),
+        )
+        .replace("input: {},", &format!("input: {call_input},"))
+        .replace("arg_zones: {},", "arg_zones: { amount_usd?: Long },")
+    }
+
+    const CALL_INPUT: &str =
+        "{ amount_usd: decimal, opts: { a: Long, b?: String }, tags: Set<String> }";
+    const LIST_INPUT: &str =
+        "{ amount_usd?: decimal, opts?: { a?: Long, b?: String }, tags?: Set<String> }";
+
+    #[test]
+    fn tools_list_may_have_the_call_context_with_every_argument_optional() {
+        // AG-AUD-026: `tatarus-pap` binds `tools/list`, which carries no
+        // arguments, to this type. It declares nothing that requests never
+        // carry, so it loads.
+        let text = split_schema(CALL_INPUT, LIST_INPUT, |c| c);
+        assert!(PolicySchema::parse(&text).is_ok(), "{text}");
+    }
+
+    #[test]
+    fn a_list_context_that_is_more_than_the_call_context_made_optional_is_refused() {
+        let place = "/Tatarus/commonTypes/ListContext";
+        for (what, text) in [
+            (
+                "an argument that stays required",
+                split_schema(
+                    CALL_INPUT,
+                    "{ amount_usd: decimal, opts?: { a?: Long, b?: String }, tags?: Set<String> }",
+                    |c| c,
+                ),
+            ),
+            (
+                "a nested argument that stays required",
+                split_schema(
+                    CALL_INPUT,
+                    "{ amount_usd?: decimal, opts?: { a: Long, b?: String }, tags?: Set<String> }",
+                    |c| c,
+                ),
+            ),
+            (
+                "an argument that the call context does not declare",
+                split_schema(
+                    CALL_INPUT,
+                    "{ amount_usd?: decimal, opts?: { a?: Long, b?: String }, tags?: Set<String>, x?: Long }",
+                    |c| c,
+                ),
+            ),
+            (
+                "an argument of another type",
+                split_schema(
+                    CALL_INPUT,
+                    "{ amount_usd?: Long, opts?: { a?: Long, b?: String }, tags?: Set<String> }",
+                    |c| c,
+                ),
+            ),
+            (
+                "an extra fixed attribute",
+                split_schema(CALL_INPUT, LIST_INPUT, |c| {
+                    format!("{c}    quarantined: Bool,\n")
+                }),
+            ),
+            (
+                "a fixed attribute retyped",
+                split_schema(CALL_INPUT, LIST_INPUT, |c| {
+                    c.replace("mode: String,", "mode: Long,")
+                }),
+            ),
+            (
+                "other zones",
+                split_schema(CALL_INPUT, LIST_INPUT, |c| {
+                    c.replace(
+                        "arg_zones: { amount_usd?: Long },",
+                        "arg_zones: { amount_usd?: Long, x?: Long },",
+                    )
+                }),
+            ),
+        ] {
+            let found = goes_beyond_at(&text).unwrap_or_else(|other| panic!("{what}: {other}"));
+            assert!(found.starts_with(place), "{what}: {found}");
+        }
+    }
+
+    #[test]
+    fn a_list_context_must_be_the_context_of_tools_list_alone() {
+        let both = split_schema(CALL_INPUT, LIST_INPUT, |c| c).replace(
+            "  action \"tools/call\" appliesTo {\n    principal: [Agent],\n    resource: [Tool],\n    context: CallContext,",
+            "  action \"tools/call\" appliesTo {\n    principal: [Agent],\n    resource: [Tool],\n    context: ListContext,",
+        );
+        let unused = split_schema(CALL_INPUT, LIST_INPUT, |c| c).replace(
+            "    resource: [Tool],\n    context: ListContext,",
+            "    resource: [Tool],\n    context: CallContext,",
+        );
+        for (what, text) in [("used by tools/call", both), ("used by no action", unused)] {
+            let found = goes_beyond_at(&text).unwrap_or_else(|other| panic!("{what}: {other}"));
+            assert!(
+                found.starts_with("/Tatarus/commonTypes/ListContext"),
+                "{what}: {found}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_meaning_of_the_schema_counts_and_not_its_text() {
+        // Declarations in another order, comments and white space change
+        // nothing that a request can tell.
+        let blocks: Vec<&str> = BASE_SCHEMA.split("\n\n").collect();
+        assert_eq!(blocks.len(), 5, "{blocks:?}");
+        let reordered = format!(
+            "// The same schema, written in another order.\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
+            blocks[0], blocks[3], blocks[2], blocks[1], blocks[4]
+        );
+        for (what, text) in [
+            ("another order", reordered),
+            (
+                "comments",
+                BASE_SCHEMA.replace("  entity Tool = {", "  // The tools.\n  entity Tool = {"),
+            ),
+            ("white space", BASE_SCHEMA.replace('\n', "\n\n\n")),
+        ] {
+            assert!(PolicySchema::parse(&text).is_ok(), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_argument_is_never_an_entity_or_a_named_type() {
+        // The value of an argument is what the model chose. A type other than
+        // the scalars would have Cedar read an escape in that value as an
+        // entity or an extension value.
+        for (what, from, to) in [
+            ("an entity", "input: {},", "input: { who: Agent },"),
+            (
+                "a set of entities",
+                "input: {},",
+                "input: { tools: Set<Tool> },",
+            ),
+            (
+                "an entity written with its namespace",
+                "input: {},",
+                "input: { who: Tatarus::Agent },",
+            ),
+            ("a common type", "input: {},", "input: { t: Tree },"),
+            (
+                "an entity inside a record",
+                "input: {},",
+                "input: { a: { b: Tool } },",
+            ),
+            (
+                "an entity inside a set of records",
+                "input: {},",
+                "input: { a: Set<{ b: Tool }> },",
+            ),
+            (
+                "an extension other than decimal",
+                "input: {},",
+                "input: { address: ipaddr },",
+            ),
+            (
+                "a scalar written with its built-in namespace",
+                "input: {},",
+                "input: { note: __cedar::String },",
+            ),
+            (
+                "an entity in the zones",
+                "arg_zones: {},",
+                "arg_zones: { who: Agent },",
+            ),
+            (
+                "a common type in the zones",
+                "arg_zones: {},",
+                "arg_zones: { t: Tree },",
+            ),
+            (
+                "an annotation on an argument",
+                "input: {},",
+                "input: { @doc(\"note\") note: String },",
+            ),
+        ] {
+            let text = base_with(from, to);
+            let place = goes_beyond_at(&text).unwrap_or_else(|got| panic!("{what}: {got}"));
+            let record = from.split(':').next().unwrap_or_default();
+            assert!(place.starts_with(&format!("{record}: ")), "{what}: {place}");
+        }
+    }
+
+    #[test]
+    fn an_argument_is_a_scalar_a_set_or_a_record_of_them() {
+        let rich = BASE_SCHEMA
+            .replace(
+                "input: {},",
+                "input: { amount_usd?: decimal, n: Long, ok?: Bool, note: String, \
+                  tags: Set<String>, nested: { a: Long, b?: Set<{ c: Bool, d?: decimal }> } },",
+            )
+            .replace(
+                "arg_zones: {},",
+                "arg_zones: { amount_usd?: Long, n: Long, nested?: { a: Long, b?: Set<Long> } },",
+            );
+        assert!(PolicySchema::parse(&rich).is_ok());
+    }
+
+    /// A schema whose `input` has one argument, `sets` sets deep.
+    fn nested_sets(sets: usize) -> String {
+        let declared = (0..sets).fold("String".to_owned(), |inner, _| format!("Set<{inner}>"));
+        base_with("input: {},", &format!("input: {{ deep: {declared} }},"))
+    }
+
+    /// A schema whose `input` has one argument, `records` records deep.
+    fn nested_records(records: usize) -> String {
+        let declared = (0..records).fold("Long".to_owned(), |inner, _| format!("{{ a: {inner} }}"));
+        base_with("input: {},", &format!("input: {{ deep: {declared} }},"))
+    }
+
+    #[test]
+    fn an_argument_may_be_nested_as_deep_as_a_request_may_be_and_no_deeper() {
+        // A request is refused when its JSON is deeper than JSON_MAX_DEPTH, the
+        // object that holds the arguments being the first level. A type that
+        // is deeper could never be satisfied. The scalar at the bottom is a
+        // level of its own, so the record, 62 sets and the scalar fill 64.
+        let most = JSON_MAX_DEPTH - 2;
+        assert!(PolicySchema::parse(&nested_sets(most)).is_ok());
+        assert!(PolicySchema::parse(&nested_records(most)).is_ok());
+        for text in [nested_sets(most + 1), nested_records(most + 1)] {
+            let place = goes_beyond_at(&text).unwrap_or_else(|got| panic!("{got}"));
+            assert!(place.starts_with("input: "), "{place}");
+            assert!(place.contains("nested deeper"), "{place}");
+        }
+    }
+
+    #[test]
+    fn text_nested_deeper_than_cedar_can_follow_is_refused_unread() {
+        // Cedar reads a schema recursively. Text nested a few hundred levels
+        // deep aborts the whole process on a stack overflow (a debug build on
+        // a 2 MiB stack stops at about 300 levels), and an abort cannot be
+        // caught. The text is refused before Cedar sees it.
+        // The limit is far below the depth at which Cedar aborts, and far
+        // above what a schema of arguments needs.
+        assert!((JSON_MAX_DEPTH + 1..=100).contains(&MAX_SCHEMA_NESTING));
+        let refused = Err(SchemaError::TooDeep {
+            max: MAX_SCHEMA_NESTING,
+        });
+        for (what, text) in [
+            ("sets", nested_sets(1_000)),
+            ("records", nested_records(1_000)),
+            // The namespace, the context and `input` are three levels.
+            ("sets, one over", nested_sets(MAX_SCHEMA_NESTING - 2)),
+            ("records, one over", nested_records(MAX_SCHEMA_NESTING - 2)),
+        ] {
+            // Checked first: if the scan misses the nesting, this fails here
+            // and not by Cedar aborting the whole test binary.
+            assert!(nests_deeper_than(&text, MAX_SCHEMA_NESTING), "{what}");
+            assert_eq!(PolicySchema::parse(&text).map(|_| ()), refused, "{what}");
+        }
+        // At the limit the text is read, and the check of argument types
+        // refuses it for being deeper than a request may be.
+        for text in [
+            nested_sets(MAX_SCHEMA_NESTING - 3),
+            nested_records(MAX_SCHEMA_NESTING - 3),
+        ] {
+            let place = goes_beyond_at(&text).unwrap_or_else(|got| panic!("{got}"));
+            assert!(place.contains("nested deeper"), "{place}");
+        }
+    }
+
+    #[test]
+    fn the_nesting_count_skips_strings_and_comments_and_nothing_else() {
+        let deep = "{".repeat(MAX_SCHEMA_NESTING + 1);
+        let at_limit = "{".repeat(MAX_SCHEMA_NESTING);
+        assert!(nests_deeper_than(&deep, MAX_SCHEMA_NESTING));
+        assert!(!nests_deeper_than(&at_limit, MAX_SCHEMA_NESTING));
+        assert!(nests_deeper_than(
+            &"<".repeat(MAX_SCHEMA_NESTING + 1),
+            MAX_SCHEMA_NESTING
+        ));
+        // Closing brackets bring the count back, and never below zero.
+        assert!(!nests_deeper_than(
+            &format!("{at_limit}{}{at_limit}", "}".repeat(MAX_SCHEMA_NESTING)),
+            MAX_SCHEMA_NESTING
+        ));
+        assert!(nests_deeper_than(
+            &format!("{}{deep}", "}".repeat(10)),
+            MAX_SCHEMA_NESTING
+        ));
+        assert!(!nests_deeper_than(&"<>".repeat(1_000), MAX_SCHEMA_NESTING));
+        // A string or a comment hides what it holds.
+        for hidden in [
+            format!("\"{deep}\""),
+            format!("// {deep}\n"),
+            format!("// {deep}\r"),
+            format!("\"\\\"{deep}\""),
+        ] {
+            assert!(
+                !nests_deeper_than(&hidden, MAX_SCHEMA_NESTING),
+                "{hidden:.40}"
+            );
+        }
+        // What follows a string or a comment counts again. Each of these
+        // would hide the deep part from a count that stayed in the string or
+        // in the comment.
+        for text in [
+            format!("\"a\"{deep}"),
+            format!("\"\\\"\"{deep}"),
+            format!("// \"\n{deep}"),
+            format!("// x\r{deep}"),
+            format!("// x\n{deep}"),
+            format!("/ {deep}"),
+        ] {
+            assert!(nests_deeper_than(&text, MAX_SCHEMA_NESTING), "{text:.40}");
+        }
+        // A bracket in a quoted name does not make a schema refused.
+        let quoted = base_with("input: {},", &format!("input: {{ \"{deep}\": String }},"));
+        assert!(PolicySchema::parse(&quoted).is_ok());
+    }
+
+    #[test]
+    fn a_chain_of_declarations_is_refused_before_cedar_resolves_it() {
+        // Cedar resolves parents and named types recursively too. A chain of
+        // some thousands of declarations aborts the process in a debug build
+        // on a 2 MiB stack, although the text is a fraction of the size limit.
+        let parents = (1..20_000).fold(String::from("  entity E0;\n"), |chain, i| {
+            format!("{chain}  entity E{i} in [E{}];\n", i - 1)
+        });
+        let records = (1..20_000).fold(String::from("  type R0 = { x: Long };\n"), |chain, i| {
+            format!("{chain}  type R{i} = {{ a: R{} }};\n", i - 1)
+        });
+        for (what, declarations, place) in [
+            ("parents", parents, "/Tatarus/entityTypes/E"),
+            ("record types", records, "/Tatarus/commonTypes/R"),
+        ] {
+            let text = base_with(
+                "  type Tree = {",
+                &format!("{declarations}  type Tree = {{"),
+            );
+            let found = goes_beyond_at(&text).unwrap_or_else(|got| panic!("{what}: {got}"));
+            assert!(found.starts_with(place), "{what}: {found}");
+        }
+    }
+
+    #[test]
+    fn a_type_in_a_form_that_cedar_does_not_write_today_is_refused() {
+        // Cedar's schema syntax gives only the forms of the test above. A
+        // member or a kind that a later release adds is refused until someone
+        // has judged it, so these are built by hand.
+        let scalar = json!({ "type": "EntityOrCommon", "name": "Long", "required": false });
+        assert_eq!(check_argument_type(&scalar, 1), Ok(()));
+        let set = json!({ "type": "Set", "element": scalar });
+        assert_eq!(check_argument_type(&set, 1), Ok(()));
+        let record = json!({ "type": "Record", "attributes": { "a": set } });
+        assert_eq!(check_argument_type(&record, 1), Ok(()));
+        for (what, declared) in [
+            (
+                "a flag that is not a boolean",
+                json!({ "type": "EntityOrCommon", "name": "Long", "required": "no" }),
+            ),
+            (
+                "an annotation on a scalar",
+                json!({ "type": "EntityOrCommon", "name": "Long", "annotations": {} }),
+            ),
+            (
+                "an open record",
+                json!({ "type": "Record", "attributes": {}, "additionalAttributes": true }),
+            ),
+            (
+                "an attribute that is not a type",
+                json!({ "type": "Record", "attributes": { "a": 7 } }),
+            ),
+            ("the older spelling of a scalar", json!({ "type": "Long" })),
+            (
+                "an entity",
+                json!({ "type": "Entity", "name": "Tatarus::Agent" }),
+            ),
+            (
+                "an extension",
+                json!({ "type": "Extension", "name": "ipaddr" }),
+            ),
+            ("a set without an element", json!({ "type": "Set" })),
+            ("a record without attributes", json!({ "type": "Record" })),
+            (
+                "a name that is not text",
+                json!({ "type": "EntityOrCommon", "name": 7 }),
+            ),
+            ("a type that is not an object", json!("Long")),
+            ("a type with no kind", json!({ "name": "Long" })),
+        ] {
+            assert!(check_argument_type(&declared, 1).is_err(), "{what}");
+        }
+    }
+
     #[test]
     fn debug_does_not_print_the_schema_text() {
         let text = format!("{:?}", base_schema().unwrap());
         assert!(text.starts_with("PolicySchema"));
         assert!(!text.contains("approved_rules"));
-    }
-
-    #[test]
-    fn deeply_nested_and_non_ascii_schemas_are_refused_before_cedar_parse() {
-        // CC-SWARM-018: 25 KB deeply nested Set<Set<...>> must return Err(Parse), never SIGABRT.
-        let deep = BASE_SCHEMA.replace(
-            "input: {},",
-            &format!(
-                "input: {{ x?: {}String{} }},",
-                "Set<".repeat(6_000),
-                ">".repeat(6_000)
-            ),
-        );
-        assert!(matches!(
-            PolicySchema::parse(&deep),
-            Err(SchemaError::Parse(_))
-        ));
-
-        let bidi = BASE_SCHEMA.replace("namespace Tatarus {", "namespace Tatarus { // \u{202E}");
-        assert!(matches!(
-            PolicySchema::parse(&bidi),
-            Err(SchemaError::Parse(_))
-        ));
-    }
-
-    #[test]
-    fn extra_entities_parents_tags_and_disallowed_extensions_are_refused() {
-        // CC-SWARM-040: extra entity types, `in` parents, tags, and non-decimal extensions fail closed.
-        let extra_entity = BASE_SCHEMA.replace(
-            "  entity Tool = {",
-            "  entity Phantom = {};\n  entity Tool = {",
-        );
-        assert!(matches!(
-            PolicySchema::parse(&extra_entity),
-            Err(SchemaError::DoesNotCoverBase(_))
-        ));
-
-        let entity_parent =
-            BASE_SCHEMA.replace("  entity Agent = {", "  entity Agent in [Tool] = {");
-        assert!(matches!(
-            PolicySchema::parse(&entity_parent),
-            Err(SchemaError::DoesNotCoverBase(_))
-        ));
-
-        let entity_tags = BASE_SCHEMA.replace(
-            "    autonomy_level: Long,\n  };",
-            "    autonomy_level: Long,\n  } tags String;",
-        );
-        assert!(matches!(
-            PolicySchema::parse(&entity_tags),
-            Err(SchemaError::DoesNotCoverBase(_))
-        ));
-
-        let ipaddr_input = BASE_SCHEMA.replace("input: {},", "input: { addr?: ipaddr },");
-        assert!(matches!(
-            PolicySchema::parse(&ipaddr_input),
-            Err(SchemaError::DoesNotCoverBase(_))
-        ));
-
-        let entity_ref_input = BASE_SCHEMA.replace("input: {},", "input: { agent?: Agent },");
-        assert!(matches!(
-            PolicySchema::parse(&entity_ref_input),
-            Err(SchemaError::DoesNotCoverBase(_))
-        ));
     }
 }

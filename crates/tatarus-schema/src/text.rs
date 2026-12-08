@@ -56,8 +56,10 @@ const FOLD_ROUNDS: usize = 2;
 /// The key is as coarse as every folding named above: each `char` is mapped
 /// to its uppercase form and that to its lowercase form, with the full
 /// Unicode mappings and without the rules that depend on a language or on the
-/// position in the word. A test checks, against every simple-fold orbit that
-/// Go knows, that no two characters that Go folds together get different keys.
+/// position in the word, except for one: `\u{130}` (the dotted capital I) is
+/// taken for `i`, as Java's `equalsIgnoreCase` and lowercasing in a Turkish
+/// locale take it. A test checks, against every simple-fold orbit that Go
+/// knows, that no two characters that Go folds together get different keys.
 /// Being coarser than a reader is safe: the names that the key joins and the
 /// reader keeps apart are refused as ambiguous, and no reader reads two
 /// members that this key keeps apart as one.
@@ -70,16 +72,12 @@ pub(crate) fn fold_key(name: &str) -> String {
 }
 
 /// One application of the mapping that [`fold_key`] repeats.
-///
-/// Maps Turkish dotted `İ` (`U+0130`) and dotless `ı` (`U+0131`) directly to
-/// ASCII `'i'` so locale-sensitive case-folding JSON readers (e.g. .NET/Java
-/// under Turkish locale) cannot alias `"İd"` or `"ıd"` to `"id"` (`CC-SWARM-042`).
 fn fold_round(text: &str) -> String {
     text.chars()
-        .map(|c| match c {
-            '\u{0130}' | '\u{0131}' => 'i',
-            other => other,
-        })
+        // `\u{130}` (the dotted capital I) lowercases to `i` and a combining
+        // dot, which would keep it apart from `i`. Java's `equalsIgnoreCase`
+        // and lowercasing in a Turkish locale take `\u{130}d` for `id`.
+        .map(|c| if c == '\u{130}' { 'i' } else { c })
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
         .collect()

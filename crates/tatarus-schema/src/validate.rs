@@ -117,7 +117,7 @@ fn run_with(
         mute: 0,
         stopped: false,
         memo: HashMap::new(),
-        alias_checked: std::collections::HashSet::new(),
+        aliases_checked: HashMap::new(),
         folded_keys: HashMap::new(),
         steps: 0,
         // The bound of the documentation of `validate`, capped at
@@ -209,8 +209,9 @@ struct Run<'s, 'i> {
     /// The verdicts for (target of a `$ref`, value), keyed by the address of
     /// the value, which lives as long as the run.
     memo: HashMap<(NodeId, usize), bool>,
-    /// `(NodeId, object_ptr)` pairs already checked for cross-branch aliased names (`CC-SWARM-001`).
-    alias_checked: std::collections::HashSet<(NodeId, usize)>,
+    /// Tracks whether `refuse_aliases` has already scanned `(node, object)` and
+    /// whether `node` itself declared a twin (`CC-SWARM-001`).
+    aliases_checked: HashMap<(NodeId, usize), bool>,
     /// Cached `fold_key(name)` outputs keyed by `(name.as_ptr().addr(), name.len())`
     /// so repeated `allOf`/`anyOf`/`$ref` branches do not re-fold object keys.
     folded_keys: HashMap<(usize, usize), String>,
@@ -239,26 +240,6 @@ impl<'s, 'i> Run<'s, 'i> {
             }
         }
         self.halt()
-    }
-
-    /// Records a security-critical violation that MUST NOT be suppressed by
-    /// `mute > 0` (`anyOf`/`oneOf`/`not`), deduplicating identical violations
-    /// while still respecting `max_errors` (`CC-SWARM-001`).
-    fn fail_unmuted(&mut self, keyword: Keyword) {
-        let ptr = pointer(&self.path, MAX_POINTER_BYTES);
-        if !self
-            .violations
-            .iter()
-            .any(|v| v.keyword == keyword && v.pointer == ptr)
-        {
-            self.violations.push(Violation {
-                pointer: ptr,
-                keyword,
-            });
-            if self.violations.len() >= self.schema.max_errors {
-                self.stopped = true;
-            }
-        }
     }
 
     /// Stops the run because it has done as much work as the bound allows. The
@@ -290,61 +271,6 @@ impl<'s, 'i> Run<'s, 'i> {
         self.mute > 0 || self.stopped
     }
 
-    /// Checks whether any member of `object` case-folds to a property declared
-    /// in `id` or any same-object applicator branch (`allOf`, `anyOf`, `oneOf`,
-    /// `not`, `$ref`), recording [`Keyword::AliasedName`] unconditionally so
-    /// neither muted branches nor short-circuited `anyOf`/`oneOf` branches can
-    /// let an aliased key slip through (`CC-SWARM-001`).
-    fn check_object_aliases_graph(&mut self, id: NodeId, value: &'i Value, object: &'i Object) {
-        let obj_addr = std::ptr::from_ref(value).addr();
-        if self.alias_checked.contains(&(id, obj_addr)) {
-            return;
-        }
-        if self.alias_checked.len() < MEMO_CAPACITY {
-            self.alias_checked.insert((id, obj_addr));
-        }
-        let mut stack = vec![id];
-        let mut visited: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
-        while let Some(nid) = stack.pop() {
-            if self.stopped || !visited.insert(nid) {
-                continue;
-            }
-            let Some(Node::Schema(rules)) = self.schema.node(nid) else {
-                continue;
-            };
-            if !rules.declared_by_fold.is_empty() {
-                for (name, _) in object {
-                    if !rules.properties.contains_key(name)
-                        && self.aliases_a_declared_name(rules, name)
-                    {
-                        self.aliased(name);
-                        if self.stopped {
-                            return;
-                        }
-                    }
-                    if self.stopped {
-                        return;
-                    }
-                }
-            }
-            for &b in &rules.all_of {
-                stack.push(b);
-            }
-            for &b in &rules.any_of {
-                stack.push(b);
-            }
-            for &b in &rules.one_of {
-                stack.push(b);
-            }
-            if let Some(neg) = rules.not {
-                stack.push(neg);
-            }
-            if let Some(target) = rules.reference {
-                stack.push(target);
-            }
-        }
-    }
-
     /// Evaluates a subschema against a value. Violations are recorded in
     /// `self` unless `mute` is on.
     fn check(&mut self, id: NodeId, value: &'i Value) -> bool {
@@ -356,16 +282,10 @@ impl<'s, 'i> Run<'s, 'i> {
             self.give_up();
             return false;
         }
-        if let Value::Object(object) = value {
-            self.check_object_aliases_graph(id, value, object);
-            if self.stopped {
-                return false;
-            }
-        }
         let schema: &'s CompiledSchema = self.schema;
         match schema.node(id) {
             Some(Node::True) => true,
-            Some(Node::Schema(rules)) => self.rules(rules, value),
+            Some(Node::Schema(rules)) => self.rules(id, rules, value),
             Some(Node::False) | None => {
                 self.fail(Keyword::FalseSchema);
                 false
@@ -373,8 +293,72 @@ impl<'s, 'i> Run<'s, 'i> {
         }
     }
 
+    /// Walks the finite `same_value_edges()` DAG (`allOf`, `anyOf`, `oneOf`,
+    /// `not`, `$ref`) reachable from `root` for `object` without short-circuiting,
+    /// ensuring no sibling branch order or muted early return can hide a case
+    /// twin (`CC-SWARM-001`).
+    fn refuse_aliases_dag(&mut self, root: NodeId, object: &'i Object) -> bool {
+        let obj_addr = std::ptr::from_ref(object).addr();
+        if let Some(&twins) = self.aliases_checked.get(&(root, obj_addr)) {
+            return twins;
+        }
+        let schema: &'s CompiledSchema = self.schema;
+        let mut stack = vec![root];
+        while let Some(node_id) = stack.pop() {
+            if self.stopped {
+                break;
+            }
+            if self.aliases_checked.contains_key(&(node_id, obj_addr)) {
+                continue;
+            }
+            if self.aliases_checked.len() >= MEMO_CAPACITY {
+                self.give_up();
+                break;
+            }
+            let Some(Node::Schema(node_rules)) = schema.node(node_id) else {
+                self.aliases_checked.insert((node_id, obj_addr), false);
+                continue;
+            };
+            let found = self.refuse_aliases(node_rules, object);
+            self.aliases_checked.insert((node_id, obj_addr), found);
+            if self.stopped {
+                break;
+            }
+            let edges: Vec<NodeId> = node_rules
+                .same_value_edges()
+                .map(|(child, _)| child)
+                .collect();
+            for child in edges.into_iter().rev() {
+                if !self.aliases_checked.contains_key(&(child, obj_addr)) {
+                    stack.push(child);
+                }
+            }
+        }
+        self.aliases_checked
+            .get(&(root, obj_addr))
+            .copied()
+            .unwrap_or(false)
+    }
+
     #[inline(always)]
-    fn rules(&mut self, rules: &'s Rules, value: &'i Value) -> bool {
+    fn rules(&mut self, id: NodeId, rules: &'s Rules, value: &'i Value) -> bool {
+        // Before anything that can end the evaluation of this subschema or any
+        // same-value applicator reachable from it, and whatever `mute` says:
+        // see `refuse_aliases` and `refuse_aliases_dag`.
+        let twins = match value {
+            Value::Object(object) => {
+                let twins = self.refuse_aliases_dag(id, object);
+                if self.stopped {
+                    return false;
+                }
+                twins
+            }
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Array(_) => false,
+        };
         let mut ok = self.any_type(rules, value);
         if !ok && self.halt() {
             return false;
@@ -383,7 +367,7 @@ impl<'s, 'i> Run<'s, 'i> {
             Value::Number(number) => self.number(rules, *number),
             Value::String(text) => self.string(rules, text),
             Value::Array(items) => self.array(rules, items),
-            Value::Object(object) => self.object(rules, object),
+            Value::Object(object) => self.object(rules, object, twins),
             Value::Null | Value::Bool(_) => true,
         };
         ok &= specific;
@@ -548,7 +532,10 @@ impl<'s, 'i> Run<'s, 'i> {
         ok
     }
 
-    fn object(&mut self, rules: &'s Rules, object: &'i Object) -> bool {
+    /// `twins` says that [`Run::refuse_aliases`] found members whose names a
+    /// reader that ignores case would take for declared ones. They are
+    /// refused already, and are not looked at again here.
+    fn object(&mut self, rules: &'s Rules, object: &'i Object, twins: bool) -> bool {
         let mut ok = true;
         let length = u64::try_from(object.len()).unwrap_or(u64::MAX);
         if rules.min_properties.is_some_and(|min| length < min) {
@@ -569,19 +556,25 @@ impl<'s, 'i> Run<'s, 'i> {
                 return false;
             }
         }
-        if rules.declared_by_fold.is_empty() && rules.additional_properties.is_none() {
+        // Nothing below looks at a member unless a property or
+        // `additionalProperties` gives it a subschema. A name that only
+        // `required` declares has none, and its twins were refused already.
+        if rules.properties.is_empty() && rules.additional_properties.is_none() {
             return ok;
         }
         for (name, member) in object {
             let verdict = if let Some(subschema) = rules.properties.get(name) {
                 self.member(*subschema, name, member)
             } else {
-                let is_alias = self.aliases_a_declared_name(rules, name);
+                // A twin was refused by `refuse_aliases` already. The fold is
+                // cached, so asking again costs a lookup, unless the cache
+                // dropped it, and then it is charged again.
+                let is_alias = twins && self.aliases_a_declared_name(rules, name);
                 if self.stopped {
                     return false;
                 }
                 if is_alias {
-                    self.aliased(name)
+                    continue;
                 } else if let Some(subschema) = rules.additional_properties {
                     self.additional(subschema, name, member)
                 } else {
@@ -637,15 +630,50 @@ impl<'s, 'i> Run<'s, 'i> {
         verdict
     }
 
-    /// A member whose name only a reader that ignores case would take for a
-    /// declared name. It is refused whether or not the schema is open: policy
-    /// reads the declared name and never this member, and the tool server may
-    /// bind this member as the declared one.
-    fn aliased(&mut self, name: &'i str) -> bool {
-        self.path.push(Seg::Key(name));
-        self.fail_unmuted(Keyword::AliasedName);
-        self.path.pop();
-        false
+    /// Refuses each member whose name only a reader that ignores case would
+    /// take for a name that `rules` declares, and says whether there was one.
+    /// It is refused whether or not the schema is open: policy reads the
+    /// declared name and never this member, and the tool server may bind this
+    /// member as the declared one.
+    ///
+    /// The refusal is recorded wherever `mute` is on, and it leaves the verdict
+    /// of the subschema alone, as [`Run::give_up`] does. A verdict would not
+    /// do. Under `not`, a subschema that fails makes the instance pass, and
+    /// `{"not": {"required": ["force"]}}` fails for `{"Force": true}` because
+    /// `Force` is not `force`: the instance would be accepted, and a reader
+    /// that ignores case binds the member as `force`, which the schema
+    /// forbids. For the same reason it runs before `type`, `enum`, `const` and
+    /// the bounds on the members, which can end the evaluation of a muted
+    /// subschema. The price is that a twin is also refused where the branch
+    /// that declares the name is not taken, and once for each subschema that
+    /// declares it, up to the error limit.
+    fn refuse_aliases(&mut self, rules: &Rules, object: &'i Object) -> bool {
+        if rules.declared_by_fold.is_empty() {
+            return false;
+        }
+        let mut found = false;
+        for (name, _) in object {
+            let is_alias = self.aliases_a_declared_name(rules, name);
+            if self.stopped {
+                // The work bound was reached while folding: `give_up` recorded it.
+                break;
+            }
+            if !is_alias {
+                continue;
+            }
+            found = true;
+            self.path.push(Seg::Key(name));
+            self.violations.push(Violation {
+                pointer: pointer(&self.path, MAX_POINTER_BYTES),
+                keyword: Keyword::AliasedName,
+            });
+            self.path.pop();
+            if self.violations.len() >= self.schema.max_errors {
+                self.stopped = true;
+                break;
+            }
+        }
+        found
     }
 
     /// A member that no `properties` entry names. Where the subschema is

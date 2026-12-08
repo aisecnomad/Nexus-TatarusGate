@@ -233,56 +233,46 @@ fn compiled_rules_are_validated_like_hand_written_cedar() {
 }
 
 #[test]
-fn a_rule_that_reads_an_argument_the_schema_does_not_declare_fails_closed() {
+fn a_rule_that_reads_an_argument_the_schema_does_not_declare_is_refused_at_load() {
     // Cedar's validator accepts `if context.input has amount then ... else
     // true` when `amount` is not declared: for a closed record, `has` is
-    // false for every valid request. What that means for the rule is decided
-    // by the compiler's guard, and both readings are safe. A restricting rule
-    // applies to every call. A permit never grants, and the validator says so
-    // in a warning.
+    // false for every valid request. The compiler writes exactly that form,
+    // so a misspelt key in a JSON rule used to load as a forbid that stopped
+    // every call, or as a hold that asked about every call, and nothing said
+    // why. The loader now names the path and refuses the bundle, whatever the
+    // rule's effect.
     let schema = schema();
     let owner = finance();
 
-    let forbid = compile_rules(
-        &owner,
-        r#"[{"id": "x", "when": {"arguments.amout_usd": {"gt": 500}}, "effect": "forbid"}]"#,
-    )
-    .unwrap();
-    let permit =
-        "@id(\"allow\") permit (principal, action == Tatarus::Action::\"tools/call\", resource);";
-    let text = format!("{permit}\n{forbid}");
-    let team = TeamPolicy::load(namespace("finance"), &source(&schema, &text, 2)).unwrap();
-    let store = PolicyStore::new(
-        common::trust_domain(),
-        PlatformFloor::load(&source(&schema, "", 1)).unwrap(),
-        [team],
-    )
-    .unwrap();
-    for call in [refund("1.0000"), input()] {
-        let denial = expect_deny(evaluate(&store, &call));
-        assert_eq!(denial.deciding_rule(), Some(&rule("finance::x")));
+    for (rule, effect) in [
+        (
+            r#"{"id": "x", "when": {"arguments.amout_usd": {"gt": 500}}, "effect": "forbid"}"#,
+            "forbid",
+        ),
+        (
+            r#"{"id": "y", "match": {"tool": "issue_refund"},
+                "when": {"arguments.amout_usd": {"lte": 500}}, "effect": "permit"}"#,
+            "permit",
+        ),
+    ] {
+        let text = compile_rules(&owner, &format!("[{rule}]")).unwrap();
+        let findings = lint(&owner, &source(&schema, &text, 2));
+        assert!(
+            findings.iter().any(|finding| finding.kind
+                == FindingKind::UndeclaredAttribute("context.input.amout_usd".to_owned())),
+            "{effect}: {findings:?}"
+        );
+        let refused = TeamPolicy::load(namespace("finance"), &source(&schema, &text, 2));
+        assert!(refused.is_err(), "{effect}");
     }
 
-    let grant = compile_rules(
+    // The same rules with the name spelt as the schema declares it load.
+    let spelt = compile_rules(
         &owner,
-        r#"[{"id": "y", "match": {"tool": "issue_refund"},
-             "when": {"arguments.amout_usd": {"lte": 500}}, "effect": "permit"}]"#,
+        r#"[{"id": "x", "when": {"arguments.amount_usd": {"gt": 500}}, "effect": "forbid"}]"#,
     )
     .unwrap();
-    let findings = lint(&owner, &source(&schema, &grant, 2));
-    assert!(
-        matches!(findings.as_slice(), [f] if matches!(f.kind, FindingKind::ValidationWarning(_))),
-        "{findings:?}"
-    );
-    let team = TeamPolicy::load(namespace("finance"), &source(&schema, &grant, 2)).unwrap();
-    let store = PolicyStore::new(
-        common::trust_domain(),
-        PlatformFloor::load(&source(&schema, "", 1)).unwrap(),
-        [team],
-    )
-    .unwrap();
-    let denial = expect_deny(evaluate(&store, &refund("1.0000")));
-    assert!(matches!(denial.detail(), DenialDetail::NoPermit { .. }));
+    assert!(TeamPolicy::load(namespace("finance"), &source(&schema, &spelt, 2)).is_ok());
 }
 
 // ---- Strings, booleans and tree flags ----------------------------------------

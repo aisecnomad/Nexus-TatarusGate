@@ -15,8 +15,8 @@ use cedar_policy::{Context, Entities, Entity, EntityId, EntityUid, Request, Rest
 use serde_json::{Map, Value, json};
 use tatarus_core::limits::implementation::{JSON_MAX_DEPTH, JSON_MAX_NODES};
 use tatarus_core::{
-    ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody, Namespace,
-    RuleId, ScopeName, Sha256Digest, SpiffeId, Subject, TaintView, ToolName, TrustTier,
+    ActionClasses, AutonomyLevel, BackendName, DataZone, Effect, EnforcementMode, KeyCustody,
+    Namespace, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject, TaintView, ToolName, TrustTier,
 };
 
 use crate::approval::VerifiedApprovals;
@@ -93,7 +93,10 @@ pub struct CallContext {
     /// mismatch.
     pub input: Value,
     /// The data zone of each argument, as a JSON object from argument name to
-    /// the zone number 1, 2 or 3.
+    /// the zone number 1, 2 or 3. An entry for an argument that `input` does
+    /// not carry, or any other number, is a deny. An argument that `input`
+    /// carries and that has no entry is read as Zone 3, the zone of content
+    /// whose origin is not known ([`DataZone::from_recorded`]).
     pub arg_zones: Value,
     /// The result of the relationship check: whether the record the call
     /// names is in the scope of the task.
@@ -288,6 +291,9 @@ pub(crate) struct Prepared<'a> {
     action: EntityUid,
     resource: EntityUid,
     context: &'a CallContext,
+    /// The zones the Cedar request carries, from [`effective_zones`], in place
+    /// of `context.arg_zones`.
+    arg_zones: Value,
 }
 
 impl<'a> Prepared<'a> {
@@ -357,12 +363,17 @@ impl<'a> Prepared<'a> {
             PolicyAction::ToolsList => schema.tools_list().clone(),
         };
 
+        // Checked and filled before Cedar sees them: see `effective_zones`.
+        let arg_zones = effective_zones(schema, &input.context.input, &input.context.arg_zones)
+            .map_err(DenialDetail::RequestInvalid)?;
+
         Ok(Self {
             entities,
             principal,
             action,
             resource,
             context: &input.context,
+            arg_zones,
         })
     }
 
@@ -385,7 +396,7 @@ impl<'a> Prepared<'a> {
         // explicit decimal escapes. Plain strings retain their original type.
         let arguments = Value::Object(Map::from_iter([
             ("input".into(), facts.input.clone()),
-            ("arg_zones".into(), facts.arg_zones.clone()),
+            ("arg_zones".into(), self.arg_zones.clone()),
         ]));
         let arguments = Context::from_json_value(arguments, None).map_err(|_| invalid())?;
         let tree = RestrictedExpression::new_record([
@@ -445,6 +456,63 @@ fn long(name: &str, value: u8) -> (String, RestrictedExpression) {
         name.to_owned(),
         RestrictedExpression::new_long(i64::from(value)),
     )
+}
+
+/// The zones that the Cedar request carries: one for each argument that
+/// `input` carries.
+///
+/// A zone is 1, 2 or 3. The schema types it as a `Long`, which would let a
+/// policy that reads `arg_zones.x >= 3` take 0 and -7 as less than 3, so as
+/// more trusted than Zone 1, and an entry for an argument that is not in the
+/// request would decide a rule about a value that is not there. Both are
+/// refused, as a gateway that sent them has a bug.
+///
+/// An argument with no entry gets Zone 3, as `DataZone::from_recorded` reads
+/// "not recorded", but only where the schema declares a zone for that name: a
+/// policy cannot read one that is not declared, and an undeclared zone that the
+/// caller did send stays in the request, so that the schema check refuses it
+/// as it always has.
+fn effective_zones(
+    schema: &PolicySchema,
+    input: &Value,
+    recorded: &Value,
+) -> Result<Value, RequestFault> {
+    // `check_bounds` has shown that both are objects. If that ever changed,
+    // the request is not one that this function can read.
+    let (Value::Object(arguments), Value::Object(recorded)) = (input, recorded) else {
+        return Err(RequestFault::Context);
+    };
+    if recorded.keys().any(|name| !arguments.contains_key(name)) {
+        return Err(RequestFault::Zones);
+    }
+    let mut zones = Map::new();
+    for name in arguments.keys() {
+        let zone = match recorded.get(name) {
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|number| u8::try_from(number).ok())
+                .and_then(|number| DataZone::try_from(number).ok())
+                .ok_or(RequestFault::Zones)?,
+            Some(
+                Value::Null
+                | Value::Bool(_)
+                | Value::String(_)
+                | Value::Array(_)
+                | Value::Object(_),
+            ) => {
+                return Err(RequestFault::Zones);
+            }
+            None => {
+                let declared = ["context", "arg_zones", name.as_str()].map(str::to_owned);
+                if !schema.declares(&declared) {
+                    continue;
+                }
+                DataZone::from_recorded(None)
+            }
+        };
+        zones.insert(name.clone(), Value::from(zone.as_number()));
+    }
+    Ok(Value::Object(zones))
 }
 
 fn flag(name: &str, value: bool) -> (String, RestrictedExpression) {
@@ -656,6 +724,13 @@ mod tests {
         let mut not_an_object = decision_input();
         not_an_object.context.arg_zones = json!([]);
         assert_eq!(not_an_object.digest(), Err(NotCanonical));
+        // The zones are part of what the digest commits to, so a zone that is
+        // written as a float has no digest either, as an input that does is.
+        for bad in [json!({ "n": 3.0 }), json!({ "n": 2.5 })] {
+            let mut input = decision_input();
+            input.context.arg_zones = bad.clone();
+            assert_eq!(input.digest(), Err(NotCanonical), "arg_zones {bad}");
+        }
     }
 
     #[test]
@@ -739,6 +814,101 @@ mod tests {
         assert_eq!(
             check_bounds(&items(fits / 2 + 1), &items(fits / 2 + 1)),
             Err(BoundsFault::TooManyValues)
+        );
+    }
+
+    /// A schema that declares a zone for `a` but not for `b`, and an argument
+    /// for each.
+    fn zone_schema() -> PolicySchema {
+        PolicySchema::parse(
+            &crate::schema::BASE_SCHEMA
+                .replace("input: {},", "input: { a?: String, b?: Long },")
+                .replace("arg_zones: {},", "arg_zones: { a?: Long },"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_zone_is_1_2_or_3_and_nothing_else() {
+        let schema = zone_schema();
+        let input = json!({ "a": "x" });
+        for zone in [1, 2, 3] {
+            assert_eq!(
+                effective_zones(&schema, &input, &json!({ "a": zone })),
+                Ok(json!({ "a": zone }))
+            );
+        }
+        for bad in [
+            json!(0),
+            json!(4),
+            json!(256),
+            // 257 is 1 in the low eight bits, and u64::MAX is 255.
+            json!(257),
+            json!(u64::MAX),
+            json!(-1),
+            json!(2.0),
+            json!(2.5),
+            json!("2"),
+            json!(true),
+            json!(null),
+            json!([2]),
+            json!({ "zone": 2 }),
+        ] {
+            assert_eq!(
+                effective_zones(&schema, &input, &json!({ "a": bad })),
+                Err(RequestFault::Zones),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_for_an_argument_that_the_input_does_not_carry_is_refused() {
+        let schema = zone_schema();
+        assert_eq!(
+            effective_zones(&schema, &json!({ "a": "x" }), &json!({ "a": 2, "b": 3 })),
+            Err(RequestFault::Zones)
+        );
+        assert_eq!(
+            effective_zones(&schema, &json!({}), &json!({ "a": 2 })),
+            Err(RequestFault::Zones)
+        );
+    }
+
+    #[test]
+    fn an_argument_with_no_entry_is_read_as_zone_3_where_the_schema_declares_a_zone() {
+        let schema = zone_schema();
+        assert_eq!(
+            effective_zones(&schema, &json!({ "a": "x" }), &json!({})),
+            Ok(json!({ "a": 3 }))
+        );
+        // `b` has no zone in the schema, so none is made up for it: a policy
+        // cannot read one that is not declared.
+        assert_eq!(
+            effective_zones(&schema, &json!({ "a": "x", "b": 1 }), &json!({})),
+            Ok(json!({ "a": 3 }))
+        );
+    }
+
+    #[test]
+    fn a_zone_that_the_schema_does_not_declare_stays_so_that_the_schema_check_refuses_it() {
+        let schema = zone_schema();
+        assert_eq!(
+            effective_zones(&schema, &json!({ "a": "x", "b": 1 }), &json!({ "b": 2 })),
+            Ok(json!({ "a": 3, "b": 2 }))
+        );
+    }
+
+    #[test]
+    fn zones_are_not_read_from_something_that_is_not_an_object() {
+        let schema = zone_schema();
+        assert_eq!(
+            effective_zones(&schema, &json!([]), &json!({})),
+            Err(RequestFault::Context)
+        );
+        assert_eq!(
+            effective_zones(&schema, &json!({}), &json!([])),
+            Err(RequestFault::Context)
         );
     }
 }

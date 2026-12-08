@@ -260,14 +260,18 @@ impl Denial {
     }
 
     /// The rule that decided: the forbid that matched, or the rule whose
-    /// evaluation failed. `None` when no single rule is the cause.
+    /// evaluation failed. `None` when no single rule is the cause. It is meant
+    /// for receipts and operators: a rule's identifier names a rule of the
+    /// policy, so it is not shown to the caller.
     #[must_use]
     pub fn deciding_rule(&self) -> Option<&RuleId> {
         self.deciding_rule.as_ref()
     }
 
-    /// The internal cause. It is meant for receipts and operators. Show a
-    /// caller the reason code and the deciding rule, not this.
+    /// The internal cause. It is meant for receipts and operators. A caller is
+    /// shown the reason code and nothing else: the cause and the deciding rule
+    /// each say which part of the policy refused the call, and a caller that
+    /// can read them while it varies a request can map the policy.
     #[must_use]
     pub fn detail(&self) -> &DenialDetail {
         &self.detail
@@ -368,6 +372,9 @@ pub enum RequestFault {
     /// it: a number that is not an integer, or an integer beyond 2^53 - 1 in
     /// magnitude.
     NotCanonical,
+    /// `arg_zones` names an argument that the request does not carry, or gives
+    /// an argument something other than the zone 1, 2 or 3.
+    Zones,
 }
 
 /// The kind of error a policy raised while it was evaluated.
