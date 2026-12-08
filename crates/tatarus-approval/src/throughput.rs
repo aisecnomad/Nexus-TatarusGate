@@ -683,7 +683,7 @@ impl ThroughputGovernor {
 
     /// Evaluates admission for `req` and, whenever a lower-priority ticket is
     /// shed to make room, immediately voids that evicted [`crate::Ticket`] in
-    /// `tickets` with [`crate::VoidReason::CapacityShed`] (`#92-M2`, `APR-108`)
+    /// `tickets` with [`crate::VoidReason::ExplicitlyVoided`] (`#92-M2`, `APR-108`)
     /// so shed tickets can never be signed or redeemed afterwards.
     pub fn admit_and_void_shed(
         &mut self,
