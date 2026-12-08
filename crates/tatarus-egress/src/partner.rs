@@ -201,7 +201,7 @@ impl PartnerMessageSignature {
         Ok(format!(
             "\"@method\": {}\n\"@target-uri\": {}{}\n\"content-digest\": {}\n\"@signature-params\": {}",
             msg.method,
-            msg.origin.target_uri_origin(),
+            msg.origin,
             msg.path_and_query,
             self.content_digest(),
             self.signature_params()
