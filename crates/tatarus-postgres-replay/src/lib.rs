@@ -6,7 +6,7 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tatarus_core::limits::deadline::POSTGRES;
 use tatarus_core::{Jti, SpiffeId, UnixMillis};
@@ -22,6 +22,25 @@ use tokio_postgres::{AsyncMessage, Client, Config, NoTls, Statement, config::Ssl
 const CONSUME: &str = "SELECT CASE WHEN current_setting('synchronous_standby_names') <> ''
     AND current_setting('synchronous_commit') = 'remote_apply'
     THEN tatarus_proof.consume($1::text, $2::text::uuid, $3::bigint) END";
+
+/// The session's server-side `statement_timeout`. It is only a backstop for a
+/// stuck statement and must stay well above the client deadline, so the client
+/// always abandons first and the server never cancels a synchronous-replication
+/// wait that the client could still accept.
+const STATEMENT_TIMEOUT: Duration = Duration::from_millis(500);
+
+const _: () = assert!(
+    STATEMENT_TIMEOUT.as_millis() >= POSTGRES.as_millis().saturating_mul(4),
+    "the server statement timeout must leave a wide margin above the client deadline"
+);
+
+/// Startup options for every session.
+fn session_options() -> String {
+    format!(
+        "-c search_path=pg_catalog -c statement_timeout={}ms -c synchronous_commit=remote_apply",
+        STATEMENT_TIMEOUT.as_millis()
+    )
+}
 
 // The server confirms the authenticated TLS session, a writable primary, and
 // separation of writer/collector roles before this connection can admit work.
@@ -167,7 +186,7 @@ impl PostgresReplay {
                 .user(user)
                 .dbname(database)
                 .ssl_mode(SslMode::Disable)
-                .options("-c search_path=pg_catalog -c statement_timeout=500ms -c synchronous_commit=remote_apply");
+                .options(session_options());
             let session = Session::open(&config, encrypted).await?;
             let allowed: bool = session
                 .client
@@ -214,9 +233,16 @@ impl PostgresReplay {
     }
 }
 
-/// True once the primary's database deadline has elapsed since `started`.
-fn past_deadline(started: Instant) -> bool {
-    started.elapsed() >= POSTGRES
+/// True when a completed transaction must not admit the nonce: the clock
+/// moved backwards, the proof expired, or the primary's database deadline has
+/// elapsed. `elapsed` is measured on a monotonic clock since admission began.
+fn must_refuse(
+    before: UnixMillis,
+    after: UnixMillis,
+    expires_at: UnixMillis,
+    elapsed: Duration,
+) -> bool {
+    after < before || after >= expires_at || elapsed >= POSTGRES
 }
 
 impl AsyncReplayStore for PostgresReplay {
@@ -243,7 +269,7 @@ impl AsyncReplayStore for PostgresReplay {
             let after = self.valid_session()?;
             // The timeout below polls this future before its timer, so a
             // COMMIT result that was queued while the task stalled would win.
-            if after < before || after >= expires_at || past_deadline(started) {
+            if must_refuse(before, after, expires_at, started.elapsed()) {
                 return Err(ReplayError::Unavailable);
             }
             *slot = Some(session);
@@ -352,10 +378,36 @@ mod tests {
     }
 
     #[test]
-    fn deadline_is_measured_on_a_monotonic_clock() {
-        let now = Instant::now();
-        assert!(!past_deadline(now));
-        assert!(past_deadline(now.checked_sub(POSTGRES).unwrap()));
+    fn server_timeout_is_a_backstop_above_the_client_deadline() {
+        let options = session_options();
+        assert!(options.contains("statement_timeout=500ms"), "{options}");
+        assert!(STATEMENT_TIMEOUT >= POSTGRES * 4);
+    }
+
+    #[test]
+    fn a_commit_that_returns_at_the_deadline_is_refused() {
+        let (before, now, expires) = (
+            UnixMillis::from_secs(10),
+            UnixMillis::from_secs(10),
+            UnixMillis::from_secs(60),
+        );
+        let fast = POSTGRES.saturating_sub(Duration::from_millis(1));
+        assert!(!must_refuse(before, now, expires, fast));
+        assert!(must_refuse(before, now, expires, POSTGRES));
+        assert!(must_refuse(before, now, expires, POSTGRES * 2));
+    }
+
+    #[test]
+    fn a_commit_after_expiry_or_clock_rollback_is_refused() {
+        let (early, late, expires) = (
+            UnixMillis::from_secs(10),
+            UnixMillis::from_secs(20),
+            UnixMillis::from_secs(60),
+        );
+        let fast = Duration::ZERO;
+        assert!(must_refuse(late, early, expires, fast));
+        assert!(must_refuse(early, expires, expires, fast));
+        assert!(!must_refuse(early, late, expires, fast));
     }
 
     #[tokio::test]
