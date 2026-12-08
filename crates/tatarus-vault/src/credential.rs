@@ -617,7 +617,7 @@ mod tests {
     const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 
     #[test]
-    fn rejects_refresh_tokens_expired_overlong_short_secrets_and_crlf_and_redacts_debug() {
+    fn rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug() {
         assert!(matches!(
             EgressCredential::new(
                 "authorization",

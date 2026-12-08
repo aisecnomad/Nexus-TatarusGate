@@ -27,8 +27,6 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
-
-	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/jcs"
 )
 
 const (
@@ -282,78 +280,332 @@ type Signature struct {
 
 // ParseEnvelope parses a raw JSON DSSE envelope strictly, rejecting non-objects,
 // unknown or duplicate fields at every depth, oversized payloads/signatures,
-// invalid UTF-8, lone surrogates, and trailing tokens.
+// invalid UTF-8, lone surrogates, unescaped control characters, and trailing tokens.
 func ParseEnvelope(raw []byte) (*Envelope, error) {
-	val, err := jcs.ParseStrict(raw, jcs.ParseOptions{
-		MaxBytes: MaxEnvelopeBytes,
-		MaxDepth: 8,
-	})
+	if len(raw) == 0 || len(raw) > MaxEnvelopeBytes {
+		return nil, fmt.Errorf("%w: envelope byte length %d outside 1..=%d", ErrInvalidEnvelope, len(raw), MaxEnvelopeBytes)
+	}
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("%w: envelope is not valid UTF-8", ErrInvalidEnvelope)
+	}
+	p := strictJSONParser{src: raw}
+	env, err := p.parseEnvelopeObject()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
 	}
-	obj, ok := val.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("%w: envelope must be a JSON object", ErrInvalidEnvelope)
+	p.skipWS()
+	if p.pos != len(p.src) {
+		return nil, fmt.Errorf("%w: trailing data after DSSE envelope", ErrInvalidEnvelope)
 	}
-	if len(obj) != 3 {
-		return nil, fmt.Errorf("%w: envelope must contain exact keys payloadType, payload, signatures", ErrInvalidEnvelope)
-	}
-	ptRaw, ok := obj["payloadType"]
-	if !ok {
-		return nil, fmt.Errorf("%w: missing payloadType", ErrInvalidEnvelope)
-	}
-	pt, ok := ptRaw.(string)
-	if !ok || pt == "" || len(pt) > MaxPayloadTypeLen || !utf8.ValidString(pt) {
-		return nil, fmt.Errorf("%w: invalid payloadType", ErrInvalidEnvelope)
-	}
-	payloadRaw, ok := obj["payload"]
-	if !ok {
-		return nil, fmt.Errorf("%w: missing payload", ErrInvalidEnvelope)
-	}
-	payload, ok := payloadRaw.(string)
-	if !ok || payload == "" || len(payload) > MaxEncodedPayloadBytes {
-		return nil, fmt.Errorf("%w: invalid payload", ErrInvalidEnvelope)
-	}
-	sigsRaw, ok := obj["signatures"]
-	if !ok {
-		return nil, fmt.Errorf("%w: missing signatures", ErrInvalidEnvelope)
-	}
-	sigsList, ok := sigsRaw.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%w: signatures must be an array", ErrInvalidEnvelope)
-	}
-	if len(sigsList) == 0 || len(sigsList) > MaxSignatures {
-		return nil, fmt.Errorf("%w: signature count %d outside 1..=%d", ErrInvalidEnvelope, len(sigsList), MaxSignatures)
-	}
-	sigs := make([]Signature, 0, len(sigsList))
-	for _, item := range sigsList {
-		sigObj, ok := item.(map[string]any)
-		if !ok || len(sigObj) != 2 {
-			return nil, fmt.Errorf("%w: signature entry must have exact keys keyid and sig", ErrInvalidEnvelope)
+	return env, nil
+}
+
+type strictJSONParser struct {
+	src []byte
+	pos int
+}
+
+func (p *strictJSONParser) skipWS() {
+	for p.pos < len(p.src) {
+		switch p.src[p.pos] {
+		case ' ', '\t', '\r', '\n':
+			p.pos++
+		default:
+			return
 		}
-		keyIDRaw, ok := sigObj["keyid"]
-		if !ok {
-			return nil, fmt.Errorf("%w: signature missing keyid", ErrInvalidEnvelope)
-		}
-		keyID, ok := keyIDRaw.(string)
-		if !ok {
-			return nil, fmt.Errorf("%w: signature keyid must be a string", ErrInvalidEnvelope)
-		}
-		sigStrRaw, ok := sigObj["sig"]
-		if !ok {
-			return nil, fmt.Errorf("%w: signature missing sig", ErrInvalidEnvelope)
-		}
-		sigStr, ok := sigStrRaw.(string)
-		if !ok {
-			return nil, fmt.Errorf("%w: signature sig must be a string", ErrInvalidEnvelope)
-		}
-		sigs = append(sigs, Signature{KeyID: keyID, Sig: sigStr})
 	}
-	return &Envelope{
-		PayloadType: pt,
-		Payload:     payload,
-		Signatures:  sigs,
-	}, nil
+}
+
+func (p *strictJSONParser) expectByte(want byte) error {
+	p.skipWS()
+	if p.pos >= len(p.src) || p.src[p.pos] != want {
+		return fmt.Errorf("expected %q", want)
+	}
+	p.pos++
+	return nil
+}
+
+func (p *strictJSONParser) parseHex4() (uint32, error) {
+	if p.pos+4 > len(p.src) {
+		return 0, errors.New("truncated unicode escape")
+	}
+	var v uint32
+	for i := 0; i < 4; i++ {
+		c := p.src[p.pos+i]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= uint32(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= uint32(c-'A') + 10
+		default:
+			return 0, errors.New("invalid hex digit in unicode escape")
+		}
+	}
+	p.pos += 4
+	return v, nil
+}
+
+func (p *strictJSONParser) parseString() (string, error) {
+	p.skipWS()
+	if p.pos >= len(p.src) || p.src[p.pos] != '"' {
+		return "", errors.New("expected JSON string")
+	}
+	p.pos++
+	start := p.pos
+	var b strings.Builder
+	escaped := false
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		if c == '"' {
+			if !escaped {
+				s := string(p.src[start:p.pos])
+				p.pos++
+				return s, nil
+			}
+			p.pos++
+			return b.String(), nil
+		}
+		if c < 0x20 {
+			return "", errors.New("unescaped control character in JSON string")
+		}
+		if c == '\\' {
+			if !escaped {
+				escaped = true
+				b.Write(p.src[start:p.pos])
+			}
+			p.pos++
+			if p.pos >= len(p.src) {
+				return "", errors.New("unterminated escape sequence")
+			}
+			esc := p.src[p.pos]
+			p.pos++
+			switch esc {
+			case '"', '\\', '/':
+				b.WriteByte(esc)
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case 'u':
+				r1, err := p.parseHex4()
+				if err != nil {
+					return "", err
+				}
+				if r1 >= 0xDC00 && r1 <= 0xDFFF {
+					return "", errors.New("lone low UTF-16 surrogate in JSON string")
+				}
+				if r1 >= 0xD800 && r1 <= 0xDBFF {
+					if p.pos+2 > len(p.src) || p.src[p.pos] != '\\' || p.src[p.pos+1] != 'u' {
+						return "", errors.New("lone high UTF-16 surrogate in JSON string")
+					}
+					p.pos += 2
+					r2, err := p.parseHex4()
+					if err != nil {
+						return "", err
+					}
+					if r2 < 0xDC00 || r2 > 0xDFFF {
+						return "", errors.New("invalid low UTF-16 surrogate in JSON string")
+					}
+					combined := rune(0x10000 + ((r1 - 0xD800) << 10) + (r2 - 0xDC00))
+					b.WriteRune(combined)
+				} else {
+					b.WriteRune(rune(r1))
+				}
+			default:
+				return "", errors.New("invalid escape character in JSON string")
+			}
+			continue
+		}
+		if escaped {
+			b.WriteByte(c)
+		}
+		p.pos++
+	}
+	return "", errors.New("unterminated JSON string")
+}
+
+func (p *strictJSONParser) parseEnvelopeObject() (*Envelope, error) {
+	if err := p.expectByte('{'); err != nil {
+		return nil, errors.New("envelope must be a JSON object")
+	}
+	p.skipWS()
+	if p.pos < len(p.src) && p.src[p.pos] == '}' {
+		return nil, errors.New("empty envelope object")
+	}
+
+	var (
+		env                                 Envelope
+		hasPayloadType, hasPayload, hasSigs bool
+	)
+	for {
+		key, err := p.parseString()
+		if err != nil {
+			return nil, fmt.Errorf("envelope key: %w", err)
+		}
+		if err := p.expectByte(':'); err != nil {
+			return nil, err
+		}
+		switch key {
+		case "payloadType":
+			if hasPayloadType {
+				return nil, errors.New("duplicate payloadType key")
+			}
+			pt, err := p.parseString()
+			if err != nil || pt == "" || len(pt) > MaxPayloadTypeLen || !utf8.ValidString(pt) {
+				return nil, errors.New("invalid payloadType")
+			}
+			env.PayloadType = pt
+			hasPayloadType = true
+		case "payload":
+			if hasPayload {
+				return nil, errors.New("duplicate payload key")
+			}
+			payload, err := p.parseString()
+			if err != nil || payload == "" || len(payload) > MaxEncodedPayloadBytes {
+				return nil, errors.New("invalid payload")
+			}
+			env.Payload = payload
+			hasPayload = true
+		case "signatures":
+			if hasSigs {
+				return nil, errors.New("duplicate signatures key")
+			}
+			sigs, err := p.parseSignaturesArray()
+			if err != nil {
+				return nil, err
+			}
+			env.Signatures = sigs
+			hasSigs = true
+		default:
+			return nil, errors.New("unknown field in DSSE envelope")
+		}
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return nil, errors.New("unterminated envelope object")
+		}
+		if p.src[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.src[p.pos] == '}' {
+			p.pos++
+			break
+		}
+		return nil, errors.New("expected ',' or '}' in envelope object")
+	}
+
+	if !hasPayloadType || !hasPayload || !hasSigs {
+		return nil, errors.New("envelope must contain exact keys payloadType, payload, signatures")
+	}
+	return &env, nil
+}
+
+func (p *strictJSONParser) parseSignaturesArray() ([]Signature, error) {
+	if err := p.expectByte('['); err != nil {
+		return nil, errors.New("signatures must be a JSON array")
+	}
+	p.skipWS()
+	if p.pos < len(p.src) && p.src[p.pos] == ']' {
+		return nil, fmt.Errorf("signature count 0 outside 1..=%d", MaxSignatures)
+	}
+	sigs := make([]Signature, 0, 2)
+	for {
+		if len(sigs) >= MaxSignatures {
+			return nil, fmt.Errorf("signature count exceeds %d", MaxSignatures)
+		}
+		sig, err := p.parseSignatureObject()
+		if err != nil {
+			return nil, err
+		}
+		sigs = append(sigs, sig)
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return nil, errors.New("unterminated signatures array")
+		}
+		if p.src[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.src[p.pos] == ']' {
+			p.pos++
+			break
+		}
+		return nil, errors.New("expected ',' or ']' in signatures array")
+	}
+	return sigs, nil
+}
+
+func (p *strictJSONParser) parseSignatureObject() (Signature, error) {
+	if err := p.expectByte('{'); err != nil {
+		return Signature{}, errors.New("signature entry must be a JSON object")
+	}
+	p.skipWS()
+	if p.pos < len(p.src) && p.src[p.pos] == '}' {
+		return Signature{}, errors.New("empty signature object")
+	}
+	var (
+		sig              Signature
+		hasKeyID, hasSig bool
+	)
+	for {
+		key, err := p.parseString()
+		if err != nil {
+			return Signature{}, fmt.Errorf("signature key: %w", err)
+		}
+		if err := p.expectByte(':'); err != nil {
+			return Signature{}, err
+		}
+		switch key {
+		case "keyid":
+			if hasKeyID {
+				return Signature{}, errors.New("duplicate keyid in signature")
+			}
+			v, err := p.parseString()
+			if err != nil {
+				return Signature{}, errors.New("signature keyid must be a string")
+			}
+			sig.KeyID = v
+			hasKeyID = true
+		case "sig":
+			if hasSig {
+				return Signature{}, errors.New("duplicate sig in signature")
+			}
+			v, err := p.parseString()
+			if err != nil {
+				return Signature{}, errors.New("signature sig must be a string")
+			}
+			sig.Sig = v
+			hasSig = true
+		default:
+			return Signature{}, errors.New("unknown field in signature entry")
+		}
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return Signature{}, errors.New("unterminated signature object")
+		}
+		if p.src[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.src[p.pos] == '}' {
+			p.pos++
+			break
+		}
+		return Signature{}, errors.New("expected ',' or '}' in signature object")
+	}
+	if !hasKeyID || !hasSig {
+		return Signature{}, errors.New("signature entry must have exact keys keyid and sig")
+	}
+	return sig, nil
 }
 
 // UnmarshalJSON enforces strict DSSE parsing even when callers invoke encoding/json.

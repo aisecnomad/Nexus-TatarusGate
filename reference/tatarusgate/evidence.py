@@ -144,11 +144,11 @@ def sync_anchor(db_path, key, anchor_path=None):
                 count, head = (0, GENESIS) if tail is None else (tail[0], digest(parse(tail[1])))
                 payload = _state_seal_payload(conn, count, head)
                 if prev is not None:
-                    if count < prev["count"]:
+                    if count < prev["seq"]:
                         raise ValueError("evidence receipt chain regressed below signed anchor")
-                    if prev["count"] > 0:
+                    if prev["seq"] > 0:
                         prev_row = conn.execute(
-                            "SELECT body FROM receipt WHERE seq=?", (prev["count"],)
+                            "SELECT body FROM receipt WHERE seq=?", (prev["seq"],)
                         ).fetchone()
                         if prev_row is None or digest(parse(prev_row[0])) != prev["head"]:
                             raise ValueError("evidence receipt chain diverged from signed anchor")

@@ -240,17 +240,32 @@ func TestTrustRootsVerifyDSSE_MixedAlgorithmsQuorumDedupeExpiryAndPayloadType(t 
 }
 
 func TestParseEnvelopeStrictAndP256NegativesAndConcurrency(t *testing.T) {
-	// Strict JSON envelope parsing rejects duplicate keys, unknown fields, and oversized payloadType.
+	// Strict JSON envelope parsing rejects duplicate keys, unknown fields, lone surrogates,
+	// unescaped control chars, trailing tokens, and oversized payloadType.
 	for _, raw := range []string{
 		`{"payloadType":"a","payloadType":"b","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}]}`,
+		`{"payloadType":"a","payload":"e30=","signatures":[{"keyid":"k","keyid":"k2","sig":"AA=="}]}`,
 		`{"payloadType":"a","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}],"extra":1}`,
 		`{"payloadType":"a","payload":"e30=","signatures":[]}`,
+		`{"payloadType":"a\uD800","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}]}`,
+		`{"payloadType":"a\uDC00","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}]}`,
+		"{\"payloadType\":\"a\x01\",\"payload\":\"e30=\",\"signatures\":[{\"keyid\":\"k\",\"sig\":\"AA==\"}]}",
+		`{"payloadType":"a","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}]} trailing`,
 		fmt.Sprintf(`{"payloadType":"%s","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}]}`, strings.Repeat("a", MaxPayloadTypeLen+1)),
 	} {
-		var env Envelope
-		if err := json.Unmarshal([]byte(raw), &env); !errors.Is(err, ErrInvalidEnvelope) {
-			t.Fatalf("json.Unmarshal(%s) = %v, want ErrInvalidEnvelope", raw, err)
+		if _, err := ParseEnvelope([]byte(raw)); !errors.Is(err, ErrInvalidEnvelope) {
+			t.Fatalf("ParseEnvelope(%q) = %v, want ErrInvalidEnvelope", raw, err)
 		}
+		var env Envelope
+		if err := json.Unmarshal([]byte(raw), &env); err == nil {
+			t.Fatalf("json.Unmarshal(%q) unexpectedly succeeded", raw)
+		} else if !strings.HasSuffix(raw, "trailing") && !strings.Contains(raw, "\x01") && !errors.Is(err, ErrInvalidEnvelope) {
+			t.Fatalf("json.Unmarshal(%q) = %v, want ErrInvalidEnvelope", raw, err)
+		}
+	}
+	parsed, err := ParseEnvelope([]byte(`{"payloadType":"application\/vnd.test+json","payload":"e30=","signatures":[{"keyid":"k\u0031","sig":"AA=="}]}`))
+	if err != nil || parsed.PayloadType != "application/vnd.test+json" || len(parsed.Signatures) != 1 || parsed.Signatures[0].KeyID != "k1" {
+		t.Fatalf("ParseEnvelope valid escaped envelope failed: parsed=%+v err=%v", parsed, err)
 	}
 
 	// P-256 boundary checks: off-curve point, negative coord, r=0, s=0, r=N, s=N.
