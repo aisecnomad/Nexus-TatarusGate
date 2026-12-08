@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 504 named tests.
+Branch `main`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 506 named tests.
 
 ## By section
 
@@ -385,7 +385,7 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** No caller token is ever forwarded: `HeaderMutation::strip_untrusted()` strips inbound `authorization` and identity headers, `ExchangedCredential` is injected only after Gate 7 exchange succeeds, and misconfigured or failed-exchange streams return zero credentials. Every request-path entry point (`check_ext_authz`, `process_ext_proc_request`, `run_envoy_request_path`) takes the request's `InboundHeaderNames`, which cannot be empty, so each filter also strips the untrusted prefixes and underscore-folded spellings such as `X_Tatarus_Subject` and `Authoriza_tion`.
+**Shows.** No caller token is ever forwarded: `HeaderMutation::strip_untrusted()` strips inbound `authorization` and identity headers, `ExchangedCredential` is injected only after Gate 7 exchange succeeds, and misconfigured or failed-exchange streams return zero credentials. Every request-path entry point (`check_ext_authz`, `process_ext_proc_request`, `run_envoy_request_path`) takes the request's `InboundHeaderNames`, which cannot be empty, so each filter also strips the untrusted prefixes and every spelling that differs from a stripped name only in its separators or a CGI `HTTP_` prefix: names are folded (every run of non-alphanumeric bytes to one `-`, separators at either end and `http-` dropped) before matching, so `X_Tatarus_Subject`, `X.Tatarus.Subject`, `x__tatarus_subject`, `X--Tatarus-Subject`, `HTTP_X_TATARUS_SUBJECT` and `Authoriza.tion` are stripped by both filters and the combined runner, for every listed name and prefix, while ordinary headers such as `content-type`, `x-request-id`, `x.request.id` and `HTTP_X_REQUEST_ID` pass.
 
 **Does not show.** Live Envoy route bypass tests confirming the backend fixture receives no `Authorization` header when `ext_proc` is turned off in Envoy's config. Whether the adapter passes every header name Envoy sent: the crate can refuse only an empty list.
 
@@ -395,6 +395,8 @@ Tests:
 - `tatarus-envoy::differential_replay::envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end`
 - `tatarus-envoy::differential_replay::each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent`
 - `tatarus-envoy::differential_replay::inbound_header_names_are_never_empty`
+- `tatarus-envoy::differential_replay::separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner`
+- `tatarus-envoy::lib::headers::tests::every_separator_spelling_of_an_untrusted_name_is_stripped`
 
 ### MODE-097: Recorded requests are replayed through every data plane; any difference fails the row
 

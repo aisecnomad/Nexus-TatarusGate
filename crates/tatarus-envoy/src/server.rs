@@ -252,7 +252,8 @@ pub enum ExtAuthzOutcome<'c> {
 
 /// Runs Envoy `ext_authz` (Gates 1–3) directly over [`tatarus_pep`]
 /// (`MODE-075`), stripping the untrusted inbound headers, prefixes and
-/// underscore-smuggled spellings `inbound_header_names` lists (`TG-AUD-002`,
+/// separator- or CGI-smuggled spellings `inbound_header_names` lists (see
+/// [`HeaderMutation::strip_untrusted_prefixes`]; `TG-AUD-002`,
 /// `NTG-SWARM-006`).
 ///
 /// This is the only `ext_authz` entry point. It takes the inbound header

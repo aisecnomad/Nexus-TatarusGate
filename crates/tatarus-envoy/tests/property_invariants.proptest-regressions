@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc f1042909473eb13f2b20d155a0a3725d9faaf7682c3316bef162a020555f1766 # shrinks to mode_idx = [0, 0, 0, 0, 0, 1], override_fails_open = None
+cc d9590fe477371f59e410d9a5f5170a2a01d912b331ce8a4922cb261668e1783c # shrinks to suffix = "-", use_underscores = false, upper_case = false

@@ -1564,3 +1564,116 @@ fn a_binding_for_another_backend_is_refused_before_the_intent_and_the_exchange()
         }
     }
 }
+
+/// Spellings an upstream may read as an internal header although Envoy sees
+/// another name: any run of non-alphanumeric bytes between the words, and
+/// the CGI form an upstream that maps non-alphanumerics to `_` produces
+/// (`HTTP_X_TATARUS_SUBJECT`). Each must be stripped by both filters and by
+/// the combined runner; ordinary headers must pass.
+const SEPARATOR_SPELLINGS: [&str; 14] = [
+    "X.Tatarus.Subject",
+    "x__tatarus_subject",
+    "X--Tatarus-Subject",
+    "HTTP_X_TATARUS_SUBJECT",
+    "Http-X-Tatarus-Approved",
+    "x.tatarus.partner.sig",
+    "Mcp.Param.Amount",
+    "MCP~SESSION~ID",
+    "X.Forwarded.For",
+    "x.envoy.internal",
+    "X.Real.IP",
+    "Authoriza.tion",
+    "HTTP_AUTHORIZATION",
+    "Proxy.Authorization",
+];
+
+/// Ordinary headers that no spelling rule may strip.
+const ORDINARY_HEADERS: [&str; 6] = [
+    "Content-Type",
+    "X-Request-Id",
+    "x.request.id",
+    "HTTP_X_REQUEST_ID",
+    "traceparent",
+    "Accept",
+];
+
+fn assert_spellings_stripped(stage: &str, remove_headers: &[String]) {
+    for spelling in SEPARATOR_SPELLINGS {
+        let lower = spelling.to_ascii_lowercase();
+        assert!(
+            remove_headers.contains(&lower),
+            "{stage} kept `{spelling}`: {remove_headers:?}"
+        );
+    }
+    for ordinary in ORDINARY_HEADERS {
+        let lower = ordinary.to_ascii_lowercase();
+        assert!(
+            !remove_headers.contains(&lower),
+            "{stage} stripped the ordinary header `{ordinary}`"
+        );
+    }
+}
+
+#[test]
+fn separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner() {
+    let call = sample_call(Some("tok"), true, true);
+    let names = InboundHeaderNames::new(
+        [":method", ":path", ":authority"]
+            .into_iter()
+            .chain(SEPARATOR_SPELLINGS)
+            .chain(ORDINARY_HEADERS),
+    )
+    .unwrap();
+
+    // ext_authz, then ext_proc, as Envoy calls them.
+    let mut ports = base_ports(true);
+    let ExtAuthzOutcome::Allow {
+        admitted,
+        header_mutation,
+    } = check_ext_authz::<Vec<u8>, _>(&call, &names, &mut ports)
+    else {
+        panic!("expected ext_authz to allow the call");
+    };
+    assert_spellings_stripped("ext_authz", &header_mutation.remove_headers);
+
+    let mut intent = CountingIntent::answering(Ok(()));
+    let mut exchange = CountingExchange::ok("separator-jwt");
+    let ExtProcRequestOutcome::Forward(fwd) = process_ext_proc_request(
+        &call,
+        admitted,
+        &names,
+        &valid_stream_settings(),
+        &sample_binding(),
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    ) else {
+        panic!("expected ext_proc to forward the call");
+    };
+    assert_spellings_stripped("ext_proc", &fwd.header_mutation.remove_headers);
+    assert_eq!(
+        fwd.header_mutation.authorization(),
+        Some("Bearer separator-jwt")
+    );
+    let (_reply, dispatched) = fwd.dispatch();
+    assert!(dispatched.not_sent().take_debt().is_some());
+
+    // Both filters in one call.
+    let mut ports = base_ports(true);
+    let mut intent = CountingIntent::answering(Ok(()));
+    let mut exchange = CountingExchange::ok("separator-jwt");
+    let ExtProcRequestOutcome::Forward(fwd) = run_envoy_request_path(
+        &call,
+        &names,
+        &valid_stream_settings(),
+        &sample_binding(),
+        &mut ports,
+        &mut intent,
+        &mut exchange,
+    ) else {
+        panic!("expected the request path to forward the call");
+    };
+    assert_spellings_stripped("combined runner", &fwd.header_mutation.remove_headers);
+    let (_reply, dispatched) = fwd.dispatch();
+    assert!(dispatched.not_sent().take_debt().is_some());
+}

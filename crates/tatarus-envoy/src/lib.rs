@@ -37,7 +37,8 @@
 //!    `CCA-011`).** Every request-path entry point takes the
 //!    [`DispatchIntentPort`] and the [`InboundHeaderNames`], so the Receipt
 //!    WAL intent is always recorded before the token exchange (`INV-03`) and
-//!    the inbound prefixes and underscore spellings are always stripped. The
+//!    the inbound prefixes and separator or CGI spellings are always
+//!    stripped. The
 //!    `Ports` object must also be a [`RouteAudiencePort`], and a binding
 //!    whose audience is not the Registry's for the call's route, or a hop
 //!    budget the Engine-resolved target cannot spend, is refused before
