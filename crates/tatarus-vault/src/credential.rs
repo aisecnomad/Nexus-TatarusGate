@@ -223,6 +223,9 @@ impl EgressCredential {
 /// blocking weak 1-character secrets and preventing false-positive scrubbing.
 pub const MIN_SECRET_LEN: usize = 8;
 
+/// Compatibility alias for [`MIN_SECRET_LEN`].
+pub const MIN_CREDENTIAL_SECRET_LEN: usize = MIN_SECRET_LEN;
+
 /// Scrubs verbatim, JSON-escaped, URL-percent-encoded (upper/lower), HTML-entity,
 /// and Base64 (standard & URL-safe, padded & unpadded) representations of `secret`,
 /// plus a decoded-text fallback catching mixed `\u00XX` / `%XX` / HTML obfuscation.
@@ -231,6 +234,10 @@ pub const MIN_SECRET_LEN: usize = 8;
 /// single output pass so inserted `replacement` placeholders are never re-scanned
 /// (preventing placeholder corruption or exponential expansion when `secret` is a
 /// substring of `replacement`).
+///
+/// Every secret-derived candidate needle and matched decode buffer is wrapped in
+/// [`Zeroizing`], and span allocation is deferred until a decoded match is
+/// actually detected so benign responses incur zero span-table amplification.
 pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str) -> String {
     if secret.is_empty() || text.is_empty() {
         return text.to_owned();
@@ -266,38 +273,44 @@ pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str)
         }
     }
 
-    // Fallback: decode mixed partial escapes (`\u00XX`, `\/`, `%XX`, HTML entities)
-    // against the original `text` with exact source byte spans so encoded occurrences
-    // are redacted in place without re-scanning any inserted placeholder.
-    let (decoded, spans) = decode_common_escapes_with_spans(text);
-    if decoded.as_str().contains(secret) {
-        let mut found_decoded_span = false;
-        let mut cursor = 0_usize;
-        while let Some(rel) = decoded.as_str().get(cursor..).and_then(|s| s.find(secret)) {
-            let m_start = cursor.saturating_add(rel);
-            let m_end = m_start.saturating_add(secret.len());
-            if let (Some(&(src_start, _)), Some(&(_, src_end))) =
-                (spans.get(m_start), spans.get(m_end.saturating_sub(1)))
-                && src_start < src_end
-                && text.is_char_boundary(src_start)
-                && text.is_char_boundary(src_end)
-            {
-                ranges.push((src_start, src_end));
-                found_decoded_span = true;
+    // Fallback: only decode escapes when `text` actually contains an escape introducer
+    // (`%`, `\`, or `&`), and compute the 16x source-span map ONLY when a decoded
+    // occurrence of `secret` is actually found (eliminating 34x benign-path amplification).
+    if has_escape_introducer(text) {
+        let decoded_once = Zeroizing::new(decode_common_escapes(text));
+        if decoded_once.contains(secret) {
+            drop(decoded_once);
+            let (decoded, spans) = decode_common_escapes_with_spans(text);
+            let decoded = Zeroizing::new(decoded);
+            let mut found_decoded_span = false;
+            let mut cursor = 0_usize;
+            while let Some(rel) = decoded.get(cursor..).and_then(|s| s.find(secret)) {
+                let m_start = cursor.saturating_add(rel);
+                let m_end = m_start.saturating_add(secret.len());
+                if let (Some(&(src_start, _)), Some(&(_, src_end))) =
+                    (spans.get(m_start), spans.get(m_end.saturating_sub(1)))
+                    && src_start < src_end
+                    && text.is_char_boundary(src_start)
+                    && text.is_char_boundary(src_end)
+                {
+                    ranges.push((src_start, src_end));
+                    found_decoded_span = true;
+                }
+                cursor = m_end;
             }
-            cursor = m_end;
-        }
-        if !found_decoded_span {
-            return replacement.to_owned();
+            if !found_decoded_span {
+                return replacement.to_owned();
+            }
+        } else if ranges.is_empty() && has_escape_introducer(&decoded_once) {
+            // Also fail closed on double-encoded escapes in the untouched text.
+            let decoded_twice = Zeroizing::new(decode_common_escapes(&decoded_once));
+            if decoded_twice.contains(secret) {
+                return replacement.to_owned();
+            }
         }
     }
 
     if ranges.is_empty() {
-        // Also fail closed on double-encoded escapes in the untouched text.
-        let (decoded_twice, _) = decode_common_escapes_with_spans(decoded.as_str());
-        if decoded_twice.as_str().contains(secret) {
-            return replacement.to_owned();
-        }
         return text.to_owned();
     }
 
@@ -337,6 +350,12 @@ pub(crate) fn scrub_secret_variants(text: &str, secret: &str, replacement: &str)
     rebuilt
 }
 
+fn has_escape_introducer(text: &str) -> bool {
+    text.as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'%' | b'\\' | b'&'))
+}
+
 fn untouched_slice_reveals_secret(slice: &str, secret: &str) -> bool {
     if slice.is_empty() {
         return false;
@@ -344,12 +363,18 @@ fn untouched_slice_reveals_secret(slice: &str, secret: &str) -> bool {
     if slice.contains(secret) {
         return true;
     }
-    let (once, _) = decode_common_escapes_with_spans(slice);
-    if once.as_str().contains(secret) {
+    if !has_escape_introducer(slice) {
+        return false;
+    }
+    let once = Zeroizing::new(decode_common_escapes(slice));
+    if once.contains(secret) {
         return true;
     }
-    let (twice, _) = decode_common_escapes_with_spans(once.as_str());
-    twice.as_str().contains(secret)
+    if !has_escape_introducer(&once) {
+        return false;
+    }
+    let twice = Zeroizing::new(decode_common_escapes(&once));
+    twice.contains(secret)
 }
 
 fn json_escape_inner(s: &str) -> String {
@@ -463,73 +488,85 @@ fn base64_encode(input: &[u8], url_safe: bool, pad: bool) -> String {
     out
 }
 
-fn decode_common_escapes_with_spans(text: &str) -> (Zeroizing<String>, Vec<(usize, usize)>) {
-    const HTML_ENTITIES: [(&[u8], char); 7] = [
-        (b"&amp;", '&'),
-        (b"&lt;", '<'),
-        (b"&gt;", '>'),
-        (b"&quot;", '"'),
-        (b"&#39;", '\''),
-        (b"&#x27;", '\''),
-        (b"&#X27;", '\''),
-    ];
+const HTML_ENTITIES: [(&[u8], char); 8] = [
+    (b"&amp;", '&'),
+    (b"&lt;", '<'),
+    (b"&gt;", '>'),
+    (b"&quot;", '"'),
+    (b"&apos;", '\''),
+    (b"&#39;", '\''),
+    (b"&#x27;", '\''),
+    (b"&#X27;", '\''),
+];
+
+fn decode_next_escape(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+    let &b = bytes.get(i)?;
+    if b == b'&'
+        && let Some(rest) = bytes.get(i..)
+        && let Some((pat, ch)) = HTML_ENTITIES.iter().find(|(pat, _)| rest.starts_with(pat))
+    {
+        return Some((*ch, i.saturating_add(pat.len())));
+    }
+    if b == b'\\'
+        && let Some(&next) = bytes.get(i.saturating_add(1))
+    {
+        match next {
+            b'"' | b'\\' | b'/' => return Some((char::from(next), i.saturating_add(2))),
+            b'u' => {
+                if let Some(hex_slice) = bytes.get(i.saturating_add(2)..i.saturating_add(6))
+                    && hex_slice.iter().all(u8::is_ascii_hexdigit)
+                    && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+                    && let Ok(code) = u32::from_str_radix(hex_str, 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    return Some((ch, i.saturating_add(6)));
+                }
+            }
+            _ => {}
+        }
+    } else if b == b'%'
+        && let Some(hex_slice) = bytes.get(i.saturating_add(1)..i.saturating_add(3))
+        && hex_slice.iter().all(u8::is_ascii_hexdigit)
+        && let Ok(hex_str) = std::str::from_utf8(hex_slice)
+        && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        && (val.is_ascii_graphic() || val == b' ')
+    {
+        return Some((char::from(val), i.saturating_add(3)));
+    }
+    None
+}
+
+fn decode_common_escapes(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut out = Zeroizing::new(String::with_capacity(bytes.len()));
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(bytes.len());
+    let mut out = String::with_capacity(bytes.len());
     let mut i = 0_usize;
     while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
-        if b == b'&'
-            && let Some(rest) = bytes.get(i..)
-            && let Some((pat, ch)) = HTML_ENTITIES.iter().find(|(pat, _)| rest.starts_with(pat))
-        {
-            let end = i.saturating_add(pat.len());
-            out.push(*ch);
-            for _ in 0..ch.len_utf8() {
-                spans.push((i, end));
-            }
+        if let Some((ch, end)) = decode_next_escape(bytes, i) {
+            out.push(ch);
             i = end;
             continue;
         }
-        if b == b'\\'
-            && let Some(&next) = bytes.get(i.saturating_add(1))
-        {
-            match next {
-                b'"' | b'\\' | b'/' => {
-                    let end = i.saturating_add(2);
-                    out.push(char::from(next));
-                    spans.push((i, end));
-                    i = end;
-                    continue;
-                }
-                b'u' => {
-                    if let Some(hex_slice) = bytes.get(i.saturating_add(2)..i.saturating_add(6))
-                        && let Ok(hex_str) = std::str::from_utf8(hex_slice)
-                        && let Ok(code) = u32::from_str_radix(hex_str, 16)
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        let end = i.saturating_add(6);
-                        out.push(ch);
-                        for _ in 0..ch.len_utf8() {
-                            spans.push((i, end));
-                        }
-                        i = end;
-                        continue;
-                    }
-                }
-                _ => {}
+        if let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn decode_common_escapes_with_spans(text: &str) -> (String, Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if let Some((ch, end)) = decode_next_escape(bytes, i) {
+            out.push(ch);
+            for _ in 0..ch.len_utf8() {
+                spans.push((i, end));
             }
-        } else if b == b'%'
-            && let Some(hex_slice) = bytes.get(i.saturating_add(1)..i.saturating_add(3))
-            && let Ok(hex_str) = std::str::from_utf8(hex_slice)
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-            && (val.is_ascii_graphic() || val == b' ')
-        {
-            let end = i.saturating_add(3);
-            out.push(char::from(val));
-            spans.push((i, end));
             i = end;
             continue;
         }
@@ -580,7 +617,7 @@ mod tests {
     const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 
     #[test]
-    fn rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug() {
+    fn rejects_refresh_tokens_expired_overlong_short_secrets_and_crlf_and_redacts_debug() {
         assert!(matches!(
             EgressCredential::new(
                 "authorization",
@@ -620,6 +657,22 @@ mod tests {
             Err(CredentialError::InvalidSecretValue)
         ));
 
+        // Short secrets below MIN_SECRET_LEN (including 7-byte boundary) are rejected.
+        for short in ["", "a", "123456", "1234567"] {
+            assert!(matches!(
+                EgressCredential::new(
+                    "authorization",
+                    "Bearer",
+                    short.to_owned(),
+                    CredentialKind::ShortLivedAccessToken,
+                    T0.plus(Duration::from_secs(60)),
+                    T0,
+                    DEFAULT_MAX_CREDENTIAL_TTL,
+                ),
+                Err(CredentialError::InvalidSecretValue)
+            ));
+        }
+
         let cred = EgressCredential::new(
             "Authorization",
             "Bearer",
@@ -637,6 +690,46 @@ mod tests {
             cred.scrub_agent_visible_text("upstream echoed canary_tok_987654321 in error"),
             "upstream echoed [REDACTED_BROKERED_CREDENTIAL] in error"
         );
+    }
+
+    #[test]
+    fn egress_credential_scrubs_percent_json_go_html_and_base64_encodings() {
+        let secret = "sk/a&b<c>\"'9876";
+        let cred = EgressCredential::new(
+            "authorization",
+            "Bearer",
+            secret.to_owned(),
+            CredentialKind::ShortLivedApiKey,
+            T0.plus(Duration::from_secs(60)),
+            T0,
+            DEFAULT_MAX_CREDENTIAL_TTL,
+        )
+        .unwrap();
+        let pct_upper = percent_encode_non_unreserved(secret, true);
+        let pct_lower = percent_encode_non_unreserved(secret, false);
+        let json_slash = json_escape_inner(secret);
+        let json_go = "sk/a\\u0026b\\u003cc\\u003e\\\"'9876";
+        let html = html_escape(secret);
+        let b64_std = base64_encode(secret.as_bytes(), false, true);
+        let b64_url = base64_encode(secret.as_bytes(), true, false);
+
+        for (label, encoded) in [
+            ("pct_upper", pct_upper.as_str()),
+            ("pct_lower", pct_lower.as_str()),
+            ("json_slash", json_slash.as_str()),
+            ("json_go", json_go),
+            ("html", html.as_str()),
+            ("b64_std", b64_std.as_str()),
+            ("b64_url", b64_url.as_str()),
+        ] {
+            let out = cred.scrub_agent_visible_text(&format!("echo:{encoded}:end"));
+            assert_eq!(
+                out, "echo:[REDACTED_BROKERED_CREDENTIAL]:end",
+                "encoding {label} leaked"
+            );
+        }
+        // Signed hex escapes (`\u+041`, `%+A`) must not be decoded as valid hex.
+        assert_eq!(decode_common_escapes("\\u+041%+A"), "\\u+041%+A");
     }
 
     #[test]

@@ -1,5 +1,4 @@
 //! Gate 4, "A drifted tool is hidden": the verdict on a served tool list.
-#![allow(deprecated)]
 
 use proptest::prelude::*;
 use tatarus_canon::{Object, Value};

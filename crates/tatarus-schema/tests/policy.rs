@@ -671,4 +671,63 @@ fn composed_properties_under_applicators_and_sibling_ref_are_listed_as_opaque() 
         .map(|p| p.pointer.as_str())
         .collect();
     assert_eq!(sibling_opaque, vec!["/hidden_arg"]);
+
+    // Nested composed property added to an existing readable object must be surfaced as opaque.
+    let nested_composed = compiled(json!({
+        "type": "object",
+        "properties": {
+            "nested": {
+                "type": "object",
+                "properties": {"x": {"type": "string"}}
+            }
+        },
+        "allOf": [{
+            "properties": {
+                "nested": {
+                    "properties": {"secret": {"type": "string"}}
+                }
+            }
+        }]
+    }));
+    let nested_opaque: Vec<&str> = nested_composed
+        .opaque_properties()
+        .iter()
+        .map(|p| p.pointer.as_str())
+        .collect();
+    assert!(
+        nested_opaque.contains(&"/nested/secret"),
+        "{nested_opaque:?}"
+    );
+
+    // `required`-only composed branch must also surface hidden required property as opaque.
+    let req_only = compiled(json!({
+        "type": "object",
+        "properties": {"visible": {"type": "string"}},
+        "allOf": [{"required": ["hidden_required"]}]
+    }));
+    let req_opaque: Vec<&str> = req_only
+        .opaque_properties()
+        .iter()
+        .map(|p| p.pointer.as_str())
+        .collect();
+    assert!(req_opaque.contains(&"/hidden_required"), "{req_opaque:?}");
+
+    // `anyOf: [object, null]` with sibling `properties` must not silently hide sibling fields.
+    let nullable_sibling = compiled(json!({
+        "properties": {
+            "wrap": {
+                "anyOf": [
+                    {"type": "object", "properties": {"visible": {"type": "string"}}},
+                    {"type": "null"}
+                ],
+                "properties": {"hidden": {"type": "string"}}
+            }
+        }
+    }));
+    let ns_opaque: Vec<&str> = nullable_sibling
+        .opaque_properties()
+        .iter()
+        .map(|p| p.pointer.as_str())
+        .collect();
+    assert!(ns_opaque.contains(&"/wrap"), "{ns_opaque:?}");
 }

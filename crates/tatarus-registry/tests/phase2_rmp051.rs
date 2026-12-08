@@ -1064,3 +1064,31 @@ fn cross_language_registry_fixture_loads_in_rust() {
     assert_eq!(r2.backends().len(), 1);
     assert_eq!(r2.remote_saas_mcp().len(), 1);
 }
+
+#[test]
+fn image_repository_rejects_mixed_oci_separators() {
+    for bad in [
+        "ghcr.io/org/a.-b",
+        "ghcr.io/org/a-.b",
+        "ghcr.io/org/a-_b",
+        "ghcr.io/org/a-__b",
+        "ghcr.io/org/a_.b",
+        "ghcr.io/org/a._b",
+        "ghcr.io/org/a___b",
+    ] {
+        assert!(
+            ImageRepository::parse(bad).is_err(),
+            "mixed OCI separator repository must be rejected: {bad}"
+        );
+    }
+    for good in [
+        "ghcr.io/org/a--b",
+        "ghcr.io/org/a__b",
+        "ghcr.io/org/a.b_c-d",
+    ] {
+        assert!(
+            ImageRepository::parse(good).is_ok(),
+            "valid OCI repository rejected: {good}"
+        );
+    }
+}

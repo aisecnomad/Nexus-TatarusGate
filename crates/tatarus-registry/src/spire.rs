@@ -165,6 +165,15 @@ fn validate_registry_host(segment: &str) -> Result<(), ImageRepositoryError> {
 }
 
 fn validate_path_segment(seg: &str) -> Result<(), ImageRepositoryError> {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum SepState {
+        Alnum,
+        Dot,
+        Underscore1,
+        Underscore2,
+        Dash,
+    }
+
     if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
         return Err(ImageRepositoryError::ForbiddenCharacters);
     }
@@ -176,33 +185,25 @@ fn validate_path_segment(seg: &str) -> Result<(), ImageRepositoryError> {
     {
         return Err(ImageRepositoryError::InvalidSegment);
     }
-    let mut prev_sep = false;
-    let mut underscore_run: usize = 0;
+    let mut state = SepState::Alnum;
     for &b in bytes {
-        if b.is_ascii_lowercase() || b.is_ascii_digit() {
-            prev_sep = false;
-            underscore_run = 0;
+        state = if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            SepState::Alnum
+        } else if b == b'.' && state == SepState::Alnum {
+            SepState::Dot
         } else if b == b'_' {
-            underscore_run = underscore_run.saturating_add(1);
-            if underscore_run > 2 || (prev_sep && underscore_run == 1) {
-                return Err(ImageRepositoryError::InvalidSegment);
+            match state {
+                SepState::Alnum => SepState::Underscore1,
+                SepState::Underscore1 => SepState::Underscore2,
+                SepState::Dot | SepState::Underscore2 | SepState::Dash => {
+                    return Err(ImageRepositoryError::InvalidSegment);
+                }
             }
-            prev_sep = true;
-        } else if b == b'.' {
-            if prev_sep {
-                return Err(ImageRepositoryError::InvalidSegment);
-            }
-            prev_sep = true;
-            underscore_run = 0;
-        } else if b == b'-' {
-            if prev_sep && underscore_run > 0 {
-                return Err(ImageRepositoryError::InvalidSegment);
-            }
-            prev_sep = false;
-            underscore_run = 0;
+        } else if b == b'-' && matches!(state, SepState::Alnum | SepState::Dash) {
+            SepState::Dash
         } else {
             return Err(ImageRepositoryError::InvalidSegment);
-        }
+        };
     }
     Ok(())
 }

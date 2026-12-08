@@ -14,7 +14,8 @@ use thiserror::Error;
 use zeroize::Zeroize;
 
 use crate::auth::{
-    CallerRole, MAX_REF_LEN, ReleaseProof, VaultSecretRef, compute_call_approval_digest,
+    CallerRole, ReleaseProof, VaultSecretRef, VerifiedReleaseProof, compute_call_approval_digest,
+    is_valid_proof_id,
 };
 use crate::credential::{
     CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,
@@ -99,6 +100,28 @@ pub struct CredentialReleaseRequest<'a> {
     /// it is about to forward and never copy it from caller or agent input:
     /// the broker can recompute `H` from the value it is given but cannot
     /// check that the value describes the request actually sent.
+    pub action_digest: Option<Sha256Digest>,
+}
+
+/// Request sent by the egress boundary to [`VaultBroker::release_for_egress_verified`]
+/// using a sealed [`VerifiedReleaseProof`] (`F101-3`, `TG-AUD-019`).
+#[derive(Debug, Clone)]
+pub struct VerifiedCredentialReleaseRequest<'a> {
+    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
+    pub caller_role: CallerRole,
+    /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
+    pub route_kind: RouteKind,
+    /// Target backend receiving the outbound call.
+    pub target_backend: &'a BackendName,
+    /// Whether this target needs a brokered third-party credential (`ARCH-179`).
+    pub requires_brokered_credential: bool,
+    /// External vault secret reference (present when `requires_brokered_credential`).
+    pub secret_ref: Option<&'a VaultSecretRef>,
+    /// Sealed authorization proof produced by a [`crate::ReleaseProofVerifier`].
+    pub proof: Option<&'a VerifiedReleaseProof>,
+    /// Optional caller assertion of the approval digest `H` the proof must carry.
+    pub required_approval_digest: Option<Sha256Digest>,
+    /// Digest of the concrete action this release serves (`CCA-005`, `NTG-SWARM-002`).
     pub action_digest: Option<Sha256Digest>,
 }
 
@@ -469,6 +492,29 @@ impl VaultBroker {
         self.max_credential_ttl
     }
 
+    /// Evaluates a sealed [`VerifiedCredentialReleaseRequest`] (requiring a
+    /// [`VerifiedReleaseProof`] minted by a [`crate::ReleaseProofVerifier`]) and
+    /// releases a short-lived third-party credential strictly for egress injection
+    /// at explicit timestamp `now` (`F101-3`, `TG-AUD-019`).
+    pub fn release_for_egress_verified(
+        &mut self,
+        request: &VerifiedCredentialReleaseRequest<'_>,
+        vault: &mut dyn ExternalVaultPort,
+        now: UnixMillis,
+    ) -> ReleaseOutcome {
+        let inner_request = CredentialReleaseRequest {
+            caller_role: request.caller_role,
+            route_kind: request.route_kind,
+            target_backend: request.target_backend,
+            requires_brokered_credential: request.requires_brokered_credential,
+            secret_ref: request.secret_ref,
+            proof: request.proof.map(VerifiedReleaseProof::as_proof),
+            required_approval_digest: request.required_approval_digest,
+            action_digest: request.action_digest,
+        };
+        self.release_for_egress(&inner_request, vault, now)
+    }
+
     /// Evaluates authorization proofs and releases a short-lived third-party
     /// credential strictly for egress injection at explicit timestamp `now`.
     pub fn release_for_egress(
@@ -525,7 +571,7 @@ impl VaultBroker {
             ReleaseProof::CallHandle(handle) => handle.handle_id.as_str(),
             ReleaseProof::DelegationToken(token) => token.token_id.as_str(),
         };
-        if proof_id.is_empty() || proof_id.len() > MAX_REF_LEN {
+        if !is_valid_proof_id(proof_id) {
             return ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyError,
