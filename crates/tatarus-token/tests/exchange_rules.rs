@@ -312,7 +312,6 @@ impl World {
             cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
             act: None,
             approval: None,
-            session_started_at: None,
         }
     }
 
@@ -590,38 +589,30 @@ fn a_parent_of_another_tree_or_subject_is_refused() {
 }
 
 #[test]
-fn an_expired_parent_is_refused_at_its_exp_and_not_before() {
-    // Under parent-expiry attenuation (`TG-AUD-011`, `CCA-025`), a child cannot
-    // outlive its parent AND every minted token must have at least `MIN_TOKEN_LIFETIME` (1 s).
-    // Thus the parent is accepted up through `exp - 1 s`, and refused with `ParentExpired`
-    // once less than 1 s remains (including at `exp`).
+fn a_parent_is_refused_from_its_last_second_on_and_not_before() {
+    // The tree outlives the parent here, so the parent's expiry is what
+    // binds. A child expires no later than its parent, so the parent's last
+    // second is too late: the child would have less than a second to live.
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
     let request = ask(RECONCILER, "agent:invoke");
     let exp = UnixMillis::from_secs(world.root().exp);
-    assert!(
-        world
-            .run(
-                &coordinator,
-                &world.root(),
-                &request,
-                exp.minus(Duration::from_secs(1))
-            )
-            .is_ok()
-    );
-    assert_eq!(
-        refused(world.run(
-            &coordinator,
-            &world.root(),
-            &request,
-            exp.minus(Duration::from_millis(999))
-        )),
-        ExchangeError::ParentExpired
-    );
-    assert_eq!(
-        refused(world.run(&coordinator, &world.root(), &request, exp)),
-        ExchangeError::ParentExpired
-    );
+    let last_second = exp.minus(Duration::from_secs(1));
+    let minted = world
+        .run(&coordinator, &world.root(), &request, last_second)
+        .unwrap();
+    assert_eq!(minted.claims.exp, world.root().exp);
+    for now in [
+        last_second.plus(Duration::from_millis(1)),
+        exp.minus(Duration::from_millis(1)),
+        exp,
+        exp.plus(Duration::from_secs(1)),
+    ] {
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &request, now)),
+            ExchangeError::ParentExpired
+        );
+    }
 }
 
 #[test]
@@ -784,17 +775,18 @@ fn no_token_is_minted_with_less_than_a_second_to_live() {
         "exactly a second left"
     );
 
-    // A session's end is only ever brought forward, so a new tree.
+    // A session's end is only ever brought forward, so a new tree. It ends
+    // while the parent still has half its life, so the tree is what binds.
     let mut world = World::new();
-    world.tree.end_session(NOW.plus(secs(60)));
+    world.tree.end_session(NOW.plus(secs(30)));
     assert_eq!(
-        refused(world.run(&coordinator, &world.root(), &request, NOW.plus(ms(59_999)))),
+        refused(world.run(&coordinator, &world.root(), &request, NOW.plus(ms(29_999)))),
         ExchangeError::TreeEnded
     );
     let minted = world
-        .run(&coordinator, &world.root(), &request, NOW.plus(ms(59_000)))
+        .run(&coordinator, &world.root(), &request, NOW.plus(ms(29_000)))
         .unwrap();
-    assert_eq!(minted.claims.exp, NOW.as_secs() + 60);
+    assert_eq!(minted.claims.exp, NOW.as_secs() + 30);
 
     // Away from the tree's end, the shortest lifetime a request may ask for
     // leaves at least a second at any millisecond of the mint.
@@ -882,10 +874,10 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
 }
 
 #[test]
-fn a_child_is_capped_at_its_parents_remaining_lifetime_and_tree_end() {
-    // Enforces normative temporal attenuation (`TG-AUD-011`, `INV-02`, `CCA-025`):
-    // `exp = min(now + ttl, parent.exp, tree.ends_at())`. Renewal without a parent
-    // token is the distinct path for work outliving a single hop's token.
+fn a_child_expires_no_later_than_its_parent() {
+    // `exp = min(now + ttl, parent.exp, tree.ends_at())` (INV-02 vector 2.1).
+    // Work that outlives one hop's token is renewed: a child that outlived
+    // its parent would keep authority the parent's holder no longer has.
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
     let mut parent = world.root();
@@ -910,23 +902,72 @@ fn a_child_is_capped_at_its_parents_remaining_lifetime_and_tree_end() {
 }
 
 #[test]
-fn a_parent_with_less_than_one_second_left_is_refused_without_charging_tree() {
-    // `CCA-025`: `MIN_TOKEN_LIFETIME` (1s) must be checked *after* capping `exp` at
-    // `parent.exp`, refusing sub-second children as `ParentExpired` before charging the tree.
+fn a_parent_with_less_than_a_second_left_is_not_exchanged() {
+    // `exp` is in whole seconds. A parent that expires at the next whole
+    // second has not expired 900 ms into this one, and a child capped at it
+    // would live 100 ms: useless to its holder, and charged to the tree.
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
-    let now_subsec = UnixMillis(NOW.0 + 900);
     let mut parent = world.root();
-    parent.exp = NOW.as_secs() + 1; // 100 ms remaining at now_subsec!
-    let calls_before = world.tree.calls_made();
-    let err = refused(world.run(
-        &coordinator,
-        &parent,
-        &ask(RECONCILER, "agent:invoke"),
-        now_subsec,
-    ));
-    assert_eq!(err, ExchangeError::ParentExpired);
-    assert_eq!(world.tree.calls_made(), calls_before);
+    parent.exp = NOW.as_secs() + 1;
+    let request = ask(RECONCILER, "agent:invoke");
+
+    // A whole second is the least a child may have, and it is all this one
+    // gets.
+    let minted = world.run(&coordinator, &parent, &request, NOW).unwrap();
+    assert_eq!(minted.claims.exp, parent.exp);
+    assert_eq!(minted.tree.calls_made(), world.tree.calls_made() + 1);
+
+    for late in [1, 100, 900, 999] {
+        let now = NOW.plus(Duration::from_millis(late));
+        assert_eq!(
+            refused(world.run(&coordinator, &parent, &request, now)),
+            ExchangeError::ParentExpired,
+            "{late} ms into the parent's last second"
+        );
+    }
+}
+
+#[test]
+fn the_parents_expiry_is_asked_before_the_trees_end() {
+    // The parent's expiry needs nothing the Token Service stores, so it is
+    // asked first, before the tree is read. Which refusal a caller sees at
+    // the end of a tree follows from that order.
+    let ms = Duration::from_millis;
+    let coordinator = World::new().caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(RECONCILER, "agent:invoke");
+
+    // A parent that expires with its tree, which is the common case since
+    // every token is capped at the tree's end. In their last second, and
+    // after it, the answer is the parent's: the same before and after the
+    // tree ends.
+    let mut world = World::new();
+    let end = UnixMillis::from_secs(world.root().exp);
+    world.tree.end_session(end);
+    assert_eq!(world.tree.ends_at(), end);
+    for now in [end.minus(ms(999)), end.minus(ms(1)), end, end.plus(secs(1))] {
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &request, now)),
+            ExchangeError::ParentExpired
+        );
+    }
+    // A second before that, the child is minted and expires with both.
+    let minted = world
+        .run(&coordinator, &world.root(), &request, end.minus(secs(1)))
+        .unwrap();
+    assert_eq!(minted.claims.exp, world.root().exp);
+
+    // A tree cut short while the parent is still good, as a logout does:
+    // the parent is not what stops the exchange, and the answer says so.
+    let mut world = World::new();
+    world.tree.end_session(NOW.plus(secs(10)));
+    assert!(world.root().exp > NOW.as_secs() + 10);
+    for now in [NOW.plus(ms(9_001)), NOW.plus(secs(10)), NOW.plus(secs(11))] {
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &request, now)),
+            ExchangeError::TreeEnded
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -45,6 +45,31 @@
 //!   `Retry-After`), while a malformed exchange reply returns HTTP `403`
 //!   (`Reason::PolicyError`), matching `tatarus_pep`'s outage-vs-refusal table.
 //!
+//! # Concurrency model and mid-flight revocation (`TG-AUD-091`)
+//!
+//! Envoy runs `ext_authz` (gates 1 to 3) and then `ext_proc` (gates 4 to 8)
+//! for one request, as two calls. The revocation list can change between
+//! them: a token that `ext_authz` admitted may be revoked by the time
+//! `ext_proc` runs.
+//!
+//! **What is caught.** `ext_proc` does not reuse what `ext_authz` saw. After
+//! the Engine's reply it asks [`tatarus_pep::Ports::revocation_at_dispatch`]
+//! for the list as it is then and gives the answer to `Cleared::revocation`.
+//! A revocation that lands between the two filters is refused there, before
+//! the dispatch intent is written and before a credential is exchanged.
+//!
+//! **What the adapter must do.** Read that view when the port is called. A
+//! view cached from the `ext_authz` call says nothing that gate 2 has not
+//! already judged.
+//!
+//! **What is left.** This crate does not look again after
+//! `Cleared::revocation`. A revocation that lands while the intent is written
+//! and the credential exchanged does not stop this call. What limits the call
+//! is the credential it is sent with: the adapter gives the exchange at most
+//! [`TOKEN_EXCHANGE_DEADLINE`], the Token Service mints a short-lived
+//! credential, and `ext_proc` injects it only if it is bound to this call's
+//! audience, tree and sender key ([`ExchangedCredential`]).
+//!
 //! # What this crate does not do
 //!
 //! It does not open a gRPC socket (`tonic` / Envoy protobuf wire server),

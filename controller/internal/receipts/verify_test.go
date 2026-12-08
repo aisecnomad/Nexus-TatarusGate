@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/ed25519util"
 	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/jcs"
 )
 
@@ -226,7 +227,7 @@ func TestVerifySingleSignerRejectsMidChainSignerSwitch(t *testing.T) {
 }
 
 func TestRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
-	for i, base := range smallOrderEd25519 {
+	for i, base := range ed25519util.SmallOrderPoints() {
 		for _, signBit := range []byte{0x00, 0x80} {
 			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
 			copy(pub, base[:])
@@ -253,7 +254,8 @@ func TestRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
 	for _, low := range offsets {
 		for _, signBit := range []byte{0x00, 0x80} {
 			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
-			copy(pub, ed25519FieldPrime[:])
+			fp := ed25519util.FieldPrime()
+			copy(pub, fp[:])
 			pub[0] = low
 			pub[31] |= signBit
 

@@ -24,11 +24,21 @@ use tatarus_trust::{
 };
 
 /// Schema identifier for the Phase 1 minimal signed entry file (`RMP-043`).
-pub const MINIMAL_ENTRY_SCHEMA: &str = "tatarusgate/minimal-entry-catalog/v1";
+///
+/// `v2` is `v1` with one more member: an agent's
+/// [`supported_scopes`](MinimalAgentEntry::supported_scopes), which a grant toward the agent
+/// is held to. A `v1` file is refused ([`CatalogError::InvalidHeader`]): where it grants a
+/// scope toward an agent, the agent declared none, and a reader that does not know the
+/// member cannot read a file that carries it. Sign the file again as `v2`, with the scopes
+/// each called agent accepts.
+pub const MINIMAL_ENTRY_SCHEMA: &str = "tatarusgate/minimal-entry-catalog/v2";
 
-/// Production minimum number of distinct `Role::RegistryReviewer` signatures required
-/// to admit a signed entry catalog (`DEL-084`, `RMP-043`, `CCA-026`).
-pub const PRODUCTION_MIN_REVIEWERS: usize = 2;
+/// The fewest registry reviewers whose signatures an entry file needs.
+///
+/// The file carries each agent's grants and its state isolation, and two reviewers sign those
+/// together (Architecture specification, "Roots and state isolation"; `DEL-084`). A caller may
+/// ask for more and cannot ask for fewer.
+pub const MIN_ENTRY_REVIEWERS: usize = 2;
 
 /// Agent entry in the Phase 1 minimal signed entry file (`RMP-028`, `RMP-031`, `RMP-043`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +61,11 @@ pub struct MinimalAgentEntry {
     /// Maximum hop budget a root started for this agent may request (`<= HOPS_CEILING`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hops: Option<u8>,
+    /// Scopes this agent defines and accepts when another agent calls it. A grant toward this
+    /// agent may name only these, as a grant toward a backend may name only the backend's
+    /// `supported_scopes`. An agent that is never called declares none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub supported_scopes: BTreeSet<ScopeName>,
     /// Approved outbound `(target_backend -> allowed_scopes)` grants.
     pub allowed_targets: BTreeMap<BackendName, BTreeSet<ScopeName>>,
 }
@@ -131,10 +146,11 @@ pub enum CatalogError {
     #[error("duplicate resource URI `{0}`")]
     DuplicateResourceUri(ResourceUri),
     /// An entry declares a namespace other than the one its workload identity is in. Tenant
-    /// revocation (`REV-020`, `REV-021`) acts on the declared namespace, so the two must agree (`CC-SWARM-029`).
+    /// revocation (`REV-020`, `REV-021`) acts on the declared namespace, so the two must agree.
     #[error("entry `{0}` declares a namespace its workload identity is not in")]
     NamespaceMismatch(BackendName),
-    /// An agent grant names an unknown backend or a scope that backend does not support.
+    /// An agent grant names a target that is not registered, an agent that cannot be called, or
+    /// a scope the target does not accept.
     #[error("agent `{agent}` grant to `{backend}` references unknown backend or unsupported scope")]
     InvalidGrantTarget {
         /// Agent entry name.
@@ -162,7 +178,7 @@ pub struct SignedEntryCatalog {
     version: u64,
     trust_domain: TrustDomain,
     digest: Sha256Digest,
-    verified_signers: usize,
+    reviewers: usize,
     edge_initiators: BTreeSet<SpiffeId>,
     forwarding_gateways: BTreeSet<SpiffeId>,
     agents_by_spiffe: BTreeMap<SpiffeId, MinimalAgentEntry>,
@@ -171,17 +187,50 @@ pub struct SignedEntryCatalog {
     backends_by_uri: BTreeMap<ResourceUri, MinimalBackendEntry>,
 }
 
+/// Checks that every grant of `agent` names a registered target and only scopes that target
+/// accepts: a backend's `supported_scopes`, or those of an agent that can be called.
+///
+/// The scopes granted toward a target set the ceiling of every tree that reaches it, so a scope
+/// the target never defined must not get in through a grant.
+fn check_grants(
+    agent: &MinimalAgentEntry,
+    backends_by_name: &BTreeMap<BackendName, MinimalBackendEntry>,
+    agents_by_name: &BTreeMap<BackendName, MinimalAgentEntry>,
+) -> Result<(), CatalogError> {
+    for (target, scopes) in &agent.allowed_targets {
+        // A candidate is not in the catalog yet, and may still grant toward itself.
+        let callee = agents_by_name
+            .get(target)
+            .or_else(|| (*target == agent.name).then_some(agent));
+        let accepted = match (backends_by_name.get(target), callee) {
+            (Some(backend), _) => Some(&backend.supported_scopes),
+            // An agent with no audience cannot be called.
+            (None, Some(callee)) => callee
+                .resource_uri
+                .is_some()
+                .then_some(&callee.supported_scopes),
+            (None, None) => None,
+        };
+        if !accepted.is_some_and(|accepted| scopes.is_subset(accepted)) {
+            return Err(CatalogError::InvalidGrantTarget {
+                agent: agent.name.clone(),
+                backend: target.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl SignedEntryCatalog {
     /// Verifies and loads a signed entry catalog from raw DSSE envelope bytes (`RMP-043`).
     ///
-    /// Enforces at least `min_reviewers.max(PRODUCTION_MIN_REVIEWERS)` (`>= 2`, `DEL-084`,
-    /// `CCA-026`) distinct `Role::RegistryReviewer` signatures. Any byte alteration in the
+    /// Requires the signatures of `min_reviewers` distinct `Role::RegistryReviewer` signers, and
+    /// of [`MIN_ENTRY_REVIEWERS`] where `min_reviewers` is lower. Any byte alteration in the
     /// envelope or payload is refused.
     ///
     /// # Errors
-    /// Returns [`CatalogError`] on tampered bytes, bad signatures, insufficient reviewers,
-    /// trust-domain mismatch, SPIFFE namespace mismatch (`CC-SWARM-029`), duplicate `SpiffeId`
-    /// (`RMP-028`, `CCA-026`), duplicate `ResourceUri`, or invalid grants.
+    /// Returns [`CatalogError`] on tampered bytes, bad signatures, trust-domain mismatch,
+    /// duplicate `SpiffeId` (`RMP-028`), duplicate `ResourceUri`, or invalid grants.
     pub fn load_from_bytes(
         envelope_bytes: &[u8],
         roots: &TrustRoots,
@@ -203,9 +252,6 @@ impl SignedEntryCatalog {
 
     /// Verifies and loads a [`SignedEntryCatalog`] from a parsed DSSE [`Envelope`].
     ///
-    /// Always enforces at least [`PRODUCTION_MIN_REVIEWERS`] (`2`) distinct
-    /// `Role::RegistryReviewer` signatures (`CCA-026`).
-    ///
     /// # Errors
     /// Returns [`CatalogError`] if signature verification or structural validation fails.
     pub fn load_envelope(
@@ -214,8 +260,10 @@ impl SignedEntryCatalog {
         min_reviewers: usize,
         as_of: UnixMillis,
     ) -> Result<Self, CatalogError> {
-        let required = min_reviewers.max(PRODUCTION_MIN_REVIEWERS);
-        let (doc, verified_stmt) = verify_and_parse::<MinimalEntryCatalogDoc>(
+        // The floor is not the caller's to lower: a deployment that passed one, or none, would
+        // otherwise load a file a single person wrote.
+        let required = min_reviewers.max(MIN_ENTRY_REVIEWERS);
+        let (doc, verified) = verify_and_parse::<MinimalEntryCatalogDoc>(
             envelope,
             roots,
             payload_type::REGISTRY,
@@ -223,16 +271,15 @@ impl SignedEntryCatalog {
             required,
             as_of,
         )?;
-        let verified_signers = verified_stmt.signers().len();
         let digest = sha256(&envelope.payload);
-        Self::validate_and_index(doc, roots.trust_domain(), digest, verified_signers)
+        Self::validate_and_index(doc, roots.trust_domain(), digest, verified.signers().len())
     }
 
     fn validate_and_index(
         doc: MinimalEntryCatalogDoc,
         expected_domain: &TrustDomain,
         digest: Sha256Digest,
-        verified_signers: usize,
+        reviewers: usize,
     ) -> Result<Self, CatalogError> {
         if doc.schema != MINIMAL_ENTRY_SCHEMA || doc.version == 0 {
             return Err(CatalogError::InvalidHeader);
@@ -249,15 +296,16 @@ impl SignedEntryCatalog {
             }
         }
 
-        // `CCA-026`: An edge initiator may never simultaneously hold forwarding-gateway authority.
-        if let Some(overlap) = doc
+        // One identity, one part. An edge initiator starts trees and a forwarding gateway
+        // vouches for the actor of an exchange; a workload that was both could open a tree and
+        // then speak for any agent in it.
+        if let Some(both) = doc
             .edge_initiators
             .intersection(&doc.forwarding_gateways)
             .next()
         {
-            return Err(CatalogError::DuplicateWorkloadIdentity(overlap.clone()));
+            return Err(CatalogError::DuplicateWorkloadIdentity(both.clone()));
         }
-
         let mut claimed_identities: BTreeSet<SpiffeId> = doc
             .edge_initiators
             .union(&doc.forwarding_gateways)
@@ -321,35 +369,14 @@ impl SignedEntryCatalog {
 
         // Validate every agent's outbound target grants against registered backends or A2A agents.
         for agent in agents_by_name.values() {
-            for (target_name, scopes) in &agent.allowed_targets {
-                if let Some(b) = backends_by_name.get(target_name) {
-                    if !scopes.iter().all(|s| b.supported_scopes.contains(s)) {
-                        return Err(CatalogError::InvalidGrantTarget {
-                            agent: agent.name.clone(),
-                            backend: target_name.clone(),
-                        });
-                    }
-                } else if let Some(target_agent) = agents_by_name.get(target_name) {
-                    if target_agent.resource_uri.is_none() {
-                        return Err(CatalogError::InvalidGrantTarget {
-                            agent: agent.name.clone(),
-                            backend: target_name.clone(),
-                        });
-                    }
-                } else {
-                    return Err(CatalogError::InvalidGrantTarget {
-                        agent: agent.name.clone(),
-                        backend: target_name.clone(),
-                    });
-                }
-            }
+            check_grants(agent, &backends_by_name, &agents_by_name)?;
         }
 
         Ok(Self {
             version: doc.version,
             trust_domain: doc.trust_domain,
             digest,
-            verified_signers,
+            reviewers,
             edge_initiators: doc.edge_initiators,
             forwarding_gateways: doc.forwarding_gateways,
             agents_by_spiffe,
@@ -359,13 +386,16 @@ impl SignedEntryCatalog {
         })
     }
 
-    /// Attempts to admit a new [`MinimalAgentEntry`] dynamically, enforcing `RMP-028`
-    /// (`DuplicateWorkloadIdentity` if another agent or workload already holds `entry.spiffe_id`)
-    /// and `CC-SWARM-029` (declared namespace must match the SPIFFE ID's path namespace).
+    /// Says whether a new [`MinimalAgentEntry`] could join this catalog, by the rules its own
+    /// entries passed: `RMP-028` (`DuplicateWorkloadIdentity` if another agent or workload
+    /// already holds `entry.spiffe_id`), the namespace of its identity, and grants that name
+    /// registered targets and scopes they accept. Nothing is added: an entry joins by being in
+    /// the next signed file.
     ///
     /// # Errors
-    /// Returns [`CatalogError`] if `spiffe_id`, `name`, or `resource_uri` is already held,
-    /// outside the trust domain, or declares a mismatched namespace.
+    /// Returns [`CatalogError`] if `spiffe_id`, `name`, or `resource_uri` is already held or
+    /// outside the trust domain, if the declared namespace is not the identity's, or if a grant
+    /// is not valid in this catalog.
     pub fn check_agent_admission(&self, candidate: &MinimalAgentEntry) -> Result<(), CatalogError> {
         if candidate.spiffe_id.trust_domain() != self.trust_domain.as_str() {
             return Err(CatalogError::TrustDomainMismatch(
@@ -401,7 +431,7 @@ impl SignedEntryCatalog {
         {
             return Err(CatalogError::DuplicateResourceUri(uri.clone()));
         }
-        Ok(())
+        check_grants(candidate, &self.backends_by_name, &self.agents_by_name)
     }
 
     /// Catalog version.
@@ -410,10 +440,11 @@ impl SignedEntryCatalog {
         self.version
     }
 
-    /// Number of distinct verified `Role::RegistryReviewer` signers on this catalog (`CCA-026`).
+    /// How many distinct registry reviewers signed the file: at least
+    /// [`MIN_ENTRY_REVIEWERS`].
     #[must_use]
-    pub const fn verified_signers(&self) -> usize {
-        self.verified_signers
+    pub const fn reviewers(&self) -> usize {
+        self.reviewers
     }
 
     /// SHA-256 digest of the canonical signed payload.
@@ -507,8 +538,9 @@ impl SignedEntryCatalog {
 /// Validates and signs a [`MinimalEntryCatalogDoc`] into canonical DSSE envelope bytes (`RMP-043`).
 ///
 /// # Errors
-/// Returns [`CatalogError`] if validation fails or `signers` do not satisfy `min_reviewers`
-/// distinct [`Role::RegistryReviewer`] people.
+/// Returns [`CatalogError`] if validation fails or `signers` are fewer distinct
+/// [`Role::RegistryReviewer`] people than `min_reviewers`, or than [`MIN_ENTRY_REVIEWERS`]
+/// where `min_reviewers` is lower.
 pub fn sign_minimal_entry_catalog(
     doc: &MinimalEntryCatalogDoc,
     roots: &TrustRoots,

@@ -28,6 +28,12 @@
 //!    dispatch intents** ([`reconcile_bridge`], `OBS-051`, `OBS-076..081`), delegating operation
 //!    joins to [`tatarus_wal::reconcile()`] and raising structured alerts for unexplained tokens,
 //!    unreceipted requests, unclosed intents, and unverified records.
+//! 6. **Bounds what one replica may hold** ([`ReplicaLimits`], `CCA-050`): receipts and
+//!    checkpoints are counted per replica, a checkpoint may run only so far ahead of the receipts
+//!    the ledger has stored and only so many may wait for them, and an operator can set aside
+//!    ([`AuditLedger::quarantine_checkpoints`]) named checkpoints whose receipts never verified,
+//!    under a ledger-signed statement that records who ordered it and when, keeping them as
+//!    evidence in the [`EvidencePack`] while the chain goes on.
 //!
 //! # Security Invariants
 //!
@@ -45,10 +51,10 @@ pub mod reconcile_bridge;
 pub use chain::{
     AuditLedger, CHECKPOINT_SCHEMA, ChainGap, CheckpointPayload, CheckpointStatus,
     CountersignedCheckpoint, EvidencePack, GapStatus, LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE,
-    LEDGER_COUNTERSIGNATURE_SCHEMA, LagAlert, LedgerCountersignaturePayload, LedgerError,
-    MAX_CHECKPOINTS_PER_INSTANCE, MAX_PENDING_CHECKPOINT_DISTANCE,
-    MAX_PENDING_CHECKPOINTS_PER_INSTANCE, MAX_RECEIPT_CLOCK_SKEW, MAX_RECEIPTS_PER_INSTANCE,
-    NodeInstanceId, NodeStreamState, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload,
+    LEDGER_COUNTERSIGNATURE_SCHEMA, LEDGER_QUARANTINE_PAYLOAD_TYPE, LEDGER_QUARANTINE_SCHEMA,
+    LagAlert, LedgerCountersignaturePayload, LedgerError, LedgerQuarantinePayload,
+    MAX_RECEIPT_CLOCK_SKEW, NodeInstanceId, NodeStreamState, QuarantineRefusal,
+    QuarantinedCheckpoint, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload, ReplicaLimits,
     SignedCheckpoint, SignedReceipt,
 };
 pub use enrolment::{
@@ -62,5 +68,4 @@ pub use merkle::{
 };
 pub use reconcile_bridge::{
     AuditAlert, AuditAlertKind, LedgerReconciliationReport, reconcile_ledger_and_wal,
-    reconcile_verified_records,
 };

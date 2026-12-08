@@ -43,6 +43,11 @@ use tatarus_trust::{
 };
 use tempfile::TempDir;
 
+/// The Receipt WAL's side of a test: the fixture the other test binaries reach through
+/// `support`.
+#[path = "support/wal.rs"]
+mod wal;
+
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const DOMAIN: &str = "prod.tatarus.internal";
 /// The end of the edge session every root in this file is minted under: later than any `now` used.
@@ -246,6 +251,7 @@ impl Phase1World {
             image_digest: sha256(b"specialist-image-v1"),
             state_isolation: Some(StateIsolation::SingleUser),
             max_hops: Some(2),
+            supported_scopes: BTreeSet::from([delegate_scope.clone()]),
             allowed_targets: BTreeMap::from([
                 (
                     BackendName::parse("payments-mcp").unwrap(),
@@ -266,6 +272,7 @@ impl Phase1World {
             image_digest: sha256(b"sub-specialist-image-v1"),
             state_isolation: Some(StateIsolation::PerTxnPod),
             max_hops: Some(2),
+            supported_scopes: BTreeSet::from([delegate_scope.clone()]),
             allowed_targets: BTreeMap::from([(
                 BackendName::parse("ledger-mcp").unwrap(),
                 BTreeSet::from([ledger_read.clone()]),
@@ -280,6 +287,8 @@ impl Phase1World {
             image_digest: sha256(b"planner-image-v1"),
             state_isolation: Some(StateIsolation::PerTxnPod),
             max_hops: Some(2),
+            // Nothing in the file calls the planner.
+            supported_scopes: BTreeSet::new(),
             allowed_targets: BTreeMap::from([
                 (
                     BackendName::parse("specialist-agent").unwrap(),
@@ -559,6 +568,7 @@ fn registration_spoofing() {
         image_digest: sha256(b"evil-image"),
         state_isolation: Some(StateIsolation::PerRequest),
         max_hops: Some(1),
+        supported_scopes: BTreeSet::new(),
         allowed_targets: BTreeMap::new(),
     };
     assert_eq!(
@@ -761,6 +771,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         image_digest: sha256(b"support-agent-v1"),
         state_isolation: Some(StateIsolation::PerRequest),
         max_hops: Some(2),
+        supported_scopes: BTreeSet::new(),
         allowed_targets: BTreeMap::from([
             (
                 BackendName::parse("support-mcp").unwrap(),
@@ -2356,6 +2367,27 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
     ));
 }
 
+/// Gives `svc` the dispatch intent whose compared fields are `intent`'s, the only way the
+/// service takes one: written at [`T0`], signed by the engine's node audit key, and kept by
+/// a Receipt WAL reader (`CC-SWARM-036`).
+fn register_attested(world: &Phase1World, svc: &mut TokenService, intent: &tatarus_token::Intent) {
+    let statement = tatarus_wal::statement::DispatchIntent {
+        operation_id: intent.operation.clone(),
+        txn: intent.txn.clone(),
+        sub: intent.sub.clone(),
+        actor: intent.actor.clone(),
+        target: intent.target.clone(),
+        request_digest: intent.request,
+        high_impact: intent.high_impact,
+        call_deadline: intent.call_deadline,
+        ..wal::intent(&wal::engine(), 0, T0)
+    };
+    assert_eq!(
+        svc.register_durable_intent(&wal::attested_intent(world, statement), T0),
+        Ok(tatarus_token_service::IntentRegistration::Stored)
+    );
+}
+
 // ============================================================================
 // F118-1: an operation-bound exchange binds the durable dispatch intent.
 // Without a registered intent the exchange is refused; a mismatched intent
@@ -2410,7 +2442,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                     &spec_pod,
                 )),
                 target_backend: BackendName::parse("payments-mcp").unwrap(),
-                target_tool: None,
+                target_tool: Some(ToolName::parse("refund.create").unwrap()),
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: Some((op.clone(), digest)),
             },
@@ -2427,17 +2459,28 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
     ));
 
     // 2. A matching durable intent lets the exchange mint.
-    svc.register_durable_intent(Intent {
-        operation: op.clone(),
-        txn: root.claims.txn.clone(),
-        sub: root.claims.sub.clone(),
-        actor: spiffe("finance", "specialist-agent"),
-        target: target_uri.clone(),
-        request: digest,
-        high_impact: true,
-        call_deadline: T0.plus(Duration::from_secs(3_600)),
-    });
-    assert!(exchange(&world, &mut svc, &root.compact_jws).is_ok());
+    register_attested(
+        &world,
+        &mut svc,
+        &Intent {
+            operation: op.clone(),
+            txn: root.claims.txn.clone(),
+            sub: root.claims.sub.clone(),
+            actor: spiffe("finance", "specialist-agent"),
+            target: target_uri.clone(),
+            request: digest,
+            high_impact: true,
+            call_deadline: T0.plus(Duration::from_secs(3_600)),
+        },
+    );
+    let minted = exchange(&world, &mut svc, &root.compact_jws).unwrap();
+    assert_eq!(minted.mint_record.operation_id, Some(op.clone()));
+    assert_eq!(minted.mint_record.request_digest, Some(digest));
+    // The intent is for one call: the operation has its token, and gets no second one.
+    assert_eq!(
+        exchange(&world, &mut svc, &root.compact_jws).err(),
+        Some(MintError::OperationAlreadyMinted(op.clone()))
+    );
 
     // 3. An intent bound to a different request digest is refused.
     let world2 = Phase1World::new();
@@ -2467,16 +2510,20 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             T0,
         )
         .unwrap();
-    svc2.register_durable_intent(Intent {
-        operation: op.clone(),
-        txn: root2.claims.txn.clone(),
-        sub: root2.claims.sub.clone(),
-        actor: spiffe("finance", "specialist-agent"),
-        target: target_uri,
-        request: sha256(b"a different request"),
-        high_impact: true,
-        call_deadline: T0.plus(Duration::from_secs(3_600)),
-    });
+    register_attested(
+        &world2,
+        &mut svc2,
+        &Intent {
+            operation: op.clone(),
+            txn: root2.claims.txn.clone(),
+            sub: root2.claims.sub.clone(),
+            actor: spiffe("finance", "specialist-agent"),
+            target: target_uri,
+            request: sha256(b"a different request"),
+            high_impact: true,
+            call_deadline: T0.plus(Duration::from_secs(3_600)),
+        },
+    );
     assert!(matches!(
         exchange(&world2, &mut svc2, &root2.compact_jws),
         Err(MintError::CoreMint(CoreMintError::IntentMismatch(
@@ -2604,7 +2651,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             call_deadline: T0.plus(Duration::from_secs(3_600)),
         };
         mutate(&mut intent);
-        svc.register_durable_intent(intent);
+        register_attested(&world, &mut svc, &intent);
 
         let err = svc
             .exchange(
@@ -2616,7 +2663,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                         &spec_pod,
                     )),
                     target_backend: BackendName::parse("payments-mcp").unwrap(),
-                    target_tool: None,
+                    target_tool: Some(ToolName::parse("refund.create").unwrap()),
                     requested_scopes: BTreeSet::from(
                         [ScopeName::parse("payments:refund").unwrap()],
                     ),
@@ -2635,373 +2682,4 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             "case `{label}` expected IntentMismatch({expected_field:?})",
         );
     }
-}
-
-#[test]
-fn ntg_swarm_003_session_started_at_propagates_immutably_across_exchange_and_renewal() {
-    let world = Phase1World::new();
-    let mut svc = world.new_service();
-    let rev = RevocationSet::new();
-    let user_handle = svc
-        .derive_user_handle(
-            &world.km,
-            &Namespace::parse("finance").unwrap(),
-            "https://idp.example.com",
-            "alice@example.com",
-        )
-        .unwrap();
-    let pod_planner = PodUid::parse("pod-00000000-0000-4000-8000-000000000031").unwrap();
-    let pod_specialist = PodUid::parse("pod-00000000-0000-4000-8000-000000000032").unwrap();
-    let planner_peer = tls_peer(
-        &world.transport_ca,
-        &spiffe("finance", "planner-agent"),
-        &pod_planner,
-    );
-    let specialist_peer = tls_peer(
-        &world.transport_ca,
-        &spiffe("finance", "specialist-agent"),
-        &pod_specialist,
-    );
-
-    // Non-positive session_started_at is rejected fail-closed on root mint.
-    assert!(matches!(
-        svc.mint_root(
-            RootMintRequest {
-                edge_caller: world.edge_spiffe.clone(),
-                client_id: "portal-web".to_owned(),
-                sub: Subject::User(user_handle.clone()),
-                session_started_at: Some(UnixMillis(0)),
-                session_ends_at: Some(SESSION_END),
-                entry_agent: BackendName::parse("planner-agent").unwrap(),
-                agent_pod_uid: pod_planner.clone(),
-                agent_cnf: Confirmation::SvidThumbprint(*planner_peer.certificate_thumbprint()),
-                target_backend: BackendName::parse("specialist-agent").unwrap(),
-                target_tool: None,
-                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
-                requested_hops: Some(2),
-                requested_tree_ttl: None,
-                high_assurance: false,
-                advisory_label: None,
-                operation_binding: None,
-            },
-            &world.roots,
-            &rev,
-            T0,
-        ),
-        Err(MintError::InvalidParameter(_))
-    ));
-
-    // Mint root at T0 with session started 120 seconds earlier.
-    let session_start = UnixMillis(T0.as_millis() - 120_000);
-    let root = svc
-        .mint_root(
-            RootMintRequest {
-                edge_caller: world.edge_spiffe.clone(),
-                client_id: "portal-web".to_owned(),
-                sub: Subject::User(user_handle),
-                session_started_at: Some(session_start),
-                session_ends_at: Some(SESSION_END),
-                entry_agent: BackendName::parse("planner-agent").unwrap(),
-                agent_pod_uid: pod_planner,
-                agent_cnf: Confirmation::SvidThumbprint(*planner_peer.certificate_thumbprint()),
-                target_backend: BackendName::parse("specialist-agent").unwrap(),
-                target_tool: None,
-                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
-                requested_hops: Some(2),
-                requested_tree_ttl: None,
-                high_assurance: false,
-                advisory_label: None,
-                operation_binding: None,
-            },
-            &world.roots,
-            &rev,
-            T0,
-        )
-        .unwrap();
-    assert_eq!(
-        root.claims.session_started_at,
-        Some(session_start.as_secs())
-    );
-    assert_eq!(root.claims.session_started_at_millis(), Some(session_start));
-
-    // Exchange 30 seconds later: child iat advances, but session_started_at stays pinned to root!
-    let t_exchange = T0.plus(Duration::from_secs(30));
-    let child = svc
-        .exchange(
-            ExchangeRequest {
-                subject_token: root.compact_jws.clone(),
-                caller: ExchangeCaller::Direct(specialist_peer.clone()),
-                target_backend: BackendName::parse("payments-mcp").unwrap(),
-                target_tool: None,
-                requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
-                operation_binding: None,
-            },
-            &world.roots,
-            &rev,
-            t_exchange,
-        )
-        .unwrap();
-    assert_eq!(child.claims.iat, t_exchange.as_secs());
-    assert_eq!(
-        child.claims.session_started_at,
-        Some(session_start.as_secs()),
-        "exchanged child token must preserve immutable root session_started_at"
-    );
-
-    // Renew 45 seconds after root mint: renewed iat advances again, session_started_at never moves!
-    let t_renew = T0.plus(Duration::from_secs(45));
-    let renewed = svc
-        .renew(
-            RenewalRequest {
-                current_token: child.compact_jws.clone(),
-                caller: specialist_peer,
-                target_backend: BackendName::parse("payments-mcp").unwrap(),
-            },
-            &world.roots,
-            &rev,
-            t_renew,
-        )
-        .unwrap();
-    assert_eq!(renewed.claims.iat, t_renew.as_secs());
-    assert_eq!(
-        renewed.claims.session_started_at,
-        Some(session_start.as_secs()),
-        "renewed token must preserve immutable root session_started_at, never renewed iat"
-    );
-    assert!(
-        renewed
-            .claims
-            .session_started_at_millis()
-            .unwrap()
-            .as_millis()
-            < t_exchange.as_millis(),
-        "a V23 SessionCutoff at T0 still catches the renewed token even though renewed iat > T0"
-    );
-}
-
-#[test]
-fn catalog_enforces_dual_reviewers_disjoint_edge_gateway_and_spiffe_namespace_binding() {
-    // Covers `CC-SWARM-029` (entry namespace == SPIFFE namespace) and `CCA-026`
-    // (production 2-reviewer floor even if caller passes min_reviewers=1; disjoint
-    // edge_initiators vs forwarding_gateways).
-    let world = Phase1World::new();
-    let valid_doc = world.default_catalog_doc();
-
-    // 1. `CCA-026`: A 1-signer catalog is refused even when `min_reviewers = 1` is passed.
-    let one_signer: [&dyn tatarus_crypto::Signer; 1] = [&world.reviewer_a_key];
-    assert!(matches!(
-        sign_minimal_entry_catalog(&valid_doc, &world.roots, &one_signer, 1, T0),
-        Err(CatalogError::SignatureVerification(_))
-    ));
-    let raw_payload = tatarus_canon::canonical_bytes_of(&valid_doc).unwrap();
-    let single_signed_env = tatarus_trust::sign_statement(
-        tatarus_trust::payload_type::REGISTRY,
-        &raw_payload,
-        &one_signer,
-    )
-    .unwrap();
-    let single_signed_bytes = tatarus_canon::canonical_bytes_of(&single_signed_env).unwrap();
-    assert!(matches!(
-        SignedEntryCatalog::load_from_bytes(&single_signed_bytes, &world.roots, 1, T0),
-        Err(CatalogError::SignatureVerification(_))
-    ));
-
-    // 2. `CCA-026`: Same SPIFFE ID in both `edge_initiators` and `forwarding_gateways` fails.
-    let mut overlap_doc = valid_doc.clone();
-    overlap_doc
-        .forwarding_gateways
-        .insert(world.edge_spiffe.clone());
-    let two_signers: [&dyn tatarus_crypto::Signer; 2] =
-        [&world.reviewer_a_key, &world.reviewer_b_key];
-    assert_eq!(
-        sign_minimal_entry_catalog(&overlap_doc, &world.roots, &two_signers, 2, T0),
-        Err(CatalogError::DuplicateWorkloadIdentity(
-            world.edge_spiffe.clone()
-        ))
-    );
-
-    // 3. `CC-SWARM-029`: Entry whose `namespace` disagrees with its `spiffe_id.namespace()`
-    // is refused at catalog load AND at dynamic `check_agent_admission`.
-    let mut bad_ns_doc = valid_doc.clone();
-    bad_ns_doc.agents[0].namespace = Namespace::parse("billing").unwrap();
-    assert!(matches!(
-        sign_minimal_entry_catalog(&bad_ns_doc, &world.roots, &two_signers, 2, T0),
-        Err(CatalogError::NamespaceMismatch(_))
-    ));
-
-    let (_, loaded) = world.sign_and_load_catalog(&valid_doc);
-    let mismatched_candidate = MinimalAgentEntry {
-        name: BackendName::parse("rogue-agent").unwrap(),
-        namespace: Namespace::parse("billing").unwrap(),
-        spiffe_id: spiffe("finance", "rogue-agent"),
-        resource_uri: None,
-        image_digest: sha256(b"rogue-image"),
-        state_isolation: None,
-        max_hops: Some(1),
-        allowed_targets: BTreeMap::new(),
-    };
-    assert!(matches!(
-        loaded.check_agent_admission(&mismatched_candidate),
-        Err(CatalogError::NamespaceMismatch(_))
-    ));
-}
-
-#[test]
-fn register_verified_durable_intent_requires_certified_wal_signature_and_policy_cc_swarm_036() {
-    use tatarus_core::{OperationId, Outcome, Txn};
-    use tatarus_trust::{
-        CertificateRequest, NodeCertificateRequest, issue_key_certificate, issue_node_certificate,
-    };
-    use tatarus_wal::statement::{
-        BundleVersions, DispatchIntent, DispatchOutcome, Statement, StatementKind,
-    };
-    use tatarus_wal::{WalAccess, WalRecord};
-
-    let world = Phase1World::new();
-    let mut svc = world.new_service();
-
-    // Issue an enrolment working key under the Enrolment root and certify two node keys.
-    let enrol_spiffe = spiffe("tatarus-system", "enrolment");
-    let enrol_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let enrol_cert = issue_key_certificate(
-        &world.km,
-        RootKeyClass::Enrolment,
-        &enrol_spiffe,
-        CertificateRequest {
-            class: WorkingKeyClass::EnrolmentSigning,
-            key: enrol_key.public_key(),
-            subject: enrol_spiffe.clone(),
-            pod_uid: None,
-            issued_at: T0,
-            not_before: T0,
-            not_after: T0.plus(Duration::from_secs(3_600)),
-        },
-    )
-    .unwrap();
-
-    let engine_node = spiffe("tatarus-system", "engine");
-    let engine_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let engine_chain = Arc::new(
-        issue_node_certificate(
-            &enrol_key,
-            &enrol_cert,
-            NodeCertificateRequest {
-                key: engine_key.public_key(),
-                subject: engine_node.clone(),
-                pod_uid: Some(PodUid::parse("pod-00000000-0000-4000-8000-000000000036").unwrap()),
-                issued_at: T0,
-                not_before: T0,
-                not_after: T0.plus(Duration::from_secs(3_600)),
-            },
-        )
-        .unwrap(),
-    );
-
-    let other_node = spiffe("tatarus-system", "other-service");
-    let other_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let other_chain = Arc::new(
-        issue_node_certificate(
-            &enrol_key,
-            &enrol_cert,
-            NodeCertificateRequest {
-                key: other_key.public_key(),
-                subject: other_node.clone(),
-                pod_uid: Some(PodUid::parse("pod-00000000-0000-4000-8000-000000000037").unwrap()),
-                issued_at: T0,
-                not_before: T0,
-                not_after: T0.plus(Duration::from_secs(3_600)),
-            },
-        )
-        .unwrap(),
-    );
-
-    let access = WalAccess::new().allow_writer(
-        engine_node.clone(),
-        [
-            StatementKind::DispatchIntent,
-            StatementKind::DispatchOutcome,
-        ],
-    );
-
-    let op_id = OperationId::from_random([0x36; 16]);
-    let base_intent = DispatchIntent {
-        operation_id: op_id.clone(),
-        node: engine_node.clone(),
-        time: T0,
-        txn: Txn::from_random([0x11; 16]),
-        sub: Subject::Service(spiffe("finance", "planner-agent")),
-        actor: spiffe("finance", "planner-agent"),
-        backend: BackendName::parse("ledger-mcp").unwrap(),
-        tool: ToolName::parse("ledger.read").unwrap(),
-        target: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
-        request_digest: sha256(b"canonical-req-36"),
-        idempotency_key_digest: None,
-        tool_pin: sha256(b"tool-pin-36"),
-        registry_version: 1,
-        policy_bundle_versions: BundleVersions::new(BTreeMap::from([(
-            Namespace::parse("platform").unwrap(),
-            1,
-        )]))
-        .unwrap(),
-        revocation_seq: 1,
-        call_deadline: T0.plus(Duration::from_secs(30)),
-        high_impact: false,
-        approval_h: None,
-    };
-
-    // 1. Missing chain is refused.
-    let unchained = WalRecord::sign(&Statement::Intent(base_intent.clone()), &engine_key).unwrap();
-    assert!(matches!(
-        svc.register_verified_durable_intent(&unchained, &world.roots, &access, T0),
-        Err(MintError::InvalidParameter(_))
-    ));
-
-    // 2. Unauthorized writer (not allowed to write DispatchIntent) is refused.
-    let mut unauth_intent = base_intent.clone();
-    unauth_intent.node = other_node;
-    let unauth_rec = WalRecord::sign(&Statement::Intent(unauth_intent), &other_key)
-        .unwrap()
-        .with_chain(other_chain);
-    assert!(matches!(
-        svc.register_verified_durable_intent(&unauth_rec, &world.roots, &access, T0),
-        Err(MintError::InvalidParameter(_))
-    ));
-
-    // 3. Non-DispatchIntent statement from authorized writer is refused.
-    let outcome_rec = WalRecord::sign(
-        &Statement::Outcome(DispatchOutcome {
-            operation_id: op_id,
-            node: engine_node,
-            time: T0,
-            outcome: Outcome::Committed,
-            backend_reference: None,
-            response_withheld: false,
-            resolved_by: None,
-        }),
-        &engine_key,
-    )
-    .unwrap()
-    .with_chain(engine_chain.clone());
-    assert!(matches!(
-        svc.register_verified_durable_intent(&outcome_rec, &world.roots, &access, T0),
-        Err(MintError::InvalidParameter(_))
-    ));
-
-    // 4. Valid certified DispatchIntent is accepted and idempotent on duplicate.
-    let valid_rec = unchained.with_chain(engine_chain.clone());
-    svc.register_verified_durable_intent(&valid_rec, &world.roots, &access, T0)
-        .expect("certified Engine DispatchIntent must register");
-    svc.register_verified_durable_intent(&valid_rec, &world.roots, &access, T0)
-        .expect("identical replay of registered DispatchIntent must be idempotent");
-
-    // 5. Conflicting DispatchIntent for the same operation_id is refused.
-    let mut conflicting = base_intent;
-    conflicting.request_digest = sha256(b"tampered-req-36");
-    let conflict_rec = WalRecord::sign(&Statement::Intent(conflicting), &engine_key)
-        .unwrap()
-        .with_chain(engine_chain);
-    assert!(matches!(
-        svc.register_verified_durable_intent(&conflict_rec, &world.roots, &access, T0),
-        Err(MintError::InvalidParameter(_))
-    ));
 }

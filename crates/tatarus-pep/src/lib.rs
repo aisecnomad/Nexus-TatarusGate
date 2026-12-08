@@ -79,7 +79,10 @@
 //!    named: see [`Reserved::watched`] and [`Orphan`]. One dropped with no
 //!    sink, or with a sink that could not take the debt, is counted by
 //!    [`abandoned`]. A value passed to [`std::mem::forget`] escapes both,
-//!    and so does a debt the adapter took and then lost.
+//!    and so does a debt the adapter took and then lost. **Note:** the
+//!    reservation the limiter creates is not tracked until
+//!    [`Verified::admit`] receives it; its documentation says what the
+//!    adapter must do about that.
 //!
 //! # Freshness policy for model routes
 //!

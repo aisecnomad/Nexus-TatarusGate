@@ -8,18 +8,21 @@ pub mod partition;
 pub mod tier;
 
 pub use drill::{
-    CROSS_CLUSTER_DRILL_INTERVAL, CrossClusterKillDrill, KillDrillOutcome, KillDrillReport,
-    KillDrillSample, MAX_DRILL_SAMPLES, MAX_DRILL_STALENESS, ROLLING_REPORT_WINDOW,
+    CROSS_CLUSTER_DRILL_INTERVAL, CrossClusterKillDrill, DRILL_STALENESS_LIMIT, KillDrillError,
+    KillDrillReport, KillDrillSample, MAX_DRILL_SAMPLES, NOT_APPLIED_LATENCY_MS,
+    ROLLING_REPORT_WINDOW,
 };
 pub use partition::{
     MAX_PARTITION_MODE_TTL, MIN_PARTITION_SIGNERS, PARTITION_DECLARATION_DOMAIN,
     PARTITION_REVIEW_DOMAIN, PartitionDeclaration, PartitionModeController, PartitionModeError,
-    PartitionOperatorRole, PartitionReviewRecord, PartitionReviewSignature, PartitionSignature,
+    PartitionReviewRecord, PartitionReviewSignature, PartitionSignature, ReviewRole,
     post_use_review_transcript, sign_partition_declaration, sign_post_use_review,
 };
+pub use tatarus_revocation::{Freshness, Operation};
 pub use tier::{
-    ClusterFreshness, ClusterRevocationNode, GLOBAL_REVOCATION_DOMAIN, GlobalRevocationTier,
-    GlobalTierError, KillDispatchReceipt, KillPropagationStatus, MAX_GLOBAL_KILL_PROPAGATION,
-    MAX_PENDING_OUTBOX, MIN_GLOBAL_REGIONS, RegionHealth, RevocationCheckOutcome, RevocationTarget,
-    SignedGlobalRevocation, normalize_region_id,
+    AuthoritativeRead, ClusterAdmission, ClusterCall, ClusterRevocationNode,
+    GLOBAL_REVOCATION_DOMAIN, GlobalRevocationTier, GlobalRevocationView, GlobalTierError,
+    KillDispatchReceipt, KillPropagationStatus, MAX_GLOBAL_KILL_PROPAGATION, MAX_PENDING_OUTBOX,
+    MAX_REGION_NAME_LEN, MIN_GLOBAL_REGIONS, MonotonicClock, RegionHealth, RevocationTarget,
+    SignedGlobalRevocation, TreeFacts, normalize_region_name,
 };

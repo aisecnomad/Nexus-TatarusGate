@@ -22,10 +22,16 @@ const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 /// The shortest lifetime a request may ask for. A token's `exp` is in whole
 /// seconds and is rounded down, which can take up to a second off; two
 /// seconds is the shortest request that always leaves
-/// [`MIN_TOKEN_LIFETIME`]. Only the parent token's remaining lifetime
-/// ([`ExchangeError::ParentExpired`]) or the tree's end
-/// ([`ExchangeError::TreeEnded`]) can then cut a token shorter.
+/// [`MIN_TOKEN_LIFETIME`]. Only the tree's end or the parent's expiry can
+/// then cut a token shorter, and those are [`ExchangeError::TreeEnded`] and
+/// [`ExchangeError::ParentExpired`].
 const MIN_REQUESTED_LIFETIME: Duration = Duration::from_secs(2);
+
+/// Whether a token that expires at `exp`, in whole seconds, would have less
+/// than [`MIN_TOKEN_LIFETIME`] left at `now`. One that has expired has none.
+fn too_short(exp: i64, now: UnixMillis) -> bool {
+    UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME
+}
 
 /// What a callee is, as the Registry records it. Whether a delegation spends
 /// a hop depends on this and never on the wire protocol.
@@ -198,15 +204,19 @@ pub struct Minted {
 /// audience therefore learns nothing about the tree.
 ///
 /// Nothing is clamped except the token's lifetime, which is capped at sixty
-/// seconds and at the tree's end. Every other bound is refused when exceeded.
+/// seconds, at the tree's end and at the parent's expiry. Every other bound
+/// is refused when exceeded.
 ///
 /// A workload that exchanges a token for its own audience is nested in `act`
 /// again, as rule 1 says of every exchange, so `act` records each exchange
 /// that happened. Such a lineage stays bounded: by [`MAX_ACTOR_DEPTH`], by
 /// the hop budget when the workload is an agent, and by the call budget,
-/// since every mint is charged. Rule 5's renewal, a fresh token for a
-/// workload that proves its identity again without a parent token, is the
-/// path for work that outlives its tokens; it is not built yet.
+/// since every mint is charged. Work that outlives its tokens is renewed
+/// (rule 5), and renewal is not an exchange: the Token Service renews a
+/// token that is still live, for the actor itself while the tree lives, and
+/// for the edge or gateway that speaks for the actor only within the
+/// fifteen-minute renewal window of the actor's last proof. A fresh token
+/// for a workload that holds no live parent token is not built.
 ///
 /// [`MAX_ACTOR_DEPTH`]: crate::MAX_ACTOR_DEPTH
 ///
@@ -328,9 +338,8 @@ pub fn exchange(
         None => ActorChain::new(caller.spiffe_id.clone()),
     };
 
-    // Rule 5 & TG-AUD-011, short tokens attenuated by parent.exp and tree end.
-    // Enforce `MIN_TOKEN_LIFETIME` *after* capping at `parent.exp` so a parent
-    // with less than one second left is refused before charging the tree (`CCA-025`).
+    // Rule 5, short tokens: no longer than asked for, than sixty seconds,
+    // than the tree, or than the parent (INV-02).
     let lifetime = request.lifetime.unwrap_or(TOKEN_MAX_TTL);
     if lifetime < MIN_REQUESTED_LIFETIME {
         return Err(ExchangeError::MalformedLifetime);
@@ -340,12 +349,16 @@ pub fn exchange(
         .plus(lifetime.min(TOKEN_MAX_TTL))
         .min(tree.ends_at())
         .as_secs();
-    let exp = tree_capped_exp.min(parent.exp);
-    if UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME {
-        if parent.exp < tree_capped_exp {
-            return Err(ExchangeError::ParentExpired);
-        }
+    if too_short(tree_capped_exp, now) {
         return Err(ExchangeError::TreeEnded);
+    }
+    // The minimum is asked of the token that is minted, so it is asked
+    // again after the parent's cap. `admit` has refused such a parent
+    // already; this keeps the rule where the lifetime is decided, and ahead
+    // of the charge below.
+    let exp = tree_capped_exp.min(parent.exp);
+    if too_short(exp, now) {
+        return Err(ExchangeError::ParentExpired);
     }
 
     let claims = DelegationClaims {
@@ -363,11 +376,7 @@ pub fn exchange(
         cnf,
         act: Some(act),
         approval: None,
-        session_started_at: parent.session_started_at,
     };
-    if !within_bounds(&claims) {
-        return Err(ExchangeError::ParentOutOfBounds);
-    }
     // Checked before the call is charged: a token that no reader would
     // accept is never minted, so the tree never pays for one.
     if !fits(&claims) {
@@ -388,8 +397,13 @@ pub fn exchange(
 }
 
 /// The first checks of [`exchange`], the ones that need nothing the Token
-/// Service stores: the caller is registered, the parent has not expired, and
-/// the caller is the parent's audience. Returns the caller's Registry entry.
+/// Service stores: the caller is registered, the parent has at least
+/// [`MIN_TOKEN_LIFETIME`] left, and the caller is the parent's audience.
+/// Returns the caller's Registry entry.
+///
+/// A child expires no later than its parent, so a parent with less than a
+/// second left could only yield a token that is useless to its holder and
+/// is still charged to the tree. It is refused as expired.
 ///
 /// [`crate::mint`] makes them before it reads the store, so a caller that
 /// may not exchange the parent causes no read and learns nothing of what the
@@ -407,7 +421,7 @@ pub(crate) fn admit<'a>(
     let Some(client_id) = caller.entry.as_ref() else {
         return Err(ExchangeError::CallerNotRegistered);
     };
-    if now.as_secs() >= parent.exp {
+    if too_short(parent.exp, now) {
         return Err(ExchangeError::ParentExpired);
     }
     // Rule 2, only the audience exchanges. The identity compared is the
@@ -473,7 +487,6 @@ mod tests {
             cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
             act: None,
             approval: None,
-            session_started_at: None,
         }
     }
 
@@ -483,7 +496,7 @@ mod tests {
     fn a_parent_outside_the_bounds_is_refused_however_it_arrived() {
         let issuer = ResourceUri::parse(ISSUER).unwrap();
         assert!(parent_within_bounds(&parent(), &issuer, 2));
-        let edits: [fn(&mut DelegationClaims); 8] = [
+        let edits: [fn(&mut DelegationClaims); 6] = [
             |p| p.exp = p.iat + 61,
             |p| p.exp = p.iat,
             |p| p.iat = p.exp + 1,
@@ -493,8 +506,6 @@ mod tests {
                 p.iat = 0;
                 p.exp = 60;
             },
-            |p| p.session_started_at = Some(0),
-            |p| p.session_started_at = Some(p.iat + 1),
         ];
         for edit in edits {
             let mut parent = parent();
@@ -503,7 +514,6 @@ mod tests {
         }
         let mut sixty = parent();
         sixty.exp = sixty.iat + 60;
-        sixty.session_started_at = Some(sixty.iat);
         assert!(parent_within_bounds(&sixty, &issuer, 2));
     }
 }

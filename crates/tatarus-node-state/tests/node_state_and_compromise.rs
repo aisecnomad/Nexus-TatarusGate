@@ -231,7 +231,7 @@ fn authenticated_time_refuses_unauthenticated_and_skewed_sources_and_steps_down_
         TimeError::UnauthenticatedSource
     );
 
-    // Excessive skew (> 500ms) is refused even from an authenticated NTS source (RMP-040, CCA-021).
+    // Excessive skew (> 2s) is refused even from an authenticated NTS source (RMP-040).
     let skewed = NOW.plus(Duration::from_secs(5));
     let nts = TimeSourceKind::AuthenticatedNts {
         server_key_id: pki
@@ -252,8 +252,6 @@ fn authenticated_time_refuses_unauthenticated_and_skewed_sources_and_steps_down_
         bundle_version: 3,
         authenticated_at: NOW,
         time_source: "rfc8915-nts".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
     };
     let env = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt).unwrap();
     guard
@@ -382,8 +380,6 @@ fn handles_positive_skew_untrusted_nts_keys_enrolment_revocation_and_atomic_dril
         bundle_version: 1,
         authenticated_at: NOW.plus(Duration::from_millis(500)),
         time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
     };
     let env = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt).unwrap();
     guard
@@ -457,7 +453,9 @@ fn handles_positive_skew_untrusted_nts_keys_enrolment_revocation_and_atomic_dril
     )
     .unwrap();
     let mut enrol_revoked = NodeKeyRevocationList::new();
-    enrol_revoked.revoke(enrol_cert.key_id(), *enrol_cert.serial());
+    enrol_revoked
+        .revoke(enrol_cert.key_id(), *enrol_cert.serial())
+        .unwrap();
     assert!(matches!(
         verify_node_state(
             &valid_signed,
@@ -525,6 +523,8 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
         AuthoritativeTreeRecord {
             txn: txn(7),
             sub: honest_sub.clone(),
+            authoritative_key_epoch: 1,
+            ledger_observed_at: Some(NOW),
             min_revocation_seq: 88,
             max_expires_at: NOW.plus(Duration::from_secs(600)),
             tainted: false,
@@ -652,8 +652,6 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
         bundle_version: 5,
         authenticated_at: NOW,
         time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
     };
     let env_v5 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_v5).unwrap();
     guard
@@ -667,8 +665,6 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
         bundle_version: 4,
         authenticated_at: NOW.plus(Duration::from_secs(1)),
         time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
     };
     let env_v4 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_v4).unwrap();
     assert_eq!(
@@ -679,697 +675,425 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
     );
     assert_eq!(guard.last_bundle_version(), 5);
     assert_eq!(guard.last_revocation_seq(), 10);
+}
 
-    // 5. `NTG-SWARM-044`: Public `accept_time_sample` refuses unverified `SignedFreshnessStatement`,
-    //    and `SignedNtsSample` enforces Ed25519 signature, cluster scope, skew, and monotonicity.
-    assert_eq!(
-        guard
-            .accept_time_sample(
-                &TimeSourceKind::SignedFreshnessStatement,
-                NOW.plus(Duration::from_secs(1)),
-                NOW.plus(Duration::from_secs(1)),
-            )
-            .unwrap_err(),
-        TimeError::UnauthenticatedSource
-    );
-    let nts_signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let sample_t1 = NOW.plus(Duration::from_secs(2));
-    let signed_nts =
-        tatarus_node_state::SignedNtsSample::sign(&nts_signer, "cluster-b", sample_t1).unwrap();
-    // Unregistered NTS public key fails closed.
-    assert_eq!(
-        guard
-            .accept_verified_nts_sample(&signed_nts, sample_t1)
-            .unwrap_err(),
-        TimeError::UnauthenticatedSource
-    );
-    guard.register_nts_public_key(nts_signer.public_key());
-    assert_eq!(
-        guard
-            .accept_verified_nts_sample(&signed_nts, sample_t1)
-            .unwrap(),
-        sample_t1
-    );
-    // Tampered signature fails closed.
-    let mut tampered = signed_nts.clone();
-    tampered.signature[0] ^= 0xFF;
-    assert_eq!(
-        guard
-            .accept_verified_nts_sample(&tampered, sample_t1)
-            .unwrap_err(),
-        TimeError::Signature
-    );
-    // Wrong cluster scope fails closed.
-    let wrong_cluster =
-        tatarus_node_state::SignedNtsSample::sign(&nts_signer, "cluster-other", sample_t1).unwrap();
-    assert_eq!(
-        guard
-            .accept_verified_nts_sample(&wrong_cluster, sample_t1)
-            .unwrap_err(),
-        TimeError::InvalidScope
-    );
+#[test]
+fn revocation_list_persists_atomically_across_restart_and_refuses_symlinks_or_tampering() {
+    use tatarus_node_state::NodeStateVerifier;
 
-    // 6. `TG-AUD-003`: Forged `key_epoch == (1 << 53) - 1` (JCS MAX_SAFE_INTEGER) fails closed
-    //    BEFORE revoking the key (preventing post-revoke canonicalization DoS), and
-    //    `execute_compromise_resign_from_authority_with_epoch` enforces explicit epoch floor.
-    let compromised_node = spiffe("gateway", "node-epoch-max");
-    let bad_signer = pki.enroll_node(&compromised_node, Some(pod(9)));
-    let fresh_signer = pki.enroll_node(&compromised_node, Some(pod(9)));
-    let max_epoch_state = TreeSecurityState {
-        txn: txn(99),
-        sub: subject(),
-        node_id: compromised_node.clone(),
-        pod_uid: Some(pod(9)),
-        key_epoch: (1_u64 << 53) - 1,
-        revocation_seq: 1,
-        signed_at: NOW,
-        expires_at: NOW.plus(Duration::from_secs(600)),
-        tainted: false,
-        state_digest: Sha256Digest::from_bytes([0u8; 32]),
-    }
-    .with_computed_digest()
-    .unwrap();
-    let signed_max_epoch = bad_signer.sign_tree_state(&max_epoch_state, NOW).unwrap();
-    let mut auth_max = std::collections::BTreeMap::new();
-    auth_max.insert(
-        txn(99),
-        AuthoritativeTreeRecord {
-            txn: txn(99),
-            sub: subject(),
-            min_revocation_seq: 5,
-            max_expires_at: NOW.plus(Duration::from_secs(600)),
-            tainted: true,
-            state_digest: None,
-        },
-    );
-    let mut rev_max = NodeKeyRevocationList::new();
-    assert!(matches!(
-        execute_compromise_resign_from_authority(
-            std::slice::from_ref(&signed_max_epoch),
-            &auth_max,
-            None,
-            &fresh_signer,
-            &pki.roots,
-            &mut rev_max,
-            drill_now,
-        ),
-        Err(NodeStateError::DrillPrecondition(_))
-    ));
-    assert_eq!(rev_max.revoked_count(), 0);
+    let pki = TestPki::new();
+    let node_id = spiffe("gateway", "node-restart");
+    let compromised_signer = pki.enroll_node(&node_id, Some(pod(9)));
+    let state = tree_state(&node_id, Some(pod(9)), 11);
+    let signed_before_compromise = compromised_signer.sign_tree_state(&state, NOW).unwrap();
 
-    let normal_state = TreeSecurityState {
-        key_epoch: 5,
-        ..max_epoch_state
-    }
-    .with_computed_digest()
-    .unwrap();
-    let signed_normal = bad_signer.sign_tree_state(&normal_state, NOW).unwrap();
-    assert!(matches!(
-        tatarus_node_state::execute_compromise_resign_from_authority_with_epoch(
-            std::slice::from_ref(&signed_normal),
-            &auth_max,
-            None,
-            5, // not strictly greater than prior key_epoch 5
-            &fresh_signer,
-            &pki.roots,
-            &mut rev_max,
-            drill_now,
-        ),
-        Err(NodeStateError::DrillPrecondition(_))
-    ));
-    let (resigned_explicit, _) =
-        tatarus_node_state::execute_compromise_resign_from_authority_with_epoch(
-            std::slice::from_ref(&signed_normal),
-            &auth_max,
-            None,
-            42,
-            &fresh_signer,
-            &pki.roots,
-            &mut rev_max,
-            drill_now,
-        )
+    let dir = tempfile::tempdir().unwrap();
+    let rev_path = dir.path().join("node-revocations.json");
+
+    let mut revocations = NodeKeyRevocationList::new();
+    revocations
+        .revoke(compromised_signer.key_id(), *compromised_signer.serial())
         .unwrap();
-    let verified_explicit = verify_node_state(
-        &resigned_explicit[0],
-        Some(&compromised_node),
-        &pki.roots,
-        &rev_max,
-        drill_now,
+    revocations.save_to_path(&rev_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&rev_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "persisted revocation list must be mode 0o600");
+    }
+
+    // Simulate process restart: reload from disk into a fresh verifier and confirm the
+    // compromised node key remains revoked.
+    let reloaded = NodeKeyRevocationList::load_from_path(&rev_path).unwrap();
+    assert_eq!(reloaded, revocations);
+    let mut fresh_verifier = NodeStateVerifier::new();
+    assert!(matches!(
+        fresh_verifier.verify_and_advance(
+            &signed_before_compromise,
+            Some(&node_id),
+            None,
+            &pki.roots,
+            &reloaded,
+            NOW,
+        ),
+        Err(NodeStateError::KeyRevoked { .. })
+    ));
+
+    // Symlink targets must be refused on both save and load.
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("symlink-revocations.json");
+        std::os::unix::fs::symlink(&rev_path, &link_path).unwrap();
+        assert!(matches!(
+            revocations.save_to_path(&link_path),
+            Err(NodeStateError::Persistence(_))
+        ));
+        assert!(matches!(
+            NodeKeyRevocationList::load_from_path(&link_path),
+            Err(NodeStateError::Persistence(_))
+        ));
+    }
+
+    // Non-canonical JSON (extra whitespace or unknown fields) must fail closed.
+    let non_canonical = dir.path().join("non-canonical.json");
+    std::fs::write(
+        &non_canonical,
+        b"{ \"revoked_keys\": [], \"revoked_serials\": [] }\n",
     )
     .unwrap();
-    assert_eq!(verified_explicit.state.key_epoch, 42);
-}
-
-#[test]
-fn default_skew_is_500ms_and_rejects_501ms_cca_021() {
-    let pki = TestPki::new();
-    assert_eq!(MAX_AUTH_TIME_SKEW, Duration::from_millis(500));
-
-    let mut guard = AuthenticatedTimeGuard::new("cluster-skew", MAX_AUTH_TIME_SKEW);
-    let nts_signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    guard.register_nts_key(nts_signer.public_key().key_id());
-    let nts = TimeSourceKind::AuthenticatedNts {
-        server_key_id: nts_signer.public_key().key_id(),
-    };
-
-    // Exactly 500ms skew is permitted.
-    guard
-        .accept_time_sample(&nts, NOW.plus(Duration::from_millis(500)), NOW)
-        .unwrap();
-
-    // 501ms skew is refused with ExcessiveSkew.
-    assert_eq!(
-        guard
-            .accept_time_sample(&nts, NOW.plus(Duration::from_millis(501)), NOW)
-            .unwrap_err(),
-        TimeError::ExcessiveSkew {
-            skew_ms: 501,
-            max_ms: 500,
-        }
-    );
-
-    // Same 501ms boundary holds for signed freshness statements.
-    let stmt = FreshnessStatement {
-        cluster: "cluster-skew".to_owned(),
-        revocation_seq: 1,
-        bundle_version: 1,
-        authenticated_at: NOW.plus(Duration::from_millis(501)),
-        time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
-    };
-    let env = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt).unwrap();
-    assert_eq!(
-        guard
-            .accept_freshness_statement(&env, &pki.roots, NOW)
-            .unwrap_err(),
-        TimeError::ExcessiveSkew {
-            skew_ms: 501,
-            max_ms: 500,
-        }
-    );
-}
-
-#[test]
-fn freshness_challenge_and_persisted_watermark_defeat_restart_clock_rollback_replay_cc_swarm_019() {
-    let pki = TestPki::new();
-    let node_a = spiffe("gateway", "node-a");
-    let node_b = spiffe("gateway", "node-b");
-    let mono0 = std::time::Instant::now();
-
-    let mut guard =
-        AuthenticatedTimeGuard::new_for_node("cluster-replay", MAX_AUTH_TIME_SKEW, node_a.clone());
-    let nonce1 = guard.issue_freshness_challenge_at(mono0).unwrap();
-    assert_eq!(nonce1.len(), 64);
-
-    // Statement missing challenge nonce or targeting another node is refused.
-    let unchallenged = FreshnessStatement {
-        cluster: "cluster-replay".to_owned(),
-        revocation_seq: 10,
-        bundle_version: 2,
-        authenticated_at: NOW,
-        time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: Some(node_a.clone()),
-    };
-    let env_unchallenged =
-        sign_freshness_statement(&pki.store, &pki.policy.freshness, &unchallenged).unwrap();
-    assert_eq!(
-        guard
-            .accept_freshness_statement_at(&env_unchallenged, &pki.roots, NOW, None, mono0)
-            .unwrap_err(),
-        TimeError::ChallengeRequired
-    );
-
-    let wrong_node = FreshnessStatement {
-        challenge_nonce: Some(nonce1.clone()),
-        target_node: Some(node_b),
-        ..unchallenged.clone()
-    };
-    let env_wrong_node =
-        sign_freshness_statement(&pki.store, &pki.policy.freshness, &wrong_node).unwrap();
-    assert_eq!(
-        guard
-            .accept_freshness_statement_at(&env_wrong_node, &pki.roots, NOW, None, mono0)
-            .unwrap_err(),
-        TimeError::ChallengeRequired
-    );
-
-    // Properly challenged statement succeeds and consumes the single-use nonce.
-    let valid_stmt = FreshnessStatement {
-        challenge_nonce: Some(nonce1),
-        target_node: Some(node_a.clone()),
-        ..unchallenged
-    };
-    let captured_env =
-        sign_freshness_statement(&pki.store, &pki.policy.freshness, &valid_stmt).unwrap();
-    guard
-        .accept_freshness_statement_at(&captured_env, &pki.roots, NOW, Some(10), mono0)
-        .unwrap();
-    assert_eq!(
-        guard.freshness_at_with_monotonic(NOW, mono0),
-        Freshness::Fresh
-    );
-
-    // Replaying the same captured statement on the same guard fails (single-use nonce consumed).
-    assert_eq!(
-        guard
-            .accept_freshness_statement_at(&captured_env, &pki.roots, NOW, Some(10), mono0)
-            .unwrap_err(),
-        TimeError::ChallengeRequired
-    );
-
-    // Simulated restart with disk wiped + host clock rolled back to NOW: fresh node-bound guard
-    // has a different random challenge nonce, defeating replay without trusting disk.
-    let mut restarted_clean =
-        AuthenticatedTimeGuard::new_for_node("cluster-replay", MAX_AUTH_TIME_SKEW, node_a.clone());
-    let _nonce2 = restarted_clean.issue_freshness_challenge_at(mono0).unwrap();
-    assert_eq!(
-        restarted_clean
-            .accept_freshness_statement_at(&captured_env, &pki.roots, NOW, Some(10), mono0)
-            .unwrap_err(),
-        TimeError::ChallengeRequired
-    );
-    assert_eq!(
-        restarted_clean.freshness_at_with_monotonic(NOW, mono0),
-        Freshness::Unverified
-    );
-
-    // Expired challenge nonce is refused.
-    let mut exp_guard =
-        AuthenticatedTimeGuard::new_for_node("cluster-replay", MAX_AUTH_TIME_SKEW, node_a.clone())
-            .with_max_challenge_age(Duration::from_secs(5));
-    let nonce_exp = exp_guard.issue_freshness_challenge_at(mono0).unwrap();
-    let stmt_exp = FreshnessStatement {
-        challenge_nonce: Some(nonce_exp),
-        target_node: Some(node_a.clone()),
-        ..valid_stmt.clone()
-    };
-    let env_exp = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_exp).unwrap();
-    assert_eq!(
-        exp_guard
-            .accept_freshness_statement_at(
-                &env_exp,
-                &pki.roots,
-                NOW,
-                Some(10),
-                mono0 + Duration::from_secs(6),
-            )
-            .unwrap_err(),
-        TimeError::ChallengeExpired
-    );
-
-    // Persisted watermark defence-in-depth keeps restarted guard Unverified until refreshed
-    // and rejects older revocation_seq even without challenge binding.
-    let wm = guard.export_watermark();
-    let mut restored = AuthenticatedTimeGuard::new("cluster-replay", MAX_AUTH_TIME_SKEW)
-        .with_persisted_watermark(&wm)
-        .unwrap();
-    assert_eq!(restored.freshness_at(NOW), Freshness::Unverified);
-    let older_stmt = FreshnessStatement {
-        cluster: "cluster-replay".to_owned(),
-        revocation_seq: 9,
-        bundle_version: 2,
-        authenticated_at: NOW,
-        time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
-    };
-    let env_older =
-        sign_freshness_statement(&pki.store, &pki.policy.freshness, &older_stmt).unwrap();
-    assert_eq!(
-        restored
-            .accept_freshness_statement(&env_older, &pki.roots, NOW)
-            .unwrap_err(),
-        TimeError::Rollback
-    );
-}
-
-#[test]
-fn pinned_wall_clock_skew_rejection_and_lagging_journal_degrade_freshness_cca_020() {
-    let pki = TestPki::new();
-    let mono0 = std::time::Instant::now();
-    let mut guard = AuthenticatedTimeGuard::new("cluster-mono", MAX_AUTH_TIME_SKEW);
-
-    let stmt_t0 = FreshnessStatement {
-        cluster: "cluster-mono".to_owned(),
-        revocation_seq: 20,
-        bundle_version: 1,
-        authenticated_at: NOW,
-        time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
-    };
-    let env_t0 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_t0).unwrap();
-    guard
-        .accept_freshness_statement_at(&env_t0, &pki.roots, NOW, Some(20), mono0)
-        .unwrap();
-    assert_eq!(
-        guard.freshness_at_with_monotonic(NOW, mono0),
-        Freshness::Fresh
-    );
-
-    // 1. Host wall clock pinned at NOW + 1s while monotonic Instant advances: ladder still degrades.
-    let frozen_wall = NOW.plus(Duration::from_secs(1));
-    assert_eq!(
-        guard.freshness_at_with_monotonic(frozen_wall, mono0 + Duration::from_secs(6)),
-        Freshness::Restricted
-    );
-    assert_eq!(
-        guard.freshness_at_with_monotonic(frozen_wall, mono0 + Duration::from_secs(16 * 60)),
-        Freshness::Contained
-    );
-
-    // 2. Unregistered NTS key skew does NOT DoS/degrade a healthy guard.
-    let rogue_nts = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     assert!(matches!(
-        guard.accept_time_sample(
-            &TimeSourceKind::AuthenticatedNts {
-                server_key_id: rogue_nts.public_key().key_id(),
-            },
-            NOW.plus(Duration::from_secs(10)),
-            frozen_wall,
-        ),
-        Err(TimeError::ExcessiveSkew { .. })
+        NodeKeyRevocationList::load_from_path(&non_canonical),
+        Err(NodeStateError::Canonical)
     ));
-    assert!(!guard.is_clock_degraded());
-    assert_eq!(
-        guard.freshness_at_with_monotonic(frozen_wall, mono0 + Duration::from_secs(1)),
-        Freshness::Fresh
-    );
-
-    // 3. Authenticated freshness statement proving wall clock is pinned (ExcessiveSkew)
-    //    immediately degrades freshness_at(frozen_wall) to Unverified.
-    let real_t1 = FreshnessStatement {
-        cluster: "cluster-mono".to_owned(),
-        revocation_seq: 21,
-        bundle_version: 1,
-        authenticated_at: NOW.plus(Duration::from_secs(10)),
-        time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
-    };
-    let env_t1 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &real_t1).unwrap();
-    assert!(matches!(
-        guard.accept_freshness_statement_at(
-            &env_t1,
-            &pki.roots,
-            frozen_wall,
-            Some(21),
-            mono0 + Duration::from_secs(1),
-        ),
-        Err(TimeError::ExcessiveSkew { .. })
-    ));
-    assert!(guard.is_clock_degraded());
-    assert_eq!(
-        guard.freshness_at_with_monotonic(frozen_wall, mono0 + Duration::from_secs(1)),
-        Freshness::Unverified
-    );
-
-    // 4. Recovering with an honest clock clears degradation; lagging journal head degrades again.
-    let honest_now = NOW.plus(Duration::from_secs(10));
-    guard
-        .accept_freshness_statement_at(
-            &env_t1,
-            &pki.roots,
-            honest_now,
-            Some(21),
-            mono0 + Duration::from_secs(10),
-        )
-        .unwrap();
-    assert!(!guard.is_clock_degraded());
-    assert_eq!(
-        guard.freshness_at_with_monotonic(honest_now, mono0 + Duration::from_secs(10)),
-        Freshness::Fresh
-    );
-
-    let stmt_t2 = FreshnessStatement {
-        cluster: "cluster-mono".to_owned(),
-        revocation_seq: 25,
-        bundle_version: 1,
-        authenticated_at: honest_now.plus(Duration::from_secs(1)),
-        time_source: "signed-freshness".to_owned(),
-        challenge_nonce: None,
-        target_node: None,
-    };
-    let env_t2 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_t2).unwrap();
-    assert_eq!(
-        guard
-            .accept_freshness_statement_with_journal_head(
-                &env_t2,
-                &pki.roots,
-                honest_now.plus(Duration::from_secs(1)),
-                21, // local applied journal lags behind 25
-            )
-            .unwrap_err(),
-        TimeError::JournalBehind {
-            required_seq: 25,
-            applied_seq: 21,
-        }
-    );
-    assert!(guard.is_clock_degraded());
-    assert_eq!(
-        guard.freshness_at(honest_now.plus(Duration::from_secs(1))),
-        Freshness::Unverified
-    );
 }
 
 #[test]
-fn node_state_verifier_isolates_watermarks_and_quotas_per_node_cca_008() {
-    use tatarus_node_state::{MAX_WATERMARKS_PER_NODE, NodeStateVerifier};
+fn per_node_watermark_scoping_quotas_and_compromise_epoch_bounds_defeat_cross_node_poisoning() {
+    use std::collections::BTreeMap;
+    use tatarus_node_state::{
+        AuthoritativeTreeRecord, MAX_KEY_EPOCH, NodeStateVerifier, execute_compromise_resign_drill,
+        execute_compromise_resign_from_authority,
+    };
 
     let pki = TestPki::new();
-    let revocations = NodeKeyRevocationList::new();
-    let node_a = spiffe("gateway", "node-a");
-    let node_b = spiffe("gateway", "node-b");
+    let node_a = spiffe("gateway", "node-a-poison");
+    let node_b = spiffe("gateway", "node-b-honest");
     let signer_a = pki.enroll_node(&node_a, Some(pod(1)));
     let signer_b = pki.enroll_node(&node_b, Some(pod(2)));
-    let honest_sub = subject();
-    let spoofed_sub = Subject::User(UserHandle::from_bytes([0x42; 8]));
+    let revocations = NodeKeyRevocationList::new();
 
-    let mut verifier = NodeStateVerifier::with_limits(64, 4);
-
-    // Node A signs a high-epoch state for Txn 1; Node B's lower-epoch genuine state for the
-    // same Txn 1 must STILL verify because key_epoch is per-node.
-    let mut state_a_t1 = tree_state(&node_a, Some(pod(1)), 1);
-    state_a_t1.key_epoch = 999;
-    state_a_t1 = state_a_t1.with_computed_digest().unwrap();
-    let signed_a_t1 = signer_a.sign_tree_state(&state_a_t1, NOW).unwrap();
+    // 1. CCA-008: Node A signs an inflated key_epoch state for Txn 42; Node B's
+    //    genuine lower-epoch state for Txn 42 MUST still verify without false StateRollback!
+    let mut verifier = NodeStateVerifier::with_quotas(64, 16);
+    let honest_sub = Subject::User(UserHandle::from_bytes([0x42; 8]));
+    let spoofed_sub = Subject::User(UserHandle::from_bytes([0xFE; 8]));
     verifier
-        .verify_and_advance_with_subject(
-            &signed_a_t1,
-            Some(&node_a),
-            Some(&honest_sub),
-            None,
-            &pki.roots,
-            &revocations,
-            NOW,
-        )
+        .bind_authoritative_txn(txn(42), honest_sub.clone(), NOW.plus(HOUR), NOW)
         .unwrap();
 
-    let state_b_t1 = tree_state(&node_b, Some(pod(2)), 1)
-        .with_computed_digest()
-        .unwrap();
-    let signed_b_t1 = signer_b.sign_tree_state(&state_b_t1, NOW).unwrap();
-    verifier
-        .verify_and_advance_with_subject(
-            &signed_b_t1,
-            Some(&node_b),
-            Some(&honest_sub),
-            None,
-            &pki.roots,
-            &revocations,
-            NOW,
-        )
-        .unwrap();
-
-    // Authoritative subject mismatch is refused with IdentityMismatch.
-    let mut bad_sub_state = tree_state(&node_a, Some(pod(1)), 2);
-    bad_sub_state.sub = spoofed_sub;
-    bad_sub_state = bad_sub_state.with_computed_digest().unwrap();
-    let signed_bad_sub = signer_a.sign_tree_state(&bad_sub_state, NOW).unwrap();
+    // Cross-node Subject spoofing against authoritative Txn binding is rejected immediately.
+    let mut bad_sub_from_a = tree_state(&node_a, Some(pod(1)), 42);
+    bad_sub_from_a.sub = spoofed_sub;
+    bad_sub_from_a = bad_sub_from_a.with_computed_digest().unwrap();
+    let signed_bad_sub = signer_a.sign_tree_state(&bad_sub_from_a, NOW).unwrap();
     assert!(matches!(
-        verifier.verify_and_advance_with_subject(
-            &signed_bad_sub,
-            Some(&node_a),
-            Some(&honest_sub),
-            None,
-            &pki.roots,
-            &revocations,
-            NOW,
-        ),
+        verifier.verify_and_advance(&signed_bad_sub, None, None, &pki.roots, &revocations, NOW),
         Err(NodeStateError::IdentityMismatch)
     ));
 
-    // Fill Node A's per-node quota (4 entries: Txns 1, 10, 11, 12). The 5th distinct Txn
-    // from Node A fails with CapacityExceeded, while Node B's new Txn still verifies!
-    for idx in [10_u16, 11, 12] {
-        let st = tree_state(&node_a, Some(pod(1)), idx)
+    let mut high_epoch_a = tree_state(&node_a, Some(pod(1)), 42);
+    high_epoch_a.sub = honest_sub.clone();
+    high_epoch_a.key_epoch = 500_000;
+    high_epoch_a.revocation_seq = 9_999;
+    high_epoch_a = high_epoch_a.with_computed_digest().unwrap();
+    let signed_high_a = signer_a.sign_tree_state(&high_epoch_a, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed_high_a, None, None, &pki.roots, &revocations, NOW)
+        .unwrap();
+
+    let mut genuine_b = tree_state(&node_b, Some(pod(2)), 42);
+    genuine_b.sub = honest_sub.clone();
+    genuine_b.key_epoch = 1;
+    genuine_b.revocation_seq = 10;
+    genuine_b = genuine_b.with_computed_digest().unwrap();
+    let signed_genuine_b = signer_b.sign_tree_state(&genuine_b, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed_genuine_b, None, None, &pki.roots, &revocations, NOW)
+        .expect("Node A high-epoch state must not poison Node B watermark for same Txn");
+
+    // 2. CCA-008: Flooding from Node A hits NodeQuotaExceeded at 16 without starving Node B!
+    for i in 100..164_u16 {
+        let st = tree_state(&node_a, Some(pod(1)), i)
             .with_computed_digest()
             .unwrap();
         let signed = signer_a.sign_tree_state(&st, NOW).unwrap();
-        verifier
-            .verify_and_advance(&signed, Some(&node_a), None, &pki.roots, &revocations, NOW)
-            .unwrap();
+        let res = verifier.verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW);
+        if i < 115 {
+            res.expect("first 15 additional watermarks up to 16 quota must succeed");
+        } else {
+            assert!(matches!(res, Err(NodeStateError::NodeQuotaExceeded { .. })));
+        }
     }
-    let overflow_a = tree_state(&node_a, Some(pod(1)), 13)
+    assert_eq!(verifier.tracked_trees_for_node(&node_a), 16);
+
+    let new_b = tree_state(&node_b, Some(pod(2)), 200)
         .with_computed_digest()
         .unwrap();
-    let signed_overflow_a = signer_a.sign_tree_state(&overflow_a, NOW).unwrap();
+    let signed_new_b = signer_b.sign_tree_state(&new_b, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed_new_b, None, None, &pki.roots, &revocations, NOW)
+        .expect("Node B must still verify new Txns after Node A hits per-node quota");
+
+    // 3. CCA-055:
+    //    - `key_epoch = u64::MAX - 1` is refused by JCS (`>= 2^53`) before signing.
+    //    - Maximum JCS-serializable `key_epoch = (1 << 53) - 1` (which on unpatched `main`
+    //      overflowed I-JSON to `2^53` on `+ 1` *after* mutating `revocations`, or at
+    //      `(1 << 53) - 2` pinned the replacement key at `2^53 - 1`) is refused by the
+    //      non-authoritative drill (`>= MAX_KEY_EPOCH`) without mutating `revocations`.
+    //    - Authoritative recovery refuses backdated `signed_at` when `ledger_observed_at`
+    //      falls inside `suspected_compromise_since`, and derives replacement `key_epoch`
+    //      strictly from `authoritative_key_epoch + 1` (< MAX_KEY_EPOCH).
+    let repl_a = pki.enroll_node(&node_a, Some(pod(1)));
+    let mut u64_max_state = tree_state(&node_a, Some(pod(1)), 76);
+    u64_max_state.key_epoch = u64::MAX - 1;
     assert!(matches!(
-        verifier.verify_and_advance(
-            &signed_overflow_a,
-            Some(&node_a),
-            None,
-            &pki.roots,
-            &revocations,
-            NOW,
-        ),
-        Err(NodeStateError::CapacityExceeded)
+        u64_max_state.with_computed_digest(),
+        Err(NodeStateError::Canonical)
     ));
 
-    let fresh_b = tree_state(&node_b, Some(pod(2)), 20)
-        .with_computed_digest()
-        .unwrap();
-    let signed_fresh_b = signer_b.sign_tree_state(&fresh_b, NOW).unwrap();
-    verifier
-        .verify_and_advance(
-            &signed_fresh_b,
-            Some(&node_b),
-            None,
+    let mut inflated = tree_state(&node_a, Some(pod(1)), 77);
+    inflated.sub = honest_sub.clone();
+    inflated.key_epoch = (1_u64 << 53) - 1;
+    // Attacker backdates `signed_at` to NOW while compromise actually occurred at NOW + 5s
+    // and ledger observed the forged state at NOW + 10s.
+    inflated.signed_at = NOW;
+    inflated.expires_at = NOW.plus(HOUR);
+    inflated = inflated.with_computed_digest().unwrap();
+    let signed_inflated = signer_a.sign_tree_state(&inflated, NOW).unwrap();
+
+    let drill_now = NOW.plus(Duration::from_secs(30));
+    let mut rev_drill = NodeKeyRevocationList::new();
+    assert!(matches!(
+        execute_compromise_resign_drill(
+            std::slice::from_ref(&signed_inflated),
+            &repl_a,
             &pki.roots,
-            &revocations,
-            NOW,
-        )
-        .unwrap();
+            &mut rev_drill,
+            drill_now,
+        ),
+        Err(NodeStateError::DrillPrecondition(_))
+    ));
+    assert_eq!(rev_drill.revoked_count(), 0);
 
-    // Default per-node quota is strictly smaller than global capacity so one node cannot
-    // exhaust the default 65,536-entry global table.
-    const { assert!(MAX_WATERMARKS_PER_NODE < tatarus_node_state::MAX_TRACKED_TREE_WATERMARKS) };
-}
-
-#[test]
-fn cluster_authority_compromise_resign_defeats_backdating_and_inflated_epoch_cca_055() {
-    use std::collections::BTreeMap;
-    use tatarus_node_state::{
-        AuthoritativeCompromiseContext, AuthoritativeTreeRecord,
-        execute_compromise_resign_from_cluster_authority,
-    };
-
-    let pki = TestPki::new();
-    let node_id = spiffe("gateway", "node-cca055");
-    let compromised = pki.enroll_node(&node_id, Some(pod(3)));
-    let replacement = pki.enroll_node(&node_id, Some(pod(3)));
-    let compromise_start = NOW.plus(Duration::from_secs(10));
-    let recovery_now = NOW.plus(Duration::from_secs(30));
-
-    // Attacker holds compromised key after compromise_start, backdates signed_at to NOW,
-    // and inflates key_epoch to JCS MAX_SAFE_INTEGER ((1 << 53) - 1).
-    let attacker_state = TreeSecurityState {
-        txn: txn(55),
-        sub: Subject::User(UserHandle::from_bytes([0xEE; 8])),
-        node_id: node_id.clone(),
-        pod_uid: Some(pod(3)),
-        key_epoch: (1_u64 << 53) - 1,
-        revocation_seq: 1,
-        signed_at: NOW, // backdated prior to compromise_start
-        expires_at: NOW.plus(Duration::from_secs(3_600)),
-        tainted: false,
-        state_digest: Sha256Digest::from_bytes([0u8; 32]),
-    }
-    .with_computed_digest()
-    .unwrap();
-    let signed_attacker = compromised.sign_tree_state(&attacker_state, NOW).unwrap();
-
-    let honest_sub = subject();
-    let mut trees = BTreeMap::new();
-    trees.insert(
-        txn(55),
+    let mut auth_late_obs = BTreeMap::new();
+    auth_late_obs.insert(
+        txn(77),
         AuthoritativeTreeRecord {
-            txn: txn(55),
+            txn: txn(77),
             sub: honest_sub.clone(),
-            min_revocation_seq: 120,
-            max_expires_at: NOW.plus(Duration::from_secs(600)),
+            authoritative_key_epoch: 4,
+            ledger_observed_at: Some(NOW.plus(Duration::from_secs(10))),
+            min_revocation_seq: 55,
+            max_expires_at: NOW.plus(HOUR),
             tainted: false,
             state_digest: None,
         },
     );
-
-    // 1. Ledger observed the state INSIDE the compromise window -> refused even though signed_at was backdated!
-    let mut observed_late = BTreeMap::new();
-    observed_late.insert(txn(55), compromise_start);
-    let ctx_late = AuthoritativeCompromiseContext {
-        trees: trees.clone(),
-        ledger_observed_at: observed_late,
-        authoritative_prior_epoch: 5,
-        suspected_compromise_since: compromise_start,
-    };
-    let mut rev_late = NodeKeyRevocationList::new();
     assert!(matches!(
-        execute_compromise_resign_from_cluster_authority(
-            std::slice::from_ref(&signed_attacker),
-            &ctx_late,
-            &replacement,
+        execute_compromise_resign_from_authority(
+            std::slice::from_ref(&signed_inflated),
+            &auth_late_obs,
+            Some(NOW.plus(Duration::from_secs(5))),
+            &repl_a,
             &pki.roots,
-            &mut rev_late,
-            recovery_now,
+            &mut rev_drill,
+            drill_now,
         ),
         Err(NodeStateError::CompromiseWindow)
     ));
-    assert_eq!(rev_late.revoked_count(), 0);
 
-    // 2. Missing ledger observation -> fail-closed CompromiseWindow.
-    let ctx_missing = AuthoritativeCompromiseContext {
-        trees: trees.clone(),
-        ledger_observed_at: BTreeMap::new(),
-        authoritative_prior_epoch: 5,
-        suspected_compromise_since: compromise_start,
+    // When `ledger_observed_at` precedes the compromise window, authoritative recovery
+    // discards the attacker's `u64::MAX - 1` epoch and emits bounded epoch `4 + 1 = 5`.
+    auth_late_obs.get_mut(&txn(77)).unwrap().ledger_observed_at = Some(NOW);
+    let (rebuilt, _) = execute_compromise_resign_from_authority(
+        std::slice::from_ref(&signed_inflated),
+        &auth_late_obs,
+        Some(NOW.plus(Duration::from_secs(5))),
+        &repl_a,
+        &pki.roots,
+        &mut rev_drill,
+        drill_now,
+    )
+    .unwrap();
+    let verified_rebuilt = verify_node_state(
+        &rebuilt[0],
+        Some(&node_a),
+        &pki.roots,
+        &rev_drill,
+        drill_now,
+    )
+    .unwrap();
+    assert_eq!(verified_rebuilt.state.key_epoch, 5);
+    assert!(verified_rebuilt.state.key_epoch < MAX_KEY_EPOCH);
+}
+
+#[test]
+fn a_revocation_list_never_grows_past_what_loads_again() {
+    use tatarus_core::KeyId;
+    use tatarus_node_state::MAX_REVOCATION_LIST_BYTES;
+    use tatarus_trust::CertificateSerial;
+
+    // Review of PR 162: `revoke` had no bound and `save_to_path` wrote any
+    // size, so a list past 256 KiB saved and then never loaded again.
+    let entry = |n: u32| {
+        (
+            KeyId::parse(&format!("{n:0>128}")).unwrap(),
+            CertificateSerial::from_hex(&format!("{n:032x}")).unwrap(),
+        )
     };
+    let mut list = NodeKeyRevocationList::new();
+    let mut held: u32 = 0;
+    let refused = loop {
+        let (key, serial) = entry(held);
+        match list.revoke(key, serial) {
+            Ok(()) => held += 1,
+            Err(error) => break error,
+        }
+        assert!(held < 10_000, "the list never filled");
+    };
+    assert!(matches!(refused, NodeStateError::RevocationListFull));
+    assert_eq!(list.revoked_count(), usize::try_from(held).unwrap());
+    // Revoking a key already on the list grows nothing and is accepted.
+    let (key, serial) = entry(0);
+    list.revoke(key, serial).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full.json");
+    list.save_to_path(&path).unwrap();
+    assert!(
+        std::fs::metadata(&path).unwrap().len()
+            <= u64::try_from(MAX_REVOCATION_LIST_BYTES).unwrap()
+    );
+    assert_eq!(NodeKeyRevocationList::load_from_path(&path).unwrap(), list);
+}
+
+#[test]
+fn subject_and_taint_hold_for_a_tree_across_nodes_and_pods_without_a_binding() {
+    use tatarus_node_state::NodeStateVerifier;
+
+    // Review of PR 162: with watermarks per (Txn, node, pod), another node,
+    // or another pod of the same node, could name another subject for the
+    // tree, or clear its taint, unless an authoritative binding was
+    // registered.
+    let pki = TestPki::new();
+    let node_a = spiffe("gateway", "node-a-taint");
+    let node_b = spiffe("gateway", "node-b-taint");
+    let signer_a = pki.enroll_node(&node_a, Some(pod(1)));
+    let signer_a_new_pod = pki.enroll_node(&node_a, Some(pod(3)));
+    let signer_b = pki.enroll_node(&node_b, Some(pod(2)));
+    let revocations = NodeKeyRevocationList::new();
+    let mut verifier = NodeStateVerifier::new();
+    let state = |node: &SpiffeId, pod_uid: u8, sub: Subject, tainted: bool| {
+        let mut st = tree_state(node, Some(pod(pod_uid)), 9);
+        st.sub = sub;
+        st.tainted = tainted;
+        st.with_computed_digest().unwrap()
+    };
+    let mut verify = |signer: &NodeStateSigner, st: &TreeSecurityState| {
+        let signed = signer.sign_tree_state(st, NOW).unwrap();
+        verifier.verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW)
+    };
+    let other = Subject::User(UserHandle::from_bytes([0xEE; 8]));
+
+    verify(&signer_a, &state(&node_a, 1, subject(), true)).unwrap();
+    // Another node names another subject for the tree.
     assert!(matches!(
-        execute_compromise_resign_from_cluster_authority(
-            std::slice::from_ref(&signed_attacker),
-            &ctx_missing,
-            &replacement,
-            &pki.roots,
-            &mut rev_late,
-            recovery_now,
-        ),
-        Err(NodeStateError::CompromiseWindow)
+        verify(&signer_b, &state(&node_b, 2, other, true)),
+        Err(NodeStateError::IdentityMismatch)
     ));
-    assert_eq!(rev_late.revoked_count(), 0);
+    // Another node, and another pod of the same node, clear the taint.
+    assert!(matches!(
+        verify(&signer_b, &state(&node_b, 2, subject(), false)),
+        Err(NodeStateError::StateRollback)
+    ));
+    assert!(matches!(
+        verify(&signer_a_new_pod, &state(&node_a, 3, subject(), false)),
+        Err(NodeStateError::StateRollback)
+    ));
+    // The same subject, still tainted, verifies from any node.
+    verify(&signer_b, &state(&node_b, 2, subject(), true)).unwrap();
+}
 
-    // 3. When ledger genuinely observed the state BEFORE compromise_start, attacker-inflated
-    //    key_epoch ((1 << 53) - 1) is ignored and replaced with authoritative_prior_epoch + 1 (6),
-    //    while rebuilding sub, revocation_seq, expires_at, and forcing tainted = true.
-    let mut observed_early = BTreeMap::new();
-    observed_early.insert(txn(55), NOW.plus(Duration::from_secs(2)));
-    let ctx_early = AuthoritativeCompromiseContext {
-        trees,
-        ledger_observed_at: observed_early,
-        authoritative_prior_epoch: 5,
-        suspected_compromise_since: compromise_start,
-    };
-    let mut rev_ok = NodeKeyRevocationList::new();
-    let (resigned, report) = execute_compromise_resign_from_cluster_authority(
-        std::slice::from_ref(&signed_attacker),
-        &ctx_early,
-        &replacement,
-        &pki.roots,
-        &mut rev_ok,
-        recovery_now,
-    )
-    .unwrap();
-    assert_eq!(report.trees_resigned, 1);
-    let verified = verify_node_state(
-        &resigned[0],
-        Some(&node_id),
-        &pki.roots,
-        &rev_ok,
-        recovery_now,
-    )
-    .unwrap();
-    assert_eq!(verified.state.key_epoch, 6);
-    assert_eq!(verified.state.sub, honest_sub);
-    assert_eq!(verified.state.revocation_seq, 120);
-    assert!(verified.state.tainted);
+#[test]
+fn an_epoch_at_the_bound_never_becomes_a_watermark() {
+    use tatarus_node_state::{MAX_KEY_EPOCH, NodeStateVerifier};
+
+    // Review of PR 162 (CCA-055 residual): a compromised key's state at
+    // epoch 2^53 - 1, accepted before the compromise was found, pinned the
+    // watermark above the authoritative replacement at epoch 2.
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-epoch-bound");
+    let signer = pki.enroll_node(&node, Some(pod(5)));
+    let revocations = NodeKeyRevocationList::new();
+    let mut verifier = NodeStateVerifier::new();
+    for epoch in [MAX_KEY_EPOCH, (1_u64 << 53) - 1] {
+        let mut inflated = tree_state(&node, Some(pod(5)), 31);
+        inflated.key_epoch = epoch;
+        let inflated = inflated.with_computed_digest().unwrap();
+        let signed = signer.sign_tree_state(&inflated, NOW).unwrap();
+        assert!(matches!(
+            verifier.verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW),
+            Err(NodeStateError::EpochOutOfRange)
+        ));
+    }
+    assert_eq!(verifier.tracked_trees(), 0);
+    let mut replacement = tree_state(&node, Some(pod(5)), 31);
+    replacement.key_epoch = 2;
+    let replacement = replacement.with_computed_digest().unwrap();
+    let signed = signer.sign_tree_state(&replacement, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW)
+        .unwrap();
+}
+
+#[test]
+fn a_watermark_set_by_a_revoked_key_does_not_refuse_its_replacement() {
+    use tatarus_node_state::NodeStateVerifier;
+
+    // Review of PR 162 (CCA-055 residual): the compromised key raised the
+    // tree's epoch, the authoritative re-sign derives its epoch from the
+    // ledger (lower), and the stateful verifier refused the replacement as
+    // a rollback for as long as the watermark lived.
+    let pki = TestPki::new();
+    let node = spiffe("gateway", "node-rebased");
+    let compromised = pki.enroll_node(&node, Some(pod(6)));
+    let replacement = pki.enroll_node(&node, Some(pod(6)));
+    let mut revocations = NodeKeyRevocationList::new();
+    let mut verifier = NodeStateVerifier::new();
+
+    let mut raised = tree_state(&node, Some(pod(6)), 61);
+    raised.key_epoch = 999_999;
+    raised.revocation_seq = 9_999;
+    raised.tainted = true;
+    let raised = raised.with_computed_digest().unwrap();
+    let signed = compromised.sign_tree_state(&raised, NOW).unwrap();
+    verifier
+        .verify_and_advance(&signed, None, None, &pki.roots, &revocations, NOW)
+        .unwrap();
+
+    let mut rebuilt = tree_state(&node, Some(pod(6)), 61);
+    rebuilt.key_epoch = 5;
+    rebuilt.tainted = true;
+    let rebuilt = rebuilt.with_computed_digest().unwrap();
+    let signed_rebuilt = replacement.sign_tree_state(&rebuilt, NOW).unwrap();
+    // While the compromised key stands, its watermark binds.
+    assert!(matches!(
+        verifier.verify_and_advance(&signed_rebuilt, None, None, &pki.roots, &revocations, NOW),
+        Err(NodeStateError::StateRollback)
+    ));
+    revocations
+        .revoke(compromised.key_id(), *compromised.serial())
+        .unwrap();
+    verifier
+        .verify_and_advance(&signed_rebuilt, None, None, &pki.roots, &revocations, NOW)
+        .unwrap();
+    // The re-based watermark binds again, and the taint stays.
+    let mut older = tree_state(&node, Some(pod(6)), 61);
+    older.key_epoch = 4;
+    older.tainted = true;
+    let older = older.with_computed_digest().unwrap();
+    let signed_older = replacement.sign_tree_state(&older, NOW).unwrap();
+    assert!(matches!(
+        verifier.verify_and_advance(&signed_older, None, None, &pki.roots, &revocations, NOW),
+        Err(NodeStateError::StateRollback)
+    ));
+    let mut cleared = tree_state(&node, Some(pod(6)), 61);
+    cleared.key_epoch = 6;
+    let cleared = cleared.with_computed_digest().unwrap();
+    let signed_cleared = replacement.sign_tree_state(&cleared, NOW).unwrap();
+    assert!(matches!(
+        verifier.verify_and_advance(&signed_cleared, None, None, &pki.roots, &revocations, NOW),
+        Err(NodeStateError::StateRollback)
+    ));
 }

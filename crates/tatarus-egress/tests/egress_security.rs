@@ -1104,20 +1104,26 @@ fn egress_hardens_default_port_tracestate_internal_headers_and_encoded_scrubbing
         T0,
     )
     .unwrap();
-    for sample in [
+    for (case_idx, sample) in [
         format!("raw {secret}"),
         r#"json egress\/tok&42\"z"#.to_owned(),
         "url egress%2Ftok%2642%22z".to_owned(),
         "html egress/tok&amp;42&quot;z".to_owned(),
         format!("b64 {}", tatarus_crypto::b64_encode(secret.as_bytes())),
         r#"unicode \u0065gress/tok&42"z"#.to_owned(),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let out = cred.scrub_response_text(&sample);
         assert!(
             out.contains("[REDACTED_EGRESS_CREDENTIAL]"),
-            "{sample} -> {out}"
+            "egress scrubber case {case_idx} missing redaction marker"
         );
-        assert!(!out.contains(secret));
+        assert!(
+            !out.contains(secret),
+            "egress scrubber case {case_idx} leaked raw credential"
+        );
     }
 
     // External routes strip `tracestate`, `baggage`, `cookie`, `x-real-ip`, and `mcp-*`;
