@@ -12,7 +12,9 @@ use std::{future::Future, sync::Arc};
 use http::Method;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use tatarus_core::limits::{delegation::TOKEN_MAX_TTL, size::LLM_MEDIA_REQUEST_MAX};
+use tatarus_core::limits::{
+    delegation::TOKEN_MAX_TTL, freshness::MAX_CLOCK_SKEW, size::LLM_MEDIA_REQUEST_MAX,
+};
 use tatarus_core::{Jti, PodUid, ResourceUri, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_crypto::jws::{b64url_encode, sign_compact, split_compact, verify_compact_pinned};
 use tatarus_crypto::random::random_array;
@@ -307,10 +309,13 @@ fn check(
     {
         return Err(ProofError::Binding);
     }
-    if claims.iat < 0 || claims.iat > now.as_secs() {
+    if claims.iat < 0 || claims.iat.checked_mul(1000).is_none() {
         return Err(ProofError::Time);
     }
     let issued = UnixMillis::from_secs(claims.iat);
+    if issued > now.plus(MAX_CLOCK_SKEW) {
+        return Err(ProofError::Time);
+    }
     let expires_at = issued.plus(TOKEN_MAX_TTL).min(svid.not_after());
     if issued < svid.not_before() || now >= expires_at {
         return Err(ProofError::Time);
