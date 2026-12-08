@@ -148,7 +148,7 @@ context.scope                   // Set<String>: scopes of the token presented fo
 context.tree.untrusted_content  // Bool: the tree has touched Zone 3
 context.tree.sensitive_data     // Bool: the tree carries sensitive data
 context.input                   // record: the typed tool arguments, each optional
-context.arg_zones               // record: the data zone (1, 2 or 3) of each argument, each optional
+context.arg_zones               // record: the data zone (1, 2 or 3) of each argument the call carries, each optional
 context.record_in_task_scope    // Bool: result of the Engine's relationship check
 context.mode                    // String: gateway | boundary_sidecar | cooperative_sidecar | middleware | tool_hook
 context.boundary                // Bool: the agent cannot route around the enforcement point
@@ -367,7 +367,7 @@ Policy compares values, so their types must be exact. Gate 4 validates the argum
 A policy reads two facts about each argument:
 
 - **Value**: `context.input.<name>`, typed as the schema declares it
-- **Zone**: `context.arg_zones.<name>`, the data zone the value came from, as the number 1, 2 or 3
+- **Zone**: `context.arg_zones.<name>`, the data zone the value came from, as the number 1, 2 or 3. An argument that arrives with no recorded zone reads as 3, the zone of content whose origin is not known. A zone that is not 1, 2 or 3, or a zone for an argument the call does not carry, is a deny with the reason `policy_error`.
 
 ### Argument-Level Conditions
 
