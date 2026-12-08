@@ -2093,15 +2093,15 @@ mod tests {
 
     #[test]
     fn secret_prefix_scanners_scale_linearly_on_repeated_prefix_input() {
-        // Quadratic growth would give a 16x ratio for a 4x larger input; linear gives ~4x.
+        // Quadratic code takes tens of seconds at this size; linear code takes far
+        // less. One absolute bound sits between the two. A ratio of two timed runs
+        // let scheduler noise on a loaded runner fail linear code.
+        let bound = std::time::Duration::from_secs(2);
         for unit in ["ghp_", "github_pat_", "xoxb-", "sk-", "eyJ.", "eyJ.a."] {
-            // The floor keeps scheduler noise on millisecond-scale runs from failing
-            // linear code; quadratic code takes tens of seconds at the larger size.
-            let small = scan_wall_time(unit, 8_000, 3).max(std::time::Duration::from_millis(10));
             let large = scan_wall_time(unit, 32_000, 3);
             assert!(
-                large < small * 8,
-                "{unit:?}: scan time grew super-linearly ({small:?} -> {large:?})"
+                large < bound,
+                "{unit:?}: scanning 32000 repeats took {large:?}, over {bound:?}"
             );
         }
     }

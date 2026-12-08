@@ -53,7 +53,7 @@ pub const DEFAULT_MAX_PENDING_TICKETS: usize = 4_096;
 /// store yet.
 pub const DEFAULT_MAX_PENDING_TICKETS_PER_TXN: usize = 16;
 
-/// Default total request-byte capacity a [`PendingAuditTicketStore`] may retain
+/// Default total request bytes a [`PendingAuditTicketStore`] may retain
 /// across all tickets (`64 MiB`). Bounds the memory a caller can pin by cycling
 /// through many [`Txn`] values, which the per-transaction quota cannot see.
 pub const DEFAULT_MAX_PENDING_TICKET_BYTES: usize = 64 * 1024 * 1024;
@@ -1021,11 +1021,11 @@ impl PendingAuditTicket {
                 max: MAX_TICKET_REQUEST_BYTES,
             });
         }
-        // The store charges the buffer's capacity, the memory actually held, which
-        // is never less than its length. Drop any slack a reused caller buffer
-        // carries so that, with the standard allocator, the charge equals the
-        // length bound that `MAX_TICKET_REQUEST_BYTES` advertises; an allocator
-        // that keeps slack is charged for it, so the budget still bounds memory.
+        // The store charges the request's length, which is the bound that
+        // `MAX_TICKET_REQUEST_BYTES` advertises, not the buffer's capacity, so the
+        // charge does not depend on the allocator. A reused caller buffer can carry
+        // slack: `shrink_to_fit` releases it, though it promises only to get as
+        // close to the length as it can.
         request_bytes.shrink_to_fit();
         let request_digest = sha256(&request_bytes);
         Ok(Self {
@@ -1063,10 +1063,11 @@ impl PendingAuditTicket {
         self.expires_at
     }
 
-    /// Heap capacity currently held for the stored request bytes. Voided and
-    /// redeemed tickets release it, so only live payloads count.
+    /// Bytes the store charges for the stored request: its length, the bound
+    /// `MAX_TICKET_REQUEST_BYTES` advertises. Voided and redeemed tickets release
+    /// their payload, so only live payloads count.
     pub(crate) fn retained_request_bytes(&self) -> usize {
-        self.request_bytes.capacity()
+        self.request_bytes.len()
     }
 
     /// SHA-256 digest of the stored request bytes.
@@ -1199,7 +1200,7 @@ impl PendingAuditTicketStore {
 
     /// Creates an empty ticket store with explicit limits: total tickets,
     /// unexpired tickets (terminal tombstones included) per [`Txn`], and total
-    /// retained request-byte capacity. A limit of zero refuses every ticket
+    /// retained request bytes. A limit of zero refuses every ticket
     /// (fail closed), so it is a valid way to switch the audit lane off.
     #[must_use]
     pub const fn with_limits(
@@ -1215,7 +1216,7 @@ impl PendingAuditTicketStore {
         }
     }
 
-    /// Total request-byte capacity retained by tickets in the store.
+    /// Total request bytes charged to the tickets in the store.
     pub(crate) fn retained_request_bytes(&self) -> usize {
         self.tickets
             .values()
@@ -1656,6 +1657,25 @@ mod tests {
             Err(RouterError::TicketExpired { .. })
         ));
         assert_eq!(ticket3.state(), PendingTicketState::Voided);
+    }
+
+    #[test]
+    fn a_ticket_is_charged_for_its_request_length_not_its_buffer_capacity() {
+        // Built as a struct literal, not by `mint`, which drops the slack: the
+        // charge must be the request's length even when the buffer carries more.
+        let request = vec![7u8; 16];
+        let mut buffer = Vec::with_capacity(1 << 20);
+        buffer.extend_from_slice(&request);
+        let ticket = PendingAuditTicket {
+            ticket_id: ticket_id(1),
+            txn: txn_id(1),
+            created_at: UnixMillis(10_000),
+            expires_at: UnixMillis(20_000),
+            request_digest: sha256(&request),
+            request_bytes: buffer,
+            state: PendingTicketState::AuditPending,
+        };
+        assert_eq!(ticket.retained_request_bytes(), 16);
     }
 
     #[test]
