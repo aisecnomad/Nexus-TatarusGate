@@ -1,3 +1,3 @@
-FROM docker.io/library/python:3.12.12-slim-trixie@sha256:42f1689d6d6b906c7e829f9d9ec38491550344ac9adc01e464ff9a08df1ffb48
+FROM docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 COPY --chmod=0555 tatarusctl /opt/tatarusctl
 USER 65532:65532
