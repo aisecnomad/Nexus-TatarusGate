@@ -2442,7 +2442,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
                     &spec_pod,
                 )),
                 target_backend: BackendName::parse("payments-mcp").unwrap(),
-                target_tool: None,
+                target_tool: Some(ToolName::parse("refund.create").unwrap()),
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
                 operation_binding: Some((op.clone(), digest)),
             },
@@ -2473,7 +2473,14 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             call_deadline: T0.plus(Duration::from_secs(3_600)),
         },
     );
-    assert!(exchange(&world, &mut svc, &root.compact_jws).is_ok());
+    let minted = exchange(&world, &mut svc, &root.compact_jws).unwrap();
+    assert_eq!(minted.mint_record.operation_id, Some(op.clone()));
+    assert_eq!(minted.mint_record.request_digest, Some(digest));
+    // The intent is for one call: the operation has its token, and gets no second one.
+    assert_eq!(
+        exchange(&world, &mut svc, &root.compact_jws).err(),
+        Some(MintError::OperationAlreadyMinted(op.clone()))
+    );
 
     // 3. An intent bound to a different request digest is refused.
     let world2 = Phase1World::new();
@@ -2656,7 +2663,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
                         &spec_pod,
                     )),
                     target_backend: BackendName::parse("payments-mcp").unwrap(),
-                    target_tool: None,
+                    target_tool: Some(ToolName::parse("refund.create").unwrap()),
                     requested_scopes: BTreeSet::from(
                         [ScopeName::parse("payments:refund").unwrap()],
                     ),

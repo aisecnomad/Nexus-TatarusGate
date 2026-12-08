@@ -213,8 +213,10 @@ pub struct Minted {
 /// the hop budget when the workload is an agent, and by the call budget,
 /// since every mint is charged. Work that outlives its tokens is renewed
 /// (rule 5), and renewal is not an exchange: the Token Service renews a
-/// token that is still live, inside the tree's renewal window. A fresh
-/// token for a workload that holds no live parent token is not built.
+/// token that is still live, for the actor itself while the tree lives, and
+/// for the edge or gateway that speaks for the actor only within the
+/// fifteen-minute renewal window of the actor's last proof. A fresh token
+/// for a workload that holds no live parent token is not built.
 ///
 /// [`MAX_ACTOR_DEPTH`]: crate::MAX_ACTOR_DEPTH
 ///

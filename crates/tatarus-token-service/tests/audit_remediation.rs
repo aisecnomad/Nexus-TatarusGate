@@ -17,17 +17,20 @@ use support::{
     Phase1World, T0, catalog_with_self_grant, cnf_for, edge_peer, name, pod, scopes, service_root,
     spiffe, tls_peer,
 };
+use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{ResourceUri, Subject, ToolName, UnixMillis};
-use tatarus_crypto::{SignatureAlgorithm, sha256};
+use tatarus_crypto::{SignatureAlgorithm, Signer, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_registry::StateIsolation;
 use tatarus_token::{MAX_PINNED_KEYS, MAX_TARGETS};
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
-    CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry, MintError,
-    RenewalRequest, ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest,
-    SUPERSEDED_KEY_GRACE, SignedEntryCatalog, TokenService, sign_minimal_entry_catalog,
+    CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry,
+    MinimalEntryCatalogDoc, MintError, RenewalRequest, ResourceVerifyError, RevocationSelector,
+    RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE, SignedEntryCatalog, TokenService,
+    sign_minimal_entry_catalog,
 };
+use tatarus_trust::{payload_type, sign_statement};
 use tatarus_wal::statement::DispatchIntent;
 
 fn thumbprint(peer: &PeerIdentity) -> Confirmation {
@@ -214,11 +217,13 @@ fn an_operation_bound_token_is_not_renewed() {
         ..intent(&engine(), 7, T0)
     };
     let operation = (refund.operation_id.clone(), refund.request_digest);
+    let tool = refund.tool.clone();
     svc.register_durable_intent(&attested_intent(&world, refund), T0)
         .unwrap();
     let bound = svc
         .exchange(
             ExchangeRequest {
+                target_tool: Some(tool),
                 operation_binding: Some(operation),
                 ..exchange_to(
                     &root.compact_jws,
@@ -244,6 +249,8 @@ fn an_operation_bound_token_is_not_renewed() {
         MintError::OperationBoundTokenNotRenewable,
     );
     assert_eq!(svc.txn_record(&root.claims.txn).unwrap().calls_minted, 2);
+    // That it is the operation's one token is pinned where the intent is
+    // (`one_token_is_minted_for_an_operation`).
 }
 
 /// `AG-AUD-003`: a tree is opened with the targets its entry agent can reach, so a catalog with
@@ -929,12 +936,20 @@ fn a_candidate_agent_is_held_to_the_rules_of_the_file() {
     let mut in_a_file = world.default_catalog_doc();
     in_a_file.agents.push(callable("a2a:invoke"));
     assert!(world.try_load_catalog(&in_a_file).is_ok());
+    let refused_at_itself = Err(CatalogError::InvalidGrantTarget {
+        agent: name("reporting-agent"),
+        backend: name("reporting-agent"),
+    });
     assert_eq!(
         catalog.check_agent_admission(&callable("ledger:read")),
-        Err(CatalogError::InvalidGrantTarget {
-            agent: name("reporting-agent"),
-            backend: name("reporting-agent"),
-        })
+        refused_at_itself
+    );
+    // Accepting the scope is not enough: with no audience the candidate cannot be called.
+    let mut no_audience = callable("a2a:invoke");
+    no_audience.resource_uri = None;
+    assert_eq!(
+        catalog.check_agent_admission(&no_audience),
+        refused_at_itself
     );
 }
 
@@ -946,10 +961,27 @@ fn an_entry_file_of_the_schema_before_declared_agent_scopes_is_not_loaded() {
     let world = Phase1World::new();
     let mut earlier = world.default_catalog_doc();
     earlier.schema = "tatarusgate/minimal-entry-catalog/v1".to_owned();
+    // This crate does not sign one.
     assert_eq!(
         world.try_load_catalog(&earlier).err(),
         Some(CatalogError::InvalidHeader)
     );
+
+    // One that two reviewers signed before the schema changed is not loaded either. The
+    // envelope is made as theirs was, without this crate's check of what it signs. The same
+    // file under today's schema is loaded, so the refusal is for the schema.
+    let signed = |doc: &MinimalEntryCatalogDoc| {
+        let signers: [&dyn Signer; 2] = [&world.reviewer_a_key, &world.reviewer_b_key];
+        let payload = canonical_bytes_of(doc).unwrap();
+        let envelope = sign_statement(payload_type::REGISTRY, &payload, &signers).unwrap();
+        canonical_bytes_of(&envelope).unwrap()
+    };
+    let load = |bytes: &[u8]| SignedEntryCatalog::load_from_bytes(bytes, &world.roots, 2, T0);
+    assert_eq!(
+        load(&signed(&earlier)).err(),
+        Some(CatalogError::InvalidHeader)
+    );
+    assert!(load(&signed(&world.default_catalog_doc())).is_ok());
     assert_eq!(MINIMAL_ENTRY_SCHEMA, "tatarusgate/minimal-entry-catalog/v2");
 }
 
