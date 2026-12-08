@@ -211,7 +211,7 @@ Two flags travel with the delegation tree:
 Taint is monotonic: once set, it never clears. Two rules gate actions on tainted trees:
 
 - **Exfiltration rule**: a tainted tree with sensitive data cannot reach an external sink without approval
-- **Mutation rule**: a tainted tree cannot perform a destructive action without approval
+- **Mutation rule**: a tree that has taken in Zone 3 content needs approval for every call that changes state, and for code execution whatever effect its Registry entry declares. This covers every destructive call, financial transaction, production filesystem or database write, and state-changing call to an external sink. The one exemption is an additive write to an internal record inside the task's starting record set, by an agent at autonomy L3 or above
 
 ---
 
@@ -260,7 +260,7 @@ flowchart TD
 - Open-weight classifiers (e.g., Prompt Guard 2, Granite Guardian, PIGuard)
 - Target: <100 ms per uncached window on the reference GPU; milliseconds on cache hit
 - Content cache keyed by content hash — repeated content is not re-scanned
-- A fast-path outage on high-impact routes returns 503; on other routes, optionally passes with taint
+- A late or absent fast path returns 503 on high-impact actions, external egress, model routes, memory writes, calls to a trust tier 2 or 3 destination and MNPI-governed routes. Any other route returns 503 too, unless it sets `inspection.fastPathOnMiss` to `pass_tainted`: then content on a tree not yet tainted passes uninspected, and the tree takes the `untrusted_content` and `sensitive_data` flags
 
 ### Deep Path
 
