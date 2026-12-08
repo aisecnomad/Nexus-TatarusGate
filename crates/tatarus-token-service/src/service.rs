@@ -990,12 +990,17 @@ impl TokenService {
                 "user delegation trees must record session_started_at",
             ));
         }
-        if let Some(started) = req.session_started_at
-            && started > now
-        {
-            return Err(MintError::InvalidParameter(
-                "session_started_at cannot be in the future",
-            ));
+        if let Some(started) = req.session_started_at {
+            if started.as_secs() <= 0 {
+                return Err(MintError::InvalidParameter(
+                    "session_started_at must be a positive Unix timestamp",
+                ));
+            }
+            if started > now {
+                return Err(MintError::InvalidParameter(
+                    "session_started_at cannot be in the future",
+                ));
+            }
         }
 
         let tree_ttl = req.requested_tree_ttl.unwrap_or(TREE_DEFAULT_TTL);
@@ -1138,6 +1143,7 @@ impl TokenService {
             cnf: req.agent_cnf,
             act,
             approval: None,
+            session_started_at: req.session_started_at.map(UnixMillis::as_secs),
         };
 
         let working_kc: KeyCertificate = serde_json::from_slice(&self.working_cert.payload)
@@ -1727,6 +1733,9 @@ impl TokenService {
             cnf: prev.cnf,
             act: prev.act,
             approval: prev.approval,
+            session_started_at: prev
+                .session_started_at
+                .or_else(|| txn_rec.session_started_at.map(UnixMillis::as_secs)),
         };
 
         let working_key = self.active_working_key(roots, now)?;

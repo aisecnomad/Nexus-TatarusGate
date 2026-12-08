@@ -91,6 +91,7 @@ fn example() -> DelegationClaims {
             spiffe("finops-coordinator"),
         ]),
         approval: None,
+        session_started_at: None,
     }
 }
 
@@ -1083,6 +1084,7 @@ prop_compose! {
         dpop in any::<bool>(),
         thumbprint in any::<[u8; 32]>(),
         approval in any::<Option<[u8; 32]>>(),
+        session_delta in proptest::option::of(0i64..=2_592_000),
     ) -> DelegationClaims {
         let names: Vec<&str> = SCOPES
             .iter()
@@ -1090,6 +1092,7 @@ prop_compose! {
             .filter(|(i, _)| scope_mask & (1 << i) != 0)
             .map(|(_, name)| *name)
             .collect();
+        let iat = IAT + iat_offset;
         DelegationClaims {
             iss: uri(ISSUER),
             sub: match user {
@@ -1102,8 +1105,8 @@ prop_compose! {
                 "https://models.corp.example/v1",
                 "https://agent.corp.example:8443/a2a/v2",
             ][aud]),
-            iat: IAT + iat_offset,
-            exp: IAT + iat_offset + lifetime,
+            iat,
+            exp: iat + lifetime,
             jti: Jti::parse(&uuid(jti)).unwrap(),
             txn: Txn::parse(&format!("del-{}", uuid(txn))).unwrap(),
             scope: Scope::parse(&names.join(" ")).unwrap(),
@@ -1118,6 +1121,7 @@ prop_compose! {
                 actors.iter().map(|n| spiffe(&format!("agent-{n}"))).collect(),
             ),
             approval: approval.map(Sha256Digest::from_bytes),
+            session_started_at: session_delta.map(|d| iat - d),
         }
     }
 }
@@ -1227,4 +1231,82 @@ fn verify_reads_exactly_the_limit() {
         verify(&over, &pinned(&[key]), NOW).err(),
         Some(TokenError::Malformed)
     );
+}
+
+#[test]
+fn session_started_at_wire_encoding_and_bounds() {
+    // Omitted when None (never written as null).
+    let base = example();
+    let base_text = payload_text(&base);
+    assert!(!base_text.contains("session_started_at"));
+    assert_eq!(base.session_started_at_millis(), None);
+
+    // Round-trips cleanly when positive and <= iat.
+    let mut with_session = example();
+    with_session.session_started_at = Some(IAT - 300);
+    let text = payload_text(&with_session);
+    assert!(text.ends_with(&format!(r#""session_started_at":{}}}"#, IAT - 300)));
+    assert_eq!(
+        DelegationClaims::from_json(text.as_bytes()).unwrap(),
+        with_session
+    );
+    assert_eq!(
+        with_session.session_started_at_millis(),
+        Some(UnixMillis((IAT - 300) * 1000))
+    );
+    let signed = sign(&with_session, &uri(ISSUER), issuer_key()).unwrap();
+    let verified = verify(&signed, &pinned(&[issuer_key()]), NOW).unwrap();
+    assert_eq!(verified.claims().session_started_at, Some(IAT - 300));
+
+    // Explicit null is rejected as Shape; string/float are rejected as Shape.
+    let with_null = format!(
+        r#"{},"session_started_at":null}}"#,
+        base_text.strip_suffix('}').unwrap()
+    );
+    assert_eq!(
+        DelegationClaims::from_json(with_null.as_bytes()),
+        Err(ClaimsError::Shape)
+    );
+    let with_string = format!(
+        r#"{},"session_started_at":"{}"}}"#,
+        base_text.strip_suffix('}').unwrap(),
+        IAT - 10
+    );
+    assert_eq!(
+        DelegationClaims::from_json(with_string.as_bytes()),
+        Err(ClaimsError::Shape)
+    );
+
+    // Non-positive values (0 or negative) are rejected as Malformed("session_started_at").
+    for bad in [0i64, -1, i64::MIN] {
+        let payload = format!(
+            r#"{},"session_started_at":{bad}}}"#,
+            base_text.strip_suffix('}').unwrap()
+        );
+        assert_eq!(
+            DelegationClaims::from_json(payload.as_bytes()),
+            Err(ClaimsError::Malformed("session_started_at"))
+        );
+    }
+
+    // session_started_at > iat is refused both by sign() and by verify() on a forged token.
+    let mut future_session = example();
+    future_session.session_started_at = Some(IAT + 1);
+    assert_eq!(
+        sign(&future_session, &uri(ISSUER), issuer_key()),
+        Err(SigningError::OutOfBounds)
+    );
+    let forged = forge(
+        &header_for(issuer_key()),
+        &payload_text(&future_session),
+        issuer_key(),
+    );
+    assert_eq!(refusal_of(&forged), TokenError::OutOfBounds);
+
+    // session_started_at_millis() fails closed on non-positive values constructed in-memory.
+    let mut bad_in_memory = example();
+    bad_in_memory.session_started_at = Some(0);
+    assert_eq!(bad_in_memory.session_started_at_millis(), None);
+    bad_in_memory.session_started_at = Some(-5);
+    assert_eq!(bad_in_memory.session_started_at_millis(), None);
 }

@@ -2313,3 +2313,141 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         Err(MintError::InvalidActorProof(_))
     ));
 }
+
+#[test]
+fn ntg_swarm_003_session_started_at_propagates_immutably_across_exchange_and_renewal() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+    let user_handle = svc
+        .derive_user_handle(
+            &world.km,
+            &Namespace::parse("finance").unwrap(),
+            "https://idp.example.com",
+            "alice@example.com",
+        )
+        .unwrap();
+    let pod_planner = PodUid::parse("pod-00000000-0000-4000-8000-000000000031").unwrap();
+    let pod_specialist = PodUid::parse("pod-00000000-0000-4000-8000-000000000032").unwrap();
+    let planner_peer = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "planner-agent"),
+        &pod_planner,
+    );
+    let specialist_peer = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod_specialist,
+    );
+
+    // Non-positive session_started_at is rejected fail-closed on root mint.
+    assert!(matches!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal-web".to_owned(),
+                sub: Subject::User(user_handle.clone()),
+                session_started_at: Some(UnixMillis(0)),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_planner.clone(),
+                agent_cnf: Confirmation::SvidThumbprint(*planner_peer.certificate_thumbprint()),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                requested_hops: Some(2),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        ),
+        Err(MintError::InvalidParameter(_))
+    ));
+
+    // Mint root at T0 with session started 120 seconds earlier.
+    let session_start = UnixMillis(T0.as_millis() - 120_000);
+    let root = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal-web".to_owned(),
+                sub: Subject::User(user_handle),
+                session_started_at: Some(session_start),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_planner,
+                agent_cnf: Confirmation::SvidThumbprint(*planner_peer.certificate_thumbprint()),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                requested_hops: Some(2),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+    assert_eq!(
+        root.claims.session_started_at,
+        Some(session_start.as_secs())
+    );
+    assert_eq!(root.claims.session_started_at_millis(), Some(session_start));
+
+    // Exchange 30 seconds later: child iat advances, but session_started_at stays pinned to root!
+    let t_exchange = T0.plus(Duration::from_secs(30));
+    let child = svc
+        .exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws.clone(),
+                caller: ExchangeCaller::Direct(specialist_peer.clone()),
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev,
+            t_exchange,
+        )
+        .unwrap();
+    assert_eq!(child.claims.iat, t_exchange.as_secs());
+    assert_eq!(
+        child.claims.session_started_at,
+        Some(session_start.as_secs()),
+        "exchanged child token must preserve immutable root session_started_at"
+    );
+
+    // Renew 45 seconds after root mint: renewed iat advances again, session_started_at never moves!
+    let t_renew = T0.plus(Duration::from_secs(45));
+    let renewed = svc
+        .renew(
+            RenewalRequest {
+                current_token: child.compact_jws.clone(),
+                caller: specialist_peer,
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+            },
+            &world.roots,
+            &rev,
+            t_renew,
+        )
+        .unwrap();
+    assert_eq!(renewed.claims.iat, t_renew.as_secs());
+    assert_eq!(
+        renewed.claims.session_started_at,
+        Some(session_start.as_secs()),
+        "renewed token must preserve immutable root session_started_at, never renewed iat"
+    );
+    assert!(
+        renewed
+            .claims
+            .session_started_at_millis()
+            .unwrap()
+            .as_millis()
+            < t_exchange.as_millis(),
+        "a V23 SessionCutoff at T0 still catches the renewed token even though renewed iat > T0"
+    );
+}

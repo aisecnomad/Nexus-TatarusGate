@@ -357,7 +357,11 @@ pub fn exchange(
         cnf,
         act: Some(act),
         approval: None,
+        session_started_at: parent.session_started_at,
     };
+    if !within_bounds(&claims) {
+        return Err(ExchangeError::ParentOutOfBounds);
+    }
     // Checked before the call is charged: a token that no reader would
     // accept is never minted, so the tree never pays for one.
     if !fits(&claims) {
@@ -463,6 +467,7 @@ mod tests {
             cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
             act: None,
             approval: None,
+            session_started_at: None,
         }
     }
 
@@ -472,7 +477,7 @@ mod tests {
     fn a_parent_outside_the_bounds_is_refused_however_it_arrived() {
         let issuer = ResourceUri::parse(ISSUER).unwrap();
         assert!(parent_within_bounds(&parent(), &issuer, 2));
-        let edits: [fn(&mut DelegationClaims); 6] = [
+        let edits: [fn(&mut DelegationClaims); 8] = [
             |p| p.exp = p.iat + 61,
             |p| p.exp = p.iat,
             |p| p.iat = p.exp + 1,
@@ -482,6 +487,8 @@ mod tests {
                 p.iat = 0;
                 p.exp = 60;
             },
+            |p| p.session_started_at = Some(0),
+            |p| p.session_started_at = Some(p.iat + 1),
         ];
         for edit in edits {
             let mut parent = parent();
@@ -490,6 +497,7 @@ mod tests {
         }
         let mut sixty = parent();
         sixty.exp = sixty.iat + 60;
+        sixty.session_started_at = Some(sixty.iat);
         assert!(parent_within_bounds(&sixty, &issuer, 2));
     }
 }
