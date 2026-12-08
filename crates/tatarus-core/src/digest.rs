@@ -17,9 +17,21 @@ pub struct DigestParseError;
 ///
 /// Uppercase hexadecimal is rejected, so a digest has one spelling and can be
 /// compared as text wherever it has been serialised.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Sha256Digest([u8; 32]);
+
+impl PartialEq for Sha256Digest {
+    fn eq(&self, other: &Self) -> bool {
+        let mut acc = 0u8;
+        for (a, b) in self.0.iter().zip(other.0.iter()) {
+            acc |= a ^ b;
+        }
+        acc == 0
+    }
+}
+
+impl Eq for Sha256Digest {}
 
 impl Sha256Digest {
     /// The algorithm prefix used where a digest must name its algorithm.
