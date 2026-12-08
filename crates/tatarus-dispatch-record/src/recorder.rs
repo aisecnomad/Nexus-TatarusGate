@@ -72,9 +72,20 @@ impl DispatchRecorder {
         &self.inner.subject
     }
 
-    /// Rotates the active [`NodeSigner`] in place so new intents and already-open
-    /// in-flight outcomes sign under the renewed node audit key without interrupting
-    /// outcome recording (`NTG-SWARM-045`).
+    /// Rotates the active [`NodeSigner`] in place, so that new intents are
+    /// signed under the renewed node audit key and outcome recording is not
+    /// interrupted (`NTG-SWARM-045`).
+    ///
+    /// A replica holds an operation to one instance of the node: the pod
+    /// the signing key is certified for, or the key itself where its
+    /// certificate names no pod ([`tatarus_wal::Writer`]). So the outcome
+    /// of a call that is open across the rotation is signed by the renewed
+    /// key where both certificates name the same pod, and otherwise by the
+    /// key that signed the call's intent, for as long as that key is in
+    /// force. Where certificates name no pod, renew a key at least one call
+    /// window before it expires: past its expiry nothing can sign the
+    /// outcome of a call it opened, the outcome is returned as
+    /// [`OutcomeRecord::Unrecorded`], and reconciliation reports the intent.
     ///
     /// # Errors
     /// Returns [`SignerError::NodeMismatch`] if `next` belongs to a different node identity, or
@@ -108,6 +119,20 @@ impl DispatchRecorder {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner),
         )
+    }
+
+    /// The signer of the outcome of a call whose intent `of_intent` signed:
+    /// the current signer where it is the same instance of the node, and
+    /// the signer of the intent where it is not. A replica refuses an
+    /// outcome from another instance than the one that wrote the intent, so
+    /// a record signed by one would never be durable.
+    fn outcome_signer(&self, of_intent: &Arc<NodeSigner>) -> Arc<NodeSigner> {
+        let current = self.current_signer();
+        if current.writer() == of_intent.writer() {
+            current
+        } else {
+            Arc::clone(of_intent)
+        }
     }
 
     /// The configuration in force.
@@ -174,7 +199,11 @@ impl DispatchRecorder {
                 open: OpenIntent {
                     dispatched,
                     operation,
-                    written: Some(Written { time: now, durable }),
+                    written: Some(Written {
+                        time: now,
+                        durable,
+                        signer,
+                    }),
                     recorder: self.clone(),
                 },
             }),
@@ -184,7 +213,8 @@ impl DispatchRecorder {
                 // `not_sent` outcome lets the adapter close it once the WAL
                 // is back, instead of leaving reconciliation to report an
                 // unknown outcome for a call that never left the node.
-                let close = self.sign_outcome(&operation, now, Outcome::NotSent, None, false);
+                let close =
+                    self.sign_outcome(&operation, &signer, now, Outcome::NotSent, None, false);
                 Err(RecordRefused::new(dispatched, error.reason(), Some(close)))
             }
         }
@@ -259,10 +289,12 @@ impl DispatchRecorder {
         })
     }
 
-    /// Signs the outcome of `operation`, at a time no earlier than `not_before`.
+    /// Signs the outcome of `operation`, whose intent `of_intent` signed, at
+    /// a time no earlier than `not_before`.
     fn sign_outcome(
         &self,
         operation: &OperationId,
+        of_intent: &Arc<NodeSigner>,
         not_before: UnixMillis,
         outcome: Outcome,
         backend_reference: Option<BackendReference>,
@@ -278,7 +310,7 @@ impl DispatchRecorder {
             response_withheld,
             resolved_by: None,
         });
-        let signer = self.current_signer();
+        let signer = self.outcome_signer(of_intent);
         match signer.sign(&statement, self.inner.clock.as_ref()) {
             Ok(record) => PendingOutcome {
                 operation: operation.clone(),
@@ -311,6 +343,7 @@ impl DispatchRecorder {
         };
         let mut pending = self.sign_outcome(
             operation,
+            &written.signer,
             written.time,
             outcome,
             backend_reference,
@@ -335,6 +368,9 @@ impl DispatchRecorder {
 struct Written {
     time: UnixMillis,
     durable: Durable,
+    /// The signer of the intent, which is the instance of the node the
+    /// replicas hold the operation to.
+    signer: Arc<NodeSigner>,
 }
 
 /// A call whose intent is durable, or that the policy does not record, with
@@ -398,7 +434,7 @@ impl fmt::Debug for OpenIntent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenIntent")
             .field("operation", &self.operation)
-            .field("intent", &self.written.as_ref().map(|w| w.durable.digest))
+            .field("intent", &self.written.as_ref().map(|w| w.durable.digest()))
             .field("node", self.recorder.node())
             .finish()
     }
@@ -516,7 +552,7 @@ impl fmt::Debug for AnsweredIntent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AnsweredIntent")
             .field("operation", &self.operation)
-            .field("intent", &self.written.as_ref().map(|w| w.durable.digest))
+            .field("intent", &self.written.as_ref().map(|w| w.durable.digest()))
             .finish_non_exhaustive()
     }
 }
