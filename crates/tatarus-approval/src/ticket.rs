@@ -12,7 +12,7 @@ use tatarus_core::{
 use tatarus_crypto::constant_time_eq;
 use tatarus_crypto::random::random_array;
 use tatarus_policy::{ApproverCount, Approvers, CodeMode, Hold, VerifiedApprovals};
-use tatarus_registry::Registry;
+use tatarus_registry::{CredentialId, Registry};
 use tatarus_wal::statement::{ApprovalUse, Approver as WalApprover, Approvers as WalApprovers};
 
 use crate::ApprovalError;
@@ -309,6 +309,9 @@ pub struct RecordedApproval {
     pub person: PersonId,
     /// Approver's signing key thumbprint (`KeyId`).
     pub key_id: KeyId,
+    /// Registry credential that produced the signature. Mint and Engine retry
+    /// re-resolve it, so an approval does not outlive its credential's enrolment.
+    pub credential_id: CredentialId,
     /// Timestamp when the assertion was recorded.
     pub approved_at: UnixMillis,
     /// Whether the decision occurred faster than `min_read_duration` (`APR-118`).
@@ -747,6 +750,7 @@ impl Ticket {
                 RecordedApproval {
                     person: verified.person().clone(),
                     key_id: verified.key_id().clone(),
+                    credential_id: verified.credential_id().clone(),
                     approved_at: now,
                     fast_decision,
                 },
@@ -866,7 +870,8 @@ impl Ticket {
     ///
     /// Independently recomputes `H` from `recomputed_subject`, checks preview
     /// equality, re-verifies every approver's live revocation and group-membership
-    /// standing, transitions the ticket irreversibly to `TicketState::Redeemed`,
+    /// standing and that the Registry still binds the signing credential to the same
+    /// person and key (a withdrawn approval reverts the ticket to `Pending`), transitions the ticket irreversibly to `TicketState::Redeemed`,
     /// and emits [`Redemption`] containing the [`ApprovalUse`] WAL statement.
     ///
     /// # Errors
@@ -952,7 +957,8 @@ impl Ticket {
             let Some(hold) = self.holds.get(rule_id) else {
                 return Err(ApprovalError::UnknownHoldingRule);
             };
-            for person in rule_map.keys() {
+            for rec in rule_map.values() {
+                let person = &rec.person;
                 if exclusions.is_person_revoked(person, registry)
                     || exclusions
                         .check_person_eligible_for_rule(
@@ -963,6 +969,7 @@ impl Ticket {
                             registry,
                         )
                         .is_err()
+                    || !credential_still_binds(registry, rec)
                 {
                     withdrawn.push((rule_id.clone(), person.clone()));
                 }
@@ -994,6 +1001,20 @@ impl Ticket {
             })
             .count()
     }
+}
+
+/// Whether `registry` still binds the credential that signed `rec` to the same
+/// unrevoked person and the same signing key (`APR-094`, CCA-032). A credential
+/// that was removed, re-enrolled under another person, or re-keyed no longer
+/// vouches for the approval it signed.
+fn credential_still_binds(registry: &Registry, rec: &RecordedApproval) -> bool {
+    registry
+        .approver_by_credential_id(&rec.credential_id)
+        .is_some_and(|(approver, credential)| {
+            !approver.revoked
+                && approver.person == rec.person
+                && credential.public_key.key_id() == rec.key_id
+        })
 }
 
 /// Protocol surface on which a held call arrived (`APR-055..060`).
