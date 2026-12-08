@@ -107,6 +107,14 @@ pub enum PartitionModeError {
     /// `CCA-022`).
     #[error("an earlier use of partition mode for this cluster has not been reviewed")]
     PriorReviewOutstanding,
+    /// The end given for partition mode is earlier than its activation
+    /// (`CCA-022`).
+    #[error("partition mode cannot end before it was activated")]
+    EndBeforeActivation,
+    /// A review cites an all-zero digest, which names no reconciliation
+    /// report (`OPS-121`, `CCA-022`).
+    #[error("the review cites no reconciliation report")]
+    MissingReconciliationReport,
 }
 
 /// Partition-mode declaration signed by two distinct authorized operators (`OBS-161`).
@@ -454,14 +462,20 @@ impl PartitionModeController {
     ///
     /// # Errors
     /// Returns [`PartitionModeError::NotInPartitionMode`] if the cluster is not
-    /// in partition mode at `now`.
+    /// in partition mode at `now`, and
+    /// [`PartitionModeError::EndBeforeActivation`] if `now` is earlier than
+    /// the mode's activation: a declaration may be dated before it is
+    /// activated, but a use cannot end before it began (`CCA-022`).
     pub fn end_partition_mode(
         &mut self,
         cluster_id: &str,
         now: UnixMillis,
     ) -> Result<(), PartitionModeError> {
-        if !self.is_in_partition_mode(cluster_id, now) {
+        let Some(activated_at) = self.partition_active_since(cluster_id, now) else {
             return Err(PartitionModeError::NotInPartitionMode);
+        };
+        if now.0 < activated_at.0 {
+            return Err(PartitionModeError::EndBeforeActivation);
         }
         let Some(declaration) = self.active_partitions.remove(cluster_id) else {
             return Err(PartitionModeError::NotInPartitionMode);
@@ -506,18 +520,19 @@ impl PartitionModeController {
     ///
     /// Each reviewer must hold the review role they sign in
     /// ([`Self::grant_review_role`]), both must be dated after the mode ended
-    /// ([`PartitionReviewRecord::mode_ended_at`]) and no later than `now`, the
-    /// cluster must not have been in partition mode, under any declaration, at
-    /// either review time or at `now`, and both must cite the same
-    /// reconciliation report (`CCA-022`). A reviewer is a different person,
+    /// ([`PartitionReviewRecord::mode_ended_at`]), never before it was
+    /// activated, and no later than `now`, the cluster must not have been in
+    /// partition mode, under any declaration, at either review time or at
+    /// `now`, and both must cite the same reconciliation report, which may not
+    /// be the all-zero digest (`CCA-022`). A reviewer is a different person,
     /// with a different key, from the other reviewer and from every declarer.
     ///
     /// # Errors
     /// Returns [`PartitionModeError`] if roles/metadata are invalid, a role was not granted,
     /// reviewers match each other or any operator who declared the incident (by person or by
     /// key), signatures fail verification under registered operators, a review is dated before
-    /// the mode ended or after `now`, the reports differ, `incident_id` is unknown, or review is
-    /// complete.
+    /// the mode ended or was activated or after `now`, the reports differ or the report digest
+    /// is all zeros, `incident_id` is unknown, or review is complete.
     pub fn record_post_use_review(
         &mut self,
         incident_id: &str,
@@ -567,6 +582,9 @@ impl PartitionModeController {
         {
             return Err(PartitionModeError::ReconciliationReportMismatch);
         }
+        if incident_commander_sig.reconciliation_report == Sha256Digest::from_bytes([0; 32]) {
+            return Err(PartitionModeError::MissingReconciliationReport);
+        }
 
         let Some(rec) = self.review_log.get(incident_id) else {
             return Err(PartitionModeError::UnknownIncident);
@@ -589,6 +607,7 @@ impl PartitionModeController {
         let ended = rec.mode_ended_at();
         for sig in [incident_commander_sig, security_reviewer_sig] {
             if sig.reviewed_at.0 < ended.0
+                || sig.reviewed_at.0 < rec.activated_at.0
                 || sig.reviewed_at.0 > now.0
                 || self.cluster_in_mode_at(&rec.cluster_id, sig.reviewed_at)
             {
@@ -624,5 +643,84 @@ impl PartitionModeController {
     #[must_use]
     pub fn review_records(&self) -> Vec<&PartitionReviewRecord> {
         self.review_log.values().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+
+    const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+    const INCIDENT: &str = "INC-2026-400";
+    const REPORT: Sha256Digest = Sha256Digest::from_bytes([0x5a; 32]);
+
+    fn at(seconds: u64) -> UnixMillis {
+        T0.plus(Duration::from_secs(seconds))
+    }
+
+    fn operator(ctrl: &mut PartitionModeController, name: &str) -> (PersonId, SigningKey) {
+        let person = PersonId::parse(name).unwrap();
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        ctrl.register_operator(person.clone(), key.public_key().clone());
+        (person, key)
+    }
+
+    /// A review dated before the activation is refused even for a record
+    /// whose end precedes its activation. `end_partition_mode` refuses to
+    /// write such an end, so the record is edited here directly.
+    #[test]
+    fn a_review_dated_before_the_activation_is_refused() {
+        let mut ctrl = PartitionModeController::new();
+        let alice = operator(&mut ctrl, "person_alice");
+        let bob = operator(&mut ctrl, "person_bob");
+        let ic = operator(&mut ctrl, "person_ic");
+        let sec = operator(&mut ctrl, "person_security");
+        ctrl.grant_review_role(&ic.0, ReviewRole::IncidentCommander)
+            .unwrap();
+        ctrl.grant_review_role(&sec.0, ReviewRole::SecurityReviewer)
+            .unwrap();
+        let declaration = PartitionDeclaration {
+            incident_id: INCIDENT.to_owned(),
+            cluster_id: "cluster-ap".to_owned(),
+            reason: "Link to the global tier is down".to_owned(),
+            declared_at: T0,
+            expires_at: at(3_600),
+        };
+        let signatures = [
+            sign_partition_declaration(alice.0, &alice.1, &declaration).unwrap(),
+            sign_partition_declaration(bob.0, &bob.1, &declaration).unwrap(),
+        ];
+        ctrl.activate_partition_mode(declaration, &signatures, at(600))
+            .unwrap();
+        // As `end_partition_mode` leaves the controller, with an earlier end.
+        ctrl.active_partitions.clear();
+        ctrl.review_log.get_mut(INCIDENT).unwrap().ended_at = Some(at(60));
+
+        let sign = |who: &(PersonId, SigningKey), role: ReviewRole, when: UnixMillis| {
+            sign_post_use_review(who.0.clone(), role.as_str(), when, REPORT, &who.1, INCIDENT)
+                .unwrap()
+        };
+        let early = at(120);
+        assert_eq!(
+            ctrl.record_post_use_review(
+                INCIDENT,
+                &sign(&ic, ReviewRole::IncidentCommander, early),
+                &sign(&sec, ReviewRole::SecurityReviewer, early),
+                early,
+            ),
+            Err(PartitionModeError::ReviewNotAfterModeEnded)
+        );
+        let activated = at(600);
+        assert!(
+            ctrl.record_post_use_review(
+                INCIDENT,
+                &sign(&ic, ReviewRole::IncidentCommander, activated),
+                &sign(&sec, ReviewRole::SecurityReviewer, activated),
+                activated,
+            )
+            .unwrap()
+            .is_review_complete()
+        );
     }
 }

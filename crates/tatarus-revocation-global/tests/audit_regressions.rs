@@ -1018,6 +1018,96 @@ fn renewals_continue_a_use_and_a_declaration_after_it_ended_waits_for_its_review
     );
 }
 
+#[test]
+fn partition_mode_cannot_end_before_it_was_activated() {
+    // The review's case: declared at T0, activated ten minutes later, and
+    // ended on a clock that reads earlier than the activation.
+    let mut desk = Desk::new();
+    let decl = declaration();
+    let signatures = desk.signed(&decl);
+    desk.ctrl
+        .activate_partition_mode(decl, &signatures, at(600))
+        .unwrap();
+    assert_eq!(
+        desk.ctrl.end_partition_mode("cluster-ap", at(60)),
+        Err(PartitionModeError::EndBeforeActivation)
+    );
+    // Nothing was ended, so no review dated before the activation is taken.
+    assert!(desk.ctrl.is_in_partition_mode("cluster-ap", at(600)));
+    assert_eq!(desk.ctrl.review_records()[0].ended_at, None);
+    assert!(desk.ctrl.outstanding_reviews(at(600)).is_empty());
+    let early = at(120);
+    let ic = review(
+        &desk.ic.0,
+        &desk.ic.1,
+        ReviewRole::IncidentCommander,
+        early,
+        REPORT,
+    );
+    let sec = review(
+        &desk.sec.0,
+        &desk.sec.1,
+        ReviewRole::SecurityReviewer,
+        early,
+        REPORT,
+    );
+    assert_eq!(
+        desk.ctrl.record_post_use_review(INCIDENT, &ic, &sec, early),
+        Err(PartitionModeError::ReviewNotAfterModeEnded)
+    );
+
+    // It can end at the instant it was activated.
+    desk.ctrl.end_partition_mode("cluster-ap", at(600)).unwrap();
+    assert_eq!(desk.ctrl.review_records()[0].mode_ended_at(), at(600));
+}
+
+#[test]
+fn a_review_that_cites_no_reconciliation_report_is_refused() {
+    let mut desk = Desk::declared();
+    let when = at(4_000);
+    let none = Sha256Digest::from_bytes([0; 32]);
+    let ic = review(
+        &desk.ic.0,
+        &desk.ic.1,
+        ReviewRole::IncidentCommander,
+        when,
+        none,
+    );
+    let sec = review(
+        &desk.sec.0,
+        &desk.sec.1,
+        ReviewRole::SecurityReviewer,
+        when,
+        none,
+    );
+    assert_eq!(
+        desk.ctrl.record_post_use_review(INCIDENT, &ic, &sec, when),
+        Err(PartitionModeError::MissingReconciliationReport)
+    );
+    assert!(!desk.ctrl.review_records()[0].is_review_complete());
+
+    let ic = review(
+        &desk.ic.0,
+        &desk.ic.1,
+        ReviewRole::IncidentCommander,
+        when,
+        REPORT,
+    );
+    let sec = review(
+        &desk.sec.0,
+        &desk.sec.1,
+        ReviewRole::SecurityReviewer,
+        when,
+        REPORT,
+    );
+    assert!(
+        desk.ctrl
+            .record_post_use_review(INCIDENT, &ic, &sec, when)
+            .unwrap()
+            .is_review_complete()
+    );
+}
+
 // ---------------------------------------------------------------- F109-3
 
 fn five_regions(signer: &SigningKey) -> GlobalRevocationTier {
