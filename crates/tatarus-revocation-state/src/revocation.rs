@@ -918,7 +918,8 @@ struct AcceptedHeartbeat {
 }
 
 /// Holds the verified list independently of the writer. Callers supply selectors
-/// and tree liveness from authenticated context and authoritative tree state.
+/// and an authenticated tree start time; tree liveness is derived here from the
+/// accepted heartbeat, never from a caller-supplied claim.
 pub struct Replica {
     cluster: String,
     entry_key: PublicKey,
@@ -1092,6 +1093,25 @@ impl Replica {
         Freshness::at_gateway(age)
     }
 
+    /// Whether the authenticated tree started before the last trusted heartbeat.
+    ///
+    /// This is the same computation [`Self::view`] reports as
+    /// `tree_predates_heartbeat`: it consults only the heartbeat this replica
+    /// accepted, never a caller-supplied liveness claim, so a stale tree cannot
+    /// be talked into looking live.
+    fn tree_predates_heartbeat(
+        &self,
+        tree_started_unix_ms: Option<u64>,
+        freshness: Freshness,
+    ) -> bool {
+        freshness != Freshness::Unverified
+            && self
+                .accepted
+                .as_ref()
+                .zip(tree_started_unix_ms)
+                .is_some_and(|(heartbeat, start)| (1..heartbeat.signed_unix_ms).contains(&start))
+    }
+
     /// Build a gate view using selectors and tree start time from authenticated context.
     /// Supply `None` when the tree start time is unavailable or unverified.
     pub fn view(
@@ -1102,12 +1122,7 @@ impl Replica {
     ) -> Result<RevocationView, Block> {
         let listed = self.listed_at(selectors, tree_started_unix_ms)?;
         let freshness = self.freshness(now);
-        let tree_predates_heartbeat = freshness != Freshness::Unverified
-            && self
-                .accepted
-                .as_ref()
-                .zip(tree_started_unix_ms)
-                .is_some_and(|(heartbeat, start)| (1..heartbeat.signed_unix_ms).contains(&start));
+        let tree_predates_heartbeat = self.tree_predates_heartbeat(tree_started_unix_ms, freshness);
         Ok(RevocationView {
             listed,
             freshness,
@@ -1161,15 +1176,16 @@ impl Replica {
     ///
     /// Fails closed on any session-cutoff kill ([`Kill::session_cutoff_unix_ms`]) because no
     /// verified tree start time is provided; callers with a verified tree start timestamp should
-    /// call [`Self::check_with_tree_start`] or [`Self::view`].
+    /// call [`Self::check_with_tree_start`] or [`Self::view`]. Without a tree start time
+    /// liveness cannot be established, so during a partition only the freshness
+    /// states that permit an operation unconditionally can pass here.
     pub fn check(
         &self,
         selectors: &[Selector],
         operation: Operation,
-        live_tree: bool,
         now: Instant,
     ) -> Result<(), Block> {
-        self.check_with_tree_start(selectors, None, operation, live_tree, now)
+        self.check_with_tree_start(selectors, None, operation, now)
     }
 
     /// Evaluate the revocation gate with an authenticated tree/token start timestamp (V23).
@@ -1177,18 +1193,25 @@ impl Replica {
     /// Persistent kills always return [`Block::Revoked`]. Session-cutoff kills return
     /// [`Block::Revoked`] whenever `tree_started_unix_ms` is `None`, `0`, or `<= cutoff`,
     /// while permitting freshly authenticated sessions started strictly after `cutoff`.
+    ///
+    /// Tree liveness is derived here from the accepted heartbeat and
+    /// `tree_started_unix_ms` (the same computation [`Self::view`] reports as
+    /// `tree_predates_heartbeat`); no caller-supplied liveness claim is accepted,
+    /// so a tree that started after the last trusted heartbeat is refused once
+    /// the freshness budget has elapsed.
     pub fn check_with_tree_start(
         &self,
         selectors: &[Selector],
         tree_started_unix_ms: Option<u64>,
         operation: Operation,
-        live_tree: bool,
         now: Instant,
     ) -> Result<(), Block> {
         if self.listed_at(selectors, tree_started_unix_ms)? {
             return Err(Block::Revoked);
         }
-        if self.freshness(now).permits(operation, live_tree) {
+        let freshness = self.freshness(now);
+        let live_tree = self.tree_predates_heartbeat(tree_started_unix_ms, freshness);
+        if freshness.permits(operation, live_tree) {
             Ok(())
         } else {
             Err(Block::Unavailable)
