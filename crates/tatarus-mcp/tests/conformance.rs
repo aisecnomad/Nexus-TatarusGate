@@ -573,6 +573,16 @@ fn a_route_list_holds_serialised_origins_and_never_null() {
         // Another scheme's default port is no default here.
         vec!["http://app.example:443", "https://app.example:80"],
         vec!["https://[2001:db8::1]", "https://app.example:0"],
+        // An IPv6 host as the URL Standard writes it: the first longest zero
+        // run compressed, and an IPv4-mapped address in hex.
+        vec![
+            "https://[::ffff:7f00:1]",
+            "https://[1:0:0:2::3]",
+            "https://[1::2:0:0:3:4]",
+            "https://[1:0:2:3:4:5:6:7]",
+            "https://[::]",
+            "https://[1::]",
+        ],
         // A browser sends both: a page loaded from a host that ends in a dot,
         // and an extension's own pages.
         vec![
@@ -629,6 +639,17 @@ fn a_route_list_holds_serialised_origins_and_never_null() {
         "https://[::1]8443",
         "https://[]",
         "https://[::g]",
+        // An IPv6 address a browser would write another way, or none at all.
+        "https://[1::2::3]",
+        "https://[12345::1]",
+        "https://[::ffff:127.0.0.1]",
+        "https://[0:0:0:0:0:0:0:1]",
+        "https://[::0001]",
+        "https://[1:0:0:2:0:0:0:3]",
+        "https://[1::2:0:0:0:3]",
+        "https://[1:0:0:2::3:4]",
+        "https://[1::2:3:4:5:6:7]",
+        "https://[0::1]",
         "https://app[1].example",
     ] {
         assert_eq!(

@@ -16,6 +16,7 @@
 //! carries `Origin`, which is what the reference gateway does.
 
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
 
 use http::HeaderMap;
 use http::header::ORIGIN;
@@ -118,7 +119,8 @@ impl AllowedOrigins {
 /// Whether `text` is an origin as a browser serialises it: a scheme that
 /// starts with a letter, `://`, and a host with an optional port, all in
 /// lower-case visible ASCII, with no user, path, query or fragment. The host
-/// is a bracketed IPv6 address or has no colon or bracket in it; the port is
+/// is a bracketed IPv6 address, written as the URL Standard serialises it, or
+/// has no colon or bracket in it; the port is
 /// decimal with no leading zero, at most 65535, and not the scheme's default.
 ///
 /// A host that ends in a dot, and a scheme other than the web's own, such as
@@ -156,10 +158,12 @@ fn is_serialised_origin(text: &str) -> bool {
 fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
     if let Some(inner) = authority.strip_prefix('[') {
         let (address, rest) = inner.split_once(']')?;
-        let address_ok = !address.is_empty()
-            && address
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+        // A browser writes the address as the URL Standard serialises it,
+        // and compares the header byte for byte, so any other spelling of
+        // the same address would never match.
+        let address_ok = address
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|parsed| serialise_ipv6(parsed) == address);
         if !address_ok {
             return None;
         }
@@ -177,6 +181,47 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
         return None;
     }
     Some((host, port))
+}
+
+/// An IPv6 address as the URL Standard serialises it (host serializer,
+/// IPv6 case): lower-case hex pieces with no leading zeros, the first longest
+/// run of two or more zero pieces written as `::`, and never a dotted IPv4
+/// tail, so `::ffff:127.0.0.1` is written `::ffff:7f00:1`.
+fn serialise_ipv6(address: Ipv6Addr) -> String {
+    let pieces = address.segments();
+    // The first longest run of two or more zero pieces, as `start..end`. A
+    // non-zero sentinel after the last piece ends a trailing run.
+    let mut longest: Option<(usize, usize)> = None;
+    let mut run_start: Option<usize> = None;
+    for (index, piece) in pieces.iter().copied().chain([1]).enumerate() {
+        match (piece, run_start) {
+            (0, None) => run_start = Some(index),
+            (0, Some(_)) => {}
+            (_, Some(start)) => {
+                let length = index.saturating_sub(start);
+                let longer = longest.is_none_or(|(s, e)| length > e.saturating_sub(s));
+                if length >= 2 && longer {
+                    longest = Some((start, index));
+                }
+                run_start = None;
+            }
+            (_, None) => {}
+        }
+    }
+    let hex = |run: &[u16]| {
+        run.iter()
+            .map(|piece| format!("{piece:x}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    match longest {
+        Some((start, end)) => format!(
+            "{}::{}",
+            hex(pieces.get(..start).unwrap_or_default()),
+            hex(pieces.get(end..).unwrap_or_default())
+        ),
+        None => hex(&pieces),
+    }
 }
 
 /// Whether `port` is a port as a browser writes it in an origin for `scheme`:
