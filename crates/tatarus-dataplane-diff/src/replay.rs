@@ -253,6 +253,10 @@ pub struct EnvoyFilterSettings {
     pub message_timeout_ms: u32,
     /// Whether Envoy strips untrusted inbound `Authorization` before upstream.
     pub strips_inbound_authorization: bool,
+    /// Whether Envoy `ext_proc` permits downstream/per-route mode overrides (`MODE-081`/`MODE-082`; must be `false`).
+    pub allow_mode_override: bool,
+    /// Whether route-bypass detection triggered on this stream (`MODE-083`; must be `false`).
+    pub route_bypass_detected: bool,
 }
 
 impl EnvoyFilterSettings {
@@ -269,6 +273,8 @@ impl EnvoyFilterSettings {
             use_hold_path: false,
             message_timeout_ms: 2_000,
             strips_inbound_authorization: true,
+            allow_mode_override: false,
+            route_bypass_detected: false,
         }
     }
 
@@ -299,6 +305,8 @@ impl EnvoyFilterSettings {
             && !self.observability_mode
             && body_ok
             && self.strips_inbound_authorization
+            && !self.allow_mode_override
+            && !self.route_bypass_detected
     }
 }
 
@@ -569,16 +577,25 @@ fn finish_gate7_and_gate8(
     } else {
         match exchanged_token_result {
             Ok(tok) if is_valid_exchanged_bearer(tok) => Some(tok),
-            Ok(_) | Err(_) => {
-                // Token Service failed or returned malformed/CRLF header bytes: do NOT reach backend!
-                // Close the dispatched step via `not_sent` and surface `503 DependencyUnavailable` at `Stage::Dispatch`.
+            failure => {
+                // Close the dispatched step via `not_sent` without reaching the backend:
+                // malformed/CRLF tokens or schema-malformed replies fail closed with `403 PolicyError`,
+                // while outages/timeouts surface `503 DependencyUnavailable` (`Retry-After: 1`).
                 let (_unused_payload, dispatched) = forward.dispatch();
                 let mut closed = dispatched.not_sent();
                 let debt = closed.take_debt();
                 let reported_debt_outcome = debt.as_ref().and_then(tatarus_pep::Orphan::outcome);
-                let refusal = Refusal::new(Reason::DependencyUnavailable, Stage::Dispatch)
-                    .with_trace(vector.trace_id.clone())
-                    .with_retry_after_secs(1);
+                let refusal = match failure {
+                    Ok(_) | Err(PortFailure::Malformed) => {
+                        Refusal::new(Reason::PolicyError, Stage::Dispatch)
+                            .with_trace(vector.trace_id.clone())
+                    }
+                    Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
+                        Refusal::new(Reason::DependencyUnavailable, Stage::Dispatch)
+                            .with_trace(vector.trace_id.clone())
+                            .with_retry_after_secs(1)
+                    }
+                };
                 return DataPlaneObservation {
                     verdict_kind: ObservedVerdictKind::Refused,
                     http_status: refusal.reason.http_status(),
