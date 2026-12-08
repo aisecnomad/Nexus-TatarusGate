@@ -15,7 +15,9 @@ use tatarus_core::{
 };
 use tatarus_crypto::HmacKey;
 use tatarus_inspection::{ArgZoneIndex, ValueKind};
-use tatarus_pep::{Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target};
+use tatarus_pep::{
+    Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target, TargetKind,
+};
 use tatarus_policy::{
     Approvers, CallContext, Decision, DecisionInput, Denial, Holds, Permit, PolicyAction,
     PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
@@ -93,7 +95,12 @@ fn validate_arg_zones(arg_zones: &JsonValue, projected_input: &JsonValue) -> boo
     let Some(zone_obj) = arg_zones.as_object() else {
         return false;
     };
-    let input_obj = projected_input.as_object();
+    let Some(in_map) = projected_input.as_object() else {
+        return false;
+    };
+    if !in_map.keys().all(|k| zone_obj.contains_key(k)) {
+        return false;
+    }
     for (k, v) in zone_obj {
         let Some(num) = v.as_u64() else {
             return false;
@@ -101,13 +108,44 @@ fn validate_arg_zones(arg_zones: &JsonValue, projected_input: &JsonValue) -> boo
         if !(1..=3).contains(&num) {
             return false;
         }
-        if let Some(in_map) = input_obj
-            && !in_map.contains_key(k)
-        {
+        if !in_map.contains_key(k) {
             return false;
         }
     }
     true
+}
+
+const fn target_kind_rank(kind: TargetKind) -> u8 {
+    match kind {
+        TargetKind::Model => 0,
+        TargetKind::Tool => 1,
+        TargetKind::Agent => 2,
+    }
+}
+
+fn validate_and_merge_target(tool: &Tool, supplied: &Target) -> Option<Target> {
+    let derived_kind = if tool.agentic {
+        TargetKind::Agent
+    } else {
+        TargetKind::Tool
+    };
+    if target_kind_rank(supplied.kind) < target_kind_rank(derived_kind)
+        || supplied.effect < tool.effect
+        || !tool.classes.iter().all(|c| supplied.classes.contains(c))
+    {
+        return None;
+    }
+    let mut merged_classes: Vec<_> = tool.classes.iter().collect();
+    for c in supplied.classes.iter() {
+        if !tool.classes.contains(c) {
+            merged_classes.push(c);
+        }
+    }
+    Some(Target {
+        kind: supplied.kind,
+        classes: ActionClasses::from_recorded(Some(&merged_classes)),
+        effect: supplied.effect.max(tool.effect),
+    })
 }
 
 fn hold_refusal_reason(cedar_holds: Option<&Holds>, advisor_hold: Option<&AdvisorHold>) -> Reason {
@@ -426,6 +464,25 @@ impl DecisionEngine {
             };
         }
 
+        let Some(verified_target) = validate_and_merge_target(&req.tool, &req.target) else {
+            let refusal =
+                Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(req.trace_id.clone());
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: None,
+                    policy_eval_micros: 0,
+                },
+            };
+        };
+
         let decision_input = DecisionInput {
             principal: req.principal.clone(),
             action: req.action,
@@ -685,7 +742,7 @@ impl DecisionEngine {
                 decision_input,
                 reservation,
                 operation: req.operation_id.clone(),
-                target: req.target.clone(),
+                target: verified_target,
             })),
             record: EngineDecisionRecord {
                 tenant_id: req.tenant_id.to_owned(),
