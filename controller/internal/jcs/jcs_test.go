@@ -403,3 +403,76 @@ func TestInventoryAndLiveDescriptorProfiles(t *testing.T) {
 		}
 	}
 }
+
+// TG-AUD-049: Replay shared tests/fixtures/contracts/jcs/vectors.json directly
+// against the production Go JCS canonicaliser.
+func TestSharedJCSVectors(t *testing.T) {
+	vecPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json")
+	raw, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatalf("read shared jcs vectors: %v", err)
+	}
+	var file struct {
+		Vectors []struct {
+			Input     string `json:"input"`
+			Accepted  bool   `json:"accepted"`
+			Canonical string `json:"canonical"`
+			Note      string `json:"note"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatalf("parse vectors.json: %v", err)
+	}
+	if len(file.Vectors) < 20 {
+		t.Fatalf("expected >= 20 shared JCS vectors, got %d", len(file.Vectors))
+	}
+	for i, v := range file.Vectors {
+		out, err := jcs.CanonicalizeJSON([]byte(v.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
+		if v.Accepted {
+			if err != nil || string(out) != v.Canonical {
+				t.Errorf("vector %d (%s): got out=%q err=%v, want %q", i, v.Input, out, err, v.Canonical)
+			}
+		} else if err == nil {
+			t.Errorf("vector %d (%s, %s): expected refusal, got %q", i, v.Input, v.Note, out)
+		}
+	}
+}
+
+// TG-AUD-050: Enforce the 4,096-character number literal boundary matching the oracles.
+func TestNumberLiteralLengthBoundary(t *testing.T) {
+	okLit := "[" + "1." + strings.Repeat("0", jcs.MaxNumberLiteralLength-2) + "]"
+	got, err := jcs.CanonicalizeJSON([]byte(okLit), jcs.ParseOptions{MaxBytes: 1 << 16})
+	if err != nil || string(got) != "[1]" {
+		t.Fatalf("4096-char literal: got %q err=%v, want [1]", got, err)
+	}
+	tooLong := "[" + "1." + strings.Repeat("0", jcs.MaxNumberLiteralLength-1) + "]"
+	if out, err := jcs.CanonicalizeJSON([]byte(tooLong), jcs.ParseOptions{MaxBytes: 1 << 16}); !errors.Is(err, jcs.ErrUnsafeInteger) {
+		t.Fatalf("4097-char literal: got out=%q err=%v, want ErrUnsafeInteger", out, err)
+	}
+}
+
+// TG-AUD-051: Structs, typed maps, and typed slices carrying invalid UTF-8 must
+// be refused with ErrInvalidUTF8 rather than rewritten to U+FFFD by json.Marshal.
+func TestInvalidUTF8TypedValuesRefused(t *testing.T) {
+	type payload struct {
+		A string `json:"a"`
+	}
+	bad := []any{
+		payload{A: "\xff"},
+		&payload{A: "\xfe"},
+		map[string]string{"ok": "\xff"},
+		map[string]string{"\xff": "ok"},
+		[]string{"\xc3"},
+		map[string]any{"nested": payload{A: "\xff"}},
+	}
+	for _, v := range bad {
+		if out, err := jcs.Canonicalize(v); !errors.Is(err, jcs.ErrInvalidUTF8) {
+			t.Errorf("%#v: want ErrInvalidUTF8, got out=%q err=%v", v, out, err)
+		}
+	}
+	// Valid typed struct still canonicalizes cleanly.
+	out, err := jcs.Canonicalize(payload{A: "hello"})
+	if err != nil || string(out) != `{"a":"hello"}` {
+		t.Fatalf("valid struct canonicalization failed: out=%q err=%v", out, err)
+	}
+}

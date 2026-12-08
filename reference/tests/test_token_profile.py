@@ -1,6 +1,8 @@
 """Replay the portable Phase 0 token profile through the ingress verifier."""
 
 import base64
+import hashlib
+import hmac
 import json
 import unittest
 from datetime import datetime, timezone
@@ -28,6 +30,16 @@ CASE_CHANGES = {
     "unknown-key-id": ({"kid": "unknown-issuer-key"}, {}),
     "unpinned-signing-key": ({}, {}),
     "rs256-with-es256-issuer-pin": ({"alg": "RS256"}, {}),
+    # TG-AUD-042 expanded negative vectors:
+    "expired": ({}, {"iat": 1795478340, "exp": 1795478400}),
+    "overlong-ttl": ({}, {"iat": 1795478400, "exp": 1795478461}),
+    "wrong-issuer": ({}, {"iss": "https://other-issuer.tatarusgate.test"}),
+    "wrong-audience": ({}, {"aud": "https://other.tatarusgate.test/mcp/catalog"}),
+    "cnf-mismatch": ({}, {"cnf": {"x5t#S256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}),
+    "wrong-actor": ({}, {"act": {"sub": "spiffe://tatarusgate.test/ns/reference/sa/other"}}),
+    "wrong-pod-uid": ({}, {"pod_uid": "reference-reader-other"}),
+    "alg-none": ({"alg": "none"}, {}),
+    "hs256-alg-confusion": ({"alg": "HS256"}, {}),
 }
 
 
@@ -80,15 +92,48 @@ class SignedTokenProfile(unittest.TestCase):
                     if case == "rs256-with-es256-issuer-pin":
                         key = vector["verification_key_pem"]
                     # Verify the fixture before testing the ingress refusal. Each
-                    # named mismatch needs a valid signature over its exact claims.
-                    signer = key
-                    if case == "unpinned-signing-key":
-                        signer = vector["fixture_signer_public_key_pem"]
-                        self.assertNotEqual(signer, key)
-                        with self.assertRaises(jwt.InvalidSignatureError):
-                            jwt.decode(token, key, algorithms=[header["alg"]], **binding)
-                    claims = jwt.decode(token, signer, algorithms=[header["alg"]], **binding)
-                    self.assertEqual(claims, expected_claims)
+                    # named mismatch needs a valid signature (or exact forged MAC /
+                    # empty alg=none signature) over its exact claims.
+                    if case == "alg-none":
+                        self.assertEqual(vector["jws"]["signature"], "")
+                        raw_payload = base64.urlsafe_b64decode(
+                            vector["jws"]["payload"] + "=" * (-len(vector["jws"]["payload"]) % 4)
+                        )
+                        self.assertEqual(json.loads(raw_payload), expected_claims)
+                    elif case == "hs256-alg-confusion":
+                        signing_input = f"{vector['jws']['protected']}.{vector['jws']['payload']}".encode("ascii")
+                        expected_mac = base64.urlsafe_b64encode(
+                            hmac.new(pin["public_key_pem"].encode("ascii"), signing_input, hashlib.sha256).digest()
+                        ).rstrip(b"=").decode("ascii")
+                        self.assertEqual(vector["jws"]["signature"], expected_mac)
+                        raw_payload = base64.urlsafe_b64decode(
+                            vector["jws"]["payload"] + "=" * (-len(vector["jws"]["payload"]) % 4)
+                        )
+                        self.assertEqual(json.loads(raw_payload), expected_claims)
+                    else:
+                        signer = key
+                        if case == "unpinned-signing-key":
+                            signer = vector["fixture_signer_public_key_pem"]
+                            self.assertNotEqual(signer, key)
+                            with self.assertRaises(jwt.InvalidSignatureError):
+                                jwt.decode(token, key, algorithms=[header["alg"]], **binding)
+                        decode_opts = {}
+                        decode_binding = dict(binding)
+                        if case == "expired":
+                            decode_opts["verify_exp"] = False
+                        if case == "wrong-issuer":
+                            decode_binding["issuer"] = expected_claims["iss"]
+                        if case == "wrong-audience":
+                            decode_binding["audience"] = expected_claims["aud"]
+                        claims = jwt.decode(
+                            token,
+                            signer,
+                            algorithms=[header["alg"]],
+                            options=decode_opts,
+                            **decode_binding,
+                        )
+                        self.assertEqual(claims, expected_claims)
+
                     authorization = "Bearer " + token
                     if vector["expected_http"] == 200:
                         claims = identity.authenticate(authorization, certificate, key)
@@ -100,3 +145,39 @@ class SignedTokenProfile(unittest.TestCase):
                             identity.authenticate(authorization, certificate, key)
                         self.assertEqual((refusal.exception.status, refusal.exception.reason),
                                          (401, "invalid_token"))
+
+    def test_delegation_token_schema_matches_wire_invariants(self):
+        import re
+
+        schema_path = FIXTURE.parents[2] / "schemas" / "delegation-token.schema.json"
+        schema = json.loads(schema_path.read_text())
+        self.assertFalse(schema["additionalProperties"])
+        # Root tokens omit `act`, so `act` must NOT be required (NTG-SWARM-021).
+        self.assertNotIn("act", schema["required"])
+        props = schema["properties"]
+        self.assertIn("session_started_at", props)
+
+        # `cnf` accepts either `x5t#S256` or `jkt` (both 43-char base64url).
+        cnf_variants = props["cnf"]["oneOf"]
+        self.assertEqual({tuple(v["required"]) for v in cnf_variants}, {("x5t#S256",), ("jkt",)})
+        for variant in cnf_variants:
+            key_name = variant["required"][0]
+            pat = re.compile(variant["properties"][key_name]["pattern"])
+            self.assertIsNotNone(pat.fullmatch("A" * 43))
+            self.assertIsNone(pat.fullmatch("a"))
+
+        # `sub` and `client_id` patterns accept valid corpus values and reject 401 vectors.
+        sub_pat = re.compile(props["sub"]["pattern"])
+        client_pat = re.compile(props["client_id"]["pattern"])
+        self.assertIsNotNone(sub_pat.fullmatch("usr_7c1f3a9e5b2d4f08"))
+        self.assertIsNotNone(sub_pat.fullmatch("spiffe://tatarusgate.test/ns/reference/sa/reader"))
+        self.assertIsNone(sub_pat.fullmatch("someone@example.test"))
+        self.assertIsNone(sub_pat.fullmatch("Example Person"))
+        self.assertIsNotNone(client_pat.fullmatch("catalog-reader"))
+        self.assertIsNone(client_pat.fullmatch(""))
+
+        # `act` chain is statically bounded to MAX_ACTOR_DEPTH = 8 (actor1..actor8).
+        defs = schema["$defs"]
+        for i in range(1, 9):
+            self.assertIn(f"actor{i}", defs)
+        self.assertNotIn("act", defs["actor8"]["properties"])

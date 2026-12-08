@@ -294,6 +294,16 @@ impl ThroughputGovernor {
         self.suspended_trees.contains(txn)
     }
 
+    /// Explicitly lifts an `APR-103` suspension on `txn` and resets its accumulated
+    /// denial counter after operator review, returning `true` if `txn` was suspended.
+    pub fn unsuspend_tree(&mut self, txn: &Txn) -> bool {
+        let was_suspended = self.suspended_trees.remove(txn);
+        if was_suspended {
+            self.tree_denials.remove(txn);
+        }
+        was_suspended
+    }
+
     /// Published metrics for `group` (`APR-117`).
     #[must_use]
     pub fn group_metrics(&self, group: &GroupName) -> Option<&GroupMetrics> {
@@ -325,6 +335,15 @@ impl ThroughputGovernor {
             };
         }
 
+        // Prevent duplicate ticket_id collisions from silently overwriting an
+        // active pending ticket and orphaning its `pending_by_request_key` entry.
+        if self.pending.contains_key(&req.ticket_id) {
+            return AdmissionOutcome::Refused {
+                refusal: ThroughputRefusal::TreePendingCap,
+                alerts: Vec::new(),
+            };
+        }
+
         // 3. Per-tree pending cap (`APR-102`).
         let tree_pending = self.pending.values().filter(|e| e.txn == req.txn).count();
         if tree_pending >= self.limits.per_tree_pending {
@@ -335,33 +354,30 @@ impl ThroughputGovernor {
         }
 
         // 4. Sliding 1-hour rate limits per agent, user, and team (`APR-104..106`).
-        if window_len(
-            self.agent_arrivals.entry(req.agent.clone()).or_default(),
-            now,
-            ONE_HOUR,
-        ) >= self.limits.per_agent_hour
+        if self
+            .agent_arrivals
+            .get_mut(&req.agent)
+            .is_some_and(|w| window_len(w, now, ONE_HOUR) >= self.limits.per_agent_hour)
         {
             return AdmissionOutcome::Refused {
                 refusal: ThroughputRefusal::AgentHourlyRate,
                 alerts: Vec::new(),
             };
         }
-        if window_len(
-            self.user_arrivals.entry(req.sub.clone()).or_default(),
-            now,
-            ONE_HOUR,
-        ) >= self.limits.per_user_hour
+        if self
+            .user_arrivals
+            .get_mut(&req.sub)
+            .is_some_and(|w| window_len(w, now, ONE_HOUR) >= self.limits.per_user_hour)
         {
             return AdmissionOutcome::Refused {
                 refusal: ThroughputRefusal::UserHourlyRate,
                 alerts: Vec::new(),
             };
         }
-        if window_len(
-            self.team_arrivals.entry(req.team.clone()).or_default(),
-            now,
-            ONE_HOUR,
-        ) >= self.limits.per_team_hour
+        if self
+            .team_arrivals
+            .get_mut(&req.team)
+            .is_some_and(|w| window_len(w, now, ONE_HOUR) >= self.limits.per_team_hour)
         {
             return AdmissionOutcome::Refused {
                 refusal: ThroughputRefusal::TeamHourlyRate,
@@ -458,6 +474,29 @@ impl ThroughputGovernor {
             shed_ticket,
             alerts,
         }
+    }
+
+    /// Evaluates admission for `req` and, whenever a lower-priority ticket is
+    /// shed to make room, immediately voids that evicted [`crate::Ticket`] in
+    /// `tickets` with [`crate::VoidReason::CapacityShed`] (`#92-M2`, `APR-108`)
+    /// so shed tickets can never be signed or redeemed afterwards.
+    pub fn admit_and_void_shed(
+        &mut self,
+        req: ApprovalRequest,
+        tickets: &mut BTreeMap<TicketId, crate::Ticket>,
+        now: UnixMillis,
+    ) -> AdmissionOutcome {
+        let outcome = self.admit(req, now);
+        if let AdmissionOutcome::Admitted {
+            shed_ticket: Some(ref victim_id),
+            ..
+        } = outcome
+            && let Some(victim) = tickets.get_mut(victim_id)
+            && victim.void(crate::VoidReason::CapacityShed).is_err()
+        {
+            // Ticket was already terminal (e.g., expired or denied concurrently); nothing more to void.
+        }
+        outcome
     }
 
     /// Records completion/expiry of a pending ticket, updating metrics, denial memory,

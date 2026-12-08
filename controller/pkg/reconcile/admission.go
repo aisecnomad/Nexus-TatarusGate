@@ -52,18 +52,72 @@ const (
 	RouteClassA2A RouteClass = "a2a"
 )
 
-// UntrustedHeadersStrippedAtEdge lists headers Envoy must unconditionally
-// remove before forwarding upstream (MODE-087).
-var UntrustedHeadersStrippedAtEdge = []string{
+// untrustedHeadersStrippedAtEdge is unexported so callers cannot mutate the
+// global policy (F102-8). Matches crates/tatarus-envoy/src/headers.rs
+// STRIPPED_UNTRUSTED_HEADERS exactly (TG-AUD-002).
+var untrustedHeadersStrippedAtEdge = []string{
 	"authorization",
+	"proxy-authorization",
+	"baggage",
+	"tracestate",
+	"forwarded",
+	"x-forwarded",
 	"x-forwarded-client-cert",
+	"x-forwarded-for",
+	"x-forwarded-host",
+	"x-forwarded-proto",
+	"x-forwarded-port",
+	"x-forwarded-prefix",
 	"x-forwarded-user",
 	"x-forwarded-email",
+	"x-forwarded-groups",
+	"x-real-ip",
+	"x-client-ip",
+	"x-cluster-client-ip",
+	"x-originating-ip",
+	"x-original-forwarded-for",
+	"x-original-url",
+	"x-rewrite-url",
+	"true-client-ip",
+	"cf-connecting-ip",
+	"x-client-cert",
+	"x-ssl-client-cert",
+	"ssl-client-cert",
+	"x-tatarus-spiffe-id",
+	"x-tatarus-actor",
+	"x-tatarus-approval-ticket",
 	"x-tatarus-subject",
 	"x-tatarus-txn",
 	"x-tatarus-zone",
 	"x-tatarus-taint",
 	"x-tatarus-approved",
+	"x-tatarus-operation-id",
+	"x-tatarus-trace-id",
+}
+
+// untrustedHeaderPrefixes mirrors STRIPPED_UNTRUSTED_PREFIXES in
+// crates/tatarus-envoy/src/headers.rs and crates/tatarus-net (TG-AUD-002).
+var untrustedHeaderPrefixes = []string{
+	"x-tatarus-",
+	"x-forwarded-",
+	"x-envoy-",
+}
+
+// UntrustedHeadersStrippedAtEdge returns a defensive copy of the exact list of
+// client-supplied headers Envoy must unconditionally strip at the edge
+// (MODE-087, F102-8, TG-AUD-002).
+func UntrustedHeadersStrippedAtEdge() []string {
+	out := make([]string, len(untrustedHeadersStrippedAtEdge))
+	copy(out, untrustedHeadersStrippedAtEdge)
+	return out
+}
+
+// UntrustedHeaderPrefixes returns a defensive copy of the header prefixes Envoy
+// must unconditionally strip from untrusted inbound requests (TG-AUD-002).
+func UntrustedHeaderPrefixes() []string {
+	out := make([]string, len(untrustedHeaderPrefixes))
+	copy(out, untrustedHeaderPrefixes)
+	return out
 }
 
 // RouteSpec is the Gateway API / CRD desired specification for a governed route.
@@ -103,18 +157,35 @@ func (v AdmissionViolation) Error() string {
 // EnvoyXdsRoute is the validated, fail-closed Envoy route configuration emitted
 // by the controller only after all admission checks pass.
 type EnvoyXdsRoute struct {
-	Namespace                string   `json:"namespace"`
-	Name                     string   `json:"name"`
-	Host                     string   `json:"host"`
-	PathPrefix               string   `json:"path_prefix"`
-	BackendCluster           string   `json:"backend_cluster"`
-	RouteClass               string   `json:"route_class"`
-	ExtAuthzFailureModeAllow bool     `json:"ext_authz_failure_mode_allow"`
-	ExtProcFailureModeAllow  bool     `json:"ext_proc_failure_mode_allow"`
-	BodyMode                 BodyMode `json:"body_mode"`
-	ObservabilityMode        bool     `json:"observability_mode"`
-	MessageTimeoutMS         uint64   `json:"message_timeout_ms"`
-	RequestHeadersToRemove   []string `json:"request_headers_to_remove"`
+	Namespace                     string   `json:"namespace"`
+	Name                          string   `json:"name"`
+	Host                          string   `json:"host"`
+	PathPrefix                    string   `json:"path_prefix"`
+	BackendCluster                string   `json:"backend_cluster"`
+	RouteClass                    string   `json:"route_class"`
+	ExtAuthzFailureModeAllow      bool     `json:"ext_authz_failure_mode_allow"`
+	ExtProcFailureModeAllow       bool     `json:"ext_proc_failure_mode_allow"`
+	BodyMode                      BodyMode `json:"body_mode"`
+	ObservabilityMode             bool     `json:"observability_mode"`
+	MessageTimeoutMS              uint64   `json:"message_timeout_ms"`
+	RequestHeadersToRemove        []string `json:"request_headers_to_remove"`
+	RequestHeaderPrefixesToRemove []string `json:"request_header_prefixes_to_remove"`
+	RejectHeadersWithUnderscores  bool     `json:"reject_headers_with_underscores"`
+	NormalizePath                 bool     `json:"normalize_path"`
+	ForwardClientCertSanitize     bool     `json:"forward_client_cert_sanitize"`
+}
+
+func cloneEnvoyRoute(r EnvoyXdsRoute) EnvoyXdsRoute {
+	cp := r
+	if r.RequestHeadersToRemove != nil {
+		cp.RequestHeadersToRemove = make([]string, len(r.RequestHeadersToRemove))
+		copy(cp.RequestHeadersToRemove, r.RequestHeadersToRemove)
+	}
+	if r.RequestHeaderPrefixesToRemove != nil {
+		cp.RequestHeaderPrefixesToRemove = make([]string, len(r.RequestHeaderPrefixesToRemove))
+		copy(cp.RequestHeaderPrefixesToRemove, r.RequestHeaderPrefixesToRemove)
+	}
+	return cp
 }
 
 // RequiredInspectionDeadlineMS returns the sum of inspection deadlines an
@@ -127,9 +198,9 @@ func RequiredInspectionDeadlineMS(useInlineDeepPath bool) uint64 {
 }
 
 // ValidateAndEmitEnvoyRoute validates a governed RouteSpec against all
-// fail-closed Envoy boundary invariants (MODE-079..083, MODE-087) and Registry
-// registration rules (RMP-051). If any violation exists, it returns a nil
-// route and the complete list of violations.
+// fail-closed Envoy boundary invariants (MODE-079..083, MODE-087, TG-AUD-002)
+// and Registry registration rules (RMP-051). If any violation exists, it
+// returns a nil route and the complete list of violations.
 func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (*EnvoyXdsRoute, []AdmissionViolation) {
 	var violations []AdmissionViolation
 
@@ -276,22 +347,23 @@ func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (
 		return nil, violations
 	}
 
-	removed := make([]string, len(UntrustedHeadersStrippedAtEdge))
-	copy(removed, UntrustedHeadersStrippedAtEdge)
-
 	return &EnvoyXdsRoute{
-		Namespace:                spec.Namespace,
-		Name:                     spec.Name,
-		Host:                     strings.ToLower(spec.Host),
-		PathPrefix:               spec.PathPrefix,
-		BackendCluster:           "tatarus_" + spec.BackendName,
-		RouteClass:               string(spec.Class),
-		ExtAuthzFailureModeAllow: false,
-		ExtProcFailureModeAllow:  false,
-		BodyMode:                 spec.BodyMode,
-		ObservabilityMode:        false,
-		MessageTimeoutMS:         spec.MessageTimeoutMS,
-		RequestHeadersToRemove:   removed,
+		Namespace:                     spec.Namespace,
+		Name:                          spec.Name,
+		Host:                          strings.ToLower(spec.Host),
+		PathPrefix:                    spec.PathPrefix,
+		BackendCluster:                "tatarus_" + spec.BackendName,
+		RouteClass:                    string(spec.Class),
+		ExtAuthzFailureModeAllow:      false,
+		ExtProcFailureModeAllow:       false,
+		BodyMode:                      spec.BodyMode,
+		ObservabilityMode:             false,
+		MessageTimeoutMS:              spec.MessageTimeoutMS,
+		RequestHeadersToRemove:        UntrustedHeadersStrippedAtEdge(),
+		RequestHeaderPrefixesToRemove: UntrustedHeaderPrefixes(),
+		RejectHeadersWithUnderscores:  true,
+		NormalizePath:                 true,
+		ForwardClientCertSanitize:     true,
 	}, nil
 }
 

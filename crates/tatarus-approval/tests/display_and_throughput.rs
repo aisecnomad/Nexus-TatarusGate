@@ -387,8 +387,192 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
     assert_eq!(susp.http_status(), 403);
     assert_eq!(susp.reason(), Reason::TreeSuspended);
 
+    // Explicit operator unsuspend lifts APR-103 suspension and resets denial count.
+    assert!(gov.unsuspend_tree(&txn_1));
+    assert!(!gov.unsuspend_tree(&txn_1));
+    assert!(!gov.is_tree_suspended(&txn_1));
+    assert!(matches!(
+        gov.admit(
+            make_req(
+                13,
+                b"after-unsuspend",
+                &txn_1,
+                &agent_a,
+                &user_1,
+                Lane::InteractivePersonal,
+            ),
+            t_later.plus(Duration::from_secs(11)),
+        ),
+        AdmissionOutcome::Admitted { .. }
+    ));
+
     let metrics = gov.group_metrics(&group).unwrap();
     assert!(metrics.arrivals >= 6);
     assert_eq!(metrics.decisions, 3);
     assert!(metrics.mean_decision_ms().is_some());
+}
+
+#[test]
+fn wysiwys_argument_padding_is_rejected_and_metadata_truncation_is_surfaced() {
+    use tatarus_policy::CodeMode;
+
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let hold = self_hold("finance::self_hold", CodeMode::Compare);
+
+    // Argument value exceeding MAX_DISPLAY_FIELD_CHARS cannot be registered (blocks hidden payload).
+    let mut padded_spec = world.default_spec(vec![hold.clone()]);
+    let padded_val = format!(r#"{{"note":"{}"}}"#, "a".repeat(600));
+    padded_spec.subject.arguments = parse(padded_val.as_bytes(), &Limits::DEFAULT).unwrap();
+    let err = Ticket::register(padded_spec, &world.registry, &exclusions);
+    assert!(matches!(
+        err,
+        Err(tatarus_approval::ApprovalError::Invalid(_))
+    ));
+
+    // Truncated advisory metadata sets `any_field_truncated` and emits visible ellipsis `…`.
+    let spec = world.default_spec(vec![hold]);
+    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    let master = Secret::new(&[0x33; 32]);
+    let entry_key =
+        EntryCodeKey::derive(&master, &Namespace::parse("finance").unwrap(), 20_400).unwrap();
+    let display_in = DisplayInput {
+        tree_taint: TaintFlags::CLEAN,
+        cumulative_spend: None,
+        argument_metadata: Vec::new(),
+        preview_summary: Some("x".repeat(700)),
+        auditor_verdict: None,
+    };
+    let (page, _notice) = render_views(&ticket, &display_in, Some(&entry_key)).unwrap();
+    assert!(page.any_field_truncated);
+    match &page.preview {
+        PreviewBanner::EnforcedAtCommit { summary, .. } => {
+            assert!(summary.truncated());
+            assert!(summary.as_str().ends_with('\u{2026}'));
+        }
+        PreviewBanner::UnenforcedAfterDispatchWarning { .. }
+        | PreviewBanner::NoLivePreviewExists { .. }
+        | PreviewBanner::NotApplicable => {
+            panic!("unexpected preview banner: {:?}", page.preview)
+        }
+    }
+}
+
+#[test]
+fn governor_admit_and_void_shed_makes_evicted_ticket_unredeemable_and_rejects_bad_origins() {
+    use std::collections::BTreeMap;
+    use tatarus_approval::{
+        ApprovalError, ApprovalRequest, ProtocolSurface, TicketState, VoidReason,
+        pause_signal_for_ticket,
+    };
+
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let group = GroupName::parse("finance-approvers").unwrap();
+    let hold = group_hold(
+        "finance::wire_hold",
+        "finance-approvers",
+        "finance-oncall",
+        tatarus_approval::ApproverCount::One,
+    );
+
+    let mut low_spec = world.default_spec(vec![hold]);
+    let low_id = TicketId::from_random([0xA1; 16]);
+    low_spec.ticket_id = low_id.clone();
+    let low_key = low_spec.subject.request_key().unwrap();
+    let low_ticket = Ticket::register(low_spec, &world.registry, &exclusions).unwrap();
+
+    // Strict origin check on pause_signal_for_ticket (#92-L1).
+    for bad_origin in [
+        "https://",
+        "https://user:pass@approvals.example.com",
+        "https://approvals.example.com/path",
+        "https://approvals.example.com?q=1",
+        "https://approvals.example.com\r\nX-Inject: 1",
+    ] {
+        assert!(matches!(
+            pause_signal_for_ticket(
+                &low_ticket,
+                ProtocolSurface::Mcp2026_07_28,
+                bad_origin,
+                5_000
+            ),
+            Err(ApprovalError::Invalid(_))
+        ));
+    }
+
+    let mut tickets = BTreeMap::new();
+    tickets.insert(low_id.clone(), low_ticket);
+
+    let limits = ThroughputLimits {
+        per_group_pending: 1,
+        ..ThroughputLimits::default()
+    };
+    let mut gov = ThroughputGovernor::new(limits);
+
+    let agent = SpiffeId::parse("spiffe://acme.example/ns/finance/sa/payments-agent").unwrap();
+    let user = Subject::User(UserHandle::parse("usr_0000000000000001").unwrap());
+    let team = Namespace::parse("finance").unwrap();
+
+    let out1 = gov.admit_and_void_shed(
+        ApprovalRequest {
+            ticket_id: low_id.clone(),
+            request_key: low_key,
+            txn: Txn::parse("del-00000000-0000-4000-8000-0000000000a1").unwrap(),
+            agent: agent.clone(),
+            sub: user.clone(),
+            team: team.clone(),
+            group: Some(group.clone()),
+            lane: Lane::Batch,
+        },
+        &mut tickets,
+        T0,
+    );
+    assert!(matches!(
+        out1,
+        AdmissionOutcome::Admitted {
+            shed_ticket: None,
+            ..
+        }
+    ));
+
+    // Higher-priority ticket sheds `low_id` and atomically voids it (#92-M2).
+    let high_id = TicketId::from_random([0xA2; 16]);
+    let out2 = gov.admit_and_void_shed(
+        ApprovalRequest {
+            ticket_id: high_id,
+            request_key: sha256(b"high-priority-req"),
+            txn: Txn::parse("del-00000000-0000-4000-8000-0000000000a2").unwrap(),
+            agent,
+            sub: user,
+            team,
+            group: Some(group),
+            lane: Lane::InteractiveGroup,
+        },
+        &mut tickets,
+        T0.plus(Duration::from_secs(1)),
+    );
+    assert!(matches!(
+        out2,
+        AdmissionOutcome::Admitted {
+            shed_ticket: Some(ref id),
+            ..
+        } if id == &low_id
+    ));
+
+    let shed = tickets.get_mut(&low_id).unwrap();
+    assert_eq!(shed.state(), &TicketState::Void(VoidReason::CapacityShed));
+    assert!(matches!(
+        pause_signal_for_ticket(
+            shed,
+            ProtocolSurface::Mcp2026_07_28,
+            "https://approvals.example.com",
+            5_000,
+        ),
+        Err(ApprovalError::NotPending)
+    ));
+    assert!(matches!(
+        shed.void(VoidReason::ExplicitlyVoided),
+        Err(ApprovalError::Void(VoidReason::CapacityShed))
+    ));
 }

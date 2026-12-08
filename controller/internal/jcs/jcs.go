@@ -19,6 +19,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +36,8 @@ const (
 	LimitLLMTextRequestBytes       = 16 << 20 // 16 MiB
 	LimitLLMMultimodalRequestBytes = 32 << 20 // 32 MiB
 	DefaultMaxDepth                = 64
+	// MaxNumberLiteralLength matches contracts/jcs/go and contracts/jcs/python (TG-AUD-050).
+	MaxNumberLiteralLength = 4096
 
 	ToolDefinitionHashScheme = "rfc8785-jcs-v2"
 )
@@ -186,6 +189,9 @@ func Canonicalize(v any) ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	default:
+		if err := validateUTF8Reflect(reflect.ValueOf(v), 0); err != nil {
+			return nil, err
+		}
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return nil, err
@@ -200,6 +206,59 @@ func Canonicalize(v any) ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	}
+}
+
+// validateUTF8Reflect rejects invalid UTF-8 strings anywhere inside a typed Go
+// value BEFORE encoding/json.Marshal would silently rewrite them to U+FFFD
+// (TG-AUD-051).
+func validateUTF8Reflect(v reflect.Value, depth int) error {
+	if !v.IsValid() {
+		return nil
+	}
+	if depth > DefaultMaxDepth {
+		return fmt.Errorf("%w: depth > %d", ErrDepthExceeded, DefaultMaxDepth)
+	}
+	switch v.Kind() {
+	case reflect.String:
+		if !utf8.ValidString(v.String()) {
+			return ErrInvalidUTF8
+		}
+	case reflect.Pointer, reflect.Interface:
+		if !v.IsNil() {
+			return validateUTF8Reflect(v.Elem(), depth+1)
+		}
+	case reflect.Slice, reflect.Array:
+		// []byte marshals as base64 string, never raw UTF-8 text.
+		if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
+			return nil
+		}
+		for i := 0; i < v.Len(); i++ {
+			if err := validateUTF8Reflect(v.Index(i), depth+1); err != nil {
+				return err
+			}
+		}
+	case reflect.Map:
+		iter := v.MapRange()
+		for iter.Next() {
+			if err := validateUTF8Reflect(iter.Key(), depth+1); err != nil {
+				return err
+			}
+			if err := validateUTF8Reflect(iter.Value(), depth+1); err != nil {
+				return err
+			}
+		}
+	case reflect.Struct:
+		t := v.Type()
+		for i := 0; i < v.NumField(); i++ {
+			if !t.Field(i).IsExported() {
+				continue
+			}
+			if err := validateUTF8Reflect(v.Field(i), depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // CanonicalizeJSON parses raw JSON strictly (rejecting duplicate keys and limits)
@@ -298,6 +357,9 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		}
 		buf.WriteByte('}')
 	default:
+		if err := validateUTF8Reflect(reflect.ValueOf(v), 0); err != nil {
+			return err
+		}
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return fmt.Errorf("jcs: unsupported value type %T: %w", v, err)
@@ -328,10 +390,14 @@ func writeSafeUint(buf *bytes.Buffer, v uint64) error {
 }
 
 // parseSafeNumber applies the V9 Range profile before a token loses its
-// spelling. Values below 2^53 use binary64. The interval [2^53, 1e21)
-// in absolute value is refused. Larger values must denote precisely the
-// decimal value of the canonical spelling, with a 64-character limit.
+// spelling. Number literals exceeding MaxNumberLiteralLength (4096) are
+// refused (TG-AUD-050). Values below 2^53 use binary64. The interval
+// [2^53, 1e21) in absolute value is refused. Larger values must denote
+// precisely the decimal value of the canonical spelling, with a 64-character limit.
 func parseSafeNumber(s string) (float64, error) {
+	if len(s) > MaxNumberLiteralLength {
+		return 0, fmt.Errorf("%w: number literal exceeds %d characters", ErrUnsafeInteger, MaxNumberLiteralLength)
+	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, fmt.Errorf("%w: invalid number %q", ErrMalformedJSON, s)

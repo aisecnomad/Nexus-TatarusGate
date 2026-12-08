@@ -29,12 +29,16 @@ class EdgeGrant:
 
     @classmethod
     def verify(cls, token, verify):
+        if not isinstance(token, str) or not token or not token.isascii():
+            raise ValueError("edge credential must be a non-empty ASCII token")
         claims = verify(token)
         if any(not isinstance(claims.get(k), str) or not claims[k] for k in ("iss", "sub", "sid", "jti", "azp")):
             raise ValueError("verified user credential lacks a session binding")
         if type(claims.get("iat")) is not int or type(claims.get("exp")) is not int or claims["iat"] >= claims["exp"]:
             raise ValueError("invalid edge credential lifetime")
-        handle = digest([claims["iss"], claims["sub"], claims["sid"]])
+        # TG-AUD-035: Scope session handle by (iss, sub, sid, azp) so distinct
+        # OAuth clients sharing an SSO session do not evict one another.
+        handle = digest([claims["iss"], claims["sub"], claims["sid"], claims["azp"]])
         return cls(token, claims["iss"], claims["sub"], claims["sid"], claims["jti"], claims["azp"],
                    claims["iat"], claims["exp"], handle, hashlib.sha256(token.encode("ascii")).hexdigest())
 
@@ -49,6 +53,10 @@ class SessionTrees:
     def __init__(self, path, now):
         self.path = path
         self.now = now
+        # Resident in-memory map of latest EdgeGrant per session handle so
+        # background polling follows token refreshes instead of stalling on a
+        # superseded fingerprint (TG-AUD-035). Never persisted to SQLite.
+        self._live_grants: dict[str, EdgeGrant] = {}
         # Also install the schema on an existing reference evidence database.
         with evidence.transaction(path, write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS idp_session(
@@ -77,6 +85,7 @@ class SessionTrees:
             owner, = db.execute("SELECT handle FROM idp_tree WHERE txn=?", (txn,)).fetchone()
             if owner != grant.handle:
                 raise ValueError("delegation tree already belongs to another session")
+        self._live_grants[grant.handle] = grant
 
     def mint(self, grant, txn, issue):
         with evidence.transaction(self.path, write=True) as db:
@@ -95,13 +104,22 @@ class SessionTrees:
                              AND NOT EXISTS (SELECT 1 FROM revoked WHERE txn=t.txn) LIMIT 1""",
                           (grant.handle, grant.fingerprint, now, now)).fetchone() is not None
 
+    def _has_live_handle(self, db, handle):
+        now = self.now()
+        return db.execute("""SELECT 1 FROM idp_session s JOIN idp_tree t USING(handle)
+                             WHERE handle=? AND NOT closed AND s.issued<=? AND min(s.expires,t.expires)>?
+                             AND NOT EXISTS (SELECT 1 FROM revoked WHERE txn=t.txn) LIMIT 1""",
+                          (handle, now, now)).fetchone() is not None
+
     def poll(self, grant, introspect):
         with evidence.transaction(self.path) as db:
             if not self._live(db, grant):
                 return "idle"
         try:
             answer = introspect(grant.token)
-        except (OSError, ValueError):
+        except Exception:
+            # L-128-2: Treat any unexpected introspection client failure as
+            # transient unavailability rather than killing the polling loop.
             return "unavailable"
         if not isinstance(answer, dict) or type(answer.get("active")) is not bool:
             return "unavailable"
@@ -117,15 +135,31 @@ class SessionTrees:
             db.execute("UPDATE idp_session SET closed=1 WHERE handle=?", (grant.handle,))
             db.execute("""INSERT OR IGNORE INTO revoked(txn)
                           SELECT txn FROM idp_tree WHERE handle=? AND expires>?""", (grant.handle, self.now()))
+            self._live_grants.pop(grant.handle, None)
             return "inactive"
 
     def scheduled_checks(self, grant, introspect, *, clock=time.monotonic, sleep=time.sleep):
-        """Poll one resident edge credential on monotonic deadlines until its last tree ends."""
+        """Poll a session handle on monotonic deadlines, handing off across token refreshes until its last tree ends (TG-AUD-035)."""
+        handle = grant.handle
+        current = grant
         due = clock()
         while True:
             sleep(max(0, due - clock()))
             started = clock()
-            status = self.poll(grant, introspect)
+            latest = self._live_grants.get(handle)
+            if latest is not None and latest.issued >= current.issued:
+                current = latest
+            status = self.poll(current, introspect)
+            if status == "idle":
+                # TG-AUD-035: If a refreshed edge token superseded `current`
+                # mid-poll, hand off to the refreshed grant rather than stopping
+                # logout monitoring.
+                refreshed = self._live_grants.get(handle)
+                if refreshed is not None and refreshed.fingerprint != current.fingerprint:
+                    with evidence.transaction(self.path) as db:
+                        if self._has_live_handle(db, handle):
+                            current = refreshed
+                            status = self.poll(current, introspect)
             yield started, status
             if status in ("idle", "inactive"):
                 return

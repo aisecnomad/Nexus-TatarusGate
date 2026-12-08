@@ -600,7 +600,7 @@ export function decisionVectors(): Array<{
   group: string;
   expect: Scenario["expect"];
   input: Json;
-  result: { decision: string; http: number; reason: string; tainted: boolean; holds: string[] };
+  result: { decision: string; http: number; retry_after: "present" | "absent"; reason: string; tainted: boolean; holds: string[] };
 }> {
   return scenarios.map((scenario) => {
     const decision = decide(scenario.call);
@@ -612,6 +612,7 @@ export function decisionVectors(): Array<{
       result: {
         decision: decision.decision,
         http: decision.http,
+        retry_after: decision.retryAfter,
         reason: decision.reason,
         tainted: decision.tainted,
         holds: decision.holds,

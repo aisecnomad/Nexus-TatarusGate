@@ -128,3 +128,48 @@ class SessionChecks(unittest.TestCase):
             with patch.object(provider, "request", return_value=(headers, body)):
                 self.assertEqual(self.registry.poll(self.grant, lambda _: provider.document("unused")), "unavailable")
         self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
+
+    def test_refresh_then_logout_hands_off_polling_and_revokes_tree(self):
+        """TG-AUD-035: Token refresh hands off polling to the refreshed grant so subsequent logout revokes the tree."""
+        elapsed = [10.0]
+
+        def sleep(seconds):
+            elapsed[0] += seconds
+
+        self.now += 10
+        refreshed = self.new_grant(jti="refreshed-jti", iat=self.now, exp=self.now + 1500)
+        tokens_polled = []
+
+        def introspect(token):
+            tokens_polled.append(token)
+            if len(tokens_polled) == 1:
+                # Token refreshes mid-session!
+                self.registry.attach(refreshed, self.txn)
+                return {"active": True, **self.claims, "client_id": "client"}
+            # User logs out at IdP after refresh -> newer token is inactive!
+            return {"active": False}
+
+        results = list(self.registry.scheduled_checks(self.grant, introspect, clock=lambda: elapsed[0], sleep=sleep))
+        self.assertEqual(tokens_polled, [self.grant.token, refreshed.token])
+        self.assertEqual(results[-1][1], "inactive")
+        with self.assertRaisesRegex(ValueError, "cannot renew"):
+            self.registry.mint(refreshed, self.txn, lambda *_: self.fail("signed after post-refresh logout"))
+
+    def test_distinct_azp_clients_sharing_sid_do_not_evict_each_other(self):
+        """TG-AUD-035: Session handle includes azp so two clients sharing an SSO sid stay isolated."""
+        client_b = self.new_grant(azp="client-b", jti="jti-b")
+        txn_b = lab.new_txn()
+        self.registry.attach(client_b, txn_b)
+        self.assertNotEqual(self.grant.handle, client_b.handle)
+        self.assertEqual(self.registry.mint(self.grant, self.txn, lambda *_: "ok-a"), "ok-a")
+        self.assertEqual(self.registry.mint(client_b, txn_b, lambda *_: "ok-b"), "ok-b")
+
+    def test_non_ascii_token_raises_value_error_and_unexpected_error_returns_unavailable(self):
+        """L-128-1 & L-128-2: Non-ASCII tokens raise ValueError; unexpected client exceptions do not kill polling."""
+        with self.assertRaises(ValueError):
+            EdgeGrant.verify("bad-\u00e9-token", lambda _: self.claims)
+
+        def explode(_):
+            raise RuntimeError("unexpected HTTP client crash")
+
+        self.assertEqual(self.registry.poll(self.grant, explode), "unavailable")

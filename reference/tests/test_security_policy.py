@@ -15,8 +15,10 @@ class SecurityPolicy(unittest.TestCase):
         self.assertNotIn("tatarusgate.dev", body)
         self.assertIn("security/advisories/new", body)
 
-    def test_recommended_ruleset_targets_main_and_is_not_applied_here(self):
+    def test_recommended_ruleset_targets_main_with_verified_ci(self):
         text = (ROOT / "docs" / "governance" / "branch-protection.md").read_text()
+        self.assertIn("Ruleset `main`", text)
+        self.assertIn("active, no bypass actors", text)
         self.assertIn("does not perform them", text)
         ruleset = json.loads(
             (ROOT / "docs" / "governance" / "recommended-ruleset.json").read_text()

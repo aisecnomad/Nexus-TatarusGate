@@ -64,7 +64,7 @@ pub mod ticket;
 pub mod webauthn;
 
 pub use code::{CompareCode, EntryCode, EntryCodeKey, effective_code_mode};
-pub use digest::{ApprovalSubject, PreviewBinding, shape_digest};
+pub use digest::{ApprovalSubject, MAX_APPROVAL_ARGUMENTS_BYTES, PreviewBinding, shape_digest};
 pub use display::{
     ArgumentDisplay, ArgumentMetadata, AuditorVerdict, CumulativeSpendSummary, DisplayInput,
     IndependentNoticeView, MAX_DISPLAY_ARGUMENTS, MAX_DISPLAY_FIELD_CHARS, NoticeCode,

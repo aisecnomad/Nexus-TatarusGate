@@ -269,6 +269,8 @@ pub enum VoidReason {
     TooManyWrongCodes,
     /// The sole self-approving user was deactivated before redemption (`APR-097`).
     ApproverDeactivated,
+    /// Evicted from a full approver group queue by a higher-priority lane (`APR-108`, `#92-M2`).
+    CapacityShed,
     /// Explicitly voided by operator or tree revocation.
     ExplicitlyVoided,
 }
@@ -386,7 +388,17 @@ struct IssuedChallenge {
 }
 
 /// Single-use, tamper-evident human approval ticket (`ADR 0012`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Intentionally does **not** implement [`Clone`] (`#92-M3`): a ticket can only
+/// be redeemed once, making in-process double-redemption and challenge/code-guess
+/// duplication impossible by construction:
+///
+/// ```compile_fail,E0599
+/// fn dup(t: &tatarus_approval::Ticket) -> tatarus_approval::Ticket {
+///     t.clone()
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct Ticket {
     ticket_id: TicketId,
     tenant: Namespace,
@@ -800,29 +812,71 @@ impl Ticket {
         Ok(())
     }
 
+    /// Explicitly voids an unredeemed ticket (`#92-M2`, `APR-108`).
+    ///
+    /// Used when [`crate::ThroughputGovernor::admit`] sheds a lower-priority
+    /// ticket (`VoidReason::CapacityShed`), on delegation-tree revocation, or on
+    /// operator cancellation (`VoidReason::ExplicitlyVoided`). Clears all active
+    /// WebAuthn challenges and permanently prevents approval or redemption.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError::AlreadyRedeemed`], [`ApprovalError::Denied`],
+    /// [`ApprovalError::Expired`], or [`ApprovalError::Void`] if the ticket is
+    /// already in a terminal state.
+    pub fn void(&mut self, reason: VoidReason) -> Result<(), ApprovalError> {
+        match &self.state {
+            TicketState::Pending | TicketState::Approved => {
+                self.challenges.clear();
+                self.state = TicketState::Void(reason);
+                Ok(())
+            }
+            TicketState::Redeemed { .. } => Err(ApprovalError::AlreadyRedeemed),
+            TicketState::Denied { .. } => Err(ApprovalError::Denied),
+            TicketState::Expired => Err(ApprovalError::Expired),
+            TicketState::Void(existing) => Err(ApprovalError::Void(*existing)),
+        }
+    }
+
     /// Handles a user/approver deactivation event (`APR-097`), purging any
     /// unredeemed approval recorded by `person`.
     ///
     /// If the ticket has already been `Redeemed`, historical records are untouched.
-    /// If a `SelfUser` approver is deactivated while unredeemed, the ticket is
-    /// voided; if a group approver's removal drops a rule below its threshold,
-    /// an `Approved` ticket reverts to `Pending`.
+    /// If a `SelfUser` approver is deactivated (or removed from the Registry)
+    /// while unredeemed, the ticket is voided; if a group approver's removal
+    /// drops a rule below its threshold, an `Approved` ticket reverts to `Pending`.
     pub fn deactivate_person(&mut self, person: &PersonId, registry: &Registry) {
         if !matches!(self.state, TicketState::Pending | TicketState::Approved) {
             return;
         }
-        if let Subject::User(sub_user) = &self.subject.sub
-            && registry
+        let has_self_user_hold = self
+            .holds
+            .values()
+            .any(|h| matches!(h.approvers, Approvers::SelfUser));
+        if has_self_user_hold && let Subject::User(sub_user) = &self.subject.sub {
+            let matches_person_in_registry = registry
                 .approver_by_person(person)
                 .and_then(|e| e.user.as_ref())
-                == Some(sub_user)
-            && self
-                .holds
-                .values()
-                .any(|h| matches!(h.approvers, Approvers::SelfUser))
-        {
-            self.state = TicketState::Void(VoidReason::ApproverDeactivated);
-            return;
+                == Some(sub_user);
+            let person_already_recorded_on_self_hold = self.holds.iter().any(|(rule_id, hold)| {
+                matches!(hold.approvers, Approvers::SelfUser)
+                    && self
+                        .approvals_by_rule
+                        .get(rule_id)
+                        .is_some_and(|m| m.contains_key(person))
+            });
+            let self_user_absent_from_registry = registry.approver_by_person(person).is_none()
+                && registry
+                    .approvers()
+                    .iter()
+                    .all(|a| a.user.as_ref() != Some(sub_user));
+            if matches_person_in_registry
+                || person_already_recorded_on_self_hold
+                || self_user_absent_from_registry
+            {
+                self.challenges.clear();
+                self.state = TicketState::Void(VoidReason::ApproverDeactivated);
+                return;
+            }
         }
         for rule_map in self.approvals_by_rule.values_mut() {
             let _ = rule_map.remove(person);
@@ -1055,19 +1109,60 @@ pub enum PauseSignal {
     },
 }
 
+/// Validates that `origin` is a strict `https://<host>[:<port>]` origin with no
+/// path, query, fragment, userinfo, whitespace, or control characters.
+fn is_valid_https_origin(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@', '\\'])
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return false;
+    }
+    if let Some(port) = port_opt
+        && (port.is_empty() || port.parse::<u16>().is_err() || port == "0")
+    {
+        return false;
+    }
+    true
+}
+
 /// Builds the protocol-appropriate [`PauseSignal`] for a pending [`Ticket`] (`APR-055..060`).
 ///
 /// # Errors
-/// Returns [`ApprovalError::Invalid`] if `verifier_origin` is not an `https://` URL.
+/// Returns [`ApprovalError::Invalid`] if `verifier_origin` is not a strict
+/// `https://<host>[:<port>]` origin, or [`ApprovalError::NotPending`] if the
+/// ticket is no longer pending.
 pub fn pause_signal_for_ticket(
     ticket: &Ticket,
     surface: ProtocolSurface,
     verifier_origin: &str,
     poll_after_ms: u64,
 ) -> Result<PauseSignal, ApprovalError> {
-    if !verifier_origin.starts_with("https://") || verifier_origin.ends_with('/') {
+    if !matches!(ticket.state(), TicketState::Pending) {
+        return Err(ApprovalError::NotPending);
+    }
+    if !is_valid_https_origin(verifier_origin) {
         return Err(ApprovalError::Invalid(
-            "verifier_origin must be an https:// origin without trailing slash",
+            "verifier_origin must be a strict https://<host>[:<port>] origin",
         ));
     }
     if let Some(group) = ticket.holds.values().find_map(|h| match &h.approvers {

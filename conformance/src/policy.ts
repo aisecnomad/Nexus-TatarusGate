@@ -23,6 +23,8 @@ export interface PolicyInput {
   tool: string;
   action_class: string;
   attributes: Record<string, unknown>;
+  /** Optional separated gateway facts namespace so caller arguments can never shadow facts (TG-AUD-044). */
+  facts?: Record<string, unknown>;
 }
 
 export interface Advisor {
@@ -38,6 +40,20 @@ export type PolicyResult =
   | { kind: "unavailable"; http: 503; reason: "advisor_timeout" };
 
 function lookup(input: PolicyInput, path: string): unknown {
+  if (path.startsWith("facts.")) {
+    const key = path.slice("facts.".length);
+    const facts = input.facts;
+    if (facts && Object.hasOwn(facts, key)) return facts[key];
+    return undefined;
+  }
+  if (path.startsWith("args.")) {
+    const key = path.slice("args.".length);
+    return Object.hasOwn(input.attributes, key) ? input.attributes[key] : undefined;
+  }
+  // When `facts` is supplied, gateway facts always take precedence over caller arguments (TG-AUD-044).
+  if (input.facts && Object.hasOwn(input.facts, path)) {
+    return input.facts[path];
+  }
   return Object.hasOwn(input.attributes, path) ? input.attributes[path] : undefined;
 }
 
@@ -45,18 +61,26 @@ function matches(rule: Rule, input: PolicyInput): boolean {
   if (rule.tool !== undefined && rule.tool !== input.tool) return false;
   if (rule.action_class !== undefined && rule.action_class !== input.action_class) return false;
   if (!rule.when) return true;
+  // NTG-SWARM-019: Evaluate every clause so key order never flips verdicts or
+  // masks wrong-typed present attributes (`PolicyError` -> 403 policy_error).
+  // A missing attribute fails closed: it cannot satisfy a `permit` rule, while
+  // restrictive rules (`forbid` / `require_approval`) continue evaluating all
+  // remaining clauses so an explicitly false clause still yields `false`.
+  let allHold = true;
   for (const [path, clause] of Object.entries(rule.when)) {
     const value = lookup(input, path);
     if (value === undefined) {
-      if (rule.effect === "permit") return false;
-      return true;
+      if (rule.effect === "permit") {
+        allHold = false;
+      }
+      continue;
     }
     if (typeof value !== "number" || !Number.isFinite(value)) throw new PolicyError(`bad type at ${path}`);
-    if (clause.gt !== undefined && !(value > clause.gt)) return false;
-    if (clause.lt !== undefined && !(value < clause.lt)) return false;
-    if (clause.eq !== undefined && value !== clause.eq) return false;
+    if (clause.gt !== undefined && !(value > clause.gt)) allHold = false;
+    if (clause.lt !== undefined && !(value < clause.lt)) allHold = false;
+    if (clause.eq !== undefined && value !== clause.eq) allHold = false;
   }
-  return true;
+  return allHold;
 }
 
 function deny(reason: "floor" | "team_forbid" | "no_permit" | "advisor" | "policy_error", ruleId?: string): PolicyResult {

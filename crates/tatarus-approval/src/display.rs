@@ -82,6 +82,14 @@ pub fn sanitize_display_text(raw: &str, max_chars: usize) -> SanitizedText {
         count = count.saturating_add(1);
     }
 
+    if truncated {
+        // Replace the final character with a visible ellipsis so truncated
+        // fields are never visually indistinguishable from complete values
+        // while keeping `chars().count() == cap`.
+        let _ = out.pop();
+        out.push('\u{2026}');
+    }
+
     SanitizedText {
         text: out,
         replaced_dangerous_chars: replaced,
@@ -270,6 +278,8 @@ pub struct SigningPageView {
     pub code_widget: SigningPageCode,
     /// Total count of dangerous characters replaced across all displayed fields.
     pub total_sanitized_chars: usize,
+    /// Whether any displayed field (including advisory metadata) was truncated (`#92-M1`).
+    pub any_field_truncated: bool,
 }
 
 /// Confirmation code carried inside the Token Service's out-of-band notice (`APR-025`, `APR-065`).
@@ -296,6 +306,8 @@ pub struct IndependentNoticeView {
     pub key_arguments: Vec<SanitizedText>,
     /// Confirmation code for the approver (`Compare` or `Entry`).
     pub code: NoticeCode,
+    /// Whether any notice field or argument summary was truncated (`#92-M1`).
+    pub any_field_truncated: bool,
 }
 
 /// Builds both [`SigningPageView`] and [`IndependentNoticeView`] from one stored [`Ticket`] (`ADR 0012`).
@@ -320,8 +332,10 @@ pub fn render_views(
     }
 
     let mut total_sanitized: usize = 0;
+    let mut page_truncated = false;
     let mut track = |s: SanitizedText| -> SanitizedText {
         total_sanitized = total_sanitized.saturating_add(s.replaced_dangerous_chars());
+        page_truncated |= s.truncated();
         s
     };
 
@@ -340,6 +354,7 @@ pub fn render_views(
 
     let mut arg_displays = Vec::with_capacity(arg_obj.len());
     let mut notice_args = Vec::with_capacity(arg_obj.len());
+    let mut notice_truncated = tool.truncated() || target.truncated();
 
     for (name_str, val) in arg_obj.iter() {
         let meta = input.argument_metadata.iter().find(|m| m.name == name_str);
@@ -365,10 +380,12 @@ pub fn render_views(
         let pasted_or_unattested = meta.is_none_or(|m| m.pasted_or_unattested);
 
         let summary_line = format!("{}={}", name_san.as_str(), val_san.as_str());
-        notice_args.push(sanitize_display_text(
-            &summary_line,
-            MAX_DISPLAY_FIELD_CHARS,
-        ));
+        let mut summary_san = sanitize_display_text(&summary_line, MAX_DISPLAY_FIELD_CHARS);
+        if name_san.truncated() || val_san.truncated() {
+            summary_san.truncated = true;
+        }
+        notice_truncated |= summary_san.truncated();
+        notice_args.push(summary_san);
 
         arg_displays.push(ArgumentDisplay {
             name: name_san,
@@ -444,6 +461,7 @@ pub fn render_views(
         auditor_finding_label,
         code_widget,
         total_sanitized_chars: total_sanitized,
+        any_field_truncated: page_truncated,
     };
     let notice = IndependentNoticeView {
         ticket_id: ticket.ticket_id().as_str().to_owned(),
@@ -452,6 +470,7 @@ pub fn render_views(
         target,
         key_arguments: notice_args,
         code: notice_code,
+        any_field_truncated: notice_truncated,
     };
     Ok((page, notice))
 }

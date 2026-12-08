@@ -81,4 +81,27 @@ fn every_accepted_reference_token_has_canonical_signed_identifiers() {
         });
         assert_eq!(ids.sub, corpus.registration.subject, "{}", vector.id);
     }
+
+    // TG-AUD-042: Cryptographic negative vectors must fail pinned JWS verification.
+    for negative_id in [
+        "unpinned-signing-key",
+        "rs256-with-es256-issuer-pin",
+        "alg-none",
+        "hs256-alg-confusion",
+    ] {
+        let vector = corpus
+            .vectors
+            .iter()
+            .find(|v| v.id == negative_id)
+            .unwrap_or_else(|| panic!("missing negative corpus vector {negative_id}"));
+        assert_eq!(vector.expected_http, 401, "{negative_id}");
+        let jws = &vector.jws;
+        let token = format!("{}.{}.{}", jws.protected, jws.payload, jws.signature);
+        let outcome = split_compact(&token, 8192)
+            .and_then(|parts| verify_compact_pinned(&parts, &key).map(|_| ()));
+        assert!(
+            outcome.is_err(),
+            "negative vector {negative_id} unexpectedly passed pinned JWS verification"
+        );
+    }
 }

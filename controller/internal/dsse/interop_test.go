@@ -50,15 +50,19 @@ func TestVerifiesNexusSymbioteEnvelopes(t *testing.T) {
 		for _, s := range env.Signatures {
 			keys[s.KeyID] = pub
 		}
-		if _, ids, err := Verify(&env, keys, 1); err != nil || len(ids) != 1 {
+		const expectedType = "application/vnd.in-toto+json"
+		if _, ids, err := Verify(&env, expectedType, keys, 1); err != nil || len(ids) != 1 {
 			t.Fatalf("%s: verify = %v, signers %v", name, err, ids)
+		}
+		if _, _, err := Verify(&env, "application/vnd.unexpected+json", keys, 1); err == nil {
+			t.Fatalf("%s: wrong expectedPayloadType accepted", name)
 		}
 		tampered := env
 		tampered.Payload = tampered.Payload[:10] + "A" + tampered.Payload[11:]
 		if tampered.Payload == env.Payload {
 			tampered.Payload = tampered.Payload[:10] + "B" + tampered.Payload[11:]
 		}
-		if _, _, err := Verify(&tampered, keys, 1); err == nil {
+		if _, _, err := Verify(&tampered, expectedType, keys, 1); err == nil {
 			t.Fatalf("%s: tampered payload accepted", name)
 		}
 	}

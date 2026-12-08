@@ -8,13 +8,16 @@
 
 use std::collections::BTreeSet;
 
-use tatarus_canon::{Limits, Number, Object, Value, parse, to_canonical_bytes};
+use tatarus_canon::{
+    Limits, Number, Object, Value, parse, to_canonical_bytes, to_canonical_string,
+};
 use tatarus_core::{
     BackendName, ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject, ToolName, Txn, UnixMillis,
 };
 use tatarus_crypto::{frame_fields, sha256};
 
 use crate::ApprovalError;
+use crate::display::{MAX_DISPLAY_ARGUMENTS, MAX_DISPLAY_FIELD_CHARS};
 
 /// Versioned schema tag inside the canonical JSON object hashed by `H`.
 pub const APPROVAL_SUBJECT_SCHEMA: &str = "tatarusgate/approval-subject/v1";
@@ -30,6 +33,9 @@ pub const MAX_HOLDING_RULES: usize = 32;
 
 /// Maximum byte length of a policy version identifier or idempotency key in `H`.
 pub const MAX_METADATA_STRING_BYTES: usize = 256;
+
+/// Maximum total canonical JSON byte length for `ApprovalSubject::arguments` (`#92-M1`, `APR-026`).
+pub const MAX_APPROVAL_ARGUMENTS_BYTES: usize = 16 * 1024;
 
 /// Explicit binding of a read-only preview into `H` (`APR-050`, `APR-080`, `APR-083`, `APR-084`).
 ///
@@ -156,10 +162,35 @@ impl ApprovalSubject {
         // `arguments` must be a JSON object and its canonical encoding must
         // re-parse under `tatarus_canon::parse`, catching any programmatically
         // constructed float in `[2^53, 10^21)` that would fail strict re-parse.
-        if !matches!(self.arguments, Value::Object(_)) {
+        let Value::Object(arg_obj) = &self.arguments else {
             return Err(ApprovalError::Invalid("arguments must be a JSON object"));
+        };
+        if arg_obj.len() > MAX_DISPLAY_ARGUMENTS {
+            return Err(ApprovalError::Invalid(
+                "arguments exceed maximum displayable argument count",
+            ));
         }
         let arg_bytes = to_canonical_bytes(&self.arguments);
+        if arg_bytes.len() > MAX_APPROVAL_ARGUMENTS_BYTES {
+            return Err(ApprovalError::Invalid(
+                "canonical arguments exceed maximum approval payload size",
+            ));
+        }
+        // WYSIWYS guard (`#92-M1`, `APR-026`): refuse any argument name or
+        // canonical value that would be silently truncated on the signing page,
+        // so an agent cannot hide consequential payload beyond the display cap.
+        for (name, val) in arg_obj.iter() {
+            if name.chars().count() > MAX_DISPLAY_FIELD_CHARS {
+                return Err(ApprovalError::Invalid(
+                    "argument name exceeds signing-page display limit",
+                ));
+            }
+            if to_canonical_string(val).chars().count() > MAX_DISPLAY_FIELD_CHARS {
+                return Err(ApprovalError::Invalid(
+                    "argument value exceeds signing-page display limit",
+                ));
+            }
+        }
         let reparsed = parse(&arg_bytes, &Limits::DEFAULT)
             .map_err(|_| ApprovalError::Invalid("arguments are not strict canonical JSON"))?;
         if reparsed != self.arguments {

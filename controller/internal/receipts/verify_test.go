@@ -3,12 +3,20 @@ package receipts
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/jcs"
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/pkg/trust"
 )
 
 func TestPinnedSymbioteChain(t *testing.T) {
@@ -41,16 +49,40 @@ func TestPinnedSymbioteChain(t *testing.T) {
 	}
 	keys := map[string]ed25519.PublicKey{expected.KeyID: pub}
 	data := read("chain.jsonl")
+
 	got, err := Verify(data, keys)
-	if err != nil || got != (Result{expected.Count, expected.LastHash, expected.MerkleRoot}) {
+	if err != nil || got != (Result{
+		Count:         expected.Count,
+		LastHash:      expected.LastHash,
+		MerkleRoot:    expected.MerkleRoot,
+		Anchored:      false,
+		SignerKeyID:   expected.KeyID,
+		SignerChanges: 0,
+	}) {
 		t.Fatalf("fixture: %+v, %v", got, err)
 	}
+
+	// Anchored and single-signer verification succeed for the full chain and reject a truncated prefix (TG-AUD-033, TG-AUD-080).
+	wantHead := &Head{Count: expected.Count, Hash: expected.LastHash}
+	anchored, err := VerifySingleSigner(data, keys, wantHead)
+	if err != nil || !anchored.Anchored || anchored.Count != expected.Count || anchored.LastHash != expected.LastHash || anchored.SignerKeyID != expected.KeyID || anchored.SignerChanges != 0 {
+		t.Fatalf("anchored verify: %+v, %v", anchored, err)
+	}
+	firstOnly := data[:bytes.IndexByte(data, '\n')+1]
+	if _, err := VerifyWithExpectedHead(firstOnly, keys, wantHead); err == nil {
+		t.Fatal("VerifyWithExpectedHead accepted a truncated valid prefix")
+	}
+
 	for name, altered := range map[string][]byte{
-		"empty": nil, "missing newline": bytes.TrimRight(data, "\n"),
+		"empty":               nil,
+		"missing newline":     bytes.TrimRight(data, "\n"),
+		"leading blank line":  append([]byte("\n"), data...),
+		"trailing blank line": append(append([]byte{}, data...), []byte("   \n")...),
 		"altered payload":     bytes.Replace(data, []byte(`"admitted":true`), []byte(`"admitted":false`), 1),
 		"missing predecessor": data[bytes.IndexByte(data, '\n')+1:],
 		"duplicate field":     bytes.Replace(data, []byte(`"seq":0`), []byte(`"seq":0,"seq":0`), 1),
 		"unexpected field":    bytes.Replace(data, []byte(`"approval_actor":`), []byte(`"new_field":`), 1),
+		"invalid timestamp":   bytes.Replace(data, []byte(`"2026-11-27T12:00:00+00:00"`), []byte(`"not-a-timestamp"`), 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Verify(altered, keys); err == nil {
@@ -84,24 +116,135 @@ func TestPinnedSymbioteChain(t *testing.T) {
 	}
 }
 
-func TestRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
-	for i, base := range smallOrderEd25519 {
+func rawKeyID(t *testing.T, pub ed25519.PublicKey) string {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatalf("MarshalPKIXPublicKey: %v", err)
+	}
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestRejectsSmallOrderAndNonCanonicalEd25519PublicKeys(t *testing.T) {
+	// Non-vacuous check: supply the real SPKI key ID and non-empty stream so
+	// every rejection is proved to come specifically from key validation (TG-AUD-052).
+	for i, base := range trust.SmallOrderEd25519Keys() {
 		for _, signBit := range []byte{0x00, 0x80} {
 			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
 			copy(pub, base[:])
 			pub[31] |= signBit
+			realID := rawKeyID(t, pub)
 
-			if id, err := signingKeyID(pub); err == nil {
-				t.Fatalf("small-order point %d (sign=%#x) produced key ID %s", i, signBit, id)
+			if _, err := signingKeyID(pub); !errors.Is(err, trust.ErrWeakKey) {
+				t.Fatalf("small-order point %d (sign=%#x): signingKeyID got %v, want ErrWeakKey", i, signBit, err)
 			}
-			if _, err := VerifyChain(bytes.NewReader(nil), pub, nil); err == nil {
-				t.Fatalf("VerifyChain accepted small-order point %d (sign=%#x)", i, signBit)
+			if _, err := VerifyChain(bytes.NewReader([]byte("{}\n")), pub, nil); !errors.Is(err, trust.ErrWeakKey) {
+				t.Fatalf("VerifyChain small-order point %d (sign=%#x): got %v, want ErrWeakKey", i, signBit, err)
 			}
-			if _, err := Verify([]byte("{}\n"), map[string]ed25519.PublicKey{
-				"0000000000000000000000000000000000000000000000000000000000000000": pub,
-			}); err == nil {
-				t.Fatalf("Verify accepted small-order point %d (sign=%#x)", i, signBit)
+			if _, err := Verify([]byte("{}\n"), map[string]ed25519.PublicKey{realID: pub}); !errors.Is(err, trust.ErrWeakKey) {
+				t.Fatalf("Verify small-order point %d (sign=%#x): got %v, want ErrWeakKey", i, signBit, err)
 			}
 		}
+	}
+
+	// Non-canonical y >= 2^255 - 19 encodings must be refused with ErrNonCanonicalKey.
+	for _, y0 := range []byte{0xef, 0xf0, 0xff} {
+		for _, signBit := range []byte{0x00, 0x80} {
+			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
+			for i := 0; i < 31; i++ {
+				pub[i] = 0xff
+			}
+			pub[0] = y0
+			pub[31] = 0x7f | signBit
+			realID := rawKeyID(t, pub)
+
+			if _, err := signingKeyID(pub); !errors.Is(err, trust.ErrNonCanonicalKey) {
+				t.Fatalf("non-canonical y0=%#x sign=%#x: signingKeyID got %v, want ErrNonCanonicalKey", y0, signBit, err)
+			}
+			if _, err := Verify([]byte("{}\n"), map[string]ed25519.PublicKey{realID: pub}); !errors.Is(err, trust.ErrNonCanonicalKey) {
+				t.Fatalf("Verify non-canonical y0=%#x sign=%#x: got %v, want ErrNonCanonicalKey", y0, signBit, err)
+			}
+		}
+	}
+}
+
+func TestVerifySingleSignerRejectsMidChainSignerSwitch(t *testing.T) {
+	pubA, privA, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB, privB, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idA, err := signingKeyID(pubA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := signingKeyID(pubB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeLine := func(seq int, prev string, signerID string, priv ed25519.PrivateKey) ([]byte, string) {
+		t.Helper()
+		obj := map[string]any{
+			"schema_version":    schema,
+			"seq":               json.Number(string(rune('0' + seq))),
+			"time":              "2026-12-07T12:00:00Z",
+			"prev_hash":         prev,
+			"server_id":         "srv-1",
+			"tool_name":         "ledger_read",
+			"action":            "invoke",
+			"resource":          "https://erp.example/mcp",
+			"admitted":          true,
+			"reason":            "ok",
+			"store_id":          nil,
+			"tenant":            nil,
+			"deployment_id":     nil,
+			"agent_id":          nil,
+			"workload_identity": nil,
+			"approval_actor":    nil,
+			"request_digest":    nil,
+			"trust_digest":      nil,
+			"snapshot_digest":   nil,
+			"approval_digest":   nil,
+			"trust_serial":      nil,
+			"snapshot_serial":   nil,
+			"trust_signers":     []any{},
+			"snapshot_signers":  []any{},
+			"approval_signers":  []any{},
+		}
+		body, err := jcs.Canonicalize(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := jcs.SHA256Digest(body)
+		sig := ed25519.Sign(priv, append([]byte(schema+"\n"), body...))
+		obj["receipt_hash"] = hash
+		obj["signer_key_id"] = signerID
+		obj["signature"] = base64.StdEncoding.EncodeToString(sig)
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(raw, '\n'), hash
+	}
+
+	genesis := "sha256:" + strings.Repeat("0", 64)
+	line0, hash0 := makeLine(0, genesis, idA, privA)
+	line1, hash1 := makeLine(1, hash0, idB, privB)
+	chain := append(append([]byte{}, line0...), line1...)
+	ring := map[string]ed25519.PublicKey{idA: pubA, idB: pubB}
+
+	res, err := VerifyWithExpectedHead(chain, ring, &Head{Count: 2, Hash: hash1})
+	if err != nil {
+		t.Fatalf("multi-signer key ring verification failed unexpectedly: %v", err)
+	}
+	if res.SignerChanges != 1 || res.SignerKeyID != idB {
+		t.Fatalf("expected SignerChanges=1 and SignerKeyID=%s, got %+v", idB, res)
+	}
+	if _, err := VerifySingleSigner(chain, ring, &Head{Count: 2, Hash: hash1}); err == nil {
+		t.Fatal("VerifySingleSigner accepted a chain that switched signers mid-chain (TG-AUD-080)")
 	}
 }

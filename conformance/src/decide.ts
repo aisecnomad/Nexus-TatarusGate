@@ -86,10 +86,19 @@ export interface GateStep {
   detail: string;
 }
 
+export type RetryAfterContract = "present" | "absent";
+
+export function retryAfterFor(http: number): RetryAfterContract {
+  // TG-AUD-041: HTTP 429 and 503 outages carry Retry-After; 504 (outcome_unknown)
+  // and all non-retryable verdicts explicitly omit Retry-After.
+  return http === 429 || http === 503 ? "present" : "absent";
+}
+
 export interface Decision {
   steps: GateStep[];
   decision: "allow" | "deny" | "require_approval" | "unavailable" | "unknown";
   http: number;
+  retryAfter: RetryAfterContract;
   reason: string;
   rule?: string;
   token?: Token;
@@ -113,17 +122,48 @@ const GATE_NAMES = [
   "Record",
 ] as const;
 
+/** Reserved gateway-fact keys that caller arguments can NEVER shadow (TG-AUD-044). */
+const RESERVED_GATEWAY_FACT_KEYS = new Set([
+  "tainted",
+  "sensitive",
+  "trust_tier",
+  "high_impact",
+  "external_egress",
+  "memory_write",
+  "model_route",
+  "mnpi",
+  "new_delegation",
+  "freshness_age_seconds",
+]);
+
 export function freshnessLimit(mode: Mode): number {
   if (mode === "gateway") return 5;
   if (mode === "sidecar") return 60;
   return 15 * 60;
 }
 
+const MARKER_SHAPE_RE = /<<\/?Z3:[^<>]*>>/g;
+
+/**
+ * Spotlights untrusted Zone 3 content by stripping both the call's own open/close
+ * markers and any marker-shaped tokens to a fixed point so nested markers cannot
+ * re-assemble a closing boundary (TG-AUD-013).
+ */
 export function spotlight(text: string, seed: string): string {
   const tag = seed.slice(0, 8);
   const open = `<<Z3:${tag}>>`;
   const close = `<</Z3:${tag}>>`;
-  const stripped = text.split(open).join("").split(close).join("");
+  let stripped = text;
+  while (true) {
+    const next = stripped
+      .split(open)
+      .join("")
+      .split(close)
+      .join("")
+      .replace(MARKER_SHAPE_RE, "");
+    if (next === stripped) break;
+    stripped = next;
+  }
   return `${open}${stripped}${close}`;
 }
 
@@ -147,7 +187,8 @@ export function approvalSubjectFor(call: Call, holds: string[]): ApprovalSubject
 }
 
 function argumentsJson(args: Record<string, unknown>): ApprovalSubject["arguments"] {
-  const out: { [key: string]: ApprovalSubject["arguments"] } = {};
+  // TG-AUD-008: Use null-prototype object so own keys like "__proto__" are never silently dropped.
+  const out: { [key: string]: ApprovalSubject["arguments"] } = Object.create(null);
   for (const key of Object.keys(args).sort()) {
     const value = args[key];
     if (typeof value === "number") {
@@ -160,6 +201,15 @@ function argumentsJson(args: Record<string, unknown>): ApprovalSubject["argument
     }
   }
   return out;
+}
+
+function hasIllFormedSurrogates(args: Record<string, unknown>): boolean {
+  for (const key of Object.keys(args)) {
+    if (!key.isWellFormed()) return true;
+    const value = args[key];
+    if (typeof value === "string" && !value.isWellFormed()) return true;
+  }
+  return false;
 }
 
 function criticalInspection(call: Call): boolean {
@@ -219,6 +269,7 @@ export function decide(call: Call): Decision {
       steps,
       decision,
       http,
+      retryAfter: retryAfterFor(http),
       reason,
       rule,
       token,
@@ -269,8 +320,8 @@ export function decide(call: Call): Decision {
   if (call.bytes > call.limit) {
     return finish(4, "stop", "too_large", "The body is over the route limit.", "deny", 413);
   }
-  if (call.duplicateKeys || !call.headerAgrees) {
-    return finish(4, "stop", "malformed", "Duplicate keys, or a header that disagrees with the body.", "deny", 400);
+  if (call.duplicateKeys || !call.headerAgrees || hasIllFormedSurrogates(call.arguments)) {
+    return finish(4, "stop", "malformed", "Duplicate keys, lone surrogates, or a header that disagrees with the body.", "deny", 400);
   }
   if (!call.schemaOk) {
     return finish(4, "stop", "schema", "Arguments do not match the pinned schema.", "deny", 400);
@@ -280,11 +331,26 @@ export function decide(call: Call): Decision {
   }
   pass(4, "Canonical request, schema and pin agree.");
 
+  // TG-AUD-044: Keep caller arguments and gateway-verified facts in separate null-prototype maps.
   const attributes: Record<string, unknown> = Object.create(null);
-  for (const key of Object.keys(call.arguments)) attributes[key] = call.arguments[key];
-  attributes.tainted = tainted ? 1 : 0;
-  attributes.sensitive = call.sensitive ? 1 : 0;
-  const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes };
+  for (const key of Object.keys(call.arguments)) {
+    if (!RESERVED_GATEWAY_FACT_KEYS.has(key)) {
+      attributes[key] = call.arguments[key];
+    }
+  }
+  const facts: Record<string, unknown> = Object.create(null);
+  facts.tainted = tainted ? 1 : 0;
+  facts.sensitive = call.sensitive ? 1 : 0;
+  facts.trust_tier = call.trustTier;
+  facts.high_impact = call.highImpact ? 1 : 0;
+  facts.external_egress = call.externalEgress ? 1 : 0;
+  facts.memory_write = call.memoryWrite ? 1 : 0;
+  facts.model_route = call.modelRoute ? 1 : 0;
+  facts.mnpi = call.mnpi ? 1 : 0;
+  facts.new_delegation = call.newDelegation ? 1 : 0;
+  facts.freshness_age_seconds = call.freshnessAgeSeconds;
+
+  const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes, facts };
   const policy = evaluatePolicy(policyInput, call.rules, call.advisor);
   if (policy.kind === "deny") {
     rule = policy.ruleId;
@@ -319,20 +385,23 @@ export function decide(call: Call): Decision {
     return finish(6, "stop", "not_aligned", "The auditor model is not aligned with the user's verified goal. A model cannot grant.", "deny", 403);
   }
   if (call.deepPath === "unsure") holds = [...holds, "deep_path_unsure"];
-  if (call.deepPath === "down" && call.highImpact) {
+  if (call.deepPath === "down" && criticalInspection(call)) {
     if (call.approvalQueueFull) {
       return finish(6, "stop", "deep_path_unavailable", "The auditor is down and the approval queue is at its limit.", "unavailable", 503);
     }
     holds = [...holds, "deep_path_down"];
-    notes.push("The auditor is down. The high-impact call is held for a person. It is not waved through.");
+    notes.push("The auditor is down. The critical call is held for a person. It is not waved through.");
   }
-  if (call.deepPath === "slow" && call.highImpact) {
+  if (call.deepPath === "slow" && criticalInspection(call)) {
     holds = [...holds, "audit_pending"];
   }
   pass(6, spotlighted.length ? "Zone 3 spotlighted. Inspection did not grant anything." : "Inspection did not restrict the call.");
 
-  if ((call.highImpact || call.newDelegation) && call.freshnessAgeSeconds > freshnessLimit(call.mode)) {
-    return finish(7, "stop", "stale_freshness", `The signed freshness timestamp is older than ${freshnessLimit(call.mode)}s for ${call.mode} mode.`, "unavailable", 503);
+  if (
+    (call.highImpact || call.newDelegation || call.exchange !== undefined) &&
+    (call.freshnessAgeSeconds < 0 || call.freshnessAgeSeconds > freshnessLimit(call.mode))
+  ) {
+    return finish(7, "stop", "stale_freshness", `The signed freshness timestamp is outside [0, ${freshnessLimit(call.mode)}s] for ${call.mode} mode.`, "unavailable", 503);
   }
 
   if (call.velocity) {
@@ -353,6 +422,7 @@ export function decide(call: Call): Decision {
         steps,
         decision: "require_approval",
         http: 403,
+        retryAfter: retryAfterFor(403),
         reason: "approval_pending",
         rule: holds[0],
         ...(digest === undefined ? {} : { digest }),
@@ -363,11 +433,20 @@ export function decide(call: Call): Decision {
         holds,
       };
     }
+    // NTG-SWARM-020: Bind the approval subject's current actor and target to the call.
+    if (call.approval.actorChain.sub !== call.actor) {
+      return finish(7, "stop", "approval_mismatch", "The approval actor chain does not match the authenticated caller.", "deny", 403);
+    }
+    const expectedTarget = call.exchange?.newAudience ?? call.presented?.expectedAud;
+    if (expectedTarget !== undefined && call.approval.target !== expectedTarget) {
+      return finish(7, "stop", "approval_mismatch", "The approval target does not match the call destination.", "deny", 403);
+    }
     const verdict = checkApproval({
       subject,
       presentedDigest: call.approval.presentedDigest,
       used: call.approval.used,
       challengeAgeSeconds: call.approval.challengeAgeSeconds,
+      now: call.now,
       code: call.approval.code,
     });
     if (!verdict.ok) {
@@ -377,17 +456,20 @@ export function decide(call: Call): Decision {
     notes.push("Approval checked again at the mint. H matches the stored request.");
   }
 
+  // TG-AUD-012: Receipt WAL durability check runs BEFORE token mint/exchange and covers
+  // high-impact calls, approved calls, AND any delegation token mint (`call.exchange !== undefined`).
+  if (call.wal !== "ok" && (call.highImpact || digest !== undefined || call.exchange !== undefined)) {
+    return finish(7, "stop", "wal_unavailable", "The dispatch intent could not be made durable. Nothing was minted or sent.", "unavailable", 503);
+  }
+
   if (call.exchange) {
-    const exchanged = exchange(call.exchange);
+    // TG-AUD-010: Bind verified Gate 7 approval digest (or explicit null when no approval verified).
+    const exchanged = exchange(call.exchange, digest !== undefined ? { digest } : null);
     if (!exchanged.ok) {
       return finish(7, "stop", exchanged.error, "The token exchange refused. Authority did not narrow.", "deny", exchanged.http);
     }
     token = exchanged.token;
     notes.push(`Minted a ${token.exp - token.iat}s token for one audience, hops_left ${token.hops_left}.`);
-  }
-
-  if (call.wal !== "ok" && (call.highImpact || digest)) {
-    return finish(7, "stop", "wal_unavailable", "The dispatch intent could not be made durable. Nothing was sent.", "unavailable", 503);
   }
 
   if (call.dispatch === "unknown") {
@@ -404,6 +486,7 @@ export function decide(call: Call): Decision {
       steps,
       decision: "unknown",
       http: 504,
+      retryAfter: retryAfterFor(504),
       reason: "outcome_unknown",
       rule,
       token,
@@ -425,6 +508,7 @@ export function decide(call: Call): Decision {
     steps,
     decision: "allow",
     http: 200,
+    retryAfter: retryAfterFor(200),
     reason: outcome ?? "forwarded",
     rule,
     token,
