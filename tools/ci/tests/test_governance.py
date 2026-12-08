@@ -683,6 +683,9 @@ REFERENCE = (
             '          healthy="$RUNNER_TEMP/tatarus-policy-healthy"',
             '          "$verifier/bin/python" -I tests/verify_symbiote.py "$healthy/receipts.jsonl" "$healthy/audit.pub" --expected-count 10',
             '          "$verifier/bin/python" -I tests/verify_symbiote.py "$healthy/canary/receipts.jsonl" "$healthy/canary/audit.pub" --expected-count 13',
+            '          fixture="$GITHUB_WORKSPACE/tests/fixtures/contracts/reference-receipts"',
+            '          (cd "$fixture" && sha256sum --check --strict SHA256SUMS)',
+            '          "$verifier/bin/python" -I tests/verify_symbiote.py "$fixture/reference-receipts.jsonl" "$fixture/reference-audit.pub.pem" --expected-count 7',
         ],
         [
             "      - name: Replay the shared tool-pin contract with the pinned verifier",

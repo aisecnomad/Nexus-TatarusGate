@@ -39,7 +39,11 @@ is covered by the V9 vectors in `tests/fixtures/contracts/jcs/`.
 [`vectors/policy-rule-rejections.json`](vectors/policy-rule-rejections.json) contains
 rules that the policy fixture decoder and the published policy rule schema must
 reject before evaluation. Each entry includes an `id` and the unmodified `rule`
-to pass to the decoder.
+to pass to the decoder. The reserved keys `__proto__`, `constructor` and
+`prototype` each appear at three places: on the rule itself (`rule-rejects-…`),
+directly under `when` (`condition-rejects-…`) and inside one clause
+(`clause-rejects-…`). Parse the file as JSON, so that `__proto__` stays an
+ordinary key of the rule.
 
 [`vectors/token-profile.json`](vectors/token-profile.json) is the Phase 0 signed
 RFC 9068 ingress corpus for RMP-020. It carries public verification keys, the

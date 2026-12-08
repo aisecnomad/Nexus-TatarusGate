@@ -51,3 +51,26 @@ class GoDependencyGraphTests(unittest.TestCase):
             denied = subprocess.run(invocation, env=env, capture_output=True, text=True)
             self.assertNotEqual(denied.returncode, 0)
             self.assertIn(f"{module}/cmd/probe imports {module}/internal/oracle", denied.stderr.splitlines())
+
+    def test_a_tree_with_no_go_module_is_not_reported_clean(self):
+        # Nothing here needs the Go compiler: the check stops before it asks for a graph.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = root / "tools" / "ci" / "check_go_differential.py"
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            invocation = [sys.executable, str(script)]
+
+            for label in ("no module", "a module that git does not track"):
+                with self.subTest(label):
+                    result = subprocess.run(invocation, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("No go.mod is tracked", result.stderr)
+                    self.assertNotIn("exclude the differential packages", result.stdout)
+                # The second time round there is a module on disk, and git does not track it.
+                (root / "go.mod").write_text("module example.test/untracked\n\ngo 1.20\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
