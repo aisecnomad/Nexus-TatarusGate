@@ -35,11 +35,13 @@ pub const DEFAULT_VAULT_RETRY_AFTER_SECS: u32 = 5;
 /// Maximum number of model-route leases held in memory (bounded-memory guard).
 pub const MAX_MODEL_LEASES: usize = 4_096;
 
-/// Maximum number of redeemed single-use call handles tracked in memory (`NTG-SWARM-002`).
+/// Maximum number of redeemed single-use proofs (call handles and approval-bound
+/// delegation tokens) tracked in memory (`NTG-SWARM-002`).
 ///
 /// A live entry is never evicted to make room: once this many unexpired
-/// handles are tracked, redemptions of new handles fail closed with a retryable
-/// `503` until an entry expires (`CCA-015`).
+/// proofs are tracked, redemptions of new proofs fail closed with a retryable
+/// `503` until an entry expires (`CCA-005`, `CCA-015`). The tracker is
+/// per-process; persistence across restarts and replicas is a `TG-AUD-019` limit.
 pub const MAX_TRACKED_CALL_HANDLES: usize = 16_384;
 
 /// Whether the governed egress route targets a tool backend or an LLM provider
@@ -68,10 +70,23 @@ pub struct CredentialReleaseRequest<'a> {
     pub secret_ref: Option<&'a VaultSecretRef>,
     /// Delegation token or call handle authorizing release (`ARCH-176`).
     pub proof: Option<&'a ReleaseProof>,
-    /// When the route requires human approval, the expected verified approval
-    /// digest `H` that the delegation token or call handle must carry.
+    /// Optional caller assertion of the approval digest `H` the proof must
+    /// carry. It can only tighten a release: on a route registered through
+    /// [`VaultBroker::require_approval_for_route`] or
+    /// [`VaultBroker::bind_route_approval_digest`] it is never the expected
+    /// value and must equal the digest the broker recomputes (`CCA-005`).
     pub required_approval_digest: Option<Sha256Digest>,
+    /// Digest of the concrete action (method, resource and arguments) this
+    /// release serves. On a route that requires approval the broker recomputes
+    /// `H` per call from this value with [`compute_call_approval_digest`] and
+    /// refuses the release when it is absent (`CCA-005`, `NTG-SWARM-002`).
+    pub action_digest: Option<Sha256Digest>,
 }
+
+/// SHA-256 provider the broker uses to recompute approval digests `H` per call
+/// (e.g. `tatarus_crypto::sha256`). Not configuring one makes every route that
+/// requires approval fail closed (`CCA-005`).
+pub type ApprovalHasher = fn(&[u8]) -> Sha256Digest;
 
 /// Raw credential response returned by an [`ExternalVaultPort`] adapter before
 /// [`VaultBroker`] validates its kind, characters and short-lived ceiling.
@@ -124,11 +139,11 @@ pub enum VaultError {
     /// External vault returned a forbidden, malformed, expired or over-long credential (`ARCH-177`).
     #[error("external vault returned non-compliant credential: {0}")]
     NonCompliantCredential(#[from] CredentialError),
-    /// The single-use call-handle tracker holds its maximum number of live
-    /// entries, so a new handle cannot be redeemed without forgetting one that
-    /// is still valid (`NTG-SWARM-002`, `TG-AUD-019`). Fails closed; retry after
-    /// an entry expires.
-    #[error("consumed call-handle tracker is full")]
+    /// The single-use proof tracker (call handles and approval-bound delegation
+    /// tokens) holds its maximum number of live entries, so a new proof cannot
+    /// be redeemed without forgetting one that is still valid (`NTG-SWARM-002`,
+    /// `TG-AUD-019`). Fails closed; retry after an entry expires.
+    #[error("consumed single-use proof tracker is full")]
     CallHandleTrackerFull,
 }
 
@@ -171,9 +186,12 @@ pub enum VaultDenyReason {
     MissingOrMismatchedApprovalDigest,
     /// Route declared `requires_brokered_credential` without naming a `VaultSecretRef`.
     MissingSecretRef,
-    /// Presented proof is structurally invalid, e.g. a call-handle identifier
-    /// that is empty or longer than [`MAX_REF_LEN`] (`CCA-015`).
+    /// Presented proof is structurally invalid, e.g. a call-handle or
+    /// delegation-token identifier that is empty or longer than [`MAX_REF_LEN`]
+    /// (`CCA-015`).
     MalformedProof,
+    /// Approval-bound delegation token was already redeemed (`CCA-005`).
+    ConsumedDelegationToken,
 }
 
 /// Structured HTTP 503 outage returned when the vault is down/late and no
@@ -219,6 +237,41 @@ pub enum ReleaseOutcome {
     Outage(VaultOutage),
 }
 
+/// Which single-use proof family a tracker entry belongs to, so a handle
+/// identifier and a token identifier can never shadow one another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SingleUseKind {
+    CallHandle,
+    DelegationToken,
+}
+
+type SingleUseKey = (SingleUseKind, String, String);
+
+/// Tracker key, identifier and expiry for a proof that may be redeemed once:
+/// every call handle, and every delegation token carrying an approval digest
+/// (`CCA-005`, `CCA-015`).
+fn single_use_entry(proof: &ReleaseProof) -> Option<(SingleUseKey, UnixMillis)> {
+    match proof {
+        ReleaseProof::CallHandle(h) => Some((
+            (
+                SingleUseKind::CallHandle,
+                h.tenant_id.clone(),
+                h.handle_id.clone(),
+            ),
+            h.expires_at,
+        )),
+        ReleaseProof::DelegationToken(t) if t.approval_digest.is_some() => Some((
+            (
+                SingleUseKind::DelegationToken,
+                t.tenant_id.clone(),
+                t.token_id.clone(),
+            ),
+            t.expires_at,
+        )),
+        ReleaseProof::DelegationToken(_) => None,
+    }
+}
+
 struct ModelLeaseEntry {
     issued_at: UnixMillis,
     credential: EgressCredential,
@@ -251,7 +304,8 @@ pub struct VaultBroker {
     strict_backend_binding: bool,
     approval_required_routes: BTreeSet<(BackendName, SecretBindingKey)>,
     route_approval_digests: BTreeMap<(BackendName, SecretBindingKey), Sha256Digest>,
-    consumed_call_handles: BTreeMap<(String, String), UnixMillis>,
+    consumed_single_use: BTreeMap<SingleUseKey, UnixMillis>,
+    approval_hasher: Option<ApprovalHasher>,
 }
 
 impl Default for VaultBroker {
@@ -272,8 +326,18 @@ impl VaultBroker {
             strict_backend_binding: false,
             approval_required_routes: BTreeSet::new(),
             route_approval_digests: BTreeMap::new(),
-            consumed_call_handles: BTreeMap::new(),
+            consumed_single_use: BTreeMap::new(),
+            approval_hasher: None,
         }
+    }
+
+    /// Installs the SHA-256 provider used to recompute the approval digest `H`
+    /// on every release over a route that requires approval. Without one such
+    /// routes deny every release (`CCA-005`, `NTG-SWARM-002`).
+    #[must_use]
+    pub const fn with_approval_hasher(mut self, hasher: ApprovalHasher) -> Self {
+        self.approval_hasher = Some(hasher);
+        self
     }
 
     /// Requires every released [`VaultSecretRef`] to have an explicit backend
@@ -298,8 +362,9 @@ impl VaultBroker {
     }
 
     /// Marks `(backend, secret_ref)` as requiring a verified human-approval
-    /// digest `H` on every release (`NTG-SWARM-002`), preventing a confused or
-    /// compromised caller from omitting `required_approval_digest`.
+    /// digest `H` on every release (`NTG-SWARM-002`). The broker recomputes `H`
+    /// from [`CredentialReleaseRequest::action_digest`] per call, so a caller
+    /// can neither omit nor echo the expected value (`CCA-005`).
     pub fn require_approval_for_route(
         &mut self,
         backend: BackendName,
@@ -309,8 +374,10 @@ impl VaultBroker {
             .insert((backend, SecretBindingKey::of(secret_ref)));
     }
 
-    /// Pins a server-derived expected approval digest `H` for `(backend, secret_ref)`
-    /// (`NTG-SWARM-002`).
+    /// Pins a server-derived approval digest `H` for `(backend, secret_ref)`
+    /// (`NTG-SWARM-002`). The pin restricts the route to the one action it was
+    /// derived from: every release must also recompute `H` from its own action
+    /// digest and match the pin (`CCA-005`).
     pub fn bind_route_approval_digest(
         &mut self,
         backend: BackendName,
@@ -407,8 +474,9 @@ impl VaultBroker {
                 detail: VaultDenyReason::ExpiredProof,
             };
         }
-        if let ReleaseProof::CallHandle(handle) = proof
-            && (handle.handle_id.is_empty() || handle.handle_id.len() > MAX_REF_LEN)
+        let single_use = single_use_entry(proof);
+        if let Some(((_, _, id), _)) = &single_use
+            && (id.is_empty() || id.len() > MAX_REF_LEN)
         {
             return ReleaseOutcome::Denied {
                 http_status: 403,
@@ -416,19 +484,27 @@ impl VaultBroker {
                 detail: VaultDenyReason::MalformedProof,
             };
         }
-        self.evict_expired_call_handles(now);
-        if let ReleaseProof::CallHandle(handle) = proof
-            && (handle.already_consumed
+        self.evict_expired_single_use(now);
+        if let Some((key, _)) = &single_use {
+            let handle_flagged = matches!(
+                proof,
+                ReleaseProof::CallHandle(handle) if handle.already_consumed
+            );
+            if handle_flagged
                 || self
-                    .consumed_call_handles
-                    .get(&(handle.tenant_id.clone(), handle.handle_id.clone()))
-                    .is_some_and(|exp| exp.0 > now.0))
-        {
-            return ReleaseOutcome::Denied {
-                http_status: 401,
-                reason: Reason::InvalidToken,
-                detail: VaultDenyReason::ConsumedCallHandle,
-            };
+                    .consumed_single_use
+                    .get(key)
+                    .is_some_and(|exp| exp.0 > now.0)
+            {
+                return ReleaseOutcome::Denied {
+                    http_status: 401,
+                    reason: Reason::InvalidToken,
+                    detail: match key.0 {
+                        SingleUseKind::CallHandle => VaultDenyReason::ConsumedCallHandle,
+                        SingleUseKind::DelegationToken => VaultDenyReason::ConsumedDelegationToken,
+                    },
+                };
+            }
         }
         if proof.target_backend() != request.target_backend {
             return ReleaseOutcome::Denied {
@@ -478,34 +554,48 @@ impl VaultBroker {
             };
         }
 
-        // 3c. Enforce server-side approval policy + CallHandle/DelegationToken parity (`NTG-SWARM-002`).
+        // 3c. Enforce server-side approval policy (`NTG-SWARM-002`, `CCA-005`).
+        //     On an approval-required route the broker recomputes `H` from this
+        //     call's own action digest: a caller echo is never the expected
+        //     value, and a pinned digest only admits the action it was derived from.
         let route_key = (request.target_backend.clone(), binding_key);
-        let effective_expected_digest =
-            if let Some(&pinned_digest) = self.route_approval_digests.get(&route_key) {
-                if let Some(caller_digest) = request.required_approval_digest
-                    && caller_digest != pinned_digest
-                {
-                    return ReleaseOutcome::Denied {
-                        http_status: 403,
-                        reason: Reason::PolicyDenied,
-                        detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-                    };
-                }
-                Some(pinned_digest)
-            } else if self.approval_required_routes.contains(&route_key) {
-                let Some(caller_digest) = request.required_approval_digest else {
-                    return ReleaseOutcome::Denied {
-                        http_status: 403,
-                        reason: Reason::PolicyDenied,
-                        detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-                    };
+        let pinned_digest = self.route_approval_digests.get(&route_key).copied();
+        let approval_required =
+            pinned_digest.is_some() || self.approval_required_routes.contains(&route_key);
+        let expected_digest = if approval_required {
+            let (Some(hasher), Some(action_digest)) =
+                (self.approval_hasher, request.action_digest.as_ref())
+            else {
+                return ReleaseOutcome::Denied {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
                 };
-                Some(caller_digest)
-            } else {
-                request.required_approval_digest
             };
+            let recomputed = compute_call_approval_digest(
+                secret_ref.tenant_id(),
+                request.target_backend,
+                secret_ref,
+                action_digest,
+                hasher,
+            );
+            if pinned_digest.is_some_and(|pinned| pinned != recomputed)
+                || request
+                    .required_approval_digest
+                    .is_some_and(|echo| echo != recomputed)
+            {
+                return ReleaseOutcome::Denied {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+                };
+            }
+            Some(recomputed)
+        } else {
+            request.required_approval_digest
+        };
 
-        if let Some(expected_digest) = effective_expected_digest
+        if let Some(expected_digest) = expected_digest
             && proof.approval_digest() != Some(expected_digest)
         {
             return ReleaseOutcome::Denied {
@@ -515,10 +605,10 @@ impl VaultBroker {
             };
         }
 
-        // 3d. A new call handle cannot be tracked once the tracker is full of live
-        //     entries: fail closed rather than forget a redeemed handle (`CCA-015`).
-        if let ReleaseProof::CallHandle(handle) = proof
-            && self.call_handle_tracker_is_full_for(handle)
+        // 3d. A new single-use proof cannot be tracked once the tracker is full of
+        //     live entries: fail closed rather than forget a redeemed proof (`CCA-015`).
+        if let Some((key, _)) = &single_use
+            && self.single_use_tracker_is_full_for(key)
         {
             return ReleaseOutcome::Outage(VaultOutage {
                 http_status: 503,
@@ -555,9 +645,7 @@ impl VaultBroker {
 
         match live_res {
             Ok(cred) => {
-                if let ReleaseProof::CallHandle(handle) = proof {
-                    self.record_consumed_call_handle(handle, now);
-                }
+                self.record_consumed_proof(single_use, now);
                 // Only model routes record a single 60-second outage lease (`DEP-122`).
                 if request.route_kind == RouteKind::ModelProvider {
                     let max_lease_end = now.plus(MODEL_ROUTE_OUTAGE_LEASE);
@@ -606,9 +694,7 @@ impl VaultBroker {
                         }
                     });
                     if let Some(cred) = lease_hit {
-                        if let ReleaseProof::CallHandle(handle) = proof {
-                            self.record_consumed_call_handle(handle, now);
-                        }
+                        self.record_consumed_proof(single_use, now);
                         return ReleaseOutcome::Released {
                             credential: cred,
                             served_from_model_lease: true,
@@ -628,32 +714,29 @@ impl VaultBroker {
         }
     }
 
-    fn evict_expired_call_handles(&mut self, now: UnixMillis) {
-        self.consumed_call_handles.retain(|_, exp| exp.0 > now.0);
+    fn evict_expired_single_use(&mut self, now: UnixMillis) {
+        self.consumed_single_use.retain(|_, exp| exp.0 > now.0);
     }
 
-    /// Whether recording `handle` would exceed [`MAX_TRACKED_CALL_HANDLES`].
-    /// Callers must have run [`Self::evict_expired_call_handles`] first.
-    fn call_handle_tracker_is_full_for(&self, handle: &crate::auth::CallHandleProof) -> bool {
-        self.consumed_call_handles.len() >= MAX_TRACKED_CALL_HANDLES
-            && !self
-                .consumed_call_handles
-                .contains_key(&(handle.tenant_id.clone(), handle.handle_id.clone()))
+    /// Whether recording `key` would exceed [`MAX_TRACKED_CALL_HANDLES`].
+    /// Callers must have run [`Self::evict_expired_single_use`] first.
+    fn single_use_tracker_is_full_for(&self, key: &SingleUseKey) -> bool {
+        self.consumed_single_use.len() >= MAX_TRACKED_CALL_HANDLES
+            && !self.consumed_single_use.contains_key(key)
     }
 
-    /// Records a redeemed handle. Never evicts a live entry: capacity is
-    /// guaranteed by [`Self::call_handle_tracker_is_full_for`], checked before
-    /// the credential was released (`CCA-015`).
-    fn record_consumed_call_handle(
+    /// Records a redeemed single-use proof. Never evicts a live entry: capacity
+    /// is guaranteed by [`Self::single_use_tracker_is_full_for`], checked before
+    /// the credential was released (`CCA-005`, `CCA-015`).
+    fn record_consumed_proof(
         &mut self,
-        handle: &crate::auth::CallHandleProof,
+        single_use: Option<(SingleUseKey, UnixMillis)>,
         now: UnixMillis,
     ) {
-        self.evict_expired_call_handles(now);
-        self.consumed_call_handles.insert(
-            (handle.tenant_id.clone(), handle.handle_id.clone()),
-            handle.expires_at,
-        );
+        if let Some((key, expires_at)) = single_use {
+            self.evict_expired_single_use(now);
+            self.consumed_single_use.insert(key, expires_at);
+        }
     }
 
     fn store_model_lease(&mut self, key: VaultSecretRef, entry: ModelLeaseEntry) {

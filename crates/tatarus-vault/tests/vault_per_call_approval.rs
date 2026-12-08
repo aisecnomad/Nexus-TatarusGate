@@ -1,0 +1,351 @@
+//! Regression tests for per-call approval binding and single-use approval-bound
+//! delegation tokens (`CCA-005`, `NTG-SWARM-002`, `TG-AUD-019`): the broker
+//! recomputes the approval digest `H` from each call's own action digest, never
+//! accepts a caller echo as the expected value, and redeems an approval-bound
+//! delegation token at most once.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::Duration;
+
+use tatarus_core::{BackendName, Reason, Sha256Digest, Subject, UnixMillis};
+use tatarus_vault::{
+    CallHandleProof, CallerRole, CredentialKind, CredentialReleaseRequest, DelegationTokenProof,
+    ExternalVaultKind, InMemoryExternalVault, MAX_REF_LEN, MAX_TRACKED_CALL_HANDLES,
+    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason,
+    VaultError, VaultSecretRef, compute_call_approval_digest,
+};
+
+const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+/// Test-only transcript commitment (distinct inputs map to distinct 32-byte digests).
+fn deterministic_digest(transcript: &[u8]) -> Sha256Digest {
+    let mut acc = [0_u8; 32];
+    for chunk in transcript.chunks(32) {
+        for (slot, &b) in acc.iter_mut().zip(chunk) {
+            *slot = slot.wrapping_mul(31).wrapping_add(b);
+        }
+    }
+    Sha256Digest::from_bytes(acc)
+}
+
+fn backend() -> BackendName {
+    BackendName::parse("stripe-api").unwrap()
+}
+
+fn secret_ref() -> VaultSecretRef {
+    VaultSecretRef::new(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "prod/stripe/api-key",
+    )
+    .expect("valid secret ref")
+}
+
+fn vault_with_secret(sref: &VaultSecretRef) -> InMemoryExternalVault {
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        sref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "ephemeral".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(300)),
+        },
+    );
+    vault
+}
+
+fn action(byte: u8) -> Sha256Digest {
+    Sha256Digest::from_bytes([byte; 32])
+}
+
+/// The digest `H` an approver would sign for `action_digest` on this route.
+fn approval_for(sref: &VaultSecretRef, action_digest: &Sha256Digest) -> Sha256Digest {
+    compute_call_approval_digest(
+        sref.tenant_id(),
+        &backend(),
+        sref,
+        action_digest,
+        deterministic_digest,
+    )
+}
+
+fn token(id: &str, expires_at: UnixMillis, approval_digest: Option<Sha256Digest>) -> ReleaseProof {
+    ReleaseProof::DelegationToken(DelegationTokenProof {
+        token_id: id.to_owned(),
+        subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
+        tenant_id: "tenant-a".to_owned(),
+        audience: backend(),
+        expires_at,
+        revoked: false,
+        approval_digest,
+    })
+}
+
+fn handle(id: &str, expires_at: UnixMillis, approval_digest: Option<Sha256Digest>) -> ReleaseProof {
+    ReleaseProof::CallHandle(CallHandleProof {
+        handle_id: id.to_owned(),
+        subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
+        tenant_id: "tenant-a".to_owned(),
+        target_backend: backend(),
+        expires_at,
+        revoked: false,
+        already_consumed: false,
+        approval_digest,
+    })
+}
+
+fn release(
+    broker: &mut VaultBroker,
+    vault: &mut InMemoryExternalVault,
+    sref: &VaultSecretRef,
+    proof: &ReleaseProof,
+    echo: Option<Sha256Digest>,
+    action_digest: Option<Sha256Digest>,
+) -> ReleaseOutcome {
+    let target = backend();
+    broker.release_for_egress(
+        &CredentialReleaseRequest {
+            caller_role: CallerRole::EgressGateway,
+            route_kind: RouteKind::ToolBackend,
+            target_backend: &target,
+            requires_brokered_credential: true,
+            secret_ref: Some(sref),
+            proof: Some(proof),
+            required_approval_digest: echo,
+            action_digest,
+        },
+        vault,
+        T0,
+    )
+}
+
+fn assert_digest_denied(outcome: &ReleaseOutcome) {
+    assert!(
+        matches!(
+            outcome,
+            ReleaseOutcome::Denied {
+                http_status: 403,
+                detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+                ..
+            }
+        ),
+        "expected 403 MissingOrMismatchedApprovalDigest, got {outcome:?}"
+    );
+}
+
+/// A broker whose route needs approval but pins no digest (require-only mode).
+fn require_only_broker(sref: &VaultSecretRef) -> VaultBroker {
+    let mut broker = VaultBroker::default().with_approval_hasher(deterministic_digest);
+    broker.require_approval_for_route(backend(), sref);
+    broker
+}
+
+#[test]
+fn a_proof_for_action_a_releases_for_a_is_refused_for_b_and_is_single_use() {
+    let sref = secret_ref();
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = require_only_broker(&sref);
+    let (a, b) = (action(0xA1), action(0xB2));
+    let proof = token(
+        "jti_approved",
+        T0.plus(Duration::from_secs(60)),
+        Some(approval_for(&sref, &a)),
+    );
+
+    // Action B: the recomputed H differs from the one the approver signed.
+    for echo in [None, Some(approval_for(&sref, &a))] {
+        let out = release(&mut broker, &mut vault, &sref, &proof, echo, Some(b));
+        assert_digest_denied(&out);
+    }
+    assert_eq!(vault.fetch_count, 0, "refusals must not reach the vault");
+
+    // Action A releases once.
+    let out = release(&mut broker, &mut vault, &sref, &proof, None, Some(a));
+    assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
+
+    // The same token_id is refused on a second release, even for action A.
+    let fetches = vault.fetch_count;
+    let out = release(&mut broker, &mut vault, &sref, &proof, None, Some(a));
+    assert!(
+        matches!(
+            out,
+            ReleaseOutcome::Denied {
+                http_status: 401,
+                detail: VaultDenyReason::ConsumedDelegationToken,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(vault.fetch_count, fetches);
+}
+
+#[test]
+fn a_require_only_route_without_a_recomputable_digest_denies_even_when_the_echo_matches() {
+    let sref = secret_ref();
+    let a = action(0xA1);
+    let h_a = approval_for(&sref, &a);
+    let proof = token("jti_echo", T0.plus(Duration::from_secs(60)), Some(h_a));
+
+    // 1. Hasher configured but the request carries no action data.
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = require_only_broker(&sref);
+    assert_digest_denied(&release(
+        &mut broker,
+        &mut vault,
+        &sref,
+        &proof,
+        Some(h_a),
+        None,
+    ));
+
+    // 2. Action data present but no hasher configured on the broker.
+    let mut unhashed = VaultBroker::default();
+    unhashed.require_approval_for_route(backend(), &sref);
+    assert_digest_denied(&release(
+        &mut unhashed,
+        &mut vault,
+        &sref,
+        &proof,
+        Some(h_a),
+        Some(a),
+    ));
+
+    // 3. A caller echo that equals the proof digest but not the recomputed H.
+    let forged = Sha256Digest::from_bytes([0xEE; 32]);
+    let forged_proof = token("jti_forged", T0.plus(Duration::from_secs(60)), Some(forged));
+    assert_digest_denied(&release(
+        &mut broker,
+        &mut vault,
+        &sref,
+        &forged_proof,
+        Some(forged),
+        Some(a),
+    ));
+
+    // 4. A matching echo cannot override a missing proof digest.
+    let bare = token("jti_bare", T0.plus(Duration::from_secs(60)), None);
+    assert_digest_denied(&release(
+        &mut broker,
+        &mut vault,
+        &sref,
+        &bare,
+        Some(h_a),
+        Some(a),
+    ));
+
+    assert_eq!(vault.fetch_count, 0, "refusals must not reach the vault");
+}
+
+#[test]
+fn a_pinned_digest_also_requires_the_recomputed_digest_to_match_the_pin() {
+    let sref = secret_ref();
+    let (a, b) = (action(0xA1), action(0xB2));
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = VaultBroker::default().with_approval_hasher(deterministic_digest);
+    let pinned = broker.bind_route_approval_action_with(backend(), &sref, &a, deterministic_digest);
+    // Even a proof carrying the pinned digest is refused for another action,
+    // or with no action data at all: the pin is not a static pass.
+    let proof = token("jti_pin", T0.plus(Duration::from_secs(60)), Some(pinned));
+    for presented in [None, Some(b)] {
+        let out = release(&mut broker, &mut vault, &sref, &proof, None, presented);
+        assert_digest_denied(&out);
+    }
+    assert_eq!(vault.fetch_count, 0);
+    let out = release(&mut broker, &mut vault, &sref, &proof, None, Some(a));
+    assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
+}
+
+#[test]
+fn a_token_without_an_approval_digest_stays_reusable_on_a_route_without_approval() {
+    let sref = secret_ref();
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = VaultBroker::default();
+    let proof = token("jti_plain", T0.plus(Duration::from_secs(60)), None);
+    for _ in 0..3 {
+        let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
+        assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
+    }
+}
+
+#[test]
+fn a_consumed_call_handle_never_shadows_a_token_with_the_same_identifier() {
+    let sref = secret_ref();
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = VaultBroker::default();
+    let expires_at = T0.plus(Duration::from_secs(60));
+    let h = approval_for(&sref, &action(1));
+    let first = handle("shared-id", expires_at, None);
+    let out = release(&mut broker, &mut vault, &sref, &first, None, None);
+    assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
+    let second = token("shared-id", expires_at, Some(h));
+    let out = release(&mut broker, &mut vault, &sref, &second, Some(h), None);
+    assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
+}
+
+#[test]
+fn malformed_token_identifiers_are_denied_before_the_vault_is_contacted() {
+    let sref = secret_ref();
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = VaultBroker::default();
+    let h = approval_for(&sref, &action(1));
+    for id in [String::new(), "x".repeat(MAX_REF_LEN + 1)] {
+        let proof = token(&id, T0.plus(Duration::from_secs(60)), Some(h));
+        let out = release(&mut broker, &mut vault, &sref, &proof, Some(h), None);
+        assert!(
+            matches!(
+                out,
+                ReleaseOutcome::Denied {
+                    http_status: 403,
+                    reason: Reason::PolicyError,
+                    detail: VaultDenyReason::MalformedProof,
+                }
+            ),
+            "{out:?}"
+        );
+    }
+    assert_eq!(vault.fetch_count, 0);
+}
+
+#[test]
+fn a_full_tracker_fails_closed_for_tokens_and_never_evicts_a_consumed_token() {
+    let sref = secret_ref();
+    let mut vault = vault_with_secret(&sref);
+    let mut broker = VaultBroker::default();
+    let expires_at = T0.plus(Duration::from_secs(60));
+    let h = approval_for(&sref, &action(1));
+
+    let t1 = token("t1", expires_at, Some(h));
+    let out = release(&mut broker, &mut vault, &sref, &t1, Some(h), None);
+    assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
+    for i in 1..MAX_TRACKED_CALL_HANDLES {
+        let filler = token(&format!("filler-{i}"), expires_at, Some(h));
+        let out = release(&mut broker, &mut vault, &sref, &filler, Some(h), None);
+        assert!(matches!(out, ReleaseOutcome::Released { .. }), "filler {i}");
+    }
+
+    let fetches = vault.fetch_count;
+    let fresh = token("fresh", expires_at, Some(h));
+    let out = release(&mut broker, &mut vault, &sref, &fresh, Some(h), None);
+    let ReleaseOutcome::Outage(o) = out else {
+        panic!("expected fail-closed 503 for a full tracker, got {out:?}");
+    };
+    assert_eq!(o.http_status, 503);
+    assert_eq!(o.detail, VaultError::CallHandleTrackerFull);
+    assert_eq!(vault.fetch_count, fetches);
+
+    let out = release(&mut broker, &mut vault, &sref, &t1, Some(h), None);
+    assert!(
+        matches!(
+            out,
+            ReleaseOutcome::Denied {
+                detail: VaultDenyReason::ConsumedDelegationToken,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+}

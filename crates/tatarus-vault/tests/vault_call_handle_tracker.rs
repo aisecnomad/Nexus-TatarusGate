@@ -74,6 +74,7 @@ fn release(
             secret_ref: Some(sref),
             proof: Some(proof),
             required_approval_digest: None,
+            action_digest: None,
         },
         vault,
         now,
