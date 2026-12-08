@@ -559,3 +559,157 @@ test("verifyChain rejects empty chains, bad seq, backwards time, and unhashed ex
   const withExtra = { ...first, extraEvil: true } as unknown as typeof first;
   assert.deepEqual(verifyChain([withExtra]), { ok: false, brokenAt: 0 });
 });
+
+test("decide refuses top-level and deep lone surrogates without crashing receipt sealing, and enforces full Gate 7 call-to-exchange binding", () => {
+  const lone = String.fromCharCode(0xd800);
+
+  // 1. Lone surrogate in top-level traceId / sub / tool on an unauthenticated call (Gate 1)
+  //    or authenticated call (Gate 4) seals a deterministic receipt without throwing CanonicalError.
+  const gate1 = decide(base({ authenticated: false, traceId: `trace-${lone}` }));
+  assert.equal(gate1.decision, "deny");
+  assert.equal(gate1.reason, "unauthenticated");
+
+  const gate4Top = decide(base({ sub: `usr_${lone}` }));
+  assert.equal(gate4Top.decision, "deny");
+  assert.equal(gate4Top.reason, "malformed");
+  assert.equal(gate4Top.http, 400);
+
+  // Deep (>16) actorChain lone surrogate is still caught at Gate 4.
+  let deepChain: { sub: string; act?: { sub: string; act?: unknown } } = { sub: `spiffe://${lone}` };
+  for (let i = 0; i < 20; i++) {
+    deepChain = { sub: FINOPS, act: deepChain };
+  }
+  const gate4Deep = decide(
+    base({
+      approval: {
+        toolPin: "pin-1",
+        target: TOOL,
+        policyVersion: "v1",
+        nonce: "n1",
+        expiry: NOW + 60,
+        used: false,
+        challengeAgeSeconds: 5,
+        actorChain: deepChain as never,
+      },
+    }),
+  );
+  assert.equal(gate4Deep.decision, "deny");
+  assert.equal(gate4Deep.reason, "malformed");
+
+  // 2. Unheld call cannot smuggle an unverified approvalDigest into exchange minting.
+  const unheldForgedApproval = decide(
+    base({
+      newDelegation: true,
+      exchange: exchangeInput({ approvalDigest: "a".repeat(64) }),
+    }),
+  );
+  assert.equal(unheldForgedApproval.decision, "deny");
+  assert.equal(unheldForgedApproval.reason, "approval_mismatch");
+
+  // 3. Exchange context must match call.sub, call.txn, call.now, and call.actor.
+  for (const badExchange of [
+    exchangeInput({ parent: parentToken({ sub: "usr_1111111111111111" }), tree: tree({ sub: "usr_1111111111111111" }) }),
+    exchangeInput({ parent: parentToken({ txn: "del-00000000-0000-4000-8000-000000000000" }), tree: tree({ txn: "del-00000000-0000-4000-8000-000000000000" }) }),
+    exchangeInput({ now: NOW - 1 }),
+    exchangeInput({ exchangerSpiffeId: SIBLING, audienceIdentity: SIBLING }),
+  ]) {
+    const res = decide(base({ newDelegation: true, exchange: badExchange }));
+    assert.equal(res.decision, "deny");
+    assert.equal(res.reason, "actor_mismatch");
+  }
+
+  // 4. Held call with exchange must match full approval.actorChain.act == exchange.parent.act.
+  const paidCall = structuredClone(scenarios.find((s) => s.id === "refund-paid")!.call);
+  const mismatchedParent = parentToken({ act: { sub: SIBLING } });
+  const badAncestorRes = decide({
+    ...paidCall,
+    newDelegation: true,
+    exchange: exchangeInput({
+      parent: mismatchedParent,
+      presenterSpiffeId: SIBLING,
+      approvalDigest: paidCall.approval!.presentedDigest,
+    }),
+  });
+  assert.equal(badAncestorRes.decision, "deny");
+  assert.equal(badAncestorRes.reason, "approval_mismatch");
+
+  // 5. Runtime JSON-null `act` does not crash actorChainsEqual and deeply nested (>64) objects fail closed.
+  const nullActRes = decide({
+    ...paidCall,
+    newDelegation: true,
+    exchange: exchangeInput({
+      parent: parentToken({ act: null as never }),
+      presenterSpiffeId: SIBLING,
+      approvalDigest: paidCall.approval!.presentedDigest,
+    }),
+  });
+  assert.equal(nullActRes.decision, "deny");
+  assert.equal(nullActRes.reason, "approval_mismatch");
+
+  let deeplyNested: Record<string, unknown> = { ok: 1 };
+  for (let i = 0; i < 70; i++) {
+    deeplyNested = { nested: deeplyNested };
+  }
+  const depthRes = decide(base({ arguments: { deep: deeplyNested } }));
+  assert.equal(depthRes.decision, "deny");
+  assert.equal(depthRes.reason, "malformed");
+  assert.equal(depthRes.http, 400);
+
+  // 6. Distinct ill-formed surrogates (\uD800, \uDC00) and U+FFFD must seal distinct receipt hashes,
+  //    and non-string receipt fields must not throw TypeError at Gate 1 or Gate 4.
+  const low = String.fromCharCode(0xdc00);
+  const rHigh = decide(base({ authenticated: false, sub: `usr_${lone}` }));
+  const rLow = decide(base({ authenticated: false, sub: `usr_${low}` }));
+  const rRepl = decide(base({ authenticated: false, sub: "usr_\uFFFD" }));
+  assert.notEqual(rHigh.receipt.hash, rLow.receipt.hash);
+  assert.notEqual(rHigh.receipt.hash, rRepl.receipt.hash);
+  assert.notEqual(rLow.receipt.hash, rRepl.receipt.hash);
+
+  const nonStringGate1 = decide(base({ authenticated: false, sub: 123 as never }));
+  assert.equal(nonStringGate1.decision, "deny");
+  assert.equal(nonStringGate1.reason, "unauthenticated");
+  assert.equal(nonStringGate1.http, 401);
+
+  const nonStringGate4 = decide(base({ sub: 123 as never }));
+  assert.equal(nonStringGate4.decision, "deny");
+  assert.equal(nonStringGate4.reason, "malformed");
+  assert.equal(nonStringGate4.http, 400);
+
+  // 7. safeReceiptString is injective: literal sentinel strings must not collide with
+  //    ill-formed UTF-16 surrogates, non-strings, or escaped prefixes.
+  const literalIllFormed = decide(base({ authenticated: false, sub: "[ill-formed-utf16:007500730072005fd800]" }));
+  assert.notEqual(literalIllFormed.receipt.hash, rHigh.receipt.hash);
+  const literalNonString = decide(base({ authenticated: false, sub: "[non-string]" }));
+  assert.notEqual(literalNonString.receipt.hash, nonStringGate1.receipt.hash);
+  const literalEscaped = decide(base({ authenticated: false, sub: "[escaped:[non-string]]" }));
+  assert.notEqual(literalEscaped.receipt.hash, literalNonString.receipt.hash);
+
+  // 8. Multi-hop held exchange binds approval.target to exchange.newAudience even when
+  //    call.presented.expectedAud names the calling hop (RECON != TOOL).
+  const multiHopCallBase = {
+    ...paidCall,
+    presented: {
+      header: { typ: "at+jwt" as const, alg: "ES256" as const },
+      exp: NOW + 60,
+      aud: RECON,
+      expectedAud: RECON,
+      cnfProof: true,
+    },
+    newDelegation: true,
+    exchange: exchangeInput({
+      approvalDigest: paidCall.approval!.presentedDigest,
+    }),
+  };
+  const multiHopAllow = decide(multiHopCallBase);
+  assert.equal(multiHopAllow.decision, "allow");
+
+  const wrongTargetCall = structuredClone(multiHopCallBase);
+  wrongTargetCall.approval!.target = RECON;
+  const wrongSubject = approvalSubjectFor(wrongTargetCall, ["refunds-over-500-need-approval"])!;
+  const wrongDigest = approvalDigest(wrongSubject);
+  wrongTargetCall.approval!.presentedDigest = wrongDigest;
+  wrongTargetCall.exchange = exchangeInput({ approvalDigest: wrongDigest });
+  const multiHopWrongTarget = decide(wrongTargetCall);
+  assert.equal(multiHopWrongTarget.decision, "deny");
+  assert.equal(multiHopWrongTarget.reason, "approval_mismatch");
+});
