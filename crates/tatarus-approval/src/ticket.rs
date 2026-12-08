@@ -116,6 +116,18 @@ pub struct ExclusionContext {
     pub live_group_members: Option<BTreeMap<GroupName, BTreeSet<PersonId>>>,
 }
 
+fn canonical_person_id(person: &PersonId) -> String {
+    person.as_str().to_ascii_lowercase()
+}
+
+fn set_contains_person_folded<'a>(
+    items: impl IntoIterator<Item = &'a PersonId>,
+    person: &PersonId,
+) -> bool {
+    let target = canonical_person_id(person);
+    items.into_iter().any(|p| canonical_person_id(p) == target)
+}
+
 impl ExclusionContext {
     fn chain_owners(
         &self,
@@ -145,15 +157,15 @@ impl ExclusionContext {
         if let Some(overrides) = &self.live_group_members {
             return overrides
                 .get(group)
-                .is_some_and(|members| members.contains(person));
+                .is_some_and(|members| set_contains_person_folded(members, person));
         }
         registry
             .group_members(group)
-            .is_some_and(|members| members.contains(person))
+            .is_some_and(|members| set_contains_person_folded(members, person))
     }
 
     fn is_person_revoked(&self, person: &PersonId, registry: &Registry) -> bool {
-        if self.live_revoked_people.contains(person) {
+        if set_contains_person_folded(&self.live_revoked_people, person) {
             return true;
         }
         registry
@@ -172,7 +184,7 @@ impl ExclusionContext {
         let Some(entry) = registry.approver_by_person(person) else {
             return Err("approver is not registered");
         };
-        if entry.revoked || self.live_revoked_people.contains(person) {
+        if entry.revoked || set_contains_person_folded(&self.live_revoked_people, person) {
             return Err("approver has been revoked or deactivated");
         }
         match &rule.approvers {
@@ -186,17 +198,27 @@ impl ExclusionContext {
                 Ok(())
             }
             Approvers::Group { group, .. } => {
-                if let Subject::User(sub_user) = sub
-                    && entry.user.as_ref() == Some(sub_user)
-                {
-                    return Err("requesting user in sub cannot approve a group hold");
+                if let Subject::User(sub_user) = sub {
+                    let Some(user) = &entry.user else {
+                        return Err(
+                            "group-hold approver for a user-subject call must have an enrolled user handle",
+                        );
+                    };
+                    if user == sub_user {
+                        return Err("requesting user in sub cannot approve a group hold");
+                    }
                 }
-                if let Some(user) = &entry.user
-                    && self.linked_subjects.contains(user)
-                {
-                    return Err("user of a linked delegation tree cannot approve a group hold");
+                if !self.linked_subjects.is_empty() {
+                    let Some(user) = &entry.user else {
+                        return Err(
+                            "group-hold approver under linked delegation must have an enrolled user handle",
+                        );
+                    };
+                    if self.linked_subjects.contains(user) {
+                        return Err("user of a linked delegation tree cannot approve a group hold");
+                    }
                 }
-                if chain_owners.contains(person) {
+                if set_contains_person_folded(chain_owners, person) {
                     return Err(
                         "owner of an agent in the actor chain or linked tree cannot approve",
                     );
@@ -390,7 +412,7 @@ struct IssuedChallenge {
 }
 
 /// Single-use, tamper-evident human approval ticket (`ADR 0012`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Ticket {
     ticket_id: TicketId,
     tenant: Namespace,
@@ -789,11 +811,11 @@ impl Ticket {
             )
             .map_err(ApprovalError::NotEligible)?;
 
-        if self
-            .approvals_by_rule
-            .get(&hold.rule)
-            .is_some_and(|m| m.contains_key(verified.person()))
-        {
+        let verified_person_folded = canonical_person_id(verified.person());
+        if self.approvals_by_rule.get(&hold.rule).is_some_and(|m| {
+            m.keys()
+                .any(|existing| canonical_person_id(existing) == verified_person_folded)
+        }) {
             return Err(ApprovalError::DuplicateApproverForRule);
         }
 
@@ -930,11 +952,42 @@ impl Ticket {
             self.state = TicketState::Void(VoidReason::ApproverDeactivated);
             return;
         }
+        let target_folded = canonical_person_id(person);
         for rule_map in self.approvals_by_rule.values_mut() {
-            let _ = rule_map.remove(person);
+            rule_map.retain(|existing, _| canonical_person_id(existing) != target_folded);
         }
         if matches!(self.state, TicketState::Approved) && self.unsatisfied_rule_count() > 0 {
             self.state = TicketState::Pending;
+        }
+    }
+
+    /// Explicitly voids an unredeemed (`Pending` or `Approved`) ticket due to
+    /// operator action, tree revocation, or queue shedding (`#92-M2`).
+    ///
+    /// Terminal states (`Expired`, `Denied`, `Redeemed`, `Void`) are strictly
+    /// absorbing and return their corresponding [`ApprovalError`].
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError`] if the ticket is already in a terminal state.
+    pub fn void(&mut self) -> Result<(), ApprovalError> {
+        self.void_with_reason(VoidReason::ExplicitlyVoided)
+    }
+
+    /// Transitions an unredeemed (`Pending` or `Approved`) ticket to
+    /// [`TicketState::Void`] with `reason`, preserving absorbing terminal states.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError`] if the ticket is already in a terminal state.
+    pub fn void_with_reason(&mut self, reason: VoidReason) -> Result<(), ApprovalError> {
+        match &self.state {
+            TicketState::Pending | TicketState::Approved => {
+                self.state = TicketState::Void(reason);
+                Ok(())
+            }
+            TicketState::Expired => Err(ApprovalError::Expired),
+            TicketState::Denied { .. } => Err(ApprovalError::Denied),
+            TicketState::Redeemed { .. } => Err(ApprovalError::AlreadyRedeemed),
+            TicketState::Void(existing) => Err(ApprovalError::Void(*existing)),
         }
     }
 
@@ -989,17 +1042,18 @@ impl Ticket {
         self.refresh_expiry(now)?;
         self.verify_recomputed_and_standing(recomputed_subject, registry, exclusions)?;
 
-        // Collect unique (PersonId, KeyId) across all satisfied rules for the WAL record.
-        let mut by_person: BTreeMap<PersonId, KeyId> = BTreeMap::new();
+        // Collect unique (PersonId, KeyId) across all satisfied rules for the WAL record,
+        // folding ASCII case so case-variant spellings never emit duplicate WAL approvers.
+        let mut by_person_folded: BTreeMap<String, (PersonId, KeyId)> = BTreeMap::new();
         for rule_map in self.approvals_by_rule.values() {
             for rec in rule_map.values() {
-                by_person
-                    .entry(rec.person.clone())
-                    .or_insert_with(|| rec.key_id.clone());
+                by_person_folded
+                    .entry(canonical_person_id(&rec.person))
+                    .or_insert_with(|| (rec.person.clone(), rec.key_id.clone()));
             }
         }
-        let wal_vec: Vec<WalApprover> = by_person
-            .into_iter()
+        let wal_vec: Vec<WalApprover> = by_person_folded
+            .into_values()
             .map(|(person, key_id)| WalApprover { person, key_id })
             .collect();
         let wal_approvers = WalApprovers::new(wal_vec)

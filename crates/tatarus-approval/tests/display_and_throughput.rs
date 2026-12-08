@@ -658,3 +658,81 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
     assert_eq!(swept.user_arrivals, 1);
     assert_eq!(swept.team_arrivals, 1);
 }
+
+#[test]
+fn explicit_void_and_visible_truncation_indicators_work_end_to_end() {
+    use common::group_hold;
+    use tatarus_approval::{
+        ApprovalError, ApproverCount, MAX_DISPLAY_FIELD_CHARS, TicketState, VoidReason,
+    };
+
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let mut spec = world.default_spec(vec![self_hold("personal::confirm", CodeMode::Compare)]);
+    spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+    spec.effect = Effect::Additive;
+    let oversized_memo = "A".repeat(MAX_DISPLAY_FIELD_CHARS + 40);
+    spec.subject.arguments = parse(
+        format!(r#"{{"memo":"{oversized_memo}"}}"#).as_bytes(),
+        &Limits::DEFAULT,
+    )
+    .unwrap();
+    spec.subject.preview = PreviewBinding::NotRequired;
+
+    let mut ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    let (page, notice) = render_views(
+        &ticket,
+        &DisplayInput {
+            argument_metadata: Vec::new(),
+            tree_taint: TaintFlags::default(),
+            cumulative_spend: None,
+            preview_summary: None,
+            auditor_verdict: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(page.total_truncated_fields, 1);
+    assert_eq!(notice.total_truncated_fields, 1);
+    assert!(page.arguments[0].canonical_value.truncated());
+    assert!(page.arguments[0].canonical_value.as_str().ends_with('…'));
+    assert_eq!(
+        page.arguments[0].canonical_value.as_str().chars().count(),
+        MAX_DISPLAY_FIELD_CHARS
+    );
+    assert!(notice.key_arguments[0].truncated());
+    assert!(notice.key_arguments[0].as_str().ends_with('…'));
+
+    // Explicit void transitions Pending -> Void(ExplicitlyVoided) and is strictly absorbing.
+    ticket.void().unwrap();
+    assert_eq!(
+        ticket.state(),
+        &TicketState::Void(VoidReason::ExplicitlyVoided)
+    );
+    assert_eq!(
+        ticket.void(),
+        Err(ApprovalError::Void(VoidReason::ExplicitlyVoided))
+    );
+
+    // `CC-SWARM-026`: A group approver enrolled without a `user` handle fails closed on a
+    // `Subject::User` call (separation of duties cannot be decided without `entry.user`),
+    // while remaining eligible for a pure `Subject::Service` call with no linked users.
+    let headless_hold = group_hold(
+        "headless::rule",
+        "headless-only",
+        "headless-oncall",
+        ApproverCount::One,
+    );
+    let user_spec = world.default_spec(vec![headless_hold.clone()]);
+    assert_eq!(
+        Ticket::register(user_spec, &world.registry, &exclusions),
+        Err(ApprovalError::ApproverUnavailable)
+    );
+
+    let mut svc_spec = world.default_spec(vec![headless_hold]);
+    svc_spec.subject.sub = Subject::Service(
+        SpiffeId::parse("spiffe://eval.example/ns/finance/sa/batch-cron").unwrap(),
+    );
+    assert!(Ticket::register(svc_spec, &world.registry, &exclusions).is_ok());
+}

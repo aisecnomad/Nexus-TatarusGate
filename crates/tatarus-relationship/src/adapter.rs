@@ -4,7 +4,7 @@
 //! record-present gating (`ARCH-183`, `LIFE-051`), and the conjunction of user
 //! relationship AND task-scope membership (`POL-010`, `POL-129`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -163,14 +163,7 @@ impl RelationshipOutcome {
                 record_in_task_scope,
                 ..
             } => *record_in_task_scope,
-            Self::Skipped {
-                record_in_task_scope,
-            }
-            | Self::Denied {
-                record_in_task_scope,
-                ..
-            } => *record_in_task_scope,
-            Self::Outage(_) => false,
+            Self::Skipped { .. } | Self::Denied { .. } | Self::Outage(_) => false,
         }
     }
 }
@@ -192,9 +185,10 @@ struct CacheEntry {
     user_has_relationship: bool,
     record_in_task_scope: bool,
     recorded_at: UnixMillis,
+    fifo_seq: u64,
 }
 
-/// Fail-closed OpenFGA relationship adapter with O(1) bounded 5-second read-only
+/// Fail-closed OpenFGA relationship adapter with bounded 5-second read-only
 /// outage cache (`DEP-126..129`, `POL-010`, `POL-129`, `LIFE-051`).
 #[derive(Debug, Clone)]
 pub struct RelationshipAdapter {
@@ -202,7 +196,8 @@ pub struct RelationshipAdapter {
     max_entries: usize,
     bound_scope: Option<(Namespace, StoreId)>,
     cache: HashMap<Arc<CacheKey>, CacheEntry>,
-    fifo_order: VecDeque<Arc<CacheKey>>,
+    fifo_order: std::collections::BTreeMap<u64, Arc<CacheKey>>,
+    next_fifo_seq: u64,
 }
 
 impl Default for RelationshipAdapter {
@@ -221,7 +216,8 @@ impl RelationshipAdapter {
             max_entries: max_entries.min(MAX_CACHE_ENTRIES),
             bound_scope: None,
             cache: HashMap::new(),
-            fifo_order: VecDeque::new(),
+            fifo_order: std::collections::BTreeMap::new(),
+            next_fifo_seq: 0,
         }
     }
 
@@ -324,7 +320,25 @@ impl RelationshipAdapter {
         let wall_elapsed = started.elapsed();
         let live_result = match store_reply {
             Ok(reply) if reply.elapsed.max(wall_elapsed) <= RELATIONSHIP_DEADLINE => Ok(reply),
-            Ok(_) => Err(StoreError::Timeout),
+            Ok(late_reply) => {
+                // `CC-SWARM-021`: Even when a store answer arrives past the 50 ms
+                // deadline, an authoritative NEGATIVE answer (revoked relationship
+                // or record removed from task scope) MUST evict any stale cached
+                // allow and fail closed immediately rather than serving the cache.
+                let in_scope = effective_task_scope(
+                    late_reply.record_in_task_scope,
+                    query.task_id,
+                    query.token_task_scope,
+                    record,
+                );
+                if !late_reply.user_has_relationship || !in_scope {
+                    if let Some((_, prev)) = self.cache.remove_entry(&key) {
+                        self.fifo_order.remove(&prev.fifo_seq);
+                    }
+                    return decide_conjunction(late_reply.user_has_relationship, in_scope, false);
+                }
+                Err(StoreError::Timeout)
+            }
             Err(err) => Err(err),
         };
 
@@ -332,11 +346,9 @@ impl RelationshipAdapter {
             Ok(reply) => {
                 self.insert_cache(
                     key,
-                    CacheEntry {
-                        user_has_relationship: reply.user_has_relationship,
-                        record_in_task_scope: reply.record_in_task_scope,
-                        recorded_at: now,
-                    },
+                    reply.user_has_relationship,
+                    reply.record_in_task_scope,
+                    now,
                 );
                 decide_conjunction(
                     reply.user_has_relationship,
@@ -383,22 +395,40 @@ impl RelationshipAdapter {
         }
     }
 
-    fn insert_cache(&mut self, key: CacheKey, entry: CacheEntry) {
+    fn insert_cache(
+        &mut self,
+        key: CacheKey,
+        user_has_relationship: bool,
+        record_in_task_scope: bool,
+        recorded_at: UnixMillis,
+    ) {
         if self.max_entries == 0 {
             return;
         }
         if let Some(existing) = self.cache.get_mut(&key) {
-            *existing = entry;
+            existing.user_has_relationship = user_has_relationship;
+            existing.record_in_task_scope = record_in_task_scope;
+            existing.recorded_at = recorded_at;
             return;
         }
         if self.cache.len() >= self.max_entries
-            && let Some(oldest_key) = self.fifo_order.pop_front()
+            && let Some((_, oldest_key)) = self.fifo_order.pop_first()
         {
             self.cache.remove(&oldest_key);
         }
+        let seq = self.next_fifo_seq;
+        self.next_fifo_seq = self.next_fifo_seq.saturating_add(1);
         let shared_key = Arc::new(key);
-        self.fifo_order.push_back(Arc::clone(&shared_key));
-        self.cache.insert(shared_key, entry);
+        self.fifo_order.insert(seq, Arc::clone(&shared_key));
+        self.cache.insert(
+            shared_key,
+            CacheEntry {
+                user_has_relationship,
+                record_in_task_scope,
+                recorded_at,
+                fifo_seq: seq,
+            },
+        );
     }
 }
 

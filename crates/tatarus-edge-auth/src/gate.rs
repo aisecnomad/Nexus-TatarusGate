@@ -271,6 +271,7 @@ impl<P: ProofReplayStore, S: DpopSessions> Gate<P, S> {
                 let seen = SeenProof {
                     key: &thumbprint,
                     jti: verified.jti(),
+                    principal: Some((access.issuer().issuer(), access.subject())),
                     accepted_from: verified.issued_at().minus(MAX_PROOF_AHEAD),
                     until: verified.issued_at().plus(PROOF_MAX_AGE),
                 };

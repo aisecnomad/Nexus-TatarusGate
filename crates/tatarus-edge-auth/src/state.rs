@@ -25,6 +25,11 @@ pub struct StoreUnavailable;
 /// store: about 140 requests a second, sustained, for one client key.
 pub const DEFAULT_PROOFS_PER_KEY: usize = 10_000;
 
+/// The default number of live proofs one authenticated `(issuer, subject)`
+/// principal may hold across all of its DPoP keys combined (`CC-SWARM-030`),
+/// preventing a single user minting fresh DPoP keys from exhausting global capacity.
+pub const DEFAULT_PROOFS_PER_PRINCIPAL: usize = 10_000;
+
 /// The default number of live held sessions one key may hold in the in-memory
 /// session store, preventing a single key from exhausting global capacity.
 pub const DEFAULT_SESSIONS_PER_KEY: usize = 10_000;
@@ -48,6 +53,9 @@ pub struct SeenProof<'a> {
     pub key: &'a KeyId,
     /// The proof's `jti`.
     pub jti: &'a str,
+    /// Optional authenticated `(issuer, subject)` principal owning the access
+    /// token bound to this proof (`CC-SWARM-030`).
+    pub principal: Option<(&'a str, &'a str)>,
     /// The first moment a gate could accept the proof: its `iat` less the
     /// most a proof may be dated ahead. A store must refuse the proof as
     /// [`ProofUse::PredatesMemory`] if this is before its memory begins,
@@ -326,22 +334,31 @@ impl<T: DpopSessions + ?Sized> DpopSessions for Arc<T> {
     }
 }
 
-/// Proofs in memory, bounded in all and per key. Its memory begins when
-/// it is made: a proof acceptable earlier is [`ProofUse::PredatesMemory`].
+/// Proofs in memory, bounded in all, per key, and per authenticated principal.
+/// Its memory begins when it is made: a proof acceptable earlier is [`ProofUse::PredatesMemory`].
 pub struct MemoryProofReplay {
     state: Mutex<ReplayState>,
     capacity: usize,
     per_key: usize,
+    per_principal: usize,
     memory_since: UnixMillis,
+}
+
+#[derive(Clone, Copy)]
+struct SeenProofEntry {
+    until: UnixMillis,
+    key: Sha256Digest,
+    principal: Option<Sha256Digest>,
 }
 
 #[derive(Default)]
 struct ReplayState {
-    /// Each proof, by the digest of its key and `jti`: until when it is
-    /// remembered, and the digest of its key.
-    seen: HashMap<Sha256Digest, (UnixMillis, Sha256Digest)>,
+    /// Each proof, by the digest of its key and `jti`.
+    seen: HashMap<Sha256Digest, SeenProofEntry>,
     /// How many remembered proofs each key holds.
     per_key: HashMap<Sha256Digest, usize>,
+    /// How many remembered proofs each authenticated `(issuer, subject)` holds (`CC-SWARM-030`).
+    per_principal: HashMap<Sha256Digest, usize>,
     /// When expired proofs were last swept out.
     last_sweep: Option<UnixMillis>,
 }
@@ -360,20 +377,30 @@ impl ReplayState {
         }
         self.last_sweep = Some(now);
         let per_key = &mut self.per_key;
-        self.seen.retain(|_, (until, key)| {
-            let live = *until >= now;
-            if !live && let Some(count) = per_key.get_mut(key) {
-                *count = count.saturating_sub(1);
+        let per_principal = &mut self.per_principal;
+        self.seen.retain(|_, entry| {
+            let live = entry.until >= now;
+            if !live {
+                if let Some(count) = per_key.get_mut(&entry.key) {
+                    *count = count.saturating_sub(1);
+                }
+                if let Some(principal) = &entry.principal
+                    && let Some(count) = per_principal.get_mut(principal)
+                {
+                    *count = count.saturating_sub(1);
+                }
             }
             live
         });
         per_key.retain(|_, count| *count > 0);
+        per_principal.retain(|_, count| *count > 0);
     }
 }
 
 impl MemoryProofReplay {
     /// A store that holds at most `capacity` live proofs, at most
-    /// [`DEFAULT_PROOFS_PER_KEY`] of them from one key, and remembers every
+    /// [`DEFAULT_PROOFS_PER_KEY`] of them from one key, at most
+    /// [`DEFAULT_PROOFS_PER_PRINCIPAL`] from one principal, and remembers every
     /// proof acceptable from `memory_since` on, the moment it is made.
     #[must_use]
     pub fn new(capacity: usize, memory_since: UnixMillis) -> Self {
@@ -381,6 +408,7 @@ impl MemoryProofReplay {
             state: Mutex::new(ReplayState::default()),
             capacity,
             per_key: DEFAULT_PROOFS_PER_KEY,
+            per_principal: DEFAULT_PROOFS_PER_PRINCIPAL,
             memory_since,
         }
     }
@@ -389,6 +417,14 @@ impl MemoryProofReplay {
     #[must_use]
     pub fn with_per_key_limit(mut self, per_key: usize) -> Self {
         self.per_key = per_key;
+        self
+    }
+
+    /// The same store with at most `per_principal` live proofs from one
+    /// `(issuer, subject)` principal across all keys (`CC-SWARM-030`).
+    #[must_use]
+    pub fn with_per_principal_limit(mut self, per_principal: usize) -> Self {
+        self.per_principal = per_principal;
         self
     }
 
@@ -415,12 +451,13 @@ impl fmt::Debug for MemoryProofReplay {
         f.debug_struct("MemoryProofReplay")
             .field("capacity", &self.capacity)
             .field("per_key", &self.per_key)
+            .field("per_principal", &self.per_principal)
             .field("memory_since", &self.memory_since)
             .finish_non_exhaustive()
     }
 }
 
-fn proof_digests(proof: &SeenProof<'_>) -> (Sha256Digest, Sha256Digest) {
+fn proof_digests(proof: &SeenProof<'_>) -> (Sha256Digest, Sha256Digest, Option<Sha256Digest>) {
     let key = sha256(&frame_fields(&[
         b"tatarusgate/edge/dpop-replay/key/v1",
         proof.key.as_str().as_bytes(),
@@ -430,7 +467,14 @@ fn proof_digests(proof: &SeenProof<'_>) -> (Sha256Digest, Sha256Digest) {
         proof.key.as_str().as_bytes(),
         proof.jti.as_bytes(),
     ]));
-    (key, id)
+    let principal = proof.principal.map(|(issuer, subject)| {
+        sha256(&frame_fields(&[
+            b"tatarusgate/edge/dpop-replay/principal/v1",
+            issuer.as_bytes(),
+            subject.as_bytes(),
+        ]))
+    });
+    (key, id, principal)
 }
 
 impl ProofReplayStore for MemoryProofReplay {
@@ -442,21 +486,29 @@ impl ProofReplayStore for MemoryProofReplay {
         if proof.accepted_from < self.memory_since {
             return Ok(ProofUse::PredatesMemory);
         }
-        let (key, id) = proof_digests(proof);
+        let (key, id, principal) = proof_digests(proof);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.seen.get(&id) {
-            Some((until, _)) if *until >= now => return Ok(ProofUse::Replayed),
+            Some(existing) if existing.until >= now => return Ok(ProofUse::Replayed),
             Some(_) => return Ok(ProofUse::First),
             None => {}
         }
-        if self.per_key == 0 {
+        if self.per_key == 0 || (principal.is_some() && self.per_principal == 0) {
             return Ok(ProofUse::OverQuota);
         }
-        let held = |state: &ReplayState| state.per_key.get(&key).copied().unwrap_or(0);
-        if state.seen.len() >= self.capacity || held(&state) >= self.per_key {
+        let key_held = |s: &ReplayState| s.per_key.get(&key).copied().unwrap_or(0);
+        let principal_over = |s: &ReplayState| {
+            principal.is_some_and(|p| {
+                s.per_principal.get(&p).copied().unwrap_or(0) >= self.per_principal
+            })
+        };
+        if state.seen.len() >= self.capacity
+            || key_held(&state) >= self.per_key
+            || principal_over(&state)
+        {
             state.sweep(now);
         }
-        if held(&state) >= self.per_key {
+        if key_held(&state) >= self.per_key || principal_over(&state) {
             return Ok(ProofUse::OverQuota);
         }
         if state.seen.len() >= self.capacity {
@@ -473,25 +525,64 @@ impl ProofReplayStore for MemoryProofReplay {
         if proof.accepted_from < self.memory_since {
             return Ok(ProofUse::PredatesMemory);
         }
-        let (key, id) = proof_digests(proof);
+        let (key, id, principal) = proof_digests(proof);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.seen.get(&id) {
-            Some((until, _)) if *until >= now => return Ok(ProofUse::Replayed),
-            // An expired entry for the same proof: overwrite it in place.
-            Some(_) => {
-                state.seen.insert(id, (proof.until, key));
-                return Ok(ProofUse::First);
+        if let Some(existing) = state.seen.get(&id).copied() {
+            if existing.until >= now {
+                return Ok(ProofUse::Replayed);
             }
-            None => {}
+            if existing.principal != principal {
+                if let Some(old_p) = existing.principal
+                    && let Some(c) = state.per_principal.get_mut(&old_p)
+                {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        state.per_principal.remove(&old_p);
+                    }
+                }
+                if let Some(new_p) = principal {
+                    if self.per_principal == 0
+                        || state.per_principal.get(&new_p).copied().unwrap_or(0)
+                            >= self.per_principal
+                    {
+                        state.sweep(now);
+                    }
+                    if self.per_principal == 0
+                        || state.per_principal.get(&new_p).copied().unwrap_or(0)
+                            >= self.per_principal
+                    {
+                        return Ok(ProofUse::OverQuota);
+                    }
+                    let c = state.per_principal.entry(new_p).or_insert(0);
+                    *c = c.saturating_add(1);
+                }
+            }
+            state.seen.insert(
+                id,
+                SeenProofEntry {
+                    until: proof.until,
+                    key,
+                    principal,
+                },
+            );
+            return Ok(ProofUse::First);
         }
-        if self.per_key == 0 {
+        if self.per_key == 0 || (principal.is_some() && self.per_principal == 0) {
             return Ok(ProofUse::OverQuota);
         }
-        let held = |state: &ReplayState| state.per_key.get(&key).copied().unwrap_or(0);
-        if state.seen.len() >= self.capacity || held(&state) >= self.per_key {
+        let key_held = |s: &ReplayState| s.per_key.get(&key).copied().unwrap_or(0);
+        let principal_over = |s: &ReplayState| {
+            principal.is_some_and(|p| {
+                s.per_principal.get(&p).copied().unwrap_or(0) >= self.per_principal
+            })
+        };
+        if state.seen.len() >= self.capacity
+            || key_held(&state) >= self.per_key
+            || principal_over(&state)
+        {
             state.sweep(now);
         }
-        if held(&state) >= self.per_key {
+        if key_held(&state) >= self.per_key || principal_over(&state) {
             return Ok(ProofUse::OverQuota);
         }
         if state.seen.len() >= self.capacity {
@@ -499,21 +590,40 @@ impl ProofReplayStore for MemoryProofReplay {
             // not let a replay through.
             return Err(StoreUnavailable);
         }
-        state.seen.insert(id, (proof.until, key));
+        state.seen.insert(
+            id,
+            SeenProofEntry {
+                until: proof.until,
+                key,
+                principal,
+            },
+        );
         let count = state.per_key.entry(key).or_insert(0);
         *count = count.saturating_add(1);
+        if let Some(p) = principal {
+            let p_count = state.per_principal.entry(p).or_insert(0);
+            *p_count = p_count.saturating_add(1);
+        }
         Ok(ProofUse::First)
     }
 
     fn release_proof(&self, proof: &SeenProof<'_>, _now: UnixMillis) {
-        let (_key, id) = proof_digests(proof);
+        let (_key, id, _principal) = proof_digests(proof);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, owner)) = state.seen.remove(&id)
-            && let Some(count) = state.per_key.get_mut(&owner)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                state.per_key.remove(&owner);
+        if let Some(entry) = state.seen.remove(&id) {
+            if let Some(count) = state.per_key.get_mut(&entry.key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.per_key.remove(&entry.key);
+                }
+            }
+            if let Some(principal) = entry.principal
+                && let Some(count) = state.per_principal.get_mut(&principal)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.per_principal.remove(&principal);
+                }
             }
         }
     }
@@ -835,6 +945,7 @@ mod tests {
         SeenProof {
             key,
             jti,
+            principal: None,
             accepted_from: at(issued).minus(Duration::from_secs(10)),
             until: at(issued).plus(Duration::from_secs(60)),
         }
@@ -921,6 +1032,7 @@ mod tests {
         let short = SeenProof {
             key: &a,
             jti: "short",
+            principal: None,
             accepted_from: ms(0),
             until: ms(5_200),
         };
@@ -928,6 +1040,7 @@ mod tests {
         let next = |jti| SeenProof {
             key: &a,
             jti,
+            principal: None,
             accepted_from: ms(0),
             until: ms(60_000),
         };
@@ -944,6 +1057,43 @@ mod tests {
         // At 6.0 s the sweep runs and makes room.
         assert_eq!(store.use_proof(&next("b"), ms(6_000)), Ok(ProofUse::First));
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn one_principal_across_many_keys_cannot_take_more_than_its_share() {
+        let store = MemoryProofReplay::new(100, at(-100))
+            .with_per_key_limit(10)
+            .with_per_principal_limit(2);
+        let (k1, k2, k3, k_bob) = (key(11), key(12), key(13), key(20));
+        let mk = |k, jti, user| SeenProof {
+            key: k,
+            jti,
+            principal: Some(("https://idp.example", user)),
+            accepted_from: at(0).minus(Duration::from_secs(10)),
+            until: at(0).plus(Duration::from_secs(60)),
+        };
+        assert_eq!(
+            store.use_proof(&mk(&k1, "1", "alice"), at(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k2, "2", "alice"), at(0)),
+            Ok(ProofUse::First)
+        );
+        // Third fresh key for the same authenticated principal hits OverQuota (429), not 503.
+        assert_eq!(
+            store.check_proof(&mk(&k3, "3", "alice"), at(0)),
+            Ok(ProofUse::OverQuota)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k3, "3", "alice"), at(0)),
+            Ok(ProofUse::OverQuota)
+        );
+        // Another principal is unaffected.
+        assert_eq!(
+            store.use_proof(&mk(&k_bob, "1", "bob"), at(0)),
+            Ok(ProofUse::First)
+        );
     }
 
     #[test]

@@ -48,7 +48,7 @@ impl SessionKey {
 
 impl fmt::Debug for SessionKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SessionKey({})", self.0)
+        f.write_str("SessionKey([REDACTED])")
     }
 }
 

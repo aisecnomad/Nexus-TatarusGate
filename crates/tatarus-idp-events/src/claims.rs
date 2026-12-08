@@ -113,6 +113,7 @@ fn numeric_date_member<'de, D: Deserializer<'de>>(
 /// The JWT `sub` claim as it arrived: text, or anything else.
 pub(crate) enum SubClaim {
     /// A string.
+    #[cfg_attr(not(test), allow(dead_code))]
     Text(String),
     /// Any other JSON value, `null` included.
     NotText,

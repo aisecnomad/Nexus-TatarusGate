@@ -55,6 +55,12 @@ impl SanitizedText {
     }
 }
 
+impl std::fmt::Display for SanitizedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// Sanitizes `raw` for human display (`ADR 0012`).
 ///
 /// Replaces ASCII C0/DEL, Unicode C1, bidirectional overrides/isolates/marks
@@ -65,6 +71,8 @@ impl SanitizedText {
 /// `U+1BCA0..=U+1BCA3`), variation selectors (`U+FE00..=U+FE0F`,
 /// `U+E0100..=U+E01EF`), Unicode Tags (`U+E0000..=U+E007F`), and
 /// line/paragraph separators (`U+2028`, `U+2029`) with `U+FFFD`.
+/// When `raw` exceeds `max_chars`, truncates on a character boundary to
+/// `max_chars.max(1)` characters ending with `'…'` (`U+2026`).
 #[must_use]
 pub fn sanitize_display_text(raw: &str, max_chars: usize) -> SanitizedText {
     let cap = max_chars.max(1);
@@ -85,6 +93,11 @@ pub fn sanitize_display_text(raw: &str, max_chars: usize) -> SanitizedText {
             out.push(ch);
         }
         count = count.saturating_add(1);
+    }
+
+    if truncated {
+        let _ = out.pop();
+        out.push('\u{2026}');
     }
 
     SanitizedText {
@@ -286,6 +299,8 @@ pub struct SigningPageView {
     pub code_widget: SigningPageCode,
     /// Total count of dangerous characters replaced across all displayed fields.
     pub total_sanitized_chars: usize,
+    /// Total count of displayed fields that exceeded `MAX_DISPLAY_FIELD_CHARS` and were truncated (`#92-M3`).
+    pub total_truncated_fields: usize,
 }
 
 /// Confirmation code carried inside the Token Service's out-of-band notice (`APR-025`, `APR-065`).
@@ -312,6 +327,8 @@ pub struct IndependentNoticeView {
     pub key_arguments: Vec<SanitizedText>,
     /// Confirmation code for the approver (`Compare` or `Entry`).
     pub code: NoticeCode,
+    /// Total count of notice fields (`tool`, `target`, or `key_arguments`) that were truncated (`#92-M3`).
+    pub total_truncated_fields: usize,
 }
 
 /// Builds both [`SigningPageView`] and [`IndependentNoticeView`] from one stored [`Ticket`] (`ADR 0012`).
@@ -335,11 +352,15 @@ pub fn render_views(
         return Err(ApprovalError::Invalid(
             "ticket arguments exceed maximum displayable argument count",
         ));
-    }
+    };
 
     let mut total_sanitized: usize = 0;
+    let mut total_page_truncated: usize = 0;
     let mut track = |s: SanitizedText| -> SanitizedText {
         total_sanitized = total_sanitized.saturating_add(s.replaced_dangerous_chars());
+        if s.truncated() {
+            total_page_truncated = total_page_truncated.saturating_add(1);
+        }
         s
     };
 
@@ -355,6 +376,8 @@ pub fn render_views(
         subject.target.as_str(),
         MAX_DISPLAY_FIELD_CHARS,
     ));
+    let mut total_notice_truncated: usize =
+        usize::from(tool.truncated()).saturating_add(usize::from(target.truncated()));
 
     let mut arg_displays = Vec::with_capacity(arg_obj.len());
     let mut notice_args = Vec::with_capacity(arg_obj.len());
@@ -383,10 +406,14 @@ pub fn render_views(
         let pasted_or_unattested = meta.is_none_or(|m| m.pasted_or_unattested);
 
         let summary_line = format!("{}={}", name_san.as_str(), val_san.as_str());
-        notice_args.push(sanitize_display_text(
-            &summary_line,
-            MAX_DISPLAY_FIELD_CHARS,
-        ));
+        let mut summary_san = sanitize_display_text(&summary_line, MAX_DISPLAY_FIELD_CHARS);
+        if name_san.truncated() || val_san.truncated() {
+            summary_san.truncated = true;
+        }
+        if summary_san.truncated() {
+            total_notice_truncated = total_notice_truncated.saturating_add(1);
+        }
+        notice_args.push(summary_san);
 
         arg_displays.push(ArgumentDisplay {
             name: name_san,
@@ -489,6 +516,7 @@ pub fn render_views(
         auditor_finding_label,
         code_widget,
         total_sanitized_chars: total_sanitized,
+        total_truncated_fields: total_page_truncated,
     };
     let notice = IndependentNoticeView {
         ticket_id: ticket.ticket_id().as_str().to_owned(),
@@ -497,6 +525,7 @@ pub fn render_views(
         target,
         key_arguments: notice_args,
         code: notice_code,
+        total_truncated_fields: total_notice_truncated,
     };
     Ok((page, notice))
 }

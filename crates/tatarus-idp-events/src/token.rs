@@ -7,8 +7,8 @@ use tatarus_crypto::jws::{CompactParts, JwsError, VerifiedCompact, split_compact
 use tatarus_crypto::sha256;
 
 use crate::claims::{
-    Claims, EventSubject, HeaderFacts, IdpSubject, IssuerOnly, SubClaim, SubjectError,
-    acceptable_jti, parse_object,
+    Claims, EventSubject, HeaderFacts, IdpSubject, IssuerOnly, SubjectError, acceptable_jti,
+    parse_object,
 };
 use crate::config::{Cause, Issuer, IssuerKey, KeySelection, ReceiverConfig};
 use crate::event_types::{
@@ -254,11 +254,6 @@ fn verify_with<'c, S>(
         EventSubject::Scim(raw.into_scim().map_err(subject_error)?)
     } else {
         let identity = raw.into_subject().map_err(subject_error)?;
-        if let Some(sub) = claims.sub
-            && !matches!(sub, SubClaim::Text(value) if value == identity.subject() && identity.issuer() == issuer.issuer())
-        {
-            return Err(Rejection::AmbiguousSubject.into());
-        }
         if !issuer.speaks_for(identity.issuer()) {
             return Err(Rejection::SubjectIssuerNotAllowed.into());
         }

@@ -1155,3 +1155,57 @@ fn evaluator_separates_user_and_group_namespaces_and_enforces_wall_clock_deadlin
             if o.http_status == 503 && o.detail == StoreError::Timeout
     ));
 }
+
+#[test]
+fn late_authoritative_deny_evicts_cached_allow_and_denies_immediately() {
+    let mut store = InMemoryOpenFga::new();
+    let t = tenant("finance");
+    let sid = store_id("store-finance-1");
+    let subj = user();
+    let rel = viewer();
+    let tid = task("task_late_deny");
+    let r = rec("doc:revoked");
+
+    store.grant_user(&subj, rel.clone(), r.clone());
+    store.add_task_record(tid.clone(), r.clone());
+
+    let mut adapter = RelationshipAdapter::default();
+    let query = RelationshipQuery {
+        tenant: &t,
+        store_id: &sid,
+        route_requires_check: true,
+        subject: &subj,
+        relation: &rel,
+        record: Some(&r),
+        task_id: &tid,
+        token_task_scope: None,
+        tool_effect: Effect::ReadOnly,
+    };
+
+    // t0: fast positive answer populates cache.
+    assert_eq!(
+        adapter.evaluate(&query, &mut store, T0),
+        RelationshipOutcome::Allowed {
+            record_in_task_scope: true,
+            served_from_cache: false,
+        }
+    );
+    assert_eq!(adapter.cache_len(), 1);
+
+    // t0 + 1s: relationship is revoked AND the store answers slowly (60 ms > 50 ms).
+    // `CC-SWARM-021`: The authoritative negative answer must evict the cached allow
+    // and return `Denied` immediately rather than serving the stale cached allow.
+    let mut revoked_store = InMemoryOpenFga::new();
+    revoked_store.add_task_record(tid.clone(), r.clone());
+    revoked_store.simulated_latency = Duration::from_millis(60);
+    assert_eq!(
+        adapter.evaluate(&query, &mut revoked_store, T0.plus(Duration::from_secs(1))),
+        RelationshipOutcome::Denied {
+            http_status: 403,
+            reason: tatarus_core::Reason::PolicyDenied,
+            detail: tatarus_relationship::RelationshipDenyReason::NoUserRelationship,
+            record_in_task_scope: false,
+        }
+    );
+    assert_eq!(adapter.cache_len(), 0);
+}

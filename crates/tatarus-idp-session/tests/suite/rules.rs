@@ -241,10 +241,9 @@ fn a_session_key_is_short_visible_ascii() {
     for bad in ["", "has space", "tab\t", &"k".repeat(129), "é"] {
         assert!(SessionKey::parse(bad).is_err(), "{bad:?}");
     }
-    assert_eq!(
-        format!("{:?}", SessionKey::parse("sid-1").unwrap()),
-        "SessionKey(sid-1)"
-    );
+    let parsed = SessionKey::parse("sid-1").unwrap();
+    assert_eq!(parsed.as_str(), "sid-1");
+    assert_eq!(format!("{parsed:?}"), "SessionKey([REDACTED])");
 }
 
 #[test]
