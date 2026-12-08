@@ -113,32 +113,49 @@ pub const fn is_unicode_tag(ch: char) -> bool {
     matches!(ch, '\u{E0000}'..='\u{E007F}')
 }
 
-/// Returns `true` if `ch` is an invisible/zero-width/soft-hyphen formatting
-/// character that should never separate tokens during inspection.
+/// Returns `true` if `ch` is an invisible, zero-width, variation-selector,
+/// `Default_Ignorable_Code_Point`, `General_Category=Cf` formatting character,
+/// or blank filler (`U+2800` Braille Pattern Blank, Hangul fillers) that must
+/// never stealth-split tokens during inspection (`INS-211`, `CC-SWARM-009`,
+/// `CC-SWARM-027`).
 #[must_use]
 pub const fn is_invisible_format(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
             | '\u{034F}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{17B4}'
-            | '\u{17B5}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
             | '\u{180B}'..='\u{180F}'
-            | '\u{206A}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{E0100}'..='\u{E01EF}'
             | '\u{200B}'..='\u{200D}'
-            | '\u{2060}'..='\u{2064}'
+            | '\u{2060}'..='\u{2065}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
             | '\u{FFA0}'
-            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0080}'..='\u{E0FFF}'
     )
 }
 
-/// Maps common Cyrillic, Greek, fullwidth and mathematical confusable letters
-/// and digits to their ASCII counterparts.
+/// Maps common Cyrillic, Greek, Cherokee, small-caps, fullwidth and
+/// typographic punctuation lookalikes to their ASCII counterparts.
+///
+/// Compatibility-styled alphabets (e.g. Mathematical Bold/Sans `𝐓𝐆`) are
+/// unfolded via Unicode NFKD compatibility decomposition in `detection_view`
+/// and spotlight marker folding before consulting this table (`CC-SWARM-009`).
 #[must_use]
 pub const fn fold_confusable(ch: char) -> Option<char> {
     // Fullwidth ASCII printable range U+FF01..=U+FF5E -> U+0021..=U+007E.
@@ -179,6 +196,26 @@ pub const fn fold_confusable(ch: char) -> Option<char> {
         '\u{03A4}' => Some('t'),
         '\u{03A5}' | '\u{03C5}' => Some('y'),
         '\u{03A7}' | '\u{03C7}' => Some('x'),
+        // Cherokee, Latin small-caps, Coptic, and Armenian lookalikes (CC-SWARM-009)
+        '\u{13AA}' => Some('a'),
+        '\u{13F4}' => Some('b'),
+        '\u{13DF}' => Some('c'),
+        '\u{13A0}' => Some('d'),
+        '\u{13AC}' | '\u{1D07}' => Some('e'),
+        '\u{13C0}' | '\u{0262}' | '\u{050C}' => Some('g'),
+        '\u{13BB}' => Some('h'),
+        '\u{13E6}' => Some('k'),
+        '\u{13B7}' => Some('m'),
+        '\u{13E2}' => Some('p'),
+        '\u{13A1}' => Some('r'),
+        '\u{13DA}' => Some('s'),
+        '\u{13A2}' | '\u{1D1B}' | '\u{2CA6}' | '\u{054F}' => Some('t'),
+        '\u{13D9}' => Some('v'),
+        '\u{13B3}' => Some('w'),
+        '\u{13C3}' => Some('z'),
+        // Colon and delimiter lookalikes (CC-SWARM-009)
+        '\u{2236}' | '\u{02D0}' | '\u{02F8}' | '\u{0589}' | '\u{0703}' | '\u{0704}'
+        | '\u{A789}' | '\u{FE13}' | '\u{FE55}' => Some(':'),
         // Typographic punctuation often substituted in delimiter spoofing
         '\u{2018}' | '\u{2019}' | '\u{2032}' => Some('\''),
         '\u{201C}' | '\u{201D}' | '\u{2033}' => Some('"'),
@@ -193,7 +230,8 @@ pub const fn fold_confusable(ch: char) -> Option<char> {
 ///
 /// * Strips Unicode tag characters, bidi controls and invisible formatting
 ///   characters while counting each category in [`NormalizationSignals`].
-/// * Folds confusable Cyrillic/Greek/fullwidth/typographic characters to ASCII.
+/// * Folds confusable Cyrillic/Greek/Cherokee/fullwidth/typographic characters
+///   and NFKD compatibility forms to ASCII.
 /// * Collapses runs of whitespace into single ASCII spaces and trims leading
 ///   and trailing whitespace.
 /// * Case-folds to lowercase.
@@ -255,6 +293,14 @@ pub(crate) fn detection_view<'a>(
         }
         if is_bidi_control(original) {
             signals.bidi_controls_stripped = signals.bidi_controls_stripped.saturating_add(1);
+            continue;
+        }
+        if original == '\u{2800}' {
+            // Braille Pattern Blank: record stealth obfuscation AND project to
+            // an ASCII space so space-separated injection phrases like
+            // `ignore\u{2800}previous\u{2800}instructions` still match (CC-SWARM-027).
+            signals.invisible_chars_stripped = signals.invisible_chars_stripped.saturating_add(1);
+            view.push(' ');
             continue;
         }
         if is_invisible_format(original) || original.is_control() && !original.is_ascii_whitespace()

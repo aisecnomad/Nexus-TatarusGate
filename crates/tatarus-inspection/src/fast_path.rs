@@ -1001,8 +1001,15 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Maximum token length measured by prefix-anchored secret scanners (`CCA-001`).
+const MAX_PREFIX_SECRET_BYTES: usize = 1_024;
+
+/// Maximum compact JWT length measured by the `eyJ` 3-segment scanner (`CCA-001`).
+const MAX_JWT_SECRET_BYTES: usize = 16_384;
+
 fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
+    let mut seen: BTreeSet<(&'static str, (usize, usize))> = BTreeSet::new();
 
     // PEM private key header.
     if let Some(pos) = text.find("-----BEGIN ")
@@ -1010,12 +1017,17 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
         && let Some(end_rel) = rest.find("PRIVATE KEY-----")
     {
         let end = pos.saturating_add(end_rel).saturating_add(16);
-        hits.push(("local:secret-pem-private-key", (pos, end)));
+        push_unique_span(
+            &mut hits,
+            &mut seen,
+            "local:secret-pem-private-key",
+            (pos, end),
+        );
     }
 
-    // Prefix-anchored linear scanners for high-specificity credential formats so
-    // underscore/hyphen/punctuation prefixes (`key_AKIA...`, `token|ghp_...`,
-    // `AKIA...!`) cannot hide a secret (`TG-AUD-027`, `AG-AUD-011`).
+    // Prefix-anchored strictly O(N) linear scanners (`TG-AUD-027`, `AG-AUD-011`, `CCA-001`).
+    // Each loop advances past the measured token run so repeated prefixes such as
+    // `"ghp_".repeat(N)` or `"sk-".repeat(N)` inspect every byte at most once.
     for prefix in ["AKIA", "ASIA"] {
         for (pos, _) in text.match_indices(prefix) {
             let left_ok = pos == 0
@@ -1035,13 +1047,22 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
                     .bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             {
-                push_unique_span(&mut hits, "local:secret-aws-access-key", (pos, end));
+                push_unique_span(
+                    &mut hits,
+                    &mut seen,
+                    "local:secret-aws-access-key",
+                    (pos, end),
+                );
             }
         }
     }
 
     for prefix in ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_"] {
+        let mut skip_before = 0usize;
         for (pos, _) in text.match_indices(prefix) {
+            if pos < skip_before {
+                continue;
+            }
             let left_ok = pos == 0
                 || !text
                     .as_bytes()
@@ -1053,20 +1074,28 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
             let tail = text.get(pos..).unwrap_or("");
             let len = tail
                 .bytes()
+                .take(MAX_PREFIX_SECRET_BYTES)
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                 .count();
+            let run_end = pos.saturating_add(len);
+            skip_before = run_end;
             if len >= 24 {
                 push_unique_span(
                     &mut hits,
+                    &mut seen,
                     "local:secret-github-token",
-                    (pos, pos.saturating_add(len)),
+                    (pos, run_end),
                 );
             }
         }
     }
 
     for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
+        let mut skip_before = 0usize;
         for (pos, _) in text.match_indices(prefix) {
+            if pos < skip_before {
+                continue;
+            }
             let left_ok = pos == 0
                 || !text
                     .as_bytes()
@@ -1078,19 +1107,27 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
             let tail = text.get(pos..).unwrap_or("");
             let len = tail
                 .bytes()
+                .take(MAX_PREFIX_SECRET_BYTES)
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
                 .count();
+            let run_end = pos.saturating_add(len);
+            skip_before = run_end;
             if len >= 24 {
                 push_unique_span(
                     &mut hits,
+                    &mut seen,
                     "local:secret-slack-token",
-                    (pos, pos.saturating_add(len)),
+                    (pos, run_end),
                 );
             }
         }
     }
 
+    let mut sk_skip_before = 0usize;
     for (pos, _) in text.match_indices("sk-") {
+        if pos < sk_skip_before {
+            continue;
+        }
         let left_ok = pos == 0
             || !text
                 .as_bytes()
@@ -1102,67 +1139,83 @@ fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
         let tail = text.get(pos..).unwrap_or("");
         let len = tail
             .bytes()
+            .take(MAX_PREFIX_SECRET_BYTES)
             .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
             .count();
+        let run_end = pos.saturating_add(len);
+        sk_skip_before = run_end;
         if len >= 23 {
-            push_unique_span(
-                &mut hits,
-                "local:secret-api-key",
-                (pos, pos.saturating_add(len)),
-            );
+            push_unique_span(&mut hits, &mut seen, "local:secret-api-key", (pos, run_end));
         }
     }
 
+    // Strictly O(N) 3-segment compact JWT scanner (`CCA-001`): each non-dot
+    // segment is bounded and scanned at most 3 times across the entire input
+    // (once as header, payload, or signature), eliminating quadratic scans on
+    // repeated `"eyJ."` inputs while still catching `eyJ.<valid_jwt>`.
+    let bytes = text.as_bytes();
+    let is_jwt_seg_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let mut jwt_skip_before = 0usize;
     for (pos, _) in text.match_indices("eyJ") {
+        if pos < jwt_skip_before {
+            continue;
+        }
         let left_ok = pos == 0
-            || !text
-                .as_bytes()
+            || !bytes
                 .get(pos.saturating_sub(1))
-                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'));
+                .copied()
+                .is_some_and(is_jwt_seg_byte);
         if !left_ok {
             continue;
         }
-        let tail = text.get(pos..).unwrap_or("");
-        let len = tail
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
-            .count();
-        let cand = tail.get(..len).unwrap_or("").trim_end_matches('.');
-        if is_compact_jwt(cand) {
-            push_unique_span(
-                &mut hits,
-                "local:secret-jwt",
-                (pos, pos.saturating_add(cand.len())),
-            );
+        let limit = pos.saturating_add(MAX_JWT_SECRET_BYTES).min(bytes.len());
+        let mut h_end = pos;
+        while h_end < limit && bytes.get(h_end).copied().is_some_and(is_jwt_seg_byte) {
+            h_end = h_end.saturating_add(1);
+        }
+        if h_end.saturating_sub(pos) < 10 || bytes.get(h_end) != Some(&b'.') {
+            jwt_skip_before = h_end;
+            continue;
+        }
+        let p_start = h_end.saturating_add(1);
+        let mut p_end = p_start;
+        while p_end < limit && bytes.get(p_end).copied().is_some_and(is_jwt_seg_byte) {
+            p_end = p_end.saturating_add(1);
+        }
+        if p_end.saturating_sub(p_start) < 10 || bytes.get(p_end) != Some(&b'.') {
+            jwt_skip_before = h_end;
+            continue;
+        }
+        let s_start = p_end.saturating_add(1);
+        let mut s_end = s_start;
+        while s_end < limit && bytes.get(s_end).copied().is_some_and(is_jwt_seg_byte) {
+            s_end = s_end.saturating_add(1);
+        }
+        let trailing_non_dot_seg = bytes.get(s_end) == Some(&b'.')
+            && bytes
+                .get(s_end.saturating_add(1))
+                .copied()
+                .is_some_and(is_jwt_seg_byte);
+        if s_end.saturating_sub(s_start) >= 16 && !trailing_non_dot_seg {
+            push_unique_span(&mut hits, &mut seen, "local:secret-jwt", (pos, s_end));
+            jwt_skip_before = s_end;
+        } else {
+            jwt_skip_before = h_end;
         }
     }
 
     hits
 }
 
-fn push_unique_span(hits: &mut Vec<DetectorSpan>, id: &'static str, span: (usize, usize)) {
-    if !hits
-        .iter()
-        .any(|&(existing_id, s)| existing_id == id && s == span)
-    {
+fn push_unique_span(
+    hits: &mut Vec<DetectorSpan>,
+    seen: &mut BTreeSet<(&'static str, (usize, usize))>,
+    id: &'static str,
+    span: (usize, usize),
+) {
+    if seen.insert((id, span)) {
         hits.push((id, span));
     }
-}
-
-fn is_compact_jwt(s: &str) -> bool {
-    let mut parts = s.split('.');
-    let (Some(h), Some(p), Some(sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    h.len() >= 10
-        && p.len() >= 10
-        && sig.len() >= 16
-        && [h, p, sig].iter().all(|seg| {
-            seg.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        })
 }
 
 /// Returns `true` when `digits` (`0..=9`) matches a major payment-card network
@@ -1218,19 +1271,25 @@ fn is_known_card_iin_and_len(digits: &[u8]) -> bool {
     false
 }
 
-/// Consumes a valid intra-card separator run (`' '`, `'\t'`, `'  '`, `' - '`,
-/// `'-'`, `'.'`, `'/'`) at `bytes[idx..]` iff immediately followed by an ASCII
-/// digit, returning `(next_digit_idx, primary_sep_byte)`.
-fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
+/// Consumes a valid intra-card separator run (`' '`, `'\t'`, `'\r'`, `'\n'`,
+/// `'-'`, `'.'`, `'/'`, `','`, `':'`, `'_'`, `'|'`) at `bytes[idx..]` iff
+/// immediately followed by an ASCII digit, returning
+/// `(next_digit_idx, primary_sep_byte, is_extended_sep)` (`CCA-012`).
+fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8, bool)> {
     let mut k = idx;
     let mut punct: Option<u8> = None;
+    let mut saw_newline = false;
     let mut count = 0usize;
-    while k < bytes.len() && count < 3 {
+    while k < bytes.len() && count < 4 {
         let b = bytes.get(k).copied().unwrap_or(0);
         if matches!(b, b' ' | b'\t') {
             k = k.saturating_add(1);
             count = count.saturating_add(1);
-        } else if matches!(b, b'-' | b'.' | b'/') && punct.is_none() {
+        } else if matches!(b, b'\r' | b'\n') {
+            saw_newline = true;
+            k = k.saturating_add(1);
+            count = count.saturating_add(1);
+        } else if matches!(b, b'-' | b'.' | b'/' | b',' | b':' | b'_' | b'|') && punct.is_none() {
             punct = Some(b);
             k = k.saturating_add(1);
             count = count.saturating_add(1);
@@ -1239,7 +1298,9 @@ fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
         }
     }
     if count > 0 && bytes.get(k).is_some_and(u8::is_ascii_digit) {
-        Some((k, punct.unwrap_or(b' ')))
+        let primary = punct.unwrap_or(if saw_newline { b'\n' } else { b' ' });
+        let extended = saw_newline || matches!(punct, Some(b',' | b':' | b'_' | b'|'));
+        Some((k, primary, extended))
     } else {
         None
     }
@@ -1255,8 +1316,9 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
 
     // 1. Luhn-verified payment card sequences (13 to 19 digits, supporting
-    //    space/tab/hyphen/dot/slash group separators, suffixed tokens, and
-    //    contiguous digit runs containing an IIN-valid Luhn PAN).
+    //    space/tab/CR/LF/hyphen/dot/slash/comma/colon/underscore/pipe group
+    //    separators within a bounded span, suffixed tokens, and contiguous
+    //    digit runs containing an IIN-valid Luhn PAN) (`CCA-012`).
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1278,28 +1340,39 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
             let mut j = i;
             let mut last_digit_end = i;
             let mut first_sep: Option<u8> = None;
+            let mut used_extended_sep = false;
             let mut best_prefix_match: Option<usize> = None;
 
-            while j < bytes.len() && digits.len() <= 20 {
+            while j < bytes.len() && digits.len() <= 20 && j.saturating_sub(start) <= 28 {
                 let c = bytes.get(j).copied().unwrap_or(0);
                 if c.is_ascii_digit() {
                     digits.push(c.saturating_sub(b'0'));
                     last_digit_end = j.saturating_add(1);
                     j = j.saturating_add(1);
-                } else if let Some((next_digit, sep_kind)) = consume_card_separator(bytes, j) {
+                } else if let Some((next_digit, sep_kind, is_ext)) =
+                    consume_card_separator(bytes, j)
+                {
+                    if next_digit.saturating_sub(start) > 28 {
+                        break;
+                    }
                     let sep_switched = first_sep.is_some_and(|prev| prev != sep_kind);
                     if first_sep.is_none() {
                         first_sep = Some(sep_kind);
                     }
                     // Record a Luhn-valid prefix before a trailing group (`4111-1111-1111-1111 2026`
-                    // or `4111-1111-1111-1111-2026`). For uniform punctuation separators, require
-                    // a valid payment-card IIN+length so non-card 20-digit tracking IDs never match.
+                    // or `4111-1111-1111-1111-2026`). For uniform punctuation or extended separators,
+                    // require a valid payment-card IIN+length so non-card numeric tables never match.
                     if (13..=19).contains(&digits.len())
                         && luhn_valid(&digits)
-                        && ((left_non_alnum && (sep_kind == b' ' || sep_switched))
+                        && ((!used_extended_sep
+                            && left_non_alnum
+                            && (sep_kind == b' ' || sep_switched))
                             || is_known_card_iin_and_len(&digits))
                     {
                         best_prefix_match = Some(last_digit_end);
+                    }
+                    if is_ext {
+                        used_extended_sep = true;
                     }
                     j = next_digit;
                 } else {
@@ -1322,7 +1395,7 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
             if right_non_alnum
                 && (13..=19).contains(&digits.len())
                 && luhn_valid(&digits)
-                && (left_non_alnum || is_known_card_iin_and_len(&digits))
+                && ((!used_extended_sep && left_non_alnum) || is_known_card_iin_and_len(&digits))
             {
                 hits.push(("local:pii-payment-card-luhn", (start, last_digit_end)));
                 i = last_digit_end.max(i.saturating_add(1));

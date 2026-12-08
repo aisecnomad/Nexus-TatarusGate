@@ -117,22 +117,25 @@ pub use normalize::{
 pub use router::{
     AuditVerdict, AuditorPreparation, AuditorResponse, AuditorView, AuditorViewInput,
     ContentClassifierVerdict, ContentModality, DEFAULT_HOLD_DEADLINE, DEFAULT_INLINE_DEADLINE,
-    DEFAULT_MAX_PENDING_TICKETS, DEFAULT_PENDING_TICKET_TTL, DeepPathMode, DeepPathOutcome,
-    EscalationTrigger, GoalTurn, MAX_AUDITOR_REASON_BYTES, ModalityDecision, PendingAuditTicket,
+    DEFAULT_MAX_PENDING_TICKETS, DEFAULT_MAX_TICKETS_PER_TXN, DEFAULT_PENDING_TICKET_TTL,
+    DeepPathMode, DeepPathOutcome, EscalationTrigger, GoalTurn, MAX_AUDITOR_REASON_BYTES,
+    MAX_PENDING_TICKET_REQUEST_BYTES, ModalityDecision, ModelFamily, PendingAuditTicket,
     PendingAuditTicketStore, PendingTicketState, ReadSourceSummary, RetryPolicyCheck,
     RouteInspectionConfig, RouterError, RouterMode, RoutingDecision, RoutingInput,
     TicketRedemption, apply_audit_verdict, apply_content_classifier_verdict,
     evaluate_modality_policy, handle_deep_path_outage, handle_inline_timeout_or_shed,
     is_bare_confirmation, prepare_auditor_view, route_inspection, verify_distinct_model_family,
+    verify_distinct_pinned_model_family,
 };
 pub use spotlight::{
     SpotlightBlock, SpotlightOutput, SpotlightingMode, SpotlightingSeed, spotlight_block,
     strip_marker_shapes, system_prompt_instruction, tool_hook_session_context,
 };
 pub use streaming::{
-    DEFAULT_HOLD_BACK_BYTES, DEFAULT_MAX_BUFFERED_RESPONSE_BYTES, DEFAULT_MAX_TOOL_CALL_BYTES,
-    DEFAULT_POLICY_NOTICE, StreamAction, StreamFilter, StreamFilterConfig, StreamFindingKind,
-    ToolCallDeltaBuffer, ToolDeltaError, scan_whole_tool_result,
+    DEFAULT_HOLD_BACK_BYTES, DEFAULT_MAX_BUFFERED_RESPONSE_BYTES, DEFAULT_MAX_STREAM_BYTES,
+    DEFAULT_MAX_TOOL_CALL_BYTES, DEFAULT_POLICY_NOTICE, StreamAction, StreamFilter,
+    StreamFilterConfig, StreamFindingKind, ToolCallDeltaBuffer, ToolDeltaError,
+    scan_whole_tool_result,
 };
 pub use zones::{
     ArgZoneIndex, ArgZoneResolution, BlockAttribution, BlockOrigin, BlockProvenanceTracker,

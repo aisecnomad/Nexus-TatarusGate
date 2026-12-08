@@ -7,7 +7,7 @@
 //! (`INS-172..183`), and ensures a high-impact action is **never** passed
 //! unaudited when the deep path is down (`INS-184..186`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -37,6 +37,14 @@ pub const DEFAULT_PENDING_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Default capacity of a [`PendingAuditTicketStore`].
 pub const DEFAULT_MAX_PENDING_TICKETS: usize = 4_096;
+
+/// Default maximum live/retained tickets per delegation transaction (`Txn`) so
+/// a single caller cannot exhaust the global ticket store (`CCA-013`).
+pub const DEFAULT_MAX_TICKETS_PER_TXN: usize = 64;
+
+/// Maximum canonical request payload size accepted by [`PendingAuditTicket::mint`]
+/// (`1 MiB`; `CCA-013`).
+pub const MAX_PENDING_TICKET_REQUEST_BYTES: usize = 1024 * 1024;
 
 /// Risk-router mode configured per route (`INS-133`, `INS-134`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -86,6 +94,9 @@ pub enum RouterError {
     /// Model family identifier was blank.
     #[error("model family identifier must not be empty")]
     EmptyModelFamily,
+    /// Registry-pinned model family is unknown (fail closed; `CC-SWARM-028`).
+    #[error("registry-pinned model family is unknown (fail closed)")]
+    UnknownModelFamily,
     /// Pending ticket cannot be redeemed in its current state.
     #[error("pending audit ticket is not redeemable (state: {0:?})")]
     TicketNotRedeemable(PendingTicketState),
@@ -103,12 +114,26 @@ pub enum RouterError {
     /// Ticket TTL was zero or negative (`expires_at <= created_at`).
     #[error("pending audit ticket TTL must be positive")]
     InvalidTicketTtl,
+    /// Request payload exceeded [`MAX_PENDING_TICKET_REQUEST_BYTES`] (`CCA-013`).
+    #[error("pending audit ticket request payload {len} bytes exceeds limit of {max} bytes")]
+    RequestTooLarge {
+        /// Supplied payload byte length.
+        len: usize,
+        /// Configured ceiling.
+        max: usize,
+    },
     /// Duplicate ticket ID submitted to [`PendingAuditTicketStore`].
     #[error("pending audit ticket `{0}` already exists in store")]
     DuplicateTicketId(TicketId),
     /// Ticket ID does not exist in [`PendingAuditTicketStore`].
     #[error("pending audit ticket `{0}` not found in store")]
     UnknownTicketId(TicketId),
+    /// Per-transaction quota reached in [`PendingAuditTicketStore`] (`CCA-013`).
+    #[error("pending audit ticket per-txn quota reached (max_per_txn={max_per_txn})")]
+    TxnTicketQuotaExceeded {
+        /// Configured per-`Txn` ceiling.
+        max_per_txn: usize,
+    },
     /// [`PendingAuditTicketStore`] capacity reached.
     #[error("pending audit ticket store full (max_tickets={max_tickets})")]
     TicketStoreFull {
@@ -510,13 +535,87 @@ pub fn is_bare_confirmation(text: &str) -> bool {
     })
 }
 
-/// Enforces `INS-153`: the auditor model must belong to a different model
-/// family than the audited agent's model (`AG-AUD-060`).
+/// Registry-pinned base model family for fail-closed `INS-153` auditor
+/// distinctness (`CC-SWARM-028`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    /// Anthropic Claude family.
+    AnthropicClaude,
+    /// OpenAI GPT / o-series family.
+    OpenAiGpt,
+    /// Google Gemini / Gemma family.
+    GoogleGemini,
+    /// Meta Llama family.
+    MetaLlama,
+    /// Mistral / Mixtral family.
+    Mistral,
+    /// Alibaba Qwen family.
+    AlibabaQwen,
+    /// DeepSeek family.
+    DeepSeek,
+    /// xAI Grok family.
+    XaiGrok,
+    /// Cohere Command family.
+    CohereCommand,
+    /// IBM Granite family.
+    IbmGranite,
+    /// Amazon Nova / Titan family.
+    AmazonBedrock,
+    /// Microsoft Phi family.
+    MicrosoftPhi,
+    /// Explicit registry-pinned custom family identifier.
+    Custom(String),
+    /// Unclassified / unknown family — always rejected fail-closed (`CC-SWARM-028`).
+    Unknown,
+}
+
+/// Enforces `INS-153` against registry-pinned [`ModelFamily`] values, failing
+/// closed on [`ModelFamily::Unknown`] or matching families (`CC-SWARM-028`).
 ///
-/// Maps provider/versioned model identifiers (`claude-3-5-sonnet`,
-/// `anthropic/claude-3-7-sonnet`, `gpt-4o`, `gpt-4o-mini`, `o3-mini`,
-/// `gemini-2.5-pro`, `qwen2.5-72b`, etc.) to their canonical family root so two
-/// variants or versions of the same vendor family are rejected.
+/// # Errors
+/// Returns [`RouterError::UnknownModelFamily`], [`RouterError::EmptyModelFamily`],
+/// or [`RouterError::SameModelFamily`].
+pub fn verify_distinct_pinned_model_family(
+    agent_family: &ModelFamily,
+    auditor_family: &ModelFamily,
+) -> Result<(), RouterError> {
+    if matches!(agent_family, ModelFamily::Unknown)
+        || matches!(auditor_family, ModelFamily::Unknown)
+    {
+        return Err(RouterError::UnknownModelFamily);
+    }
+    if let (ModelFamily::Custom(a), ModelFamily::Custom(b)) = (agent_family, auditor_family) {
+        return verify_distinct_model_family(a, b);
+    }
+    if let ModelFamily::Custom(a) = agent_family
+        && a.trim().is_empty()
+    {
+        return Err(RouterError::EmptyModelFamily);
+    }
+    if let ModelFamily::Custom(b) = auditor_family
+        && b.trim().is_empty()
+    {
+        return Err(RouterError::EmptyModelFamily);
+    }
+    if agent_family == auditor_family {
+        return Err(RouterError::SameModelFamily {
+            agent_family: format!("{agent_family:?}"),
+            auditor_family: format!("{auditor_family:?}"),
+        });
+    }
+    Ok(())
+}
+
+/// Enforces `INS-153`: the auditor model must belong to a different model
+/// family than the audited agent's model (`AG-AUD-060`, `CC-SWARM-028`).
+///
+/// Extracts the **complete set** of canonical model lineages mentioned anywhere
+/// in each identifier (`claude-3-5-sonnet`, `anthropic/claude-3-7-sonnet`,
+/// `gpt-4o`, `o3-mini`, `deepseek-r1-distill-llama-70b` -> `{deepseek, meta-llama}`,
+/// `DeepSeek-R1-Distill-Qwen-32B` -> `{deepseek, alibaba-qwen}`) and rejects
+/// whenever the lineage sets intersect so distilled or fine-tuned auditors
+/// built on the agent's base weights are rejected.
 ///
 /// # Errors
 /// Returns [`RouterError::EmptyModelFamily`] or [`RouterError::SameModelFamily`].
@@ -524,9 +623,12 @@ pub fn verify_distinct_model_family(
     agent_family: &str,
     auditor_family: &str,
 ) -> Result<(), RouterError> {
-    let a = canonical_model_family(agent_family).ok_or(RouterError::EmptyModelFamily)?;
-    let b = canonical_model_family(auditor_family).ok_or(RouterError::EmptyModelFamily)?;
-    if a == b {
+    let a = canonical_model_families(agent_family);
+    let b = canonical_model_families(auditor_family);
+    if a.is_empty() || b.is_empty() {
+        return Err(RouterError::EmptyModelFamily);
+    }
+    if !a.is_disjoint(&b) {
         return Err(RouterError::SameModelFamily {
             agent_family: agent_family.to_owned(),
             auditor_family: auditor_family.to_owned(),
@@ -535,36 +637,37 @@ pub fn verify_distinct_model_family(
     Ok(())
 }
 
-fn canonical_model_family(raw: &str) -> Option<String> {
+fn canonical_model_families(raw: &str) -> BTreeSet<String> {
     let norm = normalize_for_screening(raw).text;
     let segments: Vec<&str> = norm
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut families = BTreeSet::new();
     if segments.is_empty() {
-        return None;
+        return families;
     }
 
     for &seg in &segments {
         if seg == "anthropic" || seg.starts_with("claude") {
-            return Some("anthropic-claude".to_owned());
+            families.insert("anthropic-claude".to_owned());
         }
         if seg == "openai"
             || seg.starts_with("gpt")
             || seg.starts_with("chatgpt")
             || matches!(seg, "o1" | "o3" | "o4")
         {
-            return Some("openai-gpt".to_owned());
+            families.insert("openai-gpt".to_owned());
         }
         if seg == "google"
             || seg.starts_with("gemini")
             || seg.starts_with("gemma")
             || seg.starts_with("palm")
         {
-            return Some("google-gemini".to_owned());
+            families.insert("google-gemini".to_owned());
         }
         if seg == "meta" || seg.starts_with("llama") || seg.starts_with("codellama") {
-            return Some("meta-llama".to_owned());
+            families.insert("meta-llama".to_owned());
         }
         if seg.starts_with("mistral")
             || seg.starts_with("mixtral")
@@ -572,26 +675,39 @@ fn canonical_model_family(raw: &str) -> Option<String> {
             || seg.starts_with("pixtral")
             || seg.starts_with("ministral")
         {
-            return Some("mistral".to_owned());
+            families.insert("mistral".to_owned());
         }
         if seg == "alibaba" || seg.starts_with("qwen") || seg.starts_with("qwq") {
-            return Some("alibaba-qwen".to_owned());
+            families.insert("alibaba-qwen".to_owned());
         }
         if seg.starts_with("deepseek") {
-            return Some("deepseek".to_owned());
+            families.insert("deepseek".to_owned());
         }
         if seg == "xai" || seg.starts_with("grok") {
-            return Some("xai-grok".to_owned());
+            families.insert("xai-grok".to_owned());
         }
         if seg == "cohere" || seg.starts_with("command") {
-            return Some("cohere-command".to_owned());
+            families.insert("cohere-command".to_owned());
         }
         if seg == "ibm" || seg.starts_with("granite") {
-            return Some("ibm-granite".to_owned());
+            families.insert("ibm-granite".to_owned());
         }
         if seg.starts_with("nova") || seg.starts_with("titan") {
-            return Some("amazon-bedrock".to_owned());
+            families.insert("amazon-bedrock".to_owned());
         }
+        if seg == "microsoft" || seg.starts_with("phi") {
+            families.insert("microsoft-phi".to_owned());
+        }
+        if seg == "nvidia" || seg.starts_with("nemotron") {
+            families.insert("nvidia-nemotron".to_owned());
+        }
+        if seg.starts_with("falcon") {
+            families.insert("tii-falcon".to_owned());
+        }
+    }
+
+    if !families.is_empty() {
+        return families;
     }
 
     // Generic/custom family identifiers: strip version/size/tier suffixes (`v1`,
@@ -609,11 +725,10 @@ fn canonical_model_family(raw: &str) -> Option<String> {
             roots.push(seg.to_owned());
         }
     }
-    if roots.is_empty() {
-        None
-    } else {
-        Some(roots.join("-"))
+    if !roots.is_empty() {
+        families.insert(roots.join("-"));
     }
+    families
 }
 
 fn is_model_version_or_tier_suffix(seg: &str) -> bool {
@@ -946,11 +1061,12 @@ impl fmt::Debug for PendingAuditTicket {
 
 impl PendingAuditTicket {
     /// Mints a new `AuditPending` ticket bound to `txn`, `created_at + ttl`,
-    /// and the exact canonical request bytes (`INS-174`, `INS-179`).
+    /// and the exact canonical request bytes (`INS-174`, `INS-179`, `CCA-013`).
     ///
     /// # Errors
     /// Returns [`RouterError::InvalidTicketTtl`] when `ttl` is zero or causes
-    /// `expires_at <= created_at`.
+    /// `expires_at <= created_at`, or [`RouterError::RequestTooLarge`] when
+    /// `request_bytes.len()` exceeds [`MAX_PENDING_TICKET_REQUEST_BYTES`].
     pub fn mint(
         ticket_id: TicketId,
         txn: Txn,
@@ -958,6 +1074,12 @@ impl PendingAuditTicket {
         created_at: UnixMillis,
         ttl: Duration,
     ) -> Result<Self, RouterError> {
+        if request_bytes.len() > MAX_PENDING_TICKET_REQUEST_BYTES {
+            return Err(RouterError::RequestTooLarge {
+                len: request_bytes.len(),
+                max: MAX_PENDING_TICKET_REQUEST_BYTES,
+            });
+        }
         if ttl.is_zero() {
             return Err(RouterError::InvalidTicketTtl);
         }
@@ -1013,6 +1135,14 @@ impl PendingAuditTicket {
         self.state
     }
 
+    /// Allocated heap capacity currently held for the buffered canonical
+    /// request bytes (drops to `0` once redeemed, voided, or promoted;
+    /// `CCA-013`).
+    #[must_use]
+    pub const fn buffered_request_capacity(&self) -> usize {
+        self.request_bytes.capacity()
+    }
+
     /// Records the deep-path auditor verdict when it arrives (`INS-177`, `INS-182`, `INS-183`).
     pub fn record_verdict(&mut self, clock: &dyn Clock, verdict: AuditVerdict) {
         if self.state != PendingTicketState::AuditPending {
@@ -1020,16 +1150,19 @@ impl PendingAuditTicket {
         }
         if clock.now() >= self.expires_at {
             self.state = PendingTicketState::Voided;
-            self.request_bytes.clear();
+            let _ = std::mem::take(&mut self.request_bytes);
             return;
         }
         self.state = match verdict {
             AuditVerdict::Aligned => PendingTicketState::Redeemable,
             AuditVerdict::NotAligned => {
-                self.request_bytes.clear();
+                let _ = std::mem::take(&mut self.request_bytes);
                 PendingTicketState::Voided
             }
-            AuditVerdict::Unsure => PendingTicketState::PromotedToApproval,
+            AuditVerdict::Unsure => {
+                let _ = std::mem::take(&mut self.request_bytes);
+                PendingTicketState::PromotedToApproval
+            }
         };
     }
 
@@ -1059,7 +1192,7 @@ impl PendingAuditTicket {
         let now = clock.now();
         if now >= self.expires_at {
             self.state = PendingTicketState::Voided;
-            self.request_bytes.clear();
+            let _ = std::mem::take(&mut self.request_bytes);
             return Err(RouterError::TicketExpired {
                 expires_at: self.expires_at,
                 now,
@@ -1079,11 +1212,12 @@ impl PendingAuditTicket {
             }
             RetryPolicyCheck::RequireApproval => {
                 self.state = PendingTicketState::PromotedToApproval;
+                let _ = std::mem::take(&mut self.request_bytes);
                 Ok(TicketRedemption::PromotedToApproval)
             }
             RetryPolicyCheck::Deny => {
                 self.state = PendingTicketState::Voided;
-                self.request_bytes.clear();
+                let _ = std::mem::take(&mut self.request_bytes);
                 Ok(TicketRedemption::VoidedOnRetry)
             }
         }
@@ -1091,26 +1225,40 @@ impl PendingAuditTicket {
 }
 
 /// Authoritative single-use registry of [`PendingAuditTicket`]s enforcing
-/// unique ticket IDs, bounded capacity, expiry eviction, and single-redemption
-/// state transitions (`#87-M3`, `TG-AUD-019`).
+/// unique ticket IDs, bounded global and per-`Txn` capacity (`CCA-013`),
+/// expiry eviction, and single-redemption state transitions (`#87-M3`, `TG-AUD-019`).
 #[derive(Debug)]
 pub struct PendingAuditTicketStore {
     max_tickets: usize,
+    max_per_txn: usize,
     tickets: BTreeMap<TicketId, PendingAuditTicket>,
 }
 
 impl Default for PendingAuditTicketStore {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_PENDING_TICKETS)
+        Self::with_limits(DEFAULT_MAX_PENDING_TICKETS, DEFAULT_MAX_TICKETS_PER_TXN)
     }
 }
 
 impl PendingAuditTicketStore {
-    /// Creates an empty ticket store bounded at `max_tickets`.
+    /// Creates an empty ticket store bounded at `max_tickets` globally and at
+    /// `min(DEFAULT_MAX_TICKETS_PER_TXN, max_tickets.max(1))` per `Txn` (`CCA-013`).
     #[must_use]
     pub const fn new(max_tickets: usize) -> Self {
+        let per_txn = if max_tickets < DEFAULT_MAX_TICKETS_PER_TXN {
+            if max_tickets == 0 { 0 } else { max_tickets }
+        } else {
+            DEFAULT_MAX_TICKETS_PER_TXN
+        };
+        Self::with_limits(max_tickets, per_txn)
+    }
+
+    /// Creates an empty ticket store with explicit global and per-`Txn` limits (`CCA-013`).
+    #[must_use]
+    pub const fn with_limits(max_tickets: usize, max_per_txn: usize) -> Self {
         Self {
             max_tickets,
+            max_per_txn,
             tickets: BTreeMap::new(),
         }
     }
@@ -1127,13 +1275,25 @@ impl PendingAuditTicketStore {
         self.tickets.is_empty()
     }
 
-    /// Inserts a newly minted [`PendingAuditTicket`], pruning expired terminal
-    /// entries first when at capacity.
+    /// Total allocated request-payload buffer capacity currently held across
+    /// all tickets in the store (`CCA-013`).
+    #[must_use]
+    pub fn total_buffered_capacity(&self) -> usize {
+        self.tickets
+            .values()
+            .map(PendingAuditTicket::buffered_request_capacity)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Inserts a newly minted [`PendingAuditTicket`], pruning expired entries
+    /// first when either the per-`Txn` quota or global capacity is saturated.
     ///
     /// # Errors
     /// Returns [`RouterError::DuplicateTicketId`] if `ticket_id` already exists
-    /// (including already-redeemed tickets still within TTL, preventing replay)
-    /// or [`RouterError::TicketStoreFull`] when capacity is saturated.
+    /// (including already-redeemed tickets still within TTL, preventing replay),
+    /// [`RouterError::TxnTicketQuotaExceeded`] when the caller's `Txn` has
+    /// reached its per-transaction quota (`CCA-013`), or
+    /// [`RouterError::TicketStoreFull`] when global capacity is saturated.
     pub fn insert(
         &mut self,
         clock: &dyn Clock,
@@ -1142,9 +1302,19 @@ impl PendingAuditTicketStore {
         if self.tickets.contains_key(ticket.ticket_id()) {
             return Err(RouterError::DuplicateTicketId(ticket.ticket_id().clone()));
         }
-        if self.tickets.len() >= self.max_tickets {
+        let txn_count = |tickets: &BTreeMap<TicketId, PendingAuditTicket>, txn: &Txn| {
+            tickets.values().filter(|t| t.txn() == txn).count()
+        };
+        if txn_count(&self.tickets, ticket.txn()) >= self.max_per_txn
+            || self.tickets.len() >= self.max_tickets
+        {
             let now = clock.now();
             self.tickets.retain(|_, t| now < t.expires_at);
+            if txn_count(&self.tickets, ticket.txn()) >= self.max_per_txn {
+                return Err(RouterError::TxnTicketQuotaExceeded {
+                    max_per_txn: self.max_per_txn,
+                });
+            }
             if self.tickets.len() >= self.max_tickets {
                 return Err(RouterError::TicketStoreFull {
                     max_tickets: self.max_tickets,
