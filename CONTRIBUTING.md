@@ -12,7 +12,7 @@ TatarusGate follows [ADR 0001 — Language follows the plane](docs/adr/0001-lang
 |-----------|----------|--------------|
 | Data plane, Engine, Token Service, Revocation Service, Approval, Inspection core, Audit/WAL, Vault/Federation adapters, CLI (`tatarusctl`) | Rust `1.100.0` (MSRV `1.97`, pinned in `rust-toolchain.toml`) | `cargo test --workspace --locked` |
 | Off-path control plane reconciler (`controller/`) | Go `1.24+` (stdlib-only, zero third-party deps) | `go -C controller test -race ./...` |
-| Decision conformance suite (`conformance/`) | TypeScript (`Node 22.6+`; `Node 24` in CI) | `(cd conformance && npm ci --ignore-scripts && npm test --ignore-scripts)` |
+| Decision conformance suite (`conformance/`) | TypeScript (`Node 22.6+`; `Node 24` in CI) | `(cd conformance && npm test --ignore-scripts)` |
 | Contract oracles (`contracts/`) | Go + Python | `(cd contracts/jcs/go && go test ./...)` |
 | Reference gateway (`reference/`), local drills (`examples/`), and traceability tooling (`tools/traceability/`) | Python `3.12+` | `python3 examples/local_drill.py` |
 | Parse-surface fuzz targets (`fuzz/`) | Rust nightly (`nightly-2026-12-06`) + `cargo-fuzz` | `(cd fuzz && cargo +nightly-2026-12-06 fuzz run fuzz_canon_parse -- -max_total_time=60)` |
@@ -50,8 +50,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 go -C controller vet ./... && go -C controller test -race -count=1 ./...
 (cd contracts/jcs/go && go test ./...)
 
-# Decision conformance vectors (TypeScript)
-(cd conformance && npm ci && npm test)
+# Decision conformance vectors (TypeScript; zero dependencies, no package-lock.json)
+(cd conformance && npm test --ignore-scripts)
 
 # Reference gateway (Python oracle; see reference/README.md for venv setup)
 (cd reference && .venv/bin/python -m pytest tests/)

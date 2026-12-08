@@ -536,7 +536,7 @@ impl Registry {
 
     /// The tool `tool` of `backend` (internal [`BackendEntry`] or [`RemoteSaasMcpEntry`])
     /// as approved by reviewers at `now`, failing closed (`None`) when `backend` is quarantined
-    /// ([`ReviewStatus::tools_hidden`]; `M-141-1`, `TG-AUD-069`).
+    /// ([`ReviewStatus::tools_hidden`]; `MED-026`, `MED-027`).
     #[must_use]
     pub fn tool_at(
         &self,
@@ -562,7 +562,7 @@ impl Registry {
     }
 
     /// The approved, pinned tool definition at `now`, returning `None` when `backend` is
-    /// unknown or quarantined (`M-141-1`, `TG-AUD-069`).
+    /// unknown or quarantined (`MED-026`, `MED-027`).
     #[must_use]
     pub fn approved_definition_at(
         &self,
@@ -609,7 +609,7 @@ impl Registry {
     }
 
     /// The tools of `backend` covered by `scope` at `now`, ordered by name, returning an empty
-    /// list when `backend` is unknown or quarantined (`M-141-1`, `TG-AUD-069`).
+    /// list when `backend` is unknown or quarantined (`MED-026`, `MED-027`).
     #[must_use]
     pub fn tools_in_scope_at(
         &self,
@@ -635,7 +635,7 @@ impl Registry {
     }
 
     /// The scope that covers `tool` at `backend` at `now`, failing closed (`None`) when
-    /// `backend` is unknown or quarantined (`M-141-1`, `TG-AUD-069`).
+    /// `backend` is unknown or quarantined (`MED-026`, `MED-027`).
     #[must_use]
     pub fn scope_of_at(
         &self,
