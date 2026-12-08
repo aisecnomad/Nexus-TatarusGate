@@ -279,10 +279,16 @@ evidence:
   tests:
   - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
   - tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec
+  - tatarus-envoy::differential_replay::stream_that_skips_the_response_is_refused_before_any_credential_is_minted
+  - tatarus-envoy::wire_rehearsal_template::wire_rehearsal_template_skips_the_response_and_the_audit_refuses_it
   shows: '`process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8
     over `tatarus-pep`''s typestate transitions: request-path allow/deny/pause, dispatch-time revocation
     recheck, and response-path release, withhold (`403 ResponseWithheld`) and high-impact uncertain-outcome
-    handling (`504 OutcomeUnknown` carrying the operation ID).
+    handling (`504 OutcomeUnknown` carrying the operation ID). `audit_envoy_config` and `audit_stream_settings`
+    refuse every `ProcessingMode` in which `ext_proc` would not be given the response headers, body and
+    trailers (`ResponseNotProcessed`), including the stock-Envoy wire rehearsal template''s `response_header_mode:
+    SKIP` / `response_body_mode: NONE`, and such a stream is refused before the Engine or Token Service
+    is called.
 
     '
   not_shown: 'A live Envoy `ext_proc` gRPC server connected to a running Engine process and end-to-end
@@ -295,11 +301,13 @@ evidence:
   - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
   - tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout
   - tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec
-  - tatarus-envoy::property_invariants::buffered_timeout_must_exceed_or_equal_inspection_deadline
+  - tatarus-envoy::property_invariants::buffered_timeout_must_exceed_inspection_deadline
+  - tatarus-envoy::lib::config::tests::message_timeout_exemption_needs_both_bodies_held_full_duplex
   shows: '`audit_envoy_config` and `audit_stream_settings` reject Envoy''s inherited 200 ms default (`None`)
     and any explicit `message_timeout` shorter than `required_inspection_deadline` (250 ms fast path,
-    1,250 ms with inline deep path) on `Buffered` routes, while exempting `FullDuplexStreamed { server_holds_body_until_checked:
-    true }` from per-message timeouts.
+    1,250 ms with inline deep path) on `Buffered` routes, while exempting from per-message timeouts only
+    a route whose request AND response bodies are both `FullDuplexStreamed { server_holds_body_until_checked:
+    true }`.
 
     '
   not_shown: 'Reading live Envoy admin configuration from a running proxy or measuring a 900 ms inspection
@@ -326,9 +334,11 @@ evidence:
   - tatarus-envoy::lib::config::tests::valid_envoy_1_40_buffered_config_passes_conformance
   - tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout
   - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
-  shows: '`ExtProcBodyMode::is_permitted`, `audit_envoy_config` and `audit_stream_settings` accept only
-    `Buffered` and `FullDuplexStreamed { server_holds_body_until_checked: true }`, rejecting `FullDuplexStreamed
-    { server_holds_body_until_checked: false }` and every other mode.
+  - tatarus-envoy::lib::config::tests::response_headers_and_body_must_reach_the_processing_server
+  shows: '`ExtProcBodyMode::is_permitted`, `audit_envoy_config` and `audit_stream_settings` accept, for
+    the request body and for the response body independently, only `Buffered` and `FullDuplexStreamed
+    { server_holds_body_until_checked: true }`, rejecting `FullDuplexStreamed { server_holds_body_until_checked:
+    false }` and every other mode in either direction.
 
     '
   not_shown: 'Streaming chunks through a live Envoy full-duplex route to confirm no byte reaches a backend
@@ -354,9 +364,13 @@ evidence:
   covers: partial
   tests:
   - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+  - tatarus-envoy::lib::config::tests::per_route_override_cannot_weaken_the_governed_mode
   - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+  - tatarus-envoy::property_invariants::route_override_is_refused_exactly_when_its_mode_is_not_governed
   shows: '`audit_envoy_config` reports every non-empty `disabled_route_overrides` entry on `ext_authz`
-    or `ext_proc`, and `audit_stream_settings` refuses any stream with `route_bypass_detected`.
+    or `ext_proc`, and `audit_stream_settings` refuses any stream with `route_bypass_detected`. A per-route
+    `ext_proc` override of `processing_mode` or `failure_mode_allow` is refused, naming the route, exactly
+    when the route would then fall below the governed-route requirements (`ExtProcOverrideWeakensRoute`).
 
     '
   not_shown: 'The Kubernetes controller rejecting a route CRD with per-route filter disables, or observing
@@ -367,11 +381,13 @@ evidence:
   covers: partial
   tests:
   - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+  - tatarus-envoy::differential_replay::stream_that_skips_the_response_is_refused_before_any_credential_is_minted
   - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
   shows: '`process_ext_proc_request` audits `StreamSettings` before invoking the Engine or Token Service;
-    on any misconfiguration (plain streamed, partial, observability mode, missing inbound-Authorization
-    stripping, `failure_mode_allow`, short timeout, or route bypass) it returns `ExtProcRequestOutcome::MisconfiguredStream`
-    with zero `TokenExchangePort` calls and no credential mutation.
+    on any misconfiguration (plain streamed, partial, observability mode, a request or response part
+    not sent to `ext_proc`, missing inbound-Authorization stripping, `failure_mode_allow`, short timeout,
+    or route bypass) it returns `ExtProcRequestOutcome::MisconfiguredStream` with zero `TokenExchangePort`
+    calls and no credential mutation.
 
     '
   not_shown: 'Extracting `StreamSettings` from a live Envoy gRPC stream metadata / xDS inspection channel
@@ -383,10 +399,19 @@ evidence:
   tests:
   - tatarus-envoy::lib::config::tests::valid_envoy_1_40_buffered_config_passes_conformance
   - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+  - tatarus-envoy::lib::config::tests::audit_refuses_config_that_skips_the_response_like_the_wire_rehearsal_template
+  - tatarus-envoy::lib::config::tests::per_route_override_cannot_weaken_the_governed_mode
+  - tatarus-envoy::lib::config::tests::ext_authz_must_answer_an_authorizer_failure_with_503
+  - tatarus-envoy::lib::config::tests::ext_proc_settings_that_bypass_or_disguise_mediation_are_refused
   - tatarus-envoy::property_invariants::envoy_version_floor_is_strictly_1_40
   shows: '`audit_envoy_config` checks an `EnvoyRuntimeConfig` snapshot against version, failure mode,
-    body mode, observability mode, per-message timeout, inbound `Authorization` stripping and per-route
-    bypass overrides, returning every concrete `ConfigViolation` found.
+    all six `ext_proc` processing modes (request and response header, body and trailer), observability
+    mode, per-message timeout, inbound `Authorization` stripping, `ext_authz` and `ext_proc` `status_on_error`
+    (must be 503), `ext_proc` `disable_immediate_response` (must be false, or every refusal is ignored),
+    `mutation_rules.disallow_is_error` (must be true), `processing_request_modifier` and `on_processing_response`
+    (must be unset), per-route bypass overrides and per-route `ext_proc` overrides (named by route, including
+    a `grpc_service` or `processing_request_modifier` override), returning every concrete `ConfigViolation`
+    found.
 
     '
   not_shown: 'Polling a running Envoy instance''s `/config_dump` admin endpoint and wiring violations
@@ -398,17 +423,37 @@ evidence:
   tests:
   - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
   - tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent
+  - tatarus-envoy::differential_replay::gate7_records_wal_intent_before_token_exchange_and_exposes_operation_on_failure
+  - tatarus-envoy::differential_replay::each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent
+  - tatarus-envoy::differential_replay::a_hop_budget_the_engine_target_cannot_spend_is_refused_before_the_intent
+  - tatarus-envoy::differential_replay::a_binding_for_another_backend_is_refused_before_the_intent_and_the_exchange
   - tatarus-envoy::lib::headers::tests::credential_rejects_crlf_and_redacts_in_debug
   - tatarus-envoy::property_invariants::credential_rejects_control_or_whitespace_and_never_leaks_in_debug
   shows: 'After `Cleared::revocation` succeeds, `process_ext_proc_request` calls `TokenExchangePort` for
     the target backend audience and returns a `HeaderMutation` stripping inbound `authorization` and setting
     the short-lived exchanged `Bearer` credential (rejecting CRLF/control characters and redacting tokens
     in `Debug`). On Token Service failure it closes the operation as `NotSent` and returns `503 DependencyUnavailable`
-    with `Retry-After`.
+    with `Retry-After`. Every request-path entry point takes a `DispatchIntentPort`, and the dispatch
+    intent is recorded before every exchange (the replay harness counts one intent per exchange); a Receipt
+    WAL that cannot record it means the Token Service is never asked (`503 RecordUnavailable`, or `403
+    PolicyError` on a malformed reply). The `Ports` of every `ext_proc` entry point must also answer the
+    Registry audience of the call''s route (`RouteAudiencePort`): an `ExchangeBinding` whose audience is not
+    that one (a binding for backend B on a call the Engine allowed to backend A), or a route with none, is
+    refused `403 PolicyError` with zero intents and zero exchanges, through both `run_envoy_request_path` and
+    `process_ext_proc_request`. A call the Engine resolved to an agent with `hops_left` zero is refused
+    `403 HopBudgetExhausted`, and any `hops_left` above the platform ceiling `403 PolicyError`, before the
+    intent or the exchange, by the Engine''s target and not the adapter''s. `ExchangedCredential` is not `Clone`
+    (a `compile_fail` doctest) and has no equality.
 
     '
   not_shown: 'Calling the production Token Service over mTLS and forwarding the mutated request through
-    a live Envoy proxy to a backend fixture.
+    a live Envoy proxy to a backend fixture. The binding''s audience is compared with the Registry audience
+    the adapter''s `RouteAudiencePort` gives the call''s route, not with the Engine''s decision, because `tatarus_pep::Target`
+    carries no audience; a lookup that itself answers the wrong audience is not caught. `hops_left` is the
+    adapter''s and is not compared with the token, because `TokenFacts` carries no hop claim (the token exchange
+    spends the hop from the verified parent token itself). That the credential and the header values are wiped on drop is a property
+    of their types (`Zeroizing`, a `Drop` that zeroizes) and is not observed by a test; copies the adapter
+    makes for the gRPC reply are outside this crate.
 
     '
 - requirement: MODE-087
@@ -430,23 +475,42 @@ evidence:
   tests:
   - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
   - tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent
+  - tatarus-envoy::differential_replay::envoy_request_path_strips_underscore_and_mcp_smuggled_headers_end_to_end
+  - tatarus-envoy::differential_replay::each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent
+  - tatarus-envoy::differential_replay::inbound_header_names_are_never_empty
+  - tatarus-envoy::differential_replay::inbound_header_names_must_hold_the_method_and_path_pseudo_headers
+  - tatarus-envoy::differential_replay::separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner
+  - tatarus-envoy::lib::headers::tests::every_separator_spelling_of_an_untrusted_name_is_stripped
   shows: 'No caller token is ever forwarded: `HeaderMutation::strip_untrusted()` strips inbound `authorization`
     and identity headers, `ExchangedCredential` is injected only after Gate 7 exchange succeeds, and misconfigured
-    or failed-exchange streams return zero credentials.
+    or failed-exchange streams return zero credentials. Every request-path entry point (`check_ext_authz`,
+    `process_ext_proc_request`, `run_envoy_request_path`) takes the request''s `InboundHeaderNames`, which
+    cannot be built without the `:method` and `:path` pseudo-headers Envoy always sends (an empty or hand-written
+    list is refused), so each filter also strips the untrusted prefixes and every spelling that differs from
+    a stripped name only in its separators or a CGI `HTTP_` prefix: names are folded (every run of non-alphanumeric
+    bytes to one `-`, separators at either end and `http-` dropped) before matching, so `X_Tatarus_Subject`,
+    `X.Tatarus.Subject`, `x__tatarus_subject`, `X--Tatarus-Subject`, `HTTP_X_TATARUS_SUBJECT` and `Authoriza.tion`
+    are stripped by both filters and the combined runner, for every listed name and prefix, while ordinary
+    headers such as `content-type`, `x-request-id`, `x.request.id` and `HTTP_X_REQUEST_ID` pass.
 
     '
   not_shown: 'Live Envoy route bypass tests confirming the backend fixture receives no `Authorization`
-    header when `ext_proc` is turned off in Envoy''s config.
+    header when `ext_proc` is turned off in Envoy''s config. Whether the adapter passes every header name
+    Envoy sent: the crate refuses a list without `:method` and `:path`, which catches an empty or hand-written
+    list, but not one that keeps the pseudo-headers and drops other names.
 
     '
 - requirement: MODE-097
   covers: partial
   tests:
   - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+  - tatarus-envoy::differential_replay::envoy_forward_replaces_client_body_with_engine_authorised_payload
   shows: 'A 13-scenario differential replay harness runs identical `Call` inputs and `ScriptedPorts` through
     both native `tatarus_pep::decide` and `tatarus_envoy::run_envoy_request_path`, asserting byte-identical
-    forwarded payloads, identical verdict/reason/stage/HTTP-status/ `Retry-After`/ticket outputs, and
-    identical receipt-debt emission on every scenario.
+    upstream bytes (the fork''s dispatched payload against the body replacement and matching `content-length`
+    of Envoy''s `ext_proc` reply, which differ from the client''s original body), identical verdict/reason/stage/HTTP-status/
+    `Retry-After`/ticket outputs, and identical receipt-debt emission on every scenario. On Envoy the
+    authorised payload leaves only as that body replacement (`EnvoyForward::dispatch`).
 
     '
   not_shown: 'Replaying recorded network traffic through both a running forked gateway and a running unmodified

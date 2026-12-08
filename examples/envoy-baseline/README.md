@@ -27,6 +27,19 @@ The report records four observations from the pinned binary.
 | Simulated token-exchange outage | 503 with `Retry-After: 1` | 0 |
 | External processor transport outage | 500 | 0 |
 
+The fixture rehearses the request path only. `envoy.yaml.tmpl` is not a
+governed-route configuration: its external processor never sees the response,
+so gate 8 does not run, and `tatarus_envoy::audit_envoy_config` refuses it. The
+template's header comment lists what a governed route needs instead.
+
+The external processor answers the body with a header mutation only, so Envoy
+forwards the client's buffered body unchanged, and the backend checks exactly
+that. There is no Engine here. A governed processing server must instead
+replace the body with the Engine-authorised payload and set its content length,
+as `tatarus_envoy`'s `EnvoyForward::dispatch` hands it over: stock Envoy
+otherwise forwards the client's own body, including fields the canonical
+rebuild drops.
+
 The `Stock Envoy wire rehearsal` workflow retains only the JSON report.
 RMP-054 still requires this flow with the production Token Service and a gate 7
 trace. RMP-056 requires replaying the same recorded traffic through both deployed
