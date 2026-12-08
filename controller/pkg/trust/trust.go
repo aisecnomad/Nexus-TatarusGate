@@ -24,14 +24,24 @@ import (
 	"math/big"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/jcs"
 )
 
 const (
 	// MaxSignatures bounds the number of signatures inspected on one DSSE envelope.
 	MaxSignatures = 16
-	// MaxEncodedPayloadBytes bounds the base64 payload accepted for decoding (8 MiB).
-	MaxEncodedPayloadBytes = 8 << 20
+	// MaxDecodedPayloadBytes matches Rust tatarus-trust and controller/pkg/reconcile (8 MiB decoded).
+	MaxDecodedPayloadBytes = 8 << 20
+	// MaxEncodedPayloadBytes bounds the standard base64 payload encoding for MaxDecodedPayloadBytes.
+	MaxEncodedPayloadBytes = ((MaxDecodedPayloadBytes + 2) / 3) * 4
+	// MaxPayloadTypeLen matches tatarus-crypto::dsse::MAX_PAYLOAD_TYPE_LEN (256 B).
+	MaxPayloadTypeLen = 256
+	// MaxEnvelopeBytes bounds the serialized JSON envelope read by ParseEnvelope.
+	MaxEnvelopeBytes = MaxEncodedPayloadBytes + (64 << 10)
 
 	p256CoordLen = 32
 	p256PointLen = 65
@@ -209,6 +219,10 @@ func ParseP256Uncompressed(sec1 []byte) (*ecdsa.PublicKey, error) {
 
 // VerifyP256Fixed verifies a fixed-width 64-byte (r || s) ES256 signature over
 // SHA-256(message), enforcing 0 < r < N and 0 < s < N.
+//
+// Matching Rust aws-lc-rs (tatarus-crypto), high-S ECDSA signatures are
+// accepted; callers must never key deduplication or digests on raw ES256
+// signature bytes.
 func VerifyP256Fixed(pub *ecdsa.PublicKey, message, sig []byte) bool {
 	if len(sig) != fixedSigLen {
 		return false
@@ -266,6 +280,92 @@ type Signature struct {
 	Sig   string `json:"sig"`
 }
 
+// ParseEnvelope parses a raw JSON DSSE envelope strictly, rejecting non-objects,
+// unknown or duplicate fields at every depth, oversized payloads/signatures,
+// invalid UTF-8, lone surrogates, and trailing tokens.
+func ParseEnvelope(raw []byte) (*Envelope, error) {
+	val, err := jcs.ParseStrict(raw, jcs.ParseOptions{
+		MaxBytes: MaxEnvelopeBytes,
+		MaxDepth: 8,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: envelope must be a JSON object", ErrInvalidEnvelope)
+	}
+	if len(obj) != 3 {
+		return nil, fmt.Errorf("%w: envelope must contain exact keys payloadType, payload, signatures", ErrInvalidEnvelope)
+	}
+	ptRaw, ok := obj["payloadType"]
+	if !ok {
+		return nil, fmt.Errorf("%w: missing payloadType", ErrInvalidEnvelope)
+	}
+	pt, ok := ptRaw.(string)
+	if !ok || pt == "" || len(pt) > MaxPayloadTypeLen || !utf8.ValidString(pt) {
+		return nil, fmt.Errorf("%w: invalid payloadType", ErrInvalidEnvelope)
+	}
+	payloadRaw, ok := obj["payload"]
+	if !ok {
+		return nil, fmt.Errorf("%w: missing payload", ErrInvalidEnvelope)
+	}
+	payload, ok := payloadRaw.(string)
+	if !ok || payload == "" || len(payload) > MaxEncodedPayloadBytes {
+		return nil, fmt.Errorf("%w: invalid payload", ErrInvalidEnvelope)
+	}
+	sigsRaw, ok := obj["signatures"]
+	if !ok {
+		return nil, fmt.Errorf("%w: missing signatures", ErrInvalidEnvelope)
+	}
+	sigsList, ok := sigsRaw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: signatures must be an array", ErrInvalidEnvelope)
+	}
+	if len(sigsList) == 0 || len(sigsList) > MaxSignatures {
+		return nil, fmt.Errorf("%w: signature count %d outside 1..=%d", ErrInvalidEnvelope, len(sigsList), MaxSignatures)
+	}
+	sigs := make([]Signature, 0, len(sigsList))
+	for _, item := range sigsList {
+		sigObj, ok := item.(map[string]any)
+		if !ok || len(sigObj) != 2 {
+			return nil, fmt.Errorf("%w: signature entry must have exact keys keyid and sig", ErrInvalidEnvelope)
+		}
+		keyIDRaw, ok := sigObj["keyid"]
+		if !ok {
+			return nil, fmt.Errorf("%w: signature missing keyid", ErrInvalidEnvelope)
+		}
+		keyID, ok := keyIDRaw.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: signature keyid must be a string", ErrInvalidEnvelope)
+		}
+		sigStrRaw, ok := sigObj["sig"]
+		if !ok {
+			return nil, fmt.Errorf("%w: signature missing sig", ErrInvalidEnvelope)
+		}
+		sigStr, ok := sigStrRaw.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: signature sig must be a string", ErrInvalidEnvelope)
+		}
+		sigs = append(sigs, Signature{KeyID: keyID, Sig: sigStr})
+	}
+	return &Envelope{
+		PayloadType: pt,
+		Payload:     payload,
+		Signatures:  sigs,
+	}, nil
+}
+
+// UnmarshalJSON enforces strict DSSE parsing even when callers invoke encoding/json.
+func (e *Envelope) UnmarshalJSON(data []byte) error {
+	parsed, err := ParseEnvelope(data)
+	if err != nil {
+		return err
+	}
+	*e = *parsed
+	return nil
+}
+
 // Role names the trust-root role a signing key is authorized to perform.
 type Role string
 
@@ -275,6 +375,10 @@ const (
 	// RolePolicySigner authorizes signing policy bundles.
 	RolePolicySigner Role = "policy_signer"
 )
+
+func isValidRole(r Role) bool {
+	return r == RoleRegistryReviewer || r == RolePolicySigner
+}
 
 // Algorithm identifies a pinned signature algorithm supported by TrustRoots.
 type Algorithm string
@@ -310,19 +414,25 @@ type storedKey struct {
 }
 
 // TrustRoots holds validated signing keys used to verify DSSE quorums.
+// All methods are safe for concurrent use.
 type TrustRoots struct {
-	keys map[string]storedKey
+	mu            sync.RWMutex
+	keys          map[string]storedKey
+	byFingerprint map[[sha256.Size]byte]string
 }
 
 // NewTrustRoots creates an empty fail-closed TrustRoots bundle.
 func NewTrustRoots() *TrustRoots {
 	return &TrustRoots{
-		keys: make(map[string]storedKey),
+		keys:          make(map[string]storedKey),
+		byFingerprint: make(map[[sha256.Size]byte]string),
 	}
 }
 
 // AddKey validates and registers a TrustedKey. Rejects weak/non-canonical keys,
-// missing validity windows, missing PersonID/KeyID/Role, and duplicate KeyIDs.
+// missing validity windows, invalid PersonID/KeyID/Role, dual-algorithm key
+// structs, duplicate KeyIDs, and duplicate physical public keys (preventing
+// key-alias quorum inflation and signer audit-identity spoofing).
 func (tr *TrustRoots) AddKey(k TrustedKey) error {
 	if tr == nil {
 		return fmt.Errorf("%w: nil TrustRoots", ErrInvalidKey)
@@ -333,14 +443,11 @@ func (tr *TrustRoots) AddKey(k TrustedKey) error {
 	if !isPrintableASCII(k.PersonID, 256) {
 		return fmt.Errorf("%w: invalid person ID", ErrInvalidKey)
 	}
-	if k.Role == "" {
-		return fmt.Errorf("%w: empty role", ErrInvalidKey)
+	if !isValidRole(k.Role) {
+		return fmt.Errorf("%w: unsupported role", ErrInvalidKey)
 	}
 	if k.NotBefore.IsZero() || k.NotAfter.IsZero() || !k.NotAfter.After(k.NotBefore) {
 		return fmt.Errorf("%w: invalid key validity window", ErrInvalidKey)
-	}
-	if _, exists := tr.keys[k.KeyID]; exists {
-		return fmt.Errorf("%w: duplicate key ID %q", ErrInvalidKey, k.KeyID)
 	}
 
 	entry := storedKey{
@@ -354,6 +461,9 @@ func (tr *TrustRoots) AddKey(k TrustedKey) error {
 
 	switch k.Algorithm {
 	case AlgEd25519:
+		if k.ECDSA != nil {
+			return fmt.Errorf("%w: ed25519 key must not also set ECDSA field", ErrInvalidKey)
+		}
 		canon, err := CanonicalEd25519Bytes(k.Ed25519)
 		if err != nil {
 			return err
@@ -366,6 +476,9 @@ func (tr *TrustRoots) AddKey(k TrustedKey) error {
 		h.Write(canon[:])
 		copy(entry.fingerprint[:], h.Sum(nil))
 	case AlgES256:
+		if len(k.Ed25519) != 0 {
+			return fmt.Errorf("%w: es256 key must not also set Ed25519 field", ErrInvalidKey)
+		}
 		sec1, err := ValidateP256PublicKey(k.ECDSA)
 		if err != nil {
 			return err
@@ -383,10 +496,22 @@ func (tr *TrustRoots) AddKey(k TrustedKey) error {
 		return fmt.Errorf("%w: unsupported algorithm %q", ErrInvalidKey, k.Algorithm)
 	}
 
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
 	if tr.keys == nil {
 		tr.keys = make(map[string]storedKey)
 	}
+	if tr.byFingerprint == nil {
+		tr.byFingerprint = make(map[[sha256.Size]byte]string)
+	}
+	if _, exists := tr.keys[k.KeyID]; exists {
+		return fmt.Errorf("%w: duplicate key ID %q", ErrInvalidKey, k.KeyID)
+	}
+	if prevKeyID, dupKey := tr.byFingerprint[entry.fingerprint]; dupKey {
+		return fmt.Errorf("%w: physical public key already registered under key ID %q", ErrInvalidKey, prevKeyID)
+	}
 	tr.keys[k.KeyID] = entry
+	tr.byFingerprint[entry.fingerprint] = k.KeyID
 	return nil
 }
 
@@ -401,20 +526,23 @@ func (tr *TrustRoots) VerifyDSSE(
 	minDistinctPersons int,
 	now time.Time,
 ) ([]byte, []string, error) {
-	if tr == nil || len(tr.keys) == 0 {
+	if tr == nil {
 		return nil, nil, fmt.Errorf("%w: no trust roots configured", ErrInsufficientQuorum)
 	}
 	if minDistinctPersons < 1 {
 		return nil, nil, fmt.Errorf("%w: minDistinctPersons must be >= 1", ErrInvalidEnvelope)
 	}
-	if expectedPayloadType == "" || requiredRole == "" || now.IsZero() {
-		return nil, nil, fmt.Errorf("%w: missing expectedPayloadType, role, or verification time", ErrInvalidEnvelope)
+	if expectedPayloadType == "" || len(expectedPayloadType) > MaxPayloadTypeLen || !utf8.ValidString(expectedPayloadType) || !isValidRole(requiredRole) || now.IsZero() {
+		return nil, nil, fmt.Errorf("%w: invalid expectedPayloadType, role, or verification time", ErrInvalidEnvelope)
 	}
 	if env == nil || env.PayloadType == "" || env.Payload == "" || len(env.Signatures) == 0 {
 		return nil, nil, fmt.Errorf("%w: incomplete envelope", ErrInvalidEnvelope)
 	}
+	if len(env.PayloadType) > MaxPayloadTypeLen || !utf8.ValidString(env.PayloadType) {
+		return nil, nil, fmt.Errorf("%w: invalid envelope payloadType", ErrInvalidEnvelope)
+	}
 	if env.PayloadType != expectedPayloadType {
-		return nil, nil, fmt.Errorf("%w: got %q, want %q", ErrPayloadTypeMismatch, env.PayloadType, expectedPayloadType)
+		return nil, nil, fmt.Errorf("%w: expected %q", ErrPayloadTypeMismatch, expectedPayloadType)
 	}
 	if len(env.Signatures) > MaxSignatures {
 		return nil, nil, fmt.Errorf("%w: %d signatures exceed limit %d", ErrInvalidEnvelope, len(env.Signatures), MaxSignatures)
@@ -426,15 +554,34 @@ func (tr *TrustRoots) VerifyDSSE(
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
 	}
+	if len(payload) > MaxDecodedPayloadBytes {
+		return nil, nil, fmt.Errorf("%w: decoded payload exceeds limit", ErrInvalidEnvelope)
+	}
+
+	// Snapshot candidate keys under RLock so signature verification never holds
+	// the lock and concurrent AddKey calls cannot race on tr.keys.
+	tr.mu.RLock()
+	if len(tr.keys) == 0 {
+		tr.mu.RUnlock()
+		return nil, nil, fmt.Errorf("%w: no trust roots configured", ErrInsufficientQuorum)
+	}
+	matchedKeys := make([]*storedKey, len(env.Signatures))
+	for i, s := range env.Signatures {
+		if k, ok := tr.keys[s.KeyID]; ok {
+			cp := k
+			matchedKeys[i] = &cp
+		}
+	}
+	tr.mu.RUnlock()
 
 	nowUTC := now.UTC()
 	pae := PAE(expectedPayloadType, payload)
 	seenPersons := make(map[string]struct{}, len(env.Signatures))
 	seenKeys := make(map[[sha256.Size]byte]struct{}, len(env.Signatures))
 
-	for _, s := range env.Signatures {
-		k, ok := tr.keys[s.KeyID]
-		if !ok || k.role != requiredRole {
+	for i, s := range env.Signatures {
+		k := matchedKeys[i]
+		if k == nil || k.role != requiredRole {
 			continue
 		}
 		if nowUTC.Before(k.notBefore) || !nowUTC.Before(k.notAfter) {

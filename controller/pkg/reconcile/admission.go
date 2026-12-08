@@ -189,6 +189,7 @@ type RouteSpec struct {
 	UseHoldMode                 bool
 	RequestHeaderMode           HeaderMode
 	BodyMode                    BodyMode
+	RequestTrailerMode          TrailerMode
 	ResponseHeaderMode          HeaderMode
 	ResponseBodyMode            BodyMode
 	ResponseTrailerMode         TrailerMode
@@ -234,6 +235,7 @@ type EnvoyXdsRoute struct {
 	PerRouteProcessingModeOverride bool         `json:"per_route_processing_mode_override"`
 	RequestHeaderMode              HeaderMode   `json:"request_header_mode"`
 	BodyMode                       BodyMode     `json:"body_mode"`
+	RequestTrailerMode             TrailerMode  `json:"request_trailer_mode"`
 	ResponseHeaderMode             HeaderMode   `json:"response_header_mode"`
 	ResponseBodyMode               BodyMode     `json:"response_body_mode"`
 	ResponseTrailerMode            TrailerMode  `json:"response_trailer_mode"`
@@ -451,32 +453,36 @@ func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (
 		})
 	}
 
-	resolvedRespTrailerMode := spec.ResponseTrailerMode
-	if respFullDuplex {
-		if resolvedRespTrailerMode != TrailerModeSend {
-			violations = append(violations, AdmissionViolation{
-				Requirement: "MODE-081",
-				Field:       "response_trailer_mode",
-				Message:     fmt.Sprintf("response_trailer_mode must be %q when response_body_mode is full_duplex_streamed", TrailerModeSend),
-			})
-		}
-	} else {
-		switch resolvedRespTrailerMode {
-		case "", TrailerModeSend:
-			resolvedRespTrailerMode = TrailerModeSend
-		case TrailerModeSkip:
-			violations = append(violations, AdmissionViolation{
-				Requirement: "MODE-081",
-				Field:       "response_trailer_mode",
-				Message:     "response_trailer_mode=skip is forbidden on governed routes",
-			})
-		default:
-			violations = append(violations, AdmissionViolation{
-				Requirement: "MODE-082",
-				Field:       "response_trailer_mode",
-				Message:     fmt.Sprintf("unrecognized response_trailer_mode %q", resolvedRespTrailerMode),
-			})
-		}
+	switch spec.RequestTrailerMode {
+	case TrailerModeSend:
+	case "", TrailerModeSkip:
+		violations = append(violations, AdmissionViolation{
+			Requirement: "MODE-081",
+			Field:       "request_trailer_mode",
+			Message:     fmt.Sprintf("request_trailer_mode must be explicitly set to %q on governed routes, got %q", TrailerModeSend, spec.RequestTrailerMode),
+		})
+	default:
+		violations = append(violations, AdmissionViolation{
+			Requirement: "MODE-082",
+			Field:       "request_trailer_mode",
+			Message:     fmt.Sprintf("unrecognized request_trailer_mode %q", spec.RequestTrailerMode),
+		})
+	}
+
+	switch spec.ResponseTrailerMode {
+	case TrailerModeSend:
+	case "", TrailerModeSkip:
+		violations = append(violations, AdmissionViolation{
+			Requirement: "MODE-081",
+			Field:       "response_trailer_mode",
+			Message:     fmt.Sprintf("response_trailer_mode must be explicitly set to %q on governed routes, got %q", TrailerModeSend, spec.ResponseTrailerMode),
+		})
+	default:
+		violations = append(violations, AdmissionViolation{
+			Requirement: "MODE-082",
+			Field:       "response_trailer_mode",
+			Message:     fmt.Sprintf("unrecognized response_trailer_mode %q", spec.ResponseTrailerMode),
+		})
 	}
 
 	// MODE-079: explicit message_timeout above summed deadlines unless both directions are full-duplex streamed.
@@ -529,9 +535,10 @@ func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (
 		PerRouteProcessingModeOverride: false,
 		RequestHeaderMode:              HeaderModeSend,
 		BodyMode:                       spec.BodyMode,
+		RequestTrailerMode:             TrailerModeSend,
 		ResponseHeaderMode:             HeaderModeSend,
 		ResponseBodyMode:               spec.ResponseBodyMode,
-		ResponseTrailerMode:            resolvedRespTrailerMode,
+		ResponseTrailerMode:            TrailerModeSend,
 		ObservabilityMode:              false,
 		UseInlineDeepPath:              spec.UseInlineDeepPath,
 		UseHoldMode:                    spec.UseHoldMode,

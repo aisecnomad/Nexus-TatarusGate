@@ -46,6 +46,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -241,8 +242,6 @@ type controlEntry struct {
 	// this reading, never from a caller-supplied timestamp (M-140-2).
 	auditStartedMono time.Time
 	enforcedAt       time.Time
-	lastObservedAt   time.Time
-	lastAuditAt      time.Time
 	auditRing        []AuditRecord
 	auditHead        int
 	auditLen         int
@@ -269,7 +268,6 @@ func (e *controlEntry) clearAuditLocked() {
 	e.auditRing = nil
 	e.auditHead = 0
 	e.auditLen = 0
-	e.lastAuditAt = time.Time{}
 }
 
 func (e *controlEntry) snapshotAuditLocked() []AuditRecord {
@@ -507,10 +505,6 @@ func (c *Controller) EnterAudit(id string, now time.Time) error {
 //     `now` cannot satisfy the window, and CCA-048: `enforcedAt` and
 //     `lastTransition` are clamped to the Controller clock),
 //   - a non-nil automatic RollbackTrigger is provided.
-//
-// Per CCA-048, lastTransition and enforcedAt are clamped against the
-// Controller-clock elapsed instant (`auditStartedAt + elapsed`) so a caller-
-// supplied future timestamp can never wedge Disable or CheckRollback.
 func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now time.Time) error {
 	if now.IsZero() {
 		return ErrClockRollback
@@ -561,7 +555,6 @@ func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now ti
 	entry.trigger = trigger
 	entry.triggerGen++
 	entry.enforcedAt = stamped
-	entry.lastObservedAt = time.Time{}
 	entry.lastTransition = stamped
 	return nil
 }
@@ -593,7 +586,6 @@ func (c *Controller) Disable(id string, now time.Time) error {
 	entry.auditStartedAt = time.Time{}
 	entry.auditStartedMono = time.Time{}
 	entry.enforcedAt = time.Time{}
-	entry.lastObservedAt = time.Time{}
 	entry.clearAuditLocked()
 	entry.lastTransition = stamped
 	return nil
@@ -632,8 +624,8 @@ func invokeTriggerSafely(trig RollbackTrigger, snapshot TelemetrySnapshot) (shou
 // trigger inspecting Controller state (State, AuditEvents, ControlIDs) cannot
 // deadlock and slow triggers cannot stall concurrent Evaluate calls, and any
 // panic is converted to a fail-safe rollback. Stale telemetry older than
-// min(lastTransition, controllerClock) or prior lastObservedAt is refused with
-// ErrClockRollback so replayed snapshots cannot downgrade enforcement, while
+// min(lastTransition, controllerClock) is refused with ErrClockRollback so
+// replayed pre-enforcement snapshots cannot downgrade enforcement, while
 // clamped transition timestamps and step-back tolerance prevent CCA-048 wedges.
 // The event time is ObservedAt, lowered to the Controller clock and, after a
 // clock step-back, raised to the last transition, so RollbackEvent.OccurredAt
@@ -662,7 +654,7 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 		c.mu.RUnlock()
 		return nil, nil
 	}
-	if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) || (!entry.lastObservedAt.IsZero() && utc.Before(entry.lastObservedAt)) {
+	if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) {
 		c.mu.RUnlock()
 		return nil, ErrClockRollback
 	}
@@ -680,7 +672,7 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 		if entry.stage != StageEnforce || entry.trigger != nil {
 			return nil, nil
 		}
-		if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) || (!entry.lastObservedAt.IsZero() && utc.Before(entry.lastObservedAt)) {
+		if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) {
 			return nil, ErrClockRollback
 		}
 		stamped := c.clampTransitionTime(utc, entry.lastTransition)
@@ -688,6 +680,9 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 	}
 
 	shouldRollback, rawReason := invokeTriggerSafely(trigger, snapshot)
+	if !shouldRollback {
+		return nil, nil
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -698,12 +693,8 @@ func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*Roll
 	if entry.stage != StageEnforce || entry.triggerGen != gen {
 		return nil, nil
 	}
-	if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) || (!entry.lastObservedAt.IsZero() && utc.Before(entry.lastObservedAt)) {
+	if utc.Before(c.rollbackTelemetryFloor(entry.lastTransition)) {
 		return nil, ErrClockRollback
-	}
-	entry.lastObservedAt = utc
-	if !shouldRollback {
-		return nil, nil
 	}
 	reason := sanitizeText(rawReason, MaxRolloutReasonBytes)
 	if reason == "" {
@@ -725,7 +716,6 @@ func (c *Controller) applyRollbackLocked(entry *controlEntry, reason string, now
 	entry.trigger = nil
 	entry.triggerGen++
 	entry.enforcedAt = time.Time{}
-	entry.lastObservedAt = time.Time{}
 	entry.lastTransition = now
 	if entry.rollbackTarget == StageAudit {
 		entry.auditStartedAt = now
@@ -769,10 +759,6 @@ func (c *Controller) Evaluate(
 	if !ok {
 		c.mu.RUnlock()
 		return EvaluationResult{}, ErrControlNotFound
-	}
-	if utc.Before(entry.lastTransition) {
-		c.mu.RUnlock()
-		return EvaluationResult{}, ErrClockRollback
 	}
 	stage := entry.stage
 	if stage != StageAudit || !candidateWouldRefuse {
@@ -818,9 +804,6 @@ func (c *Controller) Evaluate(
 	if !ok {
 		return EvaluationResult{}, ErrControlNotFound
 	}
-	if utc.Before(entry.lastTransition) {
-		return EvaluationResult{}, ErrClockRollback
-	}
 	switch entry.stage {
 	case StageOff:
 		return EvaluationResult{
@@ -828,10 +811,6 @@ func (c *Controller) Evaluate(
 			Allow: true,
 		}, nil
 	case StageAudit:
-		if !entry.lastAuditAt.IsZero() && utc.Before(entry.lastAuditAt) {
-			return EvaluationResult{}, ErrClockRollback
-		}
-		entry.lastAuditAt = utc
 		entry.auditEventCount++
 		entry.appendAuditLocked(AuditRecord{
 			ControlID:         entry.id,
@@ -915,7 +894,9 @@ func (c *Controller) ControlIDs() []string {
 }
 
 // sanitizeText neutralizes terminal/log injection control bytes (< 0x20, 0x7F,
-// C1 0x80..0x9F) and caps strings to maxBytes along valid UTF-8 rune boundaries.
+// C1 0x80..0x9F), Unicode line/paragraph separators (U+2028/U+2029), and Cf
+// format/Bidi control runes, capping strings to maxBytes along valid UTF-8
+// rune boundaries.
 func sanitizeText(raw string, maxBytes int) string {
 	if maxBytes <= 0 || raw == "" {
 		return ""
@@ -928,6 +909,9 @@ func sanitizeText(raw string, maxBytes int) string {
 	b.Grow(min(len(trimmed), maxBytes))
 	for _, r := range trimmed {
 		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) {
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		if r == utf8.RuneError {

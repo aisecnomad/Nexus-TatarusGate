@@ -864,3 +864,99 @@ func TestRollbackWithoutATriggerIsStampedNoEarlierThanTheLastTransition(t *testi
 		t.Fatalf("State after rollback = %+v err=%v", st, err)
 	}
 }
+
+func TestCheckRollbackFutureHealthySnapshotAndStepBackDoNotWedge(t *testing.T) {
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+	const id = "cca048_healthy_future_and_stepback"
+	if err := c.RegisterTunable(id, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	if err := c.EnterAudit(id, baseTime); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+	tEnforce := baseTime.Add(MinAuditPeriod)
+	fc.set(tEnforce)
+	if err := c.PromoteToEnforce(id, highErrorRateTrigger(100), tEnforce); err != nil {
+		t.Fatalf("PromoteToEnforce: %v", err)
+	}
+
+	// 1. A non-tripping snapshot with a far-future ObservedAt must NOT wedge
+	// subsequent genuine outage snapshots at the real Controller time (CCA-048).
+	tCheck := tEnforce.Add(2 * time.Minute)
+	fc.set(tCheck)
+	if ev, err := c.CheckRollback(id, TelemetrySnapshot{
+		ObservedAt:    tCheck.Add(30 * 24 * time.Hour),
+		TotalRequests: 100,
+		Errors:        0,
+	}); err != nil || ev != nil {
+		t.Fatalf("healthy future snapshot: ev=%+v err=%v", ev, err)
+	}
+	// 2. An NTP step-back after a healthy poll must still permit a fresh outage rollback.
+	steppedBack := tEnforce.Add(-1 * time.Minute)
+	fc.set(steppedBack)
+	ev, err := c.CheckRollback(id, TelemetrySnapshot{
+		ObservedAt:    steppedBack,
+		TotalRequests: 100,
+		Errors:        50,
+	})
+	if err != nil || ev == nil {
+		t.Fatalf("outage snapshot after healthy future poll + NTP step-back was wedged: ev=%+v err=%v", ev, err)
+	}
+	if !ev.OccurredAt.Equal(tEnforce) {
+		t.Fatalf("OccurredAt = %v, want monotonic %v", ev.OccurredAt, tEnforce)
+	}
+}
+
+func TestStageAuditConcurrentEvaluateWithSkewedTimestampsAndBidiSanitization(t *testing.T) {
+	fc := &fakeClock{t: baseTime}
+	c, err := NewControllerWithClock(baseTime, fc.Now)
+	if err != nil {
+		t.Fatalf("NewControllerWithClock: %v", err)
+	}
+	const id = "audit_concurrent_skew"
+	if err := c.RegisterTunable(id, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	if err := c.EnterAudit(id, baseTime); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+
+	// Concurrent StageAudit evaluations with out-of-order timestamps (including
+	// slight negative clock skew) must never fail closed with ErrClockRollback.
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := 0; j < 8; j++ {
+				skew := time.Duration(worker*100-j*50) * time.Microsecond
+				res, evalErr := c.Evaluate(id, "req-\u202e\u2028spoof", true, "reason-\u2066bidi", baseTime.Add(skew))
+				if evalErr != nil {
+					errs <- evalErr
+					return
+				}
+				if !res.Allow || !res.WouldRefuse {
+					errs <- errors.New("expected StageAudit Allow=true WouldRefuse=true")
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for evalErr := range errs {
+		t.Fatalf("concurrent StageAudit Evaluate failed: %v", evalErr)
+	}
+	events, err := c.AuditEvents(id)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("AuditEvents: len=%d err=%v", len(events), err)
+	}
+	if events[0].RequestID != "req-spoof" || events[0].WouldRefuseReason != "reason-bidi" {
+		t.Fatalf("Unicode Bidi / line separator not stripped: %+v", events[0])
+	}
+}

@@ -7,7 +7,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math/big"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -120,12 +125,29 @@ func TestTrustRootsVerifyDSSE_MixedAlgorithmsQuorumDedupeExpiryAndPayloadType(t 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Different person ID reusing alice's exact physical key — must count once!
+	// Aliasing an already-registered physical public key under another KeyID/PersonID
+	// must be refused at registration time so reordered signatures can never spoof
+	// identities or inflate a 2-person quorum.
 	if err := roots.AddKey(TrustedKey{
 		KeyID: "spoof-alias", PersonID: "mallory@corp.example", Role: RoleRegistryReviewer,
 		Algorithm: AlgEd25519, Ed25519: edPub1, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
-	}); err != nil {
-		t.Fatal(err)
+	}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("duplicate physical public key alias accepted: got %v, want ErrInvalidKey", err)
+	}
+	// Dual-algorithm key struct and unknown role must be rejected.
+	if err := roots.AddKey(TrustedKey{
+		KeyID: "dual-alg", PersonID: "dan@corp.example", Role: RoleRegistryReviewer,
+		Algorithm: AlgEd25519, Ed25519: edPub2, ECDSA: &ecPriv.PublicKey,
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+	}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("dual-algorithm key accepted: got %v, want ErrInvalidKey", err)
+	}
+	if err := roots.AddKey(TrustedKey{
+		KeyID: "bad-role", PersonID: "dan@corp.example", Role: Role("custom_role"),
+		Algorithm: AlgES256, ECDSA: &ecPriv.PublicKey,
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+	}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("unknown role accepted: got %v, want ErrInvalidKey", err)
 	}
 	// Genuine second reviewer using ES256 (P-256).
 	if err := roots.AddKey(TrustedKey{
@@ -133,6 +155,13 @@ func TestTrustRootsVerifyDSSE_MixedAlgorithmsQuorumDedupeExpiryAndPayloadType(t 
 		Algorithm: AlgES256, ECDSA: &ecPriv.PublicKey, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
 	}); err != nil {
 		t.Fatal(err)
+	}
+	// Duplicate ES256 physical key must also be rejected.
+	if err := roots.AddKey(TrustedKey{
+		KeyID: "bob-es256-dup", PersonID: "eve@corp.example", Role: RoleRegistryReviewer,
+		Algorithm: AlgES256, ECDSA: &ecPriv.PublicKey, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+	}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("duplicate ES256 public key accepted: got %v, want ErrInvalidKey", err)
 	}
 	// Wrong-role key must never count toward RegistryReviewer quorum.
 	otherPub, otherPriv, err := ed25519.GenerateKey(rand.Reader)
@@ -146,18 +175,18 @@ func TestTrustRootsVerifyDSSE_MixedAlgorithmsQuorumDedupeExpiryAndPayloadType(t 
 		t.Fatal(err)
 	}
 
-	const pt = "application/vnd.tatarusgate.registry.snapshot.v1+json"
+	const pt = "application/vnd.tatarusgate.registry.v1+json"
 	payload := []byte(`{"version":1,"backends":["payments"]}`)
 	encPayload := base64.StdEncoding.EncodeToString(payload)
 
-	// 1. Alice signing with both her keys + spoofed alias + wrong-role Carol still counts as 1 reviewer.
+	// 1. Alice signing with both her keys + rejected alias + wrong-role Carol still counts as 1 reviewer.
 	selfSigned := &Envelope{
 		PayloadType: pt,
 		Payload:     encPayload,
 		Signatures: []Signature{
+			signEd25519(pt, payload, "spoof-alias", edPriv1),
 			signEd25519(pt, payload, "alice-ed", edPriv1),
 			signEd25519(pt, payload, "alice-ed-2", edPriv2),
-			signEd25519(pt, payload, "spoof-alias", edPriv1),
 			signEd25519(pt, payload, "carol-policy", otherPriv),
 		},
 	}
@@ -182,13 +211,122 @@ func TestTrustRootsVerifyDSSE_MixedAlgorithmsQuorumDedupeExpiryAndPayloadType(t 
 		t.Fatalf("unexpected verification result: payload=%q reviewers=%v", gotPayload, reviewers)
 	}
 
-	// 3. PayloadType mismatch fails closed with ErrPayloadTypeMismatch.
+	// 3. PayloadType mismatch fails closed with ErrPayloadTypeMismatch without echoing untrusted payloadType.
 	if _, _, err := roots.VerifyDSSE(validEnv, "application/vnd.other+json", RoleRegistryReviewer, 2, now); !errors.Is(err, ErrPayloadTypeMismatch) {
 		t.Fatalf("payloadType mismatch: got %v, want ErrPayloadTypeMismatch", err)
+	} else if strings.Contains(err.Error(), pt) {
+		t.Fatalf("payloadType mismatch error echoed untrusted envelope payloadType: %v", err)
 	}
 
-	// 4. Expired keys fail closed at NotAfter.
+	// 4. NotBefore and NotAfter boundaries fail closed.
+	if _, _, err := roots.VerifyDSSE(validEnv, pt, RoleRegistryReviewer, 2, now.Add(-time.Hour-time.Second)); !errors.Is(err, ErrInsufficientQuorum) {
+		t.Fatalf("not-yet-valid keys accepted: got %v, want ErrInsufficientQuorum", err)
+	}
+	if _, _, err := roots.VerifyDSSE(validEnv, pt, RoleRegistryReviewer, 2, now.Add(-time.Hour)); err != nil {
+		t.Fatalf("keys at exact NotBefore rejected: %v", err)
+	}
 	if _, _, err := roots.VerifyDSSE(validEnv, pt, RoleRegistryReviewer, 2, now.Add(time.Hour)); !errors.Is(err, ErrInsufficientQuorum) {
 		t.Fatalf("expired keys accepted: got %v, want ErrInsufficientQuorum", err)
 	}
+
+	// 5. Bounds checks: oversized signature list and invalid minDistinctPersons fail closed.
+	tooManySigs := &Envelope{PayloadType: pt, Payload: encPayload, Signatures: make([]Signature, MaxSignatures+1)}
+	if _, _, err := roots.VerifyDSSE(tooManySigs, pt, RoleRegistryReviewer, 1, now); !errors.Is(err, ErrInvalidEnvelope) {
+		t.Fatalf("oversized signatures accepted: got %v, want ErrInvalidEnvelope", err)
+	}
+	if _, _, err := roots.VerifyDSSE(validEnv, pt, RoleRegistryReviewer, 0, now); !errors.Is(err, ErrInvalidEnvelope) {
+		t.Fatalf("minDistinctPersons=0 accepted: got %v, want ErrInvalidEnvelope", err)
+	}
+}
+
+func TestParseEnvelopeStrictAndP256NegativesAndConcurrency(t *testing.T) {
+	// Strict JSON envelope parsing rejects duplicate keys, unknown fields, and oversized payloadType.
+	for _, raw := range []string{
+		`{"payloadType":"a","payloadType":"b","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}]}`,
+		`{"payloadType":"a","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}],"extra":1}`,
+		`{"payloadType":"a","payload":"e30=","signatures":[]}`,
+		fmt.Sprintf(`{"payloadType":"%s","payload":"e30=","signatures":[{"keyid":"k","sig":"AA=="}]}`, strings.Repeat("a", MaxPayloadTypeLen+1)),
+	} {
+		var env Envelope
+		if err := json.Unmarshal([]byte(raw), &env); !errors.Is(err, ErrInvalidEnvelope) {
+			t.Fatalf("json.Unmarshal(%s) = %v, want ErrInvalidEnvelope", raw, err)
+		}
+	}
+
+	// P-256 boundary checks: off-curve point, negative coord, r=0, s=0, r=N, s=N.
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateP256PublicKey(&ecdsa.PublicKey{Curve: elliptic.P256(), X: big.NewInt(1), Y: big.NewInt(2)}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("off-curve P-256 point accepted: %v", err)
+	}
+	if _, err := ValidateP256PublicKey(&ecdsa.PublicKey{Curve: elliptic.P256(), X: big.NewInt(-1), Y: big.NewInt(1)}); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("negative P-256 coord accepted: %v", err)
+	}
+	n := elliptic.P256().Params().N
+	var zeroSig [64]byte
+	if VerifyP256Fixed(&ecPriv.PublicKey, []byte("msg"), zeroSig[:]) {
+		t.Fatal("VerifyP256Fixed accepted r=0, s=0")
+	}
+	var nSig [64]byte
+	n.FillBytes(nSig[:32])
+	n.FillBytes(nSig[32:])
+	if VerifyP256Fixed(&ecPriv.PublicKey, []byte("msg"), nSig[:]) {
+		t.Fatal("VerifyP256Fixed accepted r=N, s=N")
+	}
+
+	// Concurrent AddKey and VerifyDSSE must be race-free under -race.
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	pub0, priv0, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := NewTrustRoots()
+	if err := roots.AddKey(TrustedKey{
+		KeyID: "seed", PersonID: "seed@corp.example", Role: RoleRegistryReviewer,
+		Algorithm: AlgEd25519, Ed25519: pub0, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const pt = "application/vnd.tatarusgate.registry.v1+json"
+	payload := []byte(`{"version":1}`)
+	env := &Envelope{
+		PayloadType: pt,
+		Payload:     base64.StdEncoding.EncodeToString(payload),
+		Signatures:  []Signature{signEd25519(pt, payload, "seed", priv0)},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := 0; j < 8; j++ {
+				pub, _, genErr := ed25519.GenerateKey(rand.Reader)
+				if genErr != nil {
+					t.Errorf("GenerateKey: %v", genErr)
+					return
+				}
+				_ = roots.AddKey(TrustedKey{
+					KeyID: fmt.Sprintf("w%d-k%d", worker, j), PersonID: fmt.Sprintf("u%d-%d@corp.example", worker, j),
+					Role: RoleRegistryReviewer, Algorithm: AlgEd25519, Ed25519: pub,
+					NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+				})
+			}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if _, _, verifyErr := roots.VerifyDSSE(env, pt, RoleRegistryReviewer, 1, now); verifyErr != nil {
+					t.Errorf("VerifyDSSE concurrent error: %v", verifyErr)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -29,6 +29,7 @@ func validBufferedRoute(backend string) RouteSpec {
 		UseHoldMode:                    false,
 		RequestHeaderMode:              HeaderModeSend,
 		BodyMode:                       BodyModeBuffered,
+		RequestTrailerMode:             TrailerModeSend,
 		ResponseHeaderMode:             HeaderModeSend,
 		ResponseBodyMode:               BodyModeBuffered,
 		ResponseTrailerMode:            TrailerModeSend,
@@ -55,7 +56,7 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 	if emitted.ExtAuthzFailureModeAllow || emitted.ExtProcFailureModeAllow || emitted.ObservabilityMode || emitted.AllowModeOverride || emitted.PerRouteProcessingModeOverride {
 		t.Fatalf("emitted route must never enable fail-open, observability, or mode override settings: %+v", emitted)
 	}
-	if emitted.RequestHeaderMode != HeaderModeSend || emitted.ResponseHeaderMode != HeaderModeSend || emitted.ResponseBodyMode != BodyModeBuffered || emitted.ResponseTrailerMode != TrailerModeSend {
+	if emitted.RequestHeaderMode != HeaderModeSend || emitted.RequestTrailerMode != TrailerModeSend || emitted.ResponseHeaderMode != HeaderModeSend || emitted.ResponseBodyMode != BodyModeBuffered || emitted.ResponseTrailerMode != TrailerModeSend {
 		t.Fatalf("emitted route missing explicit request/response inspection modes: %+v", emitted)
 	}
 	if !emitted.EnvoyVersion.IsSupported() {
@@ -120,7 +121,7 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 	}
 
 	// 2. Full-duplex streamed requires ServerHoldsBodyUntilChecked=true on both directions
-	// and ResponseTrailerMode=send to exempt MessageTimeoutMS (MODE-079, MODE-081, CC-SWARM-004).
+	// and Request/ResponseTrailerMode=send to exempt MessageTimeoutMS (MODE-079, MODE-081, CC-SWARM-004).
 	fd := validBufferedRoute("payments")
 	fd.BodyMode = BodyModeFullDuplexStreamed
 	fd.ResponseBodyMode = BodyModeFullDuplexStreamed
@@ -152,6 +153,8 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 		{"allow_mode_override", func(s *RouteSpec) { s.AllowModeOverride = true }, "MODE-082"},
 		{"request_header_mode_skip", func(s *RouteSpec) { s.RequestHeaderMode = HeaderModeSkip }, "MODE-081"},
 		{"request_header_mode_empty", func(s *RouteSpec) { s.RequestHeaderMode = "" }, "MODE-081"},
+		{"request_trailer_mode_skip", func(s *RouteSpec) { s.RequestTrailerMode = TrailerModeSkip }, "MODE-081"},
+		{"request_trailer_mode_empty", func(s *RouteSpec) { s.RequestTrailerMode = "" }, "MODE-081"},
 		{"response_header_mode_skip", func(s *RouteSpec) { s.ResponseHeaderMode = HeaderModeSkip }, "MODE-076"},
 		{"response_header_mode_empty", func(s *RouteSpec) { s.ResponseHeaderMode = "" }, "MODE-076"},
 		{"response_body_mode_none", func(s *RouteSpec) { s.ResponseBodyMode = BodyModeNone }, "MODE-082"},
@@ -159,6 +162,14 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 		{"response_body_mode_streamed", func(s *RouteSpec) { s.ResponseBodyMode = BodyModeStreamed }, "MODE-082"},
 		{"response_body_mode_buffered_partial", func(s *RouteSpec) { s.ResponseBodyMode = BodyModeBufferedPartial }, "MODE-082"},
 		{"response_trailer_mode_skip", func(s *RouteSpec) { s.ResponseTrailerMode = TrailerModeSkip }, "MODE-081"},
+		{"response_trailer_mode_empty", func(s *RouteSpec) { s.ResponseTrailerMode = "" }, "MODE-081"},
+		{"response_trailer_mode_unknown", func(s *RouteSpec) { s.ResponseTrailerMode = TrailerMode("bogus") }, "MODE-082"},
+		{"asymmetric_full_duplex_zero_timeout", func(s *RouteSpec) {
+			s.BodyMode = BodyModeFullDuplexStreamed
+			s.ResponseBodyMode = BodyModeBuffered
+			s.ServerHoldsBodyUntilChecked = true
+			s.MessageTimeoutMS = 0
+		}, "MODE-079"},
 		{"plain_streamed", func(s *RouteSpec) { s.BodyMode = BodyModeStreamed }, "MODE-082"},
 		{"buffered_partial", func(s *RouteSpec) { s.BodyMode = BodyModeBufferedPartial }, "MODE-082"},
 		{"inherited_200ms_default", func(s *RouteSpec) { s.MessageTimeoutMS = 0 }, "MODE-079"},
