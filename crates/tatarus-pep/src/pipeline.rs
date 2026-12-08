@@ -4,6 +4,10 @@
 //! one dependency, and returns either the next step or a [`Refused`]. The
 //! match in every step lists every case; none has a branch that lets an
 //! unexpected answer through.
+//!
+//! **Known gap:** the reservation the limiter creates is not tracked until
+//! [`Verified::admit`] receives it. Its documentation says what the adapter
+//! must do about that.
 
 use std::fmt;
 
@@ -188,13 +192,18 @@ impl<'c> Verified<'c> {
     /// as it is when the caller hangs up, the answer is lost with the wait,
     /// no sink is told and [`abandoned`](crate::abandoned) does not move.
     /// A caller could tie up its tree's budget that way until the
-    /// reservations expire. So the wait on the limiter must not be one
-    /// that a caller can cancel. Either run the request to the limiter
-    /// detached from the caller's connection, and release a reservation
-    /// that arrives after the caller has gone, or use a limiter that ties
-    /// the reservation to the request and releases it when the request is
-    /// cancelled. From the returned [`Reserved`] on, this crate tracks the
-    /// reservation.
+    /// reservations expire. From the returned [`Reserved`] on, this crate
+    /// tracks the reservation.
+    ///
+    /// # What the adapter must do
+    ///
+    /// Make the wait on the limiter one that a caller cannot cancel. Either:
+    ///
+    /// 1. run the request to the limiter detached from the caller's
+    ///    connection, and release a reservation that arrives after the
+    ///    caller has gone; or
+    /// 2. use a limiter that ties the reservation to the request and
+    ///    releases it when the request is cancelled.
     ///
     /// # Errors
     /// Returns the limit that was hit. Admission that is down, late or
@@ -370,13 +379,19 @@ impl<'c> Admitted<'c> {
     /// The tag to send with the Engine request. The Engine's reply must
     /// carry it back.
     ///
-    /// Send the request once. A client that sends it again after a broken
+    /// Send the request **once**. A client that sends it again after a broken
     /// connection, as a transport-level retry does, can make the Engine
     /// decide the call twice and open two operations under one tag. Either
     /// reply matches here, and the operation of the other is never closed.
     /// Turn automatic retries off for this request. A request that failed
     /// is a [`PortFailure`]: the call is refused as an outage, and the
     /// caller's retry is a new call with a new tag.
+    ///
+    /// `TG-AUD B2-002`: `Forward<P>` deliberately has no `Clone` or `Copy`,
+    /// so the type system prevents replaying a completed forward.  The
+    /// once-only constraint here covers the *Engine request* path before a
+    /// `Forward` is produced, where duplication is a convention-level
+    /// invariant that adapters must uphold.
     #[must_use]
     pub const fn tag(&self) -> CallTag {
         self.tag
