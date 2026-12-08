@@ -252,7 +252,8 @@ pub enum EgressDenyReason {
     DestinationNotAllowlisted,
     /// Resolved IP set was empty, or held an address the route's class refuses:
     /// any non-global address on an external route, a loopback, unspecified,
-    /// link-local or cloud-metadata address on an internal one (SSRF defense).
+    /// link-local, multicast or cloud-metadata address on an internal one (SSRF
+    /// defense).
     SsrfBlocked(OriginError),
     /// Untrusted-tier pool attempted to reach an internal backend (`DEP-035`).
     UntrustedPoolInternalBackendForbidden,
@@ -292,8 +293,8 @@ pub struct EgressRequest<'a> {
     pub path_and_query: &'a str,
     /// DNS-resolved IP addresses for `destination`. They must not be empty. On
     /// an external route they must all be globally routable; on an internal
-    /// route none may be a loopback, unspecified, link-local or cloud-metadata
-    /// address. On an allow they become the approval's
+    /// route none may be a loopback, unspecified, link-local, multicast or
+    /// cloud-metadata address. On an allow they become the approval's
     /// [`ApprovedEgressRequest::vetted_ips`], the only addresses a transport may
     /// dial.
     pub resolved_ips: &'a [IpAddr],
@@ -353,8 +354,8 @@ pub enum EgressDialError {
 ///   [`validate_internal_resolved_ips`]. Internal backends live on private
 ///   addresses, so these need not be globally routable, and an untrusted-tier
 ///   gateway never reaches them (`DEP-035`). The set is still never empty,
-///   and no address is a loopback, unspecified, link-local or cloud-metadata
-///   address, `169.254.169.254` included.
+///   and no address is a loopback, unspecified, link-local, multicast or
+///   cloud-metadata address in any spelling, `169.254.169.254` included.
 ///
 /// A transport MUST dial only [`vetted_ips`](Self::vetted_ips), on the pinned
 /// origin's port, and MUST check every address with
@@ -874,7 +875,8 @@ impl EgressGateway {
     /// mismatch, the refusal of the first of steps 1 to 5 that fails, and
     /// [`EgressDenyReason::SsrfBlocked`] if the IP set is empty, or holds a
     /// non-globally-routable address on an external route or a loopback,
-    /// unspecified, link-local or cloud-metadata address on an internal one.
+    /// unspecified, link-local, multicast or cloud-metadata address on an
+    /// internal one.
     pub fn validate_redirect_target_with_ips(
         &self,
         approved: &ApprovedEgressRequest,
@@ -952,7 +954,7 @@ impl EgressGateway {
     ///    agent, or a call the data plane classified as one (`DEL-080`).
     /// 6. SSRF check on the resolved IP addresses: never empty, globally
     ///    routable on an external route, and no loopback, unspecified,
-    ///    link-local or cloud-metadata address on an internal one. On an
+    ///    link-local, multicast or cloud-metadata address on an internal one. On an
     ///    allow, the addresses checked are the approval's
     ///    [`ApprovedEgressRequest::vetted_ips`], the only ones a transport may dial.
     /// 7. Pinned-origin credential verification (`SUP-056`, `OPS-030` — immune to bypass!).

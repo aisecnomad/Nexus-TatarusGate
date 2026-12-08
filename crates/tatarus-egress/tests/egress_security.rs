@@ -1540,8 +1540,9 @@ fn an_allowed_request_binds_its_vetted_addresses_and_refuses_any_other_dial() {
 /// globally-routable check, since internal backends live on private addresses,
 /// but its approval still names the only addresses a transport may dial, and
 /// never none. An empty set is refused as on an external route, and so is any
-/// set holding a loopback, unspecified, link-local or cloud-metadata address,
-/// in whatever IP spelling, on the first hop and on a redirect.
+/// set holding a loopback, unspecified, link-local, multicast or
+/// cloud-metadata address, in whatever IP spelling (IPv4-mapped,
+/// IPv4-compatible or NAT64), on the first hop and on a redirect.
 #[test]
 fn an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopback_or_link_local() {
     use std::net::SocketAddr;
@@ -1617,6 +1618,22 @@ fn an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopbac
         "::ffff:0.0.0.0",
         "64:ff9b::169.254.169.254",
         "fd00:ec2::254",
+        // The deprecated IPv4-compatible form names an IPv4 address too.
+        "::127.0.0.1",
+        "::169.254.169.254",
+        "::10.0.0.1",
+        // The NAT64 local-use prefix maps to an address this check cannot see.
+        "64:ff9b:1::a00:1",
+        // Multicast, reserved and broadcast are no unicast backend.
+        "224.0.0.1",
+        "239.255.255.250",
+        "255.255.255.255",
+        "240.0.0.1",
+        "ff02::1",
+        "ff05::1:3",
+        // Alibaba Cloud's metadata address, in the shared address space.
+        "100.100.100.200",
+        "::ffff:100.100.100.200",
     ] {
         let ip: IpAddr = local.parse().unwrap();
         for set in [vec![ip], vec![private, ip]] {

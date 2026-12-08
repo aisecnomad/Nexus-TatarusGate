@@ -5,7 +5,8 @@
 //!   loopback, CGNAT, link-local / cloud metadata (`169.254.169.254`,
 //!   `fd00:ec2::254`), IPv4-mapped IPv6 and NAT64 bypasses. Internal routes
 //!   ([`validate_internal_resolved_ips`]) allow private addresses but still
-//!   refuse an empty set and any loopback, link-local or cloud-metadata address.
+//!   refuse an empty set and any loopback, link-local, multicast or
+//!   cloud-metadata address, however it is spelled.
 //! - **Partner-route cryptographic message signatures** (`RMP-055`):
 //!   RFC 9421 Ed25519/ES256 outbound signing ([`sign_partner_message`])
 //!   and replay-safe inbound verification ([`PartnerMessageVerifier`]).
