@@ -33,8 +33,14 @@ use crate::merkle::{
     ConsistencyProof, InclusionProof, MerkleError, MerkleTree, verify_consistency_proof,
 };
 
-/// Schema identifier compatible with `nexus-symbiote/runtime-receipt/v1` (`OBS-040`).
-pub const RUNTIME_RECEIPT_SCHEMA: &str = "nexus-symbiote/runtime-receipt/v1";
+/// Schema identifier of a [`ReceiptBody`] (`OBS-040`, ADR 0009 amendment of 2026-12-09).
+///
+/// A TatarusGate receipt is not a `nexus-symbiote/runtime-receipt/v1` record: that profile is a
+/// flat object of exactly 28 members, signed over `schema + "\n" + body`, while this ledger signs
+/// a DSSE envelope of type [`payload_type::RECEIPT`] over a [`ReceiptEnvelopePayload`]. The
+/// schema names the body for what it is, so a verifier of either format cannot take one for the
+/// other.
+pub const RECEIPT_SCHEMA: &str = "tatarusgate/receipt/v1";
 
 /// Schema identifier for a node-signed RFC 6962 Merkle checkpoint (`OBS-072`, `OBS-073`).
 pub const CHECKPOINT_SCHEMA: &str = "tatarusgate/audit-checkpoint/v1";
@@ -134,7 +140,7 @@ pub enum ReceiptDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptBody {
-    /// Always [`RUNTIME_RECEIPT_SCHEMA`] (`OBS-040`).
+    /// Always [`RECEIPT_SCHEMA`] (`OBS-040`).
     pub schema: String,
     /// Enforcement point or Engine node workload that produced the receipt (`OBS-068`).
     pub node_id: SpiffeId,
@@ -209,7 +215,7 @@ impl ReceiptBody {
     /// # Errors
     /// Returns [`LedgerError::CanonicalEncoding`] if serialization fails.
     pub fn canonical_hash(&self) -> Result<Sha256Digest, LedgerError> {
-        if self.schema != RUNTIME_RECEIPT_SCHEMA {
+        if self.schema != RECEIPT_SCHEMA {
             return Err(LedgerError::InvalidSchema);
         }
         let bytes =
@@ -602,6 +608,10 @@ fn single_node_signature(envelope: &Envelope) -> Result<&EnvelopeSignature, Ledg
 
 fn countersignature_mismatch(what: &str) -> LedgerError {
     LedgerError::InvalidCountersignature(what.to_owned())
+}
+
+fn restore_mismatch(what: &str) -> LedgerError {
+    LedgerError::InvalidStoredRecord(what.to_owned())
 }
 
 /// Lifecycle state of a node replica's stream to the Audit Ledger (`OBS-064`, `OBS-065`).
@@ -1187,6 +1197,19 @@ pub enum LedgerError {
     /// sits in (`CCA-050`).
     #[error("invalid quarantine statement: {0}")]
     InvalidQuarantineStatement(String),
+    /// The on-disk store could not be opened, read or written. The text names the cause for an
+    /// operator; a record the store did not acknowledge is not in the ledger.
+    #[error("ledger store: {0}")]
+    Store(String),
+    /// A write to the on-disk store failed earlier in this handle's life. The handle refuses
+    /// every change until the store is opened again, which reads what is on disk
+    /// ([`crate::store::PersistentLedger`]).
+    #[error("ledger store is poisoned by an earlier failed write; open it again")]
+    StorePoisoned,
+    /// A stored or exported record does not restore onto the ledger as it stands: it names a
+    /// replica, sequence number or status the ledger's state does not admit.
+    #[error("stored record does not restore: {0}")]
+    InvalidStoredRecord(String),
     /// Underlying RFC 6962 Merkle proof error.
     #[error(transparent)]
     Merkle(#[from] MerkleError),
@@ -1845,6 +1868,314 @@ impl AuditLedger {
         cp.verify_signatures(certified.public_key(), roots)
     }
 
+    /// Restores a checkpoint record the ledger itself stored earlier, from its journal or from an
+    /// exported chain, without a Key Manager.
+    ///
+    /// Nothing in the record is trusted for being on disk. The node signature is verified
+    /// against the replica's enrolled key history at the record's `signed_at`, the payload must
+    /// be canonical, and a countersignature must bind this record and verify against a
+    /// [`RootKeyClass::LedgerCheckpoint`] root in force when the ledger signed
+    /// ([`CountersignedCheckpoint::verify_signatures`]). The record must then take the place
+    /// [`Self::submit_checkpoint`] would have given it: the next `checkpoint_seq`, a tree size no
+    /// smaller than the previous checkpoint's, a root that the stored receipts reproduce when
+    /// they cover it, and an `arrived_late` mark that its `received_at` earns. A record with the
+    /// `checkpoint_seq` of a stored checkpoint restores a status change
+    /// ([`Self::countersign_pending_checkpoints`]): it must agree with the stored record in all
+    /// but `status`, and the status may only advance. A record equal to the stored one is
+    /// accepted again and changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] for a failed signature, canonical or binding check, and
+    /// [`LedgerError::InvalidStoredRecord`] when the record does not fit the chain as it stands.
+    /// A refused record changes nothing.
+    pub fn restore_checkpoint(
+        &mut self,
+        record: &CountersignedCheckpoint,
+        roots: &TrustRoots,
+    ) -> Result<(), LedgerError> {
+        let payload = &record.payload;
+        if payload.schema != CHECKPOINT_SCHEMA {
+            return Err(LedgerError::InvalidSchema);
+        }
+        if record.node_envelope.payload_type != payload_type::CHECKPOINT {
+            return Err(LedgerError::WrongPayloadType);
+        }
+        if (payload.tree_size == 0) != payload.last_receipt_link_hash.is_none() {
+            return Err(LedgerError::CheckpointRootMismatch {
+                node_id: payload.node_id.clone(),
+                tree_size: payload.tree_size,
+            });
+        }
+        if payload.signed_at > record.received_at.plus(MAX_RECEIPT_CLOCK_SKEW) {
+            return Err(LedgerError::InvalidNodeChain(
+                CertificateError::IssuedInFuture,
+            ));
+        }
+        if let CheckpointStatus::Countersigned {
+            countersigned_at, ..
+        } = &record.status
+            && *countersigned_at < record.received_at
+        {
+            return Err(countersignature_mismatch(
+                "countersigned_at precedes received_at",
+            ));
+        }
+        let instance = payload.instance_id();
+        let node_id = instance.node_id.clone();
+        let limits = self.limits;
+        let state = self
+            .nodes
+            .get(&instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
+
+        let node_signature = single_node_signature(&record.node_envelope)?;
+        let entry = state
+            .chains_by_kid
+            .get(&node_signature.keyid)
+            .ok_or_else(|| {
+                LedgerError::InvalidSignature(
+                    "checkpoint keyid is not enrolled for this replica".to_owned(),
+                )
+            })?;
+        if !entry.is_valid_at(payload.signed_at) {
+            return Err(LedgerError::InvalidSignature(
+                "checkpoint signed_at is outside key active validity window".to_owned(),
+            ));
+        }
+        let certified = verify_node_chain(&entry.chain, roots, payload.signed_at)?;
+        if certified.subject() != &instance.node_id
+            || certified.pod_uid() != instance.pod_uid.as_ref()
+        {
+            return Err(LedgerError::InvalidSignature(
+                "checkpoint certificate (subject, pod_uid) mismatch".to_owned(),
+            ));
+        }
+        record.verify_signatures(certified.public_key(), roots)?;
+
+        let stored_index = state
+            .checkpoints
+            .binary_search_by_key(&payload.checkpoint_seq, |cp| cp.payload.checkpoint_seq)
+            .ok();
+        let chain_len = state.chain_len();
+        let covered = payload.tree_size <= state.merkle.len();
+
+        if let Some(index) = stored_index {
+            // A status change of a stored checkpoint.
+            let existing = state
+                .checkpoints
+                .get(index)
+                .ok_or_else(|| restore_mismatch("stored checkpoint vanished"))?;
+            if existing == record {
+                return Ok(());
+            }
+            if existing.payload != record.payload
+                || existing.node_envelope != record.node_envelope
+                || existing.received_at != record.received_at
+                || existing.arrived_late != record.arrived_late
+            {
+                return Err(restore_mismatch(
+                    "record differs from the stored checkpoint in more than its status",
+                ));
+            }
+            let advances = match (&existing.status, &record.status) {
+                (
+                    CheckpointStatus::PendingReceiptVerification,
+                    CheckpointStatus::PendingCountersignature
+                    | CheckpointStatus::Countersigned { .. },
+                )
+                | (
+                    CheckpointStatus::PendingCountersignature,
+                    CheckpointStatus::Countersigned { .. },
+                ) => true,
+                (
+                    CheckpointStatus::PendingReceiptVerification
+                    | CheckpointStatus::PendingCountersignature
+                    | CheckpointStatus::Countersigned { .. },
+                    _,
+                ) => false,
+            };
+            if !advances {
+                return Err(restore_mismatch(
+                    "a checkpoint status may only advance towards countersigned",
+                ));
+            }
+            if !covered {
+                return Err(restore_mismatch(
+                    "a checkpoint is verified only once the ledger holds its receipts",
+                ));
+            }
+            let previous = index
+                .checked_sub(1)
+                .and_then(|i| state.checkpoints.get(i))
+                .map(|cp| &cp.payload);
+            payload.verify_prefix(
+                &state.merkle,
+                receipt_link_at(payload.tree_size, &state.receipts, &[]),
+                previous,
+            )?;
+            let state_mut = self
+                .nodes
+                .get_mut(&instance)
+                .ok_or(LedgerError::UnenrolledNode(node_id))?;
+            if let Some(slot) = state_mut.checkpoints.get_mut(index) {
+                slot.status = record.status.clone();
+            }
+            return Ok(());
+        }
+
+        // A checkpoint the ledger has not stored: it takes the next place in the numbering.
+        let presented = state.checkpoints_presented();
+        let expected_cp_seq = u64::try_from(presented)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        if payload.checkpoint_seq != expected_cp_seq {
+            return Err(LedgerError::InvalidCheckpointSequence {
+                expected: expected_cp_seq,
+                got: payload.checkpoint_seq,
+            });
+        }
+        if presented >= limits.max_checkpoints {
+            return Err(LedgerError::CheckpointCapacityExhausted {
+                node_id,
+                capacity: limits.max_checkpoints,
+            });
+        }
+        if let Some(prev_cp) = state.checkpoints.last() {
+            let same_size_differs = payload.tree_size == prev_cp.payload.tree_size
+                && (payload.merkle_root != prev_cp.payload.merkle_root
+                    || payload.last_receipt_link_hash != prev_cp.payload.last_receipt_link_hash);
+            if payload.tree_size < prev_cp.payload.tree_size
+                || same_size_differs
+                || payload.signed_at < prev_cp.payload.signed_at
+            {
+                return Err(LedgerError::SplitViewDetected {
+                    node_id,
+                    tree_size: payload.tree_size,
+                });
+            }
+        }
+        let prev_time = state
+            .checkpoints
+            .last()
+            .map_or(state.enrolled_at, |cp| cp.received_at);
+        let next_due = prev_time
+            .plus(CHECKPOINT_INTERVAL)
+            .plus(CHECKPOINT_INTERVAL);
+        if record.arrived_late != (record.received_at >= next_due) {
+            return Err(restore_mismatch(
+                "arrived_late does not follow from received_at",
+            ));
+        }
+        if covered {
+            payload.verify_prefix(
+                &state.merkle,
+                receipt_link_at(payload.tree_size, &state.receipts, &[]),
+                state.checkpoints.last().map(|cp| &cp.payload),
+            )?;
+        } else {
+            if record.status != CheckpointStatus::PendingReceiptVerification {
+                return Err(restore_mismatch(
+                    "a checkpoint beyond the stored receipts can only await them",
+                ));
+            }
+            let ahead = payload.tree_size.saturating_sub(chain_len);
+            if ahead > limits.max_pending_distance {
+                return Err(LedgerError::CheckpointTooFarAhead {
+                    node_id,
+                    tree_size: payload.tree_size,
+                    chain_len,
+                    max_ahead: limits.max_pending_distance,
+                });
+            }
+            let pending = state.checkpoints_awaiting_receipts();
+            if pending >= limits.max_pending_checkpoints {
+                return Err(LedgerError::TooManyPendingCheckpoints { node_id, pending });
+            }
+        }
+        let state_mut = self
+            .nodes
+            .get_mut(&instance)
+            .ok_or(LedgerError::UnenrolledNode(node_id))?;
+        state_mut.checkpoints.push(record.clone());
+        Ok(())
+    }
+
+    /// Restores an operator's quarantine the ledger itself recorded earlier (`CCA-050`), from
+    /// its journal.
+    ///
+    /// The ledger's signed statement must verify and bind the record
+    /// ([`QuarantinedCheckpoint::verify_statement`]); the checkpoint it names must be stored,
+    /// still awaiting receipts, and equal to the record's copy; and the chain must hold exactly
+    /// the receipts the statement says it held, which a journal replayed in order guarantees. A
+    /// record equal to a quarantine already restored is accepted again and changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError::InvalidQuarantineStatement`] when the statement does not verify or
+    /// bind, [`LedgerError::CheckpointNotQuarantinable`] when the named checkpoint is not one the
+    /// ledger would set aside, and [`LedgerError::InvalidStoredRecord`] when the record does
+    /// not fit the chain as it stands. A refused record changes nothing.
+    pub fn restore_quarantine(
+        &mut self,
+        record: &QuarantinedCheckpoint,
+        roots: &TrustRoots,
+    ) -> Result<(), LedgerError> {
+        record.verify_statement(roots)?;
+        let instance = record.instance_id();
+        let node_id = instance.node_id.clone();
+        let checkpoint_seq = record.checkpoint.payload.checkpoint_seq;
+        let state = self
+            .nodes
+            .get(&instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
+        let refusal = |reason: QuarantineRefusal| LedgerError::CheckpointNotQuarantinable {
+            node_id: node_id.clone(),
+            checkpoint_seq,
+            reason,
+        };
+        let Some(index) = state
+            .checkpoints
+            .iter()
+            .position(|cp| cp.payload.checkpoint_seq == checkpoint_seq)
+        else {
+            let already = state
+                .quarantined_checkpoints
+                .iter()
+                .find(|q| q.checkpoint.payload.checkpoint_seq == checkpoint_seq);
+            return match already {
+                Some(existing) if existing == record => Ok(()),
+                Some(_) => Err(refusal(QuarantineRefusal::AlreadySetAside)),
+                None => Err(refusal(QuarantineRefusal::NotStored)),
+            };
+        };
+        let stored = state
+            .checkpoints
+            .get(index)
+            .ok_or_else(|| restore_mismatch("stored checkpoint vanished"))?;
+        if *stored != record.checkpoint {
+            return Err(restore_mismatch(
+                "quarantine names a checkpoint that differs from the stored one",
+            ));
+        }
+        if stored.status != CheckpointStatus::PendingReceiptVerification {
+            return Err(refusal(QuarantineRefusal::Verified));
+        }
+        if record.chain_len_at_quarantine != state.chain_len() {
+            return Err(restore_mismatch(
+                "the chain does not hold the receipts the quarantine statement records",
+            ));
+        }
+        if !awaits_receipts(stored, record.chain_len_at_quarantine) {
+            return Err(refusal(QuarantineRefusal::ReceiptsHeld));
+        }
+        let state_mut = self
+            .nodes
+            .get_mut(&instance)
+            .ok_or(LedgerError::UnenrolledNode(node_id))?;
+        state_mut.checkpoints.remove(index);
+        state_mut.quarantined_checkpoints.push(record.clone());
+        Ok(())
+    }
+
     /// Verify deferred checkpoints once their receipts arrive and retry countersigning
     /// after a Key Manager outage (`OBS-075`). Returns the number newly countersigned.
     /// Isolates failures per node so a corrupt node does not block healthy nodes (`AG-AUD-071`).
@@ -2346,6 +2677,21 @@ impl AuditLedger {
             gaps,
             quarantined_checkpoints,
         }
+    }
+
+    /// Every `(node_id, pod_uid)` replica the ledger has enrolled, in key order.
+    pub fn instances(&self) -> impl Iterator<Item = &NodeInstanceId> {
+        self.nodes.keys()
+    }
+
+    /// The chain link hash of the last receipt stored for `instance`: the value the next receipt
+    /// must carry in `prev_receipt_hash`. `None` for an unknown replica or an empty chain.
+    #[must_use]
+    pub fn last_link_hash_for_instance(&self, instance: &NodeInstanceId) -> Option<Sha256Digest> {
+        self.nodes
+            .get(instance)
+            .and_then(|s| s.receipts.last())
+            .map(|r| r.link_hash)
     }
 
     /// Returns the number of verified contiguous receipts currently stored for `instance`.

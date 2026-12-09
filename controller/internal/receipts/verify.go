@@ -1,5 +1,15 @@
-// Package receipts verifies the signed Nexus-Symbiote runtime-receipt/v1
-// profile for differential tests. Trust anchors are supplied by the caller.
+// Package receipts verifies two receipt formats, each against trust anchors
+// the caller supplies.
+//
+// VerifyExport (ledger.go) verifies the TatarusGate Audit Ledger's wire
+// format: DSSE-enveloped receipts, their hash chain and RFC 6962 checkpoints
+// with the ledger's countersignature (ADR 0009, amendment of 2026-12-09).
+//
+// Verify, VerifyExpected and VerifyChain (this file) verify the flat
+// Nexus-Symbiote runtime-receipt/v1 JSONL profile that Nexus-Symbiote itself
+// produces, for the differential tests under tests/fixtures/contracts. A
+// TatarusGate chain is not a v1 record and does not verify here; a v1 chain
+// does not verify as a TatarusGate export.
 package receipts
 
 import (

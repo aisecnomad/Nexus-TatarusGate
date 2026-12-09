@@ -250,7 +250,7 @@ pub(crate) fn sample_receipt_body_for_pod(
     let trace_hex = format!("01{:030x}", seq.max(1));
 
     ReceiptBody {
-        schema: "nexus-symbiote/runtime-receipt/v1".to_owned(),
+        schema: tatarus_audit_ledger::RECEIPT_SCHEMA.to_owned(),
         node_id: node_id.clone(),
         pod_uid,
         seq,

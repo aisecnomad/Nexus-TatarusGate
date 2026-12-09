@@ -1,0 +1,126 @@
+{
+  "schema": "tatarusgate/receipt-fixtures/v1",
+  "trust_roots": "trust-roots.json",
+  "cases": [
+    {
+      "name": "valid-chain",
+      "file": "cases/valid-chain.json",
+      "expect": "accept",
+      "why": "five receipts of a pod-bound replica with two countersigned checkpoints",
+      "summary": {
+        "count": 5,
+        "last_link_hash": "18d6a6c97ee73d2a6a11bbe5fc43ea7ee571853d407d80e1d791399a9de3149c",
+        "merkle_root": "96efb6c48dd5fd6dba7b51dcbeda44fce66fc3e3865c8060f1caab6c9045d229",
+        "checkpoints": 2
+      }
+    },
+    {
+      "name": "valid-no-pod-late-checkpoint",
+      "file": "cases/valid-no-pod-late-checkpoint.json",
+      "expect": "accept",
+      "why": "a replica with no pod uid, a checkpoint over the empty tree and one that arrived late",
+      "summary": {
+        "count": 3,
+        "last_link_hash": "951135ba75323157f0a6a34f0e81799bbf20794b3f2874ddf84e5e1a71dd08dd",
+        "merkle_root": "88ba8a81ff564381681ce3feca4bcbb743dac4d336fb6978ee0d83da4eda8076",
+        "checkpoints": 2
+      }
+    },
+    {
+      "name": "valid-deferred-countersignature",
+      "file": "cases/valid-deferred-countersignature.json",
+      "expect": "accept",
+      "why": "the ledger countersigned 22 seconds after arrival, once the Key Manager was back",
+      "summary": {
+        "count": 2,
+        "last_link_hash": "4d9b4628d34c40c5b7a304c136c77a6dd7c71f3075e8ae5881e37e4eedc1e746",
+        "merkle_root": "c3e43a3e9a4973efb4f94fc8779e6e5615c2ab5bcbfe3a400b424ff27d78bba1",
+        "checkpoints": 1
+      }
+    },
+    {
+      "name": "valid-pending-countersignature",
+      "file": "cases/valid-pending-countersignature.json",
+      "expect": "accept",
+      "why": "a node-verified checkpoint still awaiting the ledger's countersignature",
+      "summary": {
+        "count": 1,
+        "last_link_hash": "732bfa927e859e4f2b0f0e864146932125eeec3a89bf1c53ded0941225b411cb",
+        "merkle_root": "f80ffe3445c8d9a8d8872506e258941bf272754d6e09ad896ab6ff34d816e6db",
+        "checkpoints": 1
+      }
+    },
+    {
+      "name": "gap",
+      "file": "cases/gap.json",
+      "expect": "refuse",
+      "why": "receipt 3 is missing: receipt 4 does not follow receipt 2"
+    },
+    {
+      "name": "duplicate-receipt",
+      "file": "cases/duplicate-receipt.json",
+      "expect": "refuse",
+      "why": "receipt 3 appears twice"
+    },
+    {
+      "name": "fork",
+      "file": "cases/fork.json",
+      "expect": "refuse",
+      "why": "receipt 4 links to another receipt 3 than the one in the chain"
+    },
+    {
+      "name": "tampered-body",
+      "file": "cases/tampered-body.json",
+      "expect": "refuse",
+      "why": "receipt 2's decision was changed after signing; the signature no longer covers the payload"
+    },
+    {
+      "name": "bad-signature",
+      "file": "cases/bad-signature.json",
+      "expect": "refuse",
+      "why": "one bit of receipt 2's signature is flipped"
+    },
+    {
+      "name": "bad-receipt-hash",
+      "file": "cases/bad-receipt-hash.json",
+      "expect": "refuse",
+      "why": "the node signed a receipt whose receipt_hash is not the digest of its body"
+    },
+    {
+      "name": "wrong-key",
+      "file": "cases/wrong-key.json",
+      "expect": "refuse",
+      "why": "well-formed receipts signed by an Ed25519 key the replica never enrolled"
+    },
+    {
+      "name": "foreign-schema",
+      "file": "cases/foreign-schema.json",
+      "expect": "refuse",
+      "why": "a body that claims the nexus-symbiote/runtime-receipt/v1 schema inside a TatarusGate envelope"
+    },
+    {
+      "name": "bad-checkpoint-root",
+      "file": "cases/bad-checkpoint-root.json",
+      "expect": "refuse",
+      "why": "the node signed a checkpoint whose merkle_root is not the RFC 6962 root of its receipts"
+    },
+    {
+      "name": "bad-countersignature",
+      "file": "cases/bad-countersignature.json",
+      "expect": "refuse",
+      "why": "checkpoint 2's received_at was moved by one millisecond after the ledger countersigned it"
+    },
+    {
+      "name": "checkpoint-ahead",
+      "file": "cases/checkpoint-ahead.json",
+      "expect": "refuse",
+      "why": "checkpoint 2 covers five receipts and the export holds four"
+    },
+    {
+      "name": "empty",
+      "file": "cases/empty.json",
+      "expect": "refuse",
+      "why": "an export with no receipt attests nothing"
+    }
+  ]
+}

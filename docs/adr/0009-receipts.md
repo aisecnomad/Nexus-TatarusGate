@@ -64,3 +64,93 @@ Revocation service) has its own node audit key and its own chain.
 This record resolves it as described. The specification should say which
 members are in the v1 record and which are in a detail record, or the
 Nexus-Symbiote format should gain an extension member.
+
+## Amendment (2026-12-09): the wire format is the ledger's DSSE envelope
+
+Ledger item CR-17. The body above is kept as history; this section decides
+what a receipt is on the wire, because three things disagreed about it. The
+Audit Ledger (`crates/tatarus-audit-ledger`) signed a DSSE envelope whose
+payload is `{body, prev_receipt_hash, receipt_hash}` while its `schema`
+constant claimed compatibility with `nexus-symbiote/runtime-receipt/v1`; the
+Go verifier (`controller/internal/receipts`) required a flat record of exactly
+28 members signed over `schema + "\n" + body` and hashed Merkle leaves as
+`SHA-256(0x00 || receipt_hash string)`; and it checked no checkpoint
+countersignature, no node enrolment and no chain gap.
+
+### Decision
+
+There is one wire format: the one the Rust ledger emits. DSSE gives the
+signature its payload type, so a receipt can never be taken for a checkpoint
+or a certificate, and the ledger is the producer.
+
+1. **A receipt** is a DSSE v1 envelope of type
+   `application/vnd.tatarusgate.receipt.v1+json` with exactly one signature,
+   `keyid` the RFC 7638 thumbprint of the node's **Ed25519** audit key, over
+   the PAE of the payload.
+2. **The payload** is the RFC 8785 canonical JSON of
+   `{body, prev_receipt_hash?, receipt_hash}`, byte for byte: a payload that
+   is not its own canonical form is refused. `body.schema` is
+   `tatarusgate/receipt/v1`.
+3. **The hash chain.** `receipt_hash` is the hex SHA-256 of the body's
+   canonical JSON. The *link hash* of a receipt is the SHA-256 of its payload
+   bytes. `prev_receipt_hash` is the previous receipt's link hash and is
+   absent exactly when `seq` is 1; `seq` runs from 1 without a hole. A hole
+   is a gap, a `prev_receipt_hash` that names another receipt is a fork, and
+   both are refused.
+4. **The Merkle tree** is RFC 6962 over the payload bytes: a leaf is
+   `SHA-256(0x00 || payload bytes)`, an inner node `SHA-256(0x01 || left ||
+   right)`, the split at the largest power of two below the size. The leaf is
+   the bytes the signature covers, not the `receipt_hash` string.
+5. **A checkpoint** is a node-signed envelope of type
+   `application/vnd.tatarusgate.checkpoint.v1+json` over a canonical
+   `tatarusgate/audit-checkpoint/v1` payload (`checkpoint_seq`, `tree_size`,
+   `merkle_root`, `last_receipt_link_hash`, `signed_at`), stored by the ledger
+   with `received_at`, `arrived_late` and a status. When the status is
+   `countersigned`, the ledger's envelope of type
+   `application/vnd.tatarusgate.ledger-countersignature.v1+json` is signed
+   with **ES256** (fixed-width `r || s`) by the `ledger_checkpoint` root and
+   its body binds the checkpoint payload digest, the node signature digest,
+   `received_at`, `arrived_late` and `countersigned_at`. The Rust ledger
+   already made this countersignature; the Go verifier now checks it.
+6. **The export** a third party verifies is `tatarusgate/chain-export/v1`
+   (`crates/tatarus-audit-ledger/src/export.rs`): `enrolled_at`, `as_of`,
+   the node's certificate chain, the receipts in order and the checkpoint
+   records in order. A verifier holds the deployment's pinned trust roots
+   and checks the node chain (an enrolment certificate signed by an
+   `enrolment` root in force when issued, a `node_audit` certificate signed
+   by that enrolment key, both inside their windows), then every rule above.
+
+The Go verifier (`controller/internal/receipts/ledger.go`, `VerifyExport`)
+and the Rust verifier (`verify_chain_export`) implement these rules with the
+standard libraries only. The corpus under `tests/fixtures/receipts`, generated
+by the Rust test `wire_fixtures.rs` from seeded keys, holds valid chains and
+one defect each (gap, duplicate, fork, tampered body, bad signature, bad
+`receipt_hash`, unenrolled key, foreign schema, bad Merkle root, bad
+countersignature, checkpoint ahead of the chain, empty export); both sides
+must accept and refuse exactly the same cases, and `SHA256SUMS` pins the
+files.
+
+### What changes against the body of this record
+
+- The chain record is **not** a `nexus-symbiote/runtime-receipt/v1` record and
+  the constant that claimed so is gone (`RECEIPT_SCHEMA` is
+  `tatarusgate/receipt/v1`). The Nexus-Symbiote verifier does not accept a
+  TatarusGate chain. The flat v1 profile verifier in
+  `controller/internal/receipts/verify.go` stays for chains Nexus-Symbiote
+  produces (the pinned fixtures under `tests/fixtures/contracts`) and verifies
+  nothing of TatarusGate's.
+- The detail record (`tatarusgate/receipt-detail/v1`) is not needed: the body
+  carries the specification's fields directly, with the arguments as a keyed
+  hash as before.
+- Deviation D6 in `docs/kernel/deviations.md` and spec issue S3 describe the
+  superseded design; they should be re-read against this section when those
+  pages are next edited.
+
+### Persistence
+
+The ledger was an in-memory map. It now has an append-only journal on
+`tatarus_wal::FramedLog` (`crates/tatarus-audit-ledger/src/store.rs`): a
+CRC-32 per record, `fdatasync` before any change is acknowledged, and the
+WAL's recovery rule unchanged, one torn trailing record repaired and anything
+else refused. The journal is replayed through the ledger's own admission
+paths, every signature verified again, with no Key Manager at open.
