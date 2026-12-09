@@ -38,6 +38,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 
+use crate::egress::{EgressPolicy, EgressRefused};
 use crate::identity::IdentitySource;
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::{
@@ -217,6 +218,11 @@ pub enum ClientError {
     /// not run as the expected user.
     #[error("the peer on the socket is not the expected user")]
     PeerCredentials,
+    /// Nothing was sent: the address, or an address the host resolved to, is
+    /// not one the client's [`EgressPolicy`] permits, so no connection was
+    /// attempted. The error names no address: the caller has it.
+    #[error("the destination is not an address this client may connect to")]
+    EgressRefused,
     /// Nothing was sent: the deadline passed while connecting or during a
     /// handshake.
     #[error("the deadline passed before the request was written")]
@@ -240,6 +246,7 @@ impl ClientError {
             | Self::Handshake(_)
             | Self::IdentityMismatch(_)
             | Self::PeerCredentials
+            | Self::EgressRefused
             | Self::DeadlineBeforeSend
             | Self::ClosedBeforeSend(_) => Outcome::NotSent,
             Self::AfterSend(_) => Outcome::Unknown,
@@ -461,6 +468,8 @@ struct Inner {
     pool: Mutex<HashMap<Destination, Slot>>,
     /// The generation the pool was last swept for. Locked before `pool`.
     swept: Mutex<Generation>,
+    /// The addresses this client may dial, when it has a policy.
+    egress: Option<EgressPolicy>,
 }
 
 impl Inner {
@@ -710,6 +719,58 @@ where
     }
 }
 
+/// Resolves `address` and opens a TCP connection to it, under `policy` when
+/// the client has one.
+///
+/// A literal address is judged as it is, before anything else. A name is
+/// resolved first and every address it resolves to is judged; the connection
+/// is attempted only when all of them pass, because the resolver and not the
+/// client chooses which of them is dialled, so a name that resolves to one
+/// public and one private address is refused whole. The addresses are then
+/// tried in the resolver's order, as the standard library does, and the last
+/// failure is the one reported.
+async fn dial(policy: Option<&EgressPolicy>, address: &Address) -> Result<TcpStream, ClientError> {
+    let candidates = resolve(address).await.map_err(ClientError::Connect)?;
+    vet(policy, &candidates)?;
+    let mut last = None;
+    for candidate in candidates {
+        match TcpStream::connect(candidate).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(ClientError::Connect(last.unwrap_or_else(unresolved)))
+}
+
+/// The addresses to try for `address`: the literal itself, or what the
+/// system resolver gives for the name, in its order.
+async fn resolve(address: &Address) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = address.host().parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, address.port())]);
+    }
+    Ok(tokio::net::lookup_host((address.host(), address.port()))
+        .await?
+        .collect())
+}
+
+/// Judges every candidate under `policy`. Nothing is dialled when any one
+/// fails, or when there is none to dial.
+fn vet(policy: Option<&EgressPolicy>, candidates: &[SocketAddr]) -> Result<(), ClientError> {
+    if candidates.is_empty() {
+        return Err(ClientError::Connect(unresolved()));
+    }
+    if let Some(policy) = policy {
+        policy
+            .permits_all(candidates.iter().map(SocketAddr::ip))
+            .map_err(|EgressRefused| ClientError::EgressRefused)?;
+    }
+    Ok(())
+}
+
+fn unresolved() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "the host resolved to no address")
+}
+
 /// An HTTP client that speaks mutual TLS and pins servers by SPIFFE ID.
 ///
 /// Connections are kept and reused per destination, that is per address and
@@ -722,18 +783,56 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client that presents the current identity of `source` and verifies
-    /// servers against its current trust bundle.
+    /// A client that presents the current identity of `source`, verifies
+    /// servers against its current trust bundle, and connects to whatever
+    /// address it is given, with no address policy.
+    ///
+    /// This is the client for the calls the services of one deployment make
+    /// to each other, whose addresses come from the deployment's own
+    /// configuration and are normally private cluster addresses. A client
+    /// whose addresses come from data (a registry entry, a policy, a
+    /// request) is made with [`Client::with_egress_policy`], so that a
+    /// mistake in that data cannot point it at a cloud metadata service, a
+    /// service on this host or a host inside the cluster.
     #[must_use]
     pub fn new(source: Arc<IdentitySource>) -> Self {
+        Self::build(source, None)
+    }
+
+    /// A client as [`Client::new`] makes, that dials only the addresses
+    /// `policy` permits.
+    ///
+    /// A literal address is judged before anything else; a name is resolved
+    /// and every address it resolves to is judged, after the lookup and
+    /// before the connection, so that a name resolving to one public and
+    /// one private address is refused whole. A refused request fails with
+    /// [`ClientError::EgressRefused`], which names no address, and nothing
+    /// was sent. [`EgressPolicy::default`] refuses loopback, private,
+    /// link-local (the cloud metadata address included), multicast,
+    /// broadcast and unspecified addresses in both families and in the IPv6
+    /// forms that carry an IPv4 address; [`EgressPolicy::allowing`] opts
+    /// specific ranges back in.
+    #[must_use]
+    pub fn with_egress_policy(source: Arc<IdentitySource>, policy: EgressPolicy) -> Self {
+        Self::build(source, Some(policy))
+    }
+
+    fn build(source: Arc<IdentitySource>, egress: Option<EgressPolicy>) -> Self {
         let swept = Mutex::new(Generation::of(&source));
         Self {
             inner: Arc::new(Inner {
                 source,
                 pool: Mutex::new(HashMap::new()),
                 swept,
+                egress,
             }),
         }
+    }
+
+    /// The address policy this client dials under, if it has one.
+    #[must_use]
+    pub fn egress_policy(&self) -> Option<&EgressPolicy> {
+        self.inner.egress.as_ref()
     }
 
     /// Sends `request` to `destination` and returns the response head with
@@ -848,9 +947,7 @@ impl Client {
         } = Generation::of(source);
         let address = &destination.address;
         let setup = async {
-            let tcp = TcpStream::connect((address.host(), address.port()))
-                .await
-                .map_err(ClientError::Connect)?;
+            let tcp = dial(self.inner.egress.as_ref(), address).await?;
             if let Err(error) = tcp.set_nodelay(true) {
                 tracing::debug!(%error, "could not disable Nagle's algorithm");
             }
@@ -984,6 +1081,7 @@ impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
             .field("pooled_destinations", &self.inner.pool().len())
+            .field("egress_policy", &self.inner.egress)
             .finish_non_exhaustive()
     }
 }
@@ -1126,6 +1224,7 @@ mod tests {
             ClientError::Handshake(HandshakeError::NoCertificate),
             ClientError::IdentityMismatch(PeerIdentityError::UnexpectedServer),
             ClientError::PeerCredentials,
+            ClientError::EgressRefused,
             ClientError::DeadlineBeforeSend,
         ];
         for error in nothing_sent {
@@ -1182,6 +1281,121 @@ mod tests {
     }
 
     #[test]
+    fn candidates_are_vetted_as_a_set_under_the_policy_the_client_has() {
+        use crate::egress::Cidr;
+
+        let loopback: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let public: SocketAddr = "203.0.113.1:443".parse().unwrap();
+        let private: SocketAddr = "10.0.0.1:443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:169.254.169.254]:443".parse().unwrap();
+        let v6_loopback: SocketAddr = "[::1]:443".parse().unwrap();
+        // No policy: anything that resolved is dialled.
+        for candidates in [&[loopback][..], &[private, public], &[mapped]] {
+            assert!(vet(None, candidates).is_ok());
+        }
+        let strict = EgressPolicy::default();
+        assert!(vet(Some(&strict), &[public]).is_ok());
+        // A mix is refused whole, whichever comes first.
+        for refused in [
+            &[loopback][..],
+            &[private],
+            &[mapped],
+            &[v6_loopback],
+            &[public, private],
+            &[private, public],
+            &[public, public, mapped],
+        ] {
+            assert!(
+                matches!(vet(Some(&strict), refused), Err(ClientError::EgressRefused)),
+                "{refused:?}"
+            );
+        }
+        // Nothing to dial is a connection failure, with or without a policy.
+        assert!(matches!(vet(None, &[]), Err(ClientError::Connect(_))));
+        assert!(matches!(
+            vet(Some(&strict), &[]),
+            Err(ClientError::Connect(_))
+        ));
+        // An allowlisted range lets its addresses through, and no other.
+        let lab = EgressPolicy::default()
+            .allowing(Cidr::parse("10.0.0.0/8").unwrap())
+            .unwrap();
+        assert!(vet(Some(&lab), &[private, public]).is_ok());
+        assert!(matches!(
+            vet(Some(&lab), &[private, loopback]),
+            Err(ClientError::EgressRefused)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_literal_address_is_not_looked_up_and_a_name_is() {
+        let literal = resolve(&Address::new("127.0.0.1", 443).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(literal, vec!["127.0.0.1:443".parse().unwrap()]);
+        let v6 = resolve(&Address::new("::ffff:10.1.2.3", 8443).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(v6, vec!["[::ffff:10.1.2.3]:8443".parse().unwrap()]);
+        let name = resolve(&Address::new("localhost", 443).unwrap())
+            .await
+            .unwrap();
+        assert!(!name.is_empty());
+        assert!(
+            name.iter()
+                .all(|address| address.ip().is_loopback() && address.port() == 443),
+            "{name:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dialling_a_refused_address_opens_no_connection() {
+        use std::time::Duration;
+
+        use crate::egress::Cidr;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let strict = EgressPolicy::default();
+        // The literal is refused before any lookup; the name after its lookup.
+        for host in ["127.0.0.1", "localhost"] {
+            let error = dial(Some(&strict), &Address::new(host, port).unwrap())
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, ClientError::EgressRefused),
+                "{host}: {error:?}"
+            );
+            assert!(error.nothing_was_sent());
+        }
+        let nobody = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(
+            nobody.is_err(),
+            "a connection was opened to a refused address"
+        );
+        // With loopback allowed, or with no policy, the same address is
+        // dialled.
+        let lab = EgressPolicy::default()
+            .allowing(Cidr::parse("127.0.0.0/8").unwrap())
+            .unwrap();
+        let _allowed = dial(Some(&lab), &Address::new("127.0.0.1", port).unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let _plain = dial(None, &Address::new("localhost", port).unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
     fn destinations_with_different_expected_servers_do_not_share_a_pool_slot() {
         let one = destination();
         let mut other = destination();
@@ -1234,6 +1448,7 @@ mod tests {
             source: source.clone(),
             pool: Mutex::new(HashMap::new()),
             swept: Mutex::new(gen1),
+            egress: None,
         };
 
         let server_cert = ca

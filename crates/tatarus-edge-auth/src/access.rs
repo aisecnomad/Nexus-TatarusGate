@@ -20,8 +20,11 @@
 //!    exactly one value, the configured resource; `exp`, `iat`, `sub`,
 //!    `client_id` and `jti` are present; the token has not expired, is not
 //!    issued in the future and does not live longer than the issuer may
-//!    issue; `nbf`, if present, has passed. Each within the configured
-//!    leeway.
+//!    issue; `nbf`, if present, has passed. `iat`, `nbf` and `auth_time` may
+//!    be ahead of the clock by the configured leeway, which excuses a
+//!    provider's fast clock. `exp` gets the configured expiry leeway, which
+//!    is none unless configuration says otherwise: an expired token is
+//!    refused from the second it expires.
 //! 6. A confirmation (`cnf`), if present, is exactly `{"jkt": ...}`: a DPoP
 //!    key thumbprint. A token bound some other way (a certificate, a JWK) is
 //!    refused, because the edge cannot check that binding and must not
@@ -89,7 +92,8 @@ pub enum TokenRefusal {
     /// `aud` does not hold exactly one value, the configured resource.
     #[error("the access token is not for this resource alone")]
     WrongAudience,
-    /// `exp` has passed.
+    /// `exp` has passed, by more than the configured expiry leeway, which
+    /// is none by default.
     #[error("the access token has expired")]
     Expired,
     /// `nbf` has not been reached.
@@ -398,10 +402,13 @@ pub fn verify_access_token<'c>(
     if expires_at <= issued_at {
         return Err(TokenRefusal::MalformedClaims);
     }
-    let leeway = config.leeway();
-    if now >= expires_at.plus(leeway) {
+    // `exp` is judged by the edge's own clock, with no leeway unless
+    // configuration grants one; the leeway for the other dates excuses a
+    // provider whose clock runs ahead.
+    if now >= expires_at.plus(config.exp_leeway()) {
         return Err(TokenRefusal::Expired);
     }
+    let leeway = config.leeway();
     if issued_at > now.plus(leeway) {
         return Err(TokenRefusal::IssuedInFuture);
     }

@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::provider;
 use crate::uds::PeerCredPolicy;
-use crate::workload::{WorkloadApiError, connect_and_read, follow};
+use crate::workload::{WorkloadApiError, connect_and_read, follow, peer_policy_or_default};
 
 /// The largest identity file that is read, in bytes. A certificate chain or a
 /// trust bundle of this size is already far beyond anything an issuer writes.
@@ -683,9 +683,9 @@ impl IdentitySource {
     }
 
     /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving,
-    /// enforcing a default `SO_PEERCRED` policy matching the current process's
-    /// UID (`AG-AUD-052`). When `spire-agent` runs under a separate UID, call
-    /// [`Self::from_workload_api_with_peer_policy`] with that explicit policy.
+    /// checking that the agent on the socket runs as the current process's
+    /// user (`AG-AUD-052`). Where `spire-agent` runs under a separate UID,
+    /// call [`Self::from_workload_api_with_peer_policy`] with that policy.
     ///
     /// # Errors
     /// Fails if the peer violates `SO_PEERCRED` or cannot supply a currently
@@ -696,23 +696,19 @@ impl IdentitySource {
         clock: Arc<dyn Clock>,
         startup_timeout: Duration,
     ) -> Result<Arc<Self>, WorkloadApiError> {
-        let policy =
-            PeerCredPolicy::current_process().map_err(|_| WorkloadApiError::PeerCredentials)?;
-        Self::from_workload_api_with_peer_policy(
-            socket,
-            expected,
-            clock,
-            startup_timeout,
-            Some(policy),
-        )
-        .await
+        Self::from_workload_api_with_peer_policy(socket, expected, clock, startup_timeout, None)
+            .await
     }
 
     /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving,
-    /// enforcing an optional Unix `SO_PEERCRED` peer-credential policy.
+    /// checking the kernel's `SO_PEERCRED` credentials of the agent against
+    /// `peer_policy` when one is named, else against the current process's
+    /// user, as [`Self::from_workload_api`] does. `None` never skips the
+    /// check: there is no way to read credentials from a socket whose peer
+    /// was not checked, at start-up or on any later reconnect.
     ///
     /// # Errors
-    /// Fails if the agent violates `peer_policy` or cannot supply a currently
+    /// Fails if the agent violates the policy or cannot supply a currently
     /// valid credential with the requested SPIFFE identity by the startup
     /// timeout.
     pub async fn from_workload_api_with_peer_policy(
@@ -722,6 +718,7 @@ impl IdentitySource {
         startup_timeout: Duration,
         peer_policy: Option<PeerCredPolicy>,
     ) -> Result<Arc<Self>, WorkloadApiError> {
+        let peer_policy = peer_policy_or_default(peer_policy)?;
         let (stream, identity) =
             connect_and_read(&socket, &expected, startup_timeout, peer_policy).await?;
         validate_workload_time(&identity, clock.as_ref())?;

@@ -222,39 +222,46 @@ fn the_audience_is_this_resource_alone() {
 
 #[test]
 fn expiry_and_issue_times_hold_within_the_leeway() {
+    // `exp` gets no leeway by default: the token is good up to the last
+    // millisecond before it and refused from `exp` itself on.
     let token = okta_token(&claims(OKTA)); // exp = now + 290
-    assert_eq!(check_at(&token, secs(290)), Ok(()));
-    assert_eq!(check_at(&token, secs(349)), Ok(()));
-    assert_eq!(check_at(&token, secs(350)), Err(TokenRefusal::Expired));
+    assert_eq!(check_at(&token, secs(289)), Ok(()));
     assert_eq!(
-        check_at(&token, UnixMillis(secs(350).as_millis() - 1)),
+        check_at(&token, UnixMillis(secs(290).as_millis() - 1)),
         Ok(())
     );
+    assert_eq!(check_at(&token, secs(290)), Err(TokenRefusal::Expired));
+    assert_eq!(check_at(&token, secs(291)), Err(TokenRefusal::Expired));
+    assert_eq!(check_at(&token, secs(349)), Err(TokenRefusal::Expired));
 
-    // iat at most a leeway ahead of the clock.
-    let ahead = okta_with(|claims| {
-        claims["iat"] = json!(NOW_SECS + 60);
-        claims["exp"] = json!(NOW_SECS + 600);
-    });
-    assert_eq!(check(&ahead), Ok(()));
-    let further = okta_with(|claims| {
-        claims["iat"] = json!(NOW_SECS + 61);
-        claims["exp"] = json!(NOW_SECS + 600);
-    });
-    assert_eq!(check(&further), Err(TokenRefusal::IssuedInFuture));
+    // iat may be ahead of the clock by the leeway, and no more: a provider
+    // whose clock runs a second fast is not refused.
+    let ahead = |by: i64| {
+        okta_with(|claims| {
+            claims["iat"] = json!(NOW_SECS + by);
+            claims["exp"] = json!(NOW_SECS + 600);
+        })
+    };
+    assert_eq!(check(&ahead(1)), Ok(()));
+    assert_eq!(check(&ahead(60)), Ok(()));
+    assert_eq!(check(&ahead(61)), Err(TokenRefusal::IssuedInFuture));
 
     // nbf at most a leeway ahead.
     let nbf = |offset: i64| okta_with(|claims| claims["nbf"] = json!(NOW_SECS + offset));
+    assert_eq!(check(&nbf(1)), Ok(()));
     assert_eq!(check(&nbf(60)), Ok(()));
     assert_eq!(check(&nbf(61)), Err(TokenRefusal::NotYetValid));
 
-    // exp after iat, and no longer after it than the issuer may issue.
+    // exp after iat, and no longer after it than the issuer may issue: an
+    // hour by default (issuer A sets nothing), to the second.
     let backwards = okta_with(|claims| claims["exp"] = json!(NOW_SECS - 10));
     assert_eq!(check(&backwards), Err(TokenRefusal::MalformedClaims));
-    let day = okta_with(|claims| claims["exp"] = json!(NOW_SECS - 10 + 86_400));
-    assert_eq!(check(&day), Ok(()));
-    let longer = okta_with(|claims| claims["exp"] = json!(NOW_SECS - 10 + 86_401));
+    let hour = okta_with(|claims| claims["exp"] = json!(NOW_SECS - 10 + 3600));
+    assert_eq!(check(&hour), Ok(()));
+    let longer = okta_with(|claims| claims["exp"] = json!(NOW_SECS - 10 + 3601));
     assert_eq!(check(&longer), Err(TokenRefusal::LifetimeTooLong));
+    let day = okta_with(|claims| claims["exp"] = json!(NOW_SECS - 10 + 86_400));
+    assert_eq!(check(&day), Err(TokenRefusal::LifetimeTooLong));
     let mut keycloak = claims(KEYCLOAK);
     keycloak["exp"] = json!(NOW_SECS - 10 + 3601);
     assert_eq!(
@@ -276,13 +283,68 @@ fn expiry_and_issue_times_hold_within_the_leeway() {
 
 #[test]
 fn a_configured_leeway_replaces_the_default() {
+    // The leeway is for `iat`, `nbf` and `auth_time` only; configuring it
+    // away refuses a token dated a second ahead, and changes nothing for
+    // `exp`.
     let mut spec = spec();
     spec.leeway = Some(std::time::Duration::ZERO);
     let strict = EdgeConfig::new(spec).unwrap();
+    assert_eq!(strict.leeway(), std::time::Duration::ZERO);
+    let ahead = okta_with(|claims| {
+        claims["iat"] = json!(NOW_SECS + 1);
+        claims["exp"] = json!(NOW_SECS + 600);
+    });
+    assert_eq!(
+        verify_access_token(&ahead, &strict, now()).err(),
+        Some(TokenRefusal::IssuedInFuture)
+    );
+    assert!(verify_access_token(&ahead, &config(), now()).is_ok());
     let token = okta_token(&claims(OKTA));
     assert!(verify_access_token(&token, &strict, secs(289)).is_ok());
     assert_eq!(
         verify_access_token(&token, &strict, secs(290)).err(),
+        Some(TokenRefusal::Expired)
+    );
+}
+
+#[test]
+fn an_expiry_leeway_is_none_by_default_configurable_and_capped() {
+    use std::time::Duration;
+    use tatarus_edge_auth::{ConfigError, DEFAULT_EXP_LEEWAY, MAX_EXP_LEEWAY, MAX_LEEWAY};
+
+    assert_eq!(DEFAULT_EXP_LEEWAY, Duration::ZERO);
+    assert_eq!(config().exp_leeway(), Duration::ZERO);
+    let token = okta_token(&claims(OKTA)); // exp = now + 290
+
+    // The most that can be configured: the token outlives `exp` by exactly
+    // that much and not a millisecond more.
+    let mut capped = spec();
+    capped.exp_leeway = Some(MAX_EXP_LEEWAY);
+    let lenient = EdgeConfig::new(capped).unwrap();
+    assert_eq!(lenient.exp_leeway(), MAX_EXP_LEEWAY);
+    assert!(verify_access_token(&token, &lenient, secs(290)).is_ok());
+    assert!(verify_access_token(&token, &lenient, secs(319)).is_ok());
+    assert_eq!(
+        verify_access_token(&token, &lenient, secs(320)).err(),
+        Some(TokenRefusal::Expired)
+    );
+
+    // One millisecond over the cap is refused at load, so the minute of
+    // grace the old default gave cannot be configured back.
+    let mut over = spec();
+    over.exp_leeway = Some(MAX_EXP_LEEWAY + Duration::from_millis(1));
+    assert_eq!(EdgeConfig::new(over).unwrap_err(), ConfigError::ExpLeeway);
+    let mut minute = spec();
+    minute.exp_leeway = Some(Duration::from_secs(60));
+    assert_eq!(EdgeConfig::new(minute).unwrap_err(), ConfigError::ExpLeeway);
+
+    // The other leeway does not reach `exp`: five minutes of it leave an
+    // expired token refused.
+    let mut wide = spec();
+    wide.leeway = Some(MAX_LEEWAY);
+    let generous = EdgeConfig::new(wide).unwrap();
+    assert_eq!(
+        verify_access_token(&token, &generous, secs(290)).err(),
         Some(TokenRefusal::Expired)
     );
 }

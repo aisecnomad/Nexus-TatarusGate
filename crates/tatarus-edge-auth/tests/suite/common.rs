@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use tatarus_core::UnixMillis;
 use tatarus_crypto::{RsaPublicKey, SignatureAlgorithm, SigningKey, b64url_encode};
 use tatarus_edge_auth::{
-    Admitted, DpopSessions, EdgeConfig, EdgeRequest, EdgeSpec, Gate, IssuerKey, IssuerSpec,
-    MemoryDpopSessions, MemoryProofReplay, PinnedKey, ProofReplayStore, ProofUse, Refusal, Route,
-    SeenProof, SessionId, StoreUnavailable, token_hash,
+    Admitted, DEFAULT_SESSION_HOLD, DpopSessions, EdgeConfig, EdgeRequest, EdgeSpec, Gate,
+    IssuerKey, IssuerSpec, MemoryDpopSessions, MemoryProofReplay, PinnedKey, ProofReplayStore,
+    ProofUse, Refusal, Route, SeenProof, SessionId, StoreUnavailable, token_hash,
 };
 
 /// The edge's clock in every test: 2027-01-15T08:00:00Z.
@@ -193,6 +193,7 @@ pub fn spec() -> EdgeSpec {
         resource: RESOURCE.to_owned(),
         issuers: vec![okta_spec(), keycloak_spec()],
         leeway: None,
+        exp_leeway: None,
         session_hold: None,
     }
 }
@@ -213,12 +214,21 @@ pub fn dpop_route() -> Route {
 
 pub type MemoryGate = Gate<MemoryProofReplay, MemoryDpopSessions>;
 
-/// A gate whose replay memory began an hour before the tests' clock.
+/// A session store of `capacity` whose memory began two days before the
+/// tests' clock, so that its restart guard (a day, the default session hold)
+/// has lapsed and it answers from what it holds. A test of the guard itself
+/// makes its own store with [`MemoryDpopSessions::new`].
+pub fn lapsed_sessions(capacity: usize) -> MemoryDpopSessions {
+    MemoryDpopSessions::new(capacity, secs(-2 * 24 * 60 * 60), DEFAULT_SESSION_HOLD)
+}
+
+/// A gate whose replay memory began an hour before the tests' clock, over a
+/// session store whose restart guard has lapsed.
 pub fn gate() -> MemoryGate {
     Gate::new(
         config(),
         MemoryProofReplay::new(1000, secs(-3600)),
-        MemoryDpopSessions::new(1000),
+        lapsed_sessions(1000),
     )
 }
 

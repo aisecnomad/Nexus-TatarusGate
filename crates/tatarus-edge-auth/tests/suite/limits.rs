@@ -5,25 +5,32 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_edge_auth::{
-    DEFAULT_CAPACITY, DEFAULT_LEEWAY, DEFAULT_MAX_TOKEN_LIFETIME, DEFAULT_SESSION_HOLD, EdgeConfig,
-    HttpsUri, IssuerKey, MAX_CLAIM_LEN, MAX_ISSUER_LEN, MAX_ISSUERS, MAX_JTI_LEN,
-    MAX_KEYS_PER_ISSUER, MAX_KID_LEN, MAX_LEEWAY, MAX_MAX_AUTH_AGE, MAX_MAX_TOKEN_LIFETIME,
-    MAX_PROOF_JTI_LEN, MAX_PROOF_LEN, MAX_SESSION_HOLD, MAX_TOKEN_LEN, MAX_URI_LEN,
-    MIN_MAX_TOKEN_LIFETIME, MIN_SESSION_HOLD, PinnedKey, ProofRefusal, ProofRequest, TokenRefusal,
-    verify_access_token, verify_proof,
+    DEFAULT_CAPACITY, DEFAULT_EXP_LEEWAY, DEFAULT_LEEWAY, DEFAULT_MAX_TOKEN_LIFETIME,
+    DEFAULT_SESSION_HOLD, EdgeConfig, HttpsUri, IssuerKey, MAX_CLAIM_LEN, MAX_EXP_LEEWAY,
+    MAX_ISSUER_LEN, MAX_ISSUERS, MAX_JTI_LEN, MAX_KEYS_PER_ISSUER, MAX_KID_LEN, MAX_LEEWAY,
+    MAX_MAX_AUTH_AGE, MAX_MAX_TOKEN_LIFETIME, MAX_PROOF_JTI_LEN, MAX_PROOF_LEN, MAX_SESSION_HOLD,
+    MAX_TOKEN_LEN, MAX_URI_LEN, MIN_MAX_TOKEN_LIFETIME, MIN_SESSION_HOLD, PinnedKey, ProofRefusal,
+    ProofRequest, TokenRefusal, verify_access_token, verify_proof,
 };
 
 use crate::common::*;
 
 const DAY: u64 = 24 * 60 * 60;
 
+/// The values ADR 0025 gives, as amended by review CR-09: `exp` gets no
+/// leeway (the ADR's 60 s applies to `iat`, `nbf` and `auth_time` only), the
+/// default maximum lifetime is an hour rather than a day, and a day is the
+/// most that can be configured rather than a week.
 #[test]
 fn every_limit_has_the_value_adr_0025_gives() {
     assert_eq!(DEFAULT_LEEWAY, Duration::from_secs(60));
     assert_eq!(MAX_LEEWAY, Duration::from_secs(300));
-    assert_eq!(DEFAULT_MAX_TOKEN_LIFETIME, Duration::from_secs(DAY));
+    assert_eq!(DEFAULT_EXP_LEEWAY, Duration::ZERO);
+    assert_eq!(MAX_EXP_LEEWAY, Duration::from_secs(30));
+    assert!(MAX_EXP_LEEWAY < MIN_MAX_TOKEN_LIFETIME);
+    assert_eq!(DEFAULT_MAX_TOKEN_LIFETIME, Duration::from_secs(3600));
     assert_eq!(MIN_MAX_TOKEN_LIFETIME, Duration::from_secs(60));
-    assert_eq!(MAX_MAX_TOKEN_LIFETIME, Duration::from_secs(7 * DAY));
+    assert_eq!(MAX_MAX_TOKEN_LIFETIME, Duration::from_secs(DAY));
     assert_eq!(DEFAULT_SESSION_HOLD, Duration::from_secs(DAY));
     assert_eq!(MIN_SESSION_HOLD, Duration::from_secs(3600));
     assert_eq!(MAX_SESSION_HOLD, Duration::from_secs(30 * DAY));

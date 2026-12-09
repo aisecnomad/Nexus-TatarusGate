@@ -51,7 +51,7 @@ fn an_admitted_request_reports_the_token_and_the_sign_in() {
 #[test]
 fn stores_behind_references_and_arcs_are_the_same_stores() {
     let proofs = std::sync::Arc::new(MemoryProofReplay::new(10, secs(-60)));
-    let sessions = std::sync::Arc::new(MemoryDpopSessions::new(10));
+    let sessions = std::sync::Arc::new(lapsed_sessions(10));
     let by_arc = Gate::new(config(), proofs.clone(), sessions.clone());
     let by_ref = Gate::new(config(), &*proofs, &*sessions);
     let client = Client::es256();
@@ -303,7 +303,7 @@ fn a_proof_made_before_the_replay_memory_began_is_refused() {
     let gate = Gate::new(
         config(),
         MemoryProofReplay::new(100, now()),
-        MemoryDpopSessions::new(100),
+        lapsed_sessions(100),
     );
     let client = Client::es256();
     let token = okta_token(&bound(claims(OKTA), &client));
@@ -533,7 +533,7 @@ fn a_store_that_cannot_answer_admits_nothing() {
     let token = okta_token(&bound(claims(OKTA), &client));
     let bearer = okta_token(&claims(OKTA));
 
-    let no_replay = Gate::new(config(), DownStore, MemoryDpopSessions::new(10));
+    let no_replay = Gate::new(config(), DownStore, lapsed_sessions(10));
     let proof = client.proof("POST", RESOURCE, &token);
     let refusal = Req::dpop(&token, &proof)
         .admit(&no_replay, &open_route(), now())
@@ -570,7 +570,7 @@ fn a_full_store_refuses_rather_than_forgets() {
     let gate = Gate::new(
         config(),
         MemoryProofReplay::new(1, secs(-60)),
-        MemoryDpopSessions::new(10),
+        lapsed_sessions(10),
     );
     let client = Client::es256();
     let token = okta_token(&bound(claims(OKTA), &client));
@@ -590,7 +590,7 @@ fn a_full_store_refuses_rather_than_forgets() {
 #[test]
 fn refused_requests_write_nothing() {
     let proofs = MemoryProofReplay::new(100, secs(-60));
-    let sessions = MemoryDpopSessions::new(100);
+    let sessions = lapsed_sessions(100);
     let gate = Gate::new(config(), &proofs, &sessions);
     let client = Client::es256();
     let token = okta_token(&bound(claims(OKTA), &client));
@@ -637,7 +637,7 @@ fn a_configured_session_hold_is_used() {
     let gate = Gate::new(
         tatarus_edge_auth::EdgeConfig::new(spec).unwrap(),
         MemoryProofReplay::new(10, secs(-60)),
-        MemoryDpopSessions::new(10),
+        lapsed_sessions(10),
     );
     let client = Client::es256();
     let token = okta_token(&bound(claims(OKTA), &client));
@@ -668,7 +668,7 @@ fn ag_aud_054_atomic_session_hold_failure_never_burns_proof_or_partially_holds()
     // leaving 1 free slot (capacity - 1). A second distinct request needing 2 slots must
     // fail atomically with 503 BEFORE inserting either session AND WITHOUT burning its proof!
     let proofs = std::sync::Arc::new(MemoryProofReplay::new(100, secs(-60)));
-    let sessions = std::sync::Arc::new(MemoryDpopSessions::new(3));
+    let sessions = std::sync::Arc::new(lapsed_sessions(3));
     let gate = Gate::new(config(), proofs.clone(), sessions.clone());
     let client = Client::es256();
 
@@ -718,7 +718,7 @@ fn ag_aud_054_atomic_session_hold_failure_never_burns_proof_or_partially_holds()
     );
 
     // Once sessions recovers, the exact same second_proof succeeds!
-    let recovered = Gate::new(config(), proofs_down, MemoryDpopSessions::new(10));
+    let recovered = Gate::new(config(), proofs_down, lapsed_sessions(10));
     assert!(
         Req::dpop(&second_token, &second_proof)
             .admit(&recovered, &open_route(), now())
@@ -729,7 +729,7 @@ fn ag_aud_054_atomic_session_hold_failure_never_burns_proof_or_partially_holds()
 #[test]
 fn ag_aud_054_one_key_cannot_exhaust_sessions_for_other_keys() {
     let proofs = std::sync::Arc::new(MemoryProofReplay::new(100, secs(-60)));
-    let sessions = std::sync::Arc::new(MemoryDpopSessions::new(100).with_per_key_limit(2));
+    let sessions = std::sync::Arc::new(lapsed_sessions(100).with_per_key_limit(2));
     let gate = Gate::new(config(), proofs.clone(), sessions.clone());
 
     let attacker = Client::es256();
@@ -773,4 +773,60 @@ fn ag_aud_054_one_key_cannot_exhaust_sessions_for_other_keys() {
             .admit(&gate, &open_route(), now())
             .is_ok()
     );
+}
+
+/// `CCA-028`, at the gate: a session store made at a restart fails closed
+/// for bearer requests of sessions it has not seen until its guard window
+/// lapses, admits DPoP requests throughout, and reports a real hold as a
+/// hold rather than as an outage. There is no way to make a store without
+/// the guard: `MemoryDpopSessions::new` takes it.
+#[test]
+fn after_a_restart_bearer_requests_are_refused_until_the_guard_lapses_and_dpop_is_admitted() {
+    let restarted = MemoryDpopSessions::new(10, now(), Duration::from_secs(3600));
+    assert_eq!(restarted.guard_until(), secs(3600));
+    let gate = Gate::new(config(), MemoryProofReplay::new(10, secs(-60)), restarted);
+    // A bearer token of a session this store has never seen, good for the
+    // whole window.
+    let mut other = claims(OKTA);
+    other["sub"] = json!("someone-else");
+    other["sid"] = json!("sid-other");
+    other["iat"] = json!(NOW_SECS);
+    other["exp"] = json!(NOW_SECS + 3600);
+    let bearer = okta_token(&other);
+    for at in [now(), secs(1), secs(3599)] {
+        let refusal = Req::bearer(&bearer)
+            .admit(&gate, &open_route(), at)
+            .unwrap_err();
+        assert_eq!(refusal.reason(), Reason::StoreUnavailable, "{at:?}");
+        assert_eq!(refusal.status(), 503);
+    }
+
+    // A DPoP request is admitted during the window, and holds its session.
+    let client = Client::es256();
+    let bound_token = okta_token(&bound(claims(OKTA), &client));
+    let proof = client.proof("POST", RESOURCE, &bound_token);
+    assert!(
+        Req::dpop(&bound_token, &proof)
+            .admit(&gate, &open_route(), now())
+            .is_ok()
+    );
+    // That session's bearer token is refused as held, which is an answer,
+    // not an outage.
+    let same_session = okta_token(&claims(OKTA));
+    assert_eq!(
+        reason(Req::bearer(&same_session).admit(&gate, &open_route(), secs(1))),
+        Reason::SessionHeldToDpop
+    );
+
+    // Once the window has lapsed the unseen session is answered. The first
+    // token expires at that very second (an hour is also the longest a token
+    // may live), so the session presents one issued then.
+    let mut later = other.clone();
+    later["jti"] = json!(fresh_id("at"));
+    later["iat"] = json!(NOW_SECS + 3600);
+    later["exp"] = json!(NOW_SECS + 3600 + 300);
+    let admitted = Req::bearer(&okta_token(&later))
+        .admit(&gate, &open_route(), secs(3600))
+        .unwrap();
+    assert_eq!(admitted.session(), SessionId::of_sid(OKTA, "sid-other"));
 }

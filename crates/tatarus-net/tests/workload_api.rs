@@ -289,10 +289,10 @@ async fn workload_api_peer_policy_refuses_unexpected_socket_owner_before_handsha
 
     let err = match WorkloadApi::connect_with_peer_policy(
         &sock_path,
-        Some(PeerCredPolicy {
+        PeerCredPolicy {
             uid: uid.wrapping_add(1),
             gid: None,
-        }),
+        },
     )
     .await
     {
@@ -352,6 +352,77 @@ async fn peer_cred_policy_current_process_matches_own_uid_and_rejects_other_uid(
     assert!(
         !matches!(result, Err(WorkloadApiError::PeerCredentials)),
         "same-UID peer must pass default PeerCredPolicy::current_process check"
+    );
+    server.await.unwrap();
+}
+
+/// `IdentitySource::from_workload_api_with_peer_policy` applies the policy it
+/// is given, and the current process's when given none. Neither path skips
+/// the check, and a refused agent is sent no byte of the HTTP/2 preface.
+#[tokio::test]
+async fn the_identity_source_checks_the_agent_under_the_named_or_the_default_peer_policy() {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(dir.path()).unwrap().uid();
+    let expected = SpiffeId::parse("spiffe://spire-rehearsal.test/workload/server").unwrap();
+
+    // A policy naming another user: refused before anything is written.
+    let sock_path = dir.path().join("other-uid.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let (tx_bytes, rx_bytes) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = conn.read(&mut buf).await.unwrap_or(0);
+        tx_bytes.send(n).unwrap();
+    });
+    let refused = IdentitySource::from_workload_api_with_peer_policy(
+        sock_path,
+        expected.clone(),
+        Arc::new(SystemClock),
+        PROBE_TIMEOUT,
+        Some(PeerCredPolicy {
+            uid: uid.wrapping_add(1),
+            gid: None,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        refused.err(),
+        Some(WorkloadApiError::PeerCredentials)
+    ));
+    let received = tokio::time::timeout(PROBE_TIMEOUT, rx_bytes)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, 0, "a refused agent must be sent nothing");
+    server.await.unwrap();
+
+    // No policy named: the current process's user is checked, which a
+    // listener in this process satisfies, so what fails is the fake agent
+    // and not the peer check.
+    let sock_path = dir.path().join("own-uid.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = tokio::spawn(async move {
+        let (_conn, _) = listener.accept().await.unwrap();
+        // Closed at once, so the stream fails after the peer check passed.
+    });
+    let unchecked_by_name = IdentitySource::from_workload_api_with_peer_policy(
+        sock_path,
+        expected,
+        Arc::new(SystemClock),
+        PROBE_TIMEOUT,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            unchecked_by_name.err(),
+            Some(WorkloadApiError::Unavailable | WorkloadApiError::Deadline)
+        ),
+        "the default policy must pass the process's own user"
     );
     server.await.unwrap();
 }

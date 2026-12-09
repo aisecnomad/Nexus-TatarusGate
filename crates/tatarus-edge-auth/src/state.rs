@@ -9,9 +9,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tatarus_core::{KeyId, Sha256Digest, UnixMillis};
 use tatarus_crypto::{frame_fields, sha256};
+
+use crate::config::MIN_SESSION_HOLD;
 
 /// The default capacity of the in-memory stores.
 pub const DEFAULT_CAPACITY: usize = 1_000_000;
@@ -365,7 +368,7 @@ struct ReplayState {
 
 /// How often a store that is full may sweep, so that requests against a
 /// full store do not each walk every entry under the lock.
-const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 impl ReplayState {
     fn sweep(&mut self, now: UnixMillis) {
@@ -618,12 +621,17 @@ impl ProofReplayStore for MemoryProofReplay {
 }
 
 /// Session holds in memory, bounded globally and per key, with throttled
-/// expired-entry sweeps and optional post-restart fail-closed guard (`CCA-028`).
+/// expired-entry sweeps and a fail-closed restart guard (`CCA-028`) that
+/// every store has by construction: there is no constructor without one.
 pub struct MemoryDpopSessions {
     state: Mutex<SessionsState>,
     capacity: usize,
     per_key: usize,
-    restart_guard: Option<(UnixMillis, std::time::Duration)>,
+    /// When this store's memory began: the moment it was made.
+    memory_since: UnixMillis,
+    /// How long after `memory_since` an unknown session is answered
+    /// `Err(StoreUnavailable)` rather than "not held".
+    guard_window: Duration,
 }
 
 #[derive(Default)]
@@ -797,47 +805,48 @@ impl SessionsState {
 }
 
 impl MemoryDpopSessions {
-    /// A store that holds at most `capacity` live sessions, and at most
-    /// [`DEFAULT_SESSIONS_PER_KEY`] attributed to any one key.
+    /// A store that holds at most `capacity` live sessions, at most
+    /// [`DEFAULT_SESSIONS_PER_KEY`] attributed to any one key, and whose
+    /// memory begins at `memory_since`: the moment it is made, from the
+    /// edge's clock.
     ///
-    /// Production deployments running an in-memory session store should prefer
-    /// [`Self::with_restart_guard`] seeded with startup time and
-    /// `EdgeConfig::session_hold()` so unknown bearer requests fail closed after
-    /// restart (`CCA-028`).
+    /// The store fails closed after a restart (`CCA-028`). An in-memory store
+    /// that is made anew has forgotten every hold the lost copy had, and a
+    /// session held to DPoP there could present a bearer token here and be
+    /// admitted. So until `memory_since + guard_window`, [`DpopSessions::is_held`]
+    /// answers `Err(StoreUnavailable)` for a session this store has not seen
+    /// hold, and the gate answers `503`, which a client retries; a session
+    /// that presents a proof after the restart is held again and answered at
+    /// once, and so is every DPoP request. `guard_window` is how long a hold
+    /// the lost copy made could still have been running: at least the
+    /// configured session hold (`EdgeConfig::session_hold()`). A shorter one,
+    /// zero included, is raised to [`MIN_SESSION_HOLD`], below which no hold
+    /// can be configured, so the guard can never silently be a no-op. A store
+    /// whose window has lapsed behaves as any store does: it answers from
+    /// what it holds.
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, memory_since: UnixMillis, guard_window: Duration) -> Self {
         Self {
             state: Mutex::new(SessionsState::default()),
             capacity,
             per_key: DEFAULT_SESSIONS_PER_KEY,
-            restart_guard: None,
+            memory_since,
+            guard_window: guard_window.max(MIN_SESSION_HOLD),
         }
     }
 
-    /// A store with a fail-closed restart guard (`CCA-028`): for any session not yet
-    /// observed since `memory_since`, [`DpopSessions::is_held`] returns
-    /// `Err(StoreUnavailable)` (HTTP `503`) until `now >= memory_since + hold_window`,
-    /// preventing bearer downgrade after an in-memory restart.
-    ///
-    /// A zero `hold_window` is clamped to 1 second so the guard can never silently
-    /// behave as a no-op.
+    /// When this store's memory began.
     #[must_use]
-    pub fn with_restart_guard(
-        capacity: usize,
-        memory_since: UnixMillis,
-        hold_window: std::time::Duration,
-    ) -> Self {
-        let effective_window = if hold_window.is_zero() {
-            std::time::Duration::from_secs(1)
-        } else {
-            hold_window
-        };
-        Self {
-            state: Mutex::new(SessionsState::default()),
-            capacity,
-            per_key: DEFAULT_SESSIONS_PER_KEY,
-            restart_guard: Some((memory_since, effective_window)),
-        }
+    pub fn memory_since(&self) -> UnixMillis {
+        self.memory_since
+    }
+
+    /// The moment from which an unknown session is answered "not held"
+    /// rather than `Err(StoreUnavailable)`: `memory_since` plus the guard
+    /// window.
+    #[must_use]
+    pub fn guard_until(&self) -> UnixMillis {
+        self.memory_since.plus(self.guard_window)
     }
 
     /// The same store with at most `per_key` live held sessions attributed
@@ -871,13 +880,9 @@ impl fmt::Debug for MemoryDpopSessions {
         // The sessions themselves are not printed, and the lock is not taken.
         f.debug_struct("MemoryDpopSessions")
             .field("capacity", &self.capacity)
+            .field("memory_since", &self.memory_since)
+            .field("guard_until", &self.guard_until())
             .finish_non_exhaustive()
-    }
-}
-
-impl Default for MemoryDpopSessions {
-    fn default() -> Self {
-        Self::new(DEFAULT_CAPACITY)
     }
 }
 
@@ -913,9 +918,9 @@ impl DpopSessions for MemoryDpopSessions {
         if held {
             return Ok(true);
         }
-        if let Some((memory_since, hold_window)) = self.restart_guard
-            && now < memory_since.plus(hold_window)
-        {
+        // Not held here; but a copy lost at a restart may have held it, and
+        // may still have been holding it now.
+        if now < self.guard_until() {
             return Err(StoreUnavailable);
         }
         Ok(false)
@@ -967,6 +972,12 @@ mod tests {
 
     fn at(secs: i64) -> UnixMillis {
         UnixMillis::from_secs(secs)
+    }
+
+    /// A session store whose memory began long before the tests' clock, so
+    /// its restart guard has lapsed and it answers from what it holds.
+    fn lapsed(capacity: usize) -> MemoryDpopSessions {
+        MemoryDpopSessions::new(capacity, at(-100_000), Duration::from_secs(3_600))
     }
 
     /// A proof made at `issued`, acceptable from 10 s before it to 60 s
@@ -1268,7 +1279,7 @@ mod tests {
 
     #[test]
     fn a_session_hold_lengthens_expires_and_is_bounded() {
-        let sessions = MemoryDpopSessions::new(1);
+        let sessions = lapsed(1);
         let s = SessionId::of_sid("iss", "sid");
         let t = SessionId::of_sid("iss", "other");
         assert_eq!(sessions.is_held(&s, at(0)), Ok(false));
@@ -1289,10 +1300,9 @@ mod tests {
         assert_eq!(sessions.hold(&t, at(300), at(201)), Ok(()));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions.is_held(&t, at(201)), Ok(true));
-        assert_eq!(
-            format!("{sessions:?}"),
-            "MemoryDpopSessions { capacity: 1, .. }"
-        );
+        let debug = format!("{sessions:?}");
+        assert!(debug.starts_with("MemoryDpopSessions { capacity: 1, memory_since: "));
+        assert!(debug.ends_with(", .. }"));
     }
 
     #[test]
@@ -1318,7 +1328,7 @@ mod tests {
 
     #[test]
     fn a_full_session_store_sweeps_at_most_once_a_second() {
-        let sessions = MemoryDpopSessions::new(1);
+        let sessions = lapsed(1);
         let first = SessionId::of_sid("iss", "first");
         let next = SessionId::of_sid("iss", "next");
         let ms = UnixMillis;
@@ -1340,7 +1350,7 @@ mod tests {
 
     #[test]
     fn one_key_cannot_exhaust_session_holds_and_batch_holds_are_atomic() {
-        let sessions = MemoryDpopSessions::new(100).with_per_key_limit(2);
+        let sessions = lapsed(100).with_per_key_limit(2);
         let (a, b) = (key(1), key(2));
         let s1 = SessionId::of_sid("iss", "s1");
         let s2 = SessionId::of_sid("iss", "s2");
@@ -1366,7 +1376,7 @@ mod tests {
         assert_eq!(sessions.is_held(&s3, at(0)), Ok(true));
 
         // Global capacity exhaustion is also atomic across a 2-session batch.
-        let tight = MemoryDpopSessions::new(2);
+        let tight = lapsed(2);
         assert_eq!(tight.hold_sessions(&a, &[s1], at(100), at(0)), Ok(()));
         assert_eq!(
             tight.hold_sessions(&b, &[s3, s4], at(100), at(0)),
@@ -1379,18 +1389,40 @@ mod tests {
 
     #[test]
     fn restart_guard_fails_closed_until_hold_window_elapses() {
-        // `CCA-028`: After restart, MemoryDpopSessions::with_restart_guard fails closed (503)
-        // for unknown sessions until a full hold_window has elapsed, preventing bearer downgrade.
-        let restarted =
-            MemoryDpopSessions::with_restart_guard(16, at(1_000), Duration::from_secs(3_600));
+        // `CCA-028`: after a restart the store fails closed (503) for a
+        // session it has not seen until a full guard window has elapsed, so
+        // a session the lost copy held cannot fall back to a bearer token.
+        let restarted = MemoryDpopSessions::new(16, at(1_000), Duration::from_secs(3_600));
+        assert_eq!(restarted.memory_since(), at(1_000));
+        assert_eq!(restarted.guard_until(), at(4_600));
         let sess = SessionId::of_sid("https://idp.example", "held-before-restart");
         assert_eq!(restarted.is_held(&sess, at(1_005)), Err(StoreUnavailable));
         // Once the session presents a DPoP proof after restart, `is_held` answers Ok(true).
         restarted.hold(&sess, at(4_605), at(1_005)).unwrap();
         assert_eq!(restarted.is_held(&sess, at(1_010)), Ok(true));
-        // Another unknown session fails closed until restart_guard window passes, then returns Ok(false).
+        // Another unknown session fails closed until the window passes, then
+        // is answered "not held".
         let other = SessionId::of_sid("https://idp.example", "other-session");
         assert_eq!(restarted.is_held(&other, at(4_599)), Err(StoreUnavailable));
         assert_eq!(restarted.is_held(&other, at(4_600)), Ok(false));
+    }
+
+    #[test]
+    fn a_guard_window_shorter_than_any_session_hold_is_raised_to_the_shortest() {
+        // No session hold below MIN_SESSION_HOLD can be configured, so a
+        // shorter window could cover no hold the lost copy made: zero and
+        // one second are both raised to an hour.
+        let unknown = SessionId::of_sid("https://idp.example", "never-seen");
+        for window in [Duration::ZERO, Duration::from_secs(1)] {
+            let store = MemoryDpopSessions::new(16, at(0), window);
+            assert_eq!(store.guard_until(), at(3_600), "{window:?}");
+            assert_eq!(store.is_held(&unknown, at(3_599)), Err(StoreUnavailable));
+            assert_eq!(store.is_held(&unknown, at(3_600)), Ok(false));
+        }
+        // A longer window than the minimum is kept as given.
+        let long = MemoryDpopSessions::new(16, at(0), Duration::from_secs(7_200));
+        assert_eq!(long.is_held(&unknown, at(7_199)), Err(StoreUnavailable));
+        assert_eq!(long.is_held(&unknown, at(7_200)), Ok(false));
+        assert_eq!(MIN_SESSION_HOLD, Duration::from_secs(3_600));
     }
 }

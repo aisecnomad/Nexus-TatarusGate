@@ -22,21 +22,52 @@ pub const MAX_KEYS_PER_ISSUER: usize = 8;
 pub const MAX_ISSUER_LEN: usize = 512;
 /// The longest `kid` that can be pinned, in bytes.
 pub const MAX_KID_LEN: usize = 256;
-/// The clock leeway for `exp`, `nbf`, `iat` and `auth_time` unless
-/// configuration sets its own.
+/// The clock leeway for the claims that must not be ahead of the clock,
+/// `iat`, `nbf` and `auth_time`, unless configuration sets its own. It
+/// covers an identity provider whose clock runs a little fast, so that a
+/// token issued a second from now is not refused as issued in the future.
+/// It is never applied to `exp`, whose leeway is [`DEFAULT_EXP_LEEWAY`].
 pub const DEFAULT_LEEWAY: Duration = Duration::from_secs(60);
-/// The most clock leeway that may be configured. RFC 9068 section 4 allows
-/// "some small leeway, usually no more than a few minutes".
+/// The most clock leeway that may be configured for `iat`, `nbf` and
+/// `auth_time`. RFC 9068 section 4 allows "some small leeway, usually no
+/// more than a few minutes".
 pub const MAX_LEEWAY: Duration = Duration::from_secs(5 * 60);
+/// The leeway for `exp` unless configuration sets its own: none. A token is
+/// refused from the moment its issuer said it expires. A leeway here would
+/// be a window in which every expired token is still accepted, at every
+/// edge, for every user, and the clock it would excuse is the edge's own.
+pub const DEFAULT_EXP_LEEWAY: Duration = Duration::ZERO;
+/// The most leeway for `exp` that may be configured: 30 seconds. Clocks
+/// disciplined by NTP agree within a second, so this covers an identity
+/// provider whose clock has drifted while staying below the shortest token
+/// lifetime an issuer may be held to ([`MIN_MAX_TOKEN_LIFETIME`]): no token
+/// is ever accepted for as long again as it lived.
+pub const MAX_EXP_LEEWAY: Duration = Duration::from_secs(30);
 /// The longest access-token lifetime (`exp` minus `iat`) accepted unless an
-/// issuer sets its own. Covers the longest lifetimes the identity providers
-/// this product names issue by default; a longer one is refused rather than
-/// trusted for longer than the operator chose.
-pub const DEFAULT_MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+/// issuer sets its own: one hour.
+///
+/// The tokens the edge accepts are the identity provider's own access
+/// tokens, and the providers this product names issue them for about an
+/// hour by default (Okta and Entra one hour, Keycloak minutes). Everything
+/// the edge admits is then exchanged by the Token Service for a token that
+/// lives at most 60 seconds (`TOKEN_MAX_TTL` in `tatarus-core`), so an hour
+/// is already the longest credential in the system by a factor of sixty, and
+/// the longest the edge has any reason to trust by default. A longer token
+/// is refused rather than trusted for longer than the operator chose; an
+/// issuer that cannot issue shorter ones sets its own maximum, up to
+/// [`MAX_MAX_TOKEN_LIFETIME`].
+pub const DEFAULT_MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// The shortest maximum lifetime an issuer may set.
 pub const MIN_MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(60);
-/// The longest maximum lifetime an issuer may set.
-pub const MAX_MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The longest maximum lifetime an issuer may set: one day.
+///
+/// **Warning.** This is reachable only by writing it in configuration for
+/// one issuer, never by default. A token accepted for a day is a credential
+/// a stolen client keeps for a day: the edge hears of nothing the identity
+/// provider does in between except through the Token Service's revocation
+/// list. Set it only for an issuer that cannot issue shorter tokens, and put
+/// a `maxAuthAge` on the routes that matter.
+pub const MAX_MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a session that presented a DPoP proof stays held to DPoP after
 /// its last such request, unless configuration sets its own.
 pub const DEFAULT_SESSION_HOLD: Duration = Duration::from_secs(24 * 60 * 60);
@@ -79,11 +110,14 @@ pub enum ConfigError {
     #[error("an issuer key is neither RS256 nor ES256")]
     KeyAlgorithm,
     /// A maximum token lifetime outside its bounds.
-    #[error("a maximum token lifetime must be between one minute and one week")]
+    #[error("a maximum token lifetime must be between one minute and one day")]
     MaxTokenLifetime,
-    /// The leeway is above [`MAX_LEEWAY`].
+    /// The leeway for `iat`, `nbf` and `auth_time` is above [`MAX_LEEWAY`].
     #[error("the clock leeway must be at most five minutes")]
     Leeway,
+    /// The leeway for `exp` is above [`MAX_EXP_LEEWAY`].
+    #[error("the expiry leeway must be at most thirty seconds")]
+    ExpLeeway,
     /// The session hold is outside its bounds.
     #[error("the session hold must be between one hour and thirty days")]
     SessionHold,
@@ -103,7 +137,9 @@ pub struct IssuerSpec {
     pub issuer: String,
     /// The keys its access tokens are signed with, RS256 or ES256.
     pub keys: Vec<PinnedKey>,
-    /// The longest lifetime accepted, if not [`DEFAULT_MAX_TOKEN_LIFETIME`].
+    /// The longest lifetime accepted, if not [`DEFAULT_MAX_TOKEN_LIFETIME`]:
+    /// between [`MIN_MAX_TOKEN_LIFETIME`] and [`MAX_MAX_TOKEN_LIFETIME`],
+    /// whose warning applies to anything above the default.
     pub max_token_lifetime: Option<Duration>,
 }
 
@@ -198,8 +234,12 @@ pub struct EdgeSpec {
     pub resource: String,
     /// The authorization servers whose tokens are accepted.
     pub issuers: Vec<IssuerSpec>,
-    /// The clock leeway, if not [`DEFAULT_LEEWAY`].
+    /// The clock leeway for `iat`, `nbf` and `auth_time`, if not
+    /// [`DEFAULT_LEEWAY`]; at most [`MAX_LEEWAY`].
     pub leeway: Option<Duration>,
+    /// The leeway for `exp`, if not [`DEFAULT_EXP_LEEWAY`], which is none;
+    /// at most [`MAX_EXP_LEEWAY`].
+    pub exp_leeway: Option<Duration>,
     /// How long a session stays held to DPoP after its last DPoP request,
     /// if not [`DEFAULT_SESSION_HOLD`].
     pub session_hold: Option<Duration>,
@@ -212,6 +252,7 @@ pub struct EdgeConfig {
     resource_id: String,
     issuers: Vec<Issuer>,
     leeway: Duration,
+    exp_leeway: Duration,
     session_hold: Duration,
 }
 
@@ -246,6 +287,10 @@ impl EdgeConfig {
         if leeway > MAX_LEEWAY {
             return Err(ConfigError::Leeway);
         }
+        let exp_leeway = spec.exp_leeway.unwrap_or(DEFAULT_EXP_LEEWAY);
+        if exp_leeway > MAX_EXP_LEEWAY {
+            return Err(ConfigError::ExpLeeway);
+        }
         let session_hold = spec.session_hold.unwrap_or(DEFAULT_SESSION_HOLD);
         if !(MIN_SESSION_HOLD..=MAX_SESSION_HOLD).contains(&session_hold) {
             return Err(ConfigError::SessionHold);
@@ -255,6 +300,7 @@ impl EdgeConfig {
             resource_id: spec.resource,
             issuers,
             leeway,
+            exp_leeway,
             session_hold,
         })
     }
@@ -285,10 +331,18 @@ impl EdgeConfig {
         self.issuers.iter().find(|issuer| issuer.issuer == iss)
     }
 
-    /// The clock leeway.
+    /// The clock leeway for `iat`, `nbf` and `auth_time`: how far ahead of
+    /// the clock each may be.
     #[must_use]
     pub fn leeway(&self) -> Duration {
         self.leeway
+    }
+
+    /// The leeway for `exp`: how long after it a token is still accepted.
+    /// None unless configuration says otherwise.
+    #[must_use]
+    pub fn exp_leeway(&self) -> Duration {
+        self.exp_leeway
     }
 
     /// How long a session stays held to DPoP after its last DPoP request.

@@ -6,9 +6,7 @@ use std::sync::OnceLock;
 use proptest::prelude::*;
 use serde_json::json;
 use tatarus_core::UnixMillis;
-use tatarus_edge_auth::{
-    EdgeRequest, MemoryDpopSessions, MemoryProofReplay, TokenRefusal, verify_access_token,
-};
+use tatarus_edge_auth::{EdgeRequest, MemoryProofReplay, TokenRefusal, verify_access_token};
 
 use crate::common::*;
 
@@ -59,9 +57,10 @@ proptest! {
     }
 
     /// The time checks agree with a model of the rules: refused once
-    /// `now >= exp + leeway`, when `iat` or `nbf` is more than the leeway
-    /// ahead, when `exp <= iat`, and when the lifetime exceeds the issuer's
-    /// maximum (24 hours for issuer A). Admitted otherwise.
+    /// `now >= exp` (no expiry leeway by default), when `iat` or `nbf` is
+    /// more than the leeway ahead, when `exp <= iat`, and when the lifetime
+    /// exceeds the issuer's maximum (an hour for issuer A, which sets
+    /// nothing). Admitted otherwise.
     #[test]
     fn time_checks_follow_the_model(
         iat in -200_000_i64..200_000,
@@ -82,13 +81,13 @@ proptest! {
 
         let expected = if exp <= iat {
             Some(TokenRefusal::MalformedClaims)
-        } else if at >= exp + 60 {
+        } else if at >= exp {
             Some(TokenRefusal::Expired)
         } else if iat > at + 60 {
             Some(TokenRefusal::IssuedInFuture)
         } else if nbf.is_some_and(|nbf| nbf > at + 60) {
             Some(TokenRefusal::NotYetValid)
-        } else if exp - iat > 86_400 {
+        } else if exp - iat > 3_600 {
             Some(TokenRefusal::LifetimeTooLong)
         } else {
             None
@@ -103,7 +102,7 @@ proptest! {
         let gate = tatarus_edge_auth::Gate::new(
             config(),
             MemoryProofReplay::new(100, secs(-60)),
-            MemoryDpopSessions::new(100),
+            lapsed_sessions(100),
         );
         let client = Client::es256();
         let token = okta_token(&bound(claims(OKTA), &client));

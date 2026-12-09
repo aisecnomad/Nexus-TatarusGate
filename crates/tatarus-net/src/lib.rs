@@ -21,6 +21,11 @@
 //!   connections when its own certificate or its trust bundle is replaced.
 //! - [`uds`] does the same over a Unix socket, with the kernel's peer
 //!   credentials in place of a certificate.
+//! - [`egress`] is the address policy a client made with
+//!   [`Client::with_egress_policy`] dials under: loopback, private,
+//!   link-local and the other addresses that name this host or this network
+//!   are refused before a connection is attempted, unless a range is opted
+//!   back in.
 //! - [`body`] and [`headers`] are the small pieces every handler needs:
 //!   reading a body up to a limit, building a response, and removing headers
 //!   that claim an identity.
@@ -33,6 +38,7 @@
 
 pub mod body;
 pub mod client;
+pub mod egress;
 pub mod forwarded;
 pub mod headers;
 pub mod identity;
@@ -47,6 +53,9 @@ pub use body::{BodyError, empty_response, json_response, read_limited, read_limi
 pub use client::{
     Address, AddressError, AfterSendError, Client, ClientError, Destination, InvalidRequest,
     RequestBody, server_identity,
+};
+pub use egress::{
+    Cidr, CidrError, EgressPolicy, EgressPolicyError, EgressRefused, MAX_ALLOWED_RANGES,
 };
 pub use headers::strip_untrusted_headers;
 pub use identity::{IdentityError, IdentityPart, IdentityPaths, IdentitySource, WorkloadIdentity};

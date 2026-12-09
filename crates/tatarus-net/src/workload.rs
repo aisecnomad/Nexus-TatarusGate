@@ -54,11 +54,27 @@ pub enum WorkloadApiError {
     Identity(#[from] IdentityError),
 }
 
+/// The peer-credential policy to apply when a caller names none: the current
+/// process's UID, as [`WorkloadApi::connect`] applies it. There is no policy
+/// that skips the check.
+///
+/// # Errors
+/// [`WorkloadApiError::PeerCredentials`] when the kernel will not say which
+/// user this process runs as, in which case no agent can be trusted either.
+pub(crate) fn peer_policy_or_default(
+    policy: Option<PeerCredPolicy>,
+) -> Result<PeerCredPolicy, WorkloadApiError> {
+    match policy {
+        Some(policy) => Ok(policy),
+        None => PeerCredPolicy::current_process().map_err(|_| WorkloadApiError::PeerCredentials),
+    }
+}
+
 pub(crate) async fn connect_and_read(
     socket: &Path,
     expected: &SpiffeId,
     timeout: Duration,
-    peer_policy: Option<PeerCredPolicy>,
+    peer_policy: PeerCredPolicy,
 ) -> Result<(WorkloadApi, WorkloadIdentity), WorkloadApiError> {
     tokio::time::timeout(timeout, async {
         WorkloadApi::connect_with_peer_policy(socket, peer_policy)
@@ -75,7 +91,7 @@ pub(crate) async fn follow(
     socket: PathBuf,
     expected: SpiffeId,
     stream: WorkloadApi,
-    peer_policy: Option<PeerCredPolicy>,
+    peer_policy: PeerCredPolicy,
 ) {
     let mut stream = Some(stream);
     loop {
@@ -143,28 +159,33 @@ pub struct WorkloadApi {
 }
 
 impl WorkloadApi {
-    /// Opens the local agent's X.509-SVID stream, enforcing a default
-    /// `SO_PEERCRED` check matching the current process's UID (`AG-AUD-052`).
-    /// Deployments where `spire-agent` runs under a dedicated UID should call
-    /// [`Self::connect_with_peer_policy`] with that explicit UID/GID policy.
+    /// Opens the local agent's X.509-SVID stream, checking that the process
+    /// on the socket runs as the current process's user (`AG-AUD-052`).
+    /// Where `spire-agent` runs under a dedicated UID, call
+    /// [`Self::connect_with_peer_policy`] with that UID and GID.
     ///
     /// # Errors
-    /// Fails on an unusable local socket, `SO_PEERCRED` mismatch, or an invalid gRPC response.
+    /// Fails on an unusable local socket, an `SO_PEERCRED` mismatch, or an
+    /// invalid gRPC response.
     pub async fn connect(socket: &Path) -> Result<Self, WorkloadApiError> {
-        let policy =
-            PeerCredPolicy::current_process().map_err(|_| WorkloadApiError::PeerCredentials)?;
-        Self::connect_with_peer_policy(socket, Some(policy)).await
+        Self::connect_with_peer_policy(socket, peer_policy_or_default(None)?).await
     }
 
-    /// Opens the local agent's X.509-SVID stream, enforcing an optional Unix
-    /// `SO_PEERCRED` peer-credential policy before negotiating HTTP/2.
+    /// Opens the local agent's X.509-SVID stream, after checking the kernel's
+    /// `SO_PEERCRED` credentials of the process on the socket against
+    /// `peer_policy`. The check comes before the HTTP/2 preface, so a process
+    /// that is not the agent is sent nothing.
+    ///
+    /// There is no way to open the stream without a policy. A test that runs
+    /// a fake agent in its own process uses [`Self::connect`], which the
+    /// process's own user satisfies.
     ///
     /// # Errors
-    /// Fails on an unusable local socket, `SO_PEERCRED` peer policy rejection,
-    /// or an invalid gRPC response.
+    /// Fails on an unusable local socket, an `SO_PEERCRED` mismatch, or an
+    /// invalid gRPC response.
     pub async fn connect_with_peer_policy(
         socket: &Path,
-        peer_policy: Option<PeerCredPolicy>,
+        peer_policy: PeerCredPolicy,
     ) -> Result<Self, WorkloadApiError> {
         if !socket.is_absolute() {
             return Err(WorkloadApiError::SocketPath);
@@ -172,11 +193,9 @@ impl WorkloadApi {
         let socket = UnixStream::connect(socket)
             .await
             .map_err(|_| WorkloadApiError::Unavailable)?;
-        if let Some(policy) = peer_policy {
-            let peer = UdsPeer::of(&socket).map_err(|_| WorkloadApiError::PeerCredentials)?;
-            if !policy.permits(&peer) {
-                return Err(WorkloadApiError::PeerCredentials);
-            }
+        let peer = UdsPeer::of(&socket).map_err(|_| WorkloadApiError::PeerCredentials)?;
+        if !peer_policy.permits(&peer) {
+            return Err(WorkloadApiError::PeerCredentials);
         }
         let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
             .await
@@ -338,5 +357,22 @@ struct Svid {
 impl Drop for Svid {
     fn drop(&mut self) {
         self.key.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn no_named_policy_means_the_current_process_and_never_no_check() {
+        let own = PeerCredPolicy::current_process().unwrap();
+        assert_eq!(peer_policy_or_default(None).unwrap(), own);
+        assert_eq!(own.gid, None);
+        let explicit = PeerCredPolicy {
+            uid: own.uid.wrapping_add(1),
+            gid: Some(7),
+        };
+        assert_eq!(peer_policy_or_default(Some(explicit)).unwrap(), explicit);
     }
 }

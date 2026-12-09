@@ -3,9 +3,8 @@
 
 use serde_json::json;
 use tatarus_edge_auth::{
-    Admitted, EdgeConfig, EdgeRequest, Gate, HttpsUri, MemoryDpopSessions, MemoryProofReplay,
-    ProofRefusal, ProofRequest, Reason, Refusal, SessionId, TokenRefusal, metadata_document,
-    verify_access_token,
+    Admitted, EdgeConfig, EdgeRequest, Gate, HttpsUri, MemoryProofReplay, ProofRefusal,
+    ProofRequest, Reason, Refusal, SessionId, TokenRefusal, metadata_document, verify_access_token,
 };
 
 use crate::common::*;
@@ -26,7 +25,7 @@ fn r1_a_proof_the_lost_store_could_have_seen_is_refused_after_a_rebuild() {
     let before = Gate::new(
         config(),
         MemoryProofReplay::new(100, secs(-3600)),
-        MemoryDpopSessions::new(100),
+        lapsed_sessions(100),
     );
     assert!(
         Req::dpop(&token, &proof)
@@ -38,7 +37,7 @@ fn r1_a_proof_the_lost_store_could_have_seen_is_refused_after_a_rebuild() {
     let after = Gate::new(
         config(),
         MemoryProofReplay::new(100, secs(1)),
-        MemoryDpopSessions::new(100),
+        lapsed_sessions(100),
     );
     assert_eq!(
         reason(Req::dpop(&token, &proof).admit(&after, &open_route(), secs(2))),
@@ -70,7 +69,7 @@ fn r2_one_client_cannot_exhaust_the_replay_store() {
     let gate = Gate::new(
         config(),
         MemoryProofReplay::new(100, secs(-3600)).with_per_key_limit(4),
-        MemoryDpopSessions::new(100),
+        lapsed_sessions(100),
     );
     let attacker = Client::es256();
     let mut attacker_claims = bound(claims(OKTA), &attacker);

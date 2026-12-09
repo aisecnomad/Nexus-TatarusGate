@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_edge_auth::{
-    ConfigError, DEFAULT_LEEWAY, DEFAULT_MAX_TOKEN_LIFETIME, DEFAULT_SESSION_HOLD, EdgeConfig,
-    IssuerKey, MAX_ISSUERS, MAX_LEEWAY, MAX_MAX_AUTH_AGE, MAX_MAX_TOKEN_LIFETIME, MAX_SESSION_HOLD,
-    MIN_MAX_TOKEN_LIFETIME, MIN_SESSION_HOLD, PinnedKey, Route,
+    ConfigError, DEFAULT_EXP_LEEWAY, DEFAULT_LEEWAY, DEFAULT_MAX_TOKEN_LIFETIME,
+    DEFAULT_SESSION_HOLD, EdgeConfig, IssuerKey, MAX_EXP_LEEWAY, MAX_ISSUERS, MAX_LEEWAY,
+    MAX_MAX_AUTH_AGE, MAX_MAX_TOKEN_LIFETIME, MAX_SESSION_HOLD, MIN_MAX_TOKEN_LIFETIME,
+    MIN_SESSION_HOLD, PinnedKey, Route,
 };
 
 use crate::common::*;
@@ -22,11 +23,17 @@ fn the_defaults_apply_when_nothing_is_said() {
     let config = config();
     assert_eq!(config.resource().as_str(), RESOURCE);
     assert_eq!(config.leeway(), DEFAULT_LEEWAY);
+    assert_eq!(config.exp_leeway(), DEFAULT_EXP_LEEWAY);
+    assert_eq!(config.exp_leeway(), Duration::ZERO);
     assert_eq!(config.session_hold(), DEFAULT_SESSION_HOLD);
     assert_eq!(config.issuers().len(), 2);
     assert_eq!(
         config.issuer(OKTA).unwrap().max_token_lifetime(),
         DEFAULT_MAX_TOKEN_LIFETIME
+    );
+    assert_eq!(
+        config.issuer(OKTA).unwrap().max_token_lifetime(),
+        Duration::from_secs(3600)
     );
     assert_eq!(
         config.issuer(KEYCLOAK).unwrap().max_token_lifetime(),
@@ -173,10 +180,13 @@ fn times_are_bounded() {
             ConfigError::MaxTokenLifetime
         );
     }
+    // A day is reachable, and only by writing it for an issuer.
+    assert_eq!(MAX_MAX_TOKEN_LIFETIME, Duration::from_secs(24 * 60 * 60));
     for lifetime in [MIN_MAX_TOKEN_LIFETIME, MAX_MAX_TOKEN_LIFETIME] {
         let mut spec = spec();
         spec.issuers[0].max_token_lifetime = Some(lifetime);
-        assert!(EdgeConfig::new(spec).is_ok());
+        let config = EdgeConfig::new(spec).unwrap();
+        assert_eq!(config.issuer(OKTA).unwrap().max_token_lifetime(), lifetime);
     }
     assert_eq!(
         refused(|spec| spec.leeway = Some(MAX_LEEWAY + Duration::from_millis(1))),
@@ -185,6 +195,15 @@ fn times_are_bounded() {
     let mut zero = spec();
     zero.leeway = Some(Duration::ZERO);
     assert!(EdgeConfig::new(zero).is_ok());
+    assert_eq!(
+        refused(|spec| spec.exp_leeway = Some(MAX_EXP_LEEWAY + Duration::from_millis(1))),
+        ConfigError::ExpLeeway
+    );
+    for exp_leeway in [Duration::ZERO, MAX_EXP_LEEWAY] {
+        let mut spec = spec();
+        spec.exp_leeway = Some(exp_leeway);
+        assert_eq!(EdgeConfig::new(spec).unwrap().exp_leeway(), exp_leeway);
+    }
     for hold in [
         MIN_SESSION_HOLD - Duration::from_secs(1),
         MAX_SESSION_HOLD + Duration::from_secs(1),

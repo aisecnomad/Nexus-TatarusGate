@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use serde_json::json;
-use tatarus_edge_auth::{ErrorCode, Gate, MemoryDpopSessions, Reason, metadata_url};
+use tatarus_edge_auth::{ErrorCode, Gate, Reason, metadata_url};
 
 use crate::common::*;
 
@@ -189,7 +189,7 @@ fn malformed_credentials_are_a_400_invalid_request() {
 
 #[test]
 fn an_outage_is_a_503_with_retry_after_and_no_challenge() {
-    let gate = Gate::new(config(), DownStore, MemoryDpopSessions::new(1));
+    let gate = Gate::new(config(), DownStore, lapsed_sessions(1));
     let client = Client::es256();
     let token = okta_token(&bound(claims(OKTA), &client));
     let proof = client.proof("POST", RESOURCE, &token);

@@ -16,9 +16,9 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use tatarus_core::Outcome;
 use tatarus_devpki::DevCa;
 use tatarus_net::{
-    AfterSendError, BodyError, Client, ClientError, Destination, ExpectedServer, HandshakeError,
-    IdentitySource, PeerIdentity, PeerIdentityError, ServerLimits, ServerTls, json_response,
-    read_limited_within, server_identity,
+    Address, AfterSendError, BodyError, Cidr, Client, ClientError, Destination, EgressPolicy,
+    ExpectedServer, HandshakeError, IdentitySource, PeerIdentity, PeerIdentityError, ServerLimits,
+    ServerTls, json_response, read_limited_within, server_identity,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -821,5 +821,104 @@ async fn a_pooled_connection_whose_trust_bundle_is_replaced_is_retired_before_se
         third, first,
         "pooled connection from prior trust bundle generation must be retired before send"
     );
+    server.stop().await;
+}
+
+// ---- Egress address policy -----------------------------------------------
+
+/// The strict policy refuses a loopback literal before anything is resolved
+/// or dialled: nothing was sent, and the listener sees no connection.
+#[tokio::test]
+async fn the_default_egress_policy_refuses_a_loopback_literal_and_opens_no_connection() {
+    let pki = Pki::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = Client::with_egress_policy(pki.workload("agent", None), EgressPolicy::default());
+    assert_eq!(client.egress_policy(), Some(&EgressPolicy::default()));
+    let error = send_get(&client, address, &spiffe("backend"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::EgressRefused), "{error:?}");
+    assert!(error.nothing_was_sent());
+    assert_eq!(error.outcome(), Outcome::NotSent);
+    // The reason is fixed text; the address is not in it.
+    assert_eq!(
+        error.to_string(),
+        "the destination is not an address this client may connect to"
+    );
+    let nobody = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+    assert!(nobody.is_err(), "a connection reached the refused address");
+}
+
+/// A name is resolved first and judged by every address it resolves to.
+/// `localhost` ends as loopback; so does a hexadecimal spelling of the
+/// loopback address wherever the resolver reads one, and where it does not,
+/// nothing resolves. Neither reaches the port.
+#[tokio::test]
+async fn the_default_egress_policy_judges_a_name_by_the_addresses_it_resolves_to() {
+    let pki = Pki::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = Client::with_egress_policy(pki.workload("agent", None), EgressPolicy::default());
+    let destination = |host: &str| Destination {
+        address: Address::new(host, port).unwrap(),
+        expected: ExpectedServer::Exact(spiffe("backend")),
+    };
+    let error = client
+        .send(&destination("localhost"), get("/x"), PATIENCE)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::EgressRefused), "{error:?}");
+    assert!(error.nothing_was_sent());
+    let error = client
+        .send(&destination("0x7f000001"), get("/x"), PATIENCE)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::EgressRefused | ClientError::Connect(_)),
+        "{error:?}"
+    );
+    assert!(error.nothing_was_sent());
+    let nobody = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+    assert!(nobody.is_err(), "a connection reached the refused address");
+}
+
+/// An allowlisted range is dialled, with the pin and every other check as
+/// they were; the range is per family, so IPv4 loopback allowed is not IPv6
+/// loopback allowed. A client made with `Client::new` has no policy.
+#[tokio::test]
+async fn an_allowlisted_range_is_dialled_and_a_client_made_with_new_has_no_policy() {
+    let pki = Pki::new();
+    let server = TestServer::describing(server_tls(&pki.workload("backend", None), false)).await;
+    let lab = EgressPolicy::default()
+        .allowing(Cidr::parse("127.0.0.0/8").unwrap())
+        .unwrap();
+    let client = Client::with_egress_policy(pki.workload("agent", None), lab.clone());
+    assert_eq!(client.egress_policy(), Some(&lab));
+    let response = send_get(&client, server.addr, &spiffe("backend"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let error = send_get(&client, server.addr, &spiffe("someone-else"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::IdentityMismatch(_)),
+        "{error:?}"
+    );
+    let v6 = Destination {
+        address: Address::new("::1", server.addr.port()).unwrap(),
+        expected: ExpectedServer::Exact(spiffe("backend")),
+    };
+    let error = client.send(&v6, get("/x"), PATIENCE).await.unwrap_err();
+    assert!(matches!(error, ClientError::EgressRefused), "{error:?}");
+
+    let plain = Client::new(pki.workload("agent", None));
+    assert!(plain.egress_policy().is_none());
+    let response = send_get(&plain, server.addr, &spiffe("backend"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(server.calls(), 2);
     server.stop().await;
 }
