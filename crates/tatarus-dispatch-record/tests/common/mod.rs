@@ -149,6 +149,9 @@ pub struct Pki {
     pub roots: Arc<TrustRoots>,
     enrolment_key: SigningKey,
     enrolment_cert: tatarus_crypto::dsse::Envelope,
+    /// The attestation the enrolment certificate names; every chain carries
+    /// it, as the enrolment service hands it out.
+    custody_attestation: tatarus_crypto::CustodyAttestation,
 }
 
 pub struct Node {
@@ -212,6 +215,7 @@ impl Pki {
             roots,
             enrolment_key,
             enrolment_cert,
+            custody_attestation,
         }
     }
 
@@ -260,7 +264,8 @@ impl Pki {
                 not_after,
             },
         )
-        .unwrap();
+        .unwrap()
+        .with_custody_attestation(self.custody_attestation.clone());
         Node { key, chain }
     }
 

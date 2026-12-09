@@ -83,7 +83,7 @@ fn submit_checkpoint(
     )
     .unwrap();
     let record = ledger
-        .submit_checkpoint(&checkpoint, &world.roots, &world.km, received_at)
+        .submit_checkpoint(&checkpoint, &world.roots, received_at)
         .unwrap();
     let instance = NodeInstanceId {
         node_id: node.clone(),
@@ -162,7 +162,7 @@ fn is_countersignature_error(result: Result<(), LedgerError>, needle: &str) -> b
 #[test]
 fn the_countersignature_names_the_checkpoint_the_node_signature_and_the_arrival_evidence() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     let received_at = SIGNED_AT;
     let s = submit_checkpoint(&world, &mut ledger, "gateway-a", received_at);
 
@@ -202,7 +202,7 @@ fn the_countersignature_names_the_checkpoint_the_node_signature_and_the_arrival_
 #[test]
 fn rewriting_the_arrival_evidence_on_a_stored_record_no_longer_verifies() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     let s = submit_checkpoint(&world, &mut ledger, "gateway-a", SIGNED_AT);
     let node_key = s.key.public_key();
 
@@ -242,7 +242,7 @@ fn rewriting_the_arrival_evidence_on_a_stored_record_no_longer_verifies() {
 #[test]
 fn the_ledger_root_is_judged_at_the_signed_instant_not_at_an_instant_the_holder_writes() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     let s = submit_checkpoint(&world, &mut ledger, "gateway-a", SIGNED_AT);
     let node_key = s.key.public_key();
 
@@ -279,7 +279,7 @@ fn the_ledger_root_is_judged_at_the_signed_instant_not_at_an_instant_the_holder_
 #[test]
 fn a_deferred_countersignature_verifies_and_is_never_dated_before_the_arrival_it_attests() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     world.km.set_unavailable(true);
     let received_at = SIGNED_AT.plus(Duration::from_secs(25));
     let s = submit_checkpoint(&world, &mut ledger, "gateway-a", received_at);
@@ -291,7 +291,7 @@ fn a_deferred_countersignature_verifies_and_is_never_dated_before_the_arrival_it
     // statement that could never verify.
     let too_early = received_at.minus(Duration::from_secs(1));
     assert!(matches!(
-        ledger.countersign_pending_checkpoints(&world.km, too_early),
+        ledger.countersign_pending_checkpoints(too_early),
         Err(LedgerError::InvalidCountersignature(_))
     ));
     assert_eq!(
@@ -302,12 +302,7 @@ fn a_deferred_countersignature_verifies_and_is_never_dated_before_the_arrival_it
     // Deferred countersigning well after arrival is the normal recovery from a Key Manager
     // outage; it verifies, and the body keeps the original arrival and late mark.
     let later = received_at.plus(Duration::from_secs(600));
-    assert_eq!(
-        ledger
-            .countersign_pending_checkpoints(&world.km, later)
-            .unwrap(),
-        1
-    );
+    assert_eq!(ledger.countersign_pending_checkpoints(later).unwrap(), 1);
     let record = &ledger.checkpoints_for_instance(&s.instance)[0];
     record
         .verify_signatures(&s.key.public_key(), &world.roots)
@@ -323,7 +318,7 @@ fn a_deferred_countersignature_verifies_and_is_never_dated_before_the_arrival_it
 #[test]
 fn a_countersignature_made_for_another_checkpoint_or_node_is_refused() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     let a = submit_checkpoint(&world, &mut ledger, "gateway-a", SIGNED_AT);
     let b = submit_checkpoint(&world, &mut ledger, "gateway-b", SIGNED_AT);
 
@@ -359,7 +354,7 @@ fn a_countersignature_made_for_another_checkpoint_or_node_is_refused() {
 #[test]
 fn the_record_survives_json_and_its_arrival_evidence_cannot_be_edited_in_transit() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     let s = submit_checkpoint(&world, &mut ledger, "gateway-a", SIGNED_AT);
 
     let json = serde_json::to_value(&s.record).unwrap();

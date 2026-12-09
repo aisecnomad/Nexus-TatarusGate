@@ -7,18 +7,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{
     BackendName, Clock, Jti, KeyCustody, ManualClock, OperationId, Outcome, PersonId, PodUid,
     ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject, TicketId, ToolName, TrustDomain, Txn,
     UnixMillis, UserHandle,
 };
 use tatarus_crypto::{
-    AccessPolicy, DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey,
-    RootKeyClass, Secret, SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore, sha256,
+    AccessPolicy, CustodyAttestation, DerivationMaster, KeyHandle, KeyManager, KeyManagerError,
+    PublicKey, RootKeyClass, Secret, SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore,
+    dsse, sha256,
 };
 use tatarus_trust::{
-    CertificateRequest, NodeCertificateRequest, NodeChain, TrustRoot, TrustRoots,
-    TrustRootsDocument, WorkingKeyClass, issue_key_certificate, issue_node_certificate,
+    CertificateRequest, CustodyAttestationRef, KeyCertificate, NodeCertificateRequest, NodeChain,
+    TrustRoot, TrustRoots, TrustRootsDocument, WorkingKeyClass, issue_key_certificate,
+    issue_node_certificate, payload_type,
 };
 use tatarus_wal::reconcile::VerifiedRecords;
 use tatarus_wal::statement::{
@@ -158,12 +161,18 @@ fn access_policy() -> AccessPolicy {
 pub(crate) struct Pki {
     _dir: TempDir,
     pub(crate) roots: Arc<TrustRoots>,
+    /// The software store behind the key manager, which attests evaluation
+    /// custody with the same roots whatever the manager in front says.
+    store: Arc<SoftwareKeyStore>,
+    /// The enrolment workload's handle on the key manager.
+    enrolment: KeyHandle,
     enrolment_key: SigningKey,
-    enrolment_cert: tatarus_crypto::dsse::Envelope,
+    enrolment_cert: dsse::Envelope,
     /// The key manager's attestation of the enrolment root's custody, as
     /// the enrolment workload obtained it, valid for a day after [`NOW`]. The
-    /// enrolment certificate was issued on it and names it.
-    pub(crate) custody_attestation: tatarus_crypto::CustodyAttestation,
+    /// enrolment certificate was issued on it and names it, and every chain
+    /// this authority hands out carries it.
+    pub(crate) custody_attestation: CustodyAttestation,
 }
 
 /// A node: its audit key and the chain that certifies it.
@@ -181,8 +190,8 @@ impl Pki {
         let store =
             Arc::new(SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap());
         let manager: Arc<dyn KeyManager> = match custody {
-            KeyCustody::Hardware => Arc::new(HardwareManager(store)),
-            _ => store,
+            KeyCustody::Hardware => Arc::new(HardwareManager(store.clone())),
+            _ => store.clone(),
         };
         // The enrolment workload's handle, bound once as its process would.
         let enrolment = KeyHandle::bind(manager, policy.enrolment.clone());
@@ -229,10 +238,83 @@ impl Pki {
         Self {
             _dir: dir,
             roots,
+            store,
+            enrolment,
             enrolment_key,
             enrolment_cert,
             custody_attestation,
         }
+    }
+
+    /// Another attestation of the enrolment root's custody, genuine and
+    /// signed as the first was, valid until `not_after`.
+    pub(crate) fn attest_enrolment_root(&self, not_after: UnixMillis) -> CustodyAttestation {
+        self.enrolment
+            .attest_custody(RootKeyClass::Enrolment, not_after)
+            .unwrap()
+    }
+
+    /// The software store's own attestation of the enrolment root, which
+    /// says evaluation and is signed by the pinned enrolment root.
+    pub(crate) fn evaluation_attestation(&self) -> CustodyAttestation {
+        let caller = self.enrolment.caller();
+        let attestation = self
+            .store
+            .attest_custody(RootKeyClass::Enrolment, caller, NOW.plus(HOUR))
+            .unwrap();
+        assert_eq!(attestation.custody, KeyCustody::Evaluation);
+        attestation
+    }
+
+    /// A node of `subject` under an enrolment certificate that the pinned
+    /// enrolment root signed and that names `named` as the attestation of
+    /// its hardware custody, whatever `named` says: what a careless or
+    /// compromised issuer could write. The chain carries `carried`.
+    pub(crate) fn node_naming(
+        &self,
+        subject: &SpiffeId,
+        named: &CustodyAttestation,
+        carried: Option<CustodyAttestation>,
+    ) -> Node {
+        let mut cert: KeyCertificate =
+            parse_as(&self.enrolment_cert.payload, &Limits::DEFAULT).unwrap();
+        cert.custody = KeyCustody::Hardware;
+        cert.custody_attestation = Some(CustodyAttestationRef::of(named).unwrap());
+        let signer = self.enrolment.root_signer(RootKeyClass::Enrolment).unwrap();
+        let enrolment_cert = dsse::sign(
+            payload_type::KEY_CERTIFICATE,
+            &canonical_bytes_of(&cert).unwrap(),
+            &[&signer],
+        )
+        .unwrap();
+        let key = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+        let mut chain = issue_node_certificate(
+            &self.enrolment_key,
+            &enrolment_cert,
+            NodeCertificateRequest {
+                key: key.public_key(),
+                subject: subject.clone(),
+                pod_uid: None,
+                issued_at: NOW.minus(HOUR),
+                not_before: NOW.minus(HOUR),
+                not_after: NOW.plus(HOUR.saturating_mul(9)),
+            },
+        )
+        .unwrap();
+        chain.custody_attestation = carried;
+        Node { key, chain }
+    }
+
+    /// A node of `subject` whose chain carries `carried` in place of the
+    /// attestation its enrolment certificate names.
+    pub(crate) fn node_carrying(
+        &self,
+        subject: &SpiffeId,
+        carried: Option<CustodyAttestation>,
+    ) -> Node {
+        let mut node = self.node(subject);
+        node.chain.custody_attestation = carried;
+        node
     }
 
     /// A node audit key for `subject`, valid from an hour before [`NOW`] for
@@ -279,7 +361,8 @@ impl Pki {
                 not_after,
             },
         )
-        .unwrap();
+        .unwrap()
+        .with_custody_attestation(self.custody_attestation.clone());
         Node { key, chain }
     }
 

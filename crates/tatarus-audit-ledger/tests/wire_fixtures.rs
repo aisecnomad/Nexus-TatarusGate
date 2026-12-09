@@ -40,8 +40,8 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::{self, Envelope};
 use tatarus_crypto::{
-    DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    SignatureAlgorithm, SigningKey, sha256,
+    CustodyAttestation, DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey,
+    RootKeyClass, Secret, SignatureAlgorithm, SigningKey, sha256,
 };
 use tatarus_trust::{
     CertificateRequest, NodeChain, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument,
@@ -151,17 +151,19 @@ impl KeyManager for SeededKeyManager {
 }
 
 struct World {
-    km: SeededKeyManager,
+    km: Arc<SeededKeyManager>,
     roots: TrustRoots,
     roots_bytes: Vec<u8>,
     enrolment_key: SigningKey,
     enrolment_cert: Envelope,
+    /// The custody attestation `enrolment_cert` was issued on and names.
+    enrolment_custody: CustodyAttestation,
     ledger_id: SpiffeId,
 }
 
 impl World {
     fn new() -> Self {
-        let km = SeededKeyManager::new();
+        let km = Arc::new(SeededKeyManager::new());
         let roots: Vec<TrustRoot> = RootKeyClass::ALL
             .into_iter()
             .map(|class| TrustRoot {
@@ -216,8 +218,15 @@ impl World {
             roots_bytes,
             enrolment_key,
             enrolment_cert,
+            enrolment_custody: custody,
             ledger_id: spiffe("audit-ledger"),
         }
+    }
+
+    /// The audit ledger's handle, bound to its workload. It shares the key manager, so
+    /// [`SeededKeyManager::set_unavailable`] reaches it.
+    fn ledger_keys(&self) -> KeyHandle {
+        KeyHandle::bind(self.km.clone(), self.ledger_id.clone())
     }
 
     fn enrol(
@@ -250,6 +259,7 @@ impl World {
             Some(&attestation),
             &self.enrolment_key,
             &self.enrolment_cert,
+            &self.enrolment_custody,
             &self.roots,
             ENROLLED_AT,
         )
@@ -324,7 +334,7 @@ struct Builder<'w> {
 impl<'w> Builder<'w> {
     fn new(world: &'w World, sa: &str, pod: Option<PodUid>, key_label: &str) -> Self {
         let (instance, key, chain) = world.enrol(sa, pod, key_label);
-        let mut ledger = AuditLedger::new(world.ledger_id.clone());
+        let mut ledger = AuditLedger::new(world.ledger_keys());
         ledger
             .register_node_chain(chain.clone(), &world.roots, ENROLLED_AT)
             .unwrap();
@@ -375,7 +385,7 @@ impl<'w> Builder<'w> {
         let payload = self.checkpoint_payload(signed_at);
         let signed = SignedCheckpoint::sign(payload, &self.key).unwrap();
         self.ledger
-            .submit_checkpoint(&signed, &self.world.roots, &self.world.km, received_at)
+            .submit_checkpoint(&signed, &self.world.roots, received_at)
             .unwrap()
     }
 
@@ -520,7 +530,7 @@ fn build_corpus(world: &World) -> Vec<Fixture> {
     assert_eq!(
         deferred
             .ledger
-            .countersign_pending_checkpoints(&world.km, after(T0, 25_000))
+            .countersign_pending_checkpoints(after(T0, 25_000))
             .unwrap(),
         1
     );
@@ -533,7 +543,7 @@ fn build_corpus(world: &World) -> Vec<Fixture> {
         "valid-deferred-countersignature",
         Verdict::Accept,
         "the ledger countersigned 22 seconds after arrival, once the Key Manager was back",
-        deferred_export,
+        deferred_export.clone(),
     ));
 
     // A checkpoint the Key Manager never countersigned, verified by the ledger all the same.
@@ -724,6 +734,24 @@ fn build_corpus(world: &World) -> Vec<Fixture> {
         Verdict::Refuse,
         "an export with no receipt attests nothing",
         empty,
+    ));
+
+    let mut repeated = valid.clone();
+    repeated.checkpoints.push(valid.checkpoints[0].clone());
+    out.push(fixture(
+        "repeated-checkpoint",
+        Verdict::Refuse,
+        "checkpoint 1 is listed again after checkpoint 2; an export lists each checkpoint once",
+        repeated,
+    ));
+
+    let mut listed_twice = deferred_export.clone();
+    listed_twice.checkpoints.insert(0, pending);
+    out.push(fixture(
+        "checkpoint-listed-pending-and-countersigned",
+        Verdict::Refuse,
+        "checkpoint 1 is listed as pending and again as countersigned; an export holds only its final status",
+        listed_twice,
     ));
 
     out
@@ -971,5 +999,19 @@ fn the_accepted_corpus_names_the_refusals_a_verifier_must_make() {
     assert!(matches!(
         refusal("empty"),
         LedgerError::InvalidStoredRecord(_)
+    ));
+    assert!(matches!(
+        refusal("repeated-checkpoint"),
+        LedgerError::InvalidCheckpointSequence {
+            expected: 3,
+            got: 1
+        }
+    ));
+    assert!(matches!(
+        refusal("checkpoint-listed-pending-and-countersigned"),
+        LedgerError::InvalidCheckpointSequence {
+            expected: 2,
+            got: 1
+        }
     ));
 }

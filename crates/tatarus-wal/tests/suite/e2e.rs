@@ -1099,6 +1099,51 @@ async fn a_key_under_evaluation_custody_cannot_write_a_high_impact_statement() {
     );
 }
 
+/// A replica takes hardware custody from the attestation the chain carries,
+/// checked under its pinned roots, not from the certificates' word: a chain
+/// that drops the attestation, or carries a forged one, writes no
+/// high-impact statement.
+#[tokio::test]
+async fn a_replica_takes_custody_from_the_attestation_the_chain_carries() {
+    let cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    let transport = cluster.transport(&engine(), None);
+    let statement = Statement::Intent(high_impact_intent(&engine(), 1, NOW));
+
+    let mut stripped = cluster.engine.chain.clone();
+    stripped.custody_attestation = None;
+    let mut forged = cluster.engine.chain.clone();
+    let mut claim = cluster.pki.evaluation_attestation();
+    claim.custody = KeyCustody::Hardware;
+    forged.custody_attestation = Some(claim);
+    for chain in [stripped, forged] {
+        assert_eq!(
+            refused(
+                transport
+                    .append(
+                        &spec,
+                        &forge(&statement, &cluster.engine.key, &chain),
+                        soon()
+                    )
+                    .await
+            ),
+            Reason::EvaluationKeyCustody
+        );
+    }
+    assert!(cluster.held(0).await.is_empty());
+
+    // With the attestation the enrolment certificate names, it is written.
+    let record = forge(&statement, &cluster.engine.key, &cluster.engine.chain);
+    assert_eq!(
+        transport
+            .append(&spec, &record, soon())
+            .await
+            .unwrap()
+            .digest,
+        record.digest()
+    );
+}
+
 #[tokio::test]
 async fn a_statement_far_from_the_replicas_clock_is_refused() {
     let cluster = Cluster::new(3).await;

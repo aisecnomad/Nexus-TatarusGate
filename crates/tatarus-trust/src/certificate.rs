@@ -47,7 +47,9 @@
 //! certifying class in force when it was issued; a party that holds the
 //! attestation checks it again with [`verify_custody_attestation`]. A node
 //! audit certificate names none: its custody is bounded by the enrolment
-//! certificate above it.
+//! certificate above it, and a [`NodeChain`] carries the attestation the
+//! enrolment certificate names ([`NodeChain::custody_attestation`]), so that a
+//! verifier that decides on custody can check it.
 
 use std::time::Duration;
 
@@ -313,7 +315,8 @@ pub struct NodeCertificateRequest {
 }
 
 /// A node audit certificate together with the enrolment certificate that
-/// vouches for the key that signed it.
+/// vouches for the key that signed it, and the custody attestation that
+/// enrolment certificate names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeChain {
@@ -321,6 +324,43 @@ pub struct NodeChain {
     pub enrolment_certificate: Envelope,
     /// The node's audit key certificate, signed by the enrolment signing key.
     pub node_certificate: Envelope,
+    /// The custody attestation the enrolment certificate names
+    /// ([`KeyCertificate::custody_attestation`]), carried with the chain so
+    /// that a verifier that decides on custody can check it with
+    /// [`verify_custody_attestation`]. Nothing here has been checked:
+    /// [`verify_node_chain`] does not read it, and a consumer that must decide
+    /// on custody treats a chain without it, or with one that does not check,
+    /// as evaluation custody.
+    ///
+    /// Absent from chains made before verifiers checked it. It is never
+    /// written as `null`, and `null` is refused when read.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub custody_attestation: Option<CustodyAttestation>,
+}
+
+impl NodeChain {
+    /// The chain carrying `attestation`, which should be the custody
+    /// attestation its enrolment certificate names. The enrolment service
+    /// hands a node its chain this way.
+    #[must_use]
+    pub fn with_custody_attestation(mut self, attestation: CustodyAttestation) -> Self {
+        self.custody_attestation = Some(attestation);
+        self
+    }
+}
+
+/// Reads an optional member that is present: absent is `None` through
+/// `#[serde(default)]`, and `null` is refused, so the member has one spelling.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Why a certificate was not issued or not accepted.
@@ -753,7 +793,9 @@ pub fn issue_key_certificate(
 }
 
 /// Signs a node's audit key certificate with an enrolment signing key and
-/// returns it together with the enrolment certificate.
+/// returns it together with the enrolment certificate. The chain carries no
+/// custody attestation: the enrolment service adds the one its certificate
+/// names with [`NodeChain::with_custody_attestation`].
 ///
 /// The enrolment certificate is read here only to refuse a request that no
 /// verifier would accept: it must be for `enrolment_key`, and it must have
@@ -802,6 +844,7 @@ pub fn issue_node_certificate(
     Ok(NodeChain {
         enrolment_certificate: enrolment_cert.clone(),
         node_certificate,
+        custody_attestation: None,
     })
 }
 
@@ -2205,6 +2248,82 @@ mod tests {
         );
     }
 
+    /// A node chain carries the attestation its enrolment certificate names,
+    /// in one spelling, and carrying it changes nothing `verify_node_chain`
+    /// decides: the custody decision on it is the consumer's, through
+    /// `verify_custody_attestation`.
+    #[test]
+    fn a_node_chain_carries_its_custody_attestation_in_one_spelling() {
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Hardware);
+        let root = RootKeyClass::Enrolment;
+        let attestation = store.attest_hardware(root);
+        let enrolment_key = working_key();
+        let enrolment_cert = issue_key_certificate(
+            &store.hardware_handle(root),
+            root,
+            &attestation,
+            &roots,
+            request(WorkingKeyClass::EnrolmentSigning, &enrolment_key, T0),
+        )
+        .unwrap();
+        let bare = issue_node_certificate(
+            &enrolment_key,
+            &enrolment_cert,
+            NodeCertificateRequest {
+                key: working_key().public_key(),
+                subject: spiffe("node-7"),
+                pod_uid: None,
+                issued_at: T0,
+                not_before: T0,
+                not_after: T0.plus(DAY),
+            },
+        )
+        .unwrap();
+        assert_eq!(bare.custody_attestation, None);
+        let limits = Limits::DEFAULT;
+        let read = |json: &serde_json::Value| {
+            let bytes = to_canonical_bytes(&tatarus_canon::from_serde_json(json).unwrap());
+            tatarus_canon::parse_as::<NodeChain>(&bytes, &limits)
+        };
+
+        // A chain made before verifiers checked custody has no member, and
+        // reads back as one that carries none.
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("custody_attestation").is_none());
+        assert_eq!(read(&json).unwrap(), bare);
+
+        let carried = bare.clone().with_custody_attestation(attestation.clone());
+        let json = serde_json::to_value(&carried).unwrap();
+        assert_eq!(read(&json).unwrap(), carried);
+        assert_eq!(
+            verify_node_chain(&carried, &roots, T0).unwrap(),
+            verify_node_chain(&bare, &roots, T0).unwrap()
+        );
+        let certified = verify_node_chain(&carried, &roots, T0).unwrap();
+        let carried_attestation = carried.custody_attestation.as_ref().unwrap();
+        assert!(
+            verify_custody_attestation(&certified, carried_attestation, &roots)
+                .unwrap()
+                .permits_high_impact()
+        );
+
+        // `null` is not a second spelling of "none".
+        let mut null = serde_json::to_value(&bare).unwrap();
+        null["custody_attestation"] = serde_json::Value::Null;
+        assert!(read(&null).is_err());
+        // The member is an attestation with exactly its members.
+        let mut extra = json.clone();
+        extra["custody_attestation"]["extra"] = true.into();
+        assert!(read(&extra).is_err());
+        let mut missing = json;
+        missing["custody_attestation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("signature");
+        assert!(read(&missing).is_err());
+    }
+
     #[test]
     fn a_certificate_names_its_custody_attestation_in_one_spelling() {
         let store = Store::new();
@@ -2304,6 +2423,7 @@ mod tests {
                 &[&world.enrolment_key],
             )
             .unwrap(),
+            custody_attestation: None,
         }
     }
 
@@ -2405,6 +2525,7 @@ mod tests {
         let chain = NodeChain {
             enrolment_certificate: world.enrolment_cert.clone(),
             node_certificate: by_root.clone(),
+            custody_attestation: None,
         };
         assert!(matches!(
             verify_node_chain(&chain, &world.roots, T0),
@@ -2414,6 +2535,7 @@ mod tests {
         let chain = NodeChain {
             enrolment_certificate: by_root.clone(),
             node_certificate: by_root,
+            custody_attestation: None,
         };
         assert_eq!(
             verify_node_chain(&chain, &world.roots, T0).unwrap_err(),
@@ -2440,6 +2562,7 @@ mod tests {
             enrolment_certificate: world.enrolment_cert.clone(),
             node_certificate: dsse::sign(payload_type::KEY_CERTIFICATE, &bytes, &[&stranger])
                 .unwrap(),
+            custody_attestation: None,
         };
         assert!(matches!(
             verify_node_chain(&chain, &world.roots, T0),
@@ -2450,6 +2573,7 @@ mod tests {
             enrolment_certificate: world.enrolment_cert.clone(),
             node_certificate: dsse::sign(payload_type::KEY_CERTIFICATE, &bytes, &[&world.node_key])
                 .unwrap(),
+            custody_attestation: None,
         };
         assert!(matches!(
             verify_node_chain(&chain, &world.roots, T0),
@@ -2470,6 +2594,7 @@ mod tests {
             enrolment_certificate: world.enrolment_cert.clone(),
             node_certificate: dsse::sign(payload_type::RECEIPT, &bytes, &[&world.enrolment_key])
                 .unwrap(),
+            custody_attestation: None,
         };
         assert_eq!(
             verify_node_chain(&chain, &world.roots, T0).unwrap_err(),
@@ -2498,6 +2623,7 @@ mod tests {
             enrolment_certificate: token_cert,
             node_certificate: dsse::sign(payload_type::KEY_CERTIFICATE, &bytes, &[&token_key])
                 .unwrap(),
+            custody_attestation: None,
         };
         assert!(verify_node_chain(&chain, &world.roots, T0).is_err());
     }
@@ -2749,6 +2875,7 @@ mod tests {
             enrolment_certificate: software_enrolment,
             node_certificate: dsse::sign(payload_type::KEY_CERTIFICATE, &bytes, &[&enrolment_key])
                 .unwrap(),
+            custody_attestation: None,
         };
         assert_eq!(custody(&chain, &hardware_roots), KeyCustody::Evaluation);
     }

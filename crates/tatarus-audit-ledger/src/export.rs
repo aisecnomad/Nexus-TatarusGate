@@ -23,8 +23,9 @@
 //!    the key's window and no more than [`crate::MAX_RECEIPT_CLOCK_SKEW`] past `as_of`. The link hash
 //!    of a receipt is the SHA-256 of its payload bytes, and its Merkle leaf is
 //!    `SHA-256(0x00 || payload bytes)` (RFC 6962).
-//! 3. Each checkpoint, in order: a node-signed envelope of type [`tatarus_trust::payload_type::CHECKPOINT`]
-//!    over a canonical [`crate::CheckpointPayload`] with `checkpoint_seq` one past the previous, a
+//! 3. Each checkpoint, in order and once: a node-signed envelope of type
+//!    [`tatarus_trust::payload_type::CHECKPOINT`] over a canonical [`crate::CheckpointPayload`]
+//!    with `checkpoint_seq` one past the previous record's (`1` first), a
 //!    `tree_size` no smaller than the previous checkpoint's and no larger than the number of
 //!    receipts, a `merkle_root` equal to the RFC 6962 root over the first `tree_size` leaves, a
 //!    `last_receipt_link_hash` equal to the link hash of receipt `tree_size` (absent exactly when
@@ -35,10 +36,15 @@
 //!    `LedgerCheckpoint` root in force at the signed `countersigned_at` and its body must bind
 //!    this very record ([`CountersignedCheckpoint::verify_signatures`]).
 //!
+//! An export lists each checkpoint exactly once, in the status the ledger last stored for it: a
+//! record that repeats a `checkpoint_seq` already listed (a copy, or the same checkpoint listed
+//! as pending and again as countersigned) is refused, as the Go verifier refuses it, even though
+//! the ledger's own restore path would read the second as a status change.
+//!
 //! An export with no receipt attests nothing and is refused.
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{Sha256Digest, SpiffeId, UnixMillis};
+use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::sha256;
 use tatarus_trust::{NodeChain, TrustRoots};
@@ -93,9 +99,11 @@ pub struct ChainSummary {
 /// have stored it.
 ///
 /// # Errors
-/// Returns the [`LedgerError`] of the first record that fails, or
-/// [`LedgerError::InvalidStoredRecord`] when the export as a whole is not one replica's complete
-/// chain: wrong schema, no receipt, a checkpoint that claims receipts the export does not hold.
+/// Returns the [`LedgerError`] of the first record that fails,
+/// [`LedgerError::InvalidCheckpointSequence`] when a checkpoint record is not one past the
+/// previous one (a checkpoint listed twice included), or [`LedgerError::InvalidStoredRecord`]
+/// when the export as a whole is not one replica's complete chain: wrong schema, no receipt, a
+/// checkpoint that claims receipts the export does not hold.
 pub fn verify_chain_export(
     export: &ChainExport,
     roots: &TrustRoots,
@@ -109,12 +117,8 @@ pub fn verify_chain_export(
             "an export must hold at least one receipt".to_owned(),
         ));
     }
-    let verifier = SpiffeId::parse(&format!(
-        "spiffe://{}/ns/tatarus-system/sa/chain-export-verifier",
-        roots.trust_domain().as_str()
-    ))
-    .map_err(|e| LedgerError::InvalidStoredRecord(e.to_string()))?;
-    let mut ledger = AuditLedger::with_limits(verifier, limits);
+    // The replay only admits and restores; a ledger that holds no keys cannot sign anything.
+    let mut ledger = AuditLedger::verifier(limits);
     let certified =
         ledger.register_node_chain(export.node_chain.clone(), roots, export.enrolled_at)?;
     let instance = NodeInstanceId::new(certified.subject().clone(), certified.pod_uid().cloned());
@@ -129,7 +133,18 @@ pub fn verify_chain_export(
     }
     let count = ledger.chain_len_for_instance(&instance);
 
+    // Exactly one record per checkpoint, numbered from 1 without a gap or a repeat. The restore
+    // path below would take a repeated number as a status change of the stored checkpoint, which
+    // an export, holding only final statuses, never contains.
+    let mut expected_seq: u64 = 1;
     for record in &export.checkpoints {
+        if record.payload.checkpoint_seq != expected_seq {
+            return Err(LedgerError::InvalidCheckpointSequence {
+                expected: expected_seq,
+                got: record.payload.checkpoint_seq,
+            });
+        }
+        expected_seq = expected_seq.saturating_add(1);
         if record.payload.tree_size > count {
             return Err(LedgerError::InvalidStoredRecord(
                 "checkpoint claims receipts the export does not hold".to_owned(),

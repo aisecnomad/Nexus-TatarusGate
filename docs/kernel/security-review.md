@@ -284,9 +284,10 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
   unless `OpenPolicy::allow_root` is set, and refuses files owned by another
   user (`WrongOwner`); the process user is read from `/proc/self/status` or
   from the owner of a file the process creates, with no `libc` binding. The
-  Receipt WAL's custody gate reads the chain's custody through
-  `VerifiedCustody::of_verified_chain`, so a bare `KeyCustody` decides nothing
-  there. Tests: `a_forged_hardware_claim_is_refused`,
+  Receipt WAL's custody gate takes a `VerifiedCustody` produced only by
+  `tatarus_trust::verify_custody_attestation` over the attestation the node
+  chain carries (`of_verified_chain` is removed), so neither a bare
+  `KeyCustody` nor a certificate's own custody field decides anything there. Tests: `a_forged_hardware_claim_is_refused`,
   `a_wrapper_that_claims_hardware_cannot_get_a_hardware_attestation_out_of_the_store`,
   `the_custody_gate_agrees_with_the_attestation_under_the_pinned_root`
   (`tatarus-wal`), `a_store_is_refused_to_root_unless_the_policy_allows_it`,

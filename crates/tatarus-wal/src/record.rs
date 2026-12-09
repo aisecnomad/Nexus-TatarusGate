@@ -6,16 +6,31 @@
 //! node audit key that names the same workload as the statement.
 //! [`NodeSigner`] is the writer's side: it signs only what a replica would
 //! accept, and says why not before anything is sent.
+//!
+//! # Custody is the attestation's, not the chain's
+//!
+//! A high-impact statement is attributable only to a key whose custody is
+//! attested hardware. The certificates of a node's chain state a custody,
+//! and `verify_node_chain` bounds it, but that is the issuer's word: the
+//! custody a record is attributed at is what the custody attestation the
+//! chain carries ([`NodeChain::custody_attestation`]) proves when it is
+//! checked with [`verify_custody_attestation`] against the attestation the
+//! chain's enrolment certificate names, under the pinned roots. A chain that
+//! carries none, or one that is not the one named, is not signed by a pinned
+//! enrolment root in force when the enrolment certificate was issued, does
+//! not verify then (a forged class, an expired attestation) or is about
+//! another root, is attributed at evaluation custody, and its high-impact
+//! statements are refused as [`RecordError::EvaluationCustody`].
 
 use std::sync::Arc;
 
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Clock, KeyCustody, KeyId, PodUid, Reason, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_crypto::dsse::{self, DsseError, Envelope};
-use tatarus_crypto::{PublicKey, SignatureAlgorithm, Signer, sha256};
+use tatarus_crypto::{PublicKey, SignatureAlgorithm, Signer, VerifiedCustody, sha256};
 use tatarus_trust::{
     CertificateError, CertifiedKey, KeyCertificate, NodeChain, TrustRoots, WorkingKeyClass,
-    verify_node_chain,
+    verify_custody_attestation, verify_node_chain,
 };
 
 use crate::statement::{MAX_PAYLOAD_BYTES, Statement, StatementError, StatementKind};
@@ -73,7 +88,9 @@ pub enum RecordError {
     /// The statement's time is outside the validity of the key that signed it.
     #[error("the statement's time is outside the validity of its key")]
     OutsideKeyWindow,
-    /// A high-impact statement signed under evaluation custody.
+    /// A high-impact statement signed under evaluation custody: the custody
+    /// of the signing key is not proved hardware by a custody attestation
+    /// that checks (module documentation).
     #[error("a high-impact statement was signed under evaluation custody")]
     EvaluationCustody,
     /// The signature is good and the key is certified, for a workload that
@@ -339,6 +356,13 @@ impl WalRecord {
     /// key's validity; and a high-impact statement is not signed under
     /// evaluation custody.
     ///
+    /// This function is given the key and not its chain, so it holds no
+    /// custody attestation to check: the record is attributed at evaluation
+    /// custody whatever `key` states, and a high-impact statement is refused
+    /// with [`RecordError::EvaluationCustody`]. A verifier that admits
+    /// high-impact statements uses [`WalRecord::verify_with_chain`], which
+    /// checks the attestation the chain carries (module documentation).
+    ///
     /// The caller decides when the key was certified to be in force, by
     /// choosing the time it verified the chain for. A replica verifies at
     /// its own clock. A reader of old records verifies at the time the
@@ -355,6 +379,16 @@ impl WalRecord {
     /// # Errors
     /// Returns [`RecordError`] naming the first check that failed.
     pub fn verify(&self, key: &CertifiedKey) -> Result<VerifiedRecord, RecordError> {
+        self.verify_attested(key, &VerifiedCustody::unattested(key.key_id()))
+    }
+
+    /// [`WalRecord::verify`], attributing the record at `custody`, which the
+    /// caller established for `key` with [`attested_custody`].
+    pub(crate) fn verify_attested(
+        &self,
+        key: &CertifiedKey,
+        custody: &VerifiedCustody,
+    ) -> Result<VerifiedRecord, RecordError> {
         if key.class() != WorkingKeyClass::NodeAudit {
             return Err(RecordError::WrongKeyClass);
         }
@@ -373,19 +407,21 @@ impl WalRecord {
             return Err(RecordError::BadSignature);
         }
         let statement = Statement::parse(self.kind, verified.payload())?;
-        check_attributable(&statement, key)?;
+        check_attributable(&statement, key, custody)?;
         Ok(VerifiedRecord {
             record: self.clone(),
             statement,
             signer: key_id,
             writer: Writer::of_certified(key),
-            custody: key.custody(),
+            custody: custody.custody(),
         })
     }
 
     /// Verifies the writer's certificate chain at `as_of` and then the
-    /// record against the key it certifies. This is what a reader of stored
-    /// records calls with the chain the replica returned.
+    /// record against the key it certifies, at the custody the custody
+    /// attestation the chain carries proves (module documentation). This is
+    /// what a reader of stored records calls with the chain the replica
+    /// returned.
     ///
     /// The record that comes back carries `chain`, and not whatever chain
     /// this record arrived with: what was verified and what travels on are
@@ -401,7 +437,8 @@ impl WalRecord {
         as_of: UnixMillis,
     ) -> Result<VerifiedRecord, RecordError> {
         let key = verify_node_chain(chain, roots, as_of)?;
-        let mut verified = self.verify(&key)?;
+        let custody = attested_custody(&key, chain, roots);
+        let mut verified = self.verify_attested(&key, &custody)?;
         if verified.record.chain.as_deref() != Some(chain) {
             verified.record.chain = Some(Arc::new(chain.clone()));
         }
@@ -409,9 +446,39 @@ impl WalRecord {
     }
 }
 
+/// The custody the records signed under `key` are attributed at.
+///
+/// `key` is what [`verify_node_chain`] made of `chain` under `roots`. The
+/// custody is what the custody attestation `chain` carries proves, checked
+/// with [`verify_custody_attestation`]: it must be the attestation the
+/// chain's enrolment certificate names (its digest), be signed by a pinned
+/// enrolment root in force when that certificate was issued, verify then,
+/// and be about the root that signed it, and it is never stronger than the
+/// chain and the roots allow. Without an attestation, or with one that does
+/// not check, the custody is evaluation: the chain's own word is not enough.
+pub(crate) fn attested_custody(
+    key: &CertifiedKey,
+    chain: &NodeChain,
+    roots: &TrustRoots,
+) -> VerifiedCustody {
+    chain
+        .custody_attestation
+        .as_ref()
+        .and_then(|attestation| verify_custody_attestation(key, attestation, roots).ok())
+        .unwrap_or_else(|| VerifiedCustody::unattested(key.key_id()))
+}
+
 /// The rules about a statement and the key that signs it, shared by the
 /// writer, which applies them before it signs, and the verifier.
-fn check_attributable(statement: &Statement, key: &CertifiedKey) -> Result<(), RecordError> {
+///
+/// The custody decision is made on `custody`, the verified-custody type of
+/// the key manager interface, never on the custody `key` states: only a
+/// checked attestation ([`attested_custody`]) permits high-impact work.
+fn check_attributable(
+    statement: &Statement,
+    key: &CertifiedKey,
+    custody: &VerifiedCustody,
+) -> Result<(), RecordError> {
     if let Some(node) = statement.node()
         && node != key.subject()
     {
@@ -420,14 +487,6 @@ fn check_attributable(statement: &Statement, key: &CertifiedKey) -> Result<(), R
     if !key.is_valid_at(statement.time()) {
         return Err(RecordError::OutsideKeyWindow);
     }
-    // The custody decision goes through the verified-custody type of the
-    // key manager interface, never through the bare `KeyCustody`. The
-    // custody of a `CertifiedKey` was established by `verify_node_chain`
-    // from certificates that verified under the pinned roots, which is what
-    // `of_verified_chain` records; an attestation signed by a pinned root
-    // (`tatarus_crypto::CustodyAttestation`) is the other way to obtain one,
-    // and nothing else permits high-impact work.
-    let custody = tatarus_crypto::VerifiedCustody::of_verified_chain(key.custody(), key.key_id());
     if statement.is_high_impact() && !custody.permits_high_impact() {
         return Err(RecordError::EvaluationCustody);
     }
@@ -497,7 +556,9 @@ impl VerifiedRecord {
         &self.writer
     }
 
-    /// The custody of the signing key's chain of trust.
+    /// The custody the record was attributed at: what the custody
+    /// attestation of the signing key's chain proves, and evaluation where it
+    /// was verified without one (module documentation).
     #[must_use]
     pub fn custody(&self) -> KeyCustody {
         self.custody
@@ -557,6 +618,7 @@ impl SignerError {
 pub struct NodeSigner {
     signer: Arc<dyn Signer>,
     certified: CertifiedKey,
+    custody: VerifiedCustody,
     writer: Writer,
     chain: Arc<NodeChain>,
 }
@@ -572,7 +634,9 @@ impl std::fmt::Debug for NodeSigner {
 
 impl NodeSigner {
     /// Verifies `chain` against the pinned `roots` at `now` and checks that
-    /// it certifies `signer`'s key.
+    /// it certifies `signer`'s key. The custody the signer's records will be
+    /// attributed at is established here, from the custody attestation the
+    /// chain carries, as a replica establishes it (module documentation).
     ///
     /// # Errors
     /// Returns [`SignerError`] when the chain is refused, certifies another
@@ -591,9 +655,11 @@ impl NodeSigner {
             return Err(SignerError::KeyMismatch);
         }
         let writer = Writer::of_certified(&certified);
+        let custody = attested_custody(&certified, &chain, roots);
         Ok(Self {
             signer,
             certified,
+            custody,
             writer,
             chain: Arc::new(chain),
         })
@@ -614,10 +680,11 @@ impl NodeSigner {
         &self.writer
     }
 
-    /// The custody of the key's chain of trust.
+    /// The custody the signer's records are attributed at: what the custody
+    /// attestation its chain carries proves, or evaluation.
     #[must_use]
     pub fn custody(&self) -> KeyCustody {
-        self.certified.custody()
+        self.custody.custody()
     }
 
     /// The first moment the key may no longer be used. A node renews its key
@@ -639,13 +706,13 @@ impl NodeSigner {
     /// # Errors
     /// Returns [`SignerError`] when the key is not in force at the clock's
     /// time, when the statement names another writer than this node, when
-    /// the statement is high-impact and the key's custody is evaluation, or
-    /// when signing fails.
+    /// the statement is high-impact and the key's custody is not attested
+    /// hardware ([`NodeSigner::custody`]), or when signing fails.
     pub fn sign(&self, statement: &Statement, clock: &dyn Clock) -> Result<WalRecord, SignerError> {
         if !self.certified.is_valid_at(clock.now()) {
             return Err(SignerError::KeyNotInForce);
         }
-        match check_attributable(statement, &self.certified) {
+        match check_attributable(statement, &self.certified, &self.custody) {
             Ok(()) => {}
             Err(RecordError::NodeMismatch) => return Err(SignerError::NodeMismatch),
             Err(RecordError::EvaluationCustody) => return Err(SignerError::EvaluationCustody),

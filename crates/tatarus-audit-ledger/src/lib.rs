@@ -45,7 +45,10 @@
 //!
 //! - **No `unsafe`, no panics, no lossy casts.** Enforced by workspace clippy/rust lints.
 //! - **No ambient clock or keys.** Every verification and reconciliation function takes explicit
-//!   [`tatarus_core::UnixMillis`], pinned [`tatarus_trust::TrustRoots`], and [`tatarus_crypto::KeyManager`].
+//!   [`tatarus_core::UnixMillis`] and pinned [`tatarus_trust::TrustRoots`]. The ledger signs only
+//!   through the [`tatarus_crypto::KeyHandle`] it was built with ([`AuditLedger::new`],
+//!   [`PersistentLedger::open`]), bound to the ledger's workload when the process is assembled;
+//!   no method takes a key manager or names a caller.
 //! - **Atomic fail-closed state transitions.** Rejected receipts, equivocated checkpoints, and
 //!   tampered spool recoveries leave the ledger's stored chain and gap state untouched.
 

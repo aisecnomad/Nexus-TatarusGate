@@ -15,8 +15,8 @@ use tatarus_wal::statement::{
 use tatarus_wal::{NodeSigner, RecordError, SignerError, Statement, StatementKind, WalRecord};
 
 use crate::common::{
-    HOUR, NOW, Pki, approval_use, digest, engine, high_impact_intent, intent, key_id, mint, op,
-    outcome, revocation, token_service,
+    HOUR, NOW, Node, Pki, approval_use, digest, engine, high_impact_intent, intent, key_id, mint,
+    op, outcome, revocation, token_service,
 };
 
 fn hardware() -> Pki {
@@ -406,7 +406,9 @@ fn a_record_signed_by_a_certified_node_key_verifies_and_is_attributed() {
         Statement::RevocationAccepted(revocation(NOW)),
     ] {
         let record = WalRecord::sign(&statement, node.key.as_ref()).unwrap();
-        let verified = record.verify(&key).unwrap();
+        let verified = record
+            .verify_with_chain(&node.chain, &pki.roots, NOW)
+            .unwrap();
         assert_eq!(verified.statement(), &statement);
         assert_eq!(verified.subject(), &engine());
         assert_eq!(verified.custody(), KeyCustody::Hardware);
@@ -663,7 +665,7 @@ fn the_custody_gate_agrees_with_the_attestation_under_the_pinned_root() {
             node.key.as_ref(),
         )
         .unwrap();
-        let verdict = record.verify(&key);
+        let verdict = record.verify_with_chain(&node.chain, &pki.roots, NOW);
         assert_eq!(
             verdict.is_ok(),
             attested.permits_high_impact(),
@@ -711,7 +713,183 @@ fn a_high_impact_statement_under_hardware_custody_is_accepted() {
         node.key.as_ref(),
     )
     .unwrap();
-    assert!(record.verify(&key).is_ok());
+    assert!(
+        record
+            .verify_with_chain(&node.chain, &pki.roots, NOW)
+            .is_ok()
+    );
+    // A certified key on its own carries no attestation: it attributes at
+    // evaluation custody, so the high-impact statement is refused.
+    assert_eq!(key.custody(), KeyCustody::Hardware);
+    assert_eq!(
+        record.verify(&key).unwrap_err(),
+        RecordError::EvaluationCustody
+    );
+}
+
+// ---- The attestation behind hardware custody (C3) --------------------------
+
+/// What each side decides for a high-impact intent signed by `node`: the
+/// reader's (and the replica's) verification through the chain, and the
+/// writer's own signer. Both must agree.
+fn high_impact_verdict(pki: &Pki, node: &Node) -> Result<KeyCustody, (RecordError, SignerError)> {
+    let statement = Statement::Intent(high_impact_intent(&engine(), 1, NOW));
+    let record = WalRecord::sign(&statement, node.key.as_ref()).unwrap();
+    let read = record.verify_with_chain(&node.chain, &pki.roots, NOW);
+    let signer = pki.signer(node);
+    let written = signer.sign(&statement, &ManualClock::new(NOW));
+    match (read, written) {
+        (Ok(verified), Ok(_)) => {
+            assert_eq!(signer.custody(), verified.custody());
+            Ok(verified.custody())
+        }
+        (Err(read), Err(written)) => {
+            assert_eq!(signer.custody(), KeyCustody::Evaluation);
+            Err((read, written))
+        }
+        (read, written) => panic!("the reader and the writer disagree: {read:?} {written:?}"),
+    }
+}
+
+/// The refusal a high-impact intent meets when the chain's custody rests on
+/// no attestation that checks: evaluation custody, on both sides. What is
+/// not high-impact is still recorded under the same chain.
+fn assert_refused_as_evaluation(pki: &Pki, node: &Node) {
+    let (read, written) = high_impact_verdict(pki, node).unwrap_err();
+    assert_eq!(read, RecordError::EvaluationCustody);
+    assert_eq!(read.reason(), Reason::EvaluationKeyCustody);
+    assert_eq!(written, SignerError::EvaluationCustody);
+    assert_eq!(written.reason(), Reason::EvaluationKeyCustody);
+    let ordinary = pki.sign(node, &Statement::Intent(intent(&engine(), 2, NOW)));
+    let verified = ordinary
+        .verify_with_chain(&node.chain, &pki.roots, NOW)
+        .unwrap();
+    assert_eq!(verified.custody(), KeyCustody::Evaluation);
+}
+
+#[test]
+fn a_chain_carrying_the_attestation_its_enrolment_certificate_names_admits_high_impact() {
+    let pki = hardware();
+    let node = pki.node(&engine());
+    assert_eq!(
+        node.chain.custody_attestation.as_ref(),
+        Some(&pki.custody_attestation)
+    );
+    assert_eq!(high_impact_verdict(&pki, &node), Ok(KeyCustody::Hardware));
+
+    // The same through the replica's door: a record that arrives with its
+    // chain, as it does in an append request.
+    let record = pki
+        .sign(
+            &node,
+            &Statement::Intent(high_impact_intent(&engine(), 1, NOW)),
+        )
+        .with_chain(Arc::new(node.chain.clone()));
+    let verified = record
+        .verify_with_chain(record.chain().unwrap(), &pki.roots, NOW)
+        .unwrap();
+    assert_eq!(verified.custody(), KeyCustody::Hardware);
+}
+
+#[test]
+fn a_chain_without_its_attestation_is_evaluation_custody_whatever_its_certificate_says() {
+    let pki = hardware();
+    let node = pki.node_carrying(&engine(), None);
+    // The certificates still say hardware and still verify: only the proof
+    // is missing.
+    let key = certified(&pki, &node);
+    assert_eq!(key.custody(), KeyCustody::Hardware);
+    assert_eq!(
+        tatarus_trust::verify_custody_attestation(&key, &pki.custody_attestation, &pki.roots)
+            .unwrap()
+            .custody(),
+        KeyCustody::Hardware
+    );
+    assert_refused_as_evaluation(&pki, &node);
+}
+
+#[test]
+fn an_attestation_other_than_the_one_the_certificate_names_is_refused() {
+    let pki = hardware();
+    // Genuine, by the pinned root, hardware, but a different statement (a
+    // later expiry), so a different digest.
+    let other = pki.attest_enrolment_root(NOW.plus(HOUR.saturating_mul(30)));
+    assert_eq!(other.custody, KeyCustody::Hardware);
+    assert_ne!(other, pki.custody_attestation);
+    let node = pki.node_carrying(&engine(), Some(other.clone()));
+    assert_eq!(
+        tatarus_trust::verify_custody_attestation(&certified(&pki, &node), &other, &pki.roots)
+            .unwrap_err(),
+        tatarus_trust::CertificateError::CustodyAttestationMismatch
+    );
+    assert_refused_as_evaluation(&pki, &node);
+}
+
+#[test]
+fn an_attestation_by_a_root_that_is_not_pinned_is_refused() {
+    let pki = hardware();
+    let foreign = Pki::new(KeyCustody::Hardware).custody_attestation;
+    assert_eq!(foreign.custody, KeyCustody::Hardware);
+
+    // An enrolment certificate, signed by the pinned root, that names the
+    // foreign attestation: the chain's custody is already evaluation, and
+    // the attestation it carries does not change that.
+    let named = pki.node_naming(&engine(), &foreign, Some(foreign.clone()));
+    let key = certified(&pki, &named);
+    assert_eq!(key.custody(), KeyCustody::Evaluation);
+    assert_eq!(
+        tatarus_trust::verify_custody_attestation(&key, &foreign, &pki.roots).unwrap_err(),
+        tatarus_trust::CertificateError::NoCustodyAttestation
+    );
+    assert_refused_as_evaluation(&pki, &named);
+
+    // The same attestation relabelled as the pinned root's own: the
+    // certificate now reads hardware, and the signature decides.
+    let mut relabelled = foreign;
+    relabelled.attester = pki.custody_attestation.attester.clone();
+    relabelled.key_id = pki.custody_attestation.key_id.clone();
+    let node = pki.node_naming(&engine(), &relabelled, Some(relabelled.clone()));
+    let key = certified(&pki, &node);
+    assert_eq!(key.custody(), KeyCustody::Hardware);
+    assert_eq!(
+        tatarus_trust::verify_custody_attestation(&key, &relabelled, &pki.roots).unwrap_err(),
+        tatarus_trust::CertificateError::Custody(tatarus_crypto::CustodyError::BadSignature)
+    );
+    assert_refused_as_evaluation(&pki, &node);
+}
+
+#[test]
+fn an_evaluation_attestation_rewritten_to_say_hardware_is_refused() {
+    let pki = hardware();
+    // The software store's own attestation, signed by the pinned enrolment
+    // root over evaluation, with its class rewritten; an issuer that did not
+    // check it named it in a hardware certificate.
+    let mut forged = pki.evaluation_attestation();
+    forged.custody = KeyCustody::Hardware;
+    let node = pki.node_naming(&engine(), &forged, Some(forged.clone()));
+    let key = certified(&pki, &node);
+    assert_eq!(key.custody(), KeyCustody::Hardware);
+    assert_eq!(
+        tatarus_trust::verify_custody_attestation(&key, &forged, &pki.roots).unwrap_err(),
+        tatarus_trust::CertificateError::Custody(tatarus_crypto::CustodyError::BadSignature)
+    );
+    assert_refused_as_evaluation(&pki, &node);
+}
+
+#[test]
+fn an_attestation_that_had_expired_when_the_certificate_was_issued_is_refused() {
+    let pki = hardware();
+    // Genuine and hardware, but past its expiry two hours before the
+    // enrolment certificate was signed.
+    let stale = pki.attest_enrolment_root(NOW.minus(HOUR.saturating_mul(4)));
+    let node = pki.node_naming(&engine(), &stale, Some(stale.clone()));
+    let key = certified(&pki, &node);
+    assert_eq!(key.custody(), KeyCustody::Hardware);
+    assert_eq!(
+        tatarus_trust::verify_custody_attestation(&key, &stale, &pki.roots).unwrap_err(),
+        tatarus_trust::CertificateError::Custody(tatarus_crypto::CustodyError::Expired)
+    );
+    assert_refused_as_evaluation(&pki, &node);
 }
 
 #[test]

@@ -16,8 +16,8 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
-    AccessPolicy, DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey,
-    RootKeyClass, Secret, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
+    AccessPolicy, CustodyAttestation, DerivationMaster, KeyHandle, KeyManager, KeyManagerError,
+    PublicKey, RootKeyClass, Secret, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_trust::{
     CertificateRequest, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument,
@@ -115,6 +115,8 @@ pub(crate) struct AuditTestWorld {
     pub(crate) roots: TrustRoots,
     pub(crate) enrolment_signing_key: SigningKey,
     pub(crate) enrolment_cert: Envelope,
+    /// The custody attestation `enrolment_cert` was issued on and names.
+    pub(crate) enrolment_custody: CustodyAttestation,
     pub(crate) ledger_id: SpiffeId,
 }
 
@@ -175,8 +177,21 @@ impl AuditTestWorld {
             roots,
             enrolment_signing_key,
             enrolment_cert,
+            enrolment_custody: custody,
             ledger_id,
         }
+    }
+
+    /// The audit ledger's handle, bound to the ledger workload as its process would bind it.
+    /// It shares the key manager, so [`ToggleableHsmKeyManager::set_unavailable`] reaches it.
+    pub(crate) fn ledger_keys(&self) -> KeyHandle {
+        self.keys_for(self.ledger_id.clone())
+    }
+
+    /// A handle on the same key manager bound to `workload`, for a ledger the access policy
+    /// does not assign the checkpoint root.
+    pub(crate) fn keys_for(&self, workload: SpiffeId) -> KeyHandle {
+        KeyHandle::bind(Arc::new(self.km.clone()), workload)
     }
 
     pub(crate) fn enrol_node(
@@ -220,6 +235,7 @@ impl AuditTestWorld {
             Some(&svid_att),
             &self.enrolment_signing_key,
             &self.enrolment_cert,
+            &self.enrolment_custody,
             &self.roots,
             at,
         )

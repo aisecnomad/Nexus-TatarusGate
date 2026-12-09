@@ -401,21 +401,15 @@ pub enum CustodyError {
 /// A custody that a verifier established, and the only type from which a
 /// consumer may read whether high-impact work is permitted.
 ///
-/// There are two ways to obtain one:
+/// The one way to obtain a custody other than evaluation is
+/// [`CustodyAttestation::verify`]: the custody was signed by a root the
+/// verifier pins. A consumer of a certificate chain gets one by checking the
+/// attestation the chain names (`tatarus_trust::verify_custody_attestation`),
+/// never from the custody the certificates state.
 ///
-/// * [`CustodyAttestation::verify`]: the custody was signed by a root the
-///   verifier pins. This is the form the key manager interface produces.
-/// * [`VerifiedCustody::of_verified_chain`]: the custody was read from a
-///   certificate chain whose every certificate verified under the pinned
-///   roots, by the verifier of such chains (`tatarus-trust`). The custody in
-///   those certificates was written by the issuer from the key manager's
-///   word, and this constructor exists so that the consumer of a chain's
-///   custody goes through this type too; the structural fix, for the issuer
-///   to demand an attestation before it writes hardware custody into a
-///   certificate, is recorded in `docs/kernel/known-limits.md`.
-///
-/// Anything without one of these is [`unattested`](Self::unattested), which
-/// is evaluation custody and permits nothing high-impact.
+/// Anything without a verified attestation is
+/// [`unattested`](Self::unattested), which is evaluation custody and permits
+/// nothing high-impact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCustody {
     custody: KeyCustody,
@@ -429,18 +423,6 @@ impl VerifiedCustody {
     pub fn unattested(key_id: KeyId) -> Self {
         Self {
             custody: KeyCustody::Evaluation,
-            key_id,
-            not_after: None,
-        }
-    }
-
-    /// A custody read from a certificate chain that verified under pinned
-    /// roots. Only the verifier of such chains should call this; see the
-    /// type documentation.
-    #[must_use]
-    pub fn of_verified_chain(custody: KeyCustody, key_id: KeyId) -> Self {
-        Self {
-            custody,
             key_id,
             not_after: None,
         }
@@ -1261,8 +1243,6 @@ pub(crate) mod tests {
         assert_eq!(unattested.custody(), KeyCustody::Evaluation);
         assert!(!unattested.permits_high_impact());
         assert_eq!(unattested.not_after(), None);
-        let chain = VerifiedCustody::of_verified_chain(KeyCustody::Hardware, key_id);
-        assert!(chain.permits_high_impact());
-        assert_eq!(chain.not_after(), None);
+        assert_eq!(unattested.key_id(), &key_id);
     }
 }

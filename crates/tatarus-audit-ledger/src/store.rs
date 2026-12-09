@@ -55,7 +55,7 @@ use std::thread::{self, Thread};
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Sha256Digest, SpiffeId, UnixMillis};
-use tatarus_crypto::KeyManager;
+use tatarus_crypto::KeyHandle;
 use tatarus_crypto::dsse::Envelope;
 use tatarus_trust::{CertifiedKey, NodeChain, TrustRoots};
 use tatarus_wal::framed::{FramedLog, LogError};
@@ -131,8 +131,9 @@ pub struct PersistentLedger {
 
 impl PersistentLedger {
     /// Opens the journal in `dir`, creating it if it does not exist, and replays every record
-    /// onto an empty ledger running under `ledger_identity` with `limits`, verifying each
-    /// against `roots`.
+    /// onto an empty ledger that signs with `keys` (see [`AuditLedger::new`]) and holds each
+    /// replica to `limits`, verifying each record against `roots`. Replay signs nothing: a
+    /// record carries the ledger's countersignature or statement as it was made.
     ///
     /// The directory is locked for the life of the handle; a second opener is refused. The
     /// replay reads the whole journal and blocks.
@@ -144,12 +145,12 @@ impl PersistentLedger {
     /// cases nothing is changed on disk beyond the repair of a torn tail.
     pub fn open(
         dir: &Path,
-        ledger_identity: SpiffeId,
+        keys: KeyHandle,
         limits: ReplicaLimits,
         roots: TrustRoots,
         options: FramedLogOptions,
     ) -> Result<(Self, OpenReport), LedgerError> {
-        let mut ledger = AuditLedger::with_limits(ledger_identity, limits);
+        let mut ledger = AuditLedger::with_limits(keys, limits);
         let mut failed: Option<(u64, LedgerError)> = None;
         let (log, report) = {
             let mut visit = |seq: u64, bytes: &[u8]| {
@@ -246,13 +247,12 @@ impl PersistentLedger {
     pub fn submit_checkpoint(
         &mut self,
         checkpoint: &SignedCheckpoint,
-        key_manager: &dyn KeyManager,
         received_at: UnixMillis,
     ) -> Result<CountersignedCheckpoint, LedgerError> {
         self.refuse_if_poisoned()?;
-        let record =
-            self.ledger
-                .submit_checkpoint(checkpoint, &self.roots, key_manager, received_at)?;
+        let record = self
+            .ledger
+            .submit_checkpoint(checkpoint, &self.roots, received_at)?;
         self.journal(&LedgerEvent::Checkpoint {
             record: record.clone(),
         })?;
@@ -267,14 +267,11 @@ impl PersistentLedger {
     /// not on disk matters more than one replica's refusal; then the ledger's errors.
     pub fn countersign_pending_checkpoints(
         &mut self,
-        key_manager: &dyn KeyManager,
         as_of: UnixMillis,
     ) -> Result<usize, LedgerError> {
         self.refuse_if_poisoned()?;
         let before = self.checkpoint_statuses();
-        let outcome = self
-            .ledger
-            .countersign_pending_checkpoints(key_manager, as_of);
+        let outcome = self.ledger.countersign_pending_checkpoints(as_of);
         let mut changed = Vec::new();
         for instance in self.ledger.instances() {
             for cp in self.ledger.checkpoints_for_instance(instance) {
@@ -375,7 +372,6 @@ impl PersistentLedger {
         instance: &NodeInstanceId,
         checkpoint_seqs: &[u64],
         operator: &SpiffeId,
-        key_manager: &dyn KeyManager,
         quarantined_at: UnixMillis,
     ) -> Result<Vec<QuarantinedCheckpoint>, LedgerError> {
         self.refuse_if_poisoned()?;
@@ -383,7 +379,6 @@ impl PersistentLedger {
             instance,
             checkpoint_seqs,
             operator,
-            key_manager,
             quarantined_at,
         )?;
         for record in &set_aside {

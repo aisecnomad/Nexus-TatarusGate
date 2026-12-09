@@ -12,16 +12,20 @@
 //! - **SVID key separation (`OBS-071`):** The SVID public key itself is **never** accepted as the
 //!   node's audit key (`audit_public_key != svid_public_key`), ensuring receipts continue to verify
 //!   across 1-hour X.509-SVID rotations for up to [`NODE_AUDIT_KEY_MAX_LIFE`].
+//! - **Attested custody travels with the chain (CR-23):** the chain carries the custody
+//!   attestation the enrolment certificate names ([`NodeChain::custody_attestation`]), checked
+//!   before it is handed out, so that a verifier that decides on custody (the Receipt WAL's gate)
+//!   can check it in turn.
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::limits::audit::NODE_AUDIT_KEY_MAX_LIFE;
 use tatarus_core::{PodUid, SpiffeId, UnixMillis};
 use tatarus_crypto::dsse::Envelope;
-use tatarus_crypto::{PublicKey, SignError, SignatureAlgorithm, Signer};
+use tatarus_crypto::{CustodyAttestation, PublicKey, SignError, SignatureAlgorithm, Signer};
 use tatarus_trust::{
     CertificateError, CertifiedKey, NodeCertificateRequest, NodeChain, TrustRoots, WorkingKeyClass,
-    issue_node_certificate, verify_node_chain,
+    issue_node_certificate, verify_custody_attestation, verify_node_chain,
 };
 
 /// Domain-separation prefix for dual proof-of-possession over a node audit key enrolment request.
@@ -91,7 +95,8 @@ pub struct AuditKeyEnrolmentRequest {
 /// Result of a verified and issued node audit key enrolment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrolledNodeAuditKey {
-    /// Two-certificate chain (`enrolment_certificate` + `node_certificate`).
+    /// Two-certificate chain (`enrolment_certificate` + `node_certificate`), carrying the
+    /// custody attestation the enrolment certificate names.
     pub chain: NodeChain,
     /// Verified [`CertifiedKey`] snapshot at the moment of issuance.
     pub certified: CertifiedKey,
@@ -212,16 +217,24 @@ pub fn sign_enrolment_request(
 /// Verifies an [`AuditKeyEnrolmentRequest`] against the mTLS peer's [`VerifiedSvidAttestation`]
 /// and issues a certified [`NodeChain`] (`OBS-069`, `OBS-070`, `OBS-071`).
 ///
+/// `enrolment_custody` is the custody attestation `enrolment_cert` was issued on, the one it
+/// names. The chain carries it ([`NodeChain::custody_attestation`]), and it is checked against
+/// the issued chain under `roots` before the chain is handed out
+/// ([`tatarus_trust::verify_custody_attestation`]).
+///
 /// Passing `svid: None` always fails closed with [`EnrolmentError::MissingSvidAttestation`].
 ///
 /// # Errors
 /// Returns [`EnrolmentError`] on missing/expired/mismatched SVID, non-Ed25519 audit key, SVID key
-/// reuse, invalid proof-of-possession, or certificate issuance failure.
+/// reuse, invalid proof-of-possession, or certificate issuance failure, and
+/// [`EnrolmentError::Certificate`] when `enrolment_custody` is not the attestation
+/// `enrolment_cert` names or does not check under `roots`.
 pub fn enrol_node_audit_key(
     request: &AuditKeyEnrolmentRequest,
     svid: Option<&VerifiedSvidAttestation>,
     enrolment_signer: &dyn Signer,
     enrolment_cert: &Envelope,
+    enrolment_custody: &CustodyAttestation,
     roots: &TrustRoots,
     as_of: UnixMillis,
 ) -> Result<EnrolledNodeAuditKey, EnrolmentError> {
@@ -282,12 +295,16 @@ pub fn enrol_node_audit_key(
             not_before: as_of,
             not_after: request.not_after,
         },
-    )?;
+    )?
+    .with_custody_attestation(enrolment_custody.clone());
 
     let certified = verify_node_chain(&chain, roots, as_of)?;
     if certified.class() != WorkingKeyClass::NodeAudit {
         return Err(EnrolmentError::Certificate(CertificateError::WrongClass));
     }
+    // A chain whose attestation is not the one its enrolment certificate names would be
+    // attributed at evaluation custody by every verifier; say so now instead.
+    verify_custody_attestation(&certified, enrolment_custody, roots)?;
 
     Ok(EnrolledNodeAuditKey { chain, certified })
 }

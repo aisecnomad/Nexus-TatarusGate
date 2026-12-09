@@ -29,7 +29,8 @@
 //! 4. the signature verifies under that key, the payload is a canonical
 //!    statement of the kind the payload type names, the statement names the
 //!    caller as its writer where it names one, and a high-impact statement
-//!    is not signed under evaluation custody;
+//!    is signed under custody that the custody attestation the chain carries
+//!    proves hardware ([`crate::record`], "Custody is the attestation's");
 //! 5. the caller may write this statement: a person's decision on an
 //!    unknown outcome is an outcome that only a resolver may write, and a
 //!    resolver writes nothing else ([`crate::access`]);
@@ -60,7 +61,7 @@ use tokio::net::TcpListener;
 use tokio::time::Instant;
 
 pub use crate::access::WalAccess;
-use crate::record::{RecordError, WalRecord};
+use crate::record::{RecordError, WalRecord, attested_custody};
 use crate::store::{MAX_PAGE_RECORDS, StoreError, StoreOpenReport, WalStore};
 use crate::wire::{
     AppendAck, AppendRequest, HEALTH_PATH, HealthReport, MAX_REQUEST_BYTES, RECORDS_PATH,
@@ -251,7 +252,13 @@ async fn append(
         return refuse(Reason::Unauthenticated, Stage::Authenticate);
     }
 
-    let verified = match record.with_chain(Arc::new(parsed.node_chain)).verify(&key) {
+    // The custody the record is attributed at is what the attestation the
+    // chain carries proves under the pinned roots, not what the chain says.
+    let custody = attested_custody(&key, &parsed.node_chain, &state.config.roots);
+    let verified = match record
+        .with_chain(Arc::new(parsed.node_chain))
+        .verify_attested(&key, &custody)
+    {
         Ok(verified) => verified,
         Err(error) => {
             tracing::debug!(%error, "refused a statement that did not verify");

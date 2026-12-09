@@ -15,8 +15,8 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
-    DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore, sha256,
+    CustodyAttestation, DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey,
+    RootKeyClass, Secret, SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_trust::{
     CertificateRequest, NodeCertificateRequest, NodeChain, TrustRoot, TrustRoots,
@@ -114,6 +114,9 @@ pub(crate) struct ReceiptWal {
     roots: TrustRoots,
     enrolment_key: SigningKey,
     enrolment_cert: Envelope,
+    /// The attestation the enrolment certificate names; every chain carries it, as the
+    /// enrolment service hands it out.
+    custody: CustodyAttestation,
     /// One node audit key for each workload that signed, so that a statement signed twice is
     /// one record, as it is for a pod that signs with one key.
     nodes: Mutex<BTreeMap<SpiffeId, (Arc<SigningKey>, NodeChain)>>,
@@ -170,6 +173,7 @@ impl ReceiptWal {
             roots,
             enrolment_key,
             enrolment_cert,
+            custody,
             nodes: Mutex::new(BTreeMap::new()),
         }
     }
@@ -193,7 +197,8 @@ impl ReceiptWal {
                         not_after: T0.plus(HOUR.saturating_mul(9)),
                     },
                 )
-                .unwrap();
+                .unwrap()
+                .with_custody_attestation(self.custody.clone());
                 (key, chain)
             })
             .clone()

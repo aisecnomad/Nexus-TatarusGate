@@ -624,7 +624,7 @@ func parseCertificate(payload []byte) (*certificate, error) {
 	}
 	if err := exactKeys(obj,
 		[]string{"schema", "class", "key", "subject", "issued_at", "not_before", "not_after", "custody", "serial"},
-		[]string{"pod_uid"}); err != nil {
+		[]string{"pod_uid", "custody_attestation"}); err != nil {
 		return nil, err
 	}
 	if s, _ := obj["schema"].(string); s != keyCertificateSchema {
@@ -649,6 +649,11 @@ func parseCertificate(payload []byte) (*certificate, error) {
 	if _, err := oneOf(obj, "custody", "hardware", "evaluation"); err != nil {
 		return nil, err
 	}
+	if v, present := obj["custody_attestation"]; present {
+		if err := checkCustodyAttestationRef(v); err != nil {
+			return nil, fmt.Errorf("custody_attestation: %v", err)
+		}
+	}
 	serial, err := text(obj, "serial")
 	if err != nil || !hexSerial.MatchString(serial) {
 		return nil, errors.New("certificate serial is not 32 hex characters")
@@ -667,6 +672,69 @@ func parseCertificate(payload []byte) (*certificate, error) {
 	}
 	c := &certificate{class: class, key: key, subject: subject, podUID: pod, issuedAt: issuedAt, notBefore: nb, notAfter: na}
 	return c, c.checkShape()
+}
+
+// checkCustodyAttestationRef mirrors the shape of
+// tatarus_trust::CustodyAttestationRef, which an issued certificate carries to
+// name the custody attestation its custody was written on: exactly a digest
+// (64 lowercase hex characters) and the attester's key id, with no other
+// member. A null is refused, as the Rust verifier refuses it as non-canonical.
+// This verifier does not decide on custody (it checks only that the custody
+// member is a known value), so the reference is checked for shape and nothing
+// else.
+func checkCustodyAttestationRef(v any) error {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return errors.New("must be an object")
+	}
+	if err := exactKeys(obj, []string{"digest", "attester"}, nil); err != nil {
+		return err
+	}
+	if _, err := digestText(obj, "digest"); err != nil {
+		return err
+	}
+	if s, _ := obj["attester"].(string); !keyIDShape.MatchString(s) {
+		return errors.New("attester is not a key id")
+	}
+	return nil
+}
+
+// checkCustodyAttestation mirrors the shape of
+// tatarus_crypto::CustodyAttestation, which a node chain carries for the
+// consumers that decide on custody: exactly custody (hardware or evaluation),
+// key_id, not_after (milliseconds), attester and signature (unpadded
+// base64url), with no other member; a null is refused, as the Rust side
+// refuses it. As for the reference, this verifier does not decide on custody
+// and so does not verify the attestation; neither does the Rust ledger when
+// it registers a chain.
+func checkCustodyAttestation(v any) error {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return errors.New("must be an object")
+	}
+	if err := exactKeys(obj, []string{"custody", "key_id", "not_after", "attester", "signature"}, nil); err != nil {
+		return err
+	}
+	if _, err := oneOf(obj, "custody", "hardware", "evaluation"); err != nil {
+		return err
+	}
+	for _, k := range []string{"key_id", "attester"} {
+		if s, _ := obj[k].(string); !keyIDShape.MatchString(s) {
+			return fmt.Errorf("%s is not a key id", k)
+		}
+	}
+	if _, err := millis(obj["not_after"]); err != nil {
+		return fmt.Errorf("not_after: %v", err)
+	}
+	sig, ok := obj["signature"].(string)
+	if !ok {
+		return errors.New("signature must be a string")
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(sig)
+	if err != nil || base64.RawURLEncoding.EncodeToString(raw) != sig {
+		return errors.New("signature is not unpadded base64url")
+	}
+	return nil
 }
 
 // checkShape mirrors tatarus_trust::certificate::check_shape.
@@ -727,8 +795,13 @@ func verifyNodeChain(v any, roots *trustRoots, asOf int64) (*nodeChain, error) {
 	if !ok {
 		return nil, refuse("node_chain must be an object")
 	}
-	if err := exactKeys(obj, []string{"enrolment_certificate", "node_certificate"}, nil); err != nil {
+	if err := exactKeys(obj, []string{"enrolment_certificate", "node_certificate"}, []string{"custody_attestation"}); err != nil {
 		return nil, refuse("node_chain: %v", err)
+	}
+	if v, present := obj["custody_attestation"]; present {
+		if err := checkCustodyAttestation(v); err != nil {
+			return nil, refuse("node_chain custody_attestation: %v", err)
+		}
 	}
 	enrolmentEnv, err := parseEnvelope(obj["enrolment_certificate"], maxCertificatePayload)
 	if err != nil {

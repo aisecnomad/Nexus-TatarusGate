@@ -20,7 +20,6 @@ use tatarus_core::{
     Txn, UnixMillis,
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
-use tatarus_trust::verify_node_chain;
 use tatarus_wal::statement::{
     BundleVersions, DispatchIntent, DispatchOutcome, MintKind, MintRecord, Scopes, Statement,
 };
@@ -110,7 +109,7 @@ fn three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_
     let gw_chain = Arc::new(gw_enrolled.chain);
     let ts_chain = Arc::new(ts_enrolled.chain);
 
-    let mut ledger = AuditLedger::new(world.ledger_id);
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     ledger
         .register_node_chain((*gw_chain).clone(), &world.roots, T0)
         .unwrap();
@@ -147,10 +146,11 @@ fn three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_
     .unwrap()
     .with_chain(Arc::clone(&gw_chain));
 
+    // The chain carries the custody attestation its enrolment certificate names, which is what
+    // admits the high-impact intent: `verify_with_chain` checks it.
     let verify_fn = |rec: &WalRecord, as_of: UnixMillis| {
         let chain = rec.chain().ok_or(tatarus_wal::RecordError::UnknownKey)?;
-        let cert = verify_node_chain(chain, &world.roots, as_of)?;
-        rec.verify(&cert)
+        rec.verify_with_chain(chain, &world.roots, as_of)
     };
 
     // 1. `OBS-076`, `OBS-077`: Complete set of WAL records + matching AuditLedger receipt -> CLEAN!
@@ -187,7 +187,7 @@ fn three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_
     //    - Mid-call node kill leaving intent + mint (`op_crashed`) with no outcome past 5 min
     //      -> `IntentWithoutOutcome` (`OBS-080`, `OBS-051`: mint joins to intent, zero orphan mints)!
     //    - Forged intent signed by an unenrolled key -> `InvalidRecordSignature` (`OBS-081`)!
-    let empty_ledger = AuditLedger::new(spiffe("audit-ledger"));
+    let empty_ledger = AuditLedger::new(world.ledger_keys());
 
     let op_orphan = OperationId::from_random([0x02; 16]);
     let orphan_mint_dispatch = WalRecord::sign(
@@ -320,15 +320,16 @@ fn reconciliation_catches_field_mismatches_denied_receipts_and_phantom_jtis() {
     .unwrap()
     .with_chain(Arc::clone(&gw_chain));
 
+    // The chain carries the custody attestation its enrolment certificate names, which is what
+    // admits the high-impact intent: `verify_with_chain` checks it.
     let verify_fn = |rec: &WalRecord, as_of: UnixMillis| {
         let chain = rec.chain().ok_or(tatarus_wal::RecordError::UnknownKey)?;
-        let cert = verify_node_chain(chain, &world.roots, as_of)?;
-        rec.verify(&cert)
+        rec.verify_with_chain(chain, &world.roots, as_of)
     };
     let check_time = T0.plus(Duration::from_secs(10 * 60));
 
     // Case A: Receipt with `Deny` / `NotSent` cannot mask a WAL-committed operation.
-    let mut denied_ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut denied_ledger = AuditLedger::new(world.ledger_keys());
     denied_ledger
         .register_node_chain((*gw_chain).clone(), &world.roots, T0)
         .unwrap();
@@ -361,7 +362,7 @@ fn reconciliation_catches_field_mismatches_denied_receipts_and_phantom_jtis() {
     }));
 
     // Case B: Receipt with mismatched `txn` and phantom `minted_jti` is caught.
-    let mut mismatch_ledger = AuditLedger::new(world.ledger_id);
+    let mut mismatch_ledger = AuditLedger::new(world.ledger_keys());
     mismatch_ledger
         .register_node_chain((*gw_chain).clone(), &world.roots, T0)
         .unwrap();
@@ -404,7 +405,7 @@ fn cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts(
     let rogue_chain = Arc::new(rogue_enrolled.chain);
     let ts_chain = Arc::new(ts_enrolled.chain);
 
-    let mut ledger = AuditLedger::new(world.ledger_id);
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     ledger
         .register_node_chain((*honest_chain).clone(), &world.roots, T0)
         .unwrap();
@@ -480,10 +481,11 @@ fn cross_node_receipt_laundering_cannot_suppress_missing_receipt_or_mint_alerts(
         .append_receipt(&launder_r2, &world.roots, T0.plus(Duration::from_secs(3)))
         .unwrap();
 
+    // The chain carries the custody attestation its enrolment certificate names, which is what
+    // admits the high-impact intent: `verify_with_chain` checks it.
     let verify_fn = |rec: &WalRecord, as_of: UnixMillis| {
         let chain = rec.chain().ok_or(tatarus_wal::RecordError::UnknownKey)?;
-        let cert = verify_node_chain(chain, &world.roots, as_of)?;
-        rec.verify(&cert)
+        rec.verify_with_chain(chain, &world.roots, as_of)
     };
     let check_time = T0.plus(Duration::from_secs(10 * 60));
     let report = reconcile_ledger_and_wal(
@@ -528,7 +530,7 @@ fn a_mint_and_an_approval_use_signed_by_an_enforcement_point_do_not_stand_in_for
     let gw_chain = Arc::new(gw_enrolled.chain);
     let writers = wal_writers(&[&gw_node], &ts_node);
 
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     ledger
         .register_node_chain((*gw_chain).clone(), &world.roots, T0)
         .unwrap();
@@ -570,10 +572,11 @@ fn a_mint_and_an_approval_use_signed_by_an_enforcement_point_do_not_stand_in_for
         .append_receipt(&receipt, &world.roots, T0.plus(Duration::from_secs(2)))
         .unwrap();
 
+    // The chain carries the custody attestation its enrolment certificate names, which is what
+    // admits the high-impact intent: `verify_with_chain` checks it.
     let verify_fn = |rec: &WalRecord, as_of: UnixMillis| {
         let chain = rec.chain().ok_or(tatarus_wal::RecordError::UnknownKey)?;
-        let cert = verify_node_chain(chain, &world.roots, as_of)?;
-        rec.verify(&cert)
+        rec.verify_with_chain(chain, &world.roots, as_of)
     };
     let check_time = T0.plus(Duration::from_secs(10 * 60));
     let structural = |report: &tatarus_audit_ledger::LedgerReconciliationReport| {

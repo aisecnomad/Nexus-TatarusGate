@@ -121,6 +121,18 @@
       "file": "cases/empty.json",
       "expect": "refuse",
       "why": "an export with no receipt attests nothing"
+    },
+    {
+      "name": "repeated-checkpoint",
+      "file": "cases/repeated-checkpoint.json",
+      "expect": "refuse",
+      "why": "checkpoint 1 is listed again after checkpoint 2; an export lists each checkpoint once"
+    },
+    {
+      "name": "checkpoint-listed-pending-and-countersigned",
+      "file": "cases/checkpoint-listed-pending-and-countersigned.json",
+      "expect": "refuse",
+      "why": "checkpoint 1 is listed as pending and again as countersigned; an export holds only its final status"
     }
   ]
 }

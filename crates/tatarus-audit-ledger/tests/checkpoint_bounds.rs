@@ -160,7 +160,7 @@ fn limits(
 #[test]
 fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_appends() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     let mut node = Node::enrol(&world, &mut ledger, "gateway-a", 6);
     for seq in 1..=3 {
         node.append(&mut ledger, &world, seq).unwrap();
@@ -169,7 +169,7 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
     let (_, true_link_4) = node.truth_at(4);
     let wrong = node.checkpoint(4, sha256(b"a root the chain never had"), true_link_4, at(4));
     let stored = ledger
-        .submit_checkpoint(&wrong.signed, &world.roots, &world.km, at(4))
+        .submit_checkpoint(&wrong.signed, &world.roots, at(4))
         .unwrap();
     assert_eq!(stored.status, CheckpointStatus::PendingReceiptVerification);
 
@@ -186,14 +186,14 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
     // checkpoint at the same size disagrees with the stored one.
     let honest_same_size = node.honest_checkpoint(4, at(5));
     assert!(matches!(
-        ledger.submit_checkpoint(&honest_same_size.signed, &world.roots, &world.km, at(5)),
+        ledger.submit_checkpoint(&honest_same_size.signed, &world.roots, at(5)),
         Err(LedgerError::SplitViewDetected { tree_size: 4, .. })
     ));
     node.checkpoint_seq = node.checkpoint_seq.saturating_sub(1);
 
     // The operator looks and names the unverifiable checkpoint; the ledger signs the order.
     let set_aside = ledger
-        .quarantine_checkpoints(&node.instance, &[1], &operator(), &world.km, at(6))
+        .quarantine_checkpoints(&node.instance, &[1], &operator(), at(6))
         .unwrap();
     assert_eq!(set_aside.len(), 1);
     assert_eq!(set_aside[0].checkpoint, stored);
@@ -213,7 +213,7 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
     );
     // Naming it again is refused by name, and changes nothing.
     assert_eq!(
-        ledger.quarantine_checkpoints(&node.instance, &[1], &operator(), &world.km, at(6)),
+        ledger.quarantine_checkpoints(&node.instance, &[1], &operator(), at(6)),
         Err(LedgerError::CheckpointNotQuarantinable {
             node_id: node.id.clone(),
             checkpoint_seq: 1,
@@ -237,7 +237,7 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
     )
     .unwrap();
     assert_eq!(
-        ledger.submit_checkpoint(&reused_seq, &world.roots, &world.km, at(7)),
+        ledger.submit_checkpoint(&reused_seq, &world.roots, at(7)),
         Err(LedgerError::InvalidCheckpointSequence {
             expected: 2,
             got: 1,
@@ -246,7 +246,7 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
     let honest = node.honest_checkpoint(5, at(7));
     assert_eq!(honest.payload.checkpoint_seq, 2);
     let record = ledger
-        .submit_checkpoint(&honest.signed, &world.roots, &world.km, at(7))
+        .submit_checkpoint(&honest.signed, &world.roots, at(7))
         .unwrap();
     assert!(matches!(
         record.status,
@@ -310,7 +310,7 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
     // Verified checkpoints are never set aside, and the lag clock still rests on the last
     // verified checkpoint, never on one that was set aside.
     assert_eq!(
-        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(8)),
+        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), at(8)),
         Err(LedgerError::CheckpointNotQuarantinable {
             node_id: node.id.clone(),
             checkpoint_seq: 2,
@@ -336,19 +336,19 @@ fn a_pending_checkpoint_with_a_wrong_root_is_set_aside_and_receipt_four_still_ap
 #[test]
 fn quarantine_frees_a_spool_recovery_the_pending_checkpoint_blocked() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     let mut node = Node::enrol(&world, &mut ledger, "gateway-b", 4);
     node.append(&mut ledger, &world, 1).unwrap();
     node.append(&mut ledger, &world, 2).unwrap();
     let honest_2 = node.honest_checkpoint(2, at(2));
     ledger
-        .submit_checkpoint(&honest_2.signed, &world.roots, &world.km, at(2))
+        .submit_checkpoint(&honest_2.signed, &world.roots, at(2))
         .unwrap();
 
     let (_, link_4) = node.truth_at(4);
     let wrong = node.checkpoint(4, sha256(b"not the root of receipts 1..4"), link_4, at(3));
     ledger
-        .submit_checkpoint(&wrong.signed, &world.roots, &world.km, at(3))
+        .submit_checkpoint(&wrong.signed, &world.roots, at(3))
         .unwrap();
     ledger
         .mark_unflushed_disconnect_instance(&node.instance, at(4))
@@ -365,7 +365,7 @@ fn quarantine_frees_a_spool_recovery_the_pending_checkpoint_blocked() {
     );
 
     let set_aside = ledger
-        .quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(6))
+        .quarantine_checkpoints(&node.instance, &[2], &operator(), at(6))
         .unwrap();
     assert_eq!(set_aside.len(), 1);
     assert_eq!(set_aside[0].checkpoint.payload.checkpoint_seq, 2);
@@ -391,8 +391,7 @@ fn quarantine_frees_a_spool_recovery_the_pending_checkpoint_blocked() {
 #[test]
 fn a_checkpoint_may_run_only_so_far_ahead_and_only_so_many_may_wait() {
     let world = AuditTestWorld::new();
-    let mut ledger =
-        AuditLedger::with_limits(world.ledger_id.clone(), limits(1 << 10, 1 << 10, 1, 2));
+    let mut ledger = AuditLedger::with_limits(world.ledger_keys(), limits(1 << 10, 1 << 10, 1, 2));
     assert_eq!(ledger.limits().max_pending_distance(), 2);
     assert_eq!(ledger.limits().max_pending_checkpoints(), 1);
     let mut node = Node::enrol(&world, &mut ledger, "gateway-c", 6);
@@ -401,7 +400,7 @@ fn a_checkpoint_may_run_only_so_far_ahead_and_only_so_many_may_wait() {
     // Four receipts ahead of one stored is too far; the honest checkpoint is refused unstored.
     let far = node.honest_checkpoint(5, at(2));
     assert_eq!(
-        ledger.submit_checkpoint(&far.signed, &world.roots, &world.km, at(2)),
+        ledger.submit_checkpoint(&far.signed, &world.roots, at(2)),
         Err(LedgerError::CheckpointTooFarAhead {
             node_id: node.id.clone(),
             tree_size: 5,
@@ -415,14 +414,14 @@ fn a_checkpoint_may_run_only_so_far_ahead_and_only_so_many_may_wait() {
     // Two ahead is within the bound and waits for its receipts.
     let near = node.honest_checkpoint(3, at(2));
     let pending = ledger
-        .submit_checkpoint(&near.signed, &world.roots, &world.km, at(2))
+        .submit_checkpoint(&near.signed, &world.roots, at(2))
         .unwrap();
     assert_eq!(pending.status, CheckpointStatus::PendingReceiptVerification);
 
     // A second checkpoint that also waits for receipts is one too many, whatever its size.
     let second = node.honest_checkpoint(3, at(3));
     assert_eq!(
-        ledger.submit_checkpoint(&second.signed, &world.roots, &world.km, at(3)),
+        ledger.submit_checkpoint(&second.signed, &world.roots, at(3)),
         Err(LedgerError::TooManyPendingCheckpoints {
             node_id: node.id.clone(),
             pending: 1,
@@ -433,14 +432,9 @@ fn a_checkpoint_may_run_only_so_far_ahead_and_only_so_many_may_wait() {
     // Once the receipts land and the first is verified, the same checkpoint is taken.
     node.append(&mut ledger, &world, 2).unwrap();
     node.append(&mut ledger, &world, 3).unwrap();
-    assert_eq!(
-        ledger
-            .countersign_pending_checkpoints(&world.km, at(4))
-            .unwrap(),
-        1
-    );
+    assert_eq!(ledger.countersign_pending_checkpoints(at(4)).unwrap(), 1);
     let record = ledger
-        .submit_checkpoint(&second.signed, &world.roots, &world.km, at(4))
+        .submit_checkpoint(&second.signed, &world.roots, at(4))
         .unwrap();
     assert!(matches!(
         record.status,
@@ -450,15 +444,13 @@ fn a_checkpoint_may_run_only_so_far_ahead_and_only_so_many_may_wait() {
 
     // A ledger that holds no checkpoint unverified refuses every one that runs ahead and takes
     // every one it can check.
-    let mut strict = AuditLedger::with_limits(
-        world.ledger_id.clone(),
-        limits(1 << 10, 1 << 10, 0, 1 << 16),
-    );
+    let mut strict =
+        AuditLedger::with_limits(world.ledger_keys(), limits(1 << 10, 1 << 10, 0, 1 << 16));
     let mut node_d = Node::enrol(&world, &mut strict, "gateway-d", 2);
     node_d.append(&mut strict, &world, 1).unwrap();
     let ahead = node_d.honest_checkpoint(2, at(2));
     assert_eq!(
-        strict.submit_checkpoint(&ahead.signed, &world.roots, &world.km, at(2)),
+        strict.submit_checkpoint(&ahead.signed, &world.roots, at(2)),
         Err(LedgerError::TooManyPendingCheckpoints {
             node_id: node_d.id.clone(),
             pending: 0,
@@ -467,7 +459,7 @@ fn a_checkpoint_may_run_only_so_far_ahead_and_only_so_many_may_wait() {
     node_d.append(&mut strict, &world, 2).unwrap();
     assert!(matches!(
         strict
-            .submit_checkpoint(&ahead.signed, &world.roots, &world.km, at(3))
+            .submit_checkpoint(&ahead.signed, &world.roots, at(3))
             .unwrap()
             .status,
         CheckpointStatus::Countersigned { .. }
@@ -479,7 +471,7 @@ fn a_checkpoint_may_run_only_so_far_ahead_and_only_so_many_may_wait() {
 #[test]
 fn receipts_and_checkpoints_are_capped_per_replica_and_the_cap_counts_what_was_set_aside() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::with_limits(world.ledger_id.clone(), limits(3, 2, 3, 1 << 16));
+    let mut ledger = AuditLedger::with_limits(world.ledger_keys(), limits(3, 2, 3, 1 << 16));
     let mut node = Node::enrol(&world, &mut ledger, "gateway-e", 5);
     for seq in 1..=3 {
         node.append(&mut ledger, &world, seq).unwrap();
@@ -500,16 +492,16 @@ fn receipts_and_checkpoints_are_capped_per_replica_and_the_cap_counts_what_was_s
     // Two checkpoints fill the replica's checkpoint capacity; the third is refused unstored.
     let first = node.honest_checkpoint(3, at(4));
     ledger
-        .submit_checkpoint(&first.signed, &world.roots, &world.km, at(4))
+        .submit_checkpoint(&first.signed, &world.roots, at(4))
         .unwrap();
     let (_, link_5) = node.truth_at(5);
     let wrong = node.checkpoint(5, sha256(b"a root receipts 1..5 never had"), link_5, at(5));
     ledger
-        .submit_checkpoint(&wrong.signed, &world.roots, &world.km, at(5))
+        .submit_checkpoint(&wrong.signed, &world.roots, at(5))
         .unwrap();
     let third = node.honest_checkpoint(3, at(6));
     assert_eq!(
-        ledger.submit_checkpoint(&third.signed, &world.roots, &world.km, at(6)),
+        ledger.submit_checkpoint(&third.signed, &world.roots, at(6)),
         Err(LedgerError::CheckpointCapacityExhausted {
             node_id: node.id.clone(),
             capacity: 2,
@@ -518,13 +510,13 @@ fn receipts_and_checkpoints_are_capped_per_replica_and_the_cap_counts_what_was_s
     // Setting the wrong one aside frees no room: the evidence is still held for the replica.
     assert_eq!(
         ledger
-            .quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(6))
+            .quarantine_checkpoints(&node.instance, &[2], &operator(), at(6))
             .unwrap()
             .len(),
         1
     );
     assert_eq!(
-        ledger.submit_checkpoint(&third.signed, &world.roots, &world.km, at(6)),
+        ledger.submit_checkpoint(&third.signed, &world.roots, at(6)),
         Err(LedgerError::CheckpointCapacityExhausted {
             node_id: node.id.clone(),
             capacity: 2,
@@ -539,7 +531,7 @@ fn receipts_and_checkpoints_are_capped_per_replica_and_the_cap_counts_what_was_s
     );
 
     // A spool recovery is measured against the capacity before anything changes.
-    let mut spooling = AuditLedger::with_limits(world.ledger_id.clone(), limits(3, 2, 3, 1 << 16));
+    let mut spooling = AuditLedger::with_limits(world.ledger_keys(), limits(3, 2, 3, 1 << 16));
     let node_g = Node::enrol(&world, &mut spooling, "gateway-g", 4);
     node_g.append(&mut spooling, &world, 1).unwrap();
     node_g.append(&mut spooling, &world, 2).unwrap();
@@ -580,10 +572,8 @@ fn receipts_and_checkpoints_are_capped_per_replica_and_the_cap_counts_what_was_s
 #[test]
 fn a_checkpoint_whose_receipts_have_landed_waits_for_nothing_and_is_not_set_aside() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::with_limits(
-        world.ledger_id.clone(),
-        limits(1 << 10, 1 << 10, 1, 1 << 16),
-    );
+    let mut ledger =
+        AuditLedger::with_limits(world.ledger_keys(), limits(1 << 10, 1 << 10, 1, 1 << 16));
     let mut node = Node::enrol(&world, &mut ledger, "gateway-h", 6);
     for seq in 1..=3 {
         node.append(&mut ledger, &world, seq).unwrap();
@@ -593,7 +583,7 @@ fn a_checkpoint_whose_receipts_have_landed_waits_for_nothing_and_is_not_set_asid
     let four = node.honest_checkpoint(4, at(4));
     assert_eq!(
         ledger
-            .submit_checkpoint(&four.signed, &world.roots, &world.km, at(4))
+            .submit_checkpoint(&four.signed, &world.roots, at(4))
             .unwrap()
             .status,
         CheckpointStatus::PendingReceiptVerification
@@ -611,14 +601,14 @@ fn a_checkpoint_whose_receipts_have_landed_waits_for_nothing_and_is_not_set_asid
     let five = node.honest_checkpoint(5, at(5));
     assert_eq!(
         ledger
-            .submit_checkpoint(&five.signed, &world.roots, &world.km, at(5))
+            .submit_checkpoint(&five.signed, &world.roots, at(5))
             .unwrap()
             .status,
         CheckpointStatus::PendingReceiptVerification
     );
     // ...and the matched one cannot be set aside: the ledger verifies it instead.
     assert_eq!(
-        ledger.quarantine_checkpoints(&node.instance, &[1], &operator(), &world.km, at(6)),
+        ledger.quarantine_checkpoints(&node.instance, &[1], &operator(), at(6)),
         Err(LedgerError::CheckpointNotQuarantinable {
             node_id: node.id.clone(),
             checkpoint_seq: 1,
@@ -626,23 +616,13 @@ fn a_checkpoint_whose_receipts_have_landed_waits_for_nothing_and_is_not_set_asid
         })
     );
     assert_eq!(ledger.checkpoints_for_instance(&node.instance).len(), 2);
-    assert_eq!(
-        ledger
-            .countersign_pending_checkpoints(&world.km, at(6))
-            .unwrap(),
-        1
-    );
+    assert_eq!(ledger.countersign_pending_checkpoints(at(6)).unwrap(), 1);
     assert!(matches!(
         ledger.checkpoints_for_instance(&node.instance)[0].status,
         CheckpointStatus::Countersigned { .. }
     ));
     node.append(&mut ledger, &world, 5).unwrap();
-    assert_eq!(
-        ledger
-            .countersign_pending_checkpoints(&world.km, at(7))
-            .unwrap(),
-        1
-    );
+    assert_eq!(ledger.countersign_pending_checkpoints(at(7)).unwrap(), 1);
     assert!(
         ledger
             .quarantined_checkpoints_for_instance(&node.instance)
@@ -656,7 +636,7 @@ fn a_checkpoint_whose_receipts_have_landed_waits_for_nothing_and_is_not_set_asid
 #[test]
 fn an_order_names_its_checkpoints_and_is_refused_whole_when_one_cannot_be_set_aside() {
     let world = AuditTestWorld::new();
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     let mut node = Node::enrol(&world, &mut ledger, "gateway-i", 6);
     for seq in 1..=3 {
         node.append(&mut ledger, &world, seq).unwrap();
@@ -664,7 +644,7 @@ fn an_order_names_its_checkpoints_and_is_refused_whole_when_one_cannot_be_set_as
     let verified = node.honest_checkpoint(3, at(3));
     assert!(matches!(
         ledger
-            .submit_checkpoint(&verified.signed, &world.roots, &world.km, at(3))
+            .submit_checkpoint(&verified.signed, &world.roots, at(3))
             .unwrap()
             .status,
         CheckpointStatus::Countersigned { .. }
@@ -672,7 +652,7 @@ fn an_order_names_its_checkpoints_and_is_refused_whole_when_one_cannot_be_set_as
     let (_, link_4) = node.truth_at(4);
     let wrong = node.checkpoint(4, sha256(b"not the root"), link_4, at(4));
     ledger
-        .submit_checkpoint(&wrong.signed, &world.roots, &world.km, at(4))
+        .submit_checkpoint(&wrong.signed, &world.roots, at(4))
         .unwrap();
     let refused = |checkpoint_seq: u64, reason: QuarantineRefusal| {
         Err(LedgerError::CheckpointNotQuarantinable {
@@ -685,25 +665,25 @@ fn an_order_names_its_checkpoints_and_is_refused_whole_when_one_cannot_be_set_as
     // Nothing named, a number the replica never used, a verified checkpoint beside a pending
     // one, and an order dated before the checkpoint arrived: each is refused and moves nothing.
     assert_eq!(
-        ledger.quarantine_checkpoints(&node.instance, &[], &operator(), &world.km, at(5)),
+        ledger.quarantine_checkpoints(&node.instance, &[], &operator(), at(5)),
         Err(LedgerError::EmptyQuarantineOrder)
     );
     assert_eq!(
-        ledger.quarantine_checkpoints(&node.instance, &[99], &operator(), &world.km, at(5)),
+        ledger.quarantine_checkpoints(&node.instance, &[99], &operator(), at(5)),
         refused(99, QuarantineRefusal::NotStored)
     );
     assert_eq!(
-        ledger.quarantine_checkpoints(&node.instance, &[2, 1], &operator(), &world.km, at(5)),
+        ledger.quarantine_checkpoints(&node.instance, &[2, 1], &operator(), at(5)),
         refused(1, QuarantineRefusal::Verified)
     );
     assert_eq!(
-        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(3)),
+        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), at(3)),
         refused(2, QuarantineRefusal::PrecedesReceipt)
     );
     // An order the ledger cannot sign does not happen.
     world.km.set_unavailable(true);
     assert_eq!(
-        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(5)),
+        ledger.quarantine_checkpoints(&node.instance, &[2], &operator(), at(5)),
         Err(LedgerError::KeyManager(KeyManagerError::Unavailable))
     );
     world.km.set_unavailable(false);
@@ -723,7 +703,7 @@ fn an_order_names_its_checkpoints_and_is_refused_whole_when_one_cannot_be_set_as
 
     // The order that names only the pending checkpoint is signed and taken.
     let set_aside = ledger
-        .quarantine_checkpoints(&node.instance, &[2], &operator(), &world.km, at(5))
+        .quarantine_checkpoints(&node.instance, &[2], &operator(), at(5))
         .unwrap();
     assert_eq!(set_aside.len(), 1);
     assert_eq!(set_aside[0].checkpoint.payload.checkpoint_seq, 2);
@@ -765,7 +745,7 @@ fn an_order_names_its_checkpoints_and_is_refused_whole_when_one_cannot_be_set_as
 #[test]
 fn default_limits_follow_the_checkpoint_schedule_and_zero_capacities_are_refused() {
     let world = AuditTestWorld::new();
-    let ledger = AuditLedger::new(world.ledger_id.clone());
+    let ledger = AuditLedger::new(world.ledger_keys());
     assert_eq!(ledger.limits(), ReplicaLimits::DEFAULT);
     assert_eq!(ReplicaLimits::default(), ReplicaLimits::DEFAULT);
     assert_eq!(ReplicaLimits::DEFAULT.max_receipts(), 1 << 24);

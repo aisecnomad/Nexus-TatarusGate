@@ -21,8 +21,7 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::{self, Envelope, EnvelopeSignature};
 use tatarus_crypto::{
-    KeyManager, KeyManagerError, PublicKey, RootKeyClass, RootSigner, SignatureAlgorithm, Signer,
-    sha256,
+    KeyHandle, KeyManagerError, PublicKey, RootKeyClass, SignatureAlgorithm, Signer, sha256,
 };
 use tatarus_trust::{
     CertificateError, CertifiedKey, NodeChain, TrustRoots, WorkingKeyClass, payload_type,
@@ -1290,27 +1289,51 @@ enum KeyUsageMode {
 }
 
 /// Stateful, fail-closed Audit Ledger (`RMP-036`, `OBS-037..040`, `OBS-064..075`, `OBS-084..087`).
+///
+/// The ledger signs its countersignatures and quarantine statements with
+/// [`RootKeyClass::LedgerCheckpoint`] through the [`KeyHandle`] it was built with, and through
+/// nothing else: no method takes a key manager or names a caller (CR-23).
 #[derive(Debug, Clone)]
 pub struct AuditLedger {
-    ledger_identity: SpiffeId,
+    /// The ledger's handle, bound to its workload when the process was assembled. `None` only
+    /// for the verifier of an export ([`AuditLedger::verifier`]), which never signs.
+    keys: Option<KeyHandle>,
     nodes: BTreeMap<NodeInstanceId, NodeLedgerState>,
     limits: ReplicaLimits,
 }
 
 impl AuditLedger {
-    /// Creates an empty [`AuditLedger`] running under `ledger_identity` (used as the caller for
-    /// [`RootKeyClass::LedgerCheckpoint`] in [`KeyManager`]), holding each replica to
+    /// Creates an empty [`AuditLedger`] that signs with `keys`, holding each replica to
     /// [`ReplicaLimits::DEFAULT`].
+    ///
+    /// `keys` is the ledger workload's handle, bound once where the process is assembled
+    /// ([`KeyHandle::bind`]). Its caller is the ledger identity every countersignature and
+    /// quarantine statement names (`ledger_id`), and the workload the Key Manager's access policy
+    /// must assign [`RootKeyClass::LedgerCheckpoint`]; a handle bound to any other workload is
+    /// refused when the ledger first signs.
     #[must_use]
-    pub fn new(ledger_identity: SpiffeId) -> Self {
-        Self::with_limits(ledger_identity, ReplicaLimits::DEFAULT)
+    pub fn new(keys: KeyHandle) -> Self {
+        Self::with_limits(keys, ReplicaLimits::DEFAULT)
     }
 
-    /// Creates an empty [`AuditLedger`] that holds each replica to `limits` (`CCA-050`).
+    /// Creates an empty [`AuditLedger`] that signs with `keys` (see [`AuditLedger::new`]) and
+    /// holds each replica to `limits` (`CCA-050`).
     #[must_use]
-    pub fn with_limits(ledger_identity: SpiffeId, limits: ReplicaLimits) -> Self {
+    pub fn with_limits(keys: KeyHandle, limits: ReplicaLimits) -> Self {
         Self {
-            ledger_identity,
+            keys: Some(keys),
+            nodes: BTreeMap::new(),
+            limits,
+        }
+    }
+
+    /// An empty ledger that holds no keys, for replaying an export onto
+    /// ([`crate::export::verify_chain_export`]). It admits and restores exactly what a ledger
+    /// that holds keys admits and restores, and refuses to countersign or quarantine with
+    /// [`LedgerError::KeyManager`]`(`[`KeyManagerError::AccessDenied`]`)`.
+    pub(crate) fn verifier(limits: ReplicaLimits) -> Self {
+        Self {
+            keys: None,
             nodes: BTreeMap::new(),
             limits,
         }
@@ -1622,8 +1645,9 @@ impl AuditLedger {
 
     /// Verifies a node-signed RFC 6962 Merkle checkpoint for its `(node_id, pod_uid)` replica,
     /// checks consistency against prior checkpoints and stored receipts, marks late arrival
-    /// (`OBS-085`), and countersigns with [`RootKeyClass::LedgerCheckpoint`] via `key_manager`
-    /// (`OBS-072..075`).
+    /// (`OBS-085`), and countersigns with [`RootKeyClass::LedgerCheckpoint`] through the ledger's
+    /// [`KeyHandle`] (`OBS-072..075`). A Key Manager outage leaves the checkpoint
+    /// [`CheckpointStatus::PendingCountersignature`].
     ///
     /// # Errors
     /// Returns [`LedgerError`] on invalid signature, non-canonical JSON, split-view equivocation,
@@ -1632,7 +1656,6 @@ impl AuditLedger {
         &mut self,
         checkpoint: &SignedCheckpoint,
         roots: &TrustRoots,
-        key_manager: &dyn KeyManager,
         received_at: UnixMillis,
     ) -> Result<CountersignedCheckpoint, LedgerError> {
         if checkpoint.envelope.payload_type != payload_type::CHECKPOINT {
@@ -1764,8 +1787,7 @@ impl AuditLedger {
                 state.checkpoints.last().map(|cp| &cp.payload),
             )?;
             try_countersign(
-                &self.ledger_identity,
-                key_manager,
+                self.keys.as_ref(),
                 &CountersignInput {
                     canonical_payload: &canonical,
                     node_signature: only_sig,
@@ -2184,11 +2206,11 @@ impl AuditLedger {
     /// Returns the first [`LedgerError`] encountered after processing all other replicas cleanly.
     pub fn countersign_pending_checkpoints(
         &mut self,
-        key_manager: &dyn KeyManager,
         as_of: UnixMillis,
     ) -> Result<usize, LedgerError> {
         let mut count: usize = 0;
         let mut first_error: Option<LedgerError> = None;
+        let keys = self.keys.as_ref();
         for state in self.nodes.values_mut() {
             let mut previous = None;
             for cp in &mut state.checkpoints {
@@ -2239,8 +2261,7 @@ impl AuditLedger {
                         }
                     };
                     let new_status = match try_countersign(
-                        &self.ledger_identity,
-                        key_manager,
+                        keys,
                         &CountersignInput {
                             canonical_payload: &canonical,
                             node_signature,
@@ -2842,8 +2863,8 @@ impl AuditLedger {
     /// The order is explicit and attributable. It names each checkpoint by `checkpoint_seq`, so
     /// one call cannot sweep a replica; it carries the `operator` the caller authenticated; and
     /// the ledger signs a [`LedgerQuarantinePayload`] for each checkpoint with
-    /// `RootKeyClass::LedgerCheckpoint` before it moves anything, so an order the Key Manager
-    /// cannot attest does not happen. Every named checkpoint is checked before any is moved: a
+    /// `RootKeyClass::LedgerCheckpoint`, through its [`KeyHandle`], before it moves anything, so
+    /// an order the Key Manager cannot attest does not happen. Every named checkpoint is checked before any is moved: a
     /// refused order changes nothing.
     ///
     /// # Errors
@@ -2858,7 +2879,6 @@ impl AuditLedger {
         instance: &NodeInstanceId,
         checkpoint_seqs: &[u64],
         operator: &SpiffeId,
-        key_manager: &dyn KeyManager,
         quarantined_at: UnixMillis,
     ) -> Result<Vec<QuarantinedCheckpoint>, LedgerError> {
         if checkpoint_seqs.is_empty() {
@@ -2912,8 +2932,7 @@ impl AuditLedger {
         let mut set_aside = Vec::with_capacity(named.len());
         for checkpoint in named {
             let ledger_statement = sign_quarantine_statement(
-                &self.ledger_identity,
-                key_manager,
+                self.keys.as_ref(),
                 &QuarantineInput {
                     checkpoint,
                     chain_len_at_quarantine,
@@ -2998,15 +3017,22 @@ struct QuarantineInput<'a> {
     quarantined_at: UnixMillis,
 }
 
-/// Signs a [`LedgerQuarantinePayload`] with `RootKeyClass::LedgerCheckpoint`. Unlike a
+/// The ledger's handle, or the refusal a ledger that holds no keys gives when asked to sign.
+fn signing_keys(keys: Option<&KeyHandle>) -> Result<&KeyHandle, LedgerError> {
+    keys.ok_or(LedgerError::KeyManager(KeyManagerError::AccessDenied))
+}
+
+/// Signs a [`LedgerQuarantinePayload`] with `RootKeyClass::LedgerCheckpoint` through the
+/// ledger's handle, whose caller is the `ledger_id` the statement names. Unlike a
 /// countersignature, which may be deferred, an operator's order that the ledger cannot attest
 /// fails closed: a Key Manager outage is returned, nothing is set aside, and the operator retries.
 fn sign_quarantine_statement(
-    ledger_identity: &SpiffeId,
-    key_manager: &dyn KeyManager,
+    keys: Option<&KeyHandle>,
     input: &QuarantineInput<'_>,
 ) -> Result<Envelope, LedgerError> {
-    let root_signer = RootSigner::new(key_manager, RootKeyClass::LedgerCheckpoint, ledger_identity)
+    let keys = signing_keys(keys)?;
+    let root_signer = keys
+        .root_signer(RootKeyClass::LedgerCheckpoint)
         .map_err(LedgerError::KeyManager)?;
     let checkpoint = input.checkpoint;
     let canonical = canonical_bytes_of(&checkpoint.payload)
@@ -3014,7 +3040,7 @@ fn sign_quarantine_statement(
     let node_signature = single_node_signature(&checkpoint.node_envelope)?;
     let body = LedgerQuarantinePayload {
         schema: LEDGER_QUARANTINE_SCHEMA.to_owned(),
-        ledger_id: ledger_identity.clone(),
+        ledger_id: keys.caller().clone(),
         ledger_key_id: root_signer.key_id(),
         node_id: checkpoint.payload.node_id.clone(),
         pod_uid: checkpoint.payload.pod_uid.clone(),
@@ -3042,23 +3068,26 @@ fn sign_quarantine_statement(
     }
 }
 
+/// Countersigns one checkpoint with `RootKeyClass::LedgerCheckpoint` through the ledger's
+/// handle, whose caller is the `ledger_id` the statement names. A Key Manager outage defers the
+/// countersignature ([`CheckpointStatus::PendingCountersignature`]); any other refusal is
+/// returned.
 fn try_countersign(
-    ledger_identity: &SpiffeId,
-    key_manager: &dyn KeyManager,
+    keys: Option<&KeyHandle>,
     input: &CountersignInput<'_>,
 ) -> Result<CheckpointStatus, LedgerError> {
-    let root_signer =
-        match RootSigner::new(key_manager, RootKeyClass::LedgerCheckpoint, ledger_identity) {
-            Ok(s) => s,
-            Err(KeyManagerError::Unavailable) => {
-                return Ok(CheckpointStatus::PendingCountersignature);
-            }
-            Err(other) => return Err(LedgerError::KeyManager(other)),
-        };
+    let keys = signing_keys(keys)?;
+    let root_signer = match keys.root_signer(RootKeyClass::LedgerCheckpoint) {
+        Ok(s) => s,
+        Err(KeyManagerError::Unavailable) => {
+            return Ok(CheckpointStatus::PendingCountersignature);
+        }
+        Err(other) => return Err(LedgerError::KeyManager(other)),
+    };
 
     let body = LedgerCountersignaturePayload {
         schema: LEDGER_COUNTERSIGNATURE_SCHEMA.to_owned(),
-        ledger_id: ledger_identity.clone(),
+        ledger_id: keys.caller().clone(),
         ledger_key_id: root_signer.key_id(),
         node_payload_digest: sha256(input.canonical_payload),
         node_key_id: input.node_signature.keyid.clone(),

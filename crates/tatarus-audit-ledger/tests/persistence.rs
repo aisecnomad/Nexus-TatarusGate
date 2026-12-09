@@ -38,7 +38,7 @@ fn open(
 ) -> (PersistentLedger, tatarus_audit_ledger::store::OpenReport) {
     PersistentLedger::open(
         dir,
-        world.ledger_id.clone(),
+        world.ledger_keys(),
         ReplicaLimits::DEFAULT,
         world.roots.clone(),
         default_journal_options(),
@@ -156,9 +156,7 @@ fn a_ledger_closed_cleanly_reopens_with_everything_it_acknowledged() {
         let mut replica = Replica::enrol(&world, &mut ledger, "gateway");
         replica.append(&mut ledger, 5);
         let signed = replica.checkpoint(&ledger, 1, after(T0, 5_500));
-        let record = ledger
-            .submit_checkpoint(&signed, &world.km, after(T0, 6_000))
-            .unwrap();
+        let record = ledger.submit_checkpoint(&signed, after(T0, 6_000)).unwrap();
         assert!(matches!(
             record.status,
             CheckpointStatus::Countersigned { .. }
@@ -289,7 +287,7 @@ fn damage_before_a_good_record_refuses_to_open_and_leaves_the_file() {
 
     let error = PersistentLedger::open(
         &path,
-        world.ledger_id.clone(),
+        world.ledger_keys(),
         ReplicaLimits::DEFAULT,
         world.roots.clone(),
         default_journal_options(),
@@ -320,7 +318,7 @@ fn a_whole_record_that_does_not_replay_is_refused_by_position() {
     let other = AuditTestWorld::new();
     let error = PersistentLedger::open(
         &path,
-        other.ledger_id.clone(),
+        other.ledger_keys(),
         ReplicaLimits::DEFAULT,
         other.roots.clone(),
         default_journal_options(),
@@ -341,7 +339,7 @@ fn a_failed_journal_write_poisons_the_handle_and_nothing_unacknowledged_survives
         // A journal that cannot hold a node chain: the write fails after the ledger admitted it.
         let (mut ledger, _) = PersistentLedger::open(
             &path,
-            world.ledger_id.clone(),
+            world.ledger_keys(),
             ReplicaLimits::DEFAULT,
             world.roots.clone(),
             FramedLogOptions {
@@ -396,18 +394,10 @@ fn gaps_spool_recovery_quarantine_and_a_flushed_close_replay() {
 
         // A checkpoint that runs ahead of the chain, then set aside by an operator.
         let ahead = replica.checkpoint_ahead(&ledger, 1, 5, after(T0, 2_500));
-        let pending = ledger
-            .submit_checkpoint(&ahead, &world.km, after(T0, 3_000))
-            .unwrap();
+        let pending = ledger.submit_checkpoint(&ahead, after(T0, 3_000)).unwrap();
         assert_eq!(pending.status, CheckpointStatus::PendingReceiptVerification);
         let set_aside = ledger
-            .quarantine_checkpoints(
-                &replica.instance,
-                &[1],
-                &operator,
-                &world.km,
-                after(T0, 4_000),
-            )
+            .quarantine_checkpoints(&replica.instance, &[1], &operator, after(T0, 4_000))
             .unwrap();
         assert_eq!(set_aside.len(), 1);
 
@@ -449,7 +439,7 @@ fn gaps_spool_recovery_quarantine_and_a_flushed_close_replay() {
         ));
         let verified = replica.checkpoint(&ledger, 2, after(T0, 4_500));
         let record = ledger
-            .submit_checkpoint(&verified, &world.km, after(T0, 5_500))
+            .submit_checkpoint(&verified, after(T0, 5_500))
             .unwrap();
         assert!(matches!(
             record.status,
@@ -507,14 +497,12 @@ fn a_countersignature_that_lands_later_is_journaled_and_replays() {
         replica.append(&mut ledger, 2);
         world.km.set_unavailable(true);
         let signed = replica.checkpoint(&ledger, 1, after(T0, 2_500));
-        let pending = ledger
-            .submit_checkpoint(&signed, &world.km, after(T0, 3_000))
-            .unwrap();
+        let pending = ledger.submit_checkpoint(&signed, after(T0, 3_000)).unwrap();
         assert_eq!(pending.status, CheckpointStatus::PendingCountersignature);
         world.km.set_unavailable(false);
         assert_eq!(
             ledger
-                .countersign_pending_checkpoints(&world.km, after(T0, 20_000))
+                .countersign_pending_checkpoints(after(T0, 20_000))
                 .unwrap(),
             1
         );
@@ -555,9 +543,7 @@ fn what_the_persistent_ledger_holds_exports_as_a_verifiable_chain() {
         receipts.push(signed.envelope);
     }
     let signed = replica.checkpoint(&ledger, 1, after(T0, 3_500));
-    ledger
-        .submit_checkpoint(&signed, &world.km, after(T0, 4_000))
-        .unwrap();
+    ledger.submit_checkpoint(&signed, after(T0, 4_000)).unwrap();
     let export = ChainExport {
         schema: CHAIN_EXPORT_SCHEMA.to_owned(),
         enrolled_at: T0,

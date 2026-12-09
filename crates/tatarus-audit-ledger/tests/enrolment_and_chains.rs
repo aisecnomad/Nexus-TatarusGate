@@ -11,10 +11,13 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{
-    AuditTestWorld, T0, default_pod_uid, sample_receipt_body, sample_receipt_body_for_pod, spiffe,
+    AuditTestWorld, T0, ToggleableHsmKeyManager, default_pod_uid, sample_receipt_body,
+    sample_receipt_body_for_pod, spiffe,
 };
 use tatarus_audit_ledger::chain::CHECKPOINT_SCHEMA;
 use tatarus_audit_ledger::{
@@ -24,7 +27,9 @@ use tatarus_audit_ledger::{
 };
 use tatarus_canon::{Limits, parse_as};
 use tatarus_core::{PodUid, Sha256Digest};
-use tatarus_crypto::{KeyManager, KeyManagerError, SignatureAlgorithm, SigningKey, sha256};
+use tatarus_crypto::{
+    KeyHandle, KeyManager, KeyManagerError, SignatureAlgorithm, SigningKey, sha256,
+};
 
 #[test]
 fn enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation()
@@ -82,6 +87,7 @@ fn enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_surv
             None,
             &world.enrolment_signing_key,
             &world.enrolment_cert,
+            &world.enrolment_custody,
             &world.roots,
             T0,
         ),
@@ -101,6 +107,7 @@ fn enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_surv
             Some(&expired_svid),
             &world.enrolment_signing_key,
             &world.enrolment_cert,
+            &world.enrolment_custody,
             &world.roots,
             T0.plus(Duration::from_secs(60 * 60)),
         ),
@@ -120,6 +127,7 @@ fn enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_surv
             Some(&wrong_workload_svid),
             &world.enrolment_signing_key,
             &world.enrolment_cert,
+            &world.enrolment_custody,
             &world.roots,
             T0,
         ),
@@ -133,6 +141,7 @@ fn enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_surv
         Some(&expired_svid),
         &world.enrolment_signing_key,
         &world.enrolment_cert,
+        &world.enrolment_custody,
         &world.roots,
         T0,
     )
@@ -142,7 +151,7 @@ fn enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_surv
         &expired_svid.svid_public_key
     );
 
-    let mut ledger = AuditLedger::new(world.ledger_id);
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     ledger
         .register_node_chain(enrolled.chain, &world.roots, T0)
         .unwrap();
@@ -168,12 +177,12 @@ fn thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_la
     let (node_a, key_a, enrolled_a) = world.enrol_node("gateway-a", T0);
     let (node_b, key_b, enrolled_b) = world.enrol_node("gateway-b", T0);
 
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     ledger
         .register_node_chain(enrolled_a.chain, &world.roots, T0)
         .unwrap();
     ledger
-        .register_node_chain(enrolled_b.chain, &world.roots, T0)
+        .register_node_chain(enrolled_b.chain.clone(), &world.roots, T0)
         .unwrap();
 
     // 1. `OBS-037..039`: Build and verify a 1,000-receipt chain on `node_a`, checking canonical
@@ -261,7 +270,6 @@ fn thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_la
     .unwrap();
     ledger.append_receipt(&b1, &world.roots, T0).unwrap();
     assert_eq!(ledger.chain_len(&node_b), 1);
-    let _ = b1_link;
 
     // 4. `OBS-072..075` & `RMP-036`: Node signs 10-second RFC 6962 checkpoint over 1,000 receipts;
     //    Audit Ledger verifies root, countersigns via KeyManager (`RootKeyClass::LedgerCheckpoint`),
@@ -284,7 +292,7 @@ fn thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_la
     .unwrap();
 
     let cs1 = ledger
-        .submit_checkpoint(&cp1, &world.roots, &world.km, cp1_time)
+        .submit_checkpoint(&cp1, &world.roots, cp1_time)
         .unwrap();
     assert!(!cs1.arrived_late);
     assert!(matches!(cs1.status, CheckpointStatus::Countersigned { .. }));
@@ -295,17 +303,39 @@ fn thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_la
     let (inc_proof, leaf_bytes) = ledger.receipt_inclusion_proof(&node_a, 500, 1_000).unwrap();
     verify_inclusion_proof(&inc_proof, &leaf_bytes, &cs1.payload.merkle_root).unwrap();
 
-    // Unauthorized ledger identity is refused by KeyManager (`AccessDenied`):
-    let rogue_ledger = AuditLedger::new(spiffe("rogue-service"));
-    let _ = rogue_ledger;
+    // A ledger whose handle is bound to a workload the access policy does not assign the
+    // checkpoint root cannot countersign: the Key Manager refuses that handle (`AccessDenied`) on
+    // every call, and the checkpoint it was asked to countersign is not stored.
+    let rogue_keys = world.keys_for(spiffe("rogue-service"));
     assert_eq!(
-        world.km.sign_with_root(
-            tatarus_crypto::RootKeyClass::LedgerCheckpoint,
-            &spiffe("rogue-service"),
-            b"probe",
-        ),
+        rogue_keys.sign_with_root(tatarus_crypto::RootKeyClass::LedgerCheckpoint, b"probe"),
         Err(KeyManagerError::AccessDenied)
     );
+    let mut rogue_ledger = AuditLedger::new(rogue_keys);
+    rogue_ledger
+        .register_node_chain(enrolled_b.chain, &world.roots, T0)
+        .unwrap();
+    rogue_ledger.append_receipt(&b1, &world.roots, T0).unwrap();
+    let rogue_cp_time = T0.plus(Duration::from_secs(1));
+    let cp_b = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_b.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 1,
+            tree_size: 1,
+            merkle_root: rogue_ledger.current_merkle_root(&node_b).unwrap(),
+            last_receipt_link_hash: Some(b1_link),
+            signed_at: rogue_cp_time,
+        },
+        &key_b,
+    )
+    .unwrap();
+    assert_eq!(
+        rogue_ledger.submit_checkpoint(&cp_b, &world.roots, rogue_cp_time),
+        Err(LedgerError::KeyManager(KeyManagerError::AccessDenied))
+    );
+    assert!(rogue_ledger.checkpoints(&node_b).is_empty());
 
     // 5. `OBS-075` note + `OBS-085`: While KeyManager is temporarily unavailable, receipts still
     //    append and a delayed checkpoint (>20s after cp1 -> after next checkpoint was due!) is
@@ -341,7 +371,7 @@ fn thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_la
     .unwrap();
 
     let cs2 = ledger
-        .submit_checkpoint(&cp2, &world.roots, &world.km, cp2_received_late)
+        .submit_checkpoint(&cp2, &world.roots, cp2_received_late)
         .unwrap();
     assert!(cs2.arrived_late);
     assert_eq!(cs2.status, CheckpointStatus::PendingCountersignature);
@@ -355,7 +385,7 @@ fn thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_la
     // KeyManager recovers -> pending checkpoint is countersigned!
     world.km.set_unavailable(false);
     let countersigned_now = ledger
-        .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(32)))
+        .countersign_pending_checkpoints(T0.plus(Duration::from_secs(32)))
         .unwrap();
     assert_eq!(countersigned_now, 1);
     ledger.checkpoints(&node_a)[1]
@@ -378,12 +408,7 @@ fn thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_la
     )
     .unwrap();
     assert_eq!(
-        ledger.submit_checkpoint(
-            &equivocated,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(33)),
-        ),
+        ledger.submit_checkpoint(&equivocated, &world.roots, T0.plus(Duration::from_secs(33)),),
         Err(LedgerError::SplitViewDetected {
             node_id: node_a.clone(),
             tree_size: 1_001,
@@ -406,7 +431,7 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
     let (node_a, key_a, enrolled_a) = world.enrol_node("gateway-spool", T0);
     let (_, key_other, _) = world.enrol_node("gateway-other", T0);
 
-    let mut ledger = AuditLedger::new(world.ledger_id);
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     ledger
         .register_node_chain(enrolled_a.chain, &world.roots, T0)
         .unwrap();
@@ -453,18 +478,13 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
     .unwrap();
     let mut wrong_link_ledger = ledger.clone();
     let pending = ledger
-        .submit_checkpoint(
-            &cp4,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(5)),
-        )
+        .submit_checkpoint(&cp4, &world.roots, T0.plus(Duration::from_secs(5)))
         .unwrap();
 
     assert_eq!(pending.status, CheckpointStatus::PendingReceiptVerification);
     assert_eq!(
         ledger
-            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(6)))
+            .countersign_pending_checkpoints(T0.plus(Duration::from_secs(6)))
             .unwrap(),
         0
     );
@@ -481,7 +501,7 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
     let received = T0.plus(Duration::from_secs(5));
     assert_eq!(
         wrong_link_ledger
-            .submit_checkpoint(&wrong_link, &world.roots, &world.km, received)
+            .submit_checkpoint(&wrong_link, &world.roots, received)
             .unwrap()
             .status,
         CheckpointStatus::PendingReceiptVerification
@@ -497,7 +517,7 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
     assert_eq!(wrong_link_ledger.gaps(&node_a)[0].status, GapStatus::Open);
     assert_eq!(
         wrong_link_ledger
-            .countersign_pending_checkpoints(&world.km, received)
+            .countersign_pending_checkpoints(received)
             .unwrap(),
         0
     );
@@ -604,7 +624,7 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
 
     assert_eq!(
         ledger
-            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(9)))
+            .countersign_pending_checkpoints(T0.plus(Duration::from_secs(9)))
             .unwrap(),
         1
     );
@@ -618,7 +638,7 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
         .unwrap();
     assert_eq!(
         ledger
-            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(10)))
+            .countersign_pending_checkpoints(T0.plus(Duration::from_secs(10)))
             .unwrap(),
         0
     );
@@ -642,7 +662,7 @@ fn two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_a
     let inst_1 = NodeInstanceId::new(shared_spiffe.clone(), Some(pod_1.clone()));
     let inst_2 = NodeInstanceId::new(shared_spiffe.clone(), Some(pod_2.clone()));
 
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     ledger
         .register_node_chain(enrolled_1a.chain.clone(), &world.roots, T0)
         .unwrap();
@@ -726,12 +746,7 @@ fn two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_a
     )
     .unwrap();
     ledger
-        .submit_checkpoint(
-            &p1_cp1,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(3)),
-        )
+        .submit_checkpoint(&p1_cp1, &world.roots, T0.plus(Duration::from_secs(3)))
         .unwrap();
 
     let p2_cp1 = SignedCheckpoint::sign(
@@ -749,12 +764,7 @@ fn two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_a
     )
     .unwrap();
     ledger
-        .submit_checkpoint(
-            &p2_cp1,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(3)),
-        )
+        .submit_checkpoint(&p2_cp1, &world.roots, T0.plus(Duration::from_secs(3)))
         .unwrap();
 
     // 4. Ambiguous bare `&SpiffeId` disconnect fails closed when multiple pods share `shared_spiffe`!
@@ -874,12 +884,7 @@ fn two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_a
     )
     .unwrap();
     ledger
-        .submit_checkpoint(
-            &p1_cp2,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(8)),
-        )
+        .submit_checkpoint(&p1_cp2, &world.roots, T0.plus(Duration::from_secs(8)))
         .unwrap();
 
     // Historical checkpoint #1 (signed by `key_1a`) AND checkpoint #2 (signed by `key_1b`) BOTH verify!
@@ -926,7 +931,7 @@ fn retired_key_cannot_sign_post_rotation_spooled_receipt_during_recovery() {
         pod_uid: pod.clone(),
     };
 
-    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    let mut ledger = AuditLedger::new(world.ledger_keys());
     ledger
         .register_node_chain(enrolled_a.chain, &world.roots, T0)
         .unwrap();
@@ -994,7 +999,53 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
         pod_uid: Some(default_pod_uid()),
     };
 
-    let mut ledger = AuditLedger::new(world.ledger_id);
+    /// The ledger's key manager, which refuses the next root signature once armed and then signs
+    /// as `inner` does. A clone shares the switch, so the handle the ledger was built with sees
+    /// it.
+    #[derive(Clone)]
+    struct FailNextSignKm {
+        inner: ToggleableHsmKeyManager,
+        armed: Arc<AtomicBool>,
+    }
+    impl KeyManager for FailNextSignKm {
+        fn custody(&self) -> tatarus_core::KeyCustody {
+            self.inner.custody()
+        }
+        fn root_public_key(
+            &self,
+            class: tatarus_crypto::RootKeyClass,
+        ) -> Result<tatarus_crypto::PublicKey, KeyManagerError> {
+            self.inner.root_public_key(class)
+        }
+        fn sign_with_root(
+            &self,
+            class: tatarus_crypto::RootKeyClass,
+            caller: &tatarus_core::SpiffeId,
+            message: &[u8],
+        ) -> Result<Vec<u8>, KeyManagerError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                return Err(KeyManagerError::AccessDenied);
+            }
+            self.inner.sign_with_root(class, caller, message)
+        }
+        fn derive(
+            &self,
+            master: tatarus_crypto::DerivationMaster,
+            caller: &tatarus_core::SpiffeId,
+            info: &[&[u8]],
+        ) -> Result<tatarus_crypto::Secret<32>, KeyManagerError> {
+            self.inner.derive(master, caller, info)
+        }
+    }
+    let fail_next_km = FailNextSignKm {
+        inner: world.km.clone(),
+        armed: Arc::new(AtomicBool::new(false)),
+    };
+
+    let mut ledger = AuditLedger::new(KeyHandle::bind(
+        Arc::new(fail_next_km.clone()),
+        world.ledger_id.clone(),
+    ));
     ledger
         .register_node_chain(enrolled_a.chain, &world.roots, T0)
         .unwrap();
@@ -1059,12 +1110,7 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
     )
     .unwrap();
     assert!(matches!(
-        ledger.submit_checkpoint(
-            &backdated_cp,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(2))
-        ),
+        ledger.submit_checkpoint(&backdated_cp, &world.roots, T0.plus(Duration::from_secs(2))),
         Err(LedgerError::InvalidSignature(_))
     ));
 
@@ -1091,12 +1137,7 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
     )
     .unwrap();
     let cp_a = ledger
-        .submit_checkpoint(
-            &pending_a,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(25)),
-        )
+        .submit_checkpoint(&pending_a, &world.roots, T0.plus(Duration::from_secs(25)))
         .unwrap();
     assert_eq!(cp_a.status, CheckpointStatus::PendingReceiptVerification);
 
@@ -1131,12 +1172,7 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
     )
     .unwrap();
     let cp_b = ledger
-        .submit_checkpoint(
-            &pending_b,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(3)),
-        )
+        .submit_checkpoint(&pending_b, &world.roots, T0.plus(Duration::from_secs(3)))
         .unwrap();
     assert_eq!(cp_b.status, CheckpointStatus::PendingReceiptVerification);
 
@@ -1147,49 +1183,11 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
         .append_receipt(&r2_b, &world.roots, T0.plus(Duration::from_secs(4)))
         .unwrap();
 
-    struct FailFirstSignKm<'a, K: KeyManager> {
-        inner: &'a K,
-        tripped: std::sync::atomic::AtomicBool,
-    }
-    impl<K: KeyManager> KeyManager for FailFirstSignKm<'_, K> {
-        fn custody(&self) -> tatarus_core::KeyCustody {
-            self.inner.custody()
-        }
-        fn root_public_key(
-            &self,
-            class: tatarus_crypto::RootKeyClass,
-        ) -> Result<tatarus_crypto::PublicKey, KeyManagerError> {
-            self.inner.root_public_key(class)
-        }
-        fn sign_with_root(
-            &self,
-            class: tatarus_crypto::RootKeyClass,
-            caller: &tatarus_core::SpiffeId,
-            message: &[u8],
-        ) -> Result<Vec<u8>, KeyManagerError> {
-            if !self.tripped.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return Err(KeyManagerError::AccessDenied);
-            }
-            self.inner.sign_with_root(class, caller, message)
-        }
-        fn derive(
-            &self,
-            master: tatarus_crypto::DerivationMaster,
-            caller: &tatarus_core::SpiffeId,
-            info: &[&[u8]],
-        ) -> Result<tatarus_crypto::Secret<32>, KeyManagerError> {
-            self.inner.derive(master, caller, info)
-        }
-    }
-
-    let fail_first_km = FailFirstSignKm {
-        inner: &world.km,
-        tripped: std::sync::atomic::AtomicBool::new(false),
-    };
+    // The Key Manager refuses the ledger's first signature of the retry (node A's checkpoint).
     // The ledger countersigns at its own current time, which is never earlier than an arrival it
     // attests (node A's checkpoint arrived at `T0 + 25 s`), so the retry runs at `T0 + 30 s`.
-    let cs_res =
-        ledger.countersign_pending_checkpoints(&fail_first_km, T0.plus(Duration::from_secs(30)));
+    fail_next_km.armed.store(true, Ordering::SeqCst);
+    let cs_res = ledger.countersign_pending_checkpoints(T0.plus(Duration::from_secs(30)));
     assert!(matches!(
         cs_res,
         Err(LedgerError::KeyManager(KeyManagerError::AccessDenied))
@@ -1240,12 +1238,7 @@ fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isola
     )
     .unwrap();
     assert_eq!(
-        ledger.submit_checkpoint(
-            &closed_cp,
-            &world.roots,
-            &world.km,
-            T0.plus(Duration::from_secs(6))
-        ),
+        ledger.submit_checkpoint(&closed_cp, &world.roots, T0.plus(Duration::from_secs(6))),
         Err(LedgerError::StreamClosed(node_b))
     );
     assert!(ledger.chain_len_for_instance(&inst_a) == 2);
@@ -1286,6 +1279,7 @@ fn backdated_enrolment_request_is_refused_and_valid_enrolment_clamps_not_before(
             Some(&svid),
             &world.enrolment_signing_key,
             &world.enrolment_cert,
+            &world.enrolment_custody,
             &world.roots,
             as_of,
         ),
@@ -1309,6 +1303,7 @@ fn backdated_enrolment_request_is_refused_and_valid_enrolment_clamps_not_before(
         Some(&svid),
         &world.enrolment_signing_key,
         &world.enrolment_cert,
+        &world.enrolment_custody,
         &world.roots,
         as_of,
     )
@@ -1319,4 +1314,70 @@ fn backdated_enrolment_request_is_refused_and_valid_enrolment_clamps_not_before(
             .is_valid_at(as_of.minus(Duration::from_secs(60)))
     );
     assert!(enrolled.certified.is_valid_at(as_of));
+}
+
+/// CR-23 (C3): the chain a node is handed carries the custody attestation its enrolment
+/// certificate names, so that the Receipt WAL's gate can check it; an attestation the enrolment
+/// certificate does not name, however good, is refused before any chain is handed out.
+#[test]
+fn enrolment_hands_out_a_chain_that_carries_the_attestation_its_enrolment_certificate_names() {
+    let world = AuditTestWorld::new();
+    let node_id = spiffe("gateway-custody");
+    let svid_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let audit_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let svid = VerifiedSvidAttestation {
+        spiffe_id: node_id.clone(),
+        svid_public_key: svid_key.public_key(),
+        svid_not_before: T0,
+        svid_not_after: T0.plus(Duration::from_secs(3_600)),
+        pod_uid: None,
+    };
+    let request = sign_enrolment_request(
+        node_id,
+        None,
+        &svid_key,
+        &audit_key,
+        T0,
+        T0.plus(Duration::from_secs(7 * 24 * 3_600)),
+    )
+    .unwrap();
+    let enrol = |custody: &tatarus_crypto::CustodyAttestation| {
+        enrol_node_audit_key(
+            &request,
+            Some(&svid),
+            &world.enrolment_signing_key,
+            &world.enrolment_cert,
+            custody,
+            &world.roots,
+            T0,
+        )
+    };
+
+    let enrolled = enrol(&world.enrolment_custody).unwrap();
+    assert_eq!(
+        enrolled.chain.custody_attestation.as_ref(),
+        Some(&world.enrolment_custody)
+    );
+    let checked = tatarus_trust::verify_custody_attestation(
+        &enrolled.certified,
+        &world.enrolment_custody,
+        &world.roots,
+    )
+    .unwrap();
+    assert!(checked.permits_high_impact());
+
+    // The same root's attestation with another expiry is as good, and is not the one named.
+    let another = world
+        .keys_for(world.km.policy.enrolment.clone())
+        .attest_custody(
+            tatarus_crypto::RootKeyClass::Enrolment,
+            T0.plus(Duration::from_secs(50 * 24 * 3_600)),
+        )
+        .unwrap();
+    assert_eq!(
+        enrol(&another),
+        Err(EnrolmentError::Certificate(
+            tatarus_trust::CertificateError::CustodyAttestationMismatch
+        ))
+    );
 }
