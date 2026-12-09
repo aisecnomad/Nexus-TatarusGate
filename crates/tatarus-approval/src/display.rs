@@ -2,56 +2,200 @@
 //!
 //! Both the Approval Verifier's signing page and the Token Service's out-of-band
 //! notice are built by [`render_views`] from the stored [`Ticket`]:
-//! - Every displayed text field passes through [`sanitize_display_text`], which
-//!   replaces ASCII/Unicode control characters, zero-width formatters, and
-//!   bidirectional-override/isolate characters (`Trojan Source` / UI redressing)
-//!   with `U+FFFD` and enforces strict character-count bounds.
+//! - What the approver signs is what the page shows (`EM-03a`). The digest `H` covers
+//!   every byte of the backend, the tool, the target and the arguments, so each of them
+//!   is shown in full, in a spelling that reads back to exactly the signed text, or no
+//!   view is built and the request cannot become a ticket ([`ensure_displayable`],
+//!   [`DisplayRefusal`]). Nothing is cut short, summarised or put behind a placeholder,
+//!   and the text that is not signed (record names, source labels, the preview summary)
+//!   is held to the same rule.
+//! - A character that a reader cannot see or cannot place is written as an escape
+//!   ([`sanitize_display_text`]), so it is visible and two different signed values never
+//!   look alike (`Trojan Source` / UI redressing).
 //! - [`SigningPageView`] structurally cannot hold an [`EntryCode`] (`APR-067`).
 //! - Deep-path auditor verdicts appear only when neither `Aligned` nor `Unsure`,
 //!   and only as static `&'static str` labels — auditor prose is impossible to
 //!   pass (`APR-030`).
+//!
+//! # How a field is written
+//!
+//! One notation is used for every field, the JSON string escape:
+//! - An argument value is its canonical JSON text (`RFC 8785`). The escapes that text
+//!   already has (`\"`, `\\`, `\n`, `\u001b`) are kept as they are.
+//! - Every other field (an argument name, the backend, the tool, the target, a record
+//!   name, a source label, the preview summary) is plain text and is written as the
+//!   inside of a JSON string: a backslash is doubled and a control character takes its
+//!   JSON escape. A quotation mark stays as it is, because nothing in such a field
+//!   closes on one.
+//! - In both, a character of the set below is written as `\uXXXX` (lower-case
+//!   hexadecimal, a surrogate pair above `U+FFFF`), and so is a space that follows
+//!   another space, or that begins or ends a plain-text field, because a page collapses
+//!   a run of spaces and shows none at the edge of a field.
+//!
+//! A backslash on the page therefore always begins an escape, and undoing the escapes
+//! gives back the signed text and nothing else. The set written as escapes: C0 and C1
+//! controls and `U+007F`; every space other than `U+0020`, and the line and paragraph
+//! separators; bidirectional marks, embeddings, overrides and isolates; zero-width and
+//! other invisible format characters, the soft hyphen, variation selectors and Unicode
+//! tags; fillers that draw as a blank; private-use code points and noncharacters, which
+//! have no fixed appearance.
+//!
+//! The template must render each field as text, in the order of the view, and must not
+//! shorten, fold or scroll one out of sight.
 
-use tatarus_canon::to_canonical_string;
+use tatarus_canon::{Value, to_canonical_string};
 use tatarus_core::{DataZone, Sha256Digest, TaintFlags};
 use tatarus_crypto::{constant_time_eq, sha256};
 use tatarus_policy::CodeMode;
 
 use crate::ApprovalError;
 use crate::code::{CompareCode, EntryCode, EntryCodeKey};
-use crate::digest::PreviewBinding;
+use crate::digest::{ApprovalSubject, PreviewBinding};
 use crate::ticket::Ticket;
 
-/// Maximum characters emitted for a single sanitized display string.
-pub const MAX_DISPLAY_FIELD_CHARS: usize = 512;
+/// Maximum length of one displayed field, in characters as written on the page (`EM-03a`).
+///
+/// A longer field is refused with [`DisplayRefusal::FieldTooLong`]. It is never cut: a
+/// signature over `H` covers the whole value, so the page shows the whole value or
+/// there is no page.
+///
+/// The bound is set by the page. The signing page shows every field whole, as one run
+/// of text in one document, with no "show more", no scrolling box and no second page,
+/// and the notice repeats it. A person reads prose at roughly 1,000 to 1,400 characters
+/// a minute, so 8,192 characters is about what can be read with care inside one
+/// challenge and a little more ([`crate::CHALLENGE_TTL`], five minutes). That holds the
+/// body of a long e-mail (a few kilobytes), a full-length target URI (2,048 characters)
+/// and any ordinary structured argument. Beyond it a single value is a document, and a
+/// document is approved by reference to a stored record, not by reading it on a
+/// signing page.
+///
+/// The length is counted after escaping, in Unicode scalar values, because that is what
+/// the reader has in front of them: an invisible character costs the six or twelve
+/// characters of its escape.
+pub const MAX_DISPLAY_FIELD_CHARS: usize = 8_192;
+
+/// Maximum length of the signed text of one signing page: the backend, the tool, the
+/// target and every argument name and value together, counted as
+/// [`MAX_DISPLAY_FIELD_CHARS`] is (`EM-03a`).
+///
+/// A request over the bound is refused with [`DisplayRefusal::PageTooLong`] when it is
+/// registered. It is never shortened to fit.
+///
+/// 32,768 characters is about half an hour of careful reading, which is the longest a
+/// synchronous ticket lives ([`crate::TWO_APPROVER_TTL`]). It is four fields of full
+/// length, or sixty-four fields of 512 characters each. Without a bound on the whole
+/// page, sixty-four arguments of full length would make a page of half a million
+/// characters, which nobody reads before signing.
+///
+/// The annotations of a page are not signed and reach it later, through
+/// [`DisplayInput`]: record names, source labels and the preview summary. They are held
+/// to this same bound again, on their own ([`DisplayRefusal::AnnotationsTooLong`]). They
+/// are counted apart from the signed text so that a request which registers always has
+/// a page: annotations cannot use up the room of what is signed.
+pub const MAX_DISPLAY_TOTAL_CHARS: usize = 32_768;
 
 /// Maximum arguments rendered individually on the signing page.
 pub const MAX_DISPLAY_ARGUMENTS: usize = 64;
 
-/// Sanitized, length-bounded text safe to render on an approval surface.
+/// Why a request cannot be shown to an approver in full, and so cannot be approved
+/// (`EM-03a`).
+///
+/// Every variant is a refusal: no view is built and nothing shorter is shown in its
+/// place. [`Ticket::register`] and [`render_views`] report it as
+/// [`ApprovalError::Invalid`] carrying [`DisplayRefusal::message`]. The messages are
+/// fixed text and never carry any part of the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DisplayRefusal {
+    /// The arguments are not a JSON object, so there are no named values to show.
+    ArgumentsNotAnObject,
+    /// There are more than [`MAX_DISPLAY_ARGUMENTS`] arguments.
+    TooManyArguments,
+    /// One field is longer than its bound ([`MAX_DISPLAY_FIELD_CHARS`] on a page).
+    FieldTooLong,
+    /// The signed fields of one page are together longer than
+    /// [`MAX_DISPLAY_TOTAL_CHARS`].
+    PageTooLong,
+    /// The annotations of one page (record names, source labels, the preview summary)
+    /// are together longer than [`MAX_DISPLAY_TOTAL_CHARS`].
+    AnnotationsTooLong,
+    /// Two provenance entries name one argument. Showing either would drop the other.
+    DuplicateArgumentMetadata,
+}
+
+impl DisplayRefusal {
+    /// The fixed message of this refusal, as [`ApprovalError::Invalid`] carries it.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::ArgumentsNotAnObject => "ticket arguments must be an object",
+            Self::TooManyArguments => "ticket arguments exceed maximum displayable argument count",
+            Self::FieldTooLong => "a field exceeds the display bound and is never shown truncated",
+            Self::PageTooLong => {
+                "the request exceeds the display bound of one signing page and is never shown truncated"
+            }
+            Self::AnnotationsTooLong => {
+                "the display annotations exceed the display bound of one signing page and are never shown truncated"
+            }
+            Self::DuplicateArgumentMetadata => {
+                "an argument has more than one provenance metadata entry"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DisplayRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for DisplayRefusal {}
+
+impl From<DisplayRefusal> for ApprovalError {
+    fn from(refusal: DisplayRefusal) -> Self {
+        Self::Invalid(refusal.message())
+    }
+}
+
+/// Text ready to render on an approval surface: complete, and with every character
+/// visible (`EM-03a`).
+///
+/// It is written as the module documentation describes under "How a field is written".
+/// There is no shortened form of this type: a text that does not fit its bound has no
+/// `SanitizedText` at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedText {
     text: String,
     replaced_dangerous_chars: usize,
-    truncated: bool,
 }
 
 impl SanitizedText {
-    /// Sanitized string guaranteed free of control, zero-width, and BiDi override characters.
+    /// The text to render. It holds no control, invisible or bidirectional character, no
+    /// space other than `U+0020`, and no two spaces in a row.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
     }
 
-    /// Count of control, zero-width, or bidirectional characters neutralized into `U+FFFD`.
+    /// Count of control, invisible and bidirectional characters that this text shows as
+    /// escapes instead of as themselves.
+    ///
+    /// The count does not include the escapes canonical JSON itself writes for `U+0000`
+    /// to `U+001F` inside an argument value, nor spaces written as `\u0020`.
     #[must_use]
     pub const fn replaced_dangerous_chars(&self) -> usize {
         self.replaced_dangerous_chars
     }
 
-    /// Whether the input exceeded `max_chars` and was truncated on a character boundary.
+    /// Always `false`: a displayed text is never truncated (`EM-03a`).
+    ///
+    /// Before `EM-03a` a text over the bound was cut and flagged here. It is now refused
+    /// instead ([`DisplayRefusal`]). The method remains so that a caller that checks it
+    /// keeps compiling and keeps reading "not truncated".
     #[must_use]
     pub const fn truncated(&self) -> bool {
-        self.truncated
+        false
     }
 }
 
@@ -61,75 +205,327 @@ impl std::fmt::Display for SanitizedText {
     }
 }
 
-/// Sanitizes `raw` for human display (`ADR 0012`).
+/// Writes the plain text `raw` for human display, whole, or refuses it (`ADR 0012`,
+/// `EM-03a`).
 ///
-/// Replaces ASCII C0/DEL, Unicode C1, bidirectional overrides/isolates/marks
-/// (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`),
-/// zero-width/invisible fillers and formatters (`U+00AD`, `U+034F`,
-/// `U+115F..=U+1160`, `U+17B4..=U+17B5`, `U+180B..=U+180F`, `U+200B..=U+200D`,
-/// `U+2060..=U+2064`, `U+206A..=U+206F`, `U+2800`, `U+3164`, `U+FEFF`, `U+FFA0`,
-/// `U+1BCA0..=U+1BCA3`), variation selectors (`U+FE00..=U+FE0F`,
-/// `U+E0100..=U+E01EF`), Unicode Tags (`U+E0000..=U+E007F`), and
-/// line/paragraph separators (`U+2028`, `U+2029`) with `U+FFFD`.
-/// When `raw` exceeds `max_chars`, truncates on a character boundary to
-/// `max_chars.max(1)` characters ending with `'…'` (`U+2026`).
-#[must_use]
-pub fn sanitize_display_text(raw: &str, max_chars: usize) -> SanitizedText {
-    let cap = max_chars.max(1);
-    let mut out = String::new();
-    let mut count: usize = 0;
-    let mut replaced: usize = 0;
-    let mut truncated = false;
+/// The result is `raw` as the inside of a JSON string, with a quotation mark left as it
+/// is: a backslash is doubled, a control character takes its JSON escape (`\n`, `\t`,
+/// `\u001b`), and every other character a reader cannot see or cannot place is written
+/// as `\uXXXX`. Those are `U+007F` and the C1 controls; spaces other than `U+0020` and
+/// the line and paragraph separators (`U+2028`, `U+2029`); bidirectional
+/// marks, embeddings, overrides and isolates (`U+061C`, `U+200E`, `U+200F`,
+/// `U+202A..=U+202E`, `U+2066..=U+2069`); zero-width and invisible fillers and
+/// formatters (`U+00AD`, `U+034F`, `U+115F..=U+1160`, `U+17B4..=U+17B5`,
+/// `U+180B..=U+180F`, `U+200B..=U+200D`, `U+2060..=U+2065`, `U+206A..=U+206F`,
+/// `U+2800`, `U+3164`, `U+FEFF`, `U+FFA0`, `U+FFF0..=U+FFFC`, `U+1BCA0..=U+1BCA3` and
+/// the format controls of other scripts); variation selectors and Unicode tags
+/// (`U+FE00..=U+FE0F`, `U+E0000..=U+E0FFF`); private-use code points and noncharacters.
+/// A space that begins or ends the text, or follows another space, is written as
+/// `\u0020`.
+///
+/// Nothing is replaced by a placeholder and nothing is dropped, so two different texts
+/// are never written alike, and undoing the escapes gives back `raw` exactly.
+///
+/// # Errors
+/// Returns [`DisplayRefusal::FieldTooLong`] when the written text is longer than
+/// `max_chars` characters. The text is never truncated to fit.
+pub fn sanitize_display_text(raw: &str, max_chars: usize) -> Result<SanitizedText, DisplayRefusal> {
+    let mut field = FieldWriter::new(max_chars);
+    field.write_plain_text(raw)?;
+    Ok(field.finish())
+}
 
-    for ch in raw.chars() {
-        if count >= cap {
-            truncated = true;
-            break;
+/// Checks that everything an approver signs in `subject` can be shown in full: the
+/// backend, the tool, the target and every argument name and value (`EM-03a`).
+///
+/// [`Ticket::register`] calls this, so a request that cannot be shown never becomes a
+/// ticket and no challenge is ever issued for it. [`render_views`] writes the same
+/// fields through the same code, so a registered ticket's signed fields always fit.
+///
+/// # Errors
+/// Returns the [`DisplayRefusal`] that stops the request from being shown.
+pub fn ensure_displayable(subject: &ApprovalSubject) -> Result<(), DisplayRefusal> {
+    SignedFields::write(subject, &mut PageBudget::signed_text()).map(|_| ())
+}
+
+/// One field being written, counted against its bound as it grows.
+struct FieldWriter {
+    text: String,
+    chars: usize,
+    hidden: usize,
+    max_chars: usize,
+}
+
+impl FieldWriter {
+    const fn new(max_chars: usize) -> Self {
+        Self {
+            text: String::new(),
+            chars: 0,
+            hidden: 0,
+            max_chars,
         }
-        if is_dangerous_display_char(ch) {
-            out.push('\u{FFFD}');
-            replaced = replaced.saturating_add(1);
-        } else {
-            out.push(ch);
-        }
-        count = count.saturating_add(1);
     }
 
-    if truncated {
-        let _ = out.pop();
-        out.push('\u{2026}');
+    /// Writes `ch` as itself. Over the bound the whole field is refused: there is no
+    /// path from here that returns the part already written.
+    fn push(&mut self, ch: char) -> Result<(), DisplayRefusal> {
+        if self.chars >= self.max_chars {
+            return Err(DisplayRefusal::FieldTooLong);
+        }
+        self.text.push(ch);
+        self.chars = self.chars.saturating_add(1);
+        Ok(())
     }
 
-    SanitizedText {
-        text: out,
-        replaced_dangerous_chars: replaced,
-        truncated,
+    fn push_str(&mut self, text: &str) -> Result<(), DisplayRefusal> {
+        text.chars().try_for_each(|ch| self.push(ch))
+    }
+
+    /// Writes `ch` as `\uXXXX`, one escape for each UTF-16 code unit, as JSON spells it.
+    fn push_escape(&mut self, ch: char) -> Result<(), DisplayRefusal> {
+        let mut units = [0_u16; 2];
+        for unit in ch.encode_utf16(&mut units) {
+            self.push_str(&format!("\\u{unit:04x}"))?;
+        }
+        Ok(())
+    }
+
+    /// Writes a character of the [`is_hidden`] set as its escape, and counts it.
+    fn push_hidden(&mut self, ch: char) -> Result<(), DisplayRefusal> {
+        self.hidden = self.hidden.saturating_add(1);
+        match ch {
+            '\u{0008}' => self.push_str("\\b"),
+            '\t' => self.push_str("\\t"),
+            '\n' => self.push_str("\\n"),
+            '\u{000C}' => self.push_str("\\f"),
+            '\r' => self.push_str("\\r"),
+            _ => self.push_escape(ch),
+        }
+    }
+
+    /// Writes plain text as the inside of a JSON string, quotation marks left as they are.
+    fn write_plain_text(&mut self, raw: &str) -> Result<(), DisplayRefusal> {
+        // A space is written as itself only between two characters that are not spaces.
+        let mut after_space = true;
+        let mut rest = raw.chars().peekable();
+        while let Some(ch) = rest.next() {
+            match ch {
+                ' ' if after_space || rest.peek().is_none() => self.push_escape(ch)?,
+                '\\' => self.push_str("\\\\")?,
+                _ if is_hidden(ch) => self.push_hidden(ch)?,
+                _ => self.push(ch)?,
+            }
+            after_space = ch == ' ';
+        }
+        Ok(())
+    }
+
+    /// Writes canonical JSON text. Its own escapes are copied as they stand; hidden
+    /// characters and repeated spaces, which canonical JSON writes raw and only inside
+    /// strings, become escapes. The result is JSON for the same value.
+    fn write_canonical_json(&mut self, canonical: &str) -> Result<(), DisplayRefusal> {
+        let mut after_space = false;
+        let mut after_backslash = false;
+        for ch in canonical.chars() {
+            if after_backslash {
+                // The character a canonical escape names (`\n`, `\"`, `\\`, `\u001b`).
+                self.push(ch)?;
+                after_backslash = false;
+            } else if ch == '\\' {
+                self.push(ch)?;
+                after_backslash = true;
+            } else if ch == ' ' && after_space {
+                self.push_escape(ch)?;
+            } else if is_hidden(ch) {
+                self.push_hidden(ch)?;
+            } else {
+                self.push(ch)?;
+            }
+            after_space = ch == ' ';
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> SanitizedText {
+        SanitizedText {
+            text: self.text,
+            replaced_dangerous_chars: self.hidden,
+        }
     }
 }
 
-const fn is_dangerous_display_char(ch: char) -> bool {
+/// Whether `ch` is written as an escape instead of as itself.
+///
+/// These are the characters a reader cannot see or cannot place: they draw nothing or a
+/// blank, they move, join or reorder their neighbours, they break the line, or they have
+/// no fixed appearance. The set only ever grows: every character the page neutralised
+/// before `EM-03a` is in it.
+fn is_hidden(ch: char) -> bool {
+    // The last two code points of every plane are noncharacters.
+    if u32::from(ch) & 0xFFFE == 0xFFFE {
+        return true;
+    }
+    // Controls (C0, `U+007F`, C1) and every white-space character other than `U+0020`:
+    // tabs and line breaks, the no-break and typographic spaces, `U+2028` and `U+2029`.
+    if ch.is_control() || (ch.is_whitespace() && ch != ' ') {
+        return true;
+    }
     matches!(
         ch,
-        '\u{0000}'..='\u{001F}'
-            | '\u{007F}'..='\u{009F}'
-            | '\u{00AD}'
-            | '\u{034F}'
+        // Soft hyphen and combining grapheme joiner.
+        '\u{00AD}' | '\u{034F}'
+            // Bidirectional marks, embeddings, overrides and isolates; zero-width
+            // spaces and joiners; invisible operators and deprecated format characters.
             | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            // Fillers that draw as a blank: Hangul, Khmer, Mongolian, Braille.
             | '\u{115F}'..='\u{1160}'
             | '\u{17B4}'..='\u{17B5}'
             | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
             | '\u{2800}'
             | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
             | '\u{FFA0}'
+            // Variation selectors, Unicode tags, and the unassigned code points around
+            // them that are ignorable by default.
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0000}'..='\u{E0FFF}'
+            // Interlinear annotation marks, the object replacement character and the
+            // unassigned specials before them.
+            | '\u{FFF0}'..='\u{FFFC}'
+            // Noncharacters of the Arabic presentation block.
+            | '\u{FDD0}'..='\u{FDEF}'
+            // Private use: no fixed appearance.
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{10FFFF}'
+            // Format controls of other scripts: Egyptian hieroglyphs, Khitan, shorthand
+            // and musical notation.
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{16FE4}'
             | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{E0000}'..='\u{E007F}'
-            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{1D159}'
+            | '\u{1D173}'..='\u{1D17A}'
     )
+}
+
+/// What is left of [`MAX_DISPLAY_TOTAL_CHARS`] for one share of a page, the signed text
+/// or the annotations, and how many characters that share shows as escapes.
+struct PageBudget {
+    remaining: usize,
+    hidden: usize,
+    /// The refusal when the share is used up.
+    when_spent: DisplayRefusal,
+}
+
+impl PageBudget {
+    /// The budget of what `H` covers.
+    const fn signed_text() -> Self {
+        Self {
+            remaining: MAX_DISPLAY_TOTAL_CHARS,
+            hidden: 0,
+            when_spent: DisplayRefusal::PageTooLong,
+        }
+    }
+
+    /// The budget of what [`DisplayInput`] adds.
+    const fn annotations() -> Self {
+        Self {
+            remaining: MAX_DISPLAY_TOTAL_CHARS,
+            hidden: 0,
+            when_spent: DisplayRefusal::AnnotationsTooLong,
+        }
+    }
+
+    /// Takes a finished field onto the page, or refuses the page.
+    fn admit(&mut self, field: FieldWriter) -> Result<SanitizedText, DisplayRefusal> {
+        self.remaining = self
+            .remaining
+            .checked_sub(field.chars)
+            .ok_or(self.when_spent)?;
+        self.hidden = self.hidden.saturating_add(field.hidden);
+        Ok(field.finish())
+    }
+
+    /// A plain-text field of the page.
+    fn plain_text(&mut self, raw: &str) -> Result<SanitizedText, DisplayRefusal> {
+        let mut field = FieldWriter::new(MAX_DISPLAY_FIELD_CHARS);
+        field.write_plain_text(raw)?;
+        self.admit(field)
+    }
+
+    /// An argument value of the page: its canonical JSON, nested values included.
+    fn json_value(&mut self, value: &Value) -> Result<SanitizedText, DisplayRefusal> {
+        let mut field = FieldWriter::new(MAX_DISPLAY_FIELD_CHARS);
+        field.write_canonical_json(&to_canonical_string(value))?;
+        self.admit(field)
+    }
+}
+
+/// One signed argument as it is shown.
+struct SignedArgument<'a> {
+    /// The name as signed, to look up its provenance.
+    raw_name: &'a str,
+    name: SanitizedText,
+    canonical_value: SanitizedText,
+}
+
+/// The fields of a page that `H` covers.
+struct SignedFields<'a> {
+    backend: SanitizedText,
+    tool: SanitizedText,
+    target: SanitizedText,
+    /// In canonical member order.
+    arguments: Vec<SignedArgument<'a>>,
+}
+
+impl<'a> SignedFields<'a> {
+    /// Writes every signed field of `subject` onto `page`. Registration and rendering
+    /// both come through here, so what one accepts the other can show.
+    fn write(subject: &'a ApprovalSubject, page: &mut PageBudget) -> Result<Self, DisplayRefusal> {
+        let Value::Object(members) = &subject.arguments else {
+            return Err(DisplayRefusal::ArgumentsNotAnObject);
+        };
+        if members.len() > MAX_DISPLAY_ARGUMENTS {
+            return Err(DisplayRefusal::TooManyArguments);
+        }
+        let backend = page.plain_text(subject.backend.as_str())?;
+        let tool = page.plain_text(subject.tool.as_str())?;
+        let target = page.plain_text(subject.target.as_str())?;
+        let mut arguments = Vec::with_capacity(members.len());
+        for (raw_name, value) in members.iter() {
+            arguments.push(SignedArgument {
+                raw_name,
+                name: page.plain_text(raw_name)?,
+                canonical_value: page.json_value(value)?,
+            });
+        }
+        Ok(Self {
+            backend,
+            tool,
+            target,
+            arguments,
+        })
+    }
+}
+
+/// One `name=value` line of the notice.
+///
+/// An `=` inside the name is written as its escape, so the first `=` of a line is always
+/// the separator. The line is as long as the name and the value together, plus the
+/// separator and five characters for each `=` in the name. It is not cut to fit a
+/// channel: a notifier that cannot carry it must fail.
+fn notice_line(name: &SanitizedText, canonical_value: &SanitizedText) -> SanitizedText {
+    let mut text = name.as_str().replace('=', "\\u003d");
+    text.push('=');
+    text.push_str(canonical_value.as_str());
+    SanitizedText {
+        text,
+        replaced_dangerous_chars: name
+            .replaced_dangerous_chars()
+            .saturating_add(canonical_value.replaced_dangerous_chars()),
+    }
 }
 
 /// Closed deep-path auditor verdict classification (`APR-030`).
@@ -168,7 +564,9 @@ impl AuditorVerdict {
 /// Provenance and record metadata for one argument shown to the approver (`APR-026`, `APR-027`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArgumentMetadata {
-    /// Argument parameter name.
+    /// Argument parameter name, exactly as signed. An entry whose name matches no
+    /// argument describes nothing on the page; two entries for one argument are refused
+    /// ([`DisplayRefusal::DuplicateArgumentMetadata`]).
     pub name: String,
     /// Human-readable name of the referenced record, if resolved from a trusted store.
     pub referenced_record_name: Option<String>,
@@ -218,9 +616,10 @@ pub struct DisplayInput {
 /// Sanitized per-argument row rendered on the signing page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArgumentDisplay {
-    /// Sanitized parameter name.
+    /// Parameter name, whole.
     pub name: SanitizedText,
-    /// Canonical JSON value text, sanitized and bounded.
+    /// Canonical JSON text of the value, whole, nested values included. Read as JSON it
+    /// is exactly the signed value (`EM-03a`).
     pub canonical_value: SanitizedText,
     /// Optional sanitized record name.
     pub referenced_record_name: Option<SanitizedText>,
@@ -285,7 +684,7 @@ pub struct SigningPageView {
     pub tool: SanitizedText,
     /// Target resource URI (`APR-026`).
     pub target: SanitizedText,
-    /// Sanitized arguments in deterministic UTF-16 canonical member order.
+    /// Every argument, in deterministic UTF-16 canonical member order.
     pub arguments: Vec<ArgumentDisplay>,
     /// Delegation tree taint flags (`APR-027`).
     pub tree_taint: TaintFlags,
@@ -297,9 +696,13 @@ pub struct SigningPageView {
     pub auditor_finding_label: Option<&'static str>,
     /// Code mode widget (structurally incapable of holding [`EntryCode`]; `APR-067`).
     pub code_widget: SigningPageCode,
-    /// Total count of dangerous characters replaced across all displayed fields.
+    /// Total count of control, invisible and bidirectional characters shown as escapes
+    /// across all displayed fields.
     pub total_sanitized_chars: usize,
-    /// Total count of displayed fields that exceeded `MAX_DISPLAY_FIELD_CHARS` and were truncated (`#92-M3`).
+    /// Always `0`: no field of the page is ever truncated (`EM-03a`, superseding the
+    /// truncation counter of `#92-M3`). A request with a field over
+    /// [`MAX_DISPLAY_FIELD_CHARS`] has no page at all. The field remains so that the
+    /// shape of the view is unchanged for its readers.
     pub total_truncated_fields: usize,
 }
 
@@ -323,101 +726,77 @@ pub struct IndependentNoticeView {
     pub tool: SanitizedText,
     /// Sanitized target URI.
     pub target: SanitizedText,
-    /// Sanitized key argument summaries (`name=canonical_value`).
+    /// One line for every argument, `name=canonical_value`, each part as whole as on
+    /// the signing page. An `=` inside a name is written `\u003d`, so the first `=` of
+    /// a line is the separator.
     pub key_arguments: Vec<SanitizedText>,
     /// Confirmation code for the approver (`Compare` or `Entry`).
     pub code: NoticeCode,
-    /// Total count of notice fields (`tool`, `target`, or `key_arguments`) that were truncated (`#92-M3`).
+    /// Always `0`: no field of the notice is ever truncated (`EM-03a`, superseding the
+    /// truncation counter of `#92-M3`).
     pub total_truncated_fields: usize,
 }
 
 /// Builds both [`SigningPageView`] and [`IndependentNoticeView`] from one stored [`Ticket`] (`ADR 0012`).
 ///
+/// Every text field is written whole or the call fails: no field of either view is ever
+/// truncated, summarised or left out (`EM-03a`).
+///
 /// # Errors
 /// Returns [`ApprovalError::EntryCodeInvalid`] when the ticket requires
 /// `CodeMode::Entry` and `entry_key` is `None` (or scoped to another tenant),
 /// or [`ApprovalError::Invalid`] if the stored arguments are not an object,
-/// exceed [`MAX_DISPLAY_ARGUMENTS`], or `input.preview_summary` does not match
-/// `PreviewBinding::Digest` (or is supplied when no preview digest exists).
+/// exceed [`MAX_DISPLAY_ARGUMENTS`], a field exceeds [`MAX_DISPLAY_FIELD_CHARS`], the
+/// signed text or the annotations exceed [`MAX_DISPLAY_TOTAL_CHARS`] (see
+/// [`DisplayRefusal`]), two entries of `input.argument_metadata` name one argument, or
+/// `input.preview_summary` does not match `PreviewBinding::Digest` (or is supplied when
+/// no preview digest exists).
 pub fn render_views(
     ticket: &Ticket,
     input: &DisplayInput,
     entry_key: Option<&EntryCodeKey>,
 ) -> Result<(SigningPageView, IndependentNoticeView), ApprovalError> {
     let subject = ticket.subject();
-    let tatarus_canon::Value::Object(arg_obj) = &subject.arguments else {
-        return Err(ApprovalError::Invalid("ticket arguments must be an object"));
-    };
-    if arg_obj.len() > MAX_DISPLAY_ARGUMENTS {
-        return Err(ApprovalError::Invalid(
-            "ticket arguments exceed maximum displayable argument count",
-        ));
-    };
+    let mut signed_budget = PageBudget::signed_text();
+    let signed = SignedFields::write(subject, &mut signed_budget)?;
+    let mut annotations = PageBudget::annotations();
 
-    let mut total_sanitized: usize = 0;
-    let mut total_page_truncated: usize = 0;
-    let mut track = |s: SanitizedText| -> SanitizedText {
-        total_sanitized = total_sanitized.saturating_add(s.replaced_dangerous_chars());
-        if s.truncated() {
-            total_page_truncated = total_page_truncated.saturating_add(1);
+    let mut arg_displays = Vec::with_capacity(signed.arguments.len());
+    let mut notice_args = Vec::with_capacity(signed.arguments.len());
+
+    for argument in signed.arguments {
+        // `EM-03a`: one argument has at most one provenance entry. With two, showing
+        // the first would drop whatever the second says (a zone, a "pasted" warning).
+        let mut entries = input
+            .argument_metadata
+            .iter()
+            .filter(|m| m.name == argument.raw_name);
+        let meta = entries.next();
+        if entries.next().is_some() {
+            return Err(DisplayRefusal::DuplicateArgumentMetadata.into());
         }
-        s
-    };
-
-    let backend = track(sanitize_display_text(
-        subject.backend.as_str(),
-        MAX_DISPLAY_FIELD_CHARS,
-    ));
-    let tool = track(sanitize_display_text(
-        subject.tool.as_str(),
-        MAX_DISPLAY_FIELD_CHARS,
-    ));
-    let target = track(sanitize_display_text(
-        subject.target.as_str(),
-        MAX_DISPLAY_FIELD_CHARS,
-    ));
-    let mut total_notice_truncated: usize =
-        usize::from(tool.truncated()).saturating_add(usize::from(target.truncated()));
-
-    let mut arg_displays = Vec::with_capacity(arg_obj.len());
-    let mut notice_args = Vec::with_capacity(arg_obj.len());
-
-    for (name_str, val) in arg_obj.iter() {
-        let meta = input.argument_metadata.iter().find(|m| m.name == name_str);
-        let name_san = track(sanitize_display_text(name_str, MAX_DISPLAY_FIELD_CHARS));
-        let canon_val_raw = to_canonical_string(val);
-        let val_san = track(sanitize_display_text(
-            &canon_val_raw,
-            MAX_DISPLAY_FIELD_CHARS,
-        ));
 
         let record_name = meta
             .and_then(|m| m.referenced_record_name.as_deref())
-            .map(|r| track(sanitize_display_text(r, MAX_DISPLAY_FIELD_CHARS)));
+            .map(|r| annotations.plain_text(r))
+            .transpose()?;
         let raw_source = meta.map_or("unattributed", |m| m.source_label.as_str());
-        let source_label = track(sanitize_display_text(raw_source, MAX_DISPLAY_FIELD_CHARS));
+        let source_label = annotations.plain_text(raw_source)?;
         let mut zones = meta.map_or_else(|| vec![DataZone::Zone3], |m| m.zones.clone());
         if zones.is_empty() {
             zones.push(DataZone::Zone3);
         }
+        // The zones are a set: sorting and removing repeats loses no zone.
         zones.sort();
         zones.dedup();
         // Fail closed on missing provenance metadata: mark unattributed arguments unattested.
         let pasted_or_unattested = meta.is_none_or(|m| m.pasted_or_unattested);
 
-        let summary_line = format!("{}={}", name_san.as_str(), val_san.as_str());
-        let mut summary_san = sanitize_display_text(&summary_line, MAX_DISPLAY_FIELD_CHARS);
-        if name_san.truncated() || val_san.truncated() {
-            summary_san.truncated = true;
-        }
-        if summary_san.truncated() {
-            total_notice_truncated = total_notice_truncated.saturating_add(1);
-        }
-        notice_args.push(summary_san);
+        notice_args.push(notice_line(&argument.name, &argument.canonical_value));
 
         arg_displays.push(ArgumentDisplay {
-            name: name_san,
-            canonical_value: val_san,
+            name: argument.name,
+            canonical_value: argument.canonical_value,
             referenced_record_name: record_name,
             source_label,
             zones,
@@ -442,7 +821,7 @@ pub fn render_views(
                 }
                 None => "(preview digest captured; summary omitted)",
             };
-            let summary = track(sanitize_display_text(raw_summary, MAX_DISPLAY_FIELD_CHARS));
+            let summary = annotations.plain_text(raw_summary)?;
             if enforced_at_commit {
                 PreviewBanner::EnforcedAtCommit { digest, summary }
             } else {
@@ -506,26 +885,26 @@ pub fn render_views(
     let page = SigningPageView {
         ticket_id: ticket.ticket_id().as_str().to_owned(),
         h_prefixed: h_prefixed.clone(),
-        backend,
-        tool: tool.clone(),
-        target: target.clone(),
+        backend: signed.backend,
+        tool: signed.tool.clone(),
+        target: signed.target.clone(),
         arguments: arg_displays,
         tree_taint: input.tree_taint,
         cumulative_spend: input.cumulative_spend,
         preview,
         auditor_finding_label,
         code_widget,
-        total_sanitized_chars: total_sanitized,
-        total_truncated_fields: total_page_truncated,
+        total_sanitized_chars: signed_budget.hidden.saturating_add(annotations.hidden),
+        total_truncated_fields: 0,
     };
     let notice = IndependentNoticeView {
         ticket_id: ticket.ticket_id().as_str().to_owned(),
         h_prefixed,
-        tool,
-        target,
+        tool: signed.tool,
+        target: signed.target,
         key_arguments: notice_args,
         code: notice_code,
-        total_truncated_fields: total_notice_truncated,
+        total_truncated_fields: 0,
     };
     Ok((page, notice))
 }

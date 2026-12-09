@@ -11,6 +11,8 @@ use tatarus_approval::{
     PreviewBinding, ResolutionKind, SigningPageCode, ThroughputGovernor, ThroughputLimits,
     ThroughputRefusal, Ticket, render_views, sanitize_display_text,
 };
+// Not re-exported at the crate root: `lib.rs` is unchanged by EM-03a.
+use tatarus_approval::display::DisplayRefusal;
 use tatarus_canon::{Limits, parse};
 use tatarus_core::{
     ActionClass, ActionClasses, DataZone, Effect, GroupName, Namespace, Reason, SpiffeId, Subject,
@@ -22,20 +24,45 @@ use crate::common::{T0, TestWorld, group_hold, self_hold};
 
 #[test]
 fn sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely() {
+    // EM-03a (ledger T-020): the sanitizer no longer replaces a dangerous character with
+    // U+FFFD and no longer truncates. Each such character is written as its escape, so it
+    // is visible and the text reads back exactly, and a text over the bound is refused
+    // whole. The test keeps its name because the traceability evidence cites it.
     let hostile = "Pay \u{202E}000,09$ to attacker\u{202C}\x1b[31m\u{200B}\nnow";
-    let clean = sanitize_display_text(hostile, 64);
+    let clean = sanitize_display_text(hostile, 64).unwrap();
     assert_eq!(clean.replaced_dangerous_chars(), 5);
     assert!(!clean.truncated());
     assert!(!clean.as_str().contains('\u{202E}'));
     assert!(!clean.as_str().contains('\x1b'));
     assert!(!clean.as_str().contains('\u{200B}'));
     assert!(!clean.as_str().contains('\n'));
+    assert!(!clean.as_str().contains('\u{FFFD}'));
+    assert_eq!(
+        clean.as_str(),
+        "Pay \\u202e000,09$ to attacker\\u202c\\u001b[31m\\u200b\\nnow"
+    );
 
-    // Multi-byte UTF-8 boundary truncation never panics.
+    // One character over the bound is a refusal, not a shorter text. A multi-byte
+    // character counts as one and is never split.
     let multi = "🔐".repeat(20);
-    let trunc = sanitize_display_text(&multi, 5);
-    assert!(trunc.truncated());
-    assert_eq!(trunc.as_str().chars().count(), 5);
+    assert_eq!(sanitize_display_text(&multi, 20).unwrap().as_str(), multi);
+    assert_eq!(
+        sanitize_display_text(&multi, 19),
+        Err(DisplayRefusal::FieldTooLong)
+    );
+    assert_eq!(
+        sanitize_display_text(&multi, 5),
+        Err(DisplayRefusal::FieldTooLong)
+    );
+    // The bound counts the text as written: an escaped character costs its escape.
+    assert_eq!(
+        sanitize_display_text("\u{200B}", 6).unwrap().as_str(),
+        "\\u200b"
+    );
+    assert_eq!(
+        sanitize_display_text("\u{200B}", 5),
+        Err(DisplayRefusal::FieldTooLong)
+    );
 }
 
 #[test]
@@ -413,7 +440,8 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
 }
 
 #[test]
-fn wysiwys_argument_padding_is_rejected_and_metadata_truncation_is_surfaced() {
+fn wysiwys_argument_padding_is_rejected_and_long_values_are_shown_whole_or_refused() {
+    use tatarus_approval::MAX_DISPLAY_FIELD_CHARS;
     use tatarus_policy::CodeMode;
 
     let world = TestWorld::new();
@@ -434,8 +462,13 @@ fn wysiwys_argument_padding_is_rejected_and_metadata_truncation_is_surfaced() {
         Err(tatarus_approval::ApprovalError::Invalid(_))
     ));
 
-    // Oversized argument value and advisory metadata increment `total_truncated_fields` and emit visible ellipsis `…`.
-    let mut spec = world.default_spec(vec![hold]);
+    // EM-03a (ledger T-020). This test was named `..._metadata_truncation_is_surfaced`
+    // and asserted that a 600-character value and a 700-character preview summary were
+    // cut at 512 characters, ended in `…` and were counted in `total_truncated_fields`.
+    // That was the defect: the approver signed `H` over the whole value and was shown
+    // part of it. A long value and a long summary are now shown whole, and nothing is
+    // counted as truncated because nothing can be.
+    let mut spec = world.default_spec(vec![hold.clone()]);
     let long_arg = format!(r#"{{"note":"{}"}}"#, "a".repeat(600));
     spec.subject.arguments = parse(long_arg.as_bytes(), &Limits::DEFAULT).unwrap();
     let long_preview = "x".repeat(700);
@@ -454,19 +487,22 @@ fn wysiwys_argument_padding_is_rejected_and_metadata_truncation_is_surfaced() {
         preview_summary: Some(long_preview),
         auditor_verdict: None,
     };
-    let (page, _notice) = render_views(&ticket, &display_in, Some(&entry_key)).unwrap();
-    assert_eq!(page.total_truncated_fields, 2);
-    assert!(page.arguments[0].canonical_value.truncated());
-    assert!(
-        page.arguments[0]
-            .canonical_value
-            .as_str()
-            .ends_with('\u{2026}')
+    let (page, notice) = render_views(&ticket, &display_in, Some(&entry_key)).unwrap();
+    assert_eq!(page.total_truncated_fields, 0);
+    assert_eq!(notice.total_truncated_fields, 0);
+    assert!(!page.arguments[0].canonical_value.truncated());
+    assert_eq!(
+        page.arguments[0].canonical_value.as_str(),
+        format!("\"{}\"", "a".repeat(600))
+    );
+    assert_eq!(
+        notice.key_arguments[0].as_str(),
+        format!("note=\"{}\"", "a".repeat(600))
     );
     match &page.preview {
         PreviewBanner::EnforcedAtCommit { summary, .. } => {
-            assert!(summary.truncated());
-            assert!(summary.as_str().ends_with('\u{2026}'));
+            assert!(!summary.truncated());
+            assert_eq!(summary.as_str(), "x".repeat(700));
         }
         PreviewBanner::UnenforcedAfterDispatchWarning { .. }
         | PreviewBanner::NoLivePreviewExists { .. }
@@ -474,6 +510,18 @@ fn wysiwys_argument_padding_is_rejected_and_metadata_truncation_is_surfaced() {
             panic!("unexpected preview banner: {:?}", page.preview)
         }
     }
+
+    // A value too long for the page is refused like the padding above: it cannot be
+    // registered, so there is never a page that would have to cut it.
+    let mut oversized = world.default_spec(vec![hold]);
+    let too_long = format!(r#"{{"note":"{}"}}"#, "a".repeat(MAX_DISPLAY_FIELD_CHARS));
+    oversized.subject.arguments = parse(too_long.as_bytes(), &Limits::DEFAULT).unwrap();
+    assert_eq!(
+        Ticket::register(oversized, &world.registry, &exclusions),
+        Err(tatarus_approval::ApprovalError::Invalid(
+            DisplayRefusal::FieldTooLong.message()
+        ))
+    );
 }
 
 #[test]
@@ -862,12 +910,39 @@ fn sanitizer_neutralizes_unicode_tags_variation_selectors_and_invisible_fillers(
         "\u{E01EF}",
         "end"
     );
-    let clean = sanitize_display_text(stealth, 128);
+    // EM-03a (ledger T-020): each of the sixteen is written as its own escape. All
+    // sixteen used to become U+FFFD, which showed different signed texts as one text.
+    let clean = sanitize_display_text(stealth, 143).unwrap();
     assert_eq!(clean.replaced_dangerous_chars(), 16);
     assert!(!clean.truncated());
     assert_eq!(
         clean.as_str(),
-        format!("acct_991{}end", "\u{FFFD}".repeat(16))
+        concat!(
+            "acct_991",
+            "\\u034f",
+            "\\u115f",
+            "\\u17b4",
+            "\\u180e",
+            "\\u206a",
+            "\\u2800",
+            "\\u3164",
+            "\\ufe00",
+            "\\ufe0f",
+            "\\uffa0",
+            "\\ud82f\\udca0",
+            "\\udb40\\udc01",
+            "\\udb40\\udc41",
+            "\\udb40\\udc7f",
+            "\\udb40\\udd00",
+            "\\udb40\\uddef",
+            "end"
+        )
+    );
+    // The escapes count toward the bound: 8 + 10 * 6 + 6 * 12 + 3 characters.
+    assert_eq!(clean.as_str().chars().count(), 143);
+    assert_eq!(
+        sanitize_display_text(stealth, 142),
+        Err(DisplayRefusal::FieldTooLong)
     );
 }
 
@@ -1107,7 +1182,7 @@ fn throughput_governor_scopes_dedup_by_txn_and_bounds_all_maps() {
 }
 
 #[test]
-fn explicit_void_and_visible_truncation_indicators_work_end_to_end() {
+fn explicit_void_and_full_display_of_long_values_work_end_to_end() {
     use common::group_hold;
     use tatarus_approval::{
         ApprovalError, ApproverCount, MAX_DISPLAY_FIELD_CHARS, TicketState, VoidReason,
@@ -1118,13 +1193,34 @@ fn explicit_void_and_visible_truncation_indicators_work_end_to_end() {
     let mut spec = world.default_spec(vec![self_hold("personal::confirm", CodeMode::Compare)]);
     spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
     spec.effect = Effect::Additive;
-    let oversized_memo = "A".repeat(MAX_DISPLAY_FIELD_CHARS + 40);
+    // EM-03a (ledger T-020). This test was named `..._visible_truncation_indicators_...`
+    // and asserted that a memo 40 characters over the bound was shown cut, with `…` and
+    // a truncation count. A memo 40 characters over the former 512-character cut is now
+    // shown whole, and one 40 characters over today's bound cannot be registered.
+    let long_memo = "A".repeat(512 + 40);
     spec.subject.arguments = parse(
-        format!(r#"{{"memo":"{oversized_memo}"}}"#).as_bytes(),
+        format!(r#"{{"memo":"{long_memo}"}}"#).as_bytes(),
         &Limits::DEFAULT,
     )
     .unwrap();
     spec.subject.preview = PreviewBinding::NotRequired;
+
+    let mut oversized = spec.clone();
+    oversized.subject.arguments = parse(
+        format!(
+            r#"{{"memo":"{}"}}"#,
+            "A".repeat(MAX_DISPLAY_FIELD_CHARS + 40)
+        )
+        .as_bytes(),
+        &Limits::DEFAULT,
+    )
+    .unwrap();
+    assert_eq!(
+        Ticket::register(oversized, &world.registry, &exclusions),
+        Err(ApprovalError::Invalid(
+            DisplayRefusal::FieldTooLong.message()
+        ))
+    );
 
     let mut ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
     let (page, notice) = render_views(
@@ -1140,16 +1236,18 @@ fn explicit_void_and_visible_truncation_indicators_work_end_to_end() {
     )
     .unwrap();
 
-    assert_eq!(page.total_truncated_fields, 1);
-    assert_eq!(notice.total_truncated_fields, 1);
-    assert!(page.arguments[0].canonical_value.truncated());
-    assert!(page.arguments[0].canonical_value.as_str().ends_with('…'));
+    assert_eq!(page.total_truncated_fields, 0);
+    assert_eq!(notice.total_truncated_fields, 0);
+    assert!(!page.arguments[0].canonical_value.truncated());
     assert_eq!(
-        page.arguments[0].canonical_value.as_str().chars().count(),
-        MAX_DISPLAY_FIELD_CHARS
+        page.arguments[0].canonical_value.as_str(),
+        format!("\"{long_memo}\"")
     );
-    assert!(notice.key_arguments[0].truncated());
-    assert!(notice.key_arguments[0].as_str().ends_with('…'));
+    assert!(!notice.key_arguments[0].truncated());
+    assert_eq!(
+        notice.key_arguments[0].as_str(),
+        format!("memo=\"{long_memo}\"")
+    );
 
     // Explicit void transitions Pending -> Void(ExplicitlyVoided) and is strictly absorbing.
     ticket.void().unwrap();

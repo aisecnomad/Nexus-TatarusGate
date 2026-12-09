@@ -21,7 +21,7 @@ use crate::code::{
     utc_day_for,
 };
 use crate::digest::{ApprovalSubject, PreviewBinding};
-use crate::display::MAX_DISPLAY_ARGUMENTS;
+use crate::display::{MAX_DISPLAY_ARGUMENTS, ensure_displayable};
 use crate::webauthn::{VerifiedAssertion, encoded_webauthn_challenge};
 
 /// Default ticket lifetime for a single-approver hold (`15 minutes`, `APR-085`).
@@ -121,16 +121,85 @@ pub struct ExclusionContext {
     pub live_group_members: Option<BTreeMap<GroupName, BTreeSet<PersonId>>>,
 }
 
-fn canonical_person_id(person: &PersonId) -> String {
-    person.as_str().to_ascii_lowercase()
+/// Who a [`PersonId`] is, for every "is this the same person?" decision in this module
+/// (`EM-03b`): duplicate approvers within a rule and across rules, every exclusion,
+/// revocation, the people counted as on duty, and the approvers written to the WAL.
+///
+/// A `PersonId` is opaque text, and one person reaches this module under spellings that
+/// differ in letter case. The Registry indexes approvers by the exact identifier, so it can
+/// enrol `person:alice` and `person:Alice` side by side, each with its own credential and
+/// user handle. An agent's owner, the identity provider's revocation and membership feeds
+/// and the mint log each spell the identifier their own way. The project's rule is that such
+/// spellings name one person (`TG-AUD-098`; `tatarus-trust` counts the signers of a statement
+/// the same way). The key is therefore the identifier with its ASCII letters in lower case,
+/// and nothing in this module compares two people except by comparing their keys.
+///
+/// Why that fold, and why it is safe:
+/// - **It is the whole of case folding for this type.** `tatarus-core` admits only ASCII
+///   letters, digits, `:`, `.`, `_` and `-` in a `PersonId`, and checks that when the value
+///   is built. There is no non-ASCII letter whose Unicode case mapping, normal form or
+///   locale could make two keys meet or part, so ASCII lower case is exact, and it is
+///   idempotent: the key of a key is the key.
+/// - **It cannot split one person.** Identifiers have the same key exactly when they differ
+///   in ASCII letter case and nothing else. Every decision listed above is taken on the key,
+///   so no respelling of an identifier is a second approver, an unexcluded approver or an
+///   unrevoked one.
+/// - **It cannot merge two people into a grant.** Two identifiers share a key only by
+///   differing in case alone, which the rule above defines as one person. A Registry that
+///   nevertheless enrols two humans that way has them counted as one, and that can only
+///   refuse: a duplicate, an exclusion, a revocation, a seat already taken. The key never
+///   confers anything. Authority is still read from the exact identifier, in
+///   [`Registry::approver_by_person`], in the credential binding and in group membership,
+///   so a person never gains the user handle, the credentials or the groups enrolled under
+///   another spelling.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PersonKey(String);
+
+impl PersonKey {
+    /// The key of `person`. This is the only place an identifier is canonicalised.
+    fn of(person: &PersonId) -> Self {
+        Self(person.as_str().to_ascii_lowercase())
+    }
 }
 
-fn set_contains_person_folded<'a>(
-    items: impl IntoIterator<Item = &'a PersonId>,
-    person: &PersonId,
-) -> bool {
-    let target = canonical_person_id(person);
-    items.into_iter().any(|p| canonical_person_id(p) == target)
+/// What the Registry's approver table holds against a person, taken over every spelling
+/// it enrols them under (`EM-03b`).
+///
+/// [`Registry::approver_by_person`] returns the entry of one exact spelling. A second entry
+/// for the same person has its own `revoked` flag and its own user handle, and "the approver
+/// is not the user in `sub`" is decided on the handle. Read from one entry alone, each of
+/// these facts is escaped by enrolling the person again under another spelling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EnrolledStanding {
+    /// Some spelling of the person is revoked.
+    revoked: bool,
+    /// Some spelling of the person is the user in `sub`.
+    is_user_in_sub: bool,
+    /// Some spelling of the person is the user in `sub` of a linked delegation tree.
+    is_linked_user: bool,
+}
+
+impl EnrolledStanding {
+    fn of(
+        registry: &Registry,
+        person: &PersonKey,
+        sub: &Subject,
+        linked_subjects: &BTreeSet<UserHandle>,
+    ) -> Self {
+        let mut standing = Self::default();
+        for entry in registry.approvers() {
+            if PersonKey::of(&entry.person) != *person {
+                continue;
+            }
+            standing.revoked |= entry.revoked;
+            if let Some(user) = &entry.user {
+                standing.is_user_in_sub |=
+                    matches!(sub, Subject::User(sub_user) if sub_user == user);
+                standing.is_linked_user |= linked_subjects.contains(user);
+            }
+        }
+        standing
+    }
 }
 
 impl ExclusionContext {
@@ -138,8 +207,12 @@ impl ExclusionContext {
         &self,
         subject: &ApprovalSubject,
         registry: &Registry,
-    ) -> Result<BTreeSet<PersonId>, ApprovalError> {
-        let mut owners = self.extra_excluded_people.clone();
+    ) -> Result<BTreeSet<PersonKey>, ApprovalError> {
+        let mut owners: BTreeSet<PersonKey> = self
+            .extra_excluded_people
+            .iter()
+            .map(PersonKey::of)
+            .collect();
         for spiffe_id in subject
             .actor_chain
             .iter()
@@ -148,11 +221,17 @@ impl ExclusionContext {
             let Some(agent) = registry.agent_by_spiffe_id(spiffe_id) else {
                 return Err(ApprovalError::UnknownActorInChain);
             };
-            owners.insert(agent.owner.clone());
+            owners.insert(PersonKey::of(&agent.owner));
         }
         Ok(owners)
     }
 
+    /// Whether `person` is listed in `group`, under exactly this spelling.
+    ///
+    /// Membership confers authority, so it is not decided on the [`PersonKey`]
+    /// (`EM-03b`): a person listed under one spelling is not a member under another. That
+    /// is the stricter reading, and it keeps an identity provider's entry for a person who
+    /// is not enrolled from admitting an approver whose identifier differs from it in case.
     fn is_person_in_group(
         &self,
         person: &PersonId,
@@ -169,27 +248,43 @@ impl ExclusionContext {
             .is_some_and(|members| members.contains(person))
     }
 
+    /// Whether the revocation feed names the person, under any spelling.
+    fn is_live_revoked(&self, person: &PersonKey) -> bool {
+        self.live_revoked_people
+            .iter()
+            .any(|revoked| PersonKey::of(revoked) == *person)
+    }
+
     fn is_person_revoked(&self, person: &PersonId, registry: &Registry) -> bool {
-        if set_contains_person_folded(&self.live_revoked_people, person) {
+        let key = PersonKey::of(person);
+        if self.is_live_revoked(&key) {
             return true;
         }
-        registry
-            .approver_by_person(person)
-            .is_none_or(|entry| entry.revoked)
+        // Unknown under this exact spelling, or revoked under any spelling.
+        registry.approver_by_person(person).is_none()
+            || registry
+                .approvers()
+                .iter()
+                .any(|entry| entry.revoked && PersonKey::of(&entry.person) == key)
     }
 
     fn check_person_eligible_for_rule(
         &self,
         person: &PersonId,
         sub: &Subject,
-        chain_owners: &BTreeSet<PersonId>,
+        chain_owners: &BTreeSet<PersonKey>,
         rule: &HoldingRule,
         registry: &Registry,
     ) -> Result<(), &'static str> {
+        // The exact spelling: only the entry enrolled under it lends its user handle and
+        // its credentials.
         let Some(entry) = registry.approver_by_person(person) else {
             return Err("approver is not registered");
         };
-        if entry.revoked || set_contains_person_folded(&self.live_revoked_people, person) {
+        // `EM-03b`: what refuses a person is read on the key, over every spelling.
+        let key = PersonKey::of(person);
+        let standing = EnrolledStanding::of(registry, &key, sub, &self.linked_subjects);
+        if entry.revoked || standing.revoked || self.is_live_revoked(&key) {
             return Err("approver has been revoked or deactivated");
         }
         match &rule.approvers {
@@ -209,7 +304,7 @@ impl ExclusionContext {
                             "group-hold approver for a user-subject call must have an enrolled user handle",
                         );
                     };
-                    if user == sub_user {
+                    if user == sub_user || standing.is_user_in_sub {
                         return Err("requesting user in sub cannot approve a group hold");
                     }
                 }
@@ -219,11 +314,11 @@ impl ExclusionContext {
                             "group-hold approver under linked delegation must have an enrolled user handle",
                         );
                     };
-                    if self.linked_subjects.contains(user) {
+                    if self.linked_subjects.contains(user) || standing.is_linked_user {
                         return Err("user of a linked delegation tree cannot approve a group hold");
                     }
                 }
-                if set_contains_person_folded(chain_owners, person) {
+                if chain_owners.contains(&key) {
                     return Err(
                         "owner of an agent in the actor chain or linked tree cannot approve",
                     );
@@ -264,7 +359,7 @@ pub fn check_on_duty_availability(
 ) -> Result<(), ApprovalError> {
     let chain_owners = exclusions.chain_owners(subject, registry)?;
     // One seat per approval a group hold needs, each with the people who could fill it.
-    let mut seats: Vec<Vec<&PersonId>> = Vec::new();
+    let mut seats: Vec<Vec<PersonKey>> = Vec::new();
     for hold in holds {
         match &hold.approvers {
             Approvers::SelfUser => {
@@ -273,7 +368,9 @@ pub fn check_on_duty_availability(
                 }
             }
             Approvers::Group { rota, .. } => {
-                let eligible_on_duty: Vec<&PersonId> = registry
+                // `EM-03b`: people are counted by key. Two spellings of one person on duty
+                // are one approval, as they will be when the second one signs.
+                let eligible_on_duty: BTreeSet<PersonKey> = registry
                     .on_duty(rota, now)
                     .into_iter()
                     .filter(|person| {
@@ -287,12 +384,14 @@ pub fn check_on_duty_availability(
                             )
                             .is_ok()
                     })
+                    .map(PersonKey::of)
                     .collect();
                 let needed = usize::from(hold.approver_count.get());
                 if eligible_on_duty.len() < needed {
                     return Err(ApprovalError::ApproverUnavailable);
                 }
                 if distinct_person_across_rules {
+                    let eligible_on_duty: Vec<PersonKey> = eligible_on_duty.into_iter().collect();
                     seats.extend(std::iter::repeat_n(eligible_on_duty, needed));
                 }
             }
@@ -308,8 +407,8 @@ pub fn check_on_duty_availability(
 /// bipartite matching by augmenting paths. Counting the people across all seats is not
 /// enough: two seats that only one person can fill stay unfillable however many others
 /// are on duty for a third.
-fn every_seat_gets_a_different_person(seats: &[Vec<&PersonId>]) -> bool {
-    let mut holder: BTreeMap<&PersonId, usize> = BTreeMap::new();
+fn every_seat_gets_a_different_person(seats: &[Vec<PersonKey>]) -> bool {
+    let mut holder: BTreeMap<&PersonKey, usize> = BTreeMap::new();
     (0..seats.len()).all(|seat| {
         let mut tried = BTreeSet::new();
         seat_by_augmenting_path(seat, seats, &mut holder, &mut tried)
@@ -321,14 +420,14 @@ fn every_seat_gets_a_different_person(seats: &[Vec<&PersonId>]) -> bool {
 /// most as deep as the number of seats.
 fn seat_by_augmenting_path<'a>(
     seat: usize,
-    seats: &[Vec<&'a PersonId>],
-    holder: &mut BTreeMap<&'a PersonId, usize>,
-    tried: &mut BTreeSet<&'a PersonId>,
+    seats: &'a [Vec<PersonKey>],
+    holder: &mut BTreeMap<&'a PersonKey, usize>,
+    tried: &mut BTreeSet<&'a PersonKey>,
 ) -> bool {
     let Some(people) = seats.get(seat) else {
         return false;
     };
-    for &person in people {
+    for person in people {
         if !tried.insert(person) {
             continue;
         }
@@ -538,8 +637,11 @@ impl Ticket {
     /// Registers a new pending [`Ticket`] after validating `H`, TTL, separation-of-duties
     /// actors in `&Registry`, and on-duty rota availability (`APR-115`, `APR-116`).
     ///
+    /// A request whose signed fields cannot be shown in full on the signing page is
+    /// refused here, so it never becomes a ticket (`EM-03a`, [`ensure_displayable`]).
+    ///
     /// # Errors
-    /// Returns [`ApprovalError`] if any structural, eligibility, or rota check fails.
+    /// Returns [`ApprovalError`] if any structural, eligibility, rota, or display check fails.
     pub fn register(
         spec: TicketSpec,
         registry: &Registry,
@@ -596,6 +698,10 @@ impl Ticket {
         )?;
 
         let h = spec.subject.digest()?;
+        // `EM-03a`: what the approver will sign must be showable in full. A request with
+        // a value too long for the signing page is refused here, so it never becomes a
+        // ticket and no challenge is ever issued for a page that would have to cut it.
+        ensure_displayable(&spec.subject)?;
         let code_mode = effective_code_mode(&spec.action_classes, spec.effect, &spec.holds);
         let approvals_by_rule = holds_map
             .keys()
@@ -885,6 +991,8 @@ impl Ticket {
                 "credential is not enrolled in the active Registry",
             ));
         };
+        // The person is compared exactly, not by `PersonKey`: this is a binding, and a
+        // credential enrolled under one spelling does not vouch for another (`EM-03b`).
         if reg_approver.revoked
             || &reg_approver.person != verified.person()
             || &reg_cred.public_key.key_id() != verified.key_id()
@@ -907,11 +1015,10 @@ impl Ticket {
             )
             .map_err(ApprovalError::NotEligible)?;
 
-        let verified_person_folded = canonical_person_id(verified.person());
-        if self.approvals_by_rule.get(&hold.rule).is_some_and(|m| {
-            m.keys()
-                .any(|existing| canonical_person_id(existing) == verified_person_folded)
-        }) {
+        // `EM-03b`: one person under any spelling. Both duplicate checks ask the same
+        // question of the same key.
+        let approver = PersonKey::of(verified.person());
+        if self.has_approved_rule(&hold.rule, &approver) {
             return Err(ApprovalError::DuplicateApproverForRule);
         }
         // Refused before the challenge is consumed, like the same-rule duplicate above.
@@ -925,10 +1032,7 @@ impl Ticket {
         };
         if self.distinct_person_across_rules
             && competes_across_rules
-            && self
-                .approvals_by_rule
-                .values()
-                .any(|m| m.contains_key(verified.person()))
+            && self.has_approved_any_rule(&approver)
         {
             return Err(ApprovalError::DuplicateApproverAcrossRules);
         }
@@ -1054,11 +1158,13 @@ impl Ticket {
         if !matches!(self.state, TicketState::Pending | TicketState::Approved) {
             return;
         }
+        // `EM-03b`: the event names the person as its sender spells them, which need not
+        // be the spelling the Registry enrols.
+        let deactivated = PersonKey::of(person);
         if let Subject::User(sub_user) = &self.subject.sub
-            && registry
-                .approver_by_person(person)
-                .and_then(|e| e.user.as_ref())
-                == Some(sub_user)
+            && registry.approvers().iter().any(|entry| {
+                entry.user.as_ref() == Some(sub_user) && PersonKey::of(&entry.person) == deactivated
+            })
             && self
                 .holds
                 .values()
@@ -1067,9 +1173,8 @@ impl Ticket {
             self.state = TicketState::Void(VoidReason::ApproverDeactivated);
             return;
         }
-        let target_folded = canonical_person_id(person);
         for rule_map in self.approvals_by_rule.values_mut() {
-            rule_map.retain(|existing, _| canonical_person_id(existing) != target_folded);
+            rule_map.retain(|existing, _| PersonKey::of(existing) != deactivated);
         }
         if matches!(self.state, TicketState::Approved) && self.unsatisfied_rule_count() > 0 {
             self.state = TicketState::Pending;
@@ -1161,16 +1266,16 @@ impl Ticket {
         self.verify_recomputed_and_standing(recomputed_subject, registry, exclusions)?;
 
         // Collect unique (PersonId, KeyId) across all satisfied rules for the WAL record,
-        // folding ASCII case so case-variant spellings never emit duplicate WAL approvers.
-        let mut by_person_folded: BTreeMap<String, (PersonId, KeyId)> = BTreeMap::new();
+        // by `PersonKey` so that two spellings of one person never emit two WAL approvers.
+        let mut by_person: BTreeMap<PersonKey, (PersonId, KeyId)> = BTreeMap::new();
         for rule_map in self.approvals_by_rule.values() {
             for rec in rule_map.values() {
-                by_person_folded
-                    .entry(canonical_person_id(&rec.person))
+                by_person
+                    .entry(PersonKey::of(&rec.person))
                     .or_insert_with(|| (rec.person.clone(), rec.key_id.clone()));
             }
         }
-        let wal_vec: Vec<WalApprover> = by_person_folded
+        let wal_vec: Vec<WalApprover> = by_person
             .into_values()
             .map(|(person, key_id)| WalApprover { person, key_id })
             .collect();
@@ -1225,7 +1330,7 @@ impl Ticket {
 
         // Re-verify live standing of every recorded approver (`APR-094`, `APR-095`).
         let chain_owners = exclusions.chain_owners(&self.subject, registry)?;
-        let mut withdrawn: Vec<(RuleId, PersonId)> = Vec::new();
+        let mut withdrawn: Vec<(RuleId, PersonKey)> = Vec::new();
         for (rule_id, rule_map) in &self.approvals_by_rule {
             let Some(hold) = self.holds.get(rule_id) else {
                 return Err(ApprovalError::UnknownHoldingRule);
@@ -1244,14 +1349,14 @@ impl Ticket {
                         .is_err()
                     || !credential_still_binds(registry, rec)
                 {
-                    withdrawn.push((rule_id.clone(), person.clone()));
+                    withdrawn.push((rule_id.clone(), PersonKey::of(person)));
                 }
             }
         }
         if !withdrawn.is_empty() {
             for (rule_id, person) in withdrawn {
                 if let Some(rule_map) = self.approvals_by_rule.get_mut(&rule_id) {
-                    let _ = rule_map.remove(&person);
+                    rule_map.retain(|existing, _| PersonKey::of(existing) != person);
                 }
             }
             if self.unsatisfied_rule_count() > 0 {
@@ -1262,14 +1367,34 @@ impl Ticket {
         Ok(())
     }
 
+    /// Whether `person` has an approval recorded for `rule`, under any spelling.
+    fn has_approved_rule(&self, rule: &RuleId, person: &PersonKey) -> bool {
+        self.approvals_by_rule
+            .get(rule)
+            .is_some_and(|recorded| recorded.keys().any(|by| PersonKey::of(by) == *person))
+    }
+
+    /// Whether `person` has an approval recorded for any rule of this ticket, under any
+    /// spelling.
+    fn has_approved_any_rule(&self, person: &PersonKey) -> bool {
+        self.approvals_by_rule
+            .keys()
+            .any(|rule| self.has_approved_rule(rule, person))
+    }
+
     fn unsatisfied_rule_count(&self) -> usize {
         self.holds
             .iter()
             .filter(|(rule_id, hold)| {
-                let have = self
-                    .approvals_by_rule
-                    .get(*rule_id)
-                    .map_or(0, BTreeMap::len);
+                // Counted by `PersonKey`. `record_assertion` never records two spellings
+                // of one person for a rule; if it ever did, they would still be one here.
+                let have = self.approvals_by_rule.get(*rule_id).map_or(0, |recorded| {
+                    recorded
+                        .keys()
+                        .map(PersonKey::of)
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                });
                 have < usize::from(hold.approver_count.get())
             })
             .count()
@@ -1281,7 +1406,9 @@ impl Ticket {
 /// that was removed, re-enrolled under another person, or re-keyed no longer
 /// vouches for the approval it signed. `!approver.revoked` repeats the caller's
 /// `is_person_revoked` test on purpose: this function must not vouch for a revoked
-/// approver whatever its caller checked first.
+/// approver whatever its caller checked first. The person is compared exactly, not by
+/// `PersonKey` (`EM-03b`): a credential re-enrolled under another spelling of the
+/// identifier is a different enrolment and withdraws the approval.
 fn credential_still_binds(registry: &Registry, rec: &RecordedApproval) -> bool {
     registry
         .approver_by_credential_id(&rec.credential_id)
