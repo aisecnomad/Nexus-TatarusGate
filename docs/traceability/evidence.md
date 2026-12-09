@@ -2357,7 +2357,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `render_views` builds `SigningPageView` from the stored ticket in a fixed struct layout with the sanitised backend, raw tool name, target URI and canonical JSON arguments in deterministic member order, recording each argument's referenced record name, provenance source label and sorted, deduplicated `DataZone` list (defaulting unattributed arguments to `Zone3`), while replacing control, zero-width and Unicode bidirectional-override characters with `U+FFFD`.
+**Shows.** `render_views` builds `SigningPageView` from the stored ticket in a fixed struct layout with the sanitised backend, raw tool name, target URI and canonical JSON arguments in deterministic member order, recording each argument's referenced record name, provenance source label and sorted, deduplicated `DataZone` list (defaulting unattributed arguments to `Zone3`), while writing control, zero-width and Unicode bidirectional-override characters as visible `\uXXXX` escapes and refusing a request whose signed text exceeds the display bounds instead of truncating it.
 
 **Does not show.** An HTTP server or HTML template rendering `SigningPageView` in a browser, or the upstream Engine populating `DisplayInput.argument_metadata` from live Gate 6 provenance records.
 
