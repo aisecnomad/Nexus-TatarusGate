@@ -1,4 +1,4 @@
-//! Restrict-only External OPA Policy Advisor contract and composition with [`tatarus_policy`]
+//! Restrict-only external policy advisor contract and composition with [`tatarus_policy`]
 //! (`POL-009`, `POL-015`, `POL-018`, `POL-020`, `POL-023`, `POL-029..037`, `POL-043`, `POL-044`,
 //! `POL-047`, `RMP-048`).
 //!
@@ -66,7 +66,7 @@ pub enum AdvisorConfigError {
     },
 }
 
-/// Validated configuration for consulting an external OPA policy advisor (`POL-033`, `POL-034`).
+/// Validated configuration for consulting an external policy advisor (`POL-033`, `POL-034`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdvisorConfig {
     placement: AdvisorPlacement,
@@ -236,7 +236,7 @@ pub struct AdvisorReply {
     pub elapsed_ms: u64,
 }
 
-/// Sans-I/O port implemented by local-socket or mTLS HTTP OPA advisor clients.
+/// Sans-I/O port implemented by local-socket or mTLS HTTP advisor clients.
 pub trait AdvisorPort {
     /// Sends `request` to the external policy advisor under `deadline_ms`.
     ///

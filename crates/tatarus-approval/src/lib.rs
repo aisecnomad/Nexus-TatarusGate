@@ -64,6 +64,7 @@
 pub mod code;
 pub mod digest;
 pub mod display;
+pub mod semantic;
 pub mod throughput;
 pub mod ticket;
 pub mod webauthn;

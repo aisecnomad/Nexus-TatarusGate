@@ -299,7 +299,7 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
     let out_foreign = engine.evaluate_call(&req_foreign, &mut noop, T0);
     assert_eq!(out_foreign.record.outcome, RecordedOutcome::Deny);
 
-    // 6. Restrict-only OPA advisor narrows an allowed call to Deny (`RMP-048`).
+    // 6. Restrict-only policy advisor narrows an allowed call to Deny (`RMP-048`).
     let req_adv = make_request(
         &schema,
         &trace,
