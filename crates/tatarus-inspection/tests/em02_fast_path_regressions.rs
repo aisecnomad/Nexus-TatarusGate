@@ -173,13 +173,26 @@ fn em02a_benign_multilingual_text_raises_no_stealth_finding_or_taint() {
     }
 }
 
+/// Entries whose emoji and text presentation selectors spend the per-message
+/// selector budget (`EM-02a` follow-up).
+const SPENDS_SELECTOR_BUDGET: &[&str] =
+    &["emoji with presentation selector", "emoji joiner sequences"];
+
 #[test]
 fn em02a_benign_corpus_stays_clean_when_it_spans_several_windows() {
+    // Every entry once, then the entries without presentation selectors
+    // repeated across several windows.
     let mut long = String::new();
+    for (_, text) in BENIGN_MULTILINGUAL {
+        long.push_str(text);
+        long.push('\n');
+    }
     while long.len() < 12_000 {
-        for (_, text) in BENIGN_MULTILINGUAL {
-            long.push_str(text);
-            long.push('\n');
+        for (label, text) in BENIGN_MULTILINGUAL {
+            if !SPENDS_SELECTOR_BUDGET.contains(label) {
+                long.push_str(text);
+                long.push('\n');
+            }
         }
     }
     let res = screen(DataZone::Zone2, &long);
@@ -187,6 +200,26 @@ fn em02a_benign_corpus_stays_clean_when_it_spans_several_windows() {
     assert!(!has_stealth_finding(&res), "{:?}", res.findings);
     assert_eq!(res.action, InspectionAction::Pass);
     assert!(!res.taint_delta.untrusted_content);
+
+    // Accepted false positive (`EM-02a` follow-up): repeating the emoji
+    // entries spends the per-message budget of presentation selectors, and
+    // each selector past it counts, because a redundant selector carries a
+    // bit the reader cannot see.
+    let mut repeated = String::new();
+    while repeated.len() < 12_000 {
+        for (_, text) in BENIGN_MULTILINGUAL {
+            repeated.push_str(text);
+            repeated.push('\n');
+        }
+    }
+    let res = screen(DataZone::Zone2, &repeated);
+    let finding = res
+        .findings
+        .iter()
+        .find(|f| f.detector_id == STEALTH_ID)
+        .expect("selectors past the budget count");
+    assert_eq!(finding.score_bps, 6_500);
+    assert_eq!(res.action, InspectionAction::TaintOnly);
 }
 
 /// Expects a stealth finding at `score`, with the taint the detector raises.
@@ -351,19 +384,24 @@ fn em02a_abnormal_combining_mark_stacks_still_count() {
     );
     assert_stealth("eight marks on one letter", &split, 6_500);
 
-    // The documented threshold: six marks on one base are ordinary, the seventh is not.
-    let six = format!("a{}b", "\u{0301}".repeat(6));
+    // The threshold for a Latin base (`EM-02a` follow-up): two marks are
+    // ordinary, as Vietnamese stacks two, and the third is not. Six, the
+    // first `EM-02a` threshold for every script, now counts.
+    let two = format!("a{}b", "\u{0301}".repeat(2));
     assert!(
-        !normalize_for_screening(&six)
+        !normalize_for_screening(&two)
             .signals
             .has_stealth_obfuscation()
     );
-    let seven = format!("a{}b", "\u{0301}".repeat(7));
-    assert!(
-        normalize_for_screening(&seven)
-            .signals
-            .has_stealth_obfuscation()
-    );
+    for marks in [3, 6, 7] {
+        let stacked = format!("a{}b", "\u{0301}".repeat(marks));
+        assert!(
+            normalize_for_screening(&stacked)
+                .signals
+                .has_stealth_obfuscation(),
+            "{marks} marks"
+        );
+    }
 }
 
 #[test]

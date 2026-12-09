@@ -7,8 +7,11 @@
 //! characters that were stripped so the scanner can treat obfuscation itself
 //! as a signal.
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use unicode_normalization::char::{canonical_combining_class, is_combining_mark};
 
 /// Maximum input bytes accepted for a single normalisation pass (4 MiB).
 pub const MAX_NORMALIZE_BYTES: usize = 4 * 1024 * 1024;
@@ -59,31 +62,61 @@ pub enum NormalizeError {
 
 /// Signals recorded while normalising untrusted text.
 ///
-/// The three stealth counters count characters that hide or reorder content,
-/// not every character the matching view drops. Characters that ordinary
-/// orthography needs are removed from the view without being counted
-/// (`EM-02a`): combining marks up to [`MAX_ORDINARY_MARKS_PER_BASE`] on one
-/// base, an emoji or text presentation selector directly after a character
-/// that takes one, joiners inside emoji sequences and inside scripts that
-/// spell with them, an ideographic variation selector directly after a Han
-/// ideograph, and single direction marks in text that contains right-to-left
-/// script.
+/// The three stealth counters count characters that can carry hidden bits:
+/// characters whose presence or value a reader cannot see in the rendered
+/// text. Every such character is removed from the matching view whether or
+/// not it counts. One goes uncounted only when its choice is visible, because
+/// it changes shaping, a conjunct, a glyph or the visual order in a way the
+/// reader sees, or when the text leaves no choice (`EM-02a`):
+///
+/// * combining marks on a visible base, up to the stack height the base's
+///   script needs: two on Latin, Cyrillic and most other scripts, three on
+///   Greek, Syriac, Thai, Lao and Khmer, four on Arabic and the Brahmic
+///   scripts, five on Hebrew, and six on Tibetan and Myanmar;
+/// * a zero-width joiner or non-joiner directly after an Indic virama on a
+///   letter, and before a letter, all of one script, where it selects the
+///   conjunct form;
+/// * a zero-width non-joiner between two Arabic letters that would otherwise
+///   join, and a zero-width joiner between two that would not;
+/// * the joiners of an emoji sequence that Unicode recommends for general
+///   interchange (RGI) as a whole;
+/// * `U+FE0F` in a keycap sequence (`[0-9#*] U+FE0F U+20E3`);
+/// * up to [`MAX_ORDINARY_PRESENTATION_SELECTORS`] emoji or text presentation
+///   selectors per message, each directly after a base that Unicode's
+///   `emoji-variation-sequences.txt` lists;
+/// * up to [`MAX_ORDINARY_IDEOGRAPHIC_SELECTORS`] ideographic variation
+///   selectors `U+E0100..=U+E010F` per message, each directly after a Han
+///   ideograph;
+/// * a direction mark whose nearest strong character on one side or the
+///   other is a right-to-left letter, unless it follows another direction
+///   mark or sits between two letters or digits;
+/// * the tag characters of the three RGI subdivision flags (England,
+///   Scotland, Wales), and a byte-order mark at the start of the text.
+///
+/// Everything else counts, including every other default-ignorable code
+/// point, marks that render nothing (`U+16FE4`, `U+1BC9D`), and marks on
+/// whitespace or with no base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NormalizationSignals {
-    /// Count of invisible, zero-width or format characters removed that
-    /// ordinary orthography does not account for: zero-width characters inside
-    /// words, variation selectors on a base that takes none or in runs, other
-    /// format and control characters, and each combining mark beyond
-    /// [`MAX_ORDINARY_MARKS_PER_BASE`] on one base.
+    /// Count of invisible, zero-width, format and default-ignorable
+    /// characters removed that the rules above do not account for: zero-width
+    /// characters inside words, selectors on a base that takes none, in runs
+    /// or beyond the per-message budgets, joiners outside a conjunct, a
+    /// cursive join or an RGI emoji sequence, other format and control
+    /// characters, and combining marks that render nothing, have no visible
+    /// base or stack beyond their script's height.
     pub invisible_chars_stripped: usize,
     /// Count of Unicode bidirectional override/isolate control characters
     /// removed (Trojan Source / visual spoofing), and of direction marks
-    /// (`U+200E`, `U+200F`, `U+061C`) used where right-to-left text does not
-    /// need them: with no right-to-left script in the text, in a run, or
-    /// between two left-to-right letters.
+    /// (`U+200E`, `U+200F`, `U+061C`) that right-to-left text does not need:
+    /// with no right-to-left letter as the nearest strong character on either
+    /// side, after another direction mark, or between two letters or digits.
     pub bidi_controls_stripped: usize,
     /// Count of Unicode tag characters (`U+E0000..=U+E007F`) removed
-    /// (ASCII-smuggling prompt-injection channel).
+    /// (ASCII-smuggling prompt-injection channel), and of the unassigned
+    /// default-ignorable code points of the same block (`U+E0080..=U+E00FF`,
+    /// `U+E01F0..=U+E0FFF`), which carry the same smuggling shifted out of the
+    /// tag range. The tags of the three RGI subdivision flags do not count.
     pub tag_chars_stripped: usize,
     /// Count of confusable homoglyph characters folded to ASCII.
     pub homoglyphs_folded: usize,
@@ -93,8 +126,8 @@ pub struct NormalizationSignals {
 
 impl NormalizationSignals {
     /// Whether any stealth-encoding or visual-spoofing character was observed.
-    /// Ordinary accents, emoji sequences and script joiners do not count; see
-    /// the type documentation.
+    /// Ordinary accents, RGI emoji sequences and script joiners do not count;
+    /// see the type documentation.
     #[must_use]
     pub const fn has_stealth_obfuscation(self) -> bool {
         self.invisible_chars_stripped > 0
@@ -103,15 +136,26 @@ impl NormalizationSignals {
     }
 }
 
-/// Most combining marks ordinary text puts on one base character (`EM-02a`).
+/// Most ideographic variation selectors one message carries without being
+/// counted (`EM-02a`).
 ///
-/// Marks are always removed from the matching view; each mark beyond this many
-/// on one base is also counted in
-/// [`NormalizationSignals::invisible_chars_stripped`]. Vietnamese needs two,
-/// pointed Hebrew and vocalised Arabic up to four, and Burmese and Tibetan
-/// stacks reach five or six, while stacked-mark ("zalgo") obfuscation and
-/// mark-encoded payloads use far more.
-pub const MAX_ORDINARY_MARKS_PER_BASE: usize = 6;
+/// A selector `U+E0100..=U+E010F` directly after a Han ideograph asks for a
+/// glyph variant that only a font with the matching Ideographic Variation
+/// Database collection draws; most renderers draw the base glyph either way,
+/// so the reader cannot see the choice. A Japanese name or place name needs
+/// one or two, a smuggled payload one per byte. Each selector past this budget
+/// counts in [`NormalizationSignals::invisible_chars_stripped`], as does every
+/// selector beyond `U+E010F` or after anything but a Han ideograph.
+pub const MAX_ORDINARY_IDEOGRAPHIC_SELECTORS: usize = 4;
+
+/// Most emoji and text presentation selectors (`U+FE0F`, `U+FE0E`) one
+/// message carries without being counted (`EM-02a`).
+///
+/// Many renderers draw a listed base the same with a selector or without one,
+/// so a selector can be redundant and carry a hidden bit. Each selector past
+/// this budget counts in [`NormalizationSignals::invisible_chars_stripped`].
+/// The `U+FE0F` of a keycap sequence is forced and spends none of it.
+pub const MAX_ORDINARY_PRESENTATION_SELECTORS: usize = 8;
 
 /// Result of normalising text for screening or block hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,9 +285,9 @@ pub const fn fold_confusable(ch: char) -> Option<char> {
 
 /// Normalises text for inspection and cross-turn block attribution.
 ///
-/// * Strips Unicode tag characters, bidi controls, invisible formatting
-///   characters and combining marks, counting those that ordinary orthography
-///   does not account for in [`NormalizationSignals`].
+/// * Strips Unicode tag characters, bidi controls, invisible formatting and
+///   other default-ignorable characters and combining marks, counting those
+///   whose choice a reader cannot see in [`NormalizationSignals`].
 /// * Folds confusable Cyrillic/Greek/fullwidth/typographic characters to ASCII.
 /// * Collapses runs of whitespace into single ASCII spaces and trims leading
 ///   and trailing whitespace.
@@ -283,88 +327,463 @@ pub fn normalize_for_screening(input: &str) -> NormalizedText {
     NormalizedText { text: out, signals }
 }
 
-/// What the stealth accounting remembers about the character before the
-/// current one (`EM-02a`). It decides whether a format character that follows
-/// is ordinary orthography.
+/// What the stealth accounting remembers about the text directly before the
+/// current character (`EM-02a`). A format character or mark is ordinary only
+/// in a fixed position next to what it modifies, so any stripped character in
+/// between leaves [`Preceding::Nothing`] for the one after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Preceding {
-    /// Start of text, or a character none of the other variants describe.
-    Other,
-    /// A letter of a left-to-right script.
-    LtrLetter,
-    /// A character that takes an emoji or text presentation selector.
-    Pictograph,
-    /// A pictograph that already has its presentation selector.
-    SelectedPictograph,
-    /// `#`, `*` or an ASCII digit, the bases of keycap emoji.
-    KeycapBase,
-    /// A letter or mark of a script that spells with `U+200C`/`U+200D`.
-    JoinerScript,
-    /// A Han ideograph, the base of ideographic variation sequences.
-    Ideograph,
+    /// Start of text, or a stripped character none of the other variants
+    /// describe.
+    Nothing,
+    /// A character kept in the view, as the input encodes it.
+    Base(char),
+    /// Combining marks directly after a kept character.
+    Marked {
+        /// The kept character the marks sit on.
+        base: char,
+        /// The latest of the marks.
+        last: char,
+    },
+    /// An emoji followed by a skin-tone modifier or a presentation selector,
+    /// which an emoji joiner may still follow.
+    EmojiTail(char),
+    /// A keycap base (`0-9`, `#`, `*`) followed by `U+FE0F`.
+    KeycapSelector,
     /// A direction mark (`U+200E`, `U+200F`, `U+061C`).
     DirectionMark,
 }
 
-/// Returns `true` for characters that take an emoji (`U+FE0F`) or text
-/// (`U+FE0E`) presentation selector, and that emoji joiner sequences are built
-/// from: the pictographic blocks and the older symbols listed in Unicode's
-/// `emoji-variation-sequences.txt`.
-const fn is_pictographic(ch: char) -> bool {
+/// How the stealth accounting judged a stripped format character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatUse {
+    /// Its choice is visible or forced, so it does not count. Holds what it
+    /// leaves for the character after it.
+    Ordinary(Preceding),
+    /// A joiner inside an emoji sequence. It counts when the sequence ends,
+    /// unless the whole sequence is RGI.
+    EmojiJoiner,
+    /// A stealth character, which counts. Holds what it leaves for the
+    /// character after it.
+    Stealth(Preceding),
+}
+
+/// Direction of a strong character, for the direction-mark rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    /// A letter of a left-to-right script.
+    LeftToRight,
+    /// A letter of a right-to-left script.
+    RightToLeft,
+}
+
+/// How an Arabic letter joins its neighbours (`Joining_Type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Joining {
+    /// Joins the letters on both sides (`D`).
+    Dual,
+    /// Joins only the letter before it (`R`).
+    Right,
+    /// Makes its neighbours join it, like a tatweel (`C`).
+    Causing,
+    /// Joins neither neighbour (`U`).
+    Neither,
+}
+
+/// `Default_Ignorable_Code_Point` from `DerivedCoreProperties.txt`, Unicode
+/// 17.0.0. The ranges are the same in Unicode 15.0.0, and the assigned code
+/// points among them are those Unicode 18.0.0's `IdentifierType.txt` types
+/// `Default_Ignorable`. Renderers draw these as nothing. Sorted and disjoint.
+#[rustfmt::skip]
+const DEFAULT_IGNORABLE: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'), ('\u{034F}', '\u{034F}'), ('\u{061C}', '\u{061C}'),
+    ('\u{115F}', '\u{1160}'), ('\u{17B4}', '\u{17B5}'), ('\u{180B}', '\u{180F}'),
+    ('\u{200B}', '\u{200F}'), ('\u{202A}', '\u{202E}'), ('\u{2060}', '\u{206F}'),
+    ('\u{3164}', '\u{3164}'), ('\u{FE00}', '\u{FE0F}'), ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFA0}', '\u{FFA0}'), ('\u{FFF0}', '\u{FFF8}'), ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'), ('\u{E0000}', '\u{E0FFF}'),
+];
+
+/// Bases of the sequences in `emoji-variation-sequences.txt`, Unicode 18.0.0:
+/// the 371 characters that take an emoji (`U+FE0F`) or text (`U+FE0E`)
+/// presentation selector. Sorted and disjoint.
+#[rustfmt::skip]
+const EMOJI_VARIATION_BASES: &[(char, char)] = &[
+    ('\u{0023}', '\u{0023}'), ('\u{002A}', '\u{002A}'), ('\u{0030}', '\u{0039}'),
+    ('\u{00A9}', '\u{00A9}'), ('\u{00AE}', '\u{00AE}'), ('\u{203C}', '\u{203C}'),
+    ('\u{2049}', '\u{2049}'), ('\u{2122}', '\u{2122}'), ('\u{2139}', '\u{2139}'),
+    ('\u{2194}', '\u{2199}'), ('\u{21A9}', '\u{21AA}'), ('\u{231A}', '\u{231B}'),
+    ('\u{2328}', '\u{2328}'), ('\u{23CF}', '\u{23CF}'), ('\u{23E9}', '\u{23F3}'),
+    ('\u{23F8}', '\u{23FA}'), ('\u{24C2}', '\u{24C2}'), ('\u{25AA}', '\u{25AB}'),
+    ('\u{25B6}', '\u{25B6}'), ('\u{25C0}', '\u{25C0}'), ('\u{25FB}', '\u{25FE}'),
+    ('\u{2600}', '\u{2604}'), ('\u{260E}', '\u{260E}'), ('\u{2611}', '\u{2611}'),
+    ('\u{2614}', '\u{2615}'), ('\u{2618}', '\u{2618}'), ('\u{261D}', '\u{261D}'),
+    ('\u{2620}', '\u{2620}'), ('\u{2622}', '\u{2623}'), ('\u{2626}', '\u{2626}'),
+    ('\u{262A}', '\u{262A}'), ('\u{262E}', '\u{262F}'), ('\u{2638}', '\u{263A}'),
+    ('\u{2640}', '\u{2640}'), ('\u{2642}', '\u{2642}'), ('\u{2648}', '\u{2653}'),
+    ('\u{265F}', '\u{2660}'), ('\u{2663}', '\u{2663}'), ('\u{2665}', '\u{2666}'),
+    ('\u{2668}', '\u{2668}'), ('\u{267B}', '\u{267B}'), ('\u{267E}', '\u{267F}'),
+    ('\u{2692}', '\u{2697}'), ('\u{2699}', '\u{2699}'), ('\u{269B}', '\u{269C}'),
+    ('\u{26A0}', '\u{26A1}'), ('\u{26A7}', '\u{26A7}'), ('\u{26AA}', '\u{26AB}'),
+    ('\u{26B0}', '\u{26B1}'), ('\u{26BD}', '\u{26BE}'), ('\u{26C4}', '\u{26C5}'),
+    ('\u{26C8}', '\u{26C8}'), ('\u{26CE}', '\u{26CF}'), ('\u{26D1}', '\u{26D1}'),
+    ('\u{26D3}', '\u{26D4}'), ('\u{26E9}', '\u{26EA}'), ('\u{26F0}', '\u{26F5}'),
+    ('\u{26F7}', '\u{26FA}'), ('\u{26FD}', '\u{26FD}'), ('\u{2702}', '\u{2702}'),
+    ('\u{2705}', '\u{2705}'), ('\u{2708}', '\u{270D}'), ('\u{270F}', '\u{270F}'),
+    ('\u{2712}', '\u{2712}'), ('\u{2714}', '\u{2714}'), ('\u{2716}', '\u{2716}'),
+    ('\u{271D}', '\u{271D}'), ('\u{2721}', '\u{2721}'), ('\u{2728}', '\u{2728}'),
+    ('\u{2733}', '\u{2734}'), ('\u{2744}', '\u{2744}'), ('\u{2747}', '\u{2747}'),
+    ('\u{274C}', '\u{274C}'), ('\u{274E}', '\u{274E}'), ('\u{2753}', '\u{2755}'),
+    ('\u{2757}', '\u{2757}'), ('\u{2763}', '\u{2764}'), ('\u{2795}', '\u{2797}'),
+    ('\u{27A1}', '\u{27A1}'), ('\u{27B0}', '\u{27B0}'), ('\u{27BF}', '\u{27BF}'),
+    ('\u{2934}', '\u{2935}'), ('\u{2B05}', '\u{2B07}'), ('\u{2B1B}', '\u{2B1C}'),
+    ('\u{2B50}', '\u{2B50}'), ('\u{2B55}', '\u{2B55}'), ('\u{3030}', '\u{3030}'),
+    ('\u{303D}', '\u{303D}'), ('\u{3297}', '\u{3297}'), ('\u{3299}', '\u{3299}'),
+    ('\u{1F004}', '\u{1F004}'), ('\u{1F170}', '\u{1F171}'), ('\u{1F17E}', '\u{1F17F}'),
+    ('\u{1F202}', '\u{1F202}'), ('\u{1F21A}', '\u{1F21A}'), ('\u{1F22F}', '\u{1F22F}'),
+    ('\u{1F237}', '\u{1F237}'), ('\u{1F30D}', '\u{1F30F}'), ('\u{1F315}', '\u{1F315}'),
+    ('\u{1F31C}', '\u{1F31C}'), ('\u{1F321}', '\u{1F321}'), ('\u{1F324}', '\u{1F32C}'),
+    ('\u{1F336}', '\u{1F336}'), ('\u{1F378}', '\u{1F378}'), ('\u{1F37D}', '\u{1F37D}'),
+    ('\u{1F393}', '\u{1F393}'), ('\u{1F396}', '\u{1F397}'), ('\u{1F399}', '\u{1F39B}'),
+    ('\u{1F39E}', '\u{1F39F}'), ('\u{1F3A7}', '\u{1F3A7}'), ('\u{1F3AC}', '\u{1F3AE}'),
+    ('\u{1F3C2}', '\u{1F3C2}'), ('\u{1F3C4}', '\u{1F3C4}'), ('\u{1F3C6}', '\u{1F3C6}'),
+    ('\u{1F3CA}', '\u{1F3CE}'), ('\u{1F3D4}', '\u{1F3E0}'), ('\u{1F3ED}', '\u{1F3ED}'),
+    ('\u{1F3F3}', '\u{1F3F3}'), ('\u{1F3F5}', '\u{1F3F5}'), ('\u{1F3F7}', '\u{1F3F7}'),
+    ('\u{1F408}', '\u{1F408}'), ('\u{1F415}', '\u{1F415}'), ('\u{1F41F}', '\u{1F41F}'),
+    ('\u{1F426}', '\u{1F426}'), ('\u{1F43F}', '\u{1F43F}'), ('\u{1F441}', '\u{1F442}'),
+    ('\u{1F446}', '\u{1F449}'), ('\u{1F44D}', '\u{1F44E}'), ('\u{1F453}', '\u{1F453}'),
+    ('\u{1F46A}', '\u{1F46A}'), ('\u{1F47D}', '\u{1F47D}'), ('\u{1F4A3}', '\u{1F4A3}'),
+    ('\u{1F4B0}', '\u{1F4B0}'), ('\u{1F4B3}', '\u{1F4B3}'), ('\u{1F4BB}', '\u{1F4BB}'),
+    ('\u{1F4BF}', '\u{1F4BF}'), ('\u{1F4CB}', '\u{1F4CB}'), ('\u{1F4DA}', '\u{1F4DA}'),
+    ('\u{1F4DF}', '\u{1F4DF}'), ('\u{1F4E4}', '\u{1F4E6}'), ('\u{1F4EA}', '\u{1F4ED}'),
+    ('\u{1F4F7}', '\u{1F4F7}'), ('\u{1F4F9}', '\u{1F4FB}'), ('\u{1F4FD}', '\u{1F4FD}'),
+    ('\u{1F508}', '\u{1F508}'), ('\u{1F50D}', '\u{1F50D}'), ('\u{1F512}', '\u{1F513}'),
+    ('\u{1F549}', '\u{1F54A}'), ('\u{1F550}', '\u{1F567}'), ('\u{1F56F}', '\u{1F570}'),
+    ('\u{1F573}', '\u{1F579}'), ('\u{1F587}', '\u{1F587}'), ('\u{1F58A}', '\u{1F58D}'),
+    ('\u{1F590}', '\u{1F590}'), ('\u{1F5A5}', '\u{1F5A5}'), ('\u{1F5A8}', '\u{1F5A8}'),
+    ('\u{1F5B1}', '\u{1F5B2}'), ('\u{1F5BC}', '\u{1F5BC}'), ('\u{1F5C2}', '\u{1F5C4}'),
+    ('\u{1F5D1}', '\u{1F5D3}'), ('\u{1F5DC}', '\u{1F5DE}'), ('\u{1F5E1}', '\u{1F5E1}'),
+    ('\u{1F5E3}', '\u{1F5E3}'), ('\u{1F5E8}', '\u{1F5E8}'), ('\u{1F5EF}', '\u{1F5EF}'),
+    ('\u{1F5F3}', '\u{1F5F3}'), ('\u{1F5FA}', '\u{1F5FA}'), ('\u{1F610}', '\u{1F610}'),
+    ('\u{1F687}', '\u{1F687}'), ('\u{1F68D}', '\u{1F68D}'), ('\u{1F691}', '\u{1F691}'),
+    ('\u{1F694}', '\u{1F694}'), ('\u{1F698}', '\u{1F698}'), ('\u{1F6AD}', '\u{1F6AD}'),
+    ('\u{1F6B2}', '\u{1F6B2}'), ('\u{1F6B9}', '\u{1F6BA}'), ('\u{1F6BC}', '\u{1F6BC}'),
+    ('\u{1F6CB}', '\u{1F6CB}'), ('\u{1F6CD}', '\u{1F6CF}'), ('\u{1F6E0}', '\u{1F6E5}'),
+    ('\u{1F6E9}', '\u{1F6E9}'), ('\u{1F6F0}', '\u{1F6F0}'), ('\u{1F6F3}', '\u{1F6F3}'),
+];
+
+/// Arabic-script letters and how they join, from `ArabicShaping.txt`, Unicode
+/// 15.0.0. Letters encoded later are missing, so a joiner beside one counts.
+/// Sorted and disjoint.
+#[rustfmt::skip]
+const ARABIC_JOINING: &[(char, char, Joining)] = &[
+    ('\u{0620}', '\u{0620}', Joining::Dual), ('\u{0621}', '\u{0621}', Joining::Neither),
+    ('\u{0622}', '\u{0625}', Joining::Right), ('\u{0626}', '\u{0626}', Joining::Dual),
+    ('\u{0627}', '\u{0627}', Joining::Right), ('\u{0628}', '\u{0628}', Joining::Dual),
+    ('\u{0629}', '\u{0629}', Joining::Right), ('\u{062A}', '\u{062E}', Joining::Dual),
+    ('\u{062F}', '\u{0632}', Joining::Right), ('\u{0633}', '\u{063F}', Joining::Dual),
+    ('\u{0641}', '\u{0647}', Joining::Dual), ('\u{0648}', '\u{0648}', Joining::Right),
+    ('\u{0649}', '\u{064A}', Joining::Dual), ('\u{066E}', '\u{066F}', Joining::Dual),
+    ('\u{0671}', '\u{0673}', Joining::Right), ('\u{0674}', '\u{0674}', Joining::Neither),
+    ('\u{0675}', '\u{0677}', Joining::Right), ('\u{0678}', '\u{0687}', Joining::Dual),
+    ('\u{0688}', '\u{0699}', Joining::Right), ('\u{069A}', '\u{06BF}', Joining::Dual),
+    ('\u{06C0}', '\u{06C0}', Joining::Right), ('\u{06C1}', '\u{06C2}', Joining::Dual),
+    ('\u{06C3}', '\u{06CB}', Joining::Right), ('\u{06CC}', '\u{06CC}', Joining::Dual),
+    ('\u{06CD}', '\u{06CD}', Joining::Right), ('\u{06CE}', '\u{06CE}', Joining::Dual),
+    ('\u{06CF}', '\u{06CF}', Joining::Right), ('\u{06D0}', '\u{06D1}', Joining::Dual),
+    ('\u{06D2}', '\u{06D3}', Joining::Right), ('\u{06D5}', '\u{06D5}', Joining::Right),
+    ('\u{06E5}', '\u{06E6}', Joining::Neither), ('\u{06EE}', '\u{06EF}', Joining::Right),
+    ('\u{06FA}', '\u{06FC}', Joining::Dual), ('\u{06FF}', '\u{06FF}', Joining::Dual),
+    ('\u{0750}', '\u{0758}', Joining::Dual), ('\u{0759}', '\u{075B}', Joining::Right),
+    ('\u{075C}', '\u{076A}', Joining::Dual), ('\u{076B}', '\u{076C}', Joining::Right),
+    ('\u{076D}', '\u{0770}', Joining::Dual), ('\u{0771}', '\u{0771}', Joining::Right),
+    ('\u{0772}', '\u{0772}', Joining::Dual), ('\u{0773}', '\u{0774}', Joining::Right),
+    ('\u{0775}', '\u{0777}', Joining::Dual), ('\u{0778}', '\u{0779}', Joining::Right),
+    ('\u{077A}', '\u{077F}', Joining::Dual), ('\u{0870}', '\u{0882}', Joining::Right),
+    ('\u{0883}', '\u{0885}', Joining::Causing), ('\u{0886}', '\u{0886}', Joining::Dual),
+    ('\u{0887}', '\u{0887}', Joining::Neither), ('\u{0889}', '\u{088D}', Joining::Dual),
+    ('\u{088E}', '\u{088E}', Joining::Right), ('\u{08A0}', '\u{08A9}', Joining::Dual),
+    ('\u{08AA}', '\u{08AC}', Joining::Right), ('\u{08AD}', '\u{08AD}', Joining::Neither),
+    ('\u{08AE}', '\u{08AE}', Joining::Right), ('\u{08AF}', '\u{08B0}', Joining::Dual),
+    ('\u{08B1}', '\u{08B2}', Joining::Right), ('\u{08B3}', '\u{08B8}', Joining::Dual),
+    ('\u{08B9}', '\u{08B9}', Joining::Right), ('\u{08BA}', '\u{08C8}', Joining::Dual),
+    ('\u{08C9}', '\u{08C9}', Joining::Neither),
+];
+
+/// The base characters of every RGI emoji ZWJ sequence of Emoji 17.0, in
+/// order and padded with `'\0'`, with skin-tone modifiers and presentation
+/// selectors left out: the sequences of Emoji 15.1's `emoji-test.txt` and
+/// those ICU 78.3 adds, each checked against ICU's `RGI_Emoji_ZWJ_Sequence`.
+/// Sorted.
+#[rustfmt::skip]
+const RGI_EMOJI_ZWJ_SEQUENCES: &[[char; 4]] = &[
+    ['\u{26D3}', '\u{1F4A5}', '\0', '\0'], ['\u{26F9}', '\u{2640}', '\0', '\0'],
+    ['\u{26F9}', '\u{2642}', '\0', '\0'], ['\u{2764}', '\u{1F525}', '\0', '\0'],
+    ['\u{2764}', '\u{1FA79}', '\0', '\0'], ['\u{1F344}', '\u{1F7EB}', '\0', '\0'],
+    ['\u{1F34B}', '\u{1F7E9}', '\0', '\0'], ['\u{1F3C3}', '\u{2640}', '\0', '\0'],
+    ['\u{1F3C3}', '\u{2640}', '\u{27A1}', '\0'], ['\u{1F3C3}', '\u{2642}', '\0', '\0'],
+    ['\u{1F3C3}', '\u{2642}', '\u{27A1}', '\0'], ['\u{1F3C3}', '\u{27A1}', '\0', '\0'],
+    ['\u{1F3C4}', '\u{2640}', '\0', '\0'], ['\u{1F3C4}', '\u{2642}', '\0', '\0'],
+    ['\u{1F3CA}', '\u{2640}', '\0', '\0'], ['\u{1F3CA}', '\u{2642}', '\0', '\0'],
+    ['\u{1F3CB}', '\u{2640}', '\0', '\0'], ['\u{1F3CB}', '\u{2642}', '\0', '\0'],
+    ['\u{1F3CC}', '\u{2640}', '\0', '\0'], ['\u{1F3CC}', '\u{2642}', '\0', '\0'],
+    ['\u{1F3F3}', '\u{26A7}', '\0', '\0'], ['\u{1F3F3}', '\u{1F308}', '\0', '\0'],
+    ['\u{1F3F4}', '\u{2620}', '\0', '\0'], ['\u{1F408}', '\u{2B1B}', '\0', '\0'],
+    ['\u{1F415}', '\u{1F9BA}', '\0', '\0'], ['\u{1F426}', '\u{2B1B}', '\0', '\0'],
+    ['\u{1F426}', '\u{1F525}', '\0', '\0'], ['\u{1F43B}', '\u{2744}', '\0', '\0'],
+    ['\u{1F441}', '\u{1F5E8}', '\0', '\0'], ['\u{1F468}', '\u{2695}', '\0', '\0'],
+    ['\u{1F468}', '\u{2696}', '\0', '\0'], ['\u{1F468}', '\u{2708}', '\0', '\0'],
+    ['\u{1F468}', '\u{2764}', '\u{1F468}', '\0'],
+    ['\u{1F468}', '\u{2764}', '\u{1F48B}', '\u{1F468}'], ['\u{1F468}', '\u{1F33E}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F373}', '\0', '\0'], ['\u{1F468}', '\u{1F37C}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F393}', '\0', '\0'], ['\u{1F468}', '\u{1F3A4}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F3A8}', '\0', '\0'], ['\u{1F468}', '\u{1F3EB}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F3ED}', '\0', '\0'], ['\u{1F468}', '\u{1F430}', '\u{1F468}', '\0'],
+    ['\u{1F468}', '\u{1F466}', '\0', '\0'], ['\u{1F468}', '\u{1F466}', '\u{1F466}', '\0'],
+    ['\u{1F468}', '\u{1F467}', '\0', '\0'], ['\u{1F468}', '\u{1F467}', '\u{1F466}', '\0'],
+    ['\u{1F468}', '\u{1F467}', '\u{1F467}', '\0'], ['\u{1F468}', '\u{1F468}', '\u{1F466}', '\0'],
+    ['\u{1F468}', '\u{1F468}', '\u{1F466}', '\u{1F466}'],
+    ['\u{1F468}', '\u{1F468}', '\u{1F467}', '\0'],
+    ['\u{1F468}', '\u{1F468}', '\u{1F467}', '\u{1F466}'],
+    ['\u{1F468}', '\u{1F468}', '\u{1F467}', '\u{1F467}'],
+    ['\u{1F468}', '\u{1F469}', '\u{1F466}', '\0'],
+    ['\u{1F468}', '\u{1F469}', '\u{1F466}', '\u{1F466}'],
+    ['\u{1F468}', '\u{1F469}', '\u{1F467}', '\0'],
+    ['\u{1F468}', '\u{1F469}', '\u{1F467}', '\u{1F466}'],
+    ['\u{1F468}', '\u{1F469}', '\u{1F467}', '\u{1F467}'], ['\u{1F468}', '\u{1F4BB}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F4BC}', '\0', '\0'], ['\u{1F468}', '\u{1F527}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F52C}', '\0', '\0'], ['\u{1F468}', '\u{1F680}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F692}', '\0', '\0'], ['\u{1F468}', '\u{1F91D}', '\u{1F468}', '\0'],
+    ['\u{1F468}', '\u{1F9AF}', '\0', '\0'], ['\u{1F468}', '\u{1F9AF}', '\u{27A1}', '\0'],
+    ['\u{1F468}', '\u{1F9B0}', '\0', '\0'], ['\u{1F468}', '\u{1F9B1}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F9B2}', '\0', '\0'], ['\u{1F468}', '\u{1F9B3}', '\0', '\0'],
+    ['\u{1F468}', '\u{1F9BC}', '\0', '\0'], ['\u{1F468}', '\u{1F9BC}', '\u{27A1}', '\0'],
+    ['\u{1F468}', '\u{1F9BD}', '\0', '\0'], ['\u{1F468}', '\u{1F9BD}', '\u{27A1}', '\0'],
+    ['\u{1F468}', '\u{1FAEF}', '\u{1F468}', '\0'], ['\u{1F469}', '\u{2695}', '\0', '\0'],
+    ['\u{1F469}', '\u{2696}', '\0', '\0'], ['\u{1F469}', '\u{2708}', '\0', '\0'],
+    ['\u{1F469}', '\u{2764}', '\u{1F468}', '\0'], ['\u{1F469}', '\u{2764}', '\u{1F469}', '\0'],
+    ['\u{1F469}', '\u{2764}', '\u{1F48B}', '\u{1F468}'],
+    ['\u{1F469}', '\u{2764}', '\u{1F48B}', '\u{1F469}'], ['\u{1F469}', '\u{1F33E}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F373}', '\0', '\0'], ['\u{1F469}', '\u{1F37C}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F393}', '\0', '\0'], ['\u{1F469}', '\u{1F3A4}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F3A8}', '\0', '\0'], ['\u{1F469}', '\u{1F3EB}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F3ED}', '\0', '\0'], ['\u{1F469}', '\u{1F430}', '\u{1F469}', '\0'],
+    ['\u{1F469}', '\u{1F466}', '\0', '\0'], ['\u{1F469}', '\u{1F466}', '\u{1F466}', '\0'],
+    ['\u{1F469}', '\u{1F467}', '\0', '\0'], ['\u{1F469}', '\u{1F467}', '\u{1F466}', '\0'],
+    ['\u{1F469}', '\u{1F467}', '\u{1F467}', '\0'], ['\u{1F469}', '\u{1F469}', '\u{1F466}', '\0'],
+    ['\u{1F469}', '\u{1F469}', '\u{1F466}', '\u{1F466}'],
+    ['\u{1F469}', '\u{1F469}', '\u{1F467}', '\0'],
+    ['\u{1F469}', '\u{1F469}', '\u{1F467}', '\u{1F466}'],
+    ['\u{1F469}', '\u{1F469}', '\u{1F467}', '\u{1F467}'], ['\u{1F469}', '\u{1F4BB}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F4BC}', '\0', '\0'], ['\u{1F469}', '\u{1F527}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F52C}', '\0', '\0'], ['\u{1F469}', '\u{1F680}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F692}', '\0', '\0'], ['\u{1F469}', '\u{1F91D}', '\u{1F468}', '\0'],
+    ['\u{1F469}', '\u{1F91D}', '\u{1F469}', '\0'], ['\u{1F469}', '\u{1F9AF}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F9AF}', '\u{27A1}', '\0'], ['\u{1F469}', '\u{1F9B0}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F9B1}', '\0', '\0'], ['\u{1F469}', '\u{1F9B2}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F9B3}', '\0', '\0'], ['\u{1F469}', '\u{1F9BC}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F9BC}', '\u{27A1}', '\0'], ['\u{1F469}', '\u{1F9BD}', '\0', '\0'],
+    ['\u{1F469}', '\u{1F9BD}', '\u{27A1}', '\0'], ['\u{1F469}', '\u{1FAEF}', '\u{1F469}', '\0'],
+    ['\u{1F46E}', '\u{2640}', '\0', '\0'], ['\u{1F46E}', '\u{2642}', '\0', '\0'],
+    ['\u{1F46F}', '\u{2640}', '\0', '\0'], ['\u{1F46F}', '\u{2642}', '\0', '\0'],
+    ['\u{1F470}', '\u{2640}', '\0', '\0'], ['\u{1F470}', '\u{2642}', '\0', '\0'],
+    ['\u{1F471}', '\u{2640}', '\0', '\0'], ['\u{1F471}', '\u{2642}', '\0', '\0'],
+    ['\u{1F473}', '\u{2640}', '\0', '\0'], ['\u{1F473}', '\u{2642}', '\0', '\0'],
+    ['\u{1F477}', '\u{2640}', '\0', '\0'], ['\u{1F477}', '\u{2642}', '\0', '\0'],
+    ['\u{1F481}', '\u{2640}', '\0', '\0'], ['\u{1F481}', '\u{2642}', '\0', '\0'],
+    ['\u{1F482}', '\u{2640}', '\0', '\0'], ['\u{1F482}', '\u{2642}', '\0', '\0'],
+    ['\u{1F486}', '\u{2640}', '\0', '\0'], ['\u{1F486}', '\u{2642}', '\0', '\0'],
+    ['\u{1F487}', '\u{2640}', '\0', '\0'], ['\u{1F487}', '\u{2642}', '\0', '\0'],
+    ['\u{1F575}', '\u{2640}', '\0', '\0'], ['\u{1F575}', '\u{2642}', '\0', '\0'],
+    ['\u{1F62E}', '\u{1F4A8}', '\0', '\0'], ['\u{1F635}', '\u{1F4AB}', '\0', '\0'],
+    ['\u{1F636}', '\u{1F32B}', '\0', '\0'], ['\u{1F642}', '\u{2194}', '\0', '\0'],
+    ['\u{1F642}', '\u{2195}', '\0', '\0'], ['\u{1F645}', '\u{2640}', '\0', '\0'],
+    ['\u{1F645}', '\u{2642}', '\0', '\0'], ['\u{1F646}', '\u{2640}', '\0', '\0'],
+    ['\u{1F646}', '\u{2642}', '\0', '\0'], ['\u{1F647}', '\u{2640}', '\0', '\0'],
+    ['\u{1F647}', '\u{2642}', '\0', '\0'], ['\u{1F64B}', '\u{2640}', '\0', '\0'],
+    ['\u{1F64B}', '\u{2642}', '\0', '\0'], ['\u{1F64D}', '\u{2640}', '\0', '\0'],
+    ['\u{1F64D}', '\u{2642}', '\0', '\0'], ['\u{1F64E}', '\u{2640}', '\0', '\0'],
+    ['\u{1F64E}', '\u{2642}', '\0', '\0'], ['\u{1F6A3}', '\u{2640}', '\0', '\0'],
+    ['\u{1F6A3}', '\u{2642}', '\0', '\0'], ['\u{1F6B4}', '\u{2640}', '\0', '\0'],
+    ['\u{1F6B4}', '\u{2642}', '\0', '\0'], ['\u{1F6B5}', '\u{2640}', '\0', '\0'],
+    ['\u{1F6B5}', '\u{2642}', '\0', '\0'], ['\u{1F6B6}', '\u{2640}', '\0', '\0'],
+    ['\u{1F6B6}', '\u{2640}', '\u{27A1}', '\0'], ['\u{1F6B6}', '\u{2642}', '\0', '\0'],
+    ['\u{1F6B6}', '\u{2642}', '\u{27A1}', '\0'], ['\u{1F6B6}', '\u{27A1}', '\0', '\0'],
+    ['\u{1F926}', '\u{2640}', '\0', '\0'], ['\u{1F926}', '\u{2642}', '\0', '\0'],
+    ['\u{1F935}', '\u{2640}', '\0', '\0'], ['\u{1F935}', '\u{2642}', '\0', '\0'],
+    ['\u{1F937}', '\u{2640}', '\0', '\0'], ['\u{1F937}', '\u{2642}', '\0', '\0'],
+    ['\u{1F938}', '\u{2640}', '\0', '\0'], ['\u{1F938}', '\u{2642}', '\0', '\0'],
+    ['\u{1F939}', '\u{2640}', '\0', '\0'], ['\u{1F939}', '\u{2642}', '\0', '\0'],
+    ['\u{1F93C}', '\u{2640}', '\0', '\0'], ['\u{1F93C}', '\u{2642}', '\0', '\0'],
+    ['\u{1F93D}', '\u{2640}', '\0', '\0'], ['\u{1F93D}', '\u{2642}', '\0', '\0'],
+    ['\u{1F93E}', '\u{2640}', '\0', '\0'], ['\u{1F93E}', '\u{2642}', '\0', '\0'],
+    ['\u{1F9B8}', '\u{2640}', '\0', '\0'], ['\u{1F9B8}', '\u{2642}', '\0', '\0'],
+    ['\u{1F9B9}', '\u{2640}', '\0', '\0'], ['\u{1F9B9}', '\u{2642}', '\0', '\0'],
+    ['\u{1F9CD}', '\u{2640}', '\0', '\0'], ['\u{1F9CD}', '\u{2642}', '\0', '\0'],
+    ['\u{1F9CE}', '\u{2640}', '\0', '\0'], ['\u{1F9CE}', '\u{2640}', '\u{27A1}', '\0'],
+    ['\u{1F9CE}', '\u{2642}', '\0', '\0'], ['\u{1F9CE}', '\u{2642}', '\u{27A1}', '\0'],
+    ['\u{1F9CE}', '\u{27A1}', '\0', '\0'], ['\u{1F9CF}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9CF}', '\u{2642}', '\0', '\0'], ['\u{1F9D1}', '\u{2695}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{2696}', '\0', '\0'], ['\u{1F9D1}', '\u{2708}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{2764}', '\u{1F48B}', '\u{1F9D1}'],
+    ['\u{1F9D1}', '\u{2764}', '\u{1F9D1}', '\0'], ['\u{1F9D1}', '\u{1F33E}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F373}', '\0', '\0'], ['\u{1F9D1}', '\u{1F37C}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F384}', '\0', '\0'], ['\u{1F9D1}', '\u{1F393}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F3A4}', '\0', '\0'], ['\u{1F9D1}', '\u{1F3A8}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F3EB}', '\0', '\0'], ['\u{1F9D1}', '\u{1F3ED}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F430}', '\u{1F9D1}', '\0'], ['\u{1F9D1}', '\u{1F4BB}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F4BC}', '\0', '\0'], ['\u{1F9D1}', '\u{1F527}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F52C}', '\0', '\0'], ['\u{1F9D1}', '\u{1F680}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F692}', '\0', '\0'], ['\u{1F9D1}', '\u{1F91D}', '\u{1F9D1}', '\0'],
+    ['\u{1F9D1}', '\u{1F9AF}', '\0', '\0'], ['\u{1F9D1}', '\u{1F9AF}', '\u{27A1}', '\0'],
+    ['\u{1F9D1}', '\u{1F9B0}', '\0', '\0'], ['\u{1F9D1}', '\u{1F9B1}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F9B2}', '\0', '\0'], ['\u{1F9D1}', '\u{1F9B3}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F9BC}', '\0', '\0'], ['\u{1F9D1}', '\u{1F9BC}', '\u{27A1}', '\0'],
+    ['\u{1F9D1}', '\u{1F9BD}', '\0', '\0'], ['\u{1F9D1}', '\u{1F9BD}', '\u{27A1}', '\0'],
+    ['\u{1F9D1}', '\u{1F9D1}', '\u{1F9D2}', '\0'],
+    ['\u{1F9D1}', '\u{1F9D1}', '\u{1F9D2}', '\u{1F9D2}'], ['\u{1F9D1}', '\u{1F9D2}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1F9D2}', '\u{1F9D2}', '\0'], ['\u{1F9D1}', '\u{1FA70}', '\0', '\0'],
+    ['\u{1F9D1}', '\u{1FAEF}', '\u{1F9D1}', '\0'], ['\u{1F9D4}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9D4}', '\u{2642}', '\0', '\0'], ['\u{1F9D6}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9D6}', '\u{2642}', '\0', '\0'], ['\u{1F9D7}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9D7}', '\u{2642}', '\0', '\0'], ['\u{1F9D8}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9D8}', '\u{2642}', '\0', '\0'], ['\u{1F9D9}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9D9}', '\u{2642}', '\0', '\0'], ['\u{1F9DA}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9DA}', '\u{2642}', '\0', '\0'], ['\u{1F9DB}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9DB}', '\u{2642}', '\0', '\0'], ['\u{1F9DC}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9DC}', '\u{2642}', '\0', '\0'], ['\u{1F9DD}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9DD}', '\u{2642}', '\0', '\0'], ['\u{1F9DE}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9DE}', '\u{2642}', '\0', '\0'], ['\u{1F9DF}', '\u{2640}', '\0', '\0'],
+    ['\u{1F9DF}', '\u{2642}', '\0', '\0'], ['\u{1FAF1}', '\u{1FAF2}', '\0', '\0'],
+];
+
+/// Every character that occurs in `RGI_EMOJI_ZWJ_SEQUENCES`. Sorted.
+#[rustfmt::skip]
+const RGI_EMOJI_ZWJ_COMPONENTS: &[char] = &[
+    '\u{2194}', '\u{2195}', '\u{2620}', '\u{2640}', '\u{2642}', '\u{2695}', '\u{2696}', '\u{26A7}',
+    '\u{26D3}', '\u{26F9}', '\u{2708}', '\u{2744}', '\u{2764}', '\u{27A1}', '\u{2B1B}',
+    '\u{1F308}', '\u{1F32B}', '\u{1F33E}', '\u{1F344}', '\u{1F34B}', '\u{1F373}', '\u{1F37C}',
+    '\u{1F384}', '\u{1F393}', '\u{1F3A4}', '\u{1F3A8}', '\u{1F3C3}', '\u{1F3C4}', '\u{1F3CA}',
+    '\u{1F3CB}', '\u{1F3CC}', '\u{1F3EB}', '\u{1F3ED}', '\u{1F3F3}', '\u{1F3F4}', '\u{1F408}',
+    '\u{1F415}', '\u{1F426}', '\u{1F430}', '\u{1F43B}', '\u{1F441}', '\u{1F466}', '\u{1F467}',
+    '\u{1F468}', '\u{1F469}', '\u{1F46E}', '\u{1F46F}', '\u{1F470}', '\u{1F471}', '\u{1F473}',
+    '\u{1F477}', '\u{1F481}', '\u{1F482}', '\u{1F486}', '\u{1F487}', '\u{1F48B}', '\u{1F4A5}',
+    '\u{1F4A8}', '\u{1F4AB}', '\u{1F4BB}', '\u{1F4BC}', '\u{1F525}', '\u{1F527}', '\u{1F52C}',
+    '\u{1F575}', '\u{1F5E8}', '\u{1F62E}', '\u{1F635}', '\u{1F636}', '\u{1F642}', '\u{1F645}',
+    '\u{1F646}', '\u{1F647}', '\u{1F64B}', '\u{1F64D}', '\u{1F64E}', '\u{1F680}', '\u{1F692}',
+    '\u{1F6A3}', '\u{1F6B4}', '\u{1F6B5}', '\u{1F6B6}', '\u{1F7E9}', '\u{1F7EB}', '\u{1F91D}',
+    '\u{1F926}', '\u{1F935}', '\u{1F937}', '\u{1F938}', '\u{1F939}', '\u{1F93C}', '\u{1F93D}',
+    '\u{1F93E}', '\u{1F9AF}', '\u{1F9B0}', '\u{1F9B1}', '\u{1F9B2}', '\u{1F9B3}', '\u{1F9B8}',
+    '\u{1F9B9}', '\u{1F9BA}', '\u{1F9BC}', '\u{1F9BD}', '\u{1F9CD}', '\u{1F9CE}', '\u{1F9CF}',
+    '\u{1F9D1}', '\u{1F9D2}', '\u{1F9D4}', '\u{1F9D6}', '\u{1F9D7}', '\u{1F9D8}', '\u{1F9D9}',
+    '\u{1F9DA}', '\u{1F9DB}', '\u{1F9DC}', '\u{1F9DD}', '\u{1F9DE}', '\u{1F9DF}', '\u{1FA70}',
+    '\u{1FA79}', '\u{1FAEF}', '\u{1FAF1}', '\u{1FAF2}',
+];
+
+/// The tag characters that follow `U+1F3F4` in the three RGI subdivision
+/// flags: England, Scotland and Wales.
+const SUBDIVISION_FLAG_TAGS: [&str; 3] = [
+    "\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    "\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+    "\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}",
+];
+
+/// Whether `ch` lies in one of the sorted, disjoint `ranges`.
+fn in_ranges(ch: char, ranges: &[(char, char)]) -> bool {
+    ranges
+        .binary_search_by(|&(low, high)| {
+            if high < ch {
+                Ordering::Less
+            } else if low > ch {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Returns `true` for a `Default_Ignorable_Code_Point` (Unicode 17.0.0).
+fn is_default_ignorable(ch: char) -> bool {
+    in_ranges(ch, DEFAULT_IGNORABLE)
+}
+
+/// Returns `true` for a base of an emoji or text presentation sequence.
+fn is_emoji_variation_base(ch: char) -> bool {
+    in_ranges(ch, EMOJI_VARIATION_BASES)
+}
+
+/// How the Arabic-script letter `ch` joins, or `None` for anything else.
+fn arabic_joining(ch: char) -> Option<Joining> {
+    let index = ARABIC_JOINING
+        .binary_search_by(|&(low, high, _)| {
+            if high < ch {
+                Ordering::Less
+            } else if low > ch {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .ok()?;
+    ARABIC_JOINING.get(index).map(|&(_, _, joining)| joining)
+}
+
+/// Returns `true` for a character that occurs in an RGI emoji ZWJ sequence.
+fn is_rgi_emoji_zwj_component(ch: char) -> bool {
+    RGI_EMOJI_ZWJ_COMPONENTS.binary_search(&ch).is_ok()
+}
+
+/// Returns `true` for the unassigned default-ignorable code points of the tag
+/// block (`U+E0080..=U+E00FF`, `U+E01F0..=U+E0FFF`), counted with the tags.
+const fn is_reserved_tag_block(ch: char) -> bool {
+    matches!(ch, '\u{E0080}'..='\u{E00FF}' | '\u{E01F0}'..='\u{E0FFF}')
+}
+
+/// Returns `true` for the direction marks `U+200E`, `U+200F` and `U+061C`.
+const fn is_direction_mark(ch: char) -> bool {
+    matches!(ch, '\u{061C}' | '\u{200E}' | '\u{200F}')
+}
+
+/// Returns `true` for paragraph separators (`Bidi_Class=B`), which end the
+/// search for the strong character beside a direction mark.
+const fn is_paragraph_separator(ch: char) -> bool {
     matches!(
         ch,
-        '\u{00A9}'
-            | '\u{00AE}'
-            | '\u{203C}'
-            | '\u{2049}'
-            | '\u{2122}'
-            | '\u{2139}'
-            | '\u{2194}'..='\u{2199}'
-            | '\u{21A9}'..='\u{21AA}'
-            | '\u{231A}'..='\u{231B}'
-            | '\u{2328}'
-            | '\u{23CF}'
-            | '\u{23E9}'..='\u{23F3}'
-            | '\u{23F8}'..='\u{23FA}'
-            | '\u{24C2}'
-            | '\u{25AA}'..='\u{25AB}'
-            | '\u{25B6}'
-            | '\u{25C0}'
-            | '\u{25FB}'..='\u{25FE}'
-            | '\u{2600}'..='\u{27BF}'
-            | '\u{2934}'..='\u{2935}'
-            | '\u{2B05}'..='\u{2B07}'
-            | '\u{2B1B}'..='\u{2B1C}'
-            | '\u{2B50}'
-            | '\u{2B55}'
-            | '\u{3030}'
-            | '\u{303D}'
-            | '\u{3297}'
-            | '\u{3299}'
-            | '\u{1F000}'..='\u{1FAFF}'
+        '\n' | '\r' | '\u{1C}'..='\u{1E}' | '\u{85}' | '\u{2029}'
     )
 }
 
-/// Returns `true` for letters and marks of scripts whose orthography uses the
-/// zero-width non-joiner and joiner: Arabic-script languages such as Persian
-/// and Urdu, and the Indic scripts.
-const fn uses_joiner_controls(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0620}'..='\u{06FF}'
-            | '\u{0750}'..='\u{077F}'
-            | '\u{08A0}'..='\u{08FF}'
-            | '\u{0900}'..='\u{0DFF}'
-            | '\u{1CD0}'..='\u{1CFF}'
-            | '\u{A8E0}'..='\u{A8FF}'
-            | '\u{FB50}'..='\u{FDFF}'
-            | '\u{FE70}'..='\u{FEFC}'
-    ) && !is_invisible_format(ch)
+/// Returns `true` for the bases of keycap emoji.
+const fn is_keycap_base(ch: char) -> bool {
+    matches!(ch, '0'..='9' | '#' | '*')
 }
 
-/// Returns `true` for letters of right-to-left scripts (Hebrew, Arabic, Syriac,
-/// Thaana, N'Ko, Adlam and the historic right-to-left blocks).
-fn is_rtl_letter(ch: char) -> bool {
+/// Returns `true` for the emoji skin-tone modifiers.
+const fn is_skin_tone_modifier(ch: char) -> bool {
+    matches!(ch, '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+/// Returns `true` for combining marks that render nothing on their own: the
+/// Khitan small script filler and the Duployan thick letter selector. The
+/// default-ignorable marks are counted before they reach the mark rules.
+const fn renders_nothing(ch: char) -> bool {
+    matches!(ch, '\u{16FE4}' | '\u{1BC9D}')
+}
+
+/// Returns `true` for a letter that is not a combining mark.
+fn is_letter(ch: char) -> bool {
+    ch.is_alphabetic() && !is_combining_mark(ch)
+}
+
+/// Returns `true` for a letter or digit that is not a combining mark.
+fn is_letter_or_digit(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_combining_mark(ch)
+}
+
+/// Returns `true` for the blocks of right-to-left scripts (Hebrew, Arabic,
+/// Syriac, Thaana, N'Ko, Adlam and the historic right-to-left blocks).
+const fn is_rtl_script(ch: char) -> bool {
     matches!(
         ch,
         '\u{0590}'..='\u{08FF}'
@@ -372,7 +791,20 @@ fn is_rtl_letter(ch: char) -> bool {
             | '\u{FE70}'..='\u{FEFC}'
             | '\u{10800}'..='\u{10FFF}'
             | '\u{1E800}'..='\u{1EFFF}'
-    ) && ch.is_alphabetic()
+    )
+}
+
+/// The direction of a strong character: any letter that is not a combining
+/// mark. Digits, punctuation, symbols, whitespace, marks and format
+/// characters have none, so the search for a strong character skips them.
+fn strong_direction(ch: char) -> Option<Direction> {
+    if !is_letter(ch) {
+        None
+    } else if is_rtl_script(ch) {
+        Some(Direction::RightToLeft)
+    } else {
+        Some(Direction::LeftToRight)
+    }
 }
 
 /// Returns `true` for Han ideographs, which take ideographic variation
@@ -384,53 +816,483 @@ const fn is_han_ideograph(ch: char) -> bool {
     )
 }
 
-/// Classifies a character that was kept in the view for the benefit of the
-/// format character that may follow it.
-fn classify_preceding(ch: char) -> Preceding {
-    if is_pictographic(ch) {
-        Preceding::Pictograph
-    } else if matches!(ch, '#' | '*' | '0'..='9') {
-        Preceding::KeycapBase
-    } else if uses_joiner_controls(ch) {
-        Preceding::JoinerScript
-    } else if is_han_ideograph(ch) {
-        Preceding::Ideograph
-    } else if ch.is_alphabetic() && !is_rtl_letter(ch) {
-        Preceding::LtrLetter
-    } else {
-        Preceding::Other
+/// The Indic script of `ch` among those whose zero-width joiner and
+/// non-joiner select a conjunct form after a virama: Devanagari, Bengali,
+/// Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam and Sinhala,
+/// numbered by block.
+const fn indic_script(ch: char) -> Option<u8> {
+    match ch {
+        '\u{0900}'..='\u{097F}' => Some(0),
+        '\u{0980}'..='\u{09FF}' => Some(1),
+        '\u{0A00}'..='\u{0A7F}' => Some(2),
+        '\u{0A80}'..='\u{0AFF}' => Some(3),
+        '\u{0B00}'..='\u{0B7F}' => Some(4),
+        '\u{0B80}'..='\u{0BFF}' => Some(5),
+        '\u{0C00}'..='\u{0C7F}' => Some(6),
+        '\u{0C80}'..='\u{0CFF}' => Some(7),
+        '\u{0D00}'..='\u{0D7F}' => Some(8),
+        '\u{0D80}'..='\u{0DFF}' => Some(9),
+        _ => None,
     }
 }
 
-/// Whether the invisible format character `ch` is ordinary orthography after
-/// `preceding` and before `next` (`EM-02a`). Returns what the character then
-/// counts as for the one after it, or `None` when it is a stealth character.
-fn ordinary_format_use(ch: char, preceding: Preceding, next: Option<char>) -> Option<Preceding> {
-    let after_pictograph = matches!(
-        preceding,
-        Preceding::Pictograph | Preceding::SelectedPictograph
-    );
-    match ch {
-        // Joiner: inside an emoji sequence, or in a script that spells with it.
-        '\u{200D}'
-            if preceding == Preceding::JoinerScript
-                || (after_pictograph && next.is_some_and(is_pictographic)) =>
+/// Most combining marks the orthography of `base`'s script stacks on one
+/// base character (`EM-02a`). Each further mark the input encodes on its own
+/// counts; marks a precomposed character decomposes into add to the height
+/// but never count themselves.
+const fn ordinary_mark_limit(base: char) -> usize {
+    match base {
+        // Polytonic Greek: breathing, accent and iota subscript (U+1FA7).
+        '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => 3,
+        // Biblical Hebrew: dagesh, shin or sin dot, vowel point, meteg and a
+        // cantillation mark.
+        '\u{0590}'..='\u{05FF}' | '\u{FB1D}'..='\u{FB4F}' => 5,
+        // Vocalised Syriac: a vowel, qushshaya or rukkakha, and seyame.
+        '\u{0700}'..='\u{074F}' | '\u{0860}'..='\u{086F}' => 3,
+        // Quranic Arabic: shadda, a vowel, maddah and a small annotation sign.
+        '\u{0600}'..='\u{06FF}'
+        | '\u{0750}'..='\u{077F}'
+        | '\u{0870}'..='\u{08FF}'
+        | '\u{FB50}'..='\u{FDFF}'
+        | '\u{FE70}'..='\u{FEFF}'
+        | '\u{10EC0}'..='\u{10EFF}' => 4,
+        // Indic and other Brahmic scripts: nukta, a two-part vowel sign (two
+        // marks once decomposed) and a nasal sign, or a vowel sign, a nasal
+        // sign and a Vedic accent.
+        '\u{0900}'..='\u{0DFF}'
+        | '\u{1A20}'..='\u{1AAF}'
+        | '\u{1B00}'..='\u{1C4F}'
+        | '\u{1CD0}'..='\u{1CFF}'
+        | '\u{A800}'..='\u{A8FF}'
+        | '\u{A980}'..='\u{A9DF}'
+        | '\u{AA00}'..='\u{AA5F}'
+        | '\u{AA80}'..='\u{AAFF}'
+        | '\u{ABC0}'..='\u{ABFF}'
+        | '\u{11000}'..='\u{11FFF}' => 4,
+        // Thai, Lao and Khmer: a vowel sign, a tone mark and one more sign
+        // (Thai thanthakhat, Lao cancellation mark, Khmer register shifter).
+        '\u{0E00}'..='\u{0EFF}' | '\u{1780}'..='\u{17FF}' | '\u{19E0}'..='\u{19FF}' => 3,
+        // Tibetan and Myanmar: subjoined consonants or three medials, a
+        // vowel sign and a nasal, tone or killer sign.
+        '\u{0F00}'..='\u{0FFF}'
+        | '\u{1000}'..='\u{109F}'
+        | '\u{A9E0}'..='\u{A9FF}'
+        | '\u{AA60}'..='\u{AA7F}' => 6,
+        // Latin (Vietnamese stacks a vowel-quality mark and a tone mark),
+        // Cyrillic and every other base.
+        _ => 2,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Characters read while looking ahead for a strong character on this
+    /// thread. Tests assert it grows linearly with the input (`EM-02a`).
+    static LOOKAHEAD_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Records one character read while looking ahead for a strong character.
+/// Compiles to nothing outside tests.
+#[inline]
+fn count_lookahead_step() {
+    #[cfg(test)]
+    LOOKAHEAD_STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
+}
+
+/// An emoji ZWJ sequence being read. Its joiners count when it ends, unless
+/// the whole sequence is RGI: a joiner between emoji that form no RGI
+/// sequence leaves them drawn apart, exactly as without it.
+#[derive(Debug, Default)]
+struct EmojiSequence {
+    /// Base characters so far, padded with `'\0'`.
+    bases: [char; 4],
+    /// Number of base characters in `bases`.
+    len: usize,
+    /// Whether more bases came than any RGI sequence has.
+    too_long: bool,
+    /// Joiners in the sequence so far.
+    joiners: usize,
+    /// Whether a joiner was the last character read.
+    expecting_base: bool,
+}
+
+impl EmojiSequence {
+    /// Appends the base character after a joiner.
+    fn push(&mut self, base: char) {
+        if let Some(slot) = self.bases.get_mut(self.len) {
+            *slot = base;
+            self.len = self.len.saturating_add(1);
+        } else {
+            self.too_long = true;
+        }
+        self.expecting_base = false;
+    }
+
+    /// Joiners that carry hidden bits: all of them, unless the sequence is
+    /// RGI.
+    fn hidden_joiners(&self) -> usize {
+        let rgi = !self.too_long
+            && !self.expecting_base
+            && RGI_EMOJI_ZWJ_SEQUENCES.binary_search(&self.bases).is_ok();
+        if rgi { 0 } else { self.joiners }
+    }
+}
+
+/// One stealth-accounting pass of [`detection_view`] over a message
+/// (`EM-02a`).
+///
+/// Every check looks at the current character and its direct neighbours,
+/// except the search for the strong character after a direction mark. That
+/// search is cached up to the character that ends it, so the characters it
+/// reads never overlap and the pass stays linear in the input.
+struct StealthAccounting<'a> {
+    /// The whole message, for the searches ahead.
+    input: &'a str,
+    /// The text directly before the current character.
+    preceding: Preceding,
+    /// The base character, after decomposition, that the current combining
+    /// marks sit on; `None` before the first kept character.
+    mark_base: Option<char>,
+    /// Marks on `mark_base` so far, including those a precomposed character
+    /// decomposes into.
+    marks_on_base: usize,
+    /// Direction of the nearest strong character before the current one, in
+    /// its paragraph.
+    strong_before: Option<Direction>,
+    /// The latest search ahead for a strong character: the offset of the
+    /// character that ended it, and its result. Every search starting at or
+    /// before that offset has the same result.
+    strong_ahead: Option<(usize, Option<Direction>)>,
+    /// What remains of [`MAX_ORDINARY_IDEOGRAPHIC_SELECTORS`].
+    ideographic_selectors_left: usize,
+    /// What remains of [`MAX_ORDINARY_PRESENTATION_SELECTORS`].
+    presentation_selectors_left: usize,
+    /// Tag characters still due to the RGI subdivision flag just read.
+    flag_tags_left: usize,
+    /// The emoji ZWJ sequence being read.
+    emoji_sequence: EmojiSequence,
+}
+
+impl<'a> StealthAccounting<'a> {
+    /// Starts a pass over `input`.
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            preceding: Preceding::Nothing,
+            mark_base: None,
+            marks_on_base: 0,
+            strong_before: None,
+            strong_ahead: None,
+            ideographic_selectors_left: MAX_ORDINARY_IDEOGRAPHIC_SELECTORS,
+            presentation_selectors_left: MAX_ORDINARY_PRESENTATION_SELECTORS,
+            flag_tags_left: 0,
+            emoji_sequence: EmojiSequence::default(),
+        }
+    }
+
+    /// Accounts for `ch`, at byte offset `at`, if the view strips it: a tag,
+    /// bidi control, format, default-ignorable or control character. Returns
+    /// whether it was one.
+    fn strip(
+        &mut self,
+        at: usize,
+        ch: char,
+        next: Option<char>,
+        signals: &mut NormalizationSignals,
+    ) -> bool {
+        if is_paragraph_separator(ch) {
+            self.strong_before = None;
+        }
+        if is_unicode_tag(ch) || is_reserved_tag_block(ch) {
+            if self.flag_tags_left > 0 {
+                self.flag_tags_left = self.flag_tags_left.saturating_sub(1);
+            } else {
+                signals.tag_chars_stripped = signals.tag_chars_stripped.saturating_add(1);
+            }
+            self.end_emoji_sequence(signals);
+            self.preceding = Preceding::Nothing;
+            return true;
+        }
+        self.flag_tags_left = 0;
+        if is_bidi_control(ch) {
+            // Overrides and isolates always count.
+            let mark = is_direction_mark(ch);
+            if !(mark && self.direction_mark_is_ordinary(at.saturating_add(ch.len_utf8()), next)) {
+                signals.bidi_controls_stripped = signals.bidi_controls_stripped.saturating_add(1);
+            }
+            self.end_emoji_sequence(signals);
+            self.preceding = if mark {
+                Preceding::DirectionMark
+            } else {
+                Preceding::Nothing
+            };
+            return true;
+        }
+        if !(is_invisible_format(ch)
+            || is_default_ignorable(ch)
+            || ch.is_control() && !ch.is_ascii_whitespace())
         {
-            Some(Preceding::Other)
+            return false;
         }
-        // Non-joiner: only in a script that spells with it.
-        '\u{200C}' if preceding == Preceding::JoinerScript => Some(Preceding::Other),
-        // One presentation selector directly on a character that takes one.
-        '\u{FE0E}' | '\u{FE0F}' if preceding == Preceding::Pictograph => {
-            Some(Preceding::SelectedPictograph)
+        let format_use = self.format_use(at, ch, next);
+        match format_use {
+            FormatUse::Ordinary(then) => self.preceding = then,
+            FormatUse::EmojiJoiner => self.preceding = Preceding::Nothing,
+            FormatUse::Stealth(then) => {
+                signals.invisible_chars_stripped =
+                    signals.invisible_chars_stripped.saturating_add(1);
+                self.preceding = then;
+            }
         }
-        // Keycap sequence: base, emoji selector, combining enclosing keycap.
-        '\u{FE0F}' if preceding == Preceding::KeycapBase && next == Some('\u{20E3}') => {
-            Some(Preceding::Other)
+        // Presentation selectors belong to the emoji before them; any other
+        // stripped character but a joiner inside it ends an emoji sequence.
+        if format_use != FormatUse::EmojiJoiner && !matches!(ch, '\u{FE0E}' | '\u{FE0F}') {
+            self.end_emoji_sequence(signals);
         }
-        // One ideographic variation selector directly on a Han ideograph.
-        '\u{E0100}'..='\u{E01EF}' if preceding == Preceding::Ideograph => Some(Preceding::Other),
-        _ => None,
+        true
+    }
+
+    /// Judges the stripped format character `ch` at byte offset `at`.
+    fn format_use(&mut self, at: usize, ch: char, next: Option<char>) -> FormatUse {
+        match ch {
+            '\u{200C}' | '\u{200D}' => {
+                if self.indic_joiner(next) || self.arabic_joiner(ch, next) {
+                    FormatUse::Ordinary(Preceding::Nothing)
+                } else if ch == '\u{200D}' && self.emoji_joiner(next) {
+                    FormatUse::EmojiJoiner
+                } else {
+                    FormatUse::Stealth(Preceding::Nothing)
+                }
+            }
+            '\u{FE0E}' | '\u{FE0F}' => self.presentation_selector(ch, next),
+            // One registered-range ideographic selector on a Han ideograph,
+            // within the message's budget.
+            '\u{E0100}'..='\u{E010F}'
+                if self.ideographic_selectors_left > 0
+                    && matches!(self.preceding, Preceding::Base(base) if is_han_ideograph(base)) =>
+            {
+                self.ideographic_selectors_left = self.ideographic_selectors_left.saturating_sub(1);
+                FormatUse::Ordinary(Preceding::Nothing)
+            }
+            // A byte-order mark opening the text marks its encoding.
+            '\u{FEFF}' if at == 0 => FormatUse::Ordinary(Preceding::Nothing),
+            _ => FormatUse::Stealth(Preceding::Nothing),
+        }
+    }
+
+    /// Judges an emoji (`U+FE0F`) or text (`U+FE0E`) presentation selector.
+    fn presentation_selector(&mut self, selector: char, next: Option<char>) -> FormatUse {
+        match self.preceding {
+            // A keycap takes `U+FE0F` and then `U+20E3`, and nothing else.
+            Preceding::Base(base) if is_keycap_base(base) => {
+                if selector == '\u{FE0F}' && next == Some('\u{20E3}') {
+                    FormatUse::Ordinary(Preceding::KeycapSelector)
+                } else {
+                    FormatUse::Stealth(Preceding::Nothing)
+                }
+            }
+            Preceding::Base(base)
+                if self.presentation_selectors_left > 0 && is_emoji_variation_base(base) =>
+            {
+                self.presentation_selectors_left =
+                    self.presentation_selectors_left.saturating_sub(1);
+                FormatUse::Ordinary(Preceding::EmojiTail(base))
+            }
+            Preceding::Base(base) | Preceding::EmojiTail(base) => {
+                FormatUse::Stealth(Preceding::EmojiTail(base))
+            }
+            Preceding::Nothing
+            | Preceding::Marked { .. }
+            | Preceding::KeycapSelector
+            | Preceding::DirectionMark => FormatUse::Stealth(Preceding::Nothing),
+        }
+    }
+
+    /// A zero-width joiner or non-joiner directly after a virama on a letter,
+    /// and before a letter, all of one Indic script: it selects a half form,
+    /// a ligature or the explicit virama, which the reader sees.
+    fn indic_joiner(&self, next: Option<char>) -> bool {
+        let Preceding::Marked { base, last } = self.preceding else {
+            return false;
+        };
+        let Some(script) = indic_script(last) else {
+            return false;
+        };
+        canonical_combining_class(last) == 9
+            && is_letter(base)
+            && indic_script(base) == Some(script)
+            && next.is_some_and(|letter| is_letter(letter) && indic_script(letter) == Some(script))
+    }
+
+    /// A zero-width non-joiner between two Arabic letters that would
+    /// otherwise join, or a zero-width joiner between two that would not:
+    /// either changes a letter form the reader sees. Vowel points between
+    /// the first letter and the joiner are transparent to joining.
+    fn arabic_joiner(&self, joiner: char, next: Option<char>) -> bool {
+        let (Preceding::Base(before) | Preceding::Marked { base: before, .. }) = self.preceding
+        else {
+            return false;
+        };
+        let (Some(first), Some(second)) = (arabic_joining(before), next.and_then(arabic_joining))
+        else {
+            return false;
+        };
+        let joins_forward = matches!(first, Joining::Dual | Joining::Causing);
+        let joins_back = matches!(second, Joining::Dual | Joining::Right | Joining::Causing);
+        if joiner == '\u{200C}' {
+            joins_forward && joins_back
+        } else {
+            joins_forward != joins_back
+        }
+    }
+
+    /// A zero-width joiner between two characters of RGI emoji ZWJ sequences.
+    /// Starts or extends the emoji sequence; the joiner is judged when the
+    /// sequence ends.
+    fn emoji_joiner(&mut self, next: Option<char>) -> bool {
+        let (Preceding::Base(before) | Preceding::EmojiTail(before)) = self.preceding else {
+            return false;
+        };
+        if !is_rgi_emoji_zwj_component(before) || !next.is_some_and(is_rgi_emoji_zwj_component) {
+            return false;
+        }
+        let sequence = &mut self.emoji_sequence;
+        if sequence.len == 0 {
+            sequence.push(before);
+        }
+        sequence.joiners = sequence.joiners.saturating_add(1);
+        sequence.expecting_base = true;
+        true
+    }
+
+    /// A direction mark is ordinary when the nearest strong character on one
+    /// side or the other is a right-to-left letter, skipping whitespace,
+    /// punctuation, digits, marks and other format characters, and it neither
+    /// follows another direction mark nor sits between two letters or digits,
+    /// where it resolves no neutral character and so changes nothing a reader
+    /// sees. `after` is the byte offset just past the mark.
+    fn direction_mark_is_ordinary(&mut self, after: usize, next: Option<char>) -> bool {
+        if self.preceding == Preceding::DirectionMark {
+            return false;
+        }
+        let after_word = matches!(
+            self.preceding,
+            Preceding::Base(base) | Preceding::Marked { base, .. } if is_letter_or_digit(base)
+        );
+        if after_word && next.is_some_and(is_letter_or_digit) {
+            return false;
+        }
+        self.strong_before == Some(Direction::RightToLeft)
+            || self.strong_after(after) == Some(Direction::RightToLeft)
+    }
+
+    /// Direction of the nearest strong character at or after byte offset
+    /// `from` in its paragraph.
+    fn strong_after(&mut self, from: usize) -> Option<Direction> {
+        if let Some((end, direction)) = self.strong_ahead
+            && from <= end
+        {
+            return direction;
+        }
+        let mut found = (self.input.len(), None);
+        for (offset, ch) in self.input.get(from..).unwrap_or("").char_indices() {
+            count_lookahead_step();
+            if is_paragraph_separator(ch) {
+                found = (from.saturating_add(offset), None);
+                break;
+            }
+            if let Some(direction) = strong_direction(ch) {
+                found = (from.saturating_add(offset), Some(direction));
+                break;
+            }
+        }
+        self.strong_ahead = Some(found);
+        found.1
+    }
+
+    /// Accounts for the combining mark `ch` on the current base and returns
+    /// whether it counts. `separate` is whether the input encodes the mark on
+    /// its own rather than inside a precomposed character.
+    fn mark(&mut self, ch: char, separate: bool) -> bool {
+        self.marks_on_base = self.marks_on_base.saturating_add(1);
+        if !separate {
+            return false;
+        }
+        let Some(base) = self.mark_base else {
+            return true;
+        };
+        base.is_whitespace()
+            || renders_nothing(ch)
+            || ch == '\u{20E3}' && self.preceding != Preceding::KeycapSelector
+            || self.marks_on_base > ordinary_mark_limit(base)
+    }
+
+    /// Records a base character kept in the view after decomposition.
+    const fn base(&mut self, ch: char) {
+        self.mark_base = Some(ch);
+        self.marks_on_base = 0;
+    }
+
+    /// Updates the state after the character `original`, at byte offset
+    /// `at`, was kept in the view (or decomposed into it).
+    fn kept(&mut self, at: usize, original: char, signals: &mut NormalizationSignals) {
+        self.flag_tags_left = 0;
+        if is_combining_mark(original) {
+            self.end_emoji_sequence(signals);
+            self.preceding = match self.preceding {
+                Preceding::Base(base) | Preceding::Marked { base, .. } => Preceding::Marked {
+                    base,
+                    last: original,
+                },
+                Preceding::Nothing
+                | Preceding::EmojiTail(_)
+                | Preceding::KeycapSelector
+                | Preceding::DirectionMark => Preceding::Nothing,
+            };
+            return;
+        }
+        let skin_tone = is_skin_tone_modifier(original);
+        if self.emoji_sequence.expecting_base {
+            self.emoji_sequence.push(original);
+        } else if !(skin_tone && self.emoji_sequence.len > 0) {
+            self.end_emoji_sequence(signals);
+        }
+        self.preceding = if skin_tone
+            && let Preceding::Base(emoji) | Preceding::EmojiTail(emoji) = self.preceding
+        {
+            Preceding::EmojiTail(emoji)
+        } else {
+            Preceding::Base(original)
+        };
+        if is_paragraph_separator(original) {
+            self.strong_before = None;
+        } else if let Some(direction) = strong_direction(original) {
+            self.strong_before = Some(direction);
+        }
+        // The tags of an RGI subdivision flag are forced by the flag.
+        if original == '\u{1F3F4}' {
+            let rest = self
+                .input
+                .get(at.saturating_add(original.len_utf8())..)
+                .unwrap_or("");
+            if let Some(tags) = SUBDIVISION_FLAG_TAGS
+                .iter()
+                .find(|tags| rest.starts_with(**tags))
+            {
+                self.flag_tags_left = tags.chars().count();
+            }
+        }
+    }
+
+    /// Ends the emoji sequence being read, counting its joiners unless it is
+    /// RGI.
+    fn end_emoji_sequence(&mut self, signals: &mut NormalizationSignals) {
+        if self.emoji_sequence.joiners > 0 {
+            let sequence = std::mem::take(&mut self.emoji_sequence);
+            signals.invisible_chars_stripped = signals
+                .invisible_chars_stripped
+                .saturating_add(sequence.hidden_joiners());
+        }
     }
 }
 
@@ -438,15 +1300,15 @@ fn ordinary_format_use(ch: char, preceding: Preceding, next: Option<char>) -> Op
 /// Compatibility decomposition exposes letters and digits from styled alphabets.
 /// This view is never emitted to the caller.
 ///
-/// Every tag, bidi, invisible format and combining character is left out of the
-/// view, so detectors match the same text whatever the accounting below
-/// decides. `signals` counts only the characters that ordinary orthography does
-/// not account for (`EM-02a`); see [`NormalizationSignals`].
+/// Every tag, bidi, invisible format, default-ignorable and combining
+/// character is left out of the view, so detectors match the same text
+/// whatever the accounting decides. `signals` counts only the characters
+/// whose choice a reader cannot see (`EM-02a`); see [`NormalizationSignals`].
 pub(crate) fn detection_view<'a>(
     input: &'a str,
     signals: &mut NormalizationSignals,
 ) -> std::borrow::Cow<'a, str> {
-    use unicode_normalization::char::{decompose_compatible, is_combining_mark};
+    use unicode_normalization::char::decompose_compatible;
     if input.is_ascii()
         && !input
             .bytes()
@@ -455,65 +1317,25 @@ pub(crate) fn detection_view<'a>(
         return std::borrow::Cow::Borrowed(input);
     }
     let mut view = String::with_capacity(input.len());
-    let mut preceding = Preceding::Other;
-    // Combining marks seen since the last base character kept in the view.
-    // Stripped format characters between marks do not start a new stack.
-    let mut marks_on_base = 0usize;
-    // Whether the text holds right-to-left script; computed on first use.
-    let mut has_rtl: Option<bool> = None;
-    let mut chars = input.chars().peekable();
-    while let Some(original) = chars.next() {
-        let next = chars.peek().copied();
-        if is_unicode_tag(original) {
-            signals.tag_chars_stripped = signals.tag_chars_stripped.saturating_add(1);
-            preceding = Preceding::Other;
+    let mut accounting = StealthAccounting::new(input);
+    let mut chars = input.char_indices().peekable();
+    while let Some((at, original)) = chars.next() {
+        let next = chars.peek().map(|&(_, ch)| ch);
+        if accounting.strip(at, original, next, signals) {
             continue;
         }
-        if is_bidi_control(original) {
-            // A direction mark is ordinary in text with right-to-left script,
-            // unless it repeats or sits between two left-to-right letters, where
-            // it can only split a word. Overrides and isolates always count.
-            let is_direction_mark = matches!(original, '\u{061C}' | '\u{200E}' | '\u{200F}');
-            let ordinary = is_direction_mark
-                && preceding != Preceding::DirectionMark
-                && !(preceding == Preceding::LtrLetter
-                    && next.is_some_and(|n| n.is_alphabetic() && !is_rtl_letter(n)))
-                && *has_rtl.get_or_insert_with(|| input.chars().any(is_rtl_letter));
-            if !ordinary {
-                signals.bidi_controls_stripped = signals.bidi_controls_stripped.saturating_add(1);
-            }
-            preceding = if is_direction_mark {
-                Preceding::DirectionMark
-            } else {
-                Preceding::Other
-            };
-            continue;
-        }
-        if is_invisible_format(original) || original.is_control() && !original.is_ascii_whitespace()
-        {
-            if let Some(counts_as) = ordinary_format_use(original, preceding, next) {
-                preceding = counts_as;
-            } else {
-                signals.invisible_chars_stripped =
-                    signals.invisible_chars_stripped.saturating_add(1);
-                preceding = Preceding::Other;
-            }
-            continue;
-        }
+        let separate_mark = is_combining_mark(original);
         decompose_compatible(original, |ch| {
-            if is_invisible_format(ch) {
+            if is_invisible_format(ch) || is_default_ignorable(ch) {
                 signals.invisible_chars_stripped =
                     signals.invisible_chars_stripped.saturating_add(1);
             } else if is_combining_mark(ch) {
-                // Accents, vowel points and tone marks are orthography; only an
-                // abnormal stack on one base counts.
-                marks_on_base = marks_on_base.saturating_add(1);
-                if marks_on_base > MAX_ORDINARY_MARKS_PER_BASE {
+                if accounting.mark(ch, separate_mark) {
                     signals.invisible_chars_stripped =
                         signals.invisible_chars_stripped.saturating_add(1);
                 }
             } else {
-                marks_on_base = 0;
+                accounting.base(ch);
                 let mut mapped = fold_confusable(ch).unwrap_or(ch);
                 if original.is_uppercase() {
                     mapped = mapped.to_ascii_uppercase();
@@ -524,13 +1346,9 @@ pub(crate) fn detection_view<'a>(
                 view.push(mapped);
             }
         });
-        if !is_combining_mark(original) {
-            preceding = classify_preceding(original);
-        } else if uses_joiner_controls(original) {
-            // A virama or vowel sign before a joiner.
-            preceding = Preceding::JoinerScript;
-        }
+        accounting.kept(at, original, signals);
     }
+    accounting.end_emoji_sequence(signals);
     std::borrow::Cow::Owned(view)
 }
 
@@ -665,14 +1483,15 @@ pub fn sliding_windows<'a>(
 }
 
 /// Returns `true` when `input` contains any stealth character (Unicode tag
-/// `U+E0000..=U+E007F`, bidi control, invisible format/variation selector, or
-/// non-whitespace control character).
+/// `U+E0000..=U+E007F`, bidi control, invisible format/variation selector,
+/// other default-ignorable code point, or non-whitespace control character).
 #[must_use]
 pub fn has_stealth_chars(input: &str) -> bool {
     input.chars().any(|ch| {
         is_unicode_tag(ch)
             || is_bidi_control(ch)
             || is_invisible_format(ch)
+            || is_default_ignorable(ch)
             || (ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
     })
 }
@@ -1213,19 +2032,141 @@ mod tests {
         assert_eq!(count("a\u{FE0F}"), (1, 0, 0));
         assert_eq!(count("\u{2764}\u{FE0F}\u{FE0F}\u{FE0F}"), (2, 0, 0));
         assert_eq!(count("\u{1F600}\u{200D}\u{200D}\u{1F600}"), (2, 0, 0));
-        assert_eq!(count("\u{0645}\u{200C}\u{200C}\u{062E}"), (1, 0, 0));
+        // A non-joiner is ordinary only between two letters that would join.
+        assert_eq!(count("\u{0645}\u{200C}\u{200C}\u{062E}"), (2, 0, 0));
         assert_eq!(count("\u{845B}\u{E0100}\u{E0101}"), (1, 0, 0));
         assert_eq!(count("A\u{E0100}"), (1, 0, 0));
-        // Only the marks beyond the ordinary stack height count.
-        let stacked = format!("e{}", "\u{0301}".repeat(MAX_ORDINARY_MARKS_PER_BASE + 3));
+        // Only the marks beyond the script's stack height count.
+        let stacked = format!("e{}", "\u{0301}".repeat(ordinary_mark_limit('e') + 3));
         assert_eq!(count(&stacked), (3, 0, 0));
-        // Direction marks need right-to-left text, alone, not inside a Latin word.
+        // Direction marks need a right-to-left neighbour, alone, not between
+        // two letters or digits.
         assert_eq!(count("abc\u{200F} def"), (0, 1, 0));
         assert_eq!(count("\u{05E9}\u{200F}\u{200F}"), (0, 1, 0));
         assert_eq!(count("\u{05E9} ab\u{200E}cd"), (0, 1, 0));
+        assert_eq!(count("\u{05E9} 1\u{200F}2"), (0, 1, 0));
+        assert_eq!(count("\u{05E9}\u{200F}\u{05D1}"), (0, 1, 0));
         // Overrides, isolates and tags count whatever surrounds them.
         assert_eq!(count("\u{05E9}\u{202E}\u{2067}\u{2069}"), (0, 3, 0));
         assert_eq!(count("\u{1F3F4}\u{E0067}\u{E007F}"), (0, 0, 2));
+    }
+
+    /// Asserts `ranges` is sorted, disjoint and made of non-empty ranges.
+    fn assert_sorted_disjoint(ranges: &[(char, char)]) {
+        for (low, high) in ranges {
+            assert!(low <= high, "{low:?}..={high:?}");
+        }
+        for pair in ranges.windows(2) {
+            assert!(pair[0].1 < pair[1].0, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn default_ignorable_table_matches_unicode_17_em02a() {
+        assert_sorted_disjoint(DEFAULT_IGNORABLE);
+        let size: u32 = DEFAULT_IGNORABLE
+            .iter()
+            .map(|&(low, high)| u32::from(high) - u32::from(low) + 1)
+            .sum();
+        // 4,174 code points in Unicode 15.0.0 through 17.0.0.
+        assert_eq!(size, 4_174);
+        let members = "\u{00AD}\u{034F}\u{061C}\u{115F}\u{1160}\u{17B4}\u{17B5}\u{180B}\u{180E}\
+            \u{180F}\u{200B}\u{200F}\u{202A}\u{202E}\u{2060}\u{2065}\u{206F}\u{3164}\u{FE00}\
+            \u{FE0F}\u{FEFF}\u{FFA0}\u{FFF0}\u{FFF8}\u{1BCA0}\u{1BCA3}\u{1D173}\u{1D17A}\
+            \u{E0000}\u{E0080}\u{E0100}\u{E01EF}\u{E01F0}\u{E0FFF}";
+        assert_eq!(members.chars().count(), 34);
+        for ch in members.chars() {
+            assert!(is_default_ignorable(ch), "{ch:?}");
+            assert!(has_stealth_chars(&format!("a{ch}b")), "{ch:?}");
+        }
+        let non_members = "a \u{00AC}\u{00AE}\u{034E}\u{0350}\u{061B}\u{115E}\u{1161}\u{17B3}\
+            \u{17B6}\u{180A}\u{1810}\u{200A}\u{2010}\u{2029}\u{202F}\u{205F}\u{2070}\u{3163}\
+            \u{3165}\u{FDFF}\u{FE10}\u{FEFE}\u{FF00}\u{FF9F}\u{FFA1}\u{FFEF}\u{FFF9}\u{1BC9F}\
+            \u{1BCA4}\u{1D172}\u{1D17B}\u{DFFFF}\u{E1000}";
+        assert_eq!(non_members.chars().count(), 35);
+        for ch in non_members.chars() {
+            assert!(!is_default_ignorable(ch), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn emoji_variation_bases_match_unicode_18_em02a() {
+        assert_sorted_disjoint(EMOJI_VARIATION_BASES);
+        let size: u32 = EMOJI_VARIATION_BASES
+            .iter()
+            .map(|&(low, high)| u32::from(high) - u32::from(low) + 1)
+            .sum();
+        assert_eq!(size, 371);
+        let bases = "#*09\u{00A9}\u{00AE}\u{2600}\u{2764}\u{27BF}\u{3299}\u{1F004}\u{1F3F3}\
+            \u{1F610}\u{1F6F3}";
+        for ch in bases.chars() {
+            assert!(is_emoji_variation_base(ch), "{ch:?}");
+        }
+        for ch in "a\u{2605}\u{2700}\u{2768}\u{1F02B}\u{1F600}\u{1F9D1}\u{1FAFF}".chars() {
+            assert!(!is_emoji_variation_base(ch), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn arabic_joining_table_is_sorted_and_classifies_letters_em02a() {
+        for pair in ARABIC_JOINING.windows(2) {
+            assert!(pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0, "{pair:?}");
+        }
+        assert_eq!(arabic_joining('\u{0628}'), Some(Joining::Dual));
+        assert_eq!(arabic_joining('\u{0627}'), Some(Joining::Right));
+        assert_eq!(arabic_joining('\u{0621}'), Some(Joining::Neither));
+        assert_eq!(arabic_joining('\u{06CC}'), Some(Joining::Dual));
+        assert_eq!(arabic_joining('\u{0883}'), Some(Joining::Causing));
+        assert_eq!(arabic_joining('\u{064E}'), None);
+        assert_eq!(arabic_joining('\u{0640}'), None);
+        assert_eq!(arabic_joining('\u{FEFB}'), None);
+        assert_eq!(arabic_joining('b'), None);
+    }
+
+    #[test]
+    fn rgi_emoji_zwj_tables_are_sorted_and_consistent_em02a() {
+        assert_eq!(RGI_EMOJI_ZWJ_SEQUENCES.len(), 261);
+        for pair in RGI_EMOJI_ZWJ_SEQUENCES.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}");
+        }
+        let mut components: Vec<char> = RGI_EMOJI_ZWJ_SEQUENCES
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&ch| ch != '\0')
+            .collect();
+        components.sort_unstable();
+        components.dedup();
+        assert_eq!(components, RGI_EMOJI_ZWJ_COMPONENTS);
+        for sequence in RGI_EMOJI_ZWJ_SEQUENCES {
+            // Two to four bases, padded at the end only.
+            let len = sequence.iter().take_while(|&&ch| ch != '\0').count();
+            assert!((2..=4).contains(&len), "{sequence:?}");
+            assert!(sequence[len..].iter().all(|&ch| ch == '\0'), "{sequence:?}");
+        }
+    }
+
+    #[test]
+    fn direction_mark_lookahead_reads_each_character_at_most_once_em02a() {
+        // Every mark needs the strong character after it, which is far away
+        // behind digits and spaces; without the cache each mark would scan to
+        // the end.
+        let mut text = String::from("x");
+        for _ in 0..2_000 {
+            text.push_str(" \u{200F}");
+            text.push_str(&"1 ".repeat(20));
+        }
+        text.push('\u{05D0}');
+        LOOKAHEAD_STEPS.with(|steps| steps.set(0));
+        let signals = normalize_for_screening(&text).signals;
+        let steps = LOOKAHEAD_STEPS.with(std::cell::Cell::get);
+        let chars = u64::try_from(text.chars().count()).unwrap();
+        assert!(
+            steps <= chars,
+            "{steps} lookahead steps for {chars} characters"
+        );
+        // The right-to-left letter at the end makes every mark ordinary.
+        assert_eq!(signals.bidi_controls_stripped, 0);
     }
 
     #[test]
