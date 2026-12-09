@@ -596,4 +596,44 @@ mod tests {
         approved.raise_untrusted();
         assert_eq!(read.label, approved);
     }
+
+    #[test]
+    fn a_label_narrowed_before_the_read_reaches_the_obligation_and_nothing_lowers_it() {
+        use tatarus_core::provenance::{SinkClass, SinkPolicy, SinkSet};
+
+        // Untrusted content, a secret and a strict sink policy: everything a holder
+        // of the labelled value may do to the label before the read only narrows
+        // it, and the reader's obligation reports the narrowed label.
+        let mut labeled = Labeled::new(String::from("sk-live-0000"), tool_label());
+        labeled.mark_sensitive(SensitiveClass::Secret);
+        labeled.apply_sink_policy(&SinkPolicy::strict());
+        labeled.join_label(Provenance::trusted(Origin::PinnedSystem));
+        labeled.demote_to(DataZone::Zone1);
+        labeled.apply_sink_policy(&SinkPolicy::cedar_only());
+        labeled.restrict_sinks(&SinkSet::all());
+        let read = read_quarantined_text(labeled, None, Some(&clear_result()));
+        assert_eq!(read.obligation.label, read.label);
+        assert!(read.label.has_untrusted_content());
+        assert!(read.label.sensitive().contains(&SensitiveClass::Secret));
+        assert!(!read.label.is_trusted());
+        assert!(!read.label.allows_sink(SinkClass::ExternalSink));
+        assert!(!read.label.allowed_sinks().is_all());
+        assert_eq!(read.label.zone(), DataZone::Zone3);
+        assert!(read.label.declassifications().is_empty());
+
+        // A trusted label narrowed through the value is read as narrowed.
+        let mut approved = Labeled::new(
+            String::from("plain"),
+            Provenance::at_ingestion(
+                Origin::ToolResult {
+                    tool: ToolName::parse("crm_lookup").unwrap(),
+                    call: OperationId::parse("op-00000000-0000-4000-8000-000000000002").unwrap(),
+                },
+                DataZone::Zone2,
+            ),
+        );
+        approved.raise_untrusted();
+        let read = read_quarantined_text(approved, None, None);
+        assert!(read.obligation.label.has_untrusted_content());
+    }
 }

@@ -103,3 +103,18 @@ elicitation) keep the values MCP defines for them.
 The specification text still names −32080; open question C-3 and spec issue
 S4 remain open for the owner's choice of wording. Deviation D14 records the
 state as built: the specification's code is not emitted anywhere.
+
+Correction (review, 2026-12-09). Two constants with the same value were not
+one table. `tatarus_mcp::gateway_code` mapped every reason except the header
+mismatch to −31080, while `Reason::jsonrpc_code`, which Envoy uses, gives
+JSON-RPC 2.0's −32600 to a request that is not valid JSON-RPC and −32602 to
+invalid arguments. The same refusal therefore carried different codes through
+the two adapters, and the MCP adapter answered malformed JSON-RPC with −31080
+where it had answered −32600 before CR-25. `gateway_code` now returns
+`Reason::jsonrpc_code` unchanged: the core's function is the one table, and
+the MCP adapter adds only the pause signal −32042, which replaces a refusal
+toward a revision-2025-11-25 client that declared URL elicitation. A test in
+`tatarus-mcp` compares the code on the wire with the core's for every reason
+and checks that a code inside the reserved range is one a specification
+defines (−32600, −32602 or −32020); another sends malformed JSON-RPC through
+the request classifier and expects −32600.

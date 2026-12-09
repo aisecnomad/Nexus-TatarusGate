@@ -26,15 +26,25 @@
 //!    sinks. Nothing in this module lowers a label except
 //!    [`Labeled::declassify`], and that writes a [`DeclassificationRecord`]
 //!    into the label it returns, so a declassified label can be recognised
-//!    forever after.
+//!    forever after. The label of a [`Labeled`] value can only be narrowed in
+//!    place ([`Labeled::join_label`], [`Labeled::mark_sensitive`],
+//!    [`Labeled::restrict_sinks`] and their kin); no `&mut Provenance` to it
+//!    is ever handed out, so it cannot be overwritten with a more trusted one.
+//!    A label is never more trusted than its origins allow
+//!    ([`Provenance::origin_ceiling`]): only pinned system content is Zone 1,
+//!    a label that names no origin is at best Zone 2, every constructor keeps
+//!    to that and deserialisation refuses a label that does not.
 //! 2. **No text from the value is in the label.** Origins name tools, call
 //!    identifiers and content digests; reasons are fixed strings chosen by
 //!    code. A label is safe to put on a receipt or a signing page.
 //! 3. **The value is behind the label.** A [`Labeled<T>`] gives up its value
 //!    only through [`Labeled::read_quarantined`], which returns a
-//!    [`ReadObligation`] along with it, or through [`Labeled::declassify`],
-//!    which records who released it and why. There is no silent accessor and
-//!    `Debug` prints the label alone.
+//!    [`ReadObligation`] along with it, through [`Labeled::map`] and
+//!    [`Labeled::join_with`], whose closures read the value and which return
+//!    the same obligation, or through [`Labeled::declassify`], which records
+//!    who released it and why. There is no silent accessor, no equality on a
+//!    labelled value (which would let a caller test a guess at the value
+//!    without reading it) and `Debug` prints the label alone.
 //!
 //! The zone is kept as a projection of the label on purpose: the Engine's
 //! committed `arg_zones` interface reads [`Provenance::zone`], so a label and
@@ -43,11 +53,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     ActionClass, DataZone, Namespace, OperationId, RuleId, Sha256Digest, Subject, ToolName,
 };
+
+/// The most trusted zone a label with no origin can hold. Zone 1 is the zone
+/// of pinned system content ([`Origin::ceiling_zone`]), and a label that names
+/// no origin cannot claim to be that content.
+const UNATTRIBUTED_CEILING: DataZone = DataZone::Zone2;
 
 /// Where a value came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -353,15 +368,54 @@ pub struct DeclassificationRecord {
 /// Build one with [`Provenance::trusted`], [`Provenance::at_ingestion`] or
 /// [`Provenance::from_zone`]; combine labels with [`Provenance::join`]; narrow
 /// one with [`Provenance::demote_to`], [`Provenance::raise_untrusted`],
-/// [`Provenance::mark_sensitive`] and [`Provenance::apply_sink_policy`]. No
-/// method makes a label more trusted.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// [`Provenance::mark_sensitive`], [`Provenance::apply_sink_policy`] and
+/// [`Provenance::restrict_sinks`]. No method makes a label more trusted, and
+/// no label is more trusted than its origins allow
+/// ([`Provenance::origin_ceiling`]).
+///
+/// A label deserialises only if it keeps that rule: a `ToolResult` label that
+/// says Zone 1, or a label with no origin that says Zone 1, is refused rather
+/// than read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Provenance {
     origins: BTreeSet<Origin>,
     zone: DataZone,
     sensitive: BTreeSet<SensitiveClass>,
     allowed_sinks: SinkSet,
     declassifications: BTreeSet<DeclassificationRecord>,
+}
+
+/// The serialised form of a [`Provenance`], read before the rule that a label
+/// is never above its origins' ceiling is checked.
+#[derive(Deserialize)]
+struct ProvenanceWire {
+    origins: BTreeSet<Origin>,
+    zone: DataZone,
+    sensitive: BTreeSet<SensitiveClass>,
+    allowed_sinks: SinkSet,
+    declassifications: BTreeSet<DeclassificationRecord>,
+}
+
+impl<'de> Deserialize<'de> for Provenance {
+    /// Reads a label and refuses it if its zone is more trusted than its
+    /// origins allow. The fields and their names are those `Serialize`
+    /// writes.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ProvenanceWire::deserialize(deserializer)?;
+        let label = Self {
+            origins: wire.origins,
+            zone: wire.zone,
+            sensitive: wire.sensitive,
+            allowed_sinks: wire.allowed_sinks,
+            declassifications: wire.declassifications,
+        };
+        if label.zone < label.origin_ceiling() {
+            return Err(serde::de::Error::custom(
+                "a provenance label is more trusted than its origins allow",
+            ));
+        }
+        Ok(label)
+    }
 }
 
 impl Provenance {
@@ -388,8 +442,26 @@ impl Provenance {
     /// A label that records a zone and no origin, for a sighting that came
     /// through the zone interface alone. A caller that knows the origin uses
     /// [`Provenance::at_ingestion`] instead.
+    ///
+    /// A label with no origin is at best Zone 2: only pinned system content
+    /// reaches Zone 1 ([`Origin::ceiling_zone`]), and a label that names no
+    /// origin cannot claim to be that content. `from_zone(DataZone::Zone1)`
+    /// therefore gives a Zone 2 label; a caller that holds Zone 1 content
+    /// labels it [`Provenance::trusted`]`(`[`Origin::PinnedSystem`]`)`.
     #[must_use]
     pub fn from_zone(zone: DataZone) -> Self {
+        Self::bare(zone.combine(UNATTRIBUTED_CEILING))
+    }
+
+    fn with_origin(origin: Origin, zone: DataZone) -> Self {
+        let mut label = Self::bare(origin.ceiling_zone().combine(zone));
+        label.origins.insert(origin);
+        label
+    }
+
+    /// A label at exactly `zone`, with no origin yet. Every public
+    /// constructor bounds `zone` by the ceiling of the origins it then adds.
+    fn bare(zone: DataZone) -> Self {
         Self {
             origins: BTreeSet::new(),
             zone,
@@ -399,16 +471,26 @@ impl Provenance {
         }
     }
 
-    fn with_origin(origin: Origin, zone: DataZone) -> Self {
-        let mut label = Self::from_zone(zone);
-        label.origins.insert(origin);
-        label
-    }
-
     /// The origins of the value.
     #[must_use]
     pub const fn origins(&self) -> &BTreeSet<Origin> {
         &self.origins
+    }
+
+    /// The most trusted zone the label's origins allow: Zone 1 only when the
+    /// label has origins and every one is pinned system content, Zone 2 for a
+    /// label with no origin, otherwise the least trusted ceiling among them.
+    /// The label's [`zone`](Self::zone) is never more trusted than this.
+    #[must_use]
+    pub fn origin_ceiling(&self) -> DataZone {
+        if self.origins.is_empty() {
+            return UNATTRIBUTED_CEILING;
+        }
+        self.origins
+            .iter()
+            .fold(DataZone::Zone1, |ceiling, origin| {
+                ceiling.combine(origin.ceiling_zone())
+            })
     }
 
     /// The zone in which the value may instruct an agent. Zone 3 is untrusted
@@ -482,12 +564,17 @@ impl Provenance {
     /// every declassification of either.
     #[must_use]
     pub fn join(mut self, other: Self) -> Self {
+        self.absorb(other);
+        self
+    }
+
+    /// [`Provenance::join`] in place.
+    fn absorb(&mut self, other: Self) {
         self.origins.extend(other.origins);
         self.zone = self.zone.combine(other.zone);
         self.sensitive.extend(other.sensitive);
         self.allowed_sinks = self.allowed_sinks.intersect(&other.allowed_sinks);
         self.declassifications.extend(other.declassifications);
-        self
     }
 
     /// Moves the value to `zone` if that is less trusted than its own zone.
@@ -512,6 +599,12 @@ impl Provenance {
     pub fn apply_sink_policy(&mut self, policy: &SinkPolicy) {
         let granted = policy.sinks_for(self);
         self.allowed_sinks = self.allowed_sinks.intersect(&granted);
+    }
+
+    /// Narrows the allowed sinks to those also in `sinks`. A sink the label
+    /// already refuses stays refused.
+    pub fn restrict_sinks(&mut self, sinks: &SinkSet) {
+        self.allowed_sinks = self.allowed_sinks.intersect(sinks);
     }
 
     /// Whether `self` is at most as restrictive as `upper` in every
@@ -615,9 +708,51 @@ pub struct Declassified<T> {
     pub record: DeclassificationRecord,
 }
 
-/// A value with its provenance label. The value is reachable only through
-/// [`Labeled::read_quarantined`] and [`Labeled::declassify`].
-#[derive(Clone, PartialEq, Eq)]
+/// A value with its provenance label.
+///
+/// The value is reachable only through [`Labeled::read_quarantined`],
+/// [`Labeled::map`] and [`Labeled::join_with`], each of which returns a
+/// [`ReadObligation`], and [`Labeled::declassify`], which records the release.
+///
+/// The label can be read and narrowed, never replaced: the narrowing methods
+/// ([`Labeled::join_label`], [`Labeled::demote_to`],
+/// [`Labeled::raise_untrusted`], [`Labeled::mark_sensitive`],
+/// [`Labeled::apply_sink_policy`], [`Labeled::restrict_sinks`]) can only make
+/// it less trusted, and there is no `&mut Provenance` to overwrite.
+///
+/// ```
+/// use tatarus_core::DataZone;
+/// use tatarus_core::provenance::{Labeled, Origin, Provenance};
+///
+/// let mut labeled = Labeled::new(7_u8, Provenance::at_ingestion(Origin::ModelOutput, DataZone::Zone3));
+/// // A trusted label joined in gives nothing back: the join is the less trusted.
+/// labeled.join_label(Provenance::trusted(Origin::PinnedSystem));
+/// labeled.demote_to(DataZone::Zone1);
+/// assert!(labeled.label().has_untrusted_content());
+/// ```
+///
+/// The label cannot be overwritten through a mutable reference:
+///
+/// ```compile_fail,E0599
+/// use tatarus_core::DataZone;
+/// use tatarus_core::provenance::{Labeled, Origin, Provenance};
+///
+/// let mut labeled = Labeled::new(7_u8, Provenance::at_ingestion(Origin::ModelOutput, DataZone::Zone3));
+/// *labeled.label_mut() = Provenance::trusted(Origin::PinnedSystem);
+/// ```
+///
+/// Nor can a guess at the value be tested without reading it, because a
+/// labelled value has no equality:
+///
+/// ```compile_fail,E0369
+/// use tatarus_core::DataZone;
+/// use tatarus_core::provenance::{Labeled, Origin, Provenance};
+///
+/// let label = Provenance::at_ingestion(Origin::ModelOutput, DataZone::Zone3);
+/// let labeled = Labeled::new(7_u8, label.clone());
+/// let guessed = labeled == Labeled::new(7_u8, label);
+/// ```
+#[derive(Clone)]
 pub struct Labeled<T> {
     value: T,
     label: Provenance,
@@ -645,10 +780,39 @@ impl<T> Labeled<T> {
         &self.label
     }
 
-    /// The label, for narrowing. [`Provenance`] has no method that makes a
-    /// label more trusted, so this cannot release the value.
-    pub const fn label_mut(&mut self) -> &mut Provenance {
-        &mut self.label
+    /// Joins `other` into the label ([`Provenance::join`]): the value is now
+    /// also taken to carry what `other` describes. The join is the less
+    /// trusted of the two, so a trusted `other` gives nothing back.
+    pub fn join_label(&mut self, other: Provenance) {
+        self.label.absorb(other);
+    }
+
+    /// Moves the label to `zone` if that is less trusted
+    /// ([`Provenance::demote_to`]).
+    pub fn demote_to(&mut self, zone: DataZone) {
+        self.label.demote_to(zone);
+    }
+
+    /// Marks the value as untrusted content ([`Provenance::raise_untrusted`]).
+    pub fn raise_untrusted(&mut self) {
+        self.label.raise_untrusted();
+    }
+
+    /// Adds a sensitive class to the label ([`Provenance::mark_sensitive`]).
+    pub fn mark_sensitive(&mut self, class: SensitiveClass) {
+        self.label.mark_sensitive(class);
+    }
+
+    /// Narrows the allowed sinks by `policy`
+    /// ([`Provenance::apply_sink_policy`]).
+    pub fn apply_sink_policy(&mut self, policy: &SinkPolicy) {
+        self.label.apply_sink_policy(policy);
+    }
+
+    /// Narrows the allowed sinks to those also in `sinks`
+    /// ([`Provenance::restrict_sinks`]).
+    pub fn restrict_sinks(&mut self, sinks: &SinkSet) {
+        self.label.restrict_sinks(sinks);
     }
 
     /// Reads the value as data. The obligation carries the label and says
@@ -657,11 +821,7 @@ impl<T> Labeled<T> {
     pub fn read_quarantined(self) -> QuarantinedRead<T> {
         QuarantinedRead {
             value: self.value,
-            obligation: ReadObligation {
-                label: self.label,
-                advisory: AdvisoryVerdict::NotConsulted,
-                markers: MarkerVerification::NotExpected,
-            },
+            obligation: ReadObligation::unconsulted(self.label),
         }
     }
 
@@ -685,23 +845,53 @@ impl<T> Labeled<T> {
         }
     }
 
-    /// Derives a value under the same label. The closure sees the value but
-    /// the result stays labelled, so this is not a read.
-    #[must_use]
-    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Labeled<U> {
-        Labeled {
-            value: f(self.value),
-            label: self.label,
+    /// Derives a value under the same label.
+    ///
+    /// The closure sees the value, and nothing stops it copying the value out,
+    /// so this is a read: it returns the obligation
+    /// [`Labeled::read_quarantined`] would, carrying the label, together with
+    /// the derived value, which stays under that same label. What a closure
+    /// takes out is covered by that obligation and by nothing else.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> QuarantinedRead<Labeled<U>> {
+        let obligation = ReadObligation::unconsulted(self.label.clone());
+        QuarantinedRead {
+            value: Labeled {
+                value: f(self.value),
+                label: self.label,
+            },
+            obligation,
         }
     }
 
     /// Derives a value from two labelled values under the join of their
-    /// labels.
-    #[must_use]
-    pub fn join_with<U, V>(self, other: Labeled<U>, f: impl FnOnce(T, U) -> V) -> Labeled<V> {
-        Labeled {
-            value: f(self.value, other.value),
-            label: self.label.join(other.label),
+    /// labels. Like [`Labeled::map`] this is a read of both values: the
+    /// obligation carries the joined label, which is at least as restrictive
+    /// as either.
+    pub fn join_with<U, V>(
+        self,
+        other: Labeled<U>,
+        f: impl FnOnce(T, U) -> V,
+    ) -> QuarantinedRead<Labeled<V>> {
+        let label = self.label.join(other.label);
+        let obligation = ReadObligation::unconsulted(label.clone());
+        QuarantinedRead {
+            value: Labeled {
+                value: f(self.value, other.value),
+                label,
+            },
+            obligation,
+        }
+    }
+}
+
+impl ReadObligation {
+    /// The obligation of a read that consulted no classifier and expected no
+    /// markers.
+    const fn unconsulted(label: Provenance) -> Self {
+        Self {
+            label,
+            advisory: AdvisoryVerdict::NotConsulted,
+            markers: MarkerVerification::NotExpected,
         }
     }
 }
@@ -906,11 +1096,223 @@ mod tests {
         let a = Labeled::new(1_u32, Provenance::trusted(Origin::User));
         let b = Labeled::new(2_u32, Provenance::from_zone(DataZone::Zone3));
         let sum = a.join_with(b, |x, y| x.saturating_add(y));
+        // The closure read both values: the obligation carries the joined label.
+        assert!(sum.obligation.label.has_untrusted_content());
+        assert!(sum.obligation.label.origins().contains(&Origin::User));
+        assert_eq!(sum.obligation.advisory, AdvisoryVerdict::NotConsulted);
+        let sum = sum.value;
         assert!(sum.label().has_untrusted_content());
         assert!(sum.label().origins().contains(&Origin::User));
         let shown = sum.map(|n| n.to_string());
-        assert!(shown.label().has_untrusted_content());
-        assert_eq!(shown.read_quarantined().value, "3");
+        assert_eq!(shown.obligation.label, *shown.value.label());
+        assert!(shown.value.label().has_untrusted_content());
+        assert_eq!(shown.value.read_quarantined().value, "3");
+    }
+
+    #[test]
+    fn a_closure_that_copies_the_value_out_of_map_leaves_an_obligation() {
+        let mut secret = Provenance::at_ingestion(tool_origin(), DataZone::Zone3);
+        secret.mark_sensitive(SensitiveClass::Secret);
+        secret.apply_sink_policy(&SinkPolicy::strict());
+        let labelled = Labeled::new(String::from("sk-live-0000"), secret.clone());
+        let mut copied = String::new();
+        let derived = labelled.map(|value| {
+            copied.clone_from(&value);
+            value.len()
+        });
+        assert_eq!(copied, "sk-live-0000");
+        // The copy is covered by the obligation, which carries the label as it
+        // was, and the derived value is still under that label.
+        assert_eq!(derived.obligation.label, secret);
+        assert_eq!(*derived.value.label(), secret);
+        assert!(!derived.obligation.label.is_trusted());
+    }
+
+    /// One operation on the label of a [`Labeled`] value, by name.
+    type Narrowing = (&'static str, fn(&mut Labeled<u8>));
+
+    /// Every operation a holder of a [`Labeled`] value can apply to its label.
+    fn narrowings() -> Vec<Narrowing> {
+        vec![
+            ("join trusted pinned", |l| {
+                l.join_label(Provenance::trusted(Origin::PinnedSystem));
+            }),
+            ("join trusted user", |l| {
+                l.join_label(Provenance::trusted(Origin::User));
+            }),
+            ("join a declassified label", |l| {
+                let released = Labeled::new(0_u8, Provenance::from_zone(DataZone::Zone3))
+                    .declassify(
+                        "test",
+                        Approver::Bundle {
+                            namespace: Namespace::parse("finance").unwrap(),
+                        },
+                    );
+                l.join_label(released.label);
+            }),
+            ("join from_zone(1)", |l| {
+                l.join_label(Provenance::from_zone(DataZone::Zone1));
+            }),
+            ("demote to zone 1", |l| l.demote_to(DataZone::Zone1)),
+            ("demote to zone 2", |l| l.demote_to(DataZone::Zone2)),
+            ("raise untrusted", Labeled::raise_untrusted),
+            ("mark secret", |l| l.mark_sensitive(SensitiveClass::Secret)),
+            ("cedar-only policy", |l| {
+                l.apply_sink_policy(&SinkPolicy::cedar_only());
+            }),
+            ("strict policy", |l| {
+                l.apply_sink_policy(&SinkPolicy::strict());
+            }),
+            ("restrict to every sink", |l| {
+                l.restrict_sinks(&SinkSet::all())
+            }),
+            ("restrict to model", |l| {
+                l.restrict_sinks(&[SinkClass::Model].into_iter().collect());
+            }),
+        ]
+    }
+
+    #[test]
+    fn a_labelled_values_label_can_only_be_narrowed_in_place() {
+        for before in labels() {
+            for (name, narrow) in narrowings() {
+                let mut labelled = Labeled::new(0_u8, before.clone());
+                narrow(&mut labelled);
+                let after = labelled.read_quarantined().obligation.label;
+                assert!(
+                    before.is_bounded_by(&after),
+                    "{name}: {before:?} -> {after:?}"
+                );
+                assert!(after.zone() >= before.zone(), "{name}");
+                assert!(after.allowed_sinks().is_subset_of(before.allowed_sinks()));
+                assert!(before.sensitive().is_subset(after.sensitive()), "{name}");
+                assert!(
+                    before
+                        .declassifications()
+                        .is_subset(after.declassifications()),
+                    "{name}"
+                );
+            }
+        }
+        // The three labels of the finding stay as they were, whatever is tried.
+        let mut secret = Provenance::trusted(Origin::User);
+        secret.mark_sensitive(SensitiveClass::Secret);
+        let mut narrowed = Provenance::trusted(Origin::ModelOutput);
+        narrowed.apply_sink_policy(&SinkPolicy::strict());
+        for label in [
+            Provenance::at_ingestion(tool_origin(), DataZone::Zone3),
+            secret,
+            narrowed,
+        ] {
+            let mut labelled = Labeled::new(0_u8, label.clone());
+            for (_, narrow) in narrowings() {
+                narrow(&mut labelled);
+            }
+            let read = labelled.read_quarantined();
+            assert!(!read.obligation.label.is_trusted(), "{label:?}");
+            assert!(!read.obligation.label.allowed_sinks().is_all(), "{label:?}");
+            assert_ne!(read.obligation.label.zone(), DataZone::Zone1);
+        }
+    }
+
+    #[test]
+    fn a_label_without_a_pinned_origin_is_never_zone_1() {
+        let unattributed = Provenance::from_zone(DataZone::Zone1);
+        assert_eq!(unattributed.zone(), DataZone::Zone2);
+        assert!(unattributed.origins().is_empty());
+        assert_eq!(unattributed.origin_ceiling(), DataZone::Zone2);
+        assert_eq!(
+            Provenance::from_zone(DataZone::Zone2).zone(),
+            DataZone::Zone2
+        );
+        assert_eq!(
+            Provenance::from_zone(DataZone::Zone3).zone(),
+            DataZone::Zone3
+        );
+        // Pinned system content is the one origin with a Zone 1 ceiling.
+        let pinned = Provenance::trusted(Origin::PinnedSystem);
+        assert_eq!(pinned.zone(), DataZone::Zone1);
+        assert_eq!(pinned.origin_ceiling(), DataZone::Zone1);
+        assert_eq!(
+            pinned
+                .clone()
+                .join(Provenance::trusted(Origin::User))
+                .zone(),
+            DataZone::Zone2
+        );
+        // Every label the module builds, joins or declassifies is within its
+        // origins' ceiling.
+        let mut built = labels();
+        for a in labels() {
+            for b in labels() {
+                built.push(a.clone().join(b));
+            }
+            built.push(
+                Labeled::new((), a)
+                    .declassify(
+                        "test",
+                        Approver::Bundle {
+                            namespace: Namespace::parse("finance").unwrap(),
+                        },
+                    )
+                    .label,
+            );
+        }
+        built.push(pinned);
+        for label in built {
+            assert!(label.zone() >= label.origin_ceiling(), "{label:?}");
+        }
+    }
+
+    #[test]
+    fn deserialising_refuses_a_label_above_its_origins_ceiling() {
+        // A tool result's ceiling is Zone 2: the same label rewritten to Zone 1
+        // is refused, not read.
+        let tool = Provenance::at_ingestion(tool_origin(), DataZone::Zone2);
+        let json = serde_json::to_string(&tool).unwrap();
+        assert!(json.contains("\"zone\":2"), "{json}");
+        let back: Provenance = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, tool);
+        let raised = json.replace("\"zone\":2", "\"zone\":1");
+        assert!(serde_json::from_str::<Provenance>(&raised).is_err());
+
+        // No origin at Zone 1; a user at Zone 1; a pinned origin joined with a
+        // user at Zone 1.
+        let mut user_and_pinned =
+            Provenance::trusted(Origin::PinnedSystem).join(Provenance::trusted(Origin::User));
+        for label in [
+            Provenance::from_zone(DataZone::Zone2),
+            Provenance::trusted(Origin::User),
+            user_and_pinned.clone(),
+        ] {
+            let json = serde_json::to_string(&label).unwrap();
+            let raised = json.replace("\"zone\":2", "\"zone\":1");
+            assert_ne!(json, raised);
+            assert!(
+                serde_json::from_str::<Provenance>(&raised).is_err(),
+                "{raised}"
+            );
+        }
+
+        // A refused label inside a record refuses the record.
+        user_and_pinned.raise_untrusted();
+        let obligation = ReadObligation::unconsulted(user_and_pinned);
+        let json = serde_json::to_string(&obligation)
+            .unwrap()
+            .replace("\"zone\":3", "\"zone\":1");
+        assert!(serde_json::from_str::<ReadObligation>(&json).is_err());
+
+        // Every label the module builds round-trips, Zone 1 pinned included.
+        let mut built = labels();
+        built.push(Provenance::at_ingestion(
+            Origin::PinnedSystem,
+            DataZone::Zone1,
+        ));
+        for label in built {
+            let json = serde_json::to_string(&label).unwrap();
+            let back: Provenance = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, label);
+        }
     }
 
     #[test]

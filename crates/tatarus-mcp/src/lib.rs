@@ -61,9 +61,13 @@
 //!
 //! # The refusal code and the reserved range
 //!
-//! The gateway's JSON-RPC code for a refusal, a pending group approval and an
-//! unknown outcome is [`GATEWAY_REFUSAL_CODE`], `-31080`, chosen by
-//! [`gateway_code`] from one table in [`reply`]. MCP revision 2026-07-28
+//! The JSON-RPC code of every refusal is [`gateway_code`], which is
+//! `tatarus_core::Reason::jsonrpc_code`: one table, shared with the Envoy
+//! immediate response, so the same refusal carries the same code on both
+//! paths. A request that is not valid JSON-RPC is JSON-RPC 2.0's `-32600`,
+//! an argument the tool does not accept is `-32602`, and a policy or
+//! inspection refusal, a pending group approval and an unknown outcome are
+//! [`GATEWAY_REFUSAL_CODE`], `-31080`. MCP revision 2026-07-28
 //! reserves `-32020..=-32099` for the specification and says implementations
 //! must not use the range for their own errors; the specification text of
 //! this product names `-32080`, which is inside it (open question C-3). The

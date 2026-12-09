@@ -33,12 +33,14 @@ use serde::{Deserialize, Serialize};
 /// MCP servers use for session expiry, and of `-32042`, which MCP 2025-11-25
 /// uses for URL elicitation.
 ///
-/// Every path that answers inside JSON-RPC gives this value: the MCP
-/// adapter's own table (`tatarus_mcp::GATEWAY_REFUSAL_CODE`), and
-/// [`Reason::jsonrpc_code`], which the Envoy immediate response and the
-/// approval ticket's group-pending reply use. The specification's `-32080`
-/// is emitted by nothing. The move is recorded in the amendment to ADR 0013
-/// and in deviation D14. A client reads `error.data.reason`, not the code.
+/// Every path that answers inside JSON-RPC gives this value for a policy or
+/// inspection refusal, because every path reads one table,
+/// [`Reason::jsonrpc_code`]: the MCP adapter (`tatarus_mcp::gateway_code`
+/// returns it unchanged, and `tatarus_mcp::GATEWAY_REFUSAL_CODE` is this
+/// constant), the Envoy immediate response and the approval ticket's
+/// group-pending reply. The specification's `-32080` is emitted by nothing.
+/// The move is recorded in the amendment to ADR 0013 and in deviation D14.
+/// A client reads `error.data.reason`, not the code.
 pub const JSONRPC_REFUSAL: i32 = -31080;
 
 /// JSON-RPC error code for a request whose HTTP header disagrees with the body
@@ -430,12 +432,16 @@ impl Reason {
     /// The JSON-RPC error code that carries this reason inside a JSON-RPC
     /// response.
     ///
-    /// Malformed JSON and invalid arguments use the codes JSON-RPC 2.0 itself
-    /// defines, a header that disagrees with the body uses
-    /// [`JSONRPC_HEADER_BODY_MISMATCH`], and every other reason uses
-    /// [`JSONRPC_REFUSAL`]. A protocol adapter replaces the code for
-    /// [`Reason::ApprovalRequired`] with the protocol's own pause signal where
-    /// one exists.
+    /// This is the one table of JSON-RPC codes: the MCP adapter and the Envoy
+    /// immediate response both read it, so a refusal carries the same code
+    /// whichever path answers. A request that is not valid JSON-RPC is
+    /// `-32600` and invalid arguments are `-32602`, the codes JSON-RPC 2.0
+    /// itself defines; a header that disagrees with the body uses
+    /// [`JSONRPC_HEADER_BODY_MISMATCH`], the code MCP defines; and every other
+    /// reason uses [`JSONRPC_REFUSAL`]. No reason gets a code of the gateway's
+    /// own choosing inside the range JSON-RPC reserves. A protocol adapter
+    /// replaces the code for [`Reason::ApprovalRequired`] with the protocol's
+    /// own pause signal where one exists.
     #[must_use]
     pub const fn jsonrpc_code(self) -> i32 {
         match self {

@@ -991,6 +991,31 @@ fn an_id_survives_into_the_refusal_when_it_can_be_read() {
     assert_eq!(rejected.reply(None).body(), None);
 }
 
+/// A request that is not valid JSON-RPC is answered with JSON-RPC 2.0's own
+/// "Invalid Request" code, `-32600`, as the Envoy immediate response answers
+/// the same reason (`Reason::jsonrpc_code`), not with the gateway's refusal
+/// code. The id is read, so there is a JSON-RPC body to carry the code.
+#[test]
+fn malformed_json_rpc_is_answered_with_the_invalid_request_code() {
+    let list = modern_headers("tools/list", None);
+    for body in [
+        modern_with(r#"{"jsonrpc":"1.0","id":1,"method":"tools/list","params":{META}}"#),
+        modern_with(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","extra":1,"params":{META}}"#),
+        modern_with(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":[]}"#),
+        modern_with(r#"{"jsonrpc":"2.0","id":1,"method":7,"params":{META}}"#),
+    ] {
+        let rejected = classify(&list, body.as_bytes()).unwrap_err();
+        assert_eq!(rejected.reason(), Reason::MalformedRequest, "{body}");
+        assert_eq!(rejected.reason().jsonrpc_code(), -32600);
+        let reply = rejected.reply(None);
+        assert_eq!(reply.status(), 400, "{body}");
+        let text = String::from_utf8(reply.body().unwrap().to_vec()).unwrap();
+        assert!(text.contains(r#""code":-32600"#), "{body}: {text}");
+        assert!(text.contains(r#""reason":"malformed_request""#), "{text}");
+        assert!(!text.contains("-31080"), "{text}");
+    }
+}
+
 // ---- The method allowlist ----------------------------------------------------
 
 const FORBIDDEN: [&str; 24] = [

@@ -22,7 +22,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tatarus_core::provenance::Provenance;
+use tatarus_core::provenance::{Origin, Provenance};
 use tatarus_core::{DataZone, Sha256Digest, TaintFlags};
 use tatarus_crypto::{HmacKey, hmac_sha256_fields};
 
@@ -592,9 +592,13 @@ impl ArgZoneIndex {
     /// new value (which is dropped and will count as unmatched on resolution),
     /// or if `raw` fails strict canonicalisation for `Zone1`/`Zone2`.
     ///
-    /// The sighting is labelled by its zone alone, with no origin
-    /// ([`Provenance::from_zone`]). A caller that knows where the content came
-    /// from uses [`ArgZoneIndex::index_labeled`] so the origin is recorded.
+    /// A Zone 2 or Zone 3 sighting is labelled by its zone alone, with no
+    /// origin ([`Provenance::from_zone`]). A label with no origin is never
+    /// Zone 1, and Zone 1 is by definition the zone of pinned system content,
+    /// so a Zone 1 sighting is labelled as that content
+    /// ([`Provenance::trusted`]`(`[`Origin::PinnedSystem`]`)`) and keeps its
+    /// Zone 1 standing. A caller that knows where the content came from uses
+    /// [`ArgZoneIndex::index_labeled`] so the origin is recorded.
     pub fn index_value(
         &mut self,
         key: &HmacKey,
@@ -603,13 +607,11 @@ impl ArgZoneIndex {
         zone: DataZone,
         from_pasted_or_unattested: bool,
     ) -> bool {
-        self.index_labeled(
-            key,
-            raw,
-            kind,
-            &Provenance::from_zone(zone),
-            from_pasted_or_unattested,
-        )
+        let label = match zone {
+            DataZone::Zone1 => Provenance::trusted(Origin::PinnedSystem),
+            DataZone::Zone2 | DataZone::Zone3 => Provenance::from_zone(zone),
+        };
+        self.index_labeled(key, raw, kind, &label, from_pasted_or_unattested)
     }
 
     /// Indexes an identifier observed in content carrying `label` (`CR-20`).
@@ -1222,5 +1224,53 @@ mod tests {
         assert!(short.ineligible_for_trust_inheritance);
         assert_eq!(short.provenance.zone(), DataZone::Zone3);
         assert!(short.provenance.origins().is_empty());
+    }
+
+    #[test]
+    fn a_zone_1_sighting_by_zone_alone_is_pinned_system_content_and_stays_zone_1() {
+        use tatarus_core::provenance::Origin;
+
+        // A label with no origin is never Zone 1, so `index_value` names the one
+        // origin Zone 1 content has; the label and the zone still agree.
+        let key = test_key();
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+        assert!(idx.index_value(
+            &key,
+            "billing@acme.com",
+            ValueKind::Identifier,
+            DataZone::Zone1,
+            false
+        ));
+        let res = idx.resolve(&key, "billing@acme.com", ValueKind::Identifier);
+        assert_eq!(res.effective_zone, DataZone::Zone1);
+        assert_eq!(res.provenance.zone(), DataZone::Zone1);
+        assert_eq!(
+            res.provenance.origins().iter().collect::<Vec<_>>(),
+            [&Origin::PinnedSystem]
+        );
+
+        // Zone 2 and Zone 3 sightings by zone alone still name no origin.
+        for zone in [DataZone::Zone2, DataZone::Zone3] {
+            let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+            assert!(idx.index_value(&key, "billing@acme.com", ValueKind::Identifier, zone, false));
+            let res = idx.resolve(&key, "billing@acme.com", ValueKind::Identifier);
+            assert_eq!(res.effective_zone, zone);
+            assert_eq!(res.provenance.zone(), zone);
+            assert!(res.provenance.origins().is_empty());
+        }
+
+        // An origin-less Zone 1 label cannot be made to claim Zone 1 through
+        // `index_labeled` either: it arrives as Zone 2.
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+        assert!(idx.index_labeled(
+            &key,
+            "billing@acme.com",
+            ValueKind::Identifier,
+            &Provenance::from_zone(DataZone::Zone1),
+            false
+        ));
+        let res = idx.resolve(&key, "billing@acme.com", ValueKind::Identifier);
+        assert_eq!(res.effective_zone, DataZone::Zone2);
+        assert_eq!(res.provenance.zone(), DataZone::Zone2);
     }
 }

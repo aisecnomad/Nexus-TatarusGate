@@ -19,13 +19,25 @@
 //!
 //! # Codes
 //!
-//! Every JSON-RPC error code the gateway writes on its own behalf comes from
-//! one table in this module: [`GATEWAY_REFUSAL_CODE`] for a refusal, a
-//! pending group approval and an unknown outcome, chosen by
-//! [`gateway_code`] from the reason. The table is the whole list; a new
-//! code is added here or not at all.
+//! Every JSON-RPC error code a refusal carries comes from one table, and it
+//! is not in this crate: [`gateway_code`] is [`Reason::jsonrpc_code`], the
+//! same function the Envoy immediate response reads, so the same refusal
+//! carries the same code whichever adapter answers. That table gives:
 //!
-//! The gateway's codes live in the block `-31000..=-31099`. JSON-RPC 2.0
+//! - `-32600` (JSON-RPC "Invalid Request") for
+//!   [`Reason::MalformedRequest`], and `-32602` ("Invalid params") for
+//!   [`Reason::InvalidArguments`]: errors JSON-RPC 2.0 itself defines, which
+//!   a client library recognises without knowing this gateway;
+//! - `-32020` for [`Reason::HeaderBodyMismatch`], the code MCP defines;
+//! - [`GATEWAY_REFUSAL_CODE`], `-31080`, for every other reason: a policy or
+//!   inspection refusal, a pending group approval and an unknown outcome.
+//!
+//! The one code this crate adds is the pause signal: `-32042` toward a
+//! revision-2025-11-25 client that declared URL elicitation, which
+//! [`pause_reply`] sends instead of a refusal, as [`Reason::jsonrpc_code`]
+//! allows a protocol adapter to.
+//!
+//! The gateway's own code lives in the block `-31000..=-31099`. JSON-RPC 2.0
 //! reserves `-32768..=-32000` for its own errors, and MCP revision
 //! 2026-07-28 reserves `-32020..=-32099`, inside that block, for the
 //! specification and forbids implementations the range. The specification
@@ -41,20 +53,21 @@
 //! now holds the same value, and the specification's `-32080` is emitted
 //! for no reason.
 //!
-//! The two codes the specification defines keep their values: `-32020` for
-//! a header that disagrees with the body
-//! (`tatarus_core::JSONRPC_HEADER_BODY_MISMATCH`) and `-32042` for a URL
+//! The codes the specifications define keep their values: `-32600` and
+//! `-32602` from JSON-RPC 2.0, `-32020` for a header that disagrees with the
+//! body (`tatarus_core::JSONRPC_HEADER_BODY_MISMATCH`) and `-32042` for a URL
 //! elicitation toward a revision-2025-11-25 client
-//! (`tatarus_core::JSONRPC_URL_ELICITATION_REQUIRED`). A caller still tells
-//! a gateway refusal from a specification error by the `data.reason`
-//! member, which a specification error does not have.
+//! (`tatarus_core::JSONRPC_URL_ELICITATION_REQUIRED`). No reason is given a
+//! code of the gateway's own choosing inside the range JSON-RPC reserves. A
+//! caller tells a gateway refusal from an error of the tool server by the
+//! `data.reason` member, which the gateway always sends with a refusal.
 
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use tatarus_canon::{Object, Value, to_canonical_bytes};
 use tatarus_core::{
-    GroupName, JSONRPC_HEADER_BODY_MISMATCH, JSONRPC_URL_ELICITATION_REQUIRED, OperationId, Reason,
-    ReasonKind, Refusal, Stage, TicketId, TraceId,
+    GroupName, JSONRPC_URL_ELICITATION_REQUIRED, OperationId, Reason, ReasonKind, Refusal, Stage,
+    TicketId, TraceId,
 };
 
 use crate::jsonrpc::RequestId;
@@ -62,35 +75,34 @@ use crate::meta::Implementation;
 use crate::revision::{Era, Revision};
 use crate::wire::{int, object, put, text, uint};
 
-/// The JSON-RPC error code of a refusal, a pending group approval and an
-/// unknown outcome: the one code the gateway gives on its own behalf. It is
-/// `-31080`: the specification's `80`, in the application block
-/// `-31000..=-31099` that lies outside the range JSON-RPC reserves
-/// (`-32768..=-32000`) and so outside the range MCP forbids implementations
-/// (`-32020..=-32099`). See the module documentation for why the
-/// specification's `-32080` is not emitted.
-pub const GATEWAY_REFUSAL_CODE: i32 = -31080;
+/// The JSON-RPC error code of a policy or inspection refusal, a pending group
+/// approval and an unknown outcome: the one code the gateway chooses on its
+/// own behalf. It is [`tatarus_core::JSONRPC_REFUSAL`], `-31080`: the
+/// specification's `80`, in the application block `-31000..=-31099` that lies
+/// outside the range JSON-RPC reserves (`-32768..=-32000`) and so outside the
+/// range MCP forbids implementations (`-32020..=-32099`). See the module
+/// documentation for why the specification's `-32080` is not emitted.
+pub const GATEWAY_REFUSAL_CODE: i32 = tatarus_core::JSONRPC_REFUSAL;
 
 /// The gateway's application block of JSON-RPC error codes, as an inclusive
-/// range. Every code the gateway gives on its own behalf is in it, and the
+/// range. Every code the gateway chooses on its own behalf is in it, and the
 /// block does not meet the range JSON-RPC 2.0 reserves (`-32768..=-32000`);
 /// a unit test pins both.
 pub const GATEWAY_CODE_BLOCK: std::ops::RangeInclusive<i32> = -31099..=-31000;
 
-/// The JSON-RPC error code the gateway writes for `reason`.
+/// The JSON-RPC error code the gateway writes for `reason`:
+/// [`Reason::jsonrpc_code`], with no exception.
 ///
-/// A header that disagrees with the body is the specification's own error
-/// and keeps the specification's code. Every other reason, whatever its
-/// kind, is [`GATEWAY_REFUSAL_CODE`]: the `data.reason` member, not the
-/// code, tells the reasons apart. This replaces `Reason::jsonrpc_code`, which
-/// records the value the specification text names.
+/// The core's table is the only one, so an MCP refusal and the Envoy
+/// immediate response for the same reason carry the same code. A request
+/// that is not valid JSON-RPC is `-32600` and an argument the tool does not
+/// accept is `-32602`, as JSON-RPC 2.0 defines them; a header that disagrees
+/// with the body is MCP's `-32020`; every other reason is
+/// [`GATEWAY_REFUSAL_CODE`]. The `data.reason` member, not the code, tells
+/// the refusals apart.
 #[must_use]
 pub const fn gateway_code(reason: Reason) -> i32 {
-    if matches!(reason, Reason::HeaderBodyMismatch) {
-        JSONRPC_HEADER_BODY_MISMATCH
-    } else {
-        GATEWAY_REFUSAL_CODE
-    }
+    reason.jsonrpc_code()
 }
 
 /// A complete answer to a client's POST: status, headers and body.
@@ -765,6 +777,12 @@ mod tests {
         assert_eq!(member(data, "trace_id"), &text(trace().as_str()));
     }
 
+    /// The codes the specifications define that a refusal may carry: `-32600`
+    /// (Invalid Request) and `-32602` (Invalid params) from JSON-RPC 2.0, and
+    /// `-32020` (a header that disagrees with the body) from MCP.
+    const SPECIFICATION_CODES: [i32; 3] =
+        [-32600, -32602, tatarus_core::JSONRPC_HEADER_BODY_MISMATCH];
+
     #[test]
     fn status_and_code_follow_the_reason_for_every_reason() {
         for reason in Reason::ALL {
@@ -772,9 +790,11 @@ mod tests {
             let reply = refusal_reply(Some(&id()), &refusal);
             assert_eq!(reply.status().as_u16(), reason.http_status(), "{reason}");
             let body = json(&reply);
+            // The code on the wire is the core's, which Envoy sends as well: not
+            // this crate's function compared with itself.
             assert_eq!(
                 member(member(&body, "error"), "code"),
-                &int(i64::from(gateway_code(*reason))),
+                &int(i64::from(reason.jsonrpc_code())),
                 "{reason}"
             );
             assert_eq!(
@@ -1026,24 +1046,67 @@ mod tests {
         for code in GATEWAY_CODE_BLOCK {
             assert!(!JSONRPC_RESERVED.contains(&code), "{code}");
         }
-        // The specification's own codes stay where the specification put them.
+        // The specifications' own codes stay where the specifications put them.
         assert_eq!(gateway_code(Reason::HeaderBodyMismatch), -32020);
+        assert_eq!(gateway_code(Reason::MalformedRequest), -32600);
+        assert_eq!(gateway_code(Reason::InvalidArguments), -32602);
         assert!(JSONRPC_RESERVED.contains(&JSONRPC_URL_ELICITATION_REQUIRED));
+        for code in SPECIFICATION_CODES {
+            assert!(JSONRPC_RESERVED.contains(&code), "{code}");
+        }
         // The value the specification text names is not emitted for any reason,
-        // and the core constant agrees with this table.
+        // and the core constant is this crate's refusal code.
         assert_eq!(tatarus_core::JSONRPC_REFUSAL, GATEWAY_REFUSAL_CODE);
         for &reason in Reason::ALL {
-            assert_ne!(gateway_code(reason), -32080, "{reason}");
-            assert_ne!(gateway_code(reason), -32001, "{reason}");
-            assert_ne!(
-                gateway_code(reason),
-                JSONRPC_URL_ELICITATION_REQUIRED,
-                "{reason}"
-            );
-            if reason != Reason::HeaderBodyMismatch {
-                assert_eq!(gateway_code(reason), GATEWAY_REFUSAL_CODE, "{reason}");
+            let code = gateway_code(reason);
+            assert_ne!(code, -32080, "{reason}");
+            assert_ne!(code, -32001, "{reason}");
+            assert_ne!(code, JSONRPC_URL_ELICITATION_REQUIRED, "{reason}");
+            // A code in the reserved range is one a specification defines; any
+            // other is the gateway's own and in its block.
+            if JSONRPC_RESERVED.contains(&code) {
+                assert!(SPECIFICATION_CODES.contains(&code), "{reason}: {code}");
+            } else {
+                assert!(GATEWAY_CODE_BLOCK.contains(&code), "{reason}: {code}");
+            }
+            if !matches!(
+                reason,
+                Reason::MalformedRequest | Reason::InvalidArguments | Reason::HeaderBodyMismatch
+            ) {
+                assert_eq!(code, GATEWAY_REFUSAL_CODE, "{reason}");
             }
         }
+    }
+
+    #[test]
+    fn mcp_and_the_core_table_give_the_same_code_for_every_reason() {
+        // Envoy answers with `Reason::jsonrpc_code`; MCP must answer the same
+        // refusal with the same code, on the wire, for every reason there is.
+        for &reason in Reason::ALL {
+            let core = reason.jsonrpc_code();
+            assert_eq!(gateway_code(reason), core, "{reason}");
+            let body = json(&refusal_reply(
+                Some(&id()),
+                &Refusal::new(reason, Stage::Validate),
+            ));
+            assert_eq!(
+                member(member(&body, "error"), "code"),
+                &int(i64::from(core)),
+                "{reason}"
+            );
+        }
+        // An undeclared argument the Engine refuses is -32602 on both paths, and
+        // a request that is not valid JSON-RPC is -32600.
+        let body = json(&refusal_reply(
+            Some(&id()),
+            &Refusal::new(Reason::InvalidArguments, Stage::Validate),
+        ));
+        assert_eq!(member(member(&body, "error"), "code"), &int(-32602));
+        let body = json(&refusal_reply(
+            Some(&id()),
+            &Refusal::new(Reason::MalformedRequest, Stage::Validate),
+        ));
+        assert_eq!(member(member(&body, "error"), "code"), &int(-32600));
     }
 
     #[test]
