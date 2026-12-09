@@ -397,6 +397,23 @@ impl<'a> Conditions<'a> {
         Ok(!closed)
     }
 
+    /// Whether a permit's `unless` clauses can lose their restriction when
+    /// an attribute tested with `has` is missing, widening the permit to
+    /// requests the clause was meant to hold back.
+    ///
+    /// Each `unless` body must keep its truth when an attribute is left out:
+    /// a `has` test is accepted only as the condition of an `if` whose `else`
+    /// is `true`, the same form the `when` clause of a restricting rule needs.
+    /// Any other form that holds a `has` test is not shown to be safe.
+    pub(crate) fn permit_unless_can_be_bypassed(&self) -> Result<bool, Fault> {
+        for body in &self.unless {
+            if !shape(body, 0)?.stays_true {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a request can slip past the rule by leaving an attribute out:
     /// the rule is certainly inert for some set of missing attributes, or it
     /// is not written in a form that rules the possibility out.
@@ -709,7 +726,7 @@ fn is_always_present_path(path: &[String]) -> bool {
         [root, mid, leaf] => {
             root == "context"
                 && mid == "tree"
-                && matches!(leaf.as_str(), "untrusted_content" | "sensitive_data")
+                && matches!(leaf.as_str(), "untrusted_content" | "sensitive_data" | "assumed")
         }
         _ => false,
     }

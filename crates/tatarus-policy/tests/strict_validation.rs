@@ -148,11 +148,10 @@ fn a_forbid_with_an_unrelated_alternative_is_refused_so_the_argument_cannot_be_l
 }
 
 #[test]
-fn known_limit_a_permit_limited_by_an_unless_clause_grants_a_request_without_the_argument() {
-    // A permit is not checked: one that does not match when a value is
-    // missing grants nothing. This permit matches then, because its limit is
-    // the `unless` clause of a guarded read, so the limit is not applied to a
-    // request that leaves the amount out.
+fn a_permit_limited_by_an_unless_clause_that_reads_has_is_refused_at_load() {
+    // P2 fix: the unsafe form is now refused at load time. The permit's
+    // `unless { has x && x > 100 }` would grant a request that leaves `x`
+    // out, because the `has` test is false and the clause is not satisfied.
     let permit = r#"
         @id("refunds-up-to-100")
         permit (principal, action == Tatarus::Action::"tools/call", resource)
@@ -162,19 +161,20 @@ fn known_limit_a_permit_limited_by_an_unless_clause_grants_a_request_without_the
           context.input.amount_usd.greaterThan(decimal("100.0000"))
         };
     "#;
-    let store = store("", &[("finance", permit)]);
-    let gateway = EnforcementMode::Gateway;
-    expect_allow(evaluate(
-        &store,
-        &call(json!({ "amount_usd": decimal("50.0000") }), gateway),
-    ));
-    expect_deny(evaluate(
-        &store,
-        &call(json!({ "amount_usd": decimal("900.0000") }), gateway),
-    ));
-    expect_allow(evaluate(&store, &call(json!({}), gateway)));
+    let schema = schema();
+    let err = TeamPolicy::load(
+        namespace("finance"),
+        &source(&schema, permit, 2),
+    )
+    .unwrap_err();
+    assert!(
+        err.findings()
+            .iter()
+            .any(|f| f.kind == FindingKind::PermitUnlessFailsOpen),
+        "{err}"
+    );
 
-    // The form that applies the limit to every request.
+    // The safe form writes the limit as a `when` clause with `else false`.
     let limited = r#"
         @id("refunds-up-to-100")
         permit (principal, action == Tatarus::Action::"tools/call", resource)
@@ -185,7 +185,9 @@ fn known_limit_a_permit_limited_by_an_unless_clause_grants_a_request_without_the
            else false)
         };
     "#;
+    assert!(loads(limited));
     let store = common::store("", &[("finance", limited)]);
+    let gateway = EnforcementMode::Gateway;
     expect_allow(evaluate(
         &store,
         &call(json!({ "amount_usd": decimal("50.0000") }), gateway),
