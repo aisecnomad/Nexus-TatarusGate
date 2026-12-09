@@ -3330,7 +3330,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** `recover_spool_gap` refuses spool receipts signed by another key or re-signed with altered fields that disagree with checkpoint `tree_size = 4` (leaving the gap `Open`), and closes the gap once genuine spool receipts matching both the hash chain and checkpoint root are supplied. A batch is also refused whole, leaving the chain, the tree and the gap unchanged, when one of its receipts is stamped earlier than the receipt before it (`ReceiptTimestampRegression`) or is signed by a key the replica enrolled before the key that signed the receipt before it (`RetiredKeyAfterSuccessor`), within the batch or against the stored chain (`T-017`). Once the ledger stores a checkpoint that the successor key signed over its own first receipt, a retired key fills none of the positions it covers.
 
-**Does not show.** On-disk spool reader shipping recovered segments over mTLS. A rotation does not name the retired key's last stream position, so until a later key's receipt or checkpoint is stored, a leaked retired key can still fill an open gap with receipts stamped inside its own window (known limit AL1).
+**Does not show.** On-disk spool reader shipping recovered segments over mTLS. A rotation does not name the retired key's last stream position, so until a later key's receipt or checkpoint is stored, a leaked retired key can still fill an open gap with receipts stamped inside its own window (known limit AL6).
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery`
@@ -3345,7 +3345,7 @@ Partial; security-critical; components at level library, primitives.
 
 **Shows.** Enrolled nodes across distinct workloads (`gateway-a` vs `gateway-b`) and multiple pod replicas sharing one service-account `SpiffeId` (`pod-101` vs `pod-102`) maintain isolated Ed25519 receipt and checkpoint streams, preserve historical rotated keys per `(SpiffeId, PodUid)`, and reject cross-node and cross-replica forgery. Within one replica's stream the signing keys follow its rotation order: once a key brought in by a rotation has signed a receipt, no key enrolled before it signs a later one, live or through spool recovery, whatever timestamp the receipt claims (`RetiredKeyAfterSuccessor`, `T-017`), and a retired key signs nothing stamped at or after its retirement.
 
-**Does not show.** Deployed multi-node gateway pods. A retired key's last stream position is not recorded at rotation (known limit AL1).
+**Does not show.** Deployed multi-node gateway pods. A retired key's last stream position is not recorded at rotation (known limit AL6).
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`

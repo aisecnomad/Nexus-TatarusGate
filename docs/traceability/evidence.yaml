@@ -4239,7 +4239,7 @@ evidence:
     '
   not_shown: 'On-disk spool reader shipping recovered segments over mTLS. A rotation does not name the
     retired key''s last stream position, so until a later key''s receipt or checkpoint is stored, a leaked
-    retired key can still fill an open gap with receipts stamped inside its own window (known limit AL1).
+    retired key can still fill an open gap with receipts stamped inside its own window (known limit AL6).
 
     '
 - requirement: OBS-068
@@ -4261,7 +4261,7 @@ evidence:
 
     '
   not_shown: 'Deployed multi-node gateway pods. A retired key''s last stream position is not recorded
-    at rotation (known limit AL1).
+    at rotation (known limit AL6).
 
     '
 - requirement: OBS-069
