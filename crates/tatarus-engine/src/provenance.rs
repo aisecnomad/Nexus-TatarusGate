@@ -1,29 +1,38 @@
 //! Per-value provenance in the Engine (`CR-20`): the label-based sink check
 //! and the opt-in that lets a tree recover from coarse taint.
 //!
-//! The Engine derives a [`Provenance`] label for every declared argument from
-//! the tree's `ArgZoneIndex` (the zone Cedar reads in `arg_zones` is
-//! [`Provenance::zone`], so the two never disagree). Two checks read the
-//! labels, both after Cedar and the advisor have spoken and before any budget
-//! is reserved:
+//! The Engine derives a [`Provenance`] label for every top-level argument from
+//! the tree's `ArgZoneIndex`, the names of nested members included, and a value
+//! the index has not seen is untrusted content on a tree whose taint says it
+//! has read some. A member that policy reads also gets the zone Cedar reads in
+//! `arg_zones`, which is [`Provenance::zone`] of its label, so the two never
+//! disagree; a declared member that policy cannot read gets a label and no
+//! zone. Two checks read the labels, both after Cedar and the advisor have
+//! spoken and before any budget is reserved:
 //!
-//! - **The sink check.** A tool's sinks are its Registry action classes, plus
-//!   [`SinkClass::Agent`] when the backend is an agent. An argument whose label
-//!   does not allow one of them is refused with the fixed reason
-//!   [`SINK_DENIAL_REASON`] at [`Stage::Authorize`](tatarus_core::Stage), whatever
-//!   the tree's taint booleans say. Which sinks a label allows comes from the
-//!   bundle's [`SinkPolicy`]; a verified human approval for this exact request
-//!   releases the arguments instead, and the release is recorded as a
-//!   [`DeclassificationRecord`].
-//! - **The coarse check.** The tree's `tree_taint` stays the upper bound Cedar
-//!   reads. With [`CoarseTaintCheck::Required`], the default, it is passed
-//!   through unchanged. With [`CoarseTaintCheck::PerValueWhenTrusted`], a
-//!   bundle's opt-in, a known `untrusted_content` flag is cleared for Cedar
-//!   when every argument the call carries has a trusted label, so a call made
-//!   of values the user supplied is not held merely because an earlier call
-//!   read a web page. The relaxation is recorded as a declassification by the
-//!   bundle. An unknown taint view, a call with no arguments and the
-//!   `sensitive_data` flag are never relaxed.
+//! - **The sink check.** A call's sinks are the action classes of the target
+//!   the Engine forwards it to (the Registry's, and any the enforcement point
+//!   added), plus [`SinkClass::Agent`] when that target is an agent. An
+//!   argument whose label does not allow one of them is refused with the fixed
+//!   reason [`SINK_DENIAL_REASON`] at [`Stage::Authorize`](tatarus_core::Stage),
+//!   whatever the tree's taint booleans say. Which sinks a label allows comes
+//!   from the bundle's [`SinkPolicy`]; a verified human approval for this exact
+//!   request releases the arguments instead, and the release is recorded as a
+//!   [`DeclassificationRecord`] that names every argument it released. On a
+//!   tree with untrusted content, or for a subject that is not a user, only an
+//!   approval the Engine can show a group gave releases anything: the user's
+//!   own approval does not (open question C-5).
+//! - **The coarse check.** The tree's `tree_taint` stays what policy is given.
+//!   With [`CoarseTaintCheck::Required`], the default, the rules read it as it
+//!   is. With [`CoarseTaintCheck::PerValueWhenTrusted`], a bundle's opt-in, the
+//!   rules read a known `untrusted_content` flag cleared when every argument
+//!   the call carries has a trusted label, so a call made of values the user
+//!   supplied is not held merely because an earlier call read a web page. The
+//!   relaxation is recorded as a declassification by the bundle. An unknown
+//!   taint view, a call with no arguments and the `sensitive_data` flag are
+//!   never relaxed, and the relaxation reaches the rules alone: the input
+//!   policy, the advisor and the permit see carries the tree's own taint, and
+//!   whether the user in `sub` may approve is decided from it (C-5).
 //!
 //! # Configuration and default
 //!
@@ -34,14 +43,15 @@
 //! from the bundle's declared option; `tatarus-policy` does not yet carry the
 //! option in the signed bundle, so the adapter is where it is read today.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::provenance::{
     Approver, DeclassificationRecord, Provenance, SinkClass, SinkPolicy, SinkSet,
 };
-use tatarus_core::{Namespace, Reason, TaintFlags, TaintView};
-use tatarus_policy::{Tool, VerifiedApprovals};
+use tatarus_core::{DataZone, Namespace, Reason, RuleId, TaintView};
+use tatarus_pep::{Target, TargetKind};
+use tatarus_policy::Tool;
 
 /// The fixed reason an argument's label refuses a sink: a policy denial, the
 /// same the Cedar rules over `arg_zones` give, so a caller cannot tell which
@@ -96,13 +106,16 @@ impl ProvenanceRules {
     }
 }
 
-/// An argument whose label refused the tool's sink.
+/// An argument whose label refused one of the call's sinks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SinkDenial {
     /// The argument, by its declared name.
     pub argument: String,
-    /// The first sink of the tool, in label order, the label does not allow.
+    /// The first sink of the call, in label order, the label does not allow.
     pub sink: SinkClass,
+    /// Every sink of the call the label does not allow; `sink` is the first.
+    #[serde(default)]
+    pub refused_sinks: SinkSet,
     /// The argument's label.
     pub label: Provenance,
 }
@@ -111,17 +124,26 @@ pub struct SinkDenial {
 /// it is safe for a receipt: labels carry no value text.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProvenanceRecord {
-    /// The label of each projected argument, after the bundle's sink policy.
-    /// Empty when the call was refused before labels were derived.
+    /// The label of every top-level argument the call carries, after the
+    /// bundle's sink policy: those policy reads, which also have a zone in
+    /// `arg_zones`, and the declared members policy does not read, which have
+    /// none. Empty when the call was refused before labels were derived.
     pub arguments: BTreeMap<String, Provenance>,
-    /// The declassification that cleared `untrusted_content` for Cedar, when
-    /// the bundle opted in and the call qualified.
+    /// The declassification that cleared `untrusted_content` for the rules,
+    /// when the bundle opted in and the call qualified.
     pub coarse_taint_relaxed: Option<DeclassificationRecord>,
-    /// The declassification a verified approval made when a label would
-    /// otherwise have refused the sink.
+    /// The declassification a verified approval made when labels would
+    /// otherwise have refused the call's sinks. It names every argument it
+    /// released.
     pub sink_declassification: Option<DeclassificationRecord>,
-    /// The label that refused the sink, when the call was denied for it.
+    /// The first label, in argument name order, that refused a sink, when the
+    /// call was denied for it.
     pub sink_denial: Option<SinkDenial>,
+    /// Every argument whose label refused one of the call's sinks, in name
+    /// order, whether the call was denied for them or an approval released
+    /// them. Empty when no label refused a sink.
+    #[serde(default)]
+    pub sink_refusals: Vec<SinkDenial>,
 }
 
 /// The sinks a call to `tool` sends its arguments to: the Registry's action
@@ -135,97 +157,150 @@ pub fn tool_sinks(tool: &Tool) -> SinkSet {
     sinks
 }
 
-/// The taint view Cedar reads, and the declassification that produced it when
-/// the coarse flag was relaxed.
-pub(crate) fn tree_for_policy(
+/// The sinks a call forwarded to `target` sends its arguments to: the
+/// target's action classes, plus [`SinkClass::Agent`] for an agent and
+/// [`SinkClass::Model`] for a model.
+///
+/// The Engine checks the target it forwards, whose classes are the
+/// Registry's merged with any the enforcement point added, and whose kind may
+/// be stricter than the Registry's, together with [`tool_sinks`]: a label is
+/// checked against every sink the arguments can reach.
+#[must_use]
+pub fn target_sinks(target: &Target) -> SinkSet {
+    let kind = match target.kind {
+        TargetKind::Agent => Some(SinkClass::Agent),
+        TargetKind::Model => Some(SinkClass::Model),
+        TargetKind::Tool => None,
+    };
+    kind.into_iter()
+        .chain(target.classes.iter().map(SinkClass::from))
+        .collect()
+}
+
+/// The declassification that lets the rules read `untrusted_content` cleared,
+/// or `None` when the coarse flag stays as the tree's record has it.
+///
+/// It is made only under [`CoarseTaintCheck::PerValueWhenTrusted`], for a
+/// known view whose `untrusted_content` flag is set, and for a call that
+/// carries at least one argument and whose every argument, read by policy or
+/// not, has a trusted label.
+pub(crate) fn coarse_taint_relaxation(
     rules: &ProvenanceRules,
     tree: TaintView,
     labels: &BTreeMap<String, Provenance>,
     namespace: &Namespace,
-) -> (TaintView, Option<DeclassificationRecord>) {
+) -> Option<DeclassificationRecord> {
     let TaintView::Known(flags) = tree else {
-        return (tree, None);
+        return None;
     };
     if rules.coarse_taint != CoarseTaintCheck::PerValueWhenTrusted
         || !flags.untrusted_content
         || labels.is_empty()
         || !labels.values().all(Provenance::is_trusted)
     {
-        return (tree, None);
+        return None;
     }
-    let record = DeclassificationRecord {
+    Some(DeclassificationRecord {
         reason: String::from(
             "coarse untrusted_content taint not applied: every argument carries a trusted label",
         ),
         approver: Approver::Bundle {
             namespace: namespace.clone(),
         },
-        from_zone: tatarus_core::DataZone::Zone3,
-        released_sensitive: std::collections::BTreeSet::new(),
+        from_zone: DataZone::Zone3,
+        released_sensitive: BTreeSet::new(),
         origins: labels
             .values()
             .flat_map(|label| label.origins().iter().cloned())
             .collect(),
-    };
-    let relaxed = TaintFlags {
-        untrusted_content: false,
-        sensitive_data: flags.sensitive_data,
-    };
-    (TaintView::Known(relaxed), Some(record))
+    })
 }
 
-/// Checks every argument's label against the tool's sinks. A label that
-/// refuses a sink denies the call unless a verified approval covers the
-/// request, in which case the arguments are released and the release is
-/// returned for the record.
-///
-/// # Errors
-/// The first argument, in name order, whose label refuses one of the sinks.
+/// What the sink check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SinkCheck {
+    /// No label refuses a sink of the call.
+    Clear,
+    /// Labels refused sinks and a verified approval released every argument
+    /// they refused, as the record says.
+    Released {
+        /// Every refusing argument, in name order.
+        refusals: Vec<SinkDenial>,
+        /// The release.
+        record: DeclassificationRecord,
+    },
+    /// Labels refused sinks and nothing released them. Never empty.
+    Denied(Vec<SinkDenial>),
+}
+
+/// Checks every argument's label against the call's sinks. A label that
+/// refuses a sink denies the call unless `approvals`, the verified approvals
+/// the caller lets release a value, is not empty: then every refusing
+/// argument is released, and the release names each of them.
 pub(crate) fn check_sinks(
     labels: &BTreeMap<String, Provenance>,
     sinks: &SinkSet,
-    approvals: &VerifiedApprovals,
-) -> Result<Option<DeclassificationRecord>, Box<SinkDenial>> {
-    let mut refused: Option<Box<SinkDenial>> = None;
-    for (argument, label) in labels {
-        if let Err(sink) = label.check_sinks(sinks.iter()) {
-            refused = Some(Box::new(SinkDenial {
+    approvals: &BTreeSet<RuleId>,
+) -> SinkCheck {
+    let refusals: Vec<SinkDenial> = labels
+        .iter()
+        .filter_map(|(argument, label)| {
+            let sink = label.check_sinks(sinks.iter()).err()?;
+            let refused_sinks = sinks.iter().filter(|s| !label.allows_sink(*s)).collect();
+            Some(SinkDenial {
                 argument: argument.clone(),
                 sink,
+                refused_sinks,
                 label: label.clone(),
-            }));
-            break;
-        }
+            })
+        })
+        .collect();
+    if refusals.is_empty() {
+        return SinkCheck::Clear;
     }
-    let Some(denial) = refused else {
-        return Ok(None);
-    };
-    let rules: std::collections::BTreeSet<_> = approvals.iter().cloned().collect();
-    if rules.is_empty() {
-        return Err(denial);
+    if approvals.is_empty() {
+        return SinkCheck::Denied(refusals);
     }
-    Ok(Some(DeclassificationRecord {
+    let released: Vec<String> = refusals
+        .iter()
+        .map(|refusal| {
+            let sinks: Vec<&str> = refusal
+                .refused_sinks
+                .iter()
+                .map(SinkClass::as_str)
+                .collect();
+            format!("argument {} to {}", refusal.argument, sinks.join(", "))
+        })
+        .collect();
+    let record = DeclassificationRecord {
         reason: format!(
-            "verified human approval for this exact request released argument {} to sink {}",
-            denial.argument,
-            denial.sink.as_str()
+            "verified human approval for this exact request released {}",
+            released.join("; ")
         ),
-        approver: Approver::VerifiedApproval { rules },
-        from_zone: denial.label.zone(),
-        released_sensitive: denial.label.sensitive().clone(),
+        approver: Approver::VerifiedApproval {
+            rules: approvals.clone(),
+        },
+        from_zone: refusals.iter().fold(DataZone::Zone1, |zone, refusal| {
+            zone.combine(refusal.label.zone())
+        }),
+        released_sensitive: refusals
+            .iter()
+            .flat_map(|refusal| refusal.label.sensitive().iter().copied())
+            .collect(),
         origins: labels
             .values()
             .flat_map(|label| label.origins().iter().cloned())
             .collect(),
-    }))
+    };
+    SinkCheck::Released { refusals, record }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use tatarus_core::provenance::Origin;
+    use tatarus_core::provenance::{Origin, SensitiveClass};
     use tatarus_core::{
-        ActionClass, ActionClasses, BackendName, DataZone, Effect, RuleId, ToolName, TrustTier,
+        ActionClass, ActionClasses, BackendName, DataZone, Effect, TaintFlags, ToolName, TrustTier,
     };
 
     use super::*;
@@ -255,18 +330,14 @@ mod tests {
         labels
     }
 
+    fn rules(ids: &[&str]) -> BTreeSet<RuleId> {
+        ids.iter().map(|id| RuleId::parse(id).unwrap()).collect()
+    }
+
     #[test]
     fn the_coarse_flag_is_relaxed_only_under_the_opt_in_and_only_for_trusted_arguments() {
         let labels = trusted_labels();
-        let (view, record) = tree_for_policy(&opt_in(), tainted(), &labels, &namespace());
-        assert_eq!(
-            view,
-            TaintView::Known(TaintFlags {
-                untrusted_content: false,
-                sensitive_data: true,
-            })
-        );
-        let record = record.unwrap();
+        let record = coarse_taint_relaxation(&opt_in(), tainted(), &labels, &namespace()).unwrap();
         assert_eq!(
             record.approver,
             Approver::Bundle {
@@ -277,69 +348,117 @@ mod tests {
 
         // Default rules: unchanged.
         assert_eq!(
-            tree_for_policy(
+            coarse_taint_relaxation(
                 &ProvenanceRules::default(),
                 tainted(),
                 &labels,
                 &namespace()
             ),
-            (tainted(), None)
+            None
         );
         // No arguments: nothing carries trusted provenance, unchanged.
         assert_eq!(
-            tree_for_policy(&opt_in(), tainted(), &BTreeMap::new(), &namespace()),
-            (tainted(), None)
+            coarse_taint_relaxation(&opt_in(), tainted(), &BTreeMap::new(), &namespace()),
+            None
         );
         // Unknown view: unchanged.
         assert_eq!(
-            tree_for_policy(&opt_in(), TaintView::Unknown, &labels, &namespace()),
-            (TaintView::Unknown, None)
+            coarse_taint_relaxation(&opt_in(), TaintView::Unknown, &labels, &namespace()),
+            None
         );
         // One sensitive argument: unchanged.
         let mut sensitive = labels.clone();
         sensitive
             .get_mut("memo")
             .unwrap()
-            .mark_sensitive(tatarus_core::provenance::SensitiveClass::Secret);
+            .mark_sensitive(SensitiveClass::Secret);
         assert_eq!(
-            tree_for_policy(&opt_in(), tainted(), &sensitive, &namespace()),
-            (tainted(), None)
+            coarse_taint_relaxation(&opt_in(), tainted(), &sensitive, &namespace()),
+            None
         );
         // A clean tree has nothing to relax.
         let clean = TaintView::Known(TaintFlags::CLEAN);
         assert_eq!(
-            tree_for_policy(&opt_in(), clean, &labels, &namespace()),
-            (clean, None)
+            coarse_taint_relaxation(&opt_in(), clean, &labels, &namespace()),
+            None
         );
     }
 
     #[test]
-    fn the_sink_check_names_the_first_refusing_argument_and_an_approval_releases_it() {
+    fn the_sink_check_names_every_refusing_argument_and_an_approval_releases_them_all() {
         let mut labels = trusted_labels();
         let mut web = Provenance::from_zone(DataZone::Zone3);
         web.apply_sink_policy(&SinkPolicy::strict());
         labels.insert("body".to_owned(), web);
+        let mut secret = Provenance::trusted(Origin::User);
+        secret.mark_sensitive(SensitiveClass::Secret);
+        secret.apply_sink_policy(&SinkPolicy::strict());
+        labels.insert("to".to_owned(), secret);
         let sinks: SinkSet = [SinkClass::ExternalSink, SinkClass::InternalRecord]
             .into_iter()
             .collect();
-        let denial = check_sinks(&labels, &sinks, &VerifiedApprovals::none()).unwrap_err();
-        assert_eq!(denial.argument, "body");
-        assert_eq!(denial.sink, SinkClass::ExternalSink);
-
-        let rule = RuleId::parse("payments::release").unwrap();
-        let approvals = VerifiedApprovals::from_verified_assertions([rule.clone()]);
-        let released = check_sinks(&labels, &sinks, &approvals).unwrap().unwrap();
+        let SinkCheck::Denied(refusals) = check_sinks(&labels, &sinks, &BTreeSet::new()) else {
+            panic!("expected a denial");
+        };
+        let refused: Vec<(&str, SinkClass)> = refusals
+            .iter()
+            .map(|refusal| (refusal.argument.as_str(), refusal.sink))
+            .collect();
         assert_eq!(
-            released.approver,
+            refused,
+            [
+                ("body", SinkClass::ExternalSink),
+                ("to", SinkClass::ExternalSink)
+            ]
+        );
+        assert_eq!(
+            refusals[0].refused_sinks,
+            [SinkClass::ExternalSink].into_iter().collect()
+        );
+
+        // Every sink a label refuses is named, not only the first.
+        let wide: SinkSet = [
+            SinkClass::ExternalSink,
+            SinkClass::FinancialTransaction,
+            SinkClass::InternalRecord,
+        ]
+        .into_iter()
+        .collect();
+        let SinkCheck::Denied(refusals) = check_sinks(&labels, &wide, &BTreeSet::new()) else {
+            panic!("expected a denial");
+        };
+        assert_eq!(
+            refusals[0].refused_sinks,
+            [SinkClass::ExternalSink, SinkClass::FinancialTransaction]
+                .into_iter()
+                .collect()
+        );
+
+        let approvals = rules(&["payments::release"]);
+        let SinkCheck::Released { refusals, record } = check_sinks(&labels, &sinks, &approvals)
+        else {
+            panic!("expected a release");
+        };
+        assert_eq!(refusals.len(), 2);
+        assert_eq!(
+            record.approver,
             Approver::VerifiedApproval {
-                rules: [rule].into_iter().collect()
+                rules: approvals.clone()
             }
         );
-        assert_eq!(released.from_zone, DataZone::Zone3);
+        // The release covers both arguments: the least trusted zone, and every
+        // sensitive class any of them carried.
+        assert_eq!(record.from_zone, DataZone::Zone3);
+        assert!(record.released_sensitive.contains(&SensitiveClass::Secret));
+        assert!(record.reason.contains("argument body to external_sink"));
+        assert!(record.reason.contains("argument to to external_sink"));
 
         // Nothing to refuse: no release is recorded even with an approval.
         let internal: SinkSet = [SinkClass::InternalRecord].into_iter().collect();
-        assert_eq!(check_sinks(&labels, &internal, &approvals), Ok(None));
+        assert_eq!(
+            check_sinks(&labels, &internal, &approvals),
+            SinkCheck::Clear
+        );
     }
 
     #[test]
@@ -364,5 +483,25 @@ mod tests {
         for class in ActionClass::HIGH_IMPACT {
             assert!(sinks.contains(SinkClass::from(class)));
         }
+    }
+
+    #[test]
+    fn target_sinks_are_the_forwarded_classes_plus_the_target_kind() {
+        let mut target = Target {
+            kind: TargetKind::Tool,
+            classes: ActionClasses::from_recorded(Some(&[
+                ActionClass::InternalRecord,
+                ActionClass::ExternalSink,
+            ])),
+            effect: Effect::Additive,
+        };
+        let sinks = target_sinks(&target);
+        assert!(sinks.contains(SinkClass::InternalRecord));
+        assert!(sinks.contains(SinkClass::ExternalSink));
+        assert!(!sinks.contains(SinkClass::Agent));
+        target.kind = TargetKind::Agent;
+        assert!(target_sinks(&target).contains(SinkClass::Agent));
+        target.kind = TargetKind::Model;
+        assert!(target_sinks(&target).contains(SinkClass::Model));
     }
 }

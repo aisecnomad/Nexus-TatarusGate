@@ -16,7 +16,8 @@ use serde_json::{Map, Value, json};
 use tatarus_core::limits::implementation::{JSON_MAX_DEPTH, JSON_MAX_NODES};
 use tatarus_core::{
     ActionClasses, AutonomyLevel, BackendName, DataZone, Effect, EnforcementMode, KeyCustody,
-    Namespace, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject, TaintView, ToolName, TrustTier,
+    Namespace, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject, TaintFlags, TaintView, ToolName,
+    TrustTier,
 };
 
 use crate::approval::VerifiedApprovals;
@@ -398,7 +399,9 @@ impl<'a> Prepared<'a> {
     }
 
     /// Translates every fact of the context but the approvals into Cedar
-    /// values, once per decision.
+    /// values, once per decision. `tree` is what the rules read in
+    /// `context.tree`: the tree's effective taint, or the view the caller
+    /// asked the rules to read ([`RuleTaint`](crate::RuleTaint)).
     ///
     /// The two argument records are parsed without the schema, and the
     /// request is checked against it later. Parsed with the schema, Cedar
@@ -406,9 +409,8 @@ impl<'a> Prepared<'a> {
     /// parsed without, a string stays a string and the check refuses it. An
     /// argument of the wrong type is therefore a deny and never a silent
     /// conversion.
-    pub(crate) fn fixed_context(&self) -> Result<FixedContext, DenialDetail> {
+    pub(crate) fn fixed_context(&self, tree: TaintFlags) -> Result<FixedContext, DenialDetail> {
         let facts = self.context;
-        let tree = facts.tree.effective();
         let invalid = || DenialDetail::RequestInvalid(RequestFault::Context);
         // Only these two records use Cedar's JSON representation, including
         // explicit decimal escapes. Plain strings retain their original type.
@@ -491,7 +493,7 @@ impl<'a> Prepared<'a> {
         schema: &PolicySchema,
         approved: &BTreeSet<RuleId>,
     ) -> Result<Request, DenialDetail> {
-        let fixed = self.fixed_context()?;
+        let fixed = self.fixed_context(self.context.tree.effective())?;
         self.request_with(schema, &fixed, approved)
     }
 

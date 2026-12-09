@@ -19,7 +19,7 @@ use tatarus_core::{
 };
 use tatarus_policy::{
     Approvers, DecisionInput, DenialDetail, PlatformFloor, PolicyAction, PolicyStore, RequestFault,
-    TeamPolicy, VerifiedApprovals, evaluate, explain,
+    RuleTaint, TeamPolicy, VerifiedApprovals, evaluate, evaluate_with_rule_taint, explain,
 };
 
 /// Permits every tool call and every listing of the ERP backend.
@@ -745,6 +745,136 @@ fn untrusted_content_without_a_self_approval_hold_changes_nothing() {
     "#;
     let with_other_hold = store("", &[("finance", &format!("{PERMIT_REFUNDS}{other_tool}"))]);
     expect_allow(evaluate(&with_other_hold, &call));
+}
+
+#[test]
+fn a_self_approval_hold_stays_a_deny_when_the_rules_read_untrusted_content_cleared() {
+    // A caller that has shown every argument to be trusted may let the rules
+    // read the flag cleared. The user is still the user the content that
+    // tainted the tree would deceive, so the hold is refused as before, and
+    // the user's own approval fact is still not read (C-5, INV-11).
+    let store = store(
+        "",
+        &[("finance", &format!("{PERMIT_REFUNDS}{OWN_REFUNDS}"))],
+    );
+    let cleared = RuleTaint::UntrustedContentCleared;
+
+    // The control: on a clean tree the option changes nothing.
+    let holds = expect_holds(evaluate_with_rule_taint(&store, &input(), cleared));
+    assert_eq!(holds.first().approvers(), &Approvers::SelfUser);
+
+    for tree in [untrusted_tree(), TaintView::Unknown] {
+        let mut call = input();
+        call.context.tree = tree;
+        let denial = expect_deny(evaluate_with_rule_taint(&store, &call, cleared));
+        assert_eq!(denial.reason(), Reason::PolicyError, "{tree:?}");
+        assert_eq!(
+            denial.detail(),
+            &DenialDetail::SelfApprovalUnderUntrustedContent,
+            "{tree:?}"
+        );
+        assert_eq!(
+            denial.deciding_rule(),
+            Some(&rule("finance::own-refunds")),
+            "{tree:?}"
+        );
+
+        // The user's approval does not turn it into an allow.
+        call.context.approved_rules =
+            VerifiedApprovals::from_verified_assertions([rule("finance::own-refunds")]);
+        let decision = evaluate_with_rule_taint(&store, &call, cleared);
+        assert!(
+            explain(&decision).passes[0].approved.is_empty(),
+            "the self approval must not reach the rules: {tree:?}"
+        );
+        assert_eq!(
+            expect_deny(decision).detail(),
+            &DenialDetail::SelfApprovalUnderUntrustedContent,
+            "{tree:?}"
+        );
+    }
+}
+
+#[test]
+fn only_the_rules_read_untrusted_content_cleared_and_the_permit_records_the_tree() {
+    let forbid = format!(
+        r#"{PERMIT_REFUNDS}
+        @id("no-refunds-on-untrusted-content") forbid (principal, action, resource)
+        when {{ context.tree.untrusted_content && resource.name == "issue_refund" }};
+        @id("no-refunds-on-sensitive-data") forbid (principal, action, resource)
+        when {{ context.tree.sensitive_data && resource.name == "issue_refund" }};"#
+    );
+    let store = store("", &[("finance", &forbid)]);
+    let cleared = RuleTaint::UntrustedContentCleared;
+    let mut call = refund("100.0000");
+    call.context.tree = untrusted_tree();
+
+    // The tree's own taint: the rule forbids.
+    let denial = expect_deny(evaluate(&store, &call));
+    assert_eq!(denial.detail(), &DenialDetail::Forbidden);
+    assert_eq!(
+        expect_deny(evaluate_with_rule_taint(&store, &call, RuleTaint::Tree)).detail(),
+        &DenialDetail::Forbidden
+    );
+
+    // Cleared for the rules: allowed, and the permit records and covers the
+    // tree's taint, not the cleared view.
+    let permit = expect_allow(evaluate_with_rule_taint(&store, &call, cleared));
+    assert_eq!(permit.taint(), untrusted_tree().effective());
+    assert!(permit.covers(&call));
+
+    // `sensitive_data` is never cleared.
+    let mut sensitive = call.clone();
+    sensitive.context.tree = TaintView::Known(TaintFlags::ALL);
+    let denial = expect_deny(evaluate_with_rule_taint(&store, &sensitive, cleared));
+    assert_eq!(
+        denial.deciding_rule(),
+        Some(&rule("finance::no-refunds-on-sensitive-data"))
+    );
+
+    // A record that cannot be read has nothing known to relax: the rules read
+    // it as fully tainted.
+    call.context.tree = TaintView::Unknown;
+    let decision = evaluate_with_rule_taint(&store, &call, cleared);
+    assert!(
+        explain(&decision).passes[0].stages.iter().any(|stage| stage
+            .satisfied
+            .contains(&rule("finance::no-refunds-on-untrusted-content"))),
+        "{decision:?}"
+    );
+    assert_eq!(expect_deny(decision).detail(), &DenialDetail::Forbidden);
+    assert_eq!(cleared.flags_for(TaintView::Unknown), TaintFlags::ALL);
+    assert_eq!(
+        cleared.flags_for(TaintView::Known(TaintFlags::ALL)),
+        TaintFlags {
+            untrusted_content: false,
+            sensitive_data: true,
+        }
+    );
+    assert_eq!(
+        RuleTaint::Tree.flags_for(untrusted_tree()),
+        untrusted_tree().effective()
+    );
+}
+
+#[test]
+fn the_store_names_the_approver_of_each_approval_rule() {
+    let floor = OWN_REFUNDS.replace("finance::own-refunds", "platform::own-refunds");
+    let store = store(
+        &floor,
+        &[("finance", &format!("{PERMIT_REFUNDS}{HOLD_OVER_500}"))],
+    );
+    assert_eq!(
+        store.hold_approvers(&rule("platform::own-refunds")),
+        Some(&Approvers::SelfUser)
+    );
+    assert!(matches!(
+        store.hold_approvers(&rule("finance::refunds-over-500")),
+        Some(Approvers::Group { .. })
+    ));
+    // A permit is not an approval rule, and an unknown rule has no approver.
+    assert_eq!(store.hold_approvers(&rule("finance::allow-refunds")), None);
+    assert_eq!(store.hold_approvers(&rule("finance::no-such-rule")), None);
 }
 
 // ---- The trust domain is part of who the principal is ------------------------

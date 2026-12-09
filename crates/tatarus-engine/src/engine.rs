@@ -4,7 +4,7 @@
 //! [`PolicyAdvisorPort`] + identity-keyed [`BudgetLedger`]), action-class
 //! receipt recording, and [`tatarus_pep::EngineReply`] bridging (`RMP-048`,
 //! `RMP-050`, `RMP-053`, `RMP-062`, `LIFE-147`, `LIFE-199`, `MED-166`,
-//! `MED-167`, `CR-08`). Every declared argument also carries a per-value
+//! `MED-167`, `CR-08`). Every top-level argument also carries a per-value
 //! [`Provenance`] label; the label-based sink check and the opt-in coarse
 //! taint relaxation live in [`crate::provenance`] (`CR-20`).
 
@@ -12,10 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use tatarus_core::provenance::Provenance;
+use tatarus_core::provenance::{Provenance, SinkSet};
 use tatarus_core::{
     ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, OperationId, Outcome, Reason,
-    Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
+    Refusal, RuleId, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
     UnixMillis,
 };
 use tatarus_crypto::HmacKey;
@@ -25,15 +25,15 @@ use tatarus_pep::{
 };
 use tatarus_policy::{
     Approvers, CallContext, Decision, DecisionInput, Denial, Holds, Permit, PolicyAction,
-    PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
+    PolicyStore, Principal, RuleTaint, Tool, VerifiedApprovals, evaluate_with_rule_taint,
 };
-use tatarus_schema::{CompiledSchema, PolicyType, policy_type, project};
+use tatarus_schema::{CompiledSchema, OpaqueProperty, PolicyType, policy_type, project};
 
 use crate::advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, PolicyAdvisorPort};
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
 use crate::provenance::{
-    ProvenanceRecord, ProvenanceRules, SINK_DENIAL_REASON, SinkDenial, check_sinks, tool_sinks,
-    tree_for_policy,
+    ProvenanceRecord, ProvenanceRules, SINK_DENIAL_REASON, SinkCheck, SinkDenial, check_sinks,
+    coarse_taint_relaxation, target_sinks, tool_sinks,
 };
 
 /// Derives a Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from canonical
@@ -42,8 +42,15 @@ use crate::provenance::{
 ///
 /// Every top-level member of the arguments gets an entry, whether or not a schema
 /// declares it, so this is the view an adapter can put on a receipt or a signing page.
-/// It is not an input to [`DecisionEngine::evaluate_call`]: the Engine derives the zones
-/// itself, on every call, from [`EngineCallRequest::zone_index`] and
+/// The zone of a member is the least trusted zone of every string inside it, the
+/// names of nested members included, since with no schema none of them is known to
+/// be declared. A value the index has not seen takes the index's unmatched zone:
+/// the preview has no tree taint, so it can show a value as more trusted than the
+/// Engine, which takes such a value as untrusted content on a tree whose taint says
+/// it has read some.
+///
+/// It is not an input to [`DecisionEngine::evaluate_call`]: the Engine derives the
+/// zones itself, on every call, from [`EngineCallRequest::zone_index`] and
 /// [`EngineCallRequest::zone_key`], for the arguments the schema declares, and a caller
 /// can only narrow them through [`EngineCallRequest::narrowed_arg_zones`] (`CR-08`).
 ///
@@ -60,10 +67,16 @@ pub fn derive_arg_zones(
     let tatarus_canon::Value::Object(entries) = parsed else {
         return Err(Reason::InvalidArguments);
     };
+    let labeller = Labeller {
+        index,
+        key,
+        unmatched: index.unmatched_zone(),
+        declared_unread: &[],
+    };
     let mut out = JsonMap::with_capacity(entries.len());
     let mut stack = Vec::new();
     for (name, val) in &entries {
-        let label = resolve_canon_value_label(val, index, key, &mut stack);
+        let label = labeller.label(val, Place::Unread, &mut stack);
         out.insert(name.to_owned(), JsonValue::from(label.zone().as_number()));
     }
     Ok(JsonValue::Object(out))
@@ -113,28 +126,59 @@ impl ArgZoneRefusal {
 /// value reuses one stack across arguments, and the declared-name checks run only for
 /// a member the projection left out, which most calls do not have.
 ///
-/// Alongside the zones, the per-value [`Provenance`] label of every projected
-/// argument is returned (`CR-20`). Each zone is [`Provenance::zone`] of its label,
-/// after the caller's narrowing has demoted both.
+/// Alongside the zones, the per-value [`Provenance`] label of every top-level argument
+/// is returned (`CR-20`), the declared members policy does not read included: their
+/// value reaches the tool all the same, so the sink check and the coarse relaxation
+/// read their label, although they have no zone for Cedar and cannot be narrowed. The
+/// zone of a projected argument is [`Provenance::zone`] of its label, after the
+/// caller's narrowing has demoted both. A value the index has not seen takes
+/// `unmatched`.
 fn derive_call_arg_zones(
     arguments: &tatarus_canon::Object,
     projected: &JsonMap<String, JsonValue>,
     schema: &CompiledSchema,
-    index: &ArgZoneIndex,
-    key: &HmacKey,
+    labeller: &Labeller<'_>,
     narrowing: Option<&JsonValue>,
 ) -> Result<(JsonValue, BTreeMap<String, Provenance>), ArgZoneRefusal> {
-    let mut labels = BTreeMap::new();
-    let mut stack = Vec::new();
     let mut readable: Option<PolicyType> = None;
     for (name, value) in arguments {
-        if projected.contains_key(name) {
-            let label = resolve_canon_value_label(value, index, key, &mut stack);
-            labels.insert(name.to_owned(), label);
-            continue;
-        }
-        if !is_declared_unread_property(schema, name, value, &mut readable) {
+        if !projected.contains_key(name)
+            && !is_declared_unread_property(schema, name, value, &mut readable)
+        {
             return Err(ArgZoneRefusal::UndeclaredArgument);
+        }
+    }
+    // The names inside an object that policy reads are the schema's, and are not
+    // labelled; the walk needs the readable record only for such an argument.
+    if readable.is_none()
+        && arguments.iter().any(|(name, value)| {
+            projected.contains_key(name) && matches!(value, tatarus_canon::Value::Object(_))
+        })
+    {
+        readable = Some(policy_type(schema));
+    }
+    let top: &[(String, PolicyType, bool)] = match &readable {
+        Some(PolicyType::Record(fields)) => fields,
+        Some(_) | None => &[],
+    };
+
+    let mut labels = BTreeMap::new();
+    let mut unread = BTreeMap::new();
+    let mut stack = Vec::new();
+    for (name, value) in arguments {
+        if projected.contains_key(name) {
+            let place = Place::Record {
+                fields: top,
+                path: Vec::new(),
+            }
+            .member(name, labeller.declared_unread)
+            .0;
+            labels.insert(name.to_owned(), labeller.label(value, place, &mut stack));
+        } else {
+            unread.insert(
+                name.to_owned(),
+                labeller.label(value, Place::Unread, &mut stack),
+            );
         }
     }
     if let Some(narrowing) = narrowing {
@@ -144,6 +188,7 @@ fn derive_call_arg_zones(
         .iter()
         .map(|(name, label)| (name.clone(), JsonValue::from(label.zone().as_number())))
         .collect::<JsonMap<String, JsonValue>>();
+    labels.extend(unread);
     Ok((JsonValue::Object(zones), labels))
 }
 
@@ -157,12 +202,7 @@ fn is_declared_unread_property(
     value: &tatarus_canon::Value,
     readable: &mut Option<PolicyType>,
 ) -> bool {
-    if let Some(pointer) = top_level_pointer(name)
-        && schema
-            .opaque_properties()
-            .iter()
-            .any(|property| property.pointer == pointer)
-    {
+    if is_opaque_property(schema.opaque_properties(), &[name]) {
         return true;
     }
     if !value.is_null() {
@@ -176,6 +216,12 @@ fn is_declared_unread_property(
     }
 }
 
+/// Whether the schema declares, at `path`, a property that policy cannot read.
+fn is_opaque_property(opaque: &[OpaqueProperty], path: &[&str]) -> bool {
+    declared_pointer(path)
+        .is_some_and(|pointer| opaque.iter().any(|property| property.pointer == pointer))
+}
+
 /// The bounds `tatarus-schema` applies to the pointer of an opaque property: the RFC
 /// 6901 pointer is cut at this many bytes, and its message form at this many
 /// characters. A name whose pointer would be cut cannot be matched exactly, so it is
@@ -183,18 +229,24 @@ fn is_declared_unread_property(
 const OPAQUE_POINTER_MAX_BYTES: usize = 256;
 const OPAQUE_POINTER_MAX_CHARS: usize = 128;
 
-/// The pointer under which [`CompiledSchema::opaque_properties`] lists a top-level
-/// property named `name`: the RFC 6901 pointer `/name`, with `~` and `/` escaped, then
-/// rendered as `tatarus-schema` renders foreign text in a message, where a backslash
-/// is doubled and every character that is not printable ASCII is written as a
-/// `\u{..}` escape. `None` when either rendering would have cut the name.
-fn top_level_pointer(name: &str) -> Option<String> {
-    let mut pointer = String::from("/");
-    for c in name.chars() {
-        match c {
-            '~' => pointer.push_str("~0"),
-            '/' => pointer.push_str("~1"),
-            other => pointer.push(other),
+/// The pointer under which [`CompiledSchema::opaque_properties`] lists the property
+/// reached through the member names `path`: the RFC 6901 pointer `/a/b`, with `~` and
+/// `/` escaped, then rendered as `tatarus-schema` renders foreign text in a message,
+/// where a backslash is doubled and every character that is not printable ASCII is
+/// written as a `\u{..}` escape. `None` when either rendering would have cut it.
+fn declared_pointer(path: &[&str]) -> Option<String> {
+    let mut pointer = String::new();
+    for name in path {
+        pointer.push('/');
+        for c in name.chars() {
+            match c {
+                '~' => pointer.push_str("~0"),
+                '/' => pointer.push_str("~1"),
+                other => pointer.push(other),
+            }
+            if pointer.len() > OPAQUE_POINTER_MAX_BYTES {
+                return None;
+            }
         }
         if pointer.len() > OPAQUE_POINTER_MAX_BYTES {
             return None;
@@ -214,6 +266,134 @@ fn top_level_pointer(name: &str) -> Option<String> {
         }
     }
     Some(shown)
+}
+
+/// What the label walk knows about the place of a value in the arguments.
+enum Place<'a> {
+    /// A record policy reads: `fields` are its readable members, and `path` the
+    /// member names that lead to it from the top of the arguments. The name of a
+    /// member the schema declares here is the schema's, not data.
+    Record {
+        fields: &'a [(String, PolicyType, bool)],
+        path: Vec<&'a str>,
+    },
+    /// Anything else: a scalar, a set, or a value policy does not read. The name of
+    /// every member of an object here is data, as the Engine cannot tell a name the
+    /// schema declares from one the caller chose.
+    Unread,
+}
+
+impl<'a> Place<'a> {
+    /// The place of the member `name` of an object at this place, and whether the
+    /// schema declares that name here.
+    fn member(&self, name: &'a str, declared_unread: &[OpaqueProperty]) -> (Self, bool) {
+        let Self::Record { fields, path } = self else {
+            return (Self::Unread, false);
+        };
+        let mut below = path.clone();
+        below.push(name);
+        match fields.iter().find(|(field, _, _)| field == name) {
+            Some((_, PolicyType::Record(inner), _)) => (
+                Self::Record {
+                    fields: inner,
+                    path: below,
+                },
+                true,
+            ),
+            Some(_) => (Self::Unread, true),
+            None => (Self::Unread, is_opaque_property(declared_unread, &below)),
+        }
+    }
+}
+
+/// Derives the label of a value from the tree's index (`CR-20`).
+struct Labeller<'a> {
+    index: &'a ArgZoneIndex,
+    key: &'a HmacKey,
+    /// The zone of a value the index has not seen.
+    unmatched: DataZone,
+    /// The declared properties policy cannot read, whose names are the schema's.
+    declared_unread: &'a [OpaqueProperty],
+}
+
+impl<'a> Labeller<'a> {
+    /// The label of one string: its label in the index, at no more trusted a zone
+    /// than [`Self::unmatched`] when the index has not seen it.
+    fn text(&self, text: &str) -> Provenance {
+        let resolution = self.index.resolve(self.key, text, ValueKind::Generic);
+        let mut label = resolution.provenance;
+        if resolution.all_seen_zones.is_empty() {
+            label.demote_to(self.unmatched);
+        }
+        label
+    }
+
+    /// The join of the labels of every string inside `value` and of the name of
+    /// every member the schema does not declare at its place; a value with no
+    /// string takes a label with no origin at [`Self::unmatched`]. The label's zone
+    /// is the least trusted zone of any of them, which is what the zone derivation
+    /// has always been. `stack` is scratch space the caller keeps across values.
+    fn label(
+        &self,
+        value: &'a tatarus_canon::Value,
+        place: Place<'a>,
+        stack: &mut Vec<(&'a tatarus_canon::Value, Place<'a>)>,
+    ) -> Provenance {
+        let mut joined: Option<Provenance> = None;
+        stack.clear();
+        stack.push((value, place));
+        while let Some((cur, place)) = stack.pop() {
+            match cur {
+                tatarus_canon::Value::String(s) => join_into(&mut joined, self.text(s)),
+                tatarus_canon::Value::Null
+                | tatarus_canon::Value::Bool(_)
+                | tatarus_canon::Value::Number(_) => {
+                    join_into(&mut joined, Provenance::from_zone(self.unmatched));
+                }
+                tatarus_canon::Value::Array(items) => {
+                    if items.is_empty() {
+                        join_into(&mut joined, Provenance::from_zone(self.unmatched));
+                    } else {
+                        stack.extend(items.iter().map(|item| (item, Place::Unread)));
+                    }
+                }
+                tatarus_canon::Value::Object(fields) => {
+                    if fields.is_empty() {
+                        join_into(&mut joined, Provenance::from_zone(self.unmatched));
+                    }
+                    for (name, member) in fields {
+                        let (below, declared) = place.member(name, self.declared_unread);
+                        if !declared {
+                            join_into(&mut joined, self.text(name));
+                        }
+                        stack.push((member, below));
+                    }
+                }
+            }
+        }
+        joined.unwrap_or_else(|| Provenance::from_zone(self.unmatched))
+    }
+}
+
+/// Joins `label` into the label built so far.
+fn join_into(joined: &mut Option<Provenance>, label: Provenance) {
+    *joined = Some(match joined.take() {
+        Some(prev) => prev.join(label),
+        None => label,
+    });
+}
+
+/// The zone of a value the tree's index has not seen: the index's own answer, and
+/// Zone 3 whenever the tree's taint record says the tree has read untrusted content
+/// or cannot be read. The index answers from what it has seen, and an index that has
+/// not seen the content that tainted the tree (a fresh index, or the taint came from
+/// another node) cannot tell a value from that content apart from one the user typed.
+fn unmatched_zone(index: &ArgZoneIndex, tree: TaintView) -> DataZone {
+    if tree.effective().untrusted_content {
+        DataZone::Zone3
+    } else {
+        index.unmatched_zone()
+    }
 }
 
 /// Applies the caller's narrowing to the derived labels. Each entry must name a
@@ -248,51 +428,6 @@ fn zone_from_json(value: &JsonValue) -> Option<DataZone> {
         .and_then(|number| DataZone::try_from(number).ok())
 }
 
-/// The join of the labels of every string inside `value`, from the tree's index; a
-/// value with no string takes a label with no origin at the index's zone for an
-/// unmatched value. The label's zone is the least trusted zone of any string, which
-/// is what the zone derivation has always been. `stack` is scratch space the caller
-/// keeps across values.
-fn resolve_canon_value_label<'v>(
-    value: &'v tatarus_canon::Value,
-    index: &ArgZoneIndex,
-    key: &HmacKey,
-    stack: &mut Vec<&'v tatarus_canon::Value>,
-) -> Provenance {
-    let mut joined: Option<Provenance> = None;
-    stack.clear();
-    stack.push(value);
-    while let Some(cur) = stack.pop() {
-        let label = match cur {
-            tatarus_canon::Value::String(s) => index.resolve(key, s, ValueKind::Generic).provenance,
-            tatarus_canon::Value::Null
-            | tatarus_canon::Value::Bool(_)
-            | tatarus_canon::Value::Number(_) => Provenance::from_zone(index.unmatched_zone()),
-            tatarus_canon::Value::Array(items) => {
-                if items.is_empty() {
-                    Provenance::from_zone(index.unmatched_zone())
-                } else {
-                    stack.extend(items.iter());
-                    continue;
-                }
-            }
-            tatarus_canon::Value::Object(fields) => {
-                if fields.is_empty() {
-                    Provenance::from_zone(index.unmatched_zone())
-                } else {
-                    stack.extend(fields.iter().map(|(_, v)| v));
-                    continue;
-                }
-            }
-        };
-        joined = Some(match joined {
-            Some(prev) => prev.join(label),
-            None => label,
-        });
-    }
-    joined.unwrap_or_else(|| Provenance::from_zone(index.unmatched_zone()))
-}
-
 const fn target_kind_rank(kind: TargetKind) -> u8 {
     match kind {
         TargetKind::Model => 0,
@@ -324,6 +459,23 @@ fn validate_and_merge_target(tool: &Tool, supplied: &Target) -> Option<Target> {
         classes: ActionClasses::from_recorded(Some(&merged_classes)),
         effect: supplied.effect.max(tool.effect),
     })
+}
+
+/// Whether a verified approval for `rule` is one the Engine can show a group gave: an
+/// approval rule of the store whose approvers are a group, or the rule of the
+/// advisor's hold in this evaluation when it asked for a group. An approval of a rule
+/// the store says the user in `sub` approves, or of a rule the Engine cannot place,
+/// is not.
+fn approval_names_a_group(
+    store: &PolicyStore,
+    advisor_group_rule: Option<&RuleId>,
+    rule: &RuleId,
+) -> bool {
+    match store.hold_approvers(rule) {
+        Some(Approvers::Group { .. }) => true,
+        Some(Approvers::SelfUser) => false,
+        None => advisor_group_rule == Some(rule),
+    }
 }
 
 fn hold_refusal_reason(cedar_holds: Option<&Holds>, advisor_hold: Option<&AdvisorHold>) -> Reason {
@@ -400,7 +552,8 @@ pub struct EngineCallRequest<'a> {
     /// [`Reason::InvalidArguments`] at [`Stage::Validate`], whether the schema is open
     /// or closed (`CR-08`). A declared property that policy cannot read
     /// ([`CompiledSchema::opaque_properties`]) is the Registry's reviewed choice and is
-    /// let through without a zone.
+    /// let through without a zone; it still gets a provenance label, which the sink
+    /// check and the coarse relaxation read (`CR-20`).
     pub schema: &'a CompiledSchema,
     /// Raw JSON request arguments bytes parsed via RFC 8785 strict canonical parser.
     pub raw_arguments_json: &'a [u8],
@@ -440,6 +593,14 @@ pub struct EngineCallRequest<'a> {
     /// from a single call and takes this value as given. It must be read from the
     /// authoritative taint store for `txn` by the adapter, never from the request
     /// body, a header the caller controls, or a hint found in content.
+    ///
+    /// The Engine reads it as given in three places that no opt-in relaxes: a value
+    /// the zone index has not seen is Zone 3 when its `untrusted_content` flag is set
+    /// or the view is unknown; on such a tree the user in `sub` is never the approver
+    /// of a hold, the advisor's included (C-5, `INV-11`); and it is the taint the
+    /// policy input, the advisor and the permit carry. Only the `context.tree`
+    /// attribute the Cedar rules read may be relaxed, by
+    /// [`ProvenanceRules::coarse_taint`] (`CR-20`).
     pub tree_taint: TaintView,
     /// Relationship / ReBAC result (`record_in_task_scope`).
     pub record_in_task_scope: bool,
@@ -534,8 +695,9 @@ pub enum EngineDecision {
         refusal: Refusal,
         /// Optional Cedar [`Denial`] detail when Cedar refused.
         policy_denial: Option<Box<Denial>>,
-        /// The argument whose label refused the tool's sink, when that is what
-        /// denied the call (`CR-20`).
+        /// The first argument, in name order, whose label refused one of the
+        /// call's sinks, when that is what denied the call (`CR-20`). The record's
+        /// [`ProvenanceRecord::sink_refusals`] lists every refusing argument.
         sink_denial: Option<Box<SinkDenial>>,
     },
     /// Call is held for human approval (`POL-015`).
@@ -715,12 +877,17 @@ impl DecisionEngine {
             else {
                 return deny_at_validate(req, action_classes, effect, Reason::InvalidArguments);
             };
+            let labeller = Labeller {
+                index: req.zone_index,
+                key: req.zone_key,
+                unmatched: unmatched_zone(req.zone_index, req.tree_taint),
+                declared_unread: req.schema.opaque_properties(),
+            };
             match derive_call_arg_zones(
                 arguments,
                 projected_object,
                 req.schema,
-                req.zone_index,
-                req.zone_key,
+                &labeller,
                 req.narrowed_arg_zones.as_ref(),
             ) {
                 Ok((zones, mut labels)) => {
@@ -735,17 +902,30 @@ impl DecisionEngine {
                 }
             }
         };
-        // The coarse tree taint is the upper bound Cedar reads. With the bundle's
-        // opt-in, and only then, a known `untrusted_content` flag is not applied to a
-        // call whose every argument carries a trusted label (`CR-20`).
-        let (tree_for_cedar, coarse_relaxed) = tree_for_policy(
+        // The coarse tree taint is what policy is given. With the bundle's opt-in, and
+        // only then, the rules read a known `untrusted_content` flag cleared for a call
+        // whose every argument carries a trusted label (`CR-20`). The input itself
+        // keeps the tree's taint: the advisor, the permit and the check that keeps the
+        // user from approving on a tainted tree read that (C-5, `INV-11`).
+        let coarse_relaxed = coarse_taint_relaxation(
             &req.provenance,
             req.tree_taint,
             &arg_labels,
             &req.tool.namespace,
         );
+        let rule_taint = if coarse_relaxed.is_some() {
+            RuleTaint::UntrustedContentCleared
+        } else {
+            RuleTaint::Tree
+        };
         provenance_record.arguments = arg_labels;
         provenance_record.coarse_taint_relaxed = coarse_relaxed;
+        // C-5 (`INV-11`): the user in `sub` is never the approver of a call on a tree
+        // whose own taint record says it has read untrusted content, or cannot be
+        // read, and nobody can approve for a subject that is not a user. Read from
+        // `req.tree_taint`, never from the view the rules read.
+        let self_approval_barred =
+            req.sub.as_user().is_none() || req.tree_taint.effective().untrusted_content;
 
         let Some(verified_target) = validate_and_merge_target(&req.tool, &req.target) else {
             let refusal =
@@ -801,7 +981,7 @@ impl DecisionEngine {
             context: CallContext {
                 sub: req.sub.clone(),
                 scope: req.scope.clone(),
-                tree: tree_for_cedar,
+                tree: req.tree_taint,
                 input: projected_json,
                 arg_zones,
                 record_in_task_scope: req.record_in_task_scope,
@@ -815,7 +995,8 @@ impl DecisionEngine {
 
         // 2. Gate 5a: Cedar evaluation (platform floor + team rules; errors deny, `RMP-048`, `RMP-062`).
         let start = Instant::now();
-        let cedar_decision = evaluate(&self.policy_store, &decision_input);
+        let cedar_decision =
+            evaluate_with_rule_taint(&self.policy_store, &decision_input, rule_taint);
         let policy_eval_micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         let (cedar_permit, cedar_holds) = match cedar_decision {
@@ -850,6 +1031,9 @@ impl DecisionEngine {
         // Cedar hold to `RestrictDeny` or union an additional advisor hold, while NEVER lifting
         // a Cedar hold.
         let mut advisor_hold: Option<Box<AdvisorHold>> = None;
+        // The advisor's rule when it asked for a group, whose approval may release a
+        // label on a tree where the user's own may not.
+        let mut advisor_group_rule: Option<RuleId> = None;
         if req.consult_advisor {
             match advisor.consult(&decision_input) {
                 Ok(AdvisorVerdict::NoObjection) => {}
@@ -878,6 +1062,35 @@ impl DecisionEngine {
                     approvers,
                     approver_count,
                 }) => {
+                    // C-5 (`INV-11`), as `tatarus-policy` decides it for a rule: a hold
+                    // only the user in `sub` may approve is refused on a tree with
+                    // untrusted content, or for a subject that is not a user, before
+                    // anyone is asked, and an approval already recorded for it is not
+                    // read. A policy error: the advisor asked for an approver that
+                    // cannot be asked.
+                    if approvers == Approvers::SelfUser && self_approval_barred {
+                        let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
+                            .with_trace(req.trace_id.clone());
+                        return EvaluationOutput {
+                            decision: EngineDecision::Deny {
+                                refusal,
+                                policy_denial: None,
+                                sink_denial: None,
+                            },
+                            record: EngineDecisionRecord {
+                                tenant_id: req.tenant_id.to_owned(),
+                                action_classes,
+                                effect,
+                                outcome: RecordedOutcome::Deny,
+                                input_digest: opt_input_digest,
+                                policy_eval_micros,
+                                provenance: provenance_record.clone(),
+                            },
+                        };
+                    }
+                    if matches!(approvers, Approvers::Group { .. }) {
+                        advisor_group_rule = Some(rule_id.clone());
+                    }
                     // `POL-049`: a verified approval already recorded for the advisor's
                     // rule satisfies that hold; holding again would never terminate.
                     if !req.approved_rules.contains(&rule_id) {
@@ -977,24 +1190,41 @@ impl DecisionEngine {
         let input_digest = permit.input_digest();
 
         // 3b. The label-based sink check (`CR-20`): an argument whose label does not
-        // allow one of the tool's sinks refuses the call with a fixed reason, whatever
-        // the tree's taint booleans say, unless a verified approval for this exact
-        // request releases it, which is recorded as a declassification.
-        match check_sinks(
-            &provenance_record.arguments,
-            &tool_sinks(&req.tool),
-            &req.approved_rules,
-        ) {
-            Ok(released) => provenance_record.sink_declassification = released,
-            Err(denial) => {
-                provenance_record.sink_denial = Some((*denial).clone());
+        // allow one of the sinks of the target the call is forwarded to refuses the
+        // call with a fixed reason, whatever the tree's taint booleans say, unless a
+        // verified approval for this exact request releases it, which is recorded as
+        // a declassification. Where the user may not approve (C-5), only an approval
+        // the Engine can show a group gave releases a label.
+        let sinks: SinkSet = tool_sinks(&req.tool)
+            .iter()
+            .chain(target_sinks(&verified_target).iter())
+            .collect();
+        let releasing: BTreeSet<RuleId> = req
+            .approved_rules
+            .iter()
+            .filter(|rule| {
+                !self_approval_barred
+                    || approval_names_a_group(&self.policy_store, advisor_group_rule.as_ref(), rule)
+            })
+            .cloned()
+            .collect();
+        match check_sinks(&provenance_record.arguments, &sinks, &releasing) {
+            SinkCheck::Clear => {}
+            SinkCheck::Released { refusals, record } => {
+                provenance_record.sink_refusals = refusals;
+                provenance_record.sink_declassification = Some(record);
+            }
+            SinkCheck::Denied(refusals) => {
+                let denial = refusals.first().cloned().map(Box::new);
+                provenance_record.sink_denial = denial.as_deref().cloned();
+                provenance_record.sink_refusals = refusals;
                 let refusal = Refusal::new(SINK_DENIAL_REASON, Stage::Authorize)
                     .with_trace(req.trace_id.clone());
                 return EvaluationOutput {
                     decision: EngineDecision::Deny {
                         refusal,
                         policy_denial: None,
-                        sink_denial: Some(denial),
+                        sink_denial: denial,
                     },
                     record: EngineDecisionRecord {
                         tenant_id: req.tenant_id.to_owned(),

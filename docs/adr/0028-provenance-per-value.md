@@ -199,3 +199,60 @@ forward) and returned on its own for the receipt. There is no silent release.
 - *Remove spotlighting rewriting.* Rejected in favour of giving it a reader:
   the markers are what let the reader prove a block reached the model as the
   gateway framed it.
+
+## Amendment (2026-12-09): the coarse opt-in and C-5, and a label for every argument
+
+Review fixes in `tatarus-engine` and `tatarus-policy`. The body above is kept as
+history; where it disagrees, this section decides.
+
+**The opt-in reaches the rules only.** §4's coarse check was done by giving the
+decision input a relaxed `context.tree`. The same field is what the
+self-approval check of [open question](../spec/open-questions.md) C-5
+(`INV-11`), the advisor and the permit read, so on a tainted tree a call made
+only of trusted values turned a hold for the user in `sub` into a
+self-approval pause, and the user's own approval allowed it. A call made of
+values the user typed can still have been asked for by the content that
+tainted the tree. Now `context.tree` is always `tree_taint` as given, and the
+relaxation is a separate argument:
+`tatarus_policy::evaluate_with_rule_taint(store, input, RuleTaint::UntrustedContentCleared)`
+clears `untrusted_content` only in the `context.tree` record the Cedar rules
+read. The self-approval check, `Permit::taint` and `covers`, the input digest
+and the advisor's input keep the tree's taint; `sensitive_data` is never
+cleared and an `Unknown` view still reads as fully tainted.
+
+**Who may release on such a tree.** While the tree's taint has
+`untrusted_content` set or cannot be read, or `sub` is not a user:
+
+- an advisor `RestrictHold` for `SelfUser` is a `policy_error` at Authorize in
+  the Engine, as it already was in `tatarus-pap`;
+- the fine check's release (§4) counts only an approval the Engine can show a
+  group gave: the store's hold for that rule names a group
+  (`PolicyStore::hold_approvers`), or it is the rule of the advisor's group
+  hold on this call. A self-approval, or one for a rule neither names,
+  releases nothing (ENG-3).
+
+**Labels.**
+
+- Every top-level argument has a label, a declared member policy cannot read
+  included. That label is not in `arg_zones` but feeds the fine check and the
+  `PerValueWhenTrusted` test, so page text in a member Cedar does not see can
+  no longer count as "every argument trusted" (ENG-6).
+- The name of an object member the schema does not declare at its place is
+  labelled like a string value; inside a value policy cannot read, every name
+  is (ENG-6).
+- A value the index has not seen is Zone 3 whenever `tree_taint` has
+  `untrusted_content` set or is `Unknown`, not only once the index has seen
+  Zone 3: a fresh index, or a taint that came from another node, cannot tell
+  page text from what the user typed (ENG-4).
+- The fine check's sinks are `tool_sinks` plus `target_sinks` of the verified
+  target the call is forwarded to (its merged action classes, plus `Agent` or
+  `Model` for its kind).
+- Every refusing argument is recorded (`ProvenanceRecord::sink_refusals`,
+  `SinkDenial::refused_sinks`); `sink_denial` stays the first in name order,
+  and a release's reason names every argument and sink it released (ENG-5).
+
+Pinned by `tatarus-policy::permit_binding::a_self_approval_hold_stays_a_deny_when_the_rules_read_untrusted_content_cleared`,
+`tatarus-engine::provenance_labels::a_self_hold_on_a_tainted_tree_is_refused_even_when_the_bundle_relaxes_the_coarse_flag`,
+`tatarus-engine::advisor_hold::advisor_self_hold_on_a_tree_with_untrusted_content_is_a_policy_error` and
+`tatarus-engine::advisor_hold::on_a_tainted_tree_only_a_group_approval_releases_an_untrusted_argument_to_a_sink`,
+with the label cases in `provenance_labels.rs` and `arg_zone_derivation.rs`.

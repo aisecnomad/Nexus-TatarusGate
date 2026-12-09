@@ -5,6 +5,12 @@
 //! only of trusted values proceed on a tree whose coarse taint says it has read
 //! untrusted content. With the default rules nothing changes: the existing suites
 //! are the oracle for that, and the default-rules cases here pin the same outcomes.
+//!
+//! The opt-in clears the flag for the rules alone: the user is still never the
+//! approver on such a tree (C-5, `INV-11`). A declared argument that policy cannot
+//! read is labelled and checked like any other, a value the index has not seen is
+//! untrusted content on a tree whose taint says so, the sink check reads the target
+//! the call is forwarded to, and every refusing argument is recorded.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,19 +22,21 @@ use serde_json::{Value as JsonValue, json};
 use support::{TRUSTED_MEMO, UNTRUSTED_MEMO, make_request, single_class, zone_index, zone_key};
 use tatarus_core::provenance::{Approver, Origin, Provenance, SensitiveClass, SinkClass};
 use tatarus_core::{
-    ActionClass, DataZone, Effect, Namespace, OperationId, Reason, RuleId, Stage, TaintFlags,
-    TaintView, ToolName, TraceId, TrustDomain, Txn, UnixMillis,
+    ActionClass, ActionClasses, DataZone, Effect, Namespace, OperationId, Reason, RuleId, Stage,
+    TaintFlags, TaintView, ToolName, TraceId, TrustDomain, Txn, UnixMillis,
 };
 use tatarus_crypto::HmacKey;
 use tatarus_engine::{
     BudgetLedger, CoarseTaintCheck, DecisionEngine, EngineAllowed, EngineDecision,
     EvaluationOutput, NoOpAdvisor, ProvenanceRules, RecordedOutcome, SINK_DENIAL_REASON,
-    tool_sinks,
+    target_sinks, tool_sinks,
 };
 use tatarus_inspection::{ArgZoneIndex, ValueKind};
+use tatarus_pep::{Target, TargetKind};
 use tatarus_policy::{
-    ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleOwner, BundleSource, BundleVersion, PlatformFloor,
-    PolicySchema, PolicyStore, TeamPolicy, VerifiedApprovals, compile_rules,
+    ANNOTATION_SEMANTICS, Approvers, BASE_SCHEMA, BundleOwner, BundleSource, BundleVersion,
+    DenialDetail, PlatformFloor, PolicySchema, PolicyStore, TeamPolicy, VerifiedApprovals,
+    compile_rules,
 };
 use tatarus_schema::{CompiledSchema, Limits as SchemaLimits, compile, policy_type, to_cedar_type};
 
@@ -125,6 +133,95 @@ when {
     PolicyStore::new(TrustDomain::parse("corp.example").unwrap(), floor, [team]).unwrap()
 }
 
+/// A call with one string argument, `memo`.
+fn note_schema() -> CompiledSchema {
+    let raw = r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["memo"],
+        "properties": {
+            "memo": { "type": "string" }
+        }
+    }"#;
+    let value = tatarus_canon::parse(raw.as_bytes(), &tatarus_canon::Limits::DEFAULT).unwrap();
+    compile(&value, &SchemaLimits::DEFAULT).unwrap()
+}
+
+/// A mail with a recipient that policy reads and three members that it cannot: a body
+/// of any type, a name that is not a Cedar identifier, and an array of objects.
+fn mail_schema() -> CompiledSchema {
+    let raw = r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["to"],
+        "properties": {
+            "to": { "type": "string" },
+            "body": {},
+            "reply-to": { "type": "string" },
+            "headers": { "type": "array", "items": { "type": "object" } }
+        }
+    }"#;
+    let value = tatarus_canon::parse(raw.as_bytes(), &tatarus_canon::Limits::DEFAULT).unwrap();
+    compile(&value, &SchemaLimits::DEFAULT).unwrap()
+}
+
+/// A store for `schema` with an empty floor and the team rules `team`; `zones` is the
+/// Cedar record type of `context.arg_zones`.
+fn team_store(schema: &CompiledSchema, zones: &str, team: &str) -> PolicyStore {
+    let cedar_type = to_cedar_type(&policy_type(schema));
+    let schema_text = BASE_SCHEMA
+        .replace("input: {},", &format!("input: {cedar_type},"))
+        .replace("arg_zones: {},", &format!("arg_zones: {zones},"));
+    let parsed = PolicySchema::parse(&schema_text).unwrap();
+    let floor = PlatformFloor::load(&BundleSource {
+        policies: "",
+        version: BundleVersion(1),
+        schema: &parsed,
+        annotation_semantics: ANNOTATION_SEMANTICS,
+    })
+    .unwrap();
+    let team = TeamPolicy::load(
+        Namespace::parse("payments").unwrap(),
+        &BundleSource {
+            policies: team,
+            version: BundleVersion(1),
+            schema: &parsed,
+            annotation_semantics: ANNOTATION_SEMANTICS,
+        },
+    )
+    .unwrap();
+    PolicyStore::new(TrustDomain::parse("corp.example").unwrap(), floor, [team]).unwrap()
+}
+
+/// Permits every call with the scope.
+const PERMIT_ALL: &str = r#"
+@id("team-permit")
+permit (principal, action == Tatarus::Action::"tools/call", resource)
+when { context.scope.contains("payments:write") };
+"#;
+
+/// Holds every call on a tree that has read untrusted content, for a group.
+const HOLD_ON_TAINT: &str = r#"
+@id("hold-tainted-tree")
+@effect("require_approval")
+@approvers("group:finance-leads")
+@rota("finance-oncall")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when { context.tree.untrusted_content }
+unless { context.approved_rules.contains("payments::hold-tainted-tree") };
+"#;
+
+/// Holds every call for the user's own approval.
+const OWN_CALLS: &str = r#"
+@id("own-calls")
+@effect("require_approval")
+@approvers("self")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+unless { context.approved_rules.contains("payments::own-calls") };
+"#;
+
 fn page_origin() -> Origin {
     Origin::ToolResult {
         tool: ToolName::parse("fetch_page").unwrap(),
@@ -149,6 +246,8 @@ struct Call<'a> {
     classes: ActionClass,
     tree: TaintView,
     approvals: VerifiedApprovals,
+    /// The target the enforcement point forwards to, when not the tool's own.
+    target: Option<Target>,
 }
 
 impl Call<'_> {
@@ -160,6 +259,7 @@ impl Call<'_> {
             classes: ActionClass::FinancialTransaction,
             tree: TaintView::Known(TaintFlags::CLEAN),
             approvals: VerifiedApprovals::none(),
+            target: None,
         }
     }
 }
@@ -167,7 +267,14 @@ impl Call<'_> {
 impl Fixture {
     fn new(hold_on_taint: bool, with_untrusted: bool) -> Self {
         let schema = memo_schema();
-        let engine = DecisionEngine::new(store(&schema, hold_on_taint), BudgetLedger::default());
+        let store = store(&schema, hold_on_taint);
+        Self::with(schema, store, with_untrusted)
+    }
+
+    /// A fixture over `schema` and `store`, whose index has seen [`TRUSTED_MEMO`] as
+    /// Zone 2 and, with `with_untrusted`, [`UNTRUSTED_MEMO`] as Zone 3.
+    fn with(schema: CompiledSchema, store: PolicyStore, with_untrusted: bool) -> Self {
+        let engine = DecisionEngine::new(store, BudgetLedger::default());
         let key = zone_key();
         let index = zone_index(&key, with_untrusted);
         Self {
@@ -203,8 +310,26 @@ impl Fixture {
         request.tree_taint = call.tree;
         request.approved_rules = call.approvals;
         request.operation_id = operation;
+        if let Some(target) = call.target {
+            request.target = target;
+        }
         self.engine.evaluate_call(&request, &mut NoOpAdvisor, T0)
     }
+}
+
+fn note_args(memo: &str) -> Vec<u8> {
+    format!(r#"{{"memo": "{memo}"}}"#).into_bytes()
+}
+
+fn opt_in() -> ProvenanceRules {
+    ProvenanceRules {
+        coarse_taint: CoarseTaintCheck::PerValueWhenTrusted,
+        ..ProvenanceRules::default()
+    }
+}
+
+fn rule(id: &str) -> RuleId {
+    RuleId::parse(id).unwrap()
 }
 
 fn trusted_memo_args() -> Vec<u8> {
@@ -398,11 +523,21 @@ fn a_sensitive_argument_is_kept_from_an_external_sink_and_an_approval_releases_i
 
 #[test]
 fn a_trusted_only_call_on_a_tainted_tree_proceeds_only_when_the_bundle_opts_in() {
-    // The bundle holds every call once the tree has read untrusted content.
-    let mut fx = Fixture::new(true, false);
+    // The bundle holds every call once the tree has read untrusted content. The
+    // tree's index has seen that content, as the index of a tainted tree has, and
+    // the call carries one value: a memo the user typed, which the index saw as
+    // Zone 2.
+    let schema = note_schema();
+    let store = team_store(
+        &schema,
+        "{ memo?: Long }",
+        &format!("{PERMIT_ALL}{HOLD_ON_TAINT}"),
+    );
+    let mut fx = Fixture::with(schema, store, true);
+    let args = note_args(TRUSTED_MEMO);
 
     // Clean tree: allowed either way.
-    let (allowed, _) = expect_allow(fx.call(Call::new(&trusted_memo_args())));
+    let (allowed, _) = expect_allow(fx.call(Call::new(&args)));
     assert_eq!(
         allowed.decision_input.context.tree,
         TaintView::Known(TaintFlags::CLEAN)
@@ -411,26 +546,23 @@ fn a_trusted_only_call_on_a_tainted_tree_proceeds_only_when_the_bundle_opts_in()
     // Tainted tree, default rules: held, as before `CR-20`.
     let out = fx.call(Call {
         tree: tainted(),
-        ..Call::new(&trusted_memo_args())
+        ..Call::new(&args)
     });
     expect_hold(&out);
-    assert_eq!(out.record.provenance.arguments.len(), 2);
+    assert_eq!(out.record.provenance.arguments.len(), 1);
 
-    // Tainted tree, opt-in, every argument trusted: Cedar sees the flag cleared, the
-    // call proceeds, and the relaxation is on the record as the bundle's
-    // declassification.
+    // Tainted tree, opt-in, every argument trusted: the rules read the flag cleared,
+    // the call proceeds, and the relaxation is on the record as the bundle's
+    // declassification. The input keeps the tree's own taint: the permit records and
+    // covers it, and the advisor and the self-approval check read it.
     let (allowed, record) = expect_allow(fx.call(Call {
         tree: tainted(),
-        rules: ProvenanceRules {
-            coarse_taint: CoarseTaintCheck::PerValueWhenTrusted,
-            ..ProvenanceRules::default()
-        },
-        ..Call::new(&trusted_memo_args())
+        rules: opt_in(),
+        ..Call::new(&args)
     }));
-    assert_eq!(
-        allowed.decision_input.context.tree,
-        TaintView::Known(TaintFlags::CLEAN)
-    );
+    assert_eq!(allowed.decision_input.context.tree, tainted());
+    assert_eq!(allowed.permit.taint(), tainted().effective());
+    assert!(allowed.permit.covers(&allowed.decision_input));
     let relaxed = record.coarse_taint_relaxed.expect("recorded");
     assert_eq!(
         relaxed.approver,
@@ -441,70 +573,394 @@ fn a_trusted_only_call_on_a_tainted_tree_proceeds_only_when_the_bundle_opts_in()
     assert_eq!(relaxed.from_zone, DataZone::Zone3);
     assert!(relaxed.released_sensitive.is_empty());
 
-    // `sensitive_data` is never relaxed, and reaches Cedar as it was.
+    // `sensitive_data` is never relaxed.
     let (allowed, record) = expect_allow(fx.call(Call {
         tree: TaintView::Known(TaintFlags::ALL),
-        rules: ProvenanceRules {
-            coarse_taint: CoarseTaintCheck::PerValueWhenTrusted,
-            ..ProvenanceRules::default()
-        },
-        ..Call::new(&trusted_memo_args())
+        rules: opt_in(),
+        ..Call::new(&args)
     }));
     assert_eq!(
         allowed.decision_input.context.tree,
-        TaintView::Known(TaintFlags {
-            untrusted_content: false,
-            sensitive_data: true,
-        })
+        TaintView::Known(TaintFlags::ALL)
     );
     assert!(record.coarse_taint_relaxed.is_some());
 
-    // Opt-in, but one argument narrowed to Zone 3: not relaxed, held.
+    // Opt-in, but the argument narrowed to Zone 3: not relaxed, held.
     let out = fx.call(Call {
         tree: tainted(),
-        narrowing: Some(json!({"amount_usd": 3})),
-        rules: ProvenanceRules {
-            coarse_taint: CoarseTaintCheck::PerValueWhenTrusted,
-            ..ProvenanceRules::default()
-        },
-        ..Call::new(&trusted_memo_args())
+        narrowing: Some(json!({"memo": 3})),
+        rules: opt_in(),
+        ..Call::new(&args)
     });
     expect_hold(&out);
 
     // Opt-in, but the taint record could not be read: never relaxed, held.
     let out = fx.call(Call {
         tree: TaintView::Unknown,
-        rules: ProvenanceRules {
-            coarse_taint: CoarseTaintCheck::PerValueWhenTrusted,
-            ..ProvenanceRules::default()
-        },
-        ..Call::new(&trusted_memo_args())
+        rules: opt_in(),
+        ..Call::new(&args)
     });
     expect_hold(&out);
 
-    // Opt-in on a tree whose index has seen Zone 3: the number argument is unmatched
-    // and so Zone 3, nothing is relaxed, and the untrusted memo is Cedar's to deny.
-    let mut seen_untrusted = Fixture::new(true, true);
-    let out = seen_untrusted.call(Call {
+    // Opt-in, but a value the index never saw: untrusted content on this tree, not
+    // relaxed, held.
+    let out = fx.call(Call {
         tree: tainted(),
-        rules: ProvenanceRules {
-            coarse_taint: CoarseTaintCheck::PerValueWhenTrusted,
-            ..ProvenanceRules::default()
-        },
+        rules: opt_in(),
+        ..Call::new(&note_args("a-memo-nobody-has-seen-before-77"))
+    });
+    expect_hold(&out);
+    assert!(out.record.provenance.arguments["memo"].has_untrusted_content());
+
+    // Opt-in on a call with a number (known limit ENG-4): the number is unmatched and
+    // so Zone 3 on a tainted tree, nothing is relaxed, and the untrusted memo is
+    // Cedar's to deny.
+    let mut with_amount = Fixture::new(true, true);
+    let out = with_amount.call(Call {
+        tree: tainted(),
+        rules: opt_in(),
         ..Call::new(&trusted_memo_args())
     });
     expect_hold(&out);
     assert!(out.record.provenance.arguments["amount_usd"].has_untrusted_content());
-    let out = seen_untrusted.call(Call {
+    let out = with_amount.call(Call {
         tree: tainted(),
-        rules: ProvenanceRules {
-            coarse_taint: CoarseTaintCheck::PerValueWhenTrusted,
-            ..ProvenanceRules::default()
-        },
+        rules: opt_in(),
         ..Call::new(&untrusted_memo_args())
     });
     assert_eq!(out.record.outcome, RecordedOutcome::Deny);
     assert!(out.record.provenance.coarse_taint_relaxed.is_none());
+}
+
+#[test]
+fn an_unseen_value_on_a_tainted_tree_is_untrusted_even_when_the_index_never_saw_zone_3() {
+    // The index never saw the content that tainted the tree (a fresh index, or the
+    // taint came from another node), so on its own it gives a value it has not seen
+    // Zone 2. The tree's taint record says the tree has read untrusted content, and
+    // that decides: such a value is Zone 3.
+    let unseen = br#"{"amount_usd": 100.00, "memo": "a-memo-nobody-has-seen-before-77"}"#;
+    let mut fx = Fixture::new(false, false);
+
+    // Clean tree: Zone 2 as before, and the memo rule permits.
+    let (allowed, _) = expect_allow(fx.call(Call::new(unseen)));
+    assert_eq!(
+        allowed.decision_input.context.arg_zones,
+        json!({"amount_usd": 2, "memo": 2})
+    );
+
+    // Tainted, or unreadable: Zone 3, and Cedar's memo rule denies.
+    for tree in [tainted(), TaintView::Unknown] {
+        let out = fx.call(Call {
+            tree,
+            ..Call::new(unseen)
+        });
+        assert_eq!(out.record.outcome, RecordedOutcome::Deny, "{tree:?}");
+        assert!(
+            matches!(out.decision, EngineDecision::Deny { ref policy_denial, .. } if policy_denial.is_some()),
+            "{tree:?}"
+        );
+        let arguments = &out.record.provenance.arguments;
+        assert!(arguments["memo"].has_untrusted_content(), "{tree:?}");
+        assert!(arguments["amount_usd"].has_untrusted_content(), "{tree:?}");
+    }
+
+    // A value the index saw as Zone 2 keeps it on the tainted tree.
+    let (allowed, _) = expect_allow(fx.call(Call {
+        tree: tainted(),
+        ..Call::new(&trusted_memo_args())
+    }));
+    assert_eq!(
+        allowed.decision_input.context.arg_zones,
+        json!({"amount_usd": 3, "memo": 2})
+    );
+
+    // And the opt-in does not clear the flag for a call that carries the unseen
+    // number: the bundle that holds on the flag holds.
+    let mut held = Fixture::new(true, false);
+    let out = held.call(Call {
+        tree: tainted(),
+        rules: opt_in(),
+        ..Call::new(&trusted_memo_args())
+    });
+    expect_hold(&out);
+}
+
+#[test]
+fn a_self_hold_on_a_tainted_tree_is_refused_even_when_the_bundle_relaxes_the_coarse_flag() {
+    // Every call needs the user's own approval. The call carries only a value the
+    // user typed, so the strict opt-in clears `untrusted_content` for the rules. The
+    // user is still the user the content that tainted the tree would deceive, so the
+    // hold is refused, and the user's approval does not lift it (C-5, `INV-11`).
+    let schema = note_schema();
+    let store = team_store(
+        &schema,
+        "{ memo?: Long }",
+        &format!("{PERMIT_ALL}{OWN_CALLS}"),
+    );
+    let mut fx = Fixture::with(schema, store, true);
+    let args = note_args(TRUSTED_MEMO);
+    let own = rule("payments::own-calls");
+
+    // The control: on a clean tree the call is held for the user, and the user's
+    // approval lifts the hold.
+    let out = fx.call(Call {
+        rules: ProvenanceRules::strict_per_value(),
+        ..Call::new(&args)
+    });
+    let EngineDecision::Hold {
+        refusal,
+        cedar_holds,
+        ..
+    } = out.decision
+    else {
+        panic!("expected a hold");
+    };
+    assert_eq!(refusal.reason, Reason::ApprovalRequired);
+    assert_eq!(
+        cedar_holds.unwrap().first().approvers(),
+        &Approvers::SelfUser
+    );
+    expect_allow(fx.call(Call {
+        rules: ProvenanceRules::strict_per_value(),
+        approvals: VerifiedApprovals::from_verified_assertions([own.clone()]),
+        ..Call::new(&args)
+    }));
+
+    for tree in [tainted(), TaintView::Known(TaintFlags::ALL)] {
+        for approvals in [
+            VerifiedApprovals::none(),
+            VerifiedApprovals::from_verified_assertions([own.clone()]),
+        ] {
+            let out = fx.call(Call {
+                tree,
+                rules: ProvenanceRules::strict_per_value(),
+                approvals,
+                ..Call::new(&args)
+            });
+            assert!(
+                out.record.provenance.coarse_taint_relaxed.is_some(),
+                "the rules read the flag cleared: {tree:?}"
+            );
+            assert_eq!(out.record.outcome, RecordedOutcome::Deny, "{tree:?}");
+            let EngineDecision::Deny {
+                refusal,
+                policy_denial,
+                ..
+            } = out.decision
+            else {
+                panic!("expected a deny: {tree:?}");
+            };
+            assert_eq!(refusal.reason, Reason::PolicyError);
+            let denial = policy_denial.expect("policy decided");
+            assert_eq!(
+                denial.detail(),
+                &DenialDetail::SelfApprovalUnderUntrustedContent
+            );
+            assert_eq!(denial.deciding_rule(), Some(&own));
+        }
+    }
+}
+
+#[test]
+fn a_declared_argument_that_policy_cannot_read_is_labelled_and_checked() {
+    // The attack: a tainted tree and the strict opt-in, a recipient the user typed,
+    // and the page text in a member that policy cannot read. Its label is untrusted
+    // content, so the flag is not cleared for the rules and the sink check refuses it.
+    let schema = mail_schema();
+    let permit = team_store(&schema, "{ to?: Long }", PERMIT_ALL);
+    let mut fx = Fixture::with(schema, permit, true);
+    let attacks = [
+        (
+            "body",
+            format!(r#"{{"to": "{TRUSTED_MEMO}", "body": "{UNTRUSTED_MEMO}"}}"#),
+        ),
+        (
+            "body",
+            format!(r#"{{"to": "{TRUSTED_MEMO}", "body": "page text nobody typed here"}}"#),
+        ),
+        (
+            "body",
+            format!(r#"{{"to": "{TRUSTED_MEMO}", "body": {{"quoted": ["{UNTRUSTED_MEMO}"]}}}}"#),
+        ),
+        (
+            "reply-to",
+            format!(r#"{{"to": "{TRUSTED_MEMO}", "reply-to": "{UNTRUSTED_MEMO}"}}"#),
+        ),
+        (
+            "headers",
+            format!(r#"{{"to": "{TRUSTED_MEMO}", "headers": [{{"x-note": "{UNTRUSTED_MEMO}"}}]}}"#),
+        ),
+    ];
+    for (argument, args) in &attacks {
+        let out = fx.call(Call {
+            tree: tainted(),
+            rules: ProvenanceRules::strict_per_value(),
+            classes: ActionClass::ExternalSink,
+            ..Call::new(args.as_bytes())
+        });
+        let record = &out.record.provenance;
+        assert!(record.coarse_taint_relaxed.is_none(), "{argument}");
+        assert!(
+            record.arguments[*argument].has_untrusted_content(),
+            "{argument}"
+        );
+        let EngineDecision::Deny { sink_denial, .. } = out.decision else {
+            panic!("expected a sink denial for {argument}");
+        };
+        let denial = sink_denial.expect("the sink check refused it");
+        assert_eq!(denial.argument, *argument);
+        assert_eq!(denial.sink, SinkClass::ExternalSink);
+    }
+
+    // A bundle that holds on the coarse flag keeps holding: the call is not one made
+    // only of trusted values.
+    let schema = mail_schema();
+    let hold = team_store(
+        &schema,
+        "{ to?: Long }",
+        &format!("{PERMIT_ALL}{HOLD_ON_TAINT}"),
+    );
+    let mut held = Fixture::with(schema, hold, true);
+    for (argument, args) in &attacks {
+        let out = held.call(Call {
+            tree: tainted(),
+            rules: opt_in(),
+            classes: ActionClass::ExternalSink,
+            ..Call::new(args.as_bytes())
+        });
+        assert_eq!(out.record.outcome, RecordedOutcome::Hold, "{argument}");
+        expect_hold(&out);
+    }
+
+    // The control: the same member with a value the user typed is trusted. The flag
+    // is cleared, the call proceeds, and the member has a label on the record and no
+    // zone for Cedar.
+    let typed = format!(r#"{{"to": "{TRUSTED_MEMO}", "body": "{TRUSTED_MEMO}"}}"#);
+    let (allowed, record) = expect_allow(held.call(Call {
+        tree: tainted(),
+        rules: ProvenanceRules::strict_per_value(),
+        classes: ActionClass::ExternalSink,
+        ..Call::new(typed.as_bytes())
+    }));
+    assert!(record.coarse_taint_relaxed.is_some());
+    assert_eq!(allowed.decision_input.context.arg_zones, json!({"to": 2}));
+    assert_eq!(record.arguments.keys().collect::<Vec<_>>(), ["body", "to"]);
+    assert!(record.arguments["body"].is_trusted());
+}
+
+#[test]
+fn the_sink_check_reads_the_target_the_call_is_forwarded_to() {
+    let mut fx = Fixture::new(false, false);
+    let untrusted_amount = || Call {
+        narrowing: Some(json!({"amount_usd": 3})),
+        rules: ProvenanceRules::strict_per_value(),
+        classes: ActionClass::InternalRecord,
+        ..Call::new(&[])
+    };
+    let args = trusted_memo_args();
+
+    // Untrusted content may reach an internal record: allowed.
+    expect_allow(fx.call(Call {
+        arguments: &args,
+        ..untrusted_amount()
+    }));
+
+    // The enforcement point forwards the call with an external sink class added to
+    // the Registry's: the arguments reach that sink, and the label refuses it.
+    let external = Target {
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[
+            ActionClass::InternalRecord,
+            ActionClass::ExternalSink,
+        ])),
+        effect: Effect::Additive,
+    };
+    assert!(target_sinks(&external).contains(SinkClass::ExternalSink));
+    let out = fx.call(Call {
+        arguments: &args,
+        target: Some(external),
+        ..untrusted_amount()
+    });
+    let EngineDecision::Deny { sink_denial, .. } = out.decision else {
+        panic!("expected a sink denial");
+    };
+    let denial = sink_denial.unwrap();
+    assert_eq!(denial.argument, "amount_usd");
+    assert_eq!(denial.sink, SinkClass::ExternalSink);
+
+    // Forwarded to an agent: the agent sink, which untrusted content may not reach.
+    let agent = Target {
+        kind: TargetKind::Agent,
+        classes: single_class(ActionClass::InternalRecord),
+        effect: Effect::Additive,
+    };
+    let out = fx.call(Call {
+        arguments: &args,
+        target: Some(agent),
+        ..untrusted_amount()
+    });
+    let EngineDecision::Deny { sink_denial, .. } = out.decision else {
+        panic!("expected a sink denial");
+    };
+    assert_eq!(sink_denial.unwrap().sink, SinkClass::Agent);
+}
+
+#[test]
+fn every_argument_that_refuses_a_sink_is_recorded_and_a_release_names_them_all() {
+    let mut fx = Fixture::new(false, false);
+    // The memo was typed by the user and carries a secret; the amount is narrowed to
+    // untrusted content. Both refuse an external sink, for different reasons.
+    let mut label = Provenance::trusted(Origin::User);
+    label.mark_sensitive(SensitiveClass::Secret);
+    assert!(
+        fx.index
+            .index_labeled(&fx.key, TRUSTED_MEMO, ValueKind::Generic, &label, false)
+    );
+    let call = |approvals| Call {
+        narrowing: Some(json!({"amount_usd": 3})),
+        rules: ProvenanceRules::strict_per_value(),
+        classes: ActionClass::ExternalSink,
+        approvals,
+        ..Call::new(&[])
+    };
+    let args = trusted_memo_args();
+
+    let out = fx.call(Call {
+        arguments: &args,
+        ..call(VerifiedApprovals::none())
+    });
+    let record = &out.record.provenance;
+    let refused: Vec<&str> = record
+        .sink_refusals
+        .iter()
+        .map(|refusal| refusal.argument.as_str())
+        .collect();
+    assert_eq!(refused, ["amount_usd", "memo"]);
+    assert_eq!(
+        record.sink_denial.as_ref().map(|d| d.argument.as_str()),
+        Some("amount_usd")
+    );
+    assert!(matches!(out.decision, EngineDecision::Deny { .. }));
+
+    // One approval releases both, and the release says so: the least trusted zone,
+    // and the secret the memo carried.
+    let (_, record) = expect_allow(fx.call(Call {
+        arguments: &args,
+        ..call(VerifiedApprovals::from_verified_assertions([rule(
+            "payments::team-release",
+        )]))
+    }));
+    assert_eq!(record.sink_refusals.len(), 2);
+    let released = record.sink_declassification.expect("recorded");
+    assert_eq!(released.from_zone, DataZone::Zone3);
+    assert!(
+        released
+            .released_sensitive
+            .contains(&SensitiveClass::Secret)
+    );
+    assert!(released.reason.contains("argument amount_usd"));
+    assert!(released.reason.contains("argument memo"));
+    assert!(record.sink_denial.is_none());
 }
 
 #[test]

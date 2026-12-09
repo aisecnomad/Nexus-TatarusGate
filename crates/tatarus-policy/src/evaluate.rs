@@ -57,7 +57,7 @@ use cedar_policy::{
 };
 #[cfg(test)]
 use cedar_policy::{Entities, Request};
-use tatarus_core::{ActionClass, Effect, Namespace, RuleId, TrustDomain};
+use tatarus_core::{ActionClass, Effect, Namespace, RuleId, TaintFlags, TaintView, TrustDomain};
 
 use crate::approval::{ApproverCount, Approvers, CodeMode, Hold, HoldSpec};
 use crate::bundle::{Bundle, BundleVersion, CATCH_ALL_ID, PlatformFloor, RuleKind, TeamPolicy};
@@ -211,6 +211,24 @@ impl PolicyStore {
     pub fn team_version(&self, namespace: &Namespace) -> Option<BundleVersion> {
         self.teams.get(namespace).map(|team| team.policy.version())
     }
+
+    /// Who may approve the approval rule `rule` of the floor or of any team
+    /// bundle, or `None` when no bundle of the store has an approval rule of
+    /// that identifier.
+    ///
+    /// A caller that holds a verified approval for `rule` and must know
+    /// whether the user in `sub` gave it reads it here: an approval for a
+    /// rule whose approver is [`Approvers::SelfUser`] is that user's own, and
+    /// on a tree whose taint has `untrusted_content` it is not one the
+    /// caller may act on (open question C-5).
+    #[must_use]
+    pub fn hold_approvers(&self, rule: &RuleId) -> Option<&Approvers> {
+        self.floor.0.hold_approvers(rule).or_else(|| {
+            self.teams
+                .values()
+                .find_map(|team| team.policy.bundle.hold_approvers(rule))
+        })
+    }
 }
 
 /// Why a compiled set could not be built.
@@ -343,7 +361,62 @@ impl fmt::Debug for PolicyStore {
 /// names a group is held for that group as on a clean tree.
 #[must_use]
 pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
-    decide(store, input, Passes::Compiled)
+    decide(store, input, RuleTaint::Tree, Passes::Compiled)
+}
+
+/// Which taint flags the rules read in `context.tree`.
+///
+/// `input.context.tree` is the tree's taint, from the tree's record. It is
+/// what the permit records and covers, what the digest of the input holds,
+/// and what decides whether the user in `sub` may approve (open question
+/// C-5). A caller that has shown, value by value, that a call carries no
+/// untrusted content may ask for the rules alone to read `untrusted_content`
+/// cleared; nothing else reads the cleared view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RuleTaint {
+    /// The rules read the tree's effective taint. This is what [`evaluate`]
+    /// does.
+    #[default]
+    Tree,
+    /// The rules read `untrusted_content` as cleared and `sensitive_data` as
+    /// the tree has it. For a tree whose taint record cannot be read
+    /// ([`TaintView::Unknown`]) this is [`RuleTaint::Tree`]: the rules read it
+    /// as fully tainted, because nothing is known that could be relaxed.
+    UntrustedContentCleared,
+}
+
+impl RuleTaint {
+    /// The flags the rules read for a tree whose taint view is `tree`.
+    #[must_use]
+    pub const fn flags_for(self, tree: TaintView) -> TaintFlags {
+        match (self, tree) {
+            (Self::UntrustedContentCleared, TaintView::Known(flags)) => TaintFlags {
+                untrusted_content: false,
+                sensitive_data: flags.sensitive_data,
+            },
+            (Self::Tree, _) | (Self::UntrustedContentCleared, TaintView::Unknown) => {
+                tree.effective()
+            }
+        }
+    }
+}
+
+/// Decides one request as [`evaluate`] does, with the rules reading the
+/// taint `rule_taint` gives instead of the tree's own.
+///
+/// Only the `context.tree` attribute the Cedar rules read changes. The check
+/// that refuses a hold whose approver is the user in `sub` on a tree with
+/// untrusted content, and the dropping of that user's approval facts, read
+/// `input.context.tree` as [`evaluate`] does, so clearing the flag for the
+/// rules never makes the user the approver of a call on such a tree. A
+/// [`Permit`] records and covers `input.context.tree`, not the cleared view.
+#[must_use]
+pub fn evaluate_with_rule_taint(
+    store: &PolicyStore,
+    input: &DecisionInput,
+    rule_taint: RuleTaint,
+) -> Decision {
+    decide(store, input, rule_taint, Passes::Compiled)
 }
 
 /// The same decision, reached by running Cedar once for every stage of every
@@ -351,7 +424,7 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
 /// equivalence test compares [`evaluate`] with.
 #[cfg(test)]
 pub(crate) fn evaluate_by_stages(store: &PolicyStore, input: &DecisionInput) -> Decision {
-    decide(store, input, Passes::ByStage)
+    decide(store, input, RuleTaint::Tree, Passes::ByStage)
 }
 
 /// How a pass runs Cedar.
@@ -364,7 +437,12 @@ enum Passes {
     ByStage,
 }
 
-fn decide(store: &PolicyStore, input: &DecisionInput, passes: Passes) -> Decision {
+fn decide(
+    store: &PolicyStore,
+    input: &DecisionInput,
+    rule_taint: RuleTaint,
+    passes: Passes,
+) -> Decision {
     let mut trace = Trace {
         floor_version: store.floor.version(),
         team_versions: Vec::new(),
@@ -414,7 +492,7 @@ fn decide(store: &PolicyStore, input: &DecisionInput, passes: Passes) -> Decisio
     // translate it: a context that Cedar cannot read is denied after the
     // teams are known, as before, and the second pass reads the same
     // translation.
-    let fixed = match prepared.fixed_context() {
+    let fixed = match prepared.fixed_context(rule_taint.flags_for(input.context.tree)) {
         Ok(fixed) => fixed,
         Err(detail) => return deny(detail, None, trace),
     };
@@ -427,9 +505,11 @@ fn decide(store: &PolicyStore, input: &DecisionInput, passes: Passes) -> Decisio
         passes,
         tool: &input.resource,
         sub_is_user: input.context.sub.as_user().is_some(),
-        // The same reading of the view that the Cedar context carries, so
-        // this check and the rules see one value. An unknown record is read
-        // as fully tainted.
+        // The tree's own taint, whatever `rule_taint` lets the rules read:
+        // a call that carries no untrusted value may still have been asked
+        // for by the content that tainted the tree, so clearing the flag for
+        // the rules never makes the user the approver (C-5). An unknown
+        // record is read as fully tainted.
         untrusted_content: input.context.tree.effective().untrusted_content,
     };
     // Only the user in `sub` can approve under `@approvers("self")`, and only

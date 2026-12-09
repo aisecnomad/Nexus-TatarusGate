@@ -37,5 +37,6 @@ pub use engine::{
     EvaluationOutput, RecordedOutcome, derive_arg_zones,
 };
 pub use provenance::{
-    CoarseTaintCheck, ProvenanceRecord, ProvenanceRules, SINK_DENIAL_REASON, SinkDenial, tool_sinks,
+    CoarseTaintCheck, ProvenanceRecord, ProvenanceRules, SINK_DENIAL_REASON, SinkDenial,
+    target_sinks, tool_sinks,
 };

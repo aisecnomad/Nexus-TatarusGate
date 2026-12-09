@@ -4,7 +4,9 @@
 //! or is not a zone number is refused and never silently taken. A top-level argument
 //! that the tool's schema does not declare is refused at Gate 4 whether the schema is
 //! open or closed, while a declared property that policy cannot read stays the
-//! Registry's reviewed choice and is let through without a zone.
+//! Registry's reviewed choice and is let through without a zone, with a provenance
+//! label on the record. The name of a nested member the schema does not declare is
+//! data, and its label counts towards the argument's zone.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -434,25 +436,40 @@ fn declared_properties_that_policy_cannot_read_are_not_undeclared() {
     let out = fx.call(br#"{"amount_usd": 100.00, "memo": null}"#, None);
     expect_validate_refusal(&out, Reason::InvalidArguments);
 
-    // An opaque property (an array of objects) with a value: let through, no zone.
-    let allowed = expect_allow(fx.call(
+    // An opaque property (an array of objects) with a value: let through, no zone,
+    // and a label on the record, which the sink check and the coarse relaxation read.
+    // The names inside it are not known to be declared, so they are data: `id` is too
+    // short to inherit trust, and the label is untrusted content.
+    let out = fx.call(
         br#"{"amount_usd": 100.00, "attachments": [{"id": 1}, {"id": 2}]}"#,
         None,
-    ));
+    );
+    let labels = out.record.provenance.arguments.clone();
+    let allowed = expect_allow(out);
     assert_eq!(
         allowed.decision_input.context.arg_zones,
         json!({"amount_usd": 2})
     );
+    assert_eq!(
+        labels.keys().collect::<Vec<_>>(),
+        ["amount_usd", "attachments"]
+    );
+    assert!(labels["attachments"].has_untrusted_content());
 
     // Opaque properties whose pointers need `~`/`/` escapes and `\u{..}` rendering.
-    let allowed = expect_allow(fx.call(
-        r#"{"amount_usd": 100.00, "a/b~c": "x", "größe": "y"}"#.as_bytes(),
-        None,
-    ));
+    let args = format!(r#"{{"amount_usd": 100.00, "a/b~c": "x", "größe": "{TRUSTED_MEMO}"}}"#);
+    let out = fx.call(args.as_bytes(), None);
+    let labels = out.record.provenance.arguments.clone();
+    let allowed = expect_allow(out);
     assert_eq!(
         allowed.decision_input.context.arg_zones,
         json!({"amount_usd": 2})
     );
+    assert!(
+        labels["a/b~c"].has_untrusted_content(),
+        "too short to inherit trust"
+    );
+    assert_eq!(labels["größe"].zone(), tatarus_core::DataZone::Zone2);
 
     // An opaque property given a null its subschema does not allow is Gate 4
     // validation's own refusal, as for any declared property.
@@ -468,6 +485,126 @@ fn declared_properties_that_policy_cannot_read_are_not_undeclared() {
         let out = fx.call(arguments, None);
         expect_validate_refusal(&out, Reason::InvalidArguments);
     }
+}
+
+/// A refund to a customer: a record policy reads whose schema leaves it open, so a
+/// call may add members to it, and that declares one member policy cannot read.
+fn nested_schema() -> CompiledSchema {
+    let raw = r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["amount_usd"],
+        "properties": {
+            "amount_usd": { "type": "number", "minimum": 0 },
+            "customer": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "reply-to": { "type": "string" }
+                }
+            }
+        }
+    }"#;
+    let value = tatarus_canon::parse(raw.as_bytes(), &tatarus_canon::Limits::DEFAULT).unwrap();
+    compile(&value, &SchemaLimits::DEFAULT).unwrap()
+}
+
+/// A store that permits a customer from Zone 2 or better only.
+fn nested_policy_store(schema: &CompiledSchema) -> PolicyStore {
+    let cedar_type = to_cedar_type(&policy_type(schema));
+    let schema_text = BASE_SCHEMA
+        .replace("input: {},", &format!("input: {cedar_type},"))
+        .replace(
+            "arg_zones: {},",
+            "arg_zones: { amount_usd?: Long, customer?: Long },",
+        );
+    let parsed = PolicySchema::parse(&schema_text).unwrap();
+    let floor = PlatformFloor::load(&BundleSource {
+        policies: "",
+        version: BundleVersion(1),
+        schema: &parsed,
+        annotation_semantics: ANNOTATION_SEMANTICS,
+    })
+    .unwrap();
+    let team = TeamPolicy::load(
+        Namespace::parse("payments").unwrap(),
+        &BundleSource {
+            policies: r#"
+@id("payments.team-permit-refund")
+permit (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {
+    context.scope.contains("payments:write") &&
+    (if context.input has customer then
+        (context.arg_zones has customer && context.arg_zones.customer <= 2)
+    else
+        true)
+};
+"#,
+            version: BundleVersion(1),
+            schema: &parsed,
+            annotation_semantics: ANNOTATION_SEMANTICS,
+        },
+    )
+    .unwrap();
+    PolicyStore::new(TrustDomain::parse("corp.example").unwrap(), floor, [team]).unwrap()
+}
+
+#[test]
+fn the_name_of_a_nested_member_the_schema_does_not_declare_is_labelled() {
+    // The index has seen the page, so a value it has not seen is Zone 3.
+    let schema = nested_schema();
+    let engine = DecisionEngine::new(nested_policy_store(&schema), BudgetLedger::default());
+    let mut fx = Fixture::with(schema, engine, true);
+
+    // The names the schema declares are the schema's, not data: `name` is readable,
+    // and `reply-to` is declared but not readable. Neither is labelled, so the
+    // customer is as trusted as the values the user typed.
+    for customer in [
+        format!(r#"{{"name": "{TRUSTED_MEMO}"}}"#),
+        format!(r#"{{"name": "{TRUSTED_MEMO}", "reply-to": "{TRUSTED_MEMO}"}}"#),
+    ] {
+        let args = format!(r#"{{"amount_usd": 100.00, "customer": {customer}}}"#);
+        let allowed = expect_allow(fx.call(args.as_bytes(), None));
+        assert_eq!(
+            allowed.decision_input.context.arg_zones["customer"],
+            json!(2),
+            "{customer}"
+        );
+    }
+
+    // The schema leaves the record open, so a call may add a member, and its name is
+    // data the tool receives: the page text as a name makes the customer Zone 3, and
+    // the rule that permits Zone 2 only denies. So does a name the index never saw.
+    for name in [UNTRUSTED_MEMO, "a-name-nobody-has-seen-before-88"] {
+        let args = format!(
+            r#"{{"amount_usd": 100.00, "customer": {{"name": "{TRUSTED_MEMO}", "{name}": "{TRUSTED_MEMO}"}}}}"#
+        );
+        let out = fx.call(args.as_bytes(), None);
+        expect_deny(&out, Reason::PolicyDenied, Stage::Authorize);
+        assert!(
+            out.record.provenance.arguments["customer"].has_untrusted_content(),
+            "{name}"
+        );
+    }
+
+    // The preview has no schema: every nested name is data.
+    let key = zone_key();
+    let index = zone_index(&key, false);
+    let preview = format!(r#"{{"d": {{"{UNTRUSTED_MEMO}": "{TRUSTED_MEMO}"}}}}"#);
+    assert_eq!(
+        derive_arg_zones(preview.as_bytes(), &zone_index(&key, true), &key).unwrap(),
+        json!({"d": 3})
+    );
+    let preview = format!(r#"{{"d": {{"{TRUSTED_MEMO}": "{TRUSTED_MEMO}"}}}}"#);
+    assert_eq!(
+        derive_arg_zones(preview.as_bytes(), &index, &key).unwrap(),
+        json!({"d": 2})
+    );
 }
 
 #[test]

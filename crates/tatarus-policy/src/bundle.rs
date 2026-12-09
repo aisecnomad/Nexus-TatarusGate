@@ -623,6 +623,15 @@ impl Bundle {
         })
     }
 
+    /// Who may approve the bundle's approval rule of this identifier, or
+    /// `None` when the bundle has no approval rule of that identifier.
+    pub(crate) fn hold_approvers(&self, rule: &RuleId) -> Option<&Approvers> {
+        self.rules.values().find_map(|(id, kind)| match kind {
+            RuleKind::Hold(spec) if id == rule => Some(&spec.approvers),
+            RuleKind::Hold(_) | RuleKind::Forbid | RuleKind::Permit => None,
+        })
+    }
+
     fn rule_ids(&self) -> impl Iterator<Item = &RuleId> {
         self.rules.values().map(|(id, _)| id)
     }
