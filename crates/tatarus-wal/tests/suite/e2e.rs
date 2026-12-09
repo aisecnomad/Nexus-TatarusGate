@@ -116,17 +116,20 @@ struct Replica {
     dir: TempDir,
     source: Arc<IdentitySource>,
     config: ReplicaConfig,
+    /// The clock the replica judges statement times by, which a test can move.
+    clock: Arc<tatarus_core::ManualClock>,
     running: Option<Running>,
 }
 
 impl Replica {
     async fn start(mesh: &Mesh, n: usize, access: WalAccess, pki: &Pki) -> Self {
         let id = replica_id(n);
+        let replica_clock = clock();
         let config = ReplicaConfig {
             identity: id.clone(),
             access,
             roots: pki.roots.clone(),
-            clock: clock(),
+            clock: replica_clock.clone(),
             limits: ServerLimits {
                 // A stopped replica must not hold the test for the ten
                 // minutes a node drains for.
@@ -141,6 +144,7 @@ impl Replica {
             id,
             dir: TempDir::new().unwrap(),
             config,
+            clock: replica_clock,
             running: None,
         };
         replica.run(listener);
@@ -1132,6 +1136,36 @@ async fn a_statement_far_from_the_replicas_clock_is_refused() {
         on_the_edge.digest()
     );
     assert_eq!(cluster.held(0).await, vec![on_the_edge.digest()]);
+}
+
+#[tokio::test]
+async fn a_retry_of_a_held_statement_is_acknowledged_after_the_skew_window() {
+    // EM-H2. A writer that did not hear a quorum sends the same signed bytes
+    // again (`DispatchRecorder::retry`), and a replica that already holds them
+    // must say so, however long the retry took. The skew rule is about
+    // admitting a new statement; a held one adds nothing to the log.
+    let cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    let transport = cluster.transport(&engine(), None);
+    let held = cluster.intent(1);
+    let first = transport.append(&spec, &held, soon()).await.unwrap();
+
+    cluster.replicas[0]
+        .clock
+        .advance(MAX_STATEMENT_SKEW + Duration::from_secs(1));
+    let again = transport.append(&spec, &held, soon()).await.unwrap();
+    assert_eq!(again.digest, first.digest);
+    assert_eq!(again.position, first.position);
+    assert_eq!(cluster.held(0).await, vec![held.digest()]);
+
+    // A statement the replica does not hold, stamped as long ago, is still
+    // refused, and nothing is written.
+    let new = cluster.intent(2);
+    assert_eq!(
+        refused(transport.append(&spec, &new, soon()).await),
+        Reason::MalformedRequest
+    );
+    assert_eq!(cluster.held(0).await, vec![held.digest()]);
 }
 
 #[tokio::test]

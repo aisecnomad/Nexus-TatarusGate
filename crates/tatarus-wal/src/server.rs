@@ -283,7 +283,14 @@ async fn append(
         return refuse(Reason::RouteForbidden, Stage::Admit);
     }
 
-    if skewed(verified.statement().time(), now) {
+    // The skew rule admits new statements only. A writer that missed a quorum
+    // sends the same signed bytes again (`DispatchRecorder::retry`), however
+    // late, and a record this replica already holds is acknowledged through the
+    // store's duplicate path below, with its writer and chain checks, at its
+    // first position. Nothing is written for it (`EM-H2`).
+    if skewed(verified.statement().time(), now)
+        && state.store.position_of(&verified.digest()).is_none()
+    {
         tracing::debug!("refused a statement whose time is far from the replica's clock");
         return refuse(Reason::MalformedRequest, Stage::Validate);
     }
