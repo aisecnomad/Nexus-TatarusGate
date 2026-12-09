@@ -137,7 +137,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** `VaultBroker::release_for_egress_verified` releases a credential for a valid unexpired delegation token or call handle matching tenant, audience and optional approval digest `H`, and refuses missing proof, expired token, revoked handle, consumed handle, audience mismatch and tenant mismatch with zero vault calls.
 
-**Does not show.** Cryptographic verification of the presented delegation token JWS and call-handle MAC. The broker takes only a sealed `VerifiedReleaseProof`, which a `ReleaseProofVerifier` port produces; the repository has no production implementation of that port.
+**Does not show.** Cryptographic verification of the presented delegation token JWS and call-handle MAC. The broker asks the `ReleaseProofVerifier` port it was built with on every release; the repository has no production implementation of that port.
 
 Tests:
 - `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`

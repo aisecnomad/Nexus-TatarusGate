@@ -9,24 +9,29 @@
 //!   refresh-token rejection (`ARCH-177`), and defense-in-depth agent-response
 //!   scrubbing (`PRIN-133`, `ARCH-072`).
 //! - [`auth`]: path-traversal-safe [`VaultSecretRef`], [`CallerRole`] blocking
-//!   direct agent reads, and the proof of `ARCH-176` in two states: the
-//!   [`ReleaseProof`] claims a [`ReleaseProofVerifier`] reports
-//!   (`DelegationToken` or `CallHandle`), and the sealed
-//!   [`VerifiedReleaseProof`] that only [`VerifiedReleaseProof::verify`] makes.
+//!   direct agent reads, the [`ReleaseProofVerifier`] port that authenticates
+//!   a presented proof of `ARCH-176`, and the [`ReleaseProof`] claims
+//!   (`DelegationToken` or `CallHandle`) that port reports.
 //! - [`broker`]: [`VaultBroker`] enforcing the **250 ms** deadline (`DEP-120`),
 //!   fail-closed HTTP `503` + `Retry-After` on tool-route outages (`DEP-121`),
 //!   single **60-second** provider credential lease continuation for model
 //!   routes only (`DEP-122`), and zero vault calls on uncredentialed routes
 //!   (`ARCH-179`).
 //!
-//! # A release is reachable only through verification (`EM-05`)
+//! # A release is reachable only through the broker's own verifier (`EM-05`)
 //!
 //! [`VaultBroker::release_for_egress_verified`] is the one function that
-//! releases a credential, and it takes a [`VerifiedReleaseProof`]. Code outside
-//! this crate cannot build that type, and no function takes unsealed claims.
-//! The crate links no cryptography, so the authentication itself is the
-//! [`ReleaseProofVerifier`] port's: its documentation states what an
-//! implementation is trusted for.
+//! releases a credential. A request carries the proof as presented text; the
+//! broker asks the [`ReleaseProofVerifier`] it was built with about that text
+//! inside the release, at the release's own `now`. No function takes claims
+//! or a verification result from a caller, and no caller of a release chooses
+//! the verifier.
+//!
+//! What this does not give: the crate links no cryptography, so the
+//! authentication, the revocation answer and the redemption answer are the
+//! installed verifier's. The trust is in that one implementation and in the
+//! code that passes it to [`VaultBroker::new`]; the trait's documentation
+//! states what it is trusted for.
 
 #![forbid(unsafe_code)]
 
@@ -36,7 +41,7 @@ pub mod credential;
 
 pub use auth::{
     CallHandleProof, CallerRole, DelegationTokenProof, ExternalVaultKind, MAX_REF_LEN,
-    ReleaseProof, ReleaseProofVerifier, SecretRefError, VaultSecretRef, VerifiedReleaseProof,
+    ReleaseProof, ReleaseProofVerifier, SecretRefError, VaultSecretRef,
     compute_call_approval_digest, encode_call_approval_transcript, is_valid_proof_id,
 };
 pub use broker::{

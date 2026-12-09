@@ -223,10 +223,33 @@ pub enum CallerRole {
 ///
 /// This is the verifier's answer, not an authorization. The fields are public
 /// because the adapter behind the port has to fill them in, and nothing in
-/// this crate releases a credential against one: the broker takes only a
-/// [`VerifiedReleaseProof`]. Whether the token is revoked is not a field. The
-/// port answers that through [`ReleaseProofVerifier::is_revoked`], which
-/// refuses by default (`EM-05`):
+/// this crate takes one from a caller: a release request carries the presented
+/// text, and the broker asks its own verifier about it. Whether the token is
+/// revoked is not a field. The port answers that through
+/// [`ReleaseProofVerifier::is_revoked`], which refuses by default (`EM-05`).
+///
+/// The claims without a status field compile:
+///
+/// ```
+/// fn claims(
+///     subject: tatarus_core::Subject,
+///     audience: tatarus_core::BackendName,
+///     expires_at: tatarus_core::UnixMillis,
+/// ) -> tatarus_vault::DelegationTokenProof {
+///     tatarus_vault::DelegationTokenProof {
+///         token_id: "jti".to_owned(),
+///         subject,
+///         tenant_id: "tenant-a".to_owned(),
+///         audience,
+///         expires_at,
+///         approval_digest: None,
+///     }
+/// }
+/// ```
+///
+/// The same code with `revoked: false` added does not. (The error code is
+/// documentary: stable rustdoc does not check it. The example above differs
+/// by that one line, which is what holds the failure to this one reason.)
 ///
 /// ```compile_fail,E0560
 /// fn unrevoked_by_assertion(
@@ -270,7 +293,29 @@ pub struct DelegationTokenProof {
 /// not fields: the port answers them through
 /// [`ReleaseProofVerifier::is_revoked`] and
 /// [`ReleaseProofVerifier::is_consumed`], which both refuse by default
-/// (`EM-05`):
+/// (`EM-05`).
+///
+/// The claims without a status field compile:
+///
+/// ```
+/// fn claims(
+///     subject: tatarus_core::Subject,
+///     target_backend: tatarus_core::BackendName,
+///     expires_at: tatarus_core::UnixMillis,
+/// ) -> tatarus_vault::CallHandleProof {
+///     tatarus_vault::CallHandleProof {
+///         handle_id: "ch".to_owned(),
+///         subject,
+///         tenant_id: "tenant-a".to_owned(),
+///         target_backend,
+///         expires_at,
+///         approval_digest: None,
+///     }
+/// }
+/// ```
+///
+/// The same code with `already_consumed: false` added does not (error code
+/// documentary, as on [`DelegationTokenProof`]):
 ///
 /// ```compile_fail,E0560
 /// fn unredeemed_by_assertion(
@@ -308,9 +353,9 @@ pub struct CallHandleProof {
 /// The claims of a presented delegation token or call handle, as a
 /// [`ReleaseProofVerifier`] reports them (`ARCH-176`).
 ///
-/// Unsealed: it authorizes nothing until [`VerifiedReleaseProof::verify`] has
-/// sealed it together with the verifier's answers about revocation and
-/// redemption (`EM-05`).
+/// It authorizes nothing. No function of this crate takes one from a caller:
+/// the broker obtains it from its own verifier inside a release, together
+/// with that verifier's answers about revocation and redemption (`EM-05`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseProof {
     /// Claims of a delegation token.
@@ -369,21 +414,26 @@ impl ReleaseProof {
 /// The port that authenticates a presented proof before it can release a
 /// credential (`F101-3`, `TG-AUD-019`, `EM-05`).
 ///
+/// A host installs exactly one implementation when it builds the broker
+/// ([`crate::VaultBroker::new`]). The broker asks it inside every release, at
+/// that release's `now`, and no caller of a release can supply another.
+///
 /// # Trust assumption
 ///
 /// This crate links no cryptography and holds neither the revocation list nor
 /// the dispatch record. It cannot check a signature, a key binding, a
 /// revocation or a redemption itself, so whoever implements this trait is
 /// trusted for all four and a release is exactly as sound as that
-/// implementation. One that answers without checking brings back the hole the
-/// sealed [`VerifiedReleaseProof`] closes. Implement it once, in the trust
-/// service that hosts the broker (`ARCH-178`), over `tatarus-token`'s `verify`,
-/// the node's revocation copy and the server-side dispatch record, and review
-/// every `impl ReleaseProofVerifier` as part of the trust boundary.
+/// implementation. One that answers without checking brings back the hole
+/// `EM-05` closed. Implement it once, in the trust service that hosts the
+/// broker (`ARCH-178`), over `tatarus-token`'s `verify`, the node's revocation
+/// copy and the server-side dispatch record, and review every
+/// `impl ReleaseProofVerifier` and every call of [`crate::VaultBroker::new`]
+/// as part of the trust boundary.
 ///
 /// The port answers three questions and decides nothing. Expiry, identifier
-/// shape, single use, audience, tenant, the secret's backend binding and the
-/// approval digest `H` are the broker's own checks at release.
+/// shape, single use within this process, audience, tenant, the secret's
+/// backend binding and the approval digest `H` are the broker's own checks.
 ///
 /// The two status questions refuse by default, so an implementation that only
 /// authenticates releases nothing. An implementation whose own dependency is
@@ -410,123 +460,14 @@ pub trait ReleaseProofVerifier {
         true
     }
 
-    /// Whether the dispatch record shows that `handle`, which is good for one
-    /// call, was already redeemed at `now`. Not asked for a delegation token.
+    /// Whether the dispatch record shows that `proof`, which is good for one
+    /// call, was already redeemed at `now`. Asked for every proof the broker
+    /// treats as single-use: a call handle, and a delegation token that
+    /// carries an approval digest. Not asked for a reusable delegation token.
     ///
     /// The default answers `true`: an implementation with no dispatch record
-    /// releases nothing against a call handle (`EM-05`).
-    fn is_consumed(&self, _handle: &CallHandleProof, _now: UnixMillis) -> bool {
+    /// releases nothing against a single-use proof (`EM-05`).
+    fn is_consumed(&self, _proof: &ReleaseProof, _now: UnixMillis) -> bool {
         true
-    }
-}
-
-/// A presented proof and what a [`ReleaseProofVerifier`] answered about it,
-/// sealed (`F101-3`, `TG-AUD-019`, `EM-05`).
-///
-/// [`crate::VaultBroker::release_for_egress_verified`] is the only way to a
-/// credential and takes only this type. [`VerifiedReleaseProof::verify`] is
-/// the only code that makes one, so no release is reachable without asking
-/// the verifier.
-///
-/// Holding one is not a permit. It records the verifier's answers, "revoked"
-/// and "already redeemed" included, and the broker refuses those and makes
-/// every other check itself. The answers are as of the `now` that
-/// [`VerifiedReleaseProof::verify`] was given: verify once for each release.
-/// A request takes its proof by value and the type is not `Clone`, so one
-/// verification serves one release attempt.
-///
-/// Code that only reads one compiles:
-///
-/// ```
-/// fn subject(seen: &tatarus_vault::VerifiedReleaseProof) -> &tatarus_core::Subject {
-///     seen.as_proof().subject()
-/// }
-/// ```
-///
-/// Code outside this crate cannot write one down, because the fields are
-/// private:
-///
-/// ```compile_fail,E0451
-/// fn forge(inner: tatarus_vault::ReleaseProof) -> tatarus_vault::VerifiedReleaseProof {
-///     tatarus_vault::VerifiedReleaseProof {
-///         inner,
-///         revoked: false,
-///         consumed: false,
-///     }
-/// }
-/// ```
-///
-/// Nor can it turn claims into one:
-///
-/// ```compile_fail,E0277
-/// fn convert(claims: tatarus_vault::ReleaseProof) -> tatarus_vault::VerifiedReleaseProof {
-///     claims.into()
-/// }
-/// ```
-///
-/// Nor make one from nothing, or read one from bytes:
-///
-/// ```compile_fail,E0277
-/// let forged: tatarus_vault::VerifiedReleaseProof = Default::default();
-/// ```
-///
-/// ```compile_fail,E0277
-/// let forged: tatarus_vault::VerifiedReleaseProof = serde_json::from_str("{}").unwrap();
-/// ```
-///
-/// Nor copy one that exists:
-///
-/// ```compile_fail,E0277
-/// fn twice(seen: &tatarus_vault::VerifiedReleaseProof) -> tatarus_vault::VerifiedReleaseProof {
-///     Clone::clone(seen)
-/// }
-/// ```
-#[derive(Debug, PartialEq, Eq)]
-pub struct VerifiedReleaseProof {
-    inner: ReleaseProof,
-    revoked: bool,
-    consumed: bool,
-}
-
-impl VerifiedReleaseProof {
-    /// Asks `verifier` about `raw_proof` at `now` and seals its answers.
-    ///
-    /// `None` when the verifier does not authenticate the proof. Otherwise the
-    /// result carries the authenticated claims with the verifier's answers on
-    /// revocation and, for a call handle, on redemption. Pass it, at the same
-    /// `now`, to [`crate::VaultBroker::release_for_egress_verified`].
-    #[must_use]
-    pub fn verify(
-        verifier: &dyn ReleaseProofVerifier,
-        raw_proof: &str,
-        now: UnixMillis,
-    ) -> Option<Self> {
-        let inner = verifier.verify_proof(raw_proof, now)?;
-        let revoked = verifier.is_revoked(&inner, now);
-        let consumed = match &inner {
-            ReleaseProof::CallHandle(handle) => verifier.is_consumed(handle, now),
-            ReleaseProof::DelegationToken(_) => false,
-        };
-        Some(Self {
-            inner,
-            revoked,
-            consumed,
-        })
-    }
-
-    /// Read-only view of the authenticated claims.
-    #[must_use]
-    pub const fn as_proof(&self) -> &ReleaseProof {
-        &self.inner
-    }
-
-    /// Whether the verifier answered that the proof is revoked.
-    pub(crate) const fn is_revoked(&self) -> bool {
-        self.revoked
-    }
-
-    /// Whether the verifier answered that the call handle was already redeemed.
-    pub(crate) const fn is_consumed(&self) -> bool {
-        self.consumed
     }
 }

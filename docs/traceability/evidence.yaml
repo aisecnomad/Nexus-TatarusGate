@@ -156,8 +156,8 @@ evidence:
 
     '
   not_shown: 'Cryptographic verification of the presented delegation token JWS and call-handle MAC. The
-    broker takes only a sealed `VerifiedReleaseProof`, which a `ReleaseProofVerifier` port produces; the
-    repository has no production implementation of that port.
+    broker asks the `ReleaseProofVerifier` port it was built with on every release; the repository has
+    no production implementation of that port.
 
     '
 - requirement: ARCH-177

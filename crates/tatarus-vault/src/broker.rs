@@ -14,12 +14,11 @@ use thiserror::Error;
 use zeroize::Zeroize;
 
 use crate::auth::{
-    CallerRole, ReleaseProof, VaultSecretRef, VerifiedReleaseProof, compute_call_approval_digest,
+    CallerRole, ReleaseProof, ReleaseProofVerifier, VaultSecretRef, compute_call_approval_digest,
     is_valid_proof_id,
 };
 use crate::credential::{
-    CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,
-    MAX_SHORT_LIVED_CREDENTIAL_TTL,
+    CredentialError, CredentialKind, EgressCredential, MAX_SHORT_LIVED_CREDENTIAL_TTL,
 };
 
 /// Fixed call-path deadline for any external vault adapter or Token Vault
@@ -75,14 +74,22 @@ pub enum RouteKind {
 /// [`VaultBroker::release_for_egress_verified`], the only way to ask for a
 /// credential (`F101-3`, `TG-AUD-019`, `EM-05`).
 ///
-/// The request owns its [`VerifiedReleaseProof`], so one verification serves
-/// one release attempt and the request is not `Clone`. No request type carries
-/// unsealed claims:
+/// It carries the proof as the text that was presented. The broker asks the
+/// verifier it was built with about that text inside the release, so a request
+/// has no field for claims, for a verification result or for a verifier, and
+/// no request type that had one exists. (Error codes on `compile_fail`
+/// examples in this crate are documentary: stable rustdoc does not check
+/// them. Each of these two is a single `use`, so it can fail for one reason
+/// only.)
 ///
 /// ```compile_fail,E0432
 /// use tatarus_vault::CredentialReleaseRequest;
 /// ```
-#[derive(Debug)]
+///
+/// ```compile_fail,E0432
+/// use tatarus_vault::VerifiedReleaseProof;
+/// ```
+#[derive(Clone)]
 pub struct VerifiedCredentialReleaseRequest<'a> {
     /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
     ///
@@ -103,10 +110,10 @@ pub struct VerifiedCredentialReleaseRequest<'a> {
     pub requires_brokered_credential: bool,
     /// External vault secret reference (present when `requires_brokered_credential`).
     pub secret_ref: Option<&'a VaultSecretRef>,
-    /// Delegation token or call handle authorizing release (`ARCH-176`), as
-    /// [`VerifiedReleaseProof::verify`] sealed it at this release's `now`.
-    /// `None` when nothing was presented or the verifier did not authenticate it.
-    pub proof: Option<VerifiedReleaseProof>,
+    /// The delegation token or call handle exactly as it was presented
+    /// (`ARCH-176`), or `None` when nothing was. The broker's verifier
+    /// authenticates it at the release's `now` (`EM-05`). `Debug` redacts it.
+    pub presented_proof: Option<&'a str>,
     /// Optional caller assertion of the approval digest `H` the proof must
     /// carry. It can only tighten a release: on a route registered through
     /// [`VaultBroker::require_approval_for_route`] or
@@ -123,6 +130,27 @@ pub struct VerifiedCredentialReleaseRequest<'a> {
     /// the broker can recompute `H` from the value it is given but cannot
     /// check that the value describes the request actually sent.
     pub action_digest: Option<Sha256Digest>,
+}
+
+impl fmt::Debug for VerifiedCredentialReleaseRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedCredentialReleaseRequest")
+            .field("caller_role", &self.caller_role)
+            .field("route_kind", &self.route_kind)
+            .field("target_backend", &self.target_backend)
+            .field(
+                "requires_brokered_credential",
+                &self.requires_brokered_credential,
+            )
+            .field("secret_ref", &self.secret_ref)
+            .field(
+                "presented_proof",
+                &self.presented_proof.map(|_| "<redacted>"),
+            )
+            .field("required_approval_digest", &self.required_approval_digest)
+            .field("action_digest", &self.action_digest)
+            .finish()
+    }
 }
 
 /// SHA-256 provider the broker uses to recompute approval digests `H` per call
@@ -217,6 +245,11 @@ pub enum VaultDenyReason {
     DirectAgentReadForbidden,
     /// No delegation token or call handle was presented (`ARCH-176`).
     MissingProof,
+    /// A proof was presented and the broker's verifier did not authenticate it
+    /// (`ARCH-176`, `EM-05`). For the audit record only: the status and the
+    /// public reason are those of [`Self::MissingProof`], so the presenter
+    /// cannot tell the two apart.
+    UnauthenticatedProof,
     /// Presented delegation token or call handle is expired (`ARCH-176`).
     ExpiredProof,
     /// Presented delegation token or call handle is revoked (`ARCH-176`).
@@ -261,6 +294,7 @@ pub struct VaultOutage {
 
 /// Outcome of [`VaultBroker::release_for_egress_verified`].
 #[derive(Debug)]
+#[must_use = "a release outcome that is not read forwards a call nobody authorized or drops a refusal"]
 pub enum ReleaseOutcome {
     /// Target route does not need a brokered credential (`ARCH-179`); zero
     /// vault calls were made.
@@ -357,16 +391,42 @@ impl SecretBindingKey {
     }
 }
 
+/// A route: the backend a call targets and the secret it is served with.
+type RouteKey = (BackendName, SecretBindingKey);
+
 /// Egress credential broker coordinating external vault adapters (`PRIN-133`,
 /// `ARCH-071`, `ARCH-072`, `ARCH-176..179`, `DEP-120..122`, `RMP-058`).
+///
+/// A broker is built with the one [`ReleaseProofVerifier`] it will ever ask
+/// (`EM-05`), so there is no broker without one and no `Default`:
+///
+/// ```
+/// use tatarus_vault::{DEFAULT_MAX_CREDENTIAL_TTL, ReleaseProofVerifier, VaultBroker};
+///
+/// fn build(verifier: Box<dyn ReleaseProofVerifier + Send + Sync>) -> VaultBroker {
+///     VaultBroker::new(DEFAULT_MAX_CREDENTIAL_TTL, verifier)
+/// }
+/// ```
+///
+/// The same code without a verifier does not compile (error code documentary
+/// on stable; the example above differs by that one call):
+///
+/// ```compile_fail,E0599
+/// use tatarus_vault::{DEFAULT_MAX_CREDENTIAL_TTL, ReleaseProofVerifier, VaultBroker};
+///
+/// fn build(verifier: Box<dyn ReleaseProofVerifier + Send + Sync>) -> VaultBroker {
+///     VaultBroker::default()
+/// }
+/// ```
 pub struct VaultBroker {
+    verifier: Box<dyn ReleaseProofVerifier + Send + Sync>,
     max_credential_ttl: Duration,
-    model_leases: BTreeMap<VaultSecretRef, ModelLeaseEntry>,
+    model_leases: BTreeMap<RouteKey, ModelLeaseEntry>,
     secret_backend_bindings: BTreeMap<SecretBindingKey, BackendName>,
     strict_backend_binding: bool,
-    approval_required_routes: BTreeSet<(BackendName, SecretBindingKey)>,
-    route_approval_digests: BTreeMap<(BackendName, SecretBindingKey), Sha256Digest>,
-    model_routes: BTreeSet<(BackendName, SecretBindingKey)>,
+    approval_required_routes: BTreeSet<RouteKey>,
+    route_approval_digests: BTreeMap<RouteKey, Sha256Digest>,
+    model_routes: BTreeSet<RouteKey>,
     consumed_single_use: BTreeMap<SingleUseKey, UnixMillis>,
     tracked_per_tenant: BTreeMap<String, usize>,
     /// The latest `now` of any release that reached the single-use tracker. The
@@ -377,18 +437,22 @@ pub struct VaultBroker {
     approval_hasher: Option<ApprovalHasher>,
 }
 
-impl Default for VaultBroker {
-    fn default() -> Self {
-        Self::new(DEFAULT_MAX_CREDENTIAL_TTL)
-    }
-}
-
 impl VaultBroker {
     /// Creates a broker enforcing `max_credential_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`
-    /// (`ARCH-177`).
+    /// (`ARCH-177`), which asks `verifier`, and only `verifier`, about every
+    /// proof presented to it (`EM-05`).
+    ///
+    /// The verifier is fixed here for the life of the broker: no release
+    /// request can name another. See [`ReleaseProofVerifier`] for what the
+    /// implementation is trusted for; this call is where a host places that
+    /// trust.
     #[must_use]
-    pub fn new(max_credential_ttl: Duration) -> Self {
+    pub fn new(
+        max_credential_ttl: Duration,
+        verifier: Box<dyn ReleaseProofVerifier + Send + Sync>,
+    ) -> Self {
         Self {
+            verifier,
             max_credential_ttl: max_credential_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL),
             model_leases: BTreeMap::new(),
             secret_backend_bindings: BTreeMap::new(),
@@ -501,6 +565,15 @@ impl VaultBroker {
             .insert((backend, SecretBindingKey::of(secret_ref)));
     }
 
+    /// Withdraws a [`Self::register_model_route`] registration and drops the
+    /// route's outage lease, so the route is a tool backend from the next
+    /// release on and a later registration starts without a lease.
+    pub fn unregister_model_route(&mut self, backend: BackendName, secret_ref: &VaultSecretRef) {
+        let route_key = (backend, SecretBindingKey::of(secret_ref));
+        self.model_routes.remove(&route_key);
+        self.model_leases.remove(&route_key);
+    }
+
     /// Configured short-lived credential ceiling (`<= 15 minutes`).
     #[must_use]
     pub const fn max_credential_ttl(&self) -> Duration {
@@ -511,10 +584,11 @@ impl VaultBroker {
     /// short-lived third-party credential strictly for egress injection
     /// (`F101-3`, `TG-AUD-019`, `EM-05`).
     ///
-    /// This is the only release path. It takes the request by value and with
-    /// it the [`VerifiedReleaseProof`] that [`VerifiedReleaseProof::verify`]
-    /// sealed, so a release cannot be reached without asking a
-    /// [`crate::ReleaseProofVerifier`], and each release asks it again:
+    /// This is the only release path. The broker itself asks the verifier it
+    /// was built with about the presented text, on every call and at this
+    /// call's `now`: whether it is authentic, whether it is revoked and, for a
+    /// single-use proof, whether it was already redeemed. No answer is carried
+    /// from an earlier call and none is taken from the caller.
     ///
     /// ```
     /// use tatarus_vault::{
@@ -531,7 +605,9 @@ impl VaultBroker {
     /// }
     /// ```
     ///
-    /// The path that took unsealed claims no longer exists:
+    /// The path that took claims no longer exists. (The error code is
+    /// documentary on stable; the example above differs by the method name
+    /// alone.)
     ///
     /// ```compile_fail,E0599
     /// use tatarus_vault::{
@@ -549,7 +625,10 @@ impl VaultBroker {
     /// ```
     ///
     /// So claims that nobody verified, with the favourable answers written in
-    /// by hand, release nothing: this compiled before `EM-05` was closed.
+    /// by hand, release nothing. This compiled before `EM-05` was closed; it
+    /// now fails for several reasons at once (the raw request type, the
+    /// `revoked` field and the raw method are all gone), each of which has
+    /// its own single-reason example in this crate.
     ///
     /// ```compile_fail
     /// use tatarus_core::{BackendName, Subject, UnixMillis};
@@ -591,6 +670,31 @@ impl VaultBroker {
     ///     )
     /// }
     /// ```
+    ///
+    /// Nor can claims be put where the presented text goes: the field is a
+    /// `&str`. (The error code is documentary on stable; the example after
+    /// this one differs by the type of that one argument and compiles.)
+    ///
+    /// ```compile_fail,E0308
+    /// fn smuggle<'a>(
+    ///     mut request: tatarus_vault::VerifiedCredentialReleaseRequest<'a>,
+    ///     claims: &'a tatarus_vault::ReleaseProof,
+    /// ) -> tatarus_vault::VerifiedCredentialReleaseRequest<'a> {
+    ///     request.presented_proof = Some(claims);
+    ///     request
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// fn present<'a>(
+    ///     mut request: tatarus_vault::VerifiedCredentialReleaseRequest<'a>,
+    ///     text: &'a str,
+    /// ) -> tatarus_vault::VerifiedCredentialReleaseRequest<'a> {
+    ///     request.presented_proof = Some(text);
+    ///     request
+    /// }
+    /// ```
+    #[must_use = "a release outcome that is not read forwards a call nobody authorized or drops a refusal"]
     pub fn release_for_egress_verified(
         &mut self,
         request: VerifiedCredentialReleaseRequest<'_>,
@@ -619,17 +723,24 @@ impl VaultBroker {
             };
         };
 
-        // 3. Validate delegation token or call handle (`ARCH-176`). Only what
-        //    a `ReleaseProofVerifier` answered reaches this point (`EM-05`).
-        let Some(verified) = request.proof.as_ref() else {
+        // 3. Validate delegation token or call handle (`ARCH-176`). The broker
+        //    asks its own verifier, now, on every call (`EM-05`).
+        let Some(presented) = request.presented_proof else {
             return ReleaseOutcome::Denied {
                 http_status: 401,
                 reason: Reason::InvalidToken,
                 detail: VaultDenyReason::MissingProof,
             };
         };
-        let proof = verified.as_proof();
-        if verified.is_revoked() {
+        let Some(claims) = self.verifier.verify_proof(presented, now) else {
+            return ReleaseOutcome::Denied {
+                http_status: 401,
+                reason: Reason::InvalidToken,
+                detail: VaultDenyReason::UnauthenticatedProof,
+            };
+        };
+        let proof = &claims;
+        if self.verifier.is_revoked(proof, now) {
             return ReleaseOutcome::Denied {
                 http_status: 401,
                 reason: Reason::Revoked,
@@ -677,7 +788,7 @@ impl VaultBroker {
         }
         self.evict_expired_single_use(tracker_now);
         if let Some((key, _)) = &single_use
-            && (verified.is_consumed()
+            && (self.verifier.is_consumed(proof, now)
                 || self
                     .consumed_single_use
                     .get(key)
@@ -850,7 +961,7 @@ impl VaultBroker {
                     let lease_expires_at = UnixMillis(cred.expires_at().0.min(max_lease_end.0));
                     let lease_cred = cred.clone_for_model_lease(cred.expires_at());
                     self.store_model_lease(
-                        secret_ref.clone(),
+                        route_key,
                         ModelLeaseEntry {
                             issued_at: now,
                             credential: lease_cred,
@@ -872,12 +983,14 @@ impl VaultBroker {
                     err,
                     VaultError::SecretNotFound | VaultError::NonCompliantCredential(_)
                 ) {
-                    self.model_leases.remove(secret_ref);
+                    // The secret itself is bad: no route keeps a lease on it.
+                    self.model_leases
+                        .retain(|(_, secret), _| *secret != route_key.1);
                 }
                 if route_kind == RouteKind::ModelProvider
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
                 {
-                    let lease_hit = self.model_leases.get(secret_ref).and_then(|entry| {
+                    let lease_hit = self.model_leases.get(&route_key).and_then(|entry| {
                         if entry.issued_at <= now
                             && now <= entry.lease_expires_at
                             && now < entry.credential.expires_at()
@@ -899,7 +1012,7 @@ impl VaultBroker {
                         };
                     }
                     // Discard the lease after a rollback or expiration.
-                    self.model_leases.remove(secret_ref);
+                    self.model_leases.remove(&route_key);
                 }
 
                 ReleaseOutcome::Outage(VaultOutage {
@@ -961,7 +1074,7 @@ impl VaultBroker {
         }
     }
 
-    fn store_model_lease(&mut self, key: VaultSecretRef, entry: ModelLeaseEntry) {
+    fn store_model_lease(&mut self, key: RouteKey, entry: ModelLeaseEntry) {
         if self.model_leases.len() >= MAX_MODEL_LEASES
             && !self.model_leases.contains_key(&key)
             && let Some(oldest) = self

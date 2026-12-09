@@ -10,12 +10,12 @@ use tatarus_core::{BackendName, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_vault::{
     CallHandleProof, CallerRole, CredentialError, CredentialKind, DelegationTokenProof,
     ExternalVaultKind, InMemoryExternalVault, MODEL_ROUTE_OUTAGE_LEASE, RawVaultReply,
-    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason,
-    VaultError, VaultSecretRef, VerifiedCredentialReleaseRequest,
+    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultDenyReason, VaultError,
+    VaultSecretRef, VerifiedCredentialReleaseRequest,
 };
 
 mod common;
-use common::ProofIssuer;
+use common::{ProofIssuer, deterministic_digest};
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 
@@ -29,17 +29,6 @@ fn subject() -> Subject {
 
 fn secret_ref(kind: ExternalVaultKind, tenant: &str, path: &str) -> VaultSecretRef {
     VaultSecretRef::new(kind, tenant, path).unwrap()
-}
-
-/// Test-only transcript commitment (distinct inputs map to distinct 32-byte digests).
-fn deterministic_digest(transcript: &[u8]) -> Sha256Digest {
-    let mut acc = [0_u8; 32];
-    for chunk in transcript.chunks(32) {
-        for (slot, &b) in acc.iter_mut().zip(chunk) {
-            *slot = slot.wrapping_mul(31).wrapping_add(b);
-        }
-    }
-    Sha256Digest::from_bytes(acc)
 }
 
 /// Issues a delegation token and gives back the text its holder presents.
@@ -86,8 +75,8 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
         },
     );
 
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
 
     // 1. Valid delegation token succeeds (`ARCH-071`, `ARCH-176`, `RMP-058`).
     let tok = valid_token(
@@ -103,7 +92,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
             target_backend: &target,
             requires_brokered_credential: true,
             secret_ref: Some(&sref),
-            proof: issuer.verify(&tok, T0),
+            presented_proof: Some(&tok),
             required_approval_digest: None,
             action_digest: None,
         },
@@ -143,7 +132,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&handle, T0),
+                presented_proof: Some(&handle),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -164,7 +153,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: None,
+                presented_proof: None,
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -188,7 +177,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&expired_tok, T0),
+                presented_proof: Some(&expired_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -220,7 +209,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&revoked_handle, T0),
+                presented_proof: Some(&revoked_handle),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -249,7 +238,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&cross_tenant, T0),
+                presented_proof: Some(&cross_tenant),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -278,7 +267,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&wrong_aud, T0),
+                presented_proof: Some(&wrong_aud),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -302,7 +291,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&tok, T0),
+                presented_proof: Some(&tok),
                 required_approval_digest: Some(req_digest),
                 action_digest: None,
             },
@@ -341,8 +330,8 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
         },
     );
 
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     let tok = valid_token(
         &mut issuer,
         "tenant-a",
@@ -359,7 +348,7 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&tok, T0),
+                presented_proof: Some(&tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -383,7 +372,7 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
             target_backend: &target,
             requires_brokered_credential: true,
             secret_ref: Some(&sref),
-            proof: issuer.verify(&tok, T0),
+            presented_proof: Some(&tok),
             required_approval_digest: None,
             action_digest: None,
         },
@@ -445,8 +434,8 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
         },
     );
 
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     let tok = valid_token(
         &mut issuer,
         "tenant-a",
@@ -463,7 +452,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref_refresh),
-                proof: issuer.verify(&tok, T0),
+                presented_proof: Some(&tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -487,7 +476,7 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref_long),
-                proof: issuer.verify(&tok, T0),
+                presented_proof: Some(&tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -536,10 +525,10 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
         },
     );
 
-    let mut broker = VaultBroker::default();
+    let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     // Only a registered route is served as a model route (`EM-05`).
     broker.register_model_route(model_backend.clone(), &model_ref);
-    let mut issuer = ProofIssuer::new();
     let tool_tok = valid_token(
         &mut issuer,
         "tenant-a",
@@ -562,7 +551,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 target_backend: &tool_backend,
                 requires_brokered_credential: false,
                 secret_ref: None,
-                proof: issuer.verify(&tool_tok, T0),
+                presented_proof: Some(&tool_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -583,7 +572,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 target_backend: &tool_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&tool_ref),
-                proof: issuer.verify(&tool_tok, T0),
+                presented_proof: Some(&tool_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -603,7 +592,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 target_backend: &model_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&model_ref),
-                proof: issuer.verify(&model_tok, T0),
+                presented_proof: Some(&model_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -626,7 +615,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 target_backend: &tool_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&tool_ref),
-                proof: issuer.verify(&tool_tok, T0.plus(Duration::from_secs(1))),
+                presented_proof: Some(&tool_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -649,7 +638,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 target_backend: &tool_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&tool_ref),
-                proof: issuer.verify(&tool_tok, T0.plus(Duration::from_secs(2))),
+                presented_proof: Some(&tool_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -671,7 +660,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 target_backend: &model_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&model_ref),
-                proof: issuer.verify(&model_tok, T0.plus(MODEL_ROUTE_OUTAGE_LEASE)),
+                presented_proof: Some(&model_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -693,7 +682,7 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
                 target_backend: &model_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&model_ref),
-                proof: issuer.verify(&model_tok, T0.plus(Duration::from_millis(60_001))),
+                presented_proof: Some(&model_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -784,13 +773,13 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
         T0.plus(Duration::from_secs(120)),
     );
     // The same token presented again: every release verifies it afresh.
-    let request = |now: UnixMillis| VerifiedCredentialReleaseRequest {
+    let request = VerifiedCredentialReleaseRequest {
         caller_role: CallerRole::EgressGateway,
         route_kind: RouteKind::ModelProvider,
         target_backend: &target,
         requires_brokered_credential: true,
         secret_ref: Some(&sref),
-        proof: issuer.verify(&proof, now),
+        presented_proof: Some(&proof),
         required_approval_digest: None,
         action_digest: None,
     };
@@ -815,11 +804,11 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
             T0,
         ),
     ] {
-        let mut broker = VaultBroker::default();
+        let mut broker = issuer.broker();
         broker.register_model_route(target.clone(), &sref);
         vault.forced_error = None;
         assert!(matches!(
-            broker.release_for_egress_verified(request(T0), &mut vault, T0),
+            broker.release_for_egress_verified(request.clone(), &mut vault, T0),
             ReleaseOutcome::Released {
                 served_from_model_lease: false,
                 ..
@@ -827,12 +816,12 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
         ));
         vault.forced_error = Some(error);
         assert!(matches!(
-            broker.release_for_egress_verified(request(now), &mut vault, now),
+            broker.release_for_egress_verified(request.clone(), &mut vault, now),
             ReleaseOutcome::Outage(_)
         ));
         vault.forced_error = Some(VaultError::Unavailable);
         assert!(matches!(
-            broker.release_for_egress_verified(request(T0), &mut vault, T0),
+            broker.release_for_egress_verified(request.clone(), &mut vault, T0),
             ReleaseOutcome::Outage(_)
         ));
     }
@@ -840,11 +829,11 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
     // Control: the same route does continue on a lease that was neither
     // invalidated nor used outside its life, so the outages above are the
     // lease being refused and not the route being a tool route.
-    let mut broker = VaultBroker::default();
+    let mut broker = issuer.broker();
     broker.register_model_route(target.clone(), &sref);
     vault.forced_error = None;
     assert!(matches!(
-        broker.release_for_egress_verified(request(T0), &mut vault, T0),
+        broker.release_for_egress_verified(request.clone(), &mut vault, T0),
         ReleaseOutcome::Released {
             served_from_model_lease: false,
             ..
@@ -852,7 +841,7 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
     ));
     vault.forced_error = Some(VaultError::Unavailable);
     assert!(matches!(
-        broker.release_for_egress_verified(request(T0), &mut vault, T0),
+        broker.release_for_egress_verified(request.clone(), &mut vault, T0),
         ReleaseOutcome::Released {
             served_from_model_lease: true,
             ..
@@ -892,8 +881,8 @@ fn raw_vault_reply_and_stored_secret_redact_debug_and_zeroize_headers() {
     let mut vault = InMemoryExternalVault::new();
     vault.insert(sref.clone(), stored);
 
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     let tok = valid_token(
         &mut issuer,
         "tenant-a",
@@ -907,7 +896,7 @@ fn raw_vault_reply_and_stored_secret_redact_debug_and_zeroize_headers() {
             target_backend: &target,
             requires_brokered_credential: true,
             secret_ref: Some(&sref),
-            proof: issuer.verify(&tok, T0),
+            presented_proof: Some(&tok),
             required_approval_digest: None,
             action_digest: None,
         },
@@ -993,11 +982,12 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         },
     );
 
-    let mut broker = VaultBroker::default()
+    let mut issuer = ProofIssuer::new();
+    let mut broker = issuer
+        .broker()
         .with_strict_backend_binding(true)
         .with_approval_hasher(deterministic_digest);
     broker.bind_secret_to_backend(&stripe_ref, stripe_backend.clone());
-    let mut issuer = ProofIssuer::new();
 
     let weather_tok = valid_token(
         &mut issuer,
@@ -1013,7 +1003,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 target_backend: &weather_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&stripe_ref),
-                proof: issuer.verify(&weather_tok, T0),
+                presented_proof: Some(&weather_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -1035,7 +1025,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 target_backend: &weather_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&unbound_ref),
-                proof: issuer.verify(&weather_tok, T0),
+                presented_proof: Some(&weather_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -1098,7 +1088,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 target_backend: &stripe_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&stripe_ref),
-                proof: issuer.verify(&unapproved_tok, T0),
+                presented_proof: Some(&unapproved_tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -1120,7 +1110,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 target_backend: &stripe_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&stripe_ref),
-                proof: issuer.verify(&unapproved_tok, T0),
+                presented_proof: Some(&unapproved_tok),
                 required_approval_digest: None,
                 action_digest: Some(action_digest),
             },
@@ -1158,7 +1148,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                     target_backend: &stripe_backend,
                     requires_brokered_credential: true,
                     secret_ref: Some(&stripe_ref),
-                    proof: issuer.verify(&approved_handle, T0),
+                    presented_proof: Some(&approved_handle),
                     required_approval_digest: Some(expected_h),
                     action_digest: presented_action,
                 },
@@ -1181,7 +1171,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
             target_backend: &stripe_backend,
             requires_brokered_credential: true,
             secret_ref: Some(&stripe_ref),
-            proof: issuer.verify(&approved_handle, T0),
+            presented_proof: Some(&approved_handle),
             required_approval_digest: None,
             action_digest: Some(action_digest),
         },
@@ -1202,7 +1192,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 target_backend: &stripe_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&stripe_ref),
-                proof: issuer.verify(&approved_handle, T0.plus(Duration::from_secs(1))),
+                presented_proof: Some(&approved_handle),
                 required_approval_digest: None,
                 action_digest: Some(action_digest),
             },
@@ -1236,7 +1226,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         }
     }
 
-    let mut plain_broker = VaultBroker::default();
+    let mut plain_broker = issuer.broker();
     let mut slow_vault = LyingSlowVault;
     let tok = valid_token(
         &mut issuer,
@@ -1252,7 +1242,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
                 target_backend: &stripe_backend,
                 requires_brokered_credential: true,
                 secret_ref: Some(&stripe_ref),
-                proof: issuer.verify(&tok, T0),
+                presented_proof: Some(&tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -1284,9 +1274,9 @@ fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
         },
     );
 
-    let mut broker = VaultBroker::default();
-    broker.bind_secret_to_backend(&sref, target.clone());
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
+    broker.bind_secret_to_backend(&sref, target.clone());
     let tok = valid_token(
         &mut issuer,
         "tenant-a",
@@ -1301,7 +1291,7 @@ fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&tok, T0),
+                presented_proof: Some(&tok),
                 required_approval_digest: None,
                 action_digest: None,
             },

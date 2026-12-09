@@ -9,8 +9,8 @@ use proptest::prelude::*;
 use tatarus_core::{BackendName, Subject, UnixMillis};
 use tatarus_vault::{
     CallerRole, CredentialKind, DelegationTokenProof, ExternalVaultKind, InMemoryExternalVault,
-    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultError,
-    VaultSecretRef, VerifiedCredentialReleaseRequest,
+    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultError, VaultSecretRef,
+    VerifiedCredentialReleaseRequest,
 };
 
 mod common;
@@ -46,7 +46,7 @@ proptest! {
             approval_digest: None,
         }));
 
-        let mut broker = VaultBroker::default();
+        let mut broker = issuer.broker();
         let outcome = broker.release_for_egress_verified(
             VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
@@ -54,7 +54,7 @@ proptest! {
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&tok, T0),
+                presented_proof: Some(&tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -104,25 +104,36 @@ proptest! {
             approval_digest: None,
         }));
 
-        let mut broker = VaultBroker::default();
+        let mut broker = issuer.broker();
         // The route is a registered model route; what varies is the kind the
         // request declares, and a request that declares a tool backend never
         // uses the lease (`EM-05`).
         broker.register_model_route(target.clone(), &sref);
         // Warm lease at T0.
-        let _ = broker.release_for_egress_verified(
+        let warm = broker.release_for_egress_verified(
             VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind,
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&tok, T0),
+                presented_proof: Some(&tok),
                 required_approval_digest: None,
                 action_digest: None,
             },
             &mut vault,
             T0,
+        );
+        // The warm-up is a live release on either kind of route.
+        prop_assert!(
+            matches!(
+                warm,
+                ReleaseOutcome::Released {
+                    served_from_model_lease: false,
+                    ..
+                }
+            ),
+            "{warm:?}"
         );
 
         // Vault goes down.
@@ -134,7 +145,7 @@ proptest! {
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: issuer.verify(&tok, T0.plus(Duration::from_millis(elapsed_ms))),
+                presented_proof: Some(&tok),
                 required_approval_digest: None,
                 action_digest: None,
             },

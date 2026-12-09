@@ -77,12 +77,11 @@ fn handle(issuer: &mut ProofIssuer, id: &str, expires_at: UnixMillis) -> String 
     handle_for(issuer, TENANT_A, id, expires_at)
 }
 
-/// Presents `presented` as a gateway would: the crate verifies it through the
-/// issuer's port at `now`, and the broker decides at the same `now`.
+/// Presents `presented` as a gateway would: the broker asks the issuer it was
+/// built with and decides, at `now`.
 fn release(
     broker: &mut VaultBroker,
     vault: &mut InMemoryExternalVault,
-    issuer: &ProofIssuer,
     sref: &VaultSecretRef,
     presented: &str,
     route_kind: RouteKind,
@@ -96,7 +95,7 @@ fn release(
             target_backend: &target,
             requires_brokered_credential: true,
             secret_ref: Some(sref),
-            proof: issuer.verify(presented, now),
+            presented_proof: Some(presented),
             required_approval_digest: None,
             action_digest: None,
         },
@@ -128,15 +127,7 @@ fn fill_tracker(
     let sref = secret_ref_for(tenant);
     for i in 0..count {
         let proof = handle_for(issuer, tenant, &format!("filler-{i}"), expires_at);
-        let out = release(
-            broker,
-            vault,
-            issuer,
-            &sref,
-            &proof,
-            RouteKind::ToolBackend,
-            T0,
-        );
+        let out = release(broker, vault, &sref, &proof, RouteKind::ToolBackend, T0);
         assert!(released(&out), "{tenant} filler {i}: {out:?}");
     }
 }
@@ -163,10 +154,10 @@ fn the_per_tenant_share_is_half_of_the_tracker() {
 fn full_tracker_fails_closed_and_never_evicts_a_live_consumed_handle() {
     let (sref_a, sref_b) = (secret_ref_for(TENANT_A), secret_ref_for(TENANT_B));
     let mut vault = vault_with_secrets(&[&sref_a, &sref_b]);
-    let mut broker = VaultBroker::default();
+    let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     // The refusals below are checked on a tool route and on a model route.
     broker.register_model_route(backend(), &sref_a);
-    let mut issuer = ProofIssuer::new();
     let expires_at = T0.plus(Duration::from_secs(60));
 
     // H1 is redeemed first, so it is the earliest-expiring entry in the tracker.
@@ -174,7 +165,6 @@ fn full_tracker_fails_closed_and_never_evicts_a_live_consumed_handle() {
     let first = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref_a,
         &h1,
         RouteKind::ToolBackend,
@@ -204,15 +194,7 @@ fn full_tracker_fails_closed_and_never_evicts_a_live_consumed_handle() {
     let fetches = vault.fetch_count;
     for route_kind in [RouteKind::ToolBackend, RouteKind::ModelProvider] {
         let fresh = handle(&mut issuer, "fresh", expires_at);
-        let outcome = release(
-            &mut broker,
-            &mut vault,
-            &issuer,
-            &sref_a,
-            &fresh,
-            route_kind,
-            T0,
-        );
+        let outcome = release(&mut broker, &mut vault, &sref_a, &fresh, route_kind, T0);
         assert_outage(&outcome, &VaultError::CallHandleTrackerFull);
     }
     assert_eq!(vault.fetch_count, fetches);
@@ -221,7 +203,6 @@ fn full_tracker_fails_closed_and_never_evicts_a_live_consumed_handle() {
     let again = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref_a,
         &h1,
         RouteKind::ToolBackend,
@@ -241,8 +222,8 @@ fn one_tenant_cannot_fill_the_tracker_for_another() {
     // handle is still released.
     let (sref_a, sref_b) = (secret_ref_for(TENANT_A), secret_ref_for(TENANT_B));
     let mut vault = vault_with_secrets(&[&sref_a, &sref_b]);
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     let expires_at = T0.plus(Duration::from_secs(60));
     fill_tracker(
         &mut broker,
@@ -258,7 +239,6 @@ fn one_tenant_cannot_fill_the_tracker_for_another() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref_a,
         &more,
         RouteKind::ToolBackend,
@@ -274,7 +254,6 @@ fn one_tenant_cannot_fill_the_tracker_for_another() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref_b,
         &other,
         RouteKind::ToolBackend,
@@ -287,8 +266,8 @@ fn one_tenant_cannot_fill_the_tracker_for_another() {
 fn expired_entries_free_tracker_capacity_at_their_expiry() {
     let (sref_a, sref_b) = (secret_ref_for(TENANT_A), secret_ref_for(TENANT_B));
     let mut vault = vault_with_secrets(&[&sref_a, &sref_b]);
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     let expiry = T0.plus(Duration::from_secs(30));
     fill_tracker(
         &mut broker,
@@ -313,7 +292,6 @@ fn expired_entries_free_tracker_capacity_at_their_expiry() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref_a,
         &early,
         RouteKind::ToolBackend,
@@ -326,7 +304,6 @@ fn expired_entries_free_tracker_capacity_at_their_expiry() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref_a,
         &fresh,
         RouteKind::ToolBackend,
@@ -360,15 +337,7 @@ fn fill_tracker_at(
             &format!("refill-{i}"),
             now.plus(Duration::from_secs(30)),
         );
-        let out = release(
-            broker,
-            vault,
-            issuer,
-            &sref,
-            &proof,
-            RouteKind::ToolBackend,
-            now,
-        );
+        let out = release(broker, vault, &sref, &proof, RouteKind::ToolBackend, now);
         assert!(released(&out), "{tenant} refill {i}: {out:?}");
     }
 }
@@ -377,8 +346,8 @@ fn fill_tracker_at(
 fn a_single_use_proof_cannot_claim_a_life_past_the_mint_bound() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     let bound = T0.plus(MAX_SINGLE_USE_PROOF_LIFETIME);
 
     // A day-long handle would hold its tracker entry for a day.
@@ -390,7 +359,6 @@ fn a_single_use_proof_cannot_claim_a_life_past_the_mint_bound() {
         let out = release(
             &mut broker,
             &mut vault,
-            &issuer,
             &sref,
             &proof,
             RouteKind::ToolBackend,
@@ -404,7 +372,6 @@ fn a_single_use_proof_cannot_claim_a_life_past_the_mint_bound() {
         let out = release(
             &mut broker,
             &mut vault,
-            &issuer,
             &sref,
             &token,
             RouteKind::ToolBackend,
@@ -422,7 +389,6 @@ fn a_single_use_proof_cannot_claim_a_life_past_the_mint_bound() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref,
         &at_bound,
         RouteKind::ToolBackend,
@@ -449,18 +415,17 @@ fn a_clock_that_runs_backwards_does_not_bring_back_an_evicted_proof() {
     // evicts it; P presented again at its expiry - 1 ms must not be released.
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     let expiry = T0.plus(Duration::from_secs(60));
     for proof in [
         handle(&mut issuer, "p-handle", expiry),
         approval_token(&mut issuer, "p-token", expiry),
     ] {
-        let mut broker_for_proof = VaultBroker::default();
+        let mut broker_for_proof = issuer.broker();
         let first = release(
             &mut broker_for_proof,
             &mut vault,
-            &issuer,
             &sref,
             &proof,
             RouteKind::ToolBackend,
@@ -472,7 +437,6 @@ fn a_clock_that_runs_backwards_does_not_bring_back_an_evicted_proof() {
         let out = release(
             &mut broker_for_proof,
             &mut vault,
-            &issuer,
             &sref,
             &other,
             RouteKind::ToolBackend,
@@ -485,7 +449,6 @@ fn a_clock_that_runs_backwards_does_not_bring_back_an_evicted_proof() {
         let replay = release(
             &mut broker_for_proof,
             &mut vault,
-            &issuer,
             &sref,
             &proof,
             RouteKind::ToolBackend,
@@ -502,7 +465,6 @@ fn a_clock_that_runs_backwards_does_not_bring_back_an_evicted_proof() {
     assert!(released(&release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref,
         &h,
         RouteKind::ToolBackend,
@@ -514,8 +476,8 @@ fn a_clock_that_runs_backwards_does_not_bring_back_an_evicted_proof() {
 fn a_handle_flagged_as_already_consumed_is_refused_before_the_vault() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     // The broker has never seen this handle: only the dispatch record, which
     // the verifier port reads, knows that it was redeemed.
     let flagged = handle(&mut issuer, "flagged", T0.plus(Duration::from_secs(30)));
@@ -523,7 +485,6 @@ fn a_handle_flagged_as_already_consumed_is_refused_before_the_vault() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref,
         &flagged,
         RouteKind::ToolBackend,
@@ -540,15 +501,14 @@ fn a_handle_flagged_as_already_consumed_is_refused_before_the_vault() {
 fn the_same_handle_identifier_in_two_tenants_is_two_handles() {
     let (sref_a, sref_b) = (secret_ref_for(TENANT_A), secret_ref_for(TENANT_B));
     let mut vault = vault_with_secrets(&[&sref_a, &sref_b]);
-    let mut broker = VaultBroker::default();
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     let expires_at = T0.plus(Duration::from_secs(30));
     for (tenant, sref) in [(TENANT_A, &sref_a), (TENANT_B, &sref_b)] {
         let proof = handle_for(&mut issuer, tenant, "shared-id", expires_at);
         let out = release(
             &mut broker,
             &mut vault,
-            &issuer,
             sref,
             &proof,
             RouteKind::ToolBackend,
@@ -561,7 +521,6 @@ fn the_same_handle_identifier_in_two_tenants_is_two_handles() {
         let out = release(
             &mut broker,
             &mut vault,
-            &issuer,
             sref,
             &proof,
             RouteKind::ToolBackend,
@@ -578,15 +537,14 @@ fn the_same_handle_identifier_in_two_tenants_is_two_handles() {
 fn a_handle_served_from_a_model_lease_is_still_consumed() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
-    broker.register_model_route(backend(), &sref);
     let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
+    broker.register_model_route(backend(), &sref);
     let expires_at = T0.plus(Duration::from_secs(30));
     let first = handle(&mut issuer, "lease-maker", expires_at);
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref,
         &first,
         RouteKind::ModelProvider,
@@ -599,7 +557,6 @@ fn a_handle_served_from_a_model_lease_is_still_consumed() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref,
         &during,
         RouteKind::ModelProvider,
@@ -618,7 +575,6 @@ fn a_handle_served_from_a_model_lease_is_still_consumed() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref,
         &during,
         RouteKind::ModelProvider,
@@ -634,24 +590,16 @@ fn a_handle_served_from_a_model_lease_is_still_consumed() {
 fn malformed_handle_identifiers_are_denied_before_the_vault_is_contacted() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
-    let mut broker = VaultBroker::default();
+    let mut issuer = ProofIssuer::new();
+    let mut broker = issuer.broker();
     // The refusals below are checked on a tool route and on a model route.
     broker.register_model_route(backend(), &sref);
-    let mut issuer = ProofIssuer::new();
     let expires_at = T0.plus(Duration::from_secs(60));
 
     for bad in ["".to_owned(), "h".repeat(MAX_REF_LEN + 1)] {
         for route_kind in [RouteKind::ToolBackend, RouteKind::ModelProvider] {
             let proof = handle(&mut issuer, &bad, expires_at);
-            let out = release(
-                &mut broker,
-                &mut vault,
-                &issuer,
-                &sref,
-                &proof,
-                route_kind,
-                T0,
-            );
+            let out = release(&mut broker, &mut vault, &sref, &proof, route_kind, T0);
             assert!(
                 matches!(
                     out,
@@ -673,7 +621,6 @@ fn malformed_handle_identifiers_are_denied_before_the_vault_is_contacted() {
     let out = release(
         &mut broker,
         &mut vault,
-        &issuer,
         &sref,
         &ok,
         RouteKind::ToolBackend,
