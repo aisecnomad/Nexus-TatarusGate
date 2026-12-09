@@ -50,12 +50,6 @@ crate's limits; pass the same value locally. The Go test runs from
 `go test ./internal/dsse -run '^$' -fuzz '^FuzzEnvelope$' -fuzztime 60s`
 and writes any failing input under `internal/dsse/testdata/fuzz/`.
 
-`fuzz_inspection_stream` is built in CI but not run there yet. It asserts
-that `normalize_url` is idempotent, and it is not: `"a://b? #"` normalises
-to `"a://b/? "`, which normalises to `"a://b/?"` (finding F-1, reported on
-the coordination ledger). The change that fixes `normalize_url` adds the
-target to the workflow's run list.
-
 Crash artifacts are written to `fuzz/artifacts/` (never committed); the
 fuzzer prints the reproduce and minimise commands for each one. Please
 report a genuine crash through [SECURITY.md](../SECURITY.md) rather than a

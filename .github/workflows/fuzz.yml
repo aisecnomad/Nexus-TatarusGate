@@ -130,11 +130,11 @@ jobs:
           exit "$missing"
 
   fuzz:
-    name: cargo-fuzz (canon, schema, mcp, crypto, wal)
+    name: cargo-fuzz (canon, schema, mcp, crypto, wal, inspection)
     runs-on: ubuntu-24.04
-    # The weekly campaign runs ten targets for 300 s each (50 min) after the
-    # toolchain install and the sanitizer build.
-    timeout-minutes: 90
+    # The weekly campaign runs eleven targets for 300 s each (55 min) after
+    # the toolchain install and the sanitizer build.
+    timeout-minutes: 100
     env:
       # Path indirection for the dispatch input keeps the shell script free
       # of workflow expressions.
@@ -173,12 +173,8 @@ jobs:
             echo "::error::Invalid fuzz budget seconds: $BUDGET_SECONDS (must be 1..3600)" >&2
             exit 1
           fi
-          # fuzz_inspection_stream is built above but not run here yet: it
-          # asserts that normalize_url is idempotent, which it is not (F-1,
-          # reported on the coordination ledger with a 9-byte reproducer).
-          # Add it to this list in the change that fixes normalize_url.
           for target in fuzz_canon_parse fuzz_schema_compile fuzz_schema_validate fuzz_mcp_sse fuzz_mcp_request fuzz_mcp_response \
-                        fuzz_jws_compact fuzz_crypto_der fuzz_dsse_envelope fuzz_wal_framed_log; do
+                        fuzz_jws_compact fuzz_crypto_der fuzz_dsse_envelope fuzz_wal_framed_log fuzz_inspection_stream; do
             case "$target" in
               fuzz_schema_compile)    max_len=131072 ;;
               fuzz_mcp_response)      max_len=4198400 ;;

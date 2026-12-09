@@ -608,6 +608,13 @@ pub fn normalize_path(raw: &str) -> String {
 /// casing, lexically normalises the path, and rejects stealth/control
 /// characters, non-ASCII unencoded hosts, or userinfo credentials (`INS-091`).
 ///
+/// Whitespace at either end of the input is trimmed (all Unicode
+/// `White_Space`, more than the WHATWG URL parser's C0-and-space strip).
+/// Whitespace inside the path and query is percent-encoded as its UTF-8
+/// octets with upper-case hex, so `x y` and `x%20y` give the same string. The
+/// fragment is dropped. The result is a fixed point:
+/// `normalize_url(&normalize_url(x)?)` returns `normalize_url(x)` (F-1).
+///
 /// # Errors
 /// Returns [`NormalizeError::InvalidUrl`] if the URL lacks a scheme/host,
 /// contains control/stealth/non-ASCII-host characters, malformed percent
@@ -738,8 +745,35 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 /// `-`, `.`, `_`, `~`) and uppercases hex digits on remaining `%HH` sequences.
 /// In host position (`for_host = true`), any remaining non-unreserved percent
 /// sequence (such as `%2F` or `%00` or non-ASCII `%C3%A0`) is rejected.
+///
+/// Elsewhere (`for_host = false`, the path and the query) whitespace is
+/// percent-encoded as its UTF-8 octets, so `x y` and `x%20y` give the same
+/// string. This matches the WHATWG URL parser for whitespace inside the path
+/// or query, but not at the ends of the input: [`normalize_url`] trims all
+/// Unicode whitespace there before this runs, where WHATWG strips only C0
+/// controls and space. The encoding keeps [`normalize_url`] a fixed point: raw
+/// whitespace could otherwise end its output (before a dropped fragment, or
+/// before a slash that [`normalize_path`] drops), and the next pass would trim
+/// it (F-1). Each whitespace byte becomes three, so the output can be up to
+/// three times the input's length.
 fn normalize_percent_encoding(raw: &str, for_host: bool) -> Result<String, NormalizeError> {
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    /// Appends `%HH` for `octet`, with upper-case hex digits.
+    fn push_pct(out: &mut String, octet: u8) {
+        const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+        out.push('%');
+        out.push(char::from(
+            HEX_UPPER
+                .get(usize::from(octet >> 4))
+                .copied()
+                .unwrap_or(b'0'),
+        ));
+        out.push(char::from(
+            HEX_UPPER
+                .get(usize::from(octet & 0x0F))
+                .copied()
+                .unwrap_or(b'0'),
+        ));
+    }
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
@@ -763,13 +797,7 @@ fn normalize_percent_encoding(raw: &str, for_host: bool) -> Result<String, Norma
                     "disallowed percent-encoded octet in URL host or control range",
                 ));
             } else {
-                out.push('%');
-                out.push(char::from(
-                    HEX_UPPER.get(usize::from(hi)).copied().unwrap_or(b'0'),
-                ));
-                out.push(char::from(
-                    HEX_UPPER.get(usize::from(lo)).copied().unwrap_or(b'0'),
-                ));
+                push_pct(&mut out, decoded);
             }
             i = i.saturating_add(3);
         } else {
@@ -777,7 +805,14 @@ fn normalize_percent_encoding(raw: &str, for_host: bool) -> Result<String, Norma
             let Some(ch) = tail.chars().next() else {
                 break;
             };
-            out.push(ch);
+            if !for_host && ch.is_whitespace() {
+                let mut utf8 = [0u8; 4];
+                for octet in ch.encode_utf8(&mut utf8).bytes() {
+                    push_pct(&mut out, octet);
+                }
+            } else {
+                out.push(ch);
+            }
             i = i.saturating_add(ch.len_utf8());
         }
     }
