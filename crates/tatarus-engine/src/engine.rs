@@ -4,12 +4,15 @@
 //! [`PolicyAdvisorPort`] + identity-keyed [`BudgetLedger`]), action-class
 //! receipt recording, and [`tatarus_pep::EngineReply`] bridging (`RMP-048`,
 //! `RMP-050`, `RMP-053`, `RMP-062`, `LIFE-147`, `LIFE-199`, `MED-166`,
-//! `MED-167`, `CR-08`).
+//! `MED-167`, `CR-08`). Every declared argument also carries a per-value
+//! [`Provenance`] label; the label-based sink check and the opt-in coarse
+//! taint relaxation live in [`crate::provenance`] (`CR-20`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use tatarus_core::provenance::Provenance;
 use tatarus_core::{
     ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, OperationId, Outcome, Reason,
     Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn,
@@ -28,6 +31,10 @@ use tatarus_schema::{CompiledSchema, PolicyType, policy_type, project};
 
 use crate::advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, PolicyAdvisorPort};
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
+use crate::provenance::{
+    ProvenanceRecord, ProvenanceRules, SINK_DENIAL_REASON, SinkDenial, check_sinks, tool_sinks,
+    tree_for_policy,
+};
 
 /// Derives a Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from canonical
 /// JSON tool arguments and a [`tatarus_inspection::ArgZoneIndex`] (`NTG-SWARM-033`,
@@ -56,8 +63,8 @@ pub fn derive_arg_zones(
     let mut out = JsonMap::with_capacity(entries.len());
     let mut stack = Vec::new();
     for (name, val) in &entries {
-        let zone = resolve_canon_value_zone(val, index, key, &mut stack);
-        out.insert(name.to_owned(), JsonValue::from(zone.as_number()));
+        let label = resolve_canon_value_label(val, index, key, &mut stack);
+        out.insert(name.to_owned(), JsonValue::from(label.zone().as_number()));
     }
     Ok(JsonValue::Object(out))
 }
@@ -105,6 +112,10 @@ impl ArgZoneRefusal {
 /// One zone object is built, keyed exactly by the projected arguments; the walk over a
 /// value reuses one stack across arguments, and the declared-name checks run only for
 /// a member the projection left out, which most calls do not have.
+///
+/// Alongside the zones, the per-value [`Provenance`] label of every projected
+/// argument is returned (`CR-20`). Each zone is [`Provenance::zone`] of its label,
+/// after the caller's narrowing has demoted both.
 fn derive_call_arg_zones(
     arguments: &tatarus_canon::Object,
     projected: &JsonMap<String, JsonValue>,
@@ -112,14 +123,14 @@ fn derive_call_arg_zones(
     index: &ArgZoneIndex,
     key: &HmacKey,
     narrowing: Option<&JsonValue>,
-) -> Result<JsonValue, ArgZoneRefusal> {
-    let mut zones = JsonMap::with_capacity(projected.len());
+) -> Result<(JsonValue, BTreeMap<String, Provenance>), ArgZoneRefusal> {
+    let mut labels = BTreeMap::new();
     let mut stack = Vec::new();
     let mut readable: Option<PolicyType> = None;
     for (name, value) in arguments {
         if projected.contains_key(name) {
-            let zone = resolve_canon_value_zone(value, index, key, &mut stack);
-            zones.insert(name.to_owned(), JsonValue::from(zone.as_number()));
+            let label = resolve_canon_value_label(value, index, key, &mut stack);
+            labels.insert(name.to_owned(), label);
             continue;
         }
         if !is_declared_unread_property(schema, name, value, &mut readable) {
@@ -127,9 +138,13 @@ fn derive_call_arg_zones(
         }
     }
     if let Some(narrowing) = narrowing {
-        apply_narrowing(&mut zones, narrowing)?;
+        apply_narrowing(&mut labels, narrowing)?;
     }
-    Ok(JsonValue::Object(zones))
+    let zones = labels
+        .iter()
+        .map(|(name, label)| (name.clone(), JsonValue::from(label.zone().as_number())))
+        .collect::<JsonMap<String, JsonValue>>();
+    Ok((JsonValue::Object(zones), labels))
 }
 
 /// Whether `name`, a top-level member that the projection left out, is a property the
@@ -201,27 +216,26 @@ fn top_level_pointer(name: &str) -> Option<String> {
     Some(shown)
 }
 
-/// Applies the caller's narrowing to the derived zones. Each entry must name a
+/// Applies the caller's narrowing to the derived labels. Each entry must name a
 /// projected argument and hold a zone number that is the derived zone or a less
-/// trusted one, and then replaces the derived zone. An argument the caller does not
-/// name keeps its derived zone. Anything else is refused; nothing is corrected.
+/// trusted one, and then demotes the label to it. An argument the caller does not
+/// name keeps its derived label. Anything else is refused; nothing is corrected.
 fn apply_narrowing(
-    zones: &mut JsonMap<String, JsonValue>,
+    labels: &mut BTreeMap<String, Provenance>,
     narrowing: &JsonValue,
 ) -> Result<(), ArgZoneRefusal> {
     let Some(supplied) = narrowing.as_object() else {
         return Err(ArgZoneRefusal::Narrowing);
     };
     for (name, value) in supplied {
-        let Some(slot) = zones.get_mut(name) else {
+        let Some(label) = labels.get_mut(name) else {
             return Err(ArgZoneRefusal::Narrowing);
         };
         let supplied_zone = zone_from_json(value).ok_or(ArgZoneRefusal::Narrowing)?;
-        let derived_zone = zone_from_json(slot).ok_or(ArgZoneRefusal::Narrowing)?;
-        if supplied_zone < derived_zone {
+        if supplied_zone < label.zone() {
             return Err(ArgZoneRefusal::Narrowing);
         }
-        *slot = JsonValue::from(supplied_zone.as_number());
+        label.demote_to(supplied_zone);
     }
     Ok(())
 }
@@ -234,29 +248,29 @@ fn zone_from_json(value: &JsonValue) -> Option<DataZone> {
         .and_then(|number| DataZone::try_from(number).ok())
 }
 
-/// The least trusted zone of any string inside `value`, from the tree's index; a
-/// value with no string takes the index's zone for an unmatched value. `stack` is
-/// scratch space the caller keeps across values.
-fn resolve_canon_value_zone<'v>(
+/// The join of the labels of every string inside `value`, from the tree's index; a
+/// value with no string takes a label with no origin at the index's zone for an
+/// unmatched value. The label's zone is the least trusted zone of any string, which
+/// is what the zone derivation has always been. `stack` is scratch space the caller
+/// keeps across values.
+fn resolve_canon_value_label<'v>(
     value: &'v tatarus_canon::Value,
     index: &ArgZoneIndex,
     key: &HmacKey,
     stack: &mut Vec<&'v tatarus_canon::Value>,
-) -> DataZone {
-    let mut worst: Option<DataZone> = None;
+) -> Provenance {
+    let mut joined: Option<Provenance> = None;
     stack.clear();
     stack.push(value);
     while let Some(cur) = stack.pop() {
-        let z = match cur {
-            tatarus_canon::Value::String(s) => {
-                index.resolve(key, s, ValueKind::Generic).effective_zone
-            }
+        let label = match cur {
+            tatarus_canon::Value::String(s) => index.resolve(key, s, ValueKind::Generic).provenance,
             tatarus_canon::Value::Null
             | tatarus_canon::Value::Bool(_)
-            | tatarus_canon::Value::Number(_) => index.unmatched_zone(),
+            | tatarus_canon::Value::Number(_) => Provenance::from_zone(index.unmatched_zone()),
             tatarus_canon::Value::Array(items) => {
                 if items.is_empty() {
-                    index.unmatched_zone()
+                    Provenance::from_zone(index.unmatched_zone())
                 } else {
                     stack.extend(items.iter());
                     continue;
@@ -264,19 +278,19 @@ fn resolve_canon_value_zone<'v>(
             }
             tatarus_canon::Value::Object(fields) => {
                 if fields.is_empty() {
-                    index.unmatched_zone()
+                    Provenance::from_zone(index.unmatched_zone())
                 } else {
                     stack.extend(fields.iter().map(|(_, v)| v));
                     continue;
                 }
             }
         };
-        worst = Some(match worst {
-            Some(prev) => prev.combine(z),
-            None => z,
+        joined = Some(match joined {
+            Some(prev) => prev.join(label),
+            None => label,
         });
     }
-    worst.unwrap_or_else(|| index.unmatched_zone())
+    joined.unwrap_or_else(|| Provenance::from_zone(index.unmatched_zone()))
 }
 
 const fn target_kind_rank(kind: TargetKind) -> u8 {
@@ -340,6 +354,7 @@ fn deny_at_validate(
         decision: EngineDecision::Deny {
             refusal,
             policy_denial: None,
+            sink_denial: None,
         },
         record: EngineDecisionRecord {
             tenant_id: req.tenant_id.to_owned(),
@@ -348,6 +363,7 @@ fn deny_at_validate(
             outcome: RecordedOutcome::Deny,
             input_digest: None,
             policy_eval_micros: 0,
+            provenance: ProvenanceRecord::default(),
         },
     }
 }
@@ -406,6 +422,12 @@ pub struct EngineCallRequest<'a> {
     /// not a zone number refuses the call with [`Reason::PolicyError`] at
     /// [`Stage::Validate`]; nothing is silently corrected (`CR-08`).
     pub narrowed_arg_zones: Option<JsonValue>,
+    /// What the tool's bundle says about per-value provenance (`CR-20`): which sinks
+    /// each trust class may reach and whether the coarse taint flags may be relaxed
+    /// for a call whose arguments all carry trusted labels. The adapter builds it
+    /// from the bundle's declared option; [`ProvenanceRules::default`] is Cedar-only
+    /// sinks and the coarse check required, which is the behaviour before `CR-20`.
+    pub provenance: ProvenanceRules,
     /// Authenticated user subject (`RMP-053`).
     pub sub: Subject,
     /// Optional pod UID for per-replica budget scoping (`IDN-039`).
@@ -480,6 +502,8 @@ pub struct EngineDecisionRecord {
     pub input_digest: Option<Sha256Digest>,
     /// Elapsed Cedar policy evaluation latency in microseconds (`RMP-062`).
     pub policy_eval_micros: u64,
+    /// The per-value labels of the arguments and what the label checks did (`CR-20`).
+    pub provenance: ProvenanceRecord,
 }
 
 /// Forwardable payload returned when the Engine allows a call.
@@ -510,6 +534,9 @@ pub enum EngineDecision {
         refusal: Refusal,
         /// Optional Cedar [`Denial`] detail when Cedar refused.
         policy_denial: Option<Box<Denial>>,
+        /// The argument whose label refused the tool's sink, when that is what
+        /// denied the call (`CR-20`).
+        sink_denial: Option<Box<SinkDenial>>,
     },
     /// Call is held for human approval (`POL-015`).
     Hold {
@@ -624,6 +651,7 @@ impl DecisionEngine {
     ) -> EvaluationOutput {
         let action_classes = req.tool.classes.clone();
         let effect = req.tool.effect;
+        let mut provenance_record = ProvenanceRecord::default();
 
         // 1. Gate 4: Strict canonical JSON parsing + schema validation + typed Cedar projection (`RMP-048`).
         let canonical =
@@ -636,6 +664,7 @@ impl DecisionEngine {
                         decision: EngineDecision::Deny {
                             refusal,
                             policy_denial: None,
+                            sink_denial: None,
                         },
                         record: EngineDecisionRecord {
                             tenant_id: req.tenant_id.to_owned(),
@@ -644,6 +673,7 @@ impl DecisionEngine {
                             outcome: RecordedOutcome::Deny,
                             input_digest: None,
                             policy_eval_micros: 0,
+                            provenance: provenance_record.clone(),
                         },
                     };
                 }
@@ -658,6 +688,7 @@ impl DecisionEngine {
                     decision: EngineDecision::Deny {
                         refusal,
                         policy_denial: None,
+                        sink_denial: None,
                     },
                     record: EngineDecisionRecord {
                         tenant_id: req.tenant_id.to_owned(),
@@ -666,6 +697,7 @@ impl DecisionEngine {
                         outcome: RecordedOutcome::Deny,
                         input_digest: None,
                         policy_eval_micros: 0,
+                        provenance: provenance_record.clone(),
                     },
                 };
             }
@@ -677,7 +709,7 @@ impl DecisionEngine {
         // declares, and `context.arg_zones` is derived here from the tree's zone index.
         // The caller may narrow a derived zone and never loosen one. `project` has
         // already shown both values to be objects; anything else is refused all the same.
-        let arg_zones = {
+        let (arg_zones, arg_labels) = {
             let (Some(projected_object), tatarus_canon::Value::Object(arguments)) =
                 (projected_json.as_object(), &canonical)
             else {
@@ -691,12 +723,29 @@ impl DecisionEngine {
                 req.zone_key,
                 req.narrowed_arg_zones.as_ref(),
             ) {
-                Ok(zones) => zones,
+                Ok((zones, mut labels)) => {
+                    // `CR-20`: the bundle's sink policy narrows what each label may reach.
+                    for label in labels.values_mut() {
+                        label.apply_sink_policy(&req.provenance.sinks);
+                    }
+                    (zones, labels)
+                }
                 Err(refusal) => {
                     return deny_at_validate(req, action_classes, effect, refusal.reason());
                 }
             }
         };
+        // The coarse tree taint is the upper bound Cedar reads. With the bundle's
+        // opt-in, and only then, a known `untrusted_content` flag is not applied to a
+        // call whose every argument carries a trusted label (`CR-20`).
+        let (tree_for_cedar, coarse_relaxed) = tree_for_policy(
+            &req.provenance,
+            req.tree_taint,
+            &arg_labels,
+            &req.tool.namespace,
+        );
+        provenance_record.arguments = arg_labels;
+        provenance_record.coarse_taint_relaxed = coarse_relaxed;
 
         let Some(verified_target) = validate_and_merge_target(&req.tool, &req.target) else {
             let refusal =
@@ -705,6 +754,7 @@ impl DecisionEngine {
                 decision: EngineDecision::Deny {
                     refusal,
                     policy_denial: None,
+                    sink_denial: None,
                 },
                 record: EngineDecisionRecord {
                     tenant_id: req.tenant_id.to_owned(),
@@ -713,6 +763,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: None,
                     policy_eval_micros: 0,
+                    provenance: provenance_record.clone(),
                 },
             };
         };
@@ -729,6 +780,7 @@ impl DecisionEngine {
                 decision: EngineDecision::Deny {
                     refusal,
                     policy_denial: None,
+                    sink_denial: None,
                 },
                 record: EngineDecisionRecord {
                     tenant_id: req.tenant_id.to_owned(),
@@ -737,6 +789,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: None,
                     policy_eval_micros: 0,
+                    provenance: provenance_record.clone(),
                 },
             };
         }
@@ -748,7 +801,7 @@ impl DecisionEngine {
             context: CallContext {
                 sub: req.sub.clone(),
                 scope: req.scope.clone(),
-                tree: req.tree_taint,
+                tree: tree_for_cedar,
                 input: projected_json,
                 arg_zones,
                 record_in_task_scope: req.record_in_task_scope,
@@ -774,6 +827,7 @@ impl DecisionEngine {
                     decision: EngineDecision::Deny {
                         refusal,
                         policy_denial: Some(Box::new(denial)),
+                        sink_denial: None,
                     },
                     record: EngineDecisionRecord {
                         tenant_id: req.tenant_id.to_owned(),
@@ -782,6 +836,7 @@ impl DecisionEngine {
                         outcome: RecordedOutcome::Deny,
                         input_digest: None,
                         policy_eval_micros,
+                        provenance: provenance_record.clone(),
                     },
                 };
             }
@@ -805,6 +860,7 @@ impl DecisionEngine {
                         decision: EngineDecision::Deny {
                             refusal,
                             policy_denial: None,
+                            sink_denial: None,
                         },
                         record: EngineDecisionRecord {
                             tenant_id: req.tenant_id.to_owned(),
@@ -813,6 +869,7 @@ impl DecisionEngine {
                             outcome: RecordedOutcome::Deny,
                             input_digest: opt_input_digest,
                             policy_eval_micros,
+                            provenance: provenance_record.clone(),
                         },
                     };
                 }
@@ -840,6 +897,7 @@ impl DecisionEngine {
                         decision: EngineDecision::Deny {
                             refusal,
                             policy_denial: None,
+                            sink_denial: None,
                         },
                         record: EngineDecisionRecord {
                             tenant_id: req.tenant_id.to_owned(),
@@ -848,6 +906,7 @@ impl DecisionEngine {
                             outcome: RecordedOutcome::Deny,
                             input_digest: opt_input_digest,
                             policy_eval_micros,
+                            provenance: provenance_record.clone(),
                         },
                     };
                 }
@@ -864,6 +923,7 @@ impl DecisionEngine {
                             outcome: RecordedOutcome::Outage,
                             input_digest: opt_input_digest,
                             policy_eval_micros,
+                            provenance: provenance_record.clone(),
                         },
                     };
                 }
@@ -889,6 +949,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Hold,
                     input_digest: opt_input_digest,
                     policy_eval_micros,
+                    provenance: provenance_record.clone(),
                 },
             };
         }
@@ -900,6 +961,7 @@ impl DecisionEngine {
                 decision: EngineDecision::Deny {
                     refusal,
                     policy_denial: None,
+                    sink_denial: None,
                 },
                 record: EngineDecisionRecord {
                     tenant_id: req.tenant_id.to_owned(),
@@ -908,10 +970,44 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: None,
                     policy_eval_micros,
+                    provenance: provenance_record.clone(),
                 },
             };
         };
         let input_digest = permit.input_digest();
+
+        // 3b. The label-based sink check (`CR-20`): an argument whose label does not
+        // allow one of the tool's sinks refuses the call with a fixed reason, whatever
+        // the tree's taint booleans say, unless a verified approval for this exact
+        // request releases it, which is recorded as a declassification.
+        match check_sinks(
+            &provenance_record.arguments,
+            &tool_sinks(&req.tool),
+            &req.approved_rules,
+        ) {
+            Ok(released) => provenance_record.sink_declassification = released,
+            Err(denial) => {
+                provenance_record.sink_denial = Some((*denial).clone());
+                let refusal = Refusal::new(SINK_DENIAL_REASON, Stage::Authorize)
+                    .with_trace(req.trace_id.clone());
+                return EvaluationOutput {
+                    decision: EngineDecision::Deny {
+                        refusal,
+                        policy_denial: None,
+                        sink_denial: Some(denial),
+                    },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes,
+                        effect,
+                        outcome: RecordedOutcome::Deny,
+                        input_digest: Some(input_digest),
+                        policy_eval_micros,
+                        provenance: provenance_record.clone(),
+                    },
+                };
+            }
+        }
 
         // 4. Gate 5c: Identity-keyed multi-tenant budget & tree call cap (`RMP-053`, `LIFE-199`, `DEP-246`).
         let bkey = BudgetKey {
@@ -944,6 +1040,7 @@ impl DecisionEngine {
                         outcome: RecordedOutcome::BudgetExhausted,
                         input_digest: Some(input_digest),
                         policy_eval_micros,
+                        provenance: provenance_record.clone(),
                     },
                 };
             }
@@ -958,6 +1055,7 @@ impl DecisionEngine {
                 decision: EngineDecision::Deny {
                     refusal,
                     policy_denial: None,
+                    sink_denial: None,
                 },
                 record: EngineDecisionRecord {
                     tenant_id: req.tenant_id.to_owned(),
@@ -966,6 +1064,7 @@ impl DecisionEngine {
                     outcome: RecordedOutcome::Deny,
                     input_digest: Some(input_digest),
                     policy_eval_micros,
+                    provenance: provenance_record.clone(),
                 },
             };
         }
@@ -988,6 +1087,7 @@ impl DecisionEngine {
                 outcome: RecordedOutcome::Allow,
                 input_digest: Some(input_digest),
                 policy_eval_micros,
+                provenance: provenance_record.clone(),
             },
         }
     }

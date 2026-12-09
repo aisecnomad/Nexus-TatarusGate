@@ -1704,6 +1704,13 @@ fn is_email(s: &str) -> bool {
 /// (`INS-058`, `INS-211`). Strictly restrict-only; calibrated against the
 /// route's [`DetectorPin`] thresholds.
 ///
+/// **Advisory (`CR-20`).** Whether a tool result is trusted is decided at
+/// ingestion by its origin and the Registry's zone for the tool, not here. A
+/// finding from this detector reaches a value's label only through
+/// [`crate::quarantine::read_quarantined_text`], where it can raise the label
+/// to untrusted content, is recorded as advisory on the read obligation, and
+/// can never make content trusted.
+///
 /// **Limitation (`TG-AUD-087`):** This detector matches a fixed phrase list and
 /// is bypassable by synonym substitution, homoglyphs outside the normalize
 /// table, and multi-turn indirect injection. For production deployments,

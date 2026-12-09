@@ -30,6 +30,7 @@ mod ids;
 pub mod limits;
 mod mode;
 mod outcome;
+pub mod provenance;
 mod reason;
 mod refusal;
 mod spiffe;

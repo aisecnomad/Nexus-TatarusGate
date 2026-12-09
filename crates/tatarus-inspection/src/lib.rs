@@ -14,8 +14,9 @@
 //! | Module | Contents |
 //! |---|---|
 //! | [`normalize`] | Stealth-Unicode & confusable normalisation, bounded UTF-8-safe overlapping windows, identifier/URL/path canonicalisers |
-//! | [`zones`] | Source-assigned data zones, cross-turn keyed-HMAC block provenance, pasted-content demotion and keyed `arg_zones` index |
+//! | [`zones`] | Source-assigned data zones, cross-turn keyed-HMAC block provenance, pasted-content demotion and keyed `arg_zones` index carrying a [`Provenance`](tatarus_core::provenance::Provenance) label per value |
 //! | [`spotlight`] | Per-tree HMAC-SHA-256 cache-stable spotlighting, fixed-point anti-forgery stripping and authenticated idempotency |
+//! | [`quarantine`] | The quarantined reader: verifies and strips spotlighting markers, takes the fast-path classifier as advice that can only raise a label, and returns the value with a [`ReadObligation`](tatarus_core::provenance::ReadObligation) |
 //! | [`domains`] | Processing domains, default-deny routing matrix, failover & conversion-worker checks, information barriers and freshness-checked MNPI lists |
 //! | [`fast_path`] | Pinned detector bundles, 15-minute TTL content-addressed window cache, deterministic linear-time secrets/PII/injection scanners and opt-in cloud-guardrail gating |
 //! | [`router`] | Risk router, structured [`AuditorView`] without raw traces, distinct model-family check, byte-bound [`PendingAuditTicket`]s, outage rules and multimodal policy |
@@ -33,8 +34,15 @@
 //!    categories, rule identifiers, fixed-point basis-point scores and byte
 //!    offsets — never matched plaintext. Seeds and HMAC keys print `(redacted)`.
 //! 4. **Restrict-only monotonicity.** [`InspectionAction::restrict`],
-//!    [`tatarus_core::DataZone::combine`] and [`tatarus_core::TaintFlags::join`]
-//!    only move in the more restrictive direction.
+//!    [`tatarus_core::DataZone::combine`], [`tatarus_core::TaintFlags::join`]
+//!    and [`tatarus_core::provenance::Provenance::join`] only move in the more
+//!    restrictive direction.
+//! 5. **Labels come from origin, not from content (`CR-20`).** A tool result
+//!    is labelled at ingestion by the tool it came from and the zone the
+//!    Registry assigns that tool. The substring detectors in [`fast_path`] are
+//!    advisory: through [`quarantine::read_quarantined_text`] they can raise a
+//!    label to untrusted content or mark it sensitive, and they can never
+//!    lower one.
 //!
 //! # Where the specification leaves a choice
 //!
@@ -92,6 +100,7 @@
 pub mod domains;
 pub mod fast_path;
 pub mod normalize;
+pub mod quarantine;
 pub mod router;
 pub mod spotlight;
 pub mod streaming;
@@ -113,6 +122,10 @@ pub use normalize::{
     NormalizationSignals, NormalizeError, NormalizedText, TextWindow, WindowConfig,
     has_stealth_chars, normalize_for_screening, normalize_identifier, normalize_path,
     normalize_url, sliding_windows,
+};
+pub use quarantine::{
+    ExpectedMarkers, QuarantinedText, Unspotlighted, apply_advisory, read_quarantined_text,
+    sensitive_class_of, unspotlight_block,
 };
 pub use router::{
     AuditVerdict, AuditorPreparation, AuditorResponse, AuditorView, AuditorViewInput,

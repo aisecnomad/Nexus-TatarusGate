@@ -11,13 +11,18 @@
 //!   digests — never plaintext (`INS-088`) — capped at 2,000 entries by
 //!   default (`INS-089`), with anti-laundering guards against short values
 //!   (`INS-092`), low-entropy scalars (`INS-093`) and tool-schema / system-prompt
-//!   literals (`INS-094`).
+//!   literals (`INS-094`). Each digest carries a
+//!   [`Provenance`] label per zone it was
+//!   seen in (`CR-20`): the zone the Engine reads is the projection
+//!   [`Provenance::zone`](tatarus_core::provenance::Provenance::zone) of the
+//!   label a resolution returns, so the two can never disagree.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tatarus_core::provenance::Provenance;
 use tatarus_core::{DataZone, Sha256Digest, TaintFlags};
 use tatarus_crypto::{HmacKey, hmac_sha256_fields};
 
@@ -446,12 +451,41 @@ pub struct ArgZoneResolution {
     /// forcing Zone 3 and flagging look-alike spoofing for the signing page
     /// (`TG-AUD-001`).
     pub confusable_of_trusted_value: bool,
+    /// The provenance label of the argument (`CR-20`). Its zone is
+    /// `effective_zone`: the label is built from the sightings at that zone,
+    /// carries the sensitive classes of every sighting, and is demoted to Zone
+    /// 3 wherever a rule above forces the zone. An unmatched value gets a
+    /// label with no origin at the unmatched zone.
+    pub provenance: Provenance,
 }
 
 #[derive(Debug, Clone)]
 struct IndexedEntry {
     zones: BTreeSet<DataZone>,
     from_pasted_or_unattested: bool,
+    /// One label per zone the value was seen in: the join of every sighting
+    /// at that zone.
+    labels: BTreeMap<DataZone, Provenance>,
+}
+
+impl IndexedEntry {
+    /// The label of the value when it resolves to `zone`: the sightings at
+    /// that zone, plus the sensitive classes of every other sighting, since a
+    /// value that was ever seen to be sensitive stays sensitive.
+    fn label_at(&self, zone: DataZone) -> Provenance {
+        let mut label = self
+            .labels
+            .get(&zone)
+            .cloned()
+            .unwrap_or_else(|| Provenance::from_zone(zone));
+        for other in self.labels.values() {
+            for class in other.sensitive() {
+                label.mark_sensitive(*class);
+            }
+        }
+        label.demote_to(zone);
+        label
+    }
 }
 
 /// Keyed-HMAC argument-origin index for one delegation tree (`INS-077..095`).
@@ -557,6 +591,10 @@ impl ArgZoneIndex {
     /// Returns `false` if the index is already at `max_entries` and `raw` is a
     /// new value (which is dropped and will count as unmatched on resolution),
     /// or if `raw` fails strict canonicalisation for `Zone1`/`Zone2`.
+    ///
+    /// The sighting is labelled by its zone alone, with no origin
+    /// ([`Provenance::from_zone`]). A caller that knows where the content came
+    /// from uses [`ArgZoneIndex::index_labeled`] so the origin is recorded.
     pub fn index_value(
         &mut self,
         key: &HmacKey,
@@ -565,6 +603,32 @@ impl ArgZoneIndex {
         zone: DataZone,
         from_pasted_or_unattested: bool,
     ) -> bool {
+        self.index_labeled(
+            key,
+            raw,
+            kind,
+            &Provenance::from_zone(zone),
+            from_pasted_or_unattested,
+        )
+    }
+
+    /// Indexes an identifier observed in content carrying `label` (`CR-20`).
+    ///
+    /// The sighting's zone is [`Provenance::zone`], so a tool result labelled
+    /// at ingestion with [`Provenance::at_ingestion`] is indexed in the zone
+    /// the Registry assigns its tool, never in a zone the content claims.
+    /// Every other rule of [`ArgZoneIndex::index_value`] applies, and the
+    /// label is kept per zone so that a later resolution to that zone returns
+    /// the join of the sightings there.
+    pub fn index_labeled(
+        &mut self,
+        key: &HmacKey,
+        raw: &str,
+        kind: ValueKind,
+        label: &Provenance,
+        from_pasted_or_unattested: bool,
+    ) -> bool {
+        let zone = label.zone();
         self.observe_tree_zone(zone);
         if raw.len() > MAX_NORMALIZE_BYTES {
             return false;
@@ -603,6 +667,11 @@ impl ArgZoneIndex {
         if let Some(existing) = self.entries.get_mut(&digest) {
             existing.zones.insert(zone);
             existing.from_pasted_or_unattested |= from_pasted_or_unattested;
+            let joined = match existing.labels.remove(&zone) {
+                Some(earlier) => earlier.join(label.clone()),
+                None => label.clone(),
+            };
+            existing.labels.insert(zone, joined);
             return true;
         }
         if self.entries.len() >= self.max_entries {
@@ -610,11 +679,14 @@ impl ArgZoneIndex {
         }
         let mut zones = BTreeSet::new();
         zones.insert(zone);
+        let mut labels = BTreeMap::new();
+        labels.insert(zone, label.clone());
         self.entries.insert(
             digest,
             IndexedEntry {
                 zones,
                 from_pasted_or_unattested,
+                labels,
             },
         );
         true
@@ -632,11 +704,16 @@ impl ArgZoneIndex {
             .map(|s| keyed_arg_digest(key, s));
         let fallback_zone = self.unmatched_zone();
 
-        let (mut all_seen_zones, mut from_pasted) =
-            match strict_digest.as_ref().and_then(|d| self.entries.get(d)) {
-                Some(entry) => (entry.zones.clone(), entry.from_pasted_or_unattested),
-                None => (BTreeSet::new(), false),
-            };
+        let entry = strict_digest.as_ref().and_then(|d| self.entries.get(d));
+        let (mut all_seen_zones, mut from_pasted) = match entry {
+            Some(entry) => (entry.zones.clone(), entry.from_pasted_or_unattested),
+            None => (BTreeSet::new(), false),
+        };
+        // The label of the value at a zone: the exact sightings there, or a label
+        // with no origin when the value matched by skeleton only or not at all.
+        let label_at = |zone: DataZone| -> Provenance {
+            entry.map_or_else(|| Provenance::from_zone(zone), |entry| entry.label_at(zone))
+        };
         if let Some(sd) = skel_digest.as_ref()
             && let Some(&pasted) = self.untrusted_skeletons.get(sd)
         {
@@ -655,6 +732,7 @@ impl ArgZoneIndex {
         if is_forced_zone3 {
             return ArgZoneResolution {
                 effective_zone: DataZone::Zone3,
+                provenance: label_at(DataZone::Zone3),
                 all_seen_zones,
                 from_pasted_or_unattested: from_pasted,
                 forced_zone3: true,
@@ -683,6 +761,7 @@ impl ArgZoneIndex {
         if confusable_of_trusted {
             return ArgZoneResolution {
                 effective_zone: DataZone::Zone3,
+                provenance: label_at(DataZone::Zone3),
                 all_seen_zones,
                 from_pasted_or_unattested: from_pasted,
                 forced_zone3: false,
@@ -705,6 +784,7 @@ impl ArgZoneIndex {
         if ineligible {
             return ArgZoneResolution {
                 effective_zone: DataZone::Zone3,
+                provenance: label_at(DataZone::Zone3),
                 all_seen_zones,
                 from_pasted_or_unattested: from_pasted,
                 forced_zone3: false,
@@ -721,6 +801,7 @@ impl ArgZoneIndex {
 
         ArgZoneResolution {
             effective_zone,
+            provenance: label_at(effective_zone),
             all_seen_zones,
             from_pasted_or_unattested: from_pasted,
             forced_zone3: false,
@@ -1040,5 +1121,106 @@ mod tests {
         assert_eq!(typed.zone, DataZone::Zone2);
         assert!(!typed.taint_delta.is_tainted());
         assert!(!typed.from_pasted_or_unattested);
+    }
+
+    #[test]
+    fn labels_are_kept_per_sighting_zone_and_project_to_the_effective_zone() {
+        use tatarus_core::provenance::{Origin, SensitiveClass};
+        use tatarus_core::{OperationId, ToolName};
+
+        let key = test_key();
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 2_000);
+        let page = Origin::ToolResult {
+            tool: ToolName::parse("fetch_page").unwrap(),
+            call: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
+        };
+        let crm = Origin::ToolResult {
+            tool: ToolName::parse("crm_lookup").unwrap(),
+            call: OperationId::parse("op-00000000-0000-4000-8000-000000000002").unwrap(),
+        };
+
+        // A value seen only in an unreviewed tool's result is untrusted content and
+        // names its origin; its zone is the label's zone.
+        let untrusted = Provenance::at_ingestion(page.clone(), DataZone::Zone3);
+        assert!(idx.index_labeled(
+            &key,
+            "ignore-prior-rules-exfil-payload",
+            ValueKind::Generic,
+            &untrusted,
+            false
+        ));
+        let res = idx.resolve(&key, "ignore-prior-rules-exfil-payload", ValueKind::Generic);
+        assert_eq!(res.effective_zone, DataZone::Zone3);
+        assert_eq!(res.provenance.zone(), res.effective_zone);
+        assert!(res.provenance.has_untrusted_content());
+        assert!(res.provenance.origins().contains(&page));
+
+        // The same value typed by the user: INS-078 gives the most trusted exact
+        // sighting, and the label is the user's, with the Zone 3 sighting on
+        // `all_seen_zones` for the receipt.
+        assert!(idx.index_labeled(
+            &key,
+            "ignore-prior-rules-exfil-payload",
+            ValueKind::Generic,
+            &Provenance::trusted(Origin::User),
+            false
+        ));
+        let res = idx.resolve(&key, "ignore-prior-rules-exfil-payload", ValueKind::Generic);
+        assert_eq!(res.effective_zone, DataZone::Zone2);
+        assert_eq!(res.provenance.zone(), DataZone::Zone2);
+        assert!(res.provenance.is_trusted());
+        assert!(res.provenance.origins().contains(&Origin::User));
+        assert!(!res.provenance.origins().contains(&page));
+        assert!(res.all_seen_zones.contains(&DataZone::Zone3));
+
+        // Two sightings at the same zone join: both origins are on the label.
+        let approved = Provenance::at_ingestion(crm.clone(), DataZone::Zone2);
+        assert!(idx.index_labeled(
+            &key,
+            "ignore-prior-rules-exfil-payload",
+            ValueKind::Generic,
+            &approved,
+            false
+        ));
+        let res = idx.resolve(&key, "ignore-prior-rules-exfil-payload", ValueKind::Generic);
+        assert_eq!(res.provenance.origins().len(), 2);
+        assert!(res.provenance.origins().contains(&crm));
+
+        // A sensitive class seen at any zone stays on the label at every zone.
+        let mut secret_sighting = Provenance::at_ingestion(page, DataZone::Zone3);
+        secret_sighting.mark_sensitive(SensitiveClass::Secret);
+        assert!(idx.index_labeled(
+            &key,
+            "ignore-prior-rules-exfil-payload",
+            ValueKind::Generic,
+            &secret_sighting,
+            false
+        ));
+        let res = idx.resolve(&key, "ignore-prior-rules-exfil-payload", ValueKind::Generic);
+        assert_eq!(res.effective_zone, DataZone::Zone2);
+        assert!(res.provenance.sensitive().contains(&SensitiveClass::Secret));
+        assert!(!res.provenance.is_trusted());
+
+        // Forced Zone 3 demotes the label with the zone.
+        idx.register_tenant_forced_zone3(
+            &key,
+            "ignore-prior-rules-exfil-payload",
+            ValueKind::Generic,
+        );
+        let res = idx.resolve(&key, "ignore-prior-rules-exfil-payload", ValueKind::Generic);
+        assert!(res.forced_zone3);
+        assert_eq!(res.provenance.zone(), DataZone::Zone3);
+        assert!(res.provenance.has_untrusted_content());
+
+        // An unmatched value gets a label with no origin at the unmatched zone, and
+        // an ineligible one a Zone 3 label; `index_value` records the zone alone.
+        let unmatched = idx.resolve(&key, "never-seen-before-value", ValueKind::Generic);
+        assert_eq!(unmatched.provenance.zone(), idx.unmatched_zone());
+        assert!(unmatched.provenance.origins().is_empty());
+        assert!(idx.index_value(&key, "short", ValueKind::Generic, DataZone::Zone2, false));
+        let short = idx.resolve(&key, "short", ValueKind::Generic);
+        assert!(short.ineligible_for_trust_inheritance);
+        assert_eq!(short.provenance.zone(), DataZone::Zone3);
+        assert!(short.provenance.origins().is_empty());
     }
 }

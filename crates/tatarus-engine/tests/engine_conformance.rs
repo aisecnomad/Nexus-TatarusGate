@@ -18,8 +18,8 @@ use tatarus_crypto::{HmacKey, Secret, SignatureAlgorithm, SigningKey};
 use tatarus_engine::{
     AdvisorFailure, AdvisorVerdict, BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy,
     BudgetStateError, DEFAULT_TXN_CALL_CAP, DecisionEngine, EngineCallRequest, EngineDecision,
-    NoOpAdvisor, OutageShare, PolicyAdvisorPort, RecordedOutcome, StreamBudgetVerdict,
-    sign_consume_event, sign_window_reset_event,
+    NoOpAdvisor, OutageShare, PolicyAdvisorPort, ProvenanceRules, RecordedOutcome,
+    StreamBudgetVerdict, sign_consume_event, sign_window_reset_event,
 };
 use tatarus_inspection::{ArgZoneIndex, WorkloadIsolation};
 use tatarus_pep::{Target, TargetKind};
@@ -174,6 +174,7 @@ fn make_request<'a>(
         zone_index: &default_zones().0,
         zone_key: &default_zones().1,
         narrowed_arg_zones: None,
+        provenance: ProvenanceRules::default(),
         sub: Subject::parse(sub).unwrap(),
         pod: None,
         scope,

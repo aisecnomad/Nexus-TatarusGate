@@ -18,7 +18,7 @@ use tatarus_core::{
 use tatarus_crypto::HmacKey;
 use tatarus_engine::{
     AdvisorFailure, DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, NoOpAdvisor,
-    OutageShare, PolicyAdvisorPort, RecordedOutcome,
+    OutageShare, PolicyAdvisorPort, ProvenanceRules, RecordedOutcome,
 };
 use tatarus_inspection::{ArgZoneIndex, ValueKind, WorkloadIsolation};
 use tatarus_pep::{
@@ -190,6 +190,7 @@ fn request<'a>(
         zone_index,
         zone_key,
         narrowed_arg_zones: None,
+        provenance: ProvenanceRules::default(),
         sub: Subject::parse("usr_0000000000000001").unwrap(),
         pod: None,
         scope,

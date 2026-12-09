@@ -18,7 +18,7 @@ use tatarus_core::{
     TicketId, ToolName, TraceId, TrustDomain, TrustTier, Txn,
 };
 use tatarus_crypto::{HmacKey, Secret};
-use tatarus_engine::{EngineCallRequest, OutageShare};
+use tatarus_engine::{EngineCallRequest, OutageShare, ProvenanceRules};
 use tatarus_inspection::{ArgZoneIndex, ValueKind, WorkloadIsolation};
 use tatarus_pep::{Target, TargetKind};
 use tatarus_policy::{
@@ -207,6 +207,7 @@ pub(crate) fn make_request<'a>(
         zone_index: &default_zones().0,
         zone_key: &default_zones().1,
         narrowed_arg_zones: None,
+        provenance: ProvenanceRules::default(),
         sub: Subject::parse(sub).unwrap(),
         pod: None,
         scope,

@@ -5,7 +5,10 @@
 //!   argument-zone derivation from the tree's `ArgZoneIndex`: the Engine
 //!   derives `context.arg_zones` itself on every call, a caller may only
 //!   narrow a zone, and a top-level argument the schema does not declare is
-//!   refused (`CR-08`).
+//!   refused (`CR-08`). Every declared argument carries a per-value
+//!   [`tatarus_core::provenance::Provenance`] label; the label-based sink check
+//!   and the opt-in that lets a tree recover from coarse taint are in
+//!   [`provenance`] (`CR-20`).
 //! - **Gate 5**: Platform floor + team Cedar and JSON rules via
 //!   `tatarus-policy` ("One library evaluates"), restrict-only external OPA
 //!   advisor port ([`PolicyAdvisorPort`]), fail-closed errors-deny, and
@@ -20,6 +23,7 @@
 pub mod advisor;
 pub mod budget;
 pub mod engine;
+pub mod provenance;
 
 pub use advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
 pub use budget::{
@@ -31,4 +35,7 @@ pub use budget::{
 pub use engine::{
     DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,
     EvaluationOutput, RecordedOutcome, derive_arg_zones,
+};
+pub use provenance::{
+    CoarseTaintCheck, ProvenanceRecord, ProvenanceRules, SINK_DENIAL_REASON, SinkDenial, tool_sinks,
 };

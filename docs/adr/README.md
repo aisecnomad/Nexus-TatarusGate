@@ -36,6 +36,7 @@ that supersedes the old one and link the two.
 | [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server: pinned RFC 9068 tokens, DPoP when offered, sessions held to DPoP | Accepted, pending confirmation of decision 5 (merged in PR #143 at `953f604`; IDN-Q13 open) |
 | [0026](0026-phase2-fork-retention.md) | Phase 2 decision on thin fork retention vs unmodified upstream (`RMP-060`) | Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 PR #150 at `0fdda1d`); superseded by 0027 |
 | [0027](0027-retire-the-agentgateway-fork.md) | Retire the agentgateway fork; the gateway data plane is unmodified Envoy (ledger CR-11, CR-12) | Accepted on this branch, pending the maintainer's ledger vote; supersedes 0026 |
+| [0028](0028-provenance-per-value.md) | Provenance travels with the value, and the classifier only advises (`CR-20`) | Accepted on this branch; default behaviour unchanged, per-bundle opt-in |
 
 ## ADR-M001 — Language follows the plane
 
