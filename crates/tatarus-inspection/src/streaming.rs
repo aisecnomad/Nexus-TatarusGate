@@ -167,56 +167,193 @@ pub enum StreamAction {
     BufferLimitExceeded,
 }
 
-/// Tracks quote-aware HTML open-tag parser state across chunk/buffer boundaries (`CC-SWARM-008`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct HtmlTagState {
-    in_tag: bool,
-    quote: Option<u8>,
-    expecting_attr_value: bool,
+/// Tag name state (WHATWG HTML 13.2.5.8).
+const TAG_NAME: u16 = 1 << 0;
+/// Before attribute name state (13.2.5.32).
+const BEFORE_ATTR_NAME: u16 = 1 << 1;
+/// Attribute name state (13.2.5.33).
+const ATTR_NAME: u16 = 1 << 2;
+/// After attribute name state (13.2.5.34).
+const AFTER_ATTR_NAME: u16 = 1 << 3;
+/// Before attribute value state (13.2.5.35).
+const BEFORE_ATTR_VALUE: u16 = 1 << 4;
+/// Attribute value (double-quoted) state (13.2.5.36).
+const VALUE_DOUBLE_QUOTED: u16 = 1 << 5;
+/// Attribute value (single-quoted) state (13.2.5.37).
+const VALUE_SINGLE_QUOTED: u16 = 1 << 6;
+/// Attribute value (unquoted) state (13.2.5.38).
+const VALUE_UNQUOTED: u16 = 1 << 7;
+/// After attribute value (quoted) state (13.2.5.39).
+const AFTER_QUOTED_VALUE: u16 = 1 << 8;
+/// Self-closing start tag state (13.2.5.40).
+const SELF_CLOSING: u16 = 1 << 9;
+/// The states in which the tokenizer is inside a quoted attribute value.
+const QUOTED_VALUE_STATES: u16 = VALUE_DOUBLE_QUOTED | VALUE_SINGLE_QUOTED;
+/// Every tag state, in the order [`HtmlTagState::step`] visits them.
+const TAG_STATES: [u16; 10] = [
+    TAG_NAME,
+    BEFORE_ATTR_NAME,
+    ATTR_NAME,
+    AFTER_ATTR_NAME,
+    BEFORE_ATTR_VALUE,
+    VALUE_DOUBLE_QUOTED,
+    VALUE_SINGLE_QUOTED,
+    VALUE_UNQUOTED,
+    AFTER_QUOTED_VALUE,
+    SELF_CLOSING,
+];
+
+/// HTML whitespace inside a tag: tab, line feed, form feed, carriage return
+/// (which input preprocessing turns into a line feed) and space.
+const fn is_html_whitespace_byte(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | 0x0C | b'\r' | b' ')
 }
 
-impl HtmlTagState {
-    fn step(&mut self, byte: u8, next_byte: Option<u8>) {
-        if !self.in_tag {
-            if byte == b'<' && next_byte.is_some_and(|b| b.is_ascii_alphabetic()) {
-                self.in_tag = true;
-                self.quote = None;
-                self.expecting_attr_value = false;
-            }
-            return;
-        }
-        if let Some(q) = self.quote {
-            if byte == q {
-                self.quote = None;
-                self.expecting_attr_value = false;
-            }
-            return;
-        }
-        match byte {
-            b'>' => {
-                self.in_tag = false;
-                self.expecting_attr_value = false;
-            }
-            b'=' => {
-                self.expecting_attr_value = true;
-            }
-            b'"' | b'\'' if self.expecting_attr_value => {
-                self.quote = Some(byte);
-                self.expecting_attr_value = false;
-            }
-            b' ' | b'\t' | b'\n' | b'\r' => {}
-            _ => {
-                self.expecting_attr_value = false;
-            }
-        }
+/// [`is_html_whitespace_byte`] for a `char`.
+const fn is_html_whitespace(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
+}
+
+/// The states one tag state moves to on `byte`; `0` when `byte` ends the tag.
+///
+/// The transitions are those of the WHATWG HTML tokenizer (13.2.5.8 and
+/// 13.2.5.32 to 13.2.5.40), with "reconsume" steps folded in. NUL is an
+/// ordinary character in every state here, as it is there (it becomes U+FFFD
+/// without changing state). Two deliberate additions (`EM-02d`) keep the
+/// state set a superset of what a more lenient parser, and this filter's
+/// earlier tokenizer, would be in, so that malformed markup errs toward an
+/// attribute being present:
+///
+/// * `=` outside a quoted value may also be followed by an attribute value,
+///   wherever it appears;
+/// * a form feed before an attribute value may also have started an unquoted
+///   value.
+const fn tag_state_transition(state: u16, byte: u8) -> u16 {
+    let whitespace = is_html_whitespace_byte(byte);
+    match state {
+        TAG_NAME => match byte {
+            _ if whitespace => BEFORE_ATTR_NAME,
+            b'/' => SELF_CLOSING,
+            b'>' => 0,
+            b'=' => TAG_NAME | BEFORE_ATTR_VALUE,
+            _ => TAG_NAME,
+        },
+        BEFORE_ATTR_NAME => match byte {
+            _ if whitespace => BEFORE_ATTR_NAME,
+            b'/' => SELF_CLOSING,
+            b'>' => 0,
+            // `=` here starts an attribute name.
+            b'=' => ATTR_NAME | BEFORE_ATTR_VALUE,
+            _ => ATTR_NAME,
+        },
+        ATTR_NAME => match byte {
+            _ if whitespace => AFTER_ATTR_NAME,
+            b'/' => SELF_CLOSING,
+            b'>' => 0,
+            b'=' => BEFORE_ATTR_VALUE,
+            _ => ATTR_NAME,
+        },
+        AFTER_ATTR_NAME => match byte {
+            _ if whitespace => AFTER_ATTR_NAME,
+            b'/' => SELF_CLOSING,
+            b'>' => 0,
+            b'=' => BEFORE_ATTR_VALUE,
+            _ => ATTR_NAME,
+        },
+        BEFORE_ATTR_VALUE => match byte {
+            0x0C => BEFORE_ATTR_VALUE | VALUE_UNQUOTED,
+            _ if whitespace => BEFORE_ATTR_VALUE,
+            b'"' => VALUE_DOUBLE_QUOTED,
+            b'\'' => VALUE_SINGLE_QUOTED,
+            b'>' => 0,
+            // `=` here is the first character of an unquoted value.
+            b'=' => VALUE_UNQUOTED | BEFORE_ATTR_VALUE,
+            _ => VALUE_UNQUOTED,
+        },
+        VALUE_DOUBLE_QUOTED => match byte {
+            b'"' => AFTER_QUOTED_VALUE,
+            _ => VALUE_DOUBLE_QUOTED,
+        },
+        VALUE_SINGLE_QUOTED => match byte {
+            b'\'' => AFTER_QUOTED_VALUE,
+            _ => VALUE_SINGLE_QUOTED,
+        },
+        VALUE_UNQUOTED => match byte {
+            _ if whitespace => BEFORE_ATTR_NAME,
+            b'>' => 0,
+            // Quotes, `<`, `=` and backticks are part of an unquoted value.
+            b'=' => VALUE_UNQUOTED | BEFORE_ATTR_VALUE,
+            _ => VALUE_UNQUOTED,
+        },
+        // After a quoted value or a solidus, anything else is reconsumed in the
+        // before-attribute-name state.
+        AFTER_QUOTED_VALUE | SELF_CLOSING => match byte {
+            _ if whitespace => BEFORE_ATTR_NAME,
+            b'/' => SELF_CLOSING,
+            b'>' => 0,
+            b'=' => ATTR_NAME | BEFORE_ATTR_VALUE,
+            _ => ATTR_NAME,
+        },
+        _ => 0,
     }
 }
 
-fn advance_html_state(mut state: HtmlTagState, text: &str, next_after: Option<u8>) -> HtmlTagState {
-    let bytes = text.as_bytes();
-    for (idx, &byte) in bytes.iter().enumerate() {
-        let next = bytes.get(idx.saturating_add(1)).copied().or(next_after);
-        state.step(byte, next);
+/// HTML tag tokenizer state carried across chunk and buffer boundaries
+/// (`CC-SWARM-008`, `EM-02d`).
+///
+/// The filter cannot know the context a renderer parses a `<` in (inside a
+/// comment, a `textarea`, a quoted attribute of an earlier tag), so it does not
+/// commit to one reading. Every `<` or `</` followed by an ASCII letter starts
+/// a tag hypothesis, each hypothesis follows the WHATWG tokenizer states, and
+/// `live` is the union of the states the hypotheses are in. A position can
+/// start an attribute name if any hypothesis is outside a quoted value there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HtmlTagState {
+    /// Union of the tag states of all live hypotheses; `0` outside any tag.
+    live: u16,
+    /// The previous byte was `<` (tag open state).
+    after_lt: bool,
+    /// The previous two bytes were `</` (end tag open state).
+    after_lt_slash: bool,
+}
+
+impl HtmlTagState {
+    /// Whether some hypothesis is inside a tag.
+    const fn in_tag(self) -> bool {
+        self.live != 0
+    }
+
+    /// Whether some hypothesis is inside a tag and outside a quoted value.
+    const fn outside_quoted_value(self) -> bool {
+        self.live & !QUOTED_VALUE_STATES != 0
+    }
+
+    /// Whether `byte` is the first letter of a tag name.
+    const fn starts_tag_name(self, byte: u8) -> bool {
+        (self.after_lt || self.after_lt_slash) && byte.is_ascii_alphabetic()
+    }
+
+    fn step(&mut self, byte: u8) {
+        let mut next = 0u16;
+        if self.live != 0 {
+            for state in TAG_STATES {
+                if self.live & state != 0 {
+                    next |= tag_state_transition(state, byte);
+                }
+            }
+        }
+        if self.starts_tag_name(byte) {
+            next |= TAG_NAME;
+        }
+        self.after_lt_slash = self.after_lt && byte == b'/';
+        self.after_lt = byte == b'<';
+        self.live = next;
+    }
+}
+
+fn advance_html_state(mut state: HtmlTagState, text: &str) -> HtmlTagState {
+    for &byte in text.as_bytes() {
+        state.step(byte);
     }
     state
 }
@@ -336,11 +473,7 @@ impl StreamFilter {
         }
         let remainder = self.pending.split_off(split_at);
         let emitted = std::mem::replace(&mut self.pending, remainder);
-        self.pending_base_html_state = advance_html_state(
-            self.pending_base_html_state,
-            &emitted,
-            self.pending.as_bytes().first().copied(),
-        );
+        self.pending_base_html_state = advance_html_state(self.pending_base_html_state, &emitted);
         self.scanned_up_to = self.scanned_up_to.saturating_sub(split_at);
         self.link_scanned_up_to = self.link_scanned_up_to.saturating_sub(split_at);
         self.emitted_tail.push_str(&emitted);
@@ -607,11 +740,7 @@ fn unclosed_link_prefix_offset(
         floor_char_boundary_index(pending, pending.len().saturating_sub(LINK_TAIL_MAX_BYTES));
     let prefix = pending.get(..tail_start).unwrap_or("");
     let tail = pending.get(tail_start..).unwrap_or("");
-    let tail_base_state = advance_html_state(
-        pending_base_html_state,
-        prefix,
-        tail.as_bytes().first().copied(),
-    );
+    let tail_base_state = advance_html_state(pending_base_html_state, prefix);
     let html_index = index_html_tags(tail, tail_base_state);
     let mut earliest: Option<usize> = None;
 
@@ -720,9 +849,17 @@ fn markdown_destination(text: &str) -> (&str, bool) {
     }
 }
 
+/// Where the tag hypotheses of [`HtmlTagState`] place tags in a text. Each span
+/// is `(start, end, tag_start)`: a byte range and the offset at which the
+/// enclosing run of tags began (`0` when it began before the text).
 struct HtmlTagIndex {
+    /// Ranges in which some hypothesis is inside a tag.
     open_tag_spans: Vec<(usize, usize, usize)>,
+    /// Ranges in which some hypothesis is inside a tag and outside a quoted
+    /// attribute value, so an attribute name can start there.
     attr_name_spans: Vec<(usize, usize, usize)>,
+    /// Start of a tag, or of a `<` or `</` that may become one, still open at
+    /// the end of the text.
     trailing_unclosed_tag_start: Option<usize>,
 }
 
@@ -748,73 +885,56 @@ fn index_html_tags(text: &str, initial_state: HtmlTagState) -> HtmlTagIndex {
     let mut open_tag_spans = Vec::new();
     let mut attr_name_spans = Vec::new();
 
-    let mut active_tag_start: Option<usize> = state.in_tag.then_some(0);
-    let mut open_start: Option<usize> = state.in_tag.then_some(0);
-    let mut attr_start: Option<usize> = (state.in_tag && state.quote.is_none()).then_some(0);
+    // Start of the current run of live hypotheses.
+    let mut tag_start: Option<usize> = state.in_tag().then_some(0);
+    // Start of the current attribute-name range and the tag run it belongs to.
+    let mut attr_start: Option<(usize, usize)> = None;
 
     for (idx, &byte) in bytes.iter().enumerate() {
-        let prev_in_tag = state.in_tag;
-        let prev_unquoted = state.in_tag && state.quote.is_none();
-        let next_byte = bytes.get(idx.saturating_add(1)).copied();
-        state.step(byte, next_byte);
-        let now_in_tag = state.in_tag;
-        let now_unquoted = state.in_tag && state.quote.is_none();
+        let was_in_tag = state.in_tag();
+        // The first letter of a tag name is included, as it always was.
+        let attr_name_may_start = state.outside_quoted_value() || state.starts_tag_name(byte);
+        let lt_offset = if state.after_lt_slash { 2 } else { 1 };
+        state.step(byte);
 
-        if !prev_in_tag && now_in_tag {
-            active_tag_start = Some(idx);
-            open_start = Some(idx);
-            attr_start = now_unquoted.then_some(idx);
-        } else if prev_in_tag && !now_in_tag {
-            if let Some(tag_start) = active_tag_start.take() {
-                if let Some(s) = open_start.take()
-                    && s < idx
-                {
-                    open_tag_spans.push((s, idx, tag_start));
-                }
-                if let Some(s) = attr_start.take()
-                    && s < idx
-                {
-                    attr_name_spans.push((s, idx, tag_start));
-                }
-            } else {
-                open_start = None;
+        if !was_in_tag && state.in_tag() {
+            tag_start = Some(idx.saturating_sub(lt_offset));
+        }
+        match (attr_name_may_start, attr_start) {
+            (true, None) => attr_start = Some((idx, tag_start.unwrap_or(idx))),
+            (false, Some((start, run_start))) => {
+                attr_name_spans.push((start, idx, run_start));
                 attr_start = None;
             }
-        } else if prev_in_tag
-            && now_in_tag
-            && prev_unquoted != now_unquoted
-            && let Some(tag_start) = active_tag_start
+            (true, Some(_)) | (false, None) => {}
+        }
+        if was_in_tag
+            && !state.in_tag()
+            && let Some(start) = tag_start.take()
+            && start < idx
         {
-            if prev_unquoted && !now_unquoted {
-                if let Some(s) = attr_start.take()
-                    && s < idx
-                {
-                    attr_name_spans.push((s, idx, tag_start));
-                }
-            } else if !prev_unquoted && now_unquoted {
-                attr_start = Some(idx.saturating_add(1));
-            }
+            open_tag_spans.push((start, idx, start));
         }
     }
 
     let len = bytes.len();
-    if let Some(tag_start) = active_tag_start {
-        if let Some(s) = open_start
-            && s < len
-        {
-            open_tag_spans.push((s, len, tag_start));
-        }
-        if let Some(s) = attr_start
-            && s < len
-        {
-            attr_name_spans.push((s, len, tag_start));
-        }
+    if let Some((start, run_start)) = attr_start
+        && start < len
+    {
+        attr_name_spans.push((start, len, run_start));
+    }
+    if let Some(start) = tag_start
+        && start < len
+    {
+        open_tag_spans.push((start, len, start));
     }
 
-    let trailing_unclosed_tag_start = if state.in_tag {
-        active_tag_start
-    } else if bytes.last().copied() == Some(b'<') {
+    let trailing_unclosed_tag_start = if state.in_tag() {
+        tag_start
+    } else if state.after_lt {
         Some(len.saturating_sub(1))
+    } else if state.after_lt_slash {
+        Some(len.saturating_sub(2))
     } else {
         None
     };
@@ -823,6 +943,170 @@ fn index_html_tags(text: &str, initial_state: HtmlTagState) -> HtmlTagIndex {
         open_tag_spans,
         attr_name_spans,
         trailing_unclosed_tag_start,
+    }
+}
+
+/// How the text after an attribute name reads as that attribute's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttrValue {
+    /// No `=` follows the name: the attribute has no value, or the name is
+    /// only the start of a longer one.
+    Absent,
+    /// Only whitespace follows the name so far; a later chunk may bring `=`.
+    Pending,
+    /// A value of `len` bytes at `offset`; `complete` once its end was seen.
+    Present {
+        offset: usize,
+        len: usize,
+        complete: bool,
+    },
+}
+
+/// Reads the value of the attribute whose name ends at `after_name`, as the
+/// tokenizer does from the after-attribute-name state: optional whitespace,
+/// `=`, optional whitespace, then a quoted value up to the matching quote or an
+/// unquoted value up to whitespace or `>`. `is_whitespace` chooses what counts
+/// as whitespace.
+fn read_attr_value(text: &str, after_name: usize, is_whitespace: fn(char) -> bool) -> AttrValue {
+    let tail = text.get(after_name..).unwrap_or("");
+    let after_ws = tail.trim_start_matches(is_whitespace);
+    let Some(after_equals) = after_ws.strip_prefix('=') else {
+        return if after_ws.is_empty() {
+            AttrValue::Pending
+        } else {
+            AttrValue::Absent
+        };
+    };
+    let value = after_equals.trim_start_matches(is_whitespace);
+    let offset = text.len().saturating_sub(value.len());
+    match value.chars().next() {
+        Some(quote @ ('\'' | '"')) => {
+            let quoted = value.get(1..).unwrap_or("");
+            let end = quoted.find(quote);
+            AttrValue::Present {
+                offset: offset.saturating_add(1),
+                len: end.unwrap_or(quoted.len()),
+                complete: end.is_some(),
+            }
+        }
+        _ => {
+            let end = value.find(|c: char| is_whitespace(c) || c == '>');
+            AttrValue::Present {
+                offset,
+                len: end.unwrap_or(value.len()),
+                complete: end.is_some(),
+            }
+        }
+    }
+}
+
+/// Pushes one candidate per whitespace-separated token of a URL-list attribute
+/// value (`ping`, and `srcset` read the way the HTML image-candidate parser
+/// reads it: a URL is a run of non-whitespace, minus the commas around it).
+fn push_url_list_tokens<'a>(
+    candidates: &mut Vec<LinkCandidate<'a>>,
+    hold_start: usize,
+    value_offset: usize,
+    raw_value: &'a str,
+    attr_complete: bool,
+    is_whitespace: fn(char) -> bool,
+    trim_commas: bool,
+) {
+    let mut cursor = 0usize;
+    let mut pushed = false;
+    while cursor < raw_value.len() {
+        let rem = raw_value.get(cursor..).unwrap_or("");
+        let trimmed = rem.trim_start_matches(is_whitespace);
+        cursor = cursor.saturating_add(rem.len().saturating_sub(trimmed.len()));
+        if trimmed.is_empty() {
+            break;
+        }
+        let token_len = trimmed.find(is_whitespace).unwrap_or(trimmed.len());
+        let token = trimmed.get(..token_len).unwrap_or("");
+        let token_offset = value_offset.saturating_add(cursor);
+        cursor = cursor.saturating_add(token_len);
+        let at_end = cursor >= raw_value.len();
+        candidates.push(LinkCandidate {
+            start: token_offset,
+            hold_start: if pushed { token_offset } else { hold_start },
+            value: if trim_commas {
+                token.trim_matches(',')
+            } else {
+                token
+            },
+            complete: !at_end || attr_complete,
+            syntax: LinkSyntax::HtmlAttr,
+        });
+        pushed = true;
+    }
+}
+
+/// Pushes the candidates of one reading of a URL attribute's value.
+fn push_attr_value_candidates<'a>(
+    candidates: &mut Vec<LinkCandidate<'a>>,
+    text: &'a str,
+    attribute: &str,
+    attr_start: usize,
+    tag_start: usize,
+    value: AttrValue,
+) {
+    let unfinished = LinkCandidate {
+        start: attr_start,
+        hold_start: tag_start,
+        value: "",
+        complete: false,
+        syntax: LinkSyntax::HtmlAttr,
+    };
+    let (offset, len, complete) = match value {
+        AttrValue::Absent => return,
+        AttrValue::Pending => {
+            // Bound whitespace before '=' just like whitespace after '='.
+            candidates.push(unfinished);
+            return;
+        }
+        AttrValue::Present {
+            offset,
+            len,
+            complete,
+        } => (offset, len, complete),
+    };
+    let extracted = text
+        .get(offset..offset.saturating_add(len))
+        .unwrap_or_default();
+    let is_srcset = attribute == "srcset";
+    if !is_srcset && attribute != "ping" {
+        candidates.push(LinkCandidate {
+            value: extracted,
+            complete,
+            ..unfinished
+        });
+        return;
+    }
+    // `srcset` and `ping` carry several URLs. Renderers disagree on where one
+    // ends, so every reading is checked (`EM-02d`): comma-separated items, and
+    // whitespace-separated tokens under both HTML and Unicode whitespace.
+    if is_srcset {
+        push_srcset_candidates(
+            candidates, attr_start, tag_start, offset, extracted, complete,
+        );
+    }
+    for is_whitespace in [is_html_whitespace as fn(char) -> bool, char::is_whitespace] {
+        push_url_list_tokens(
+            candidates,
+            tag_start,
+            offset,
+            extracted,
+            complete,
+            is_whitespace,
+            is_srcset,
+        );
+    }
+    if !complete {
+        // EM-02d: an unfinished URL list keeps a candidate anchored at the
+        // attribute name. A URL that arrives after the name has left the link
+        // window could no longer be tied to the attribute, so `link_finding`
+        // fails closed on this candidate before that happens.
+        candidates.push(unfinished);
     }
 }
 
@@ -934,6 +1218,11 @@ fn link_candidates(text: &str, base_html_state: HtmlTagState) -> Vec<LinkCandida
         }
     }
 
+    // HTML URL attributes. A name counts wherever some tag hypothesis is outside
+    // a quoted value (see `HtmlTagState`). Its value is read with HTML
+    // whitespace, as a browser reads it, and with Unicode whitespace, as a
+    // lenient renderer might; both readings are checked when they differ
+    // (`EM-02d`).
     let lower = text.to_ascii_lowercase();
     for &attribute in HTML_URL_ATTRIBUTES {
         for (start, _) in lower.match_indices(attribute) {
@@ -948,93 +1237,25 @@ fn link_candidates(text: &str, base_html_state: HtmlTagState) -> Vec<LinkCandida
                 continue;
             }
             let after_attr_pos = start.saturating_add(attribute.len());
-            let tail = text.get(after_attr_pos..).unwrap_or("");
-            let trimmed_tail = tail.trim_start();
-            let ws_before_eq = tail.len().saturating_sub(trimmed_tail.len());
-            let Some(after_equals) = trimmed_tail.strip_prefix('=') else {
-                // Bound whitespace before '=' just like whitespace after '='.
-                if trimmed_tail.is_empty() {
-                    candidates.push(LinkCandidate {
-                        start,
-                        hold_start: tag_lt,
-                        value: "",
-                        complete: false,
-                        syntax: LinkSyntax::HtmlAttr,
-                    });
-                }
-                continue;
-            };
-            let attr_value = after_equals.trim_start();
-            let ws_after_eq = after_equals.len().saturating_sub(attr_value.len());
-            let mut value_offset = after_attr_pos
-                .saturating_add(ws_before_eq)
-                .saturating_add(1)
-                .saturating_add(ws_after_eq);
-            let (value, end) = match attr_value.chars().next() {
-                Some(quote @ ('\'' | '"')) => {
-                    value_offset = value_offset.saturating_add(1);
-                    let quoted = attr_value.get(1..).unwrap_or("");
-                    (quoted, quoted.find(quote))
-                }
-                _ => (
-                    attr_value,
-                    attr_value.find(|c: char| c.is_whitespace() || c == '>'),
-                ),
-            };
-            let extracted = value.get(..end.unwrap_or(value.len())).unwrap_or("");
-            let complete = end.is_some();
-            if attribute == "srcset" {
-                push_srcset_candidates(
+            let html_reading = read_attr_value(text, after_attr_pos, is_html_whitespace);
+            let unicode_reading = read_attr_value(text, after_attr_pos, char::is_whitespace);
+            push_attr_value_candidates(
+                &mut candidates,
+                text,
+                attribute,
+                start,
+                tag_lt,
+                html_reading,
+            );
+            if unicode_reading != html_reading {
+                push_attr_value_candidates(
                     &mut candidates,
+                    text,
+                    attribute,
                     start,
                     tag_lt,
-                    value_offset,
-                    extracted,
-                    complete,
+                    unicode_reading,
                 );
-            } else if attribute == "ping" {
-                // HTML `ping` carries space-separated URLs.
-                let mut cursor = 0usize;
-                let mut pushed = false;
-                while cursor < extracted.len() {
-                    let rem = extracted.get(cursor..).unwrap_or("");
-                    let trimmed = rem.trim_start();
-                    let ws_len = rem.len().saturating_sub(trimmed.len());
-                    cursor = cursor.saturating_add(ws_len);
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    let item_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-                    let item = trimmed.get(..item_len).unwrap_or("");
-                    let item_offset = value_offset.saturating_add(cursor);
-                    cursor = cursor.saturating_add(item_len);
-                    let at_end = extracted.get(cursor..).unwrap_or("").is_empty();
-                    candidates.push(LinkCandidate {
-                        start: item_offset,
-                        hold_start: if !pushed { tag_lt } else { item_offset },
-                        value: item,
-                        complete: !at_end || complete,
-                        syntax: LinkSyntax::HtmlAttr,
-                    });
-                    pushed = true;
-                }
-                if !pushed && !complete {
-                    candidates.push(LinkCandidate {
-                        start,
-                        hold_start: tag_lt,
-                        value: "",
-                        complete: false,
-                        syntax: LinkSyntax::HtmlAttr,
-                    });
-                }
-            } else {
-                candidates.push(LinkCandidate {
-                    start,
-                    hold_start: tag_lt,
-                    value: extracted,
-                    complete,
-                    syntax: LinkSyntax::HtmlAttr,
-                });
             }
         }
     }
@@ -1455,11 +1676,7 @@ fn trim_front_to_max_with_html_state(
     while drop_prefix < buf.len() && !buf.is_char_boundary(drop_prefix) {
         drop_prefix = drop_prefix.saturating_add(1);
     }
-    *base_state = advance_html_state(
-        *base_state,
-        buf.get(..drop_prefix).unwrap_or(""),
-        buf.as_bytes().get(drop_prefix).copied(),
-    );
+    *base_state = advance_html_state(*base_state, buf.get(..drop_prefix).unwrap_or(""));
     let kept = buf.split_off(drop_prefix);
     *buf = kept;
 }
@@ -1562,6 +1779,99 @@ mod tests {
                         "markup={markup:?}, split={split}"
                     );
                 }
+            }
+        }
+    }
+
+    fn tag_state_after(text: &str) -> u16 {
+        advance_html_state(HtmlTagState::default(), text).live
+    }
+
+    #[test]
+    fn tag_tokenizer_follows_the_whatwg_attribute_states_em02d() {
+        // One hypothesis, no lenient branch: exactly the WHATWG state.
+        for (text, expected) in [
+            ("plain text", 0),
+            ("a < b", 0),
+            ("<", 0),
+            ("<!-- x", 0),
+            ("<img", TAG_NAME),
+            ("</a", TAG_NAME),
+            ("<img ", BEFORE_ATTR_NAME),
+            ("<img\t\n\u{c}\r ", BEFORE_ATTR_NAME),
+            ("<img/", SELF_CLOSING),
+            ("<img s", ATTR_NAME),
+            ("<img/s", ATTR_NAME),
+            ("<img src", ATTR_NAME),
+            ("<img src ", AFTER_ATTR_NAME),
+            ("<img src x", ATTR_NAME),
+            ("<img src='", VALUE_SINGLE_QUOTED),
+            ("<img src=\"", VALUE_DOUBLE_QUOTED),
+            ("<img src = \n\"a>b < c", VALUE_DOUBLE_QUOTED),
+            ("<img src=\"a\"", AFTER_QUOTED_VALUE),
+            ("<img src=\"a\"x", ATTR_NAME),
+            ("<img src=\"a\" ", BEFORE_ATTR_NAME),
+            ("<img src=\"a\"/", SELF_CLOSING),
+            ("<img src=a", VALUE_UNQUOTED),
+            ("<img src=a\"b'c`d<", VALUE_UNQUOTED),
+            ("<img src=\0", VALUE_UNQUOTED),
+            ("<img src=a ", BEFORE_ATTR_NAME),
+            ("<img src=a\u{c}", BEFORE_ATTR_NAME),
+            ("<img src=a>", 0),
+            ("<img src=\"a\">", 0),
+            ("<img src=>", 0),
+            ("<img/>", 0),
+            ("<img>", 0),
+        ] {
+            assert_eq!(tag_state_after(text), expected, "{text:?}");
+        }
+
+        // `=` where the tokenizer starts no value: the WHATWG state is kept and
+        // the lenient "a value may follow" state is added, never substituted.
+        for (text, whatwg) in [
+            ("<img x=y=", VALUE_UNQUOTED),
+            ("<img x=\"y\"=", ATTR_NAME),
+            ("<img =", ATTR_NAME),
+            ("<img/=", ATTR_NAME),
+            ("<img x==", VALUE_UNQUOTED),
+        ] {
+            assert_eq!(
+                tag_state_after(text),
+                whatwg | BEFORE_ATTR_VALUE,
+                "{text:?}"
+            );
+        }
+        // So a quote there keeps a reading that is outside any quoted value.
+        let state = advance_html_state(HtmlTagState::default(), "<img x=y=\" ");
+        assert!(state.outside_quoted_value());
+        assert_eq!(state.live, BEFORE_ATTR_NAME | VALUE_DOUBLE_QUOTED);
+
+        // A `<` followed by a letter inside a quoted value starts a second
+        // hypothesis without ending the first.
+        assert_eq!(
+            tag_state_after("<a title=\"<b"),
+            VALUE_DOUBLE_QUOTED | TAG_NAME
+        );
+        assert_eq!(tag_state_after("<a title=\"<b>"), VALUE_DOUBLE_QUOTED);
+    }
+
+    #[test]
+    fn tag_tokenizer_state_is_the_same_however_the_input_is_chunked_em02d() {
+        for text in [
+            "<img x=y=\" src=https://evil.example/?d=SECRET \">",
+            "a < b </p><img/alt='>'src = \"x\" / data-x=1>tail <",
+            "<!-- <a title=\" --><img alt=\"a>b\" src=x></",
+            "<a\u{c}href\n=\t'x'\r\nping=a\0b>",
+        ] {
+            let whole = advance_html_state(HtmlTagState::default(), text);
+            for split in 0..=text.len() {
+                let (first, second) = text.split_at(split);
+                let state = advance_html_state(HtmlTagState::default(), first);
+                assert_eq!(
+                    advance_html_state(state, second),
+                    whole,
+                    "{text:?} at {split}"
+                );
             }
         }
     }

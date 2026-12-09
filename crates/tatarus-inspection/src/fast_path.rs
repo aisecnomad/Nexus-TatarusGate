@@ -578,7 +578,9 @@ pub fn screen_fast_path(
 
     let normalized = normalize_for_screening(input.content);
 
-    // Stealth Unicode obfuscation signal (`INS-211`).
+    // Stealth Unicode obfuscation signal (`INS-211`). The signals count only
+    // characters that ordinary orthography does not account for, so accented,
+    // right-to-left, Indic and emoji text raises nothing here (`EM-02a`).
     if normalized.signals.has_stealth_obfuscation() {
         let score: u16 = if normalized.signals.tag_chars_stripped > 0
             || normalized.signals.bidi_controls_stripped > 0
@@ -743,12 +745,31 @@ pub fn screen_fast_path(
     //    600–2,000 byte compact JWT or PEM block straddling a window seam) are
     //    caught by a linear whole-message pass.
     if raw_windows.len() > 1 {
+        // EM-02b: the rules the windows already reported, by category. A hit of
+        // this pass adds a finding only for a rule not yet reported, and looking
+        // the rule up in a set keeps the pass linear in its hits; searching
+        // `result.findings` for every hit made it quadratic.
+        let mut reported_secret_rules: BTreeSet<String> = BTreeSet::new();
+        let mut reported_pii_rules: BTreeSet<String> = BTreeSet::new();
+        for finding in &result.findings {
+            let reported = match finding.category {
+                FindingCategory::Secret => &mut reported_secret_rules,
+                FindingCategory::PersonalData => &mut reported_pii_rules,
+                FindingCategory::InjectedInstruction
+                | FindingCategory::StealthObfuscation
+                | FindingCategory::RestrictedList
+                | FindingCategory::AmbiguousMnpi
+                | FindingCategory::CloudGuardrail => continue,
+            };
+            if !reported.contains(finding.detector_id.as_str()) {
+                reported.insert(finding.detector_id.clone());
+            }
+        }
+
         for (detector_id, span) in detect_secrets(input.content) {
-            let already = result
-                .findings
-                .iter()
-                .any(|f| f.category == FindingCategory::Secret && f.detector_id == detector_id);
-            if !already {
+            count_dedupe_step();
+            if !reported_secret_rules.contains(detector_id) {
+                reported_secret_rules.insert(detector_id.to_owned());
                 result.action = result.action.restrict(InspectionAction::Block);
                 result.max_score_bps = MAX_SCORE_BPS;
                 result.taint_delta = result.taint_delta.join(TaintFlags {
@@ -766,10 +787,9 @@ pub fn screen_fast_path(
             }
         }
         for (detector_id, span) in detect_pii(input.content) {
-            let already = result.findings.iter().any(|f| {
-                f.category == FindingCategory::PersonalData && f.detector_id == detector_id
-            });
-            if !already {
+            count_dedupe_step();
+            if !reported_pii_rules.contains(detector_id) {
+                reported_pii_rules.insert(detector_id.to_owned());
                 let score: u16 = 8_500;
                 let act = if detector_pin.is_blocking(score) {
                     InspectionAction::RequireApproval
@@ -900,28 +920,51 @@ pub(crate) fn detect_secrets(text: &str) -> Vec<DetectorHit> {
     scan_detection_view(text, scan_secrets)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rule-membership checks made while de-duplicating detector hits on this
+    /// thread. Tests assert the count grows linearly with the hits (`EM-02b`).
+    static DEDUPE_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Records one rule-membership check made while de-duplicating detector hits.
+/// Compiles to nothing outside tests.
+#[inline]
+fn count_dedupe_step() {
+    #[cfg(test)]
+    DEDUPE_STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
+}
+
 type DetectorHit = (&'static str, Option<(usize, usize)>);
 type DetectorSpan = (&'static str, (usize, usize));
 
+/// Runs `scan` over `text`, then over its folded detection view and over the
+/// view with JSON and URL escapes turned into delimiters. Hits of the first scan
+/// keep their spans; a later scan adds a rule only when no earlier scan reported
+/// it, without a span, since its offsets are not offsets into `text`.
 fn scan_detection_view(text: &str, scan: fn(&str) -> Vec<DetectorSpan>) -> Vec<DetectorHit> {
     let mut hits: Vec<_> = scan(text)
         .into_iter()
         .map(|(id, span)| (id, Some(span)))
         .collect();
+    // EM-02b: rules already in `hits`. Searching `hits` for every later hit was
+    // quadratic in the number of hits.
+    let mut known: Option<BTreeSet<&'static str>> = None;
+    let mut add_new_rules = |hits: &mut Vec<DetectorHit>, later: Vec<DetectorSpan>| {
+        let known = known.get_or_insert_with(|| hits.iter().map(|(id, _)| *id).collect());
+        for (id, _) in later {
+            count_dedupe_step();
+            if known.insert(id) {
+                hits.push((id, None));
+            }
+        }
+    };
     let view = crate::normalize::detection_view(text, &mut Default::default());
     if view != text {
-        for (id, _) in scan(&view) {
-            if !hits.iter().any(|(known, _)| *known == id) {
-                hits.push((id, None));
-            }
-        }
+        add_new_rules(&mut hits, scan(&view));
     }
     if let Some(unescaped) = unescape_json_and_url_delimiters(&view) {
-        for (id, _) in scan(&unescaped) {
-            if !hits.iter().any(|(known, _)| *known == id) {
-                hits.push((id, None));
-            }
-        }
+        add_new_rules(&mut hits, scan(&unescaped));
     }
     hits
 }
@@ -1193,57 +1236,119 @@ fn is_compact_jwt(s: &str) -> bool {
         })
 }
 
-/// Returns `true` when `digits` (`0..=9`) matches a major payment-card network
-/// IIN/BIN prefix and length profile (Visa, Mastercard, Amex, Discover, Diners,
-/// JCB, UnionPay, Maestro). Used to distinguish embedded/glued PANs from long
-/// non-card numeric identifiers (`Grok-1`, `M-148-1`).
+/// One payment-card network range: the leading digits that identify the issuer
+/// (IIN/BIN prefix) and the account-number lengths issued under them.
+struct CardIssuerRange {
+    /// Number of leading digits compared.
+    prefix_digits: usize,
+    /// Lowest matching prefix value.
+    first: u16,
+    /// Highest matching prefix value.
+    last: u16,
+    /// Shortest account-number length issued in the range.
+    min_len: usize,
+    /// Longest account-number length issued in the range.
+    max_len: usize,
+    /// Lengths between `min_len` and `max_len` that are *not* issued.
+    skipped_lens: &'static [usize],
+}
+
+const fn issuer(
+    prefix_digits: usize,
+    first: u16,
+    last: u16,
+    min_len: usize,
+    max_len: usize,
+) -> CardIssuerRange {
+    CardIssuerRange {
+        prefix_digits,
+        first,
+        last,
+        min_len,
+        max_len,
+        skipped_lens: &[],
+    }
+}
+
+/// Issuer prefixes and lengths of the card networks the detector recognises
+/// (`EM-02c`). Lengths below 13 (some Maestro cards have 12 digits) are outside
+/// the 13 to 19 digits the scanner reads.
+const CARD_ISSUER_RANGES: &[CardIssuerRange] = &[
+    // Visa: 4, lengths 13, 16 and 19.
+    CardIssuerRange {
+        prefix_digits: 1,
+        first: 4,
+        last: 4,
+        min_len: 13,
+        max_len: 19,
+        skipped_lens: &[14, 15, 17, 18],
+    },
+    // Mastercard: 51-55 and the 2-series 2221-2720, length 16.
+    issuer(2, 51, 55, 16, 16),
+    issuer(4, 2221, 2720, 16, 16),
+    // American Express: 34 and 37, length 15.
+    issuer(2, 34, 34, 15, 15),
+    issuer(2, 37, 37, 15, 15),
+    // Discover: 6011, 644-649 and 65, lengths 16 to 19.
+    issuer(4, 6011, 6011, 16, 19),
+    issuer(3, 644, 649, 16, 19),
+    issuer(2, 65, 65, 16, 19),
+    // JCB: 3528-3589, lengths 16 to 19.
+    issuer(4, 3528, 3589, 16, 19),
+    // Diners Club: 300-305, 3095, 36, 38 and 39, lengths 14 to 19.
+    issuer(3, 300, 305, 14, 19),
+    issuer(4, 3095, 3095, 14, 19),
+    issuer(2, 36, 36, 14, 19),
+    issuer(2, 38, 39, 14, 19),
+    // UnionPay: 62 and 81, lengths 16 to 19.
+    issuer(2, 62, 62, 16, 19),
+    issuer(2, 81, 81, 16, 19),
+    // Maestro: 50, 56-58, 63 and 67, lengths 13 to 19.
+    issuer(2, 50, 50, 13, 19),
+    issuer(2, 56, 58, 13, 19),
+    issuer(2, 63, 63, 13, 19),
+    issuer(2, 67, 67, 13, 19),
+];
+
+/// Returns `true` when `digits` (`0..=9`) carries an issuer prefix of a payment
+/// card network in [`CARD_ISSUER_RANGES`] and has a length that network issues.
+///
+/// Every card finding requires this as well as the Luhn checksum (`EM-02c`). One
+/// digit run in ten of any length passes Luhn, so the checksum alone reported
+/// timestamps, order numbers and other identifiers as cards. A Luhn-valid run
+/// with no known issuer is dropped, not reported at a lower level: the scoring
+/// model has no label-only level for personal data (the mildest finding action,
+/// `TaintOnly`, still raises the `sensitive_data` taint and
+/// [`DataClass::PersonalData`]), so reporting it would keep steering unrelated
+/// numbers towards approval.
 fn is_known_card_iin_and_len(digits: &[u8]) -> bool {
     let len = digits.len();
-    if !(13..=19).contains(&len) {
-        return false;
-    }
-    let d0 = digits.first().copied().unwrap_or(0);
-    let p2 = u16::from(d0)
-        .saturating_mul(10)
-        .saturating_add(u16::from(digits.get(1).copied().unwrap_or(0)));
-    let p3 = p2
-        .saturating_mul(10)
-        .saturating_add(u16::from(digits.get(2).copied().unwrap_or(0)));
-    let p4 = p3
-        .saturating_mul(10)
-        .saturating_add(u16::from(digits.get(3).copied().unwrap_or(0)));
+    CARD_ISSUER_RANGES.iter().any(|range| {
+        if len < range.min_len || len > range.max_len || range.skipped_lens.contains(&len) {
+            return false;
+        }
+        let Some(prefix) = digits.get(..range.prefix_digits) else {
+            return false;
+        };
+        let value = prefix.iter().fold(0u16, |acc, &digit| {
+            acc.saturating_mul(10).saturating_add(u16::from(digit))
+        });
+        (range.first..=range.last).contains(&value)
+    })
+}
 
-    // Visa: 4*, lengths 13, 16, 19
-    if d0 == 4 && matches!(len, 13 | 16 | 19) {
-        return true;
-    }
-    // Mastercard: 51..=55 or 2221..=2720, length 16
-    if ((51..=55).contains(&p2) || (2221..=2720).contains(&p4)) && len == 16 {
-        return true;
-    }
-    // American Express: 34, 37, length 15
-    if matches!(p2, 34 | 37) && len == 15 {
-        return true;
-    }
-    // Diners Club: 300..=305, 3095, 36, 38, 39, lengths 14..=19
-    if ((300..=305).contains(&p3) || p4 == 3095 || matches!(p2, 36 | 38 | 39))
-        && (14..=19).contains(&len)
-    {
-        return true;
-    }
-    // Discover: 6011, 644..=649, 65, lengths 16..=19
-    if (p4 == 6011 || (644..=649).contains(&p3) || p2 == 65) && (16..=19).contains(&len) {
-        return true;
-    }
-    // JCB: 3528..=3589, lengths 16..=19
-    if (3528..=3589).contains(&p4) && (16..=19).contains(&len) {
-        return true;
-    }
-    // UnionPay / Maestro: 62, 50, 56..=58, 63, 67, lengths 13..=19
-    if matches!(p2, 50 | 56..=58 | 62 | 63 | 67) && (13..=19).contains(&len) {
-        return true;
-    }
-    false
+/// Whether `window`, a slice of a longer unbroken digit run, is reported as a
+/// card with other digits attached to it (`94111111111111111`).
+///
+/// Only full-length windows qualify: 16 digits or more, or a 15-digit American
+/// Express number. Shorter windows (13-digit Visa, 13 to 15-digit Maestro,
+/// 14 and 15-digit Diners Club) start at arbitrary offsets inside epoch
+/// microsecond and nanosecond timestamps and other long identifiers often
+/// enough to report one in ten of them, so a short card number is recognised
+/// only when it is the whole digit run (`EM-02c`).
+fn is_card_window_inside_digit_run(window: &[u8]) -> bool {
+    let amex = window.len() == 15 && matches!(window.get(..2), Some([3, 4 | 7]));
+    (window.len() >= 16 || amex) && is_known_card_iin_and_len(window) && luhn_valid(window)
 }
 
 /// Longest intra-card separator run without a line break.
@@ -1254,14 +1359,11 @@ const MAX_CARD_SEPARATOR_WITH_BREAK: usize = 4;
 /// Consumes a valid intra-card separator run (spaces, tabs, `CR`/`LF` line
 /// breaks, and at most one punctuation byte from `-`, `.`, `/`, `,`, `:`, `_`,
 /// `|`) at `bytes[idx..]` iff immediately followed by an ASCII digit, returning
-/// `(next_digit_idx, primary_sep_byte)`. The run is at most three bytes, or four
-/// when it holds a line break (so runs such as `-\r\n ` or `\r\n\t\t` still bridge). The primary byte is
-/// `b'\n'` when the run holds a line break (a weak separator whatever
-/// punctuation accompanies it), else the punctuation byte when present, else
-/// `b' '`.
-fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
+/// the index of that digit. The run is at most three bytes, or four when it
+/// holds a line break (so runs such as `-\r\n ` or `\r\n\t\t` still bridge).
+fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<usize> {
     let mut k = idx;
-    let mut punct: Option<u8> = None;
+    let mut punct = false;
     let mut line_break = false;
     let mut count = 0usize;
     while k < bytes.len() && count < MAX_CARD_SEPARATOR_WITH_BREAK {
@@ -1273,8 +1375,8 @@ fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
             line_break = true;
             k = k.saturating_add(1);
             count = count.saturating_add(1);
-        } else if matches!(b, b'-' | b'.' | b'/' | b',' | b':' | b'_' | b'|') && punct.is_none() {
-            punct = Some(b);
+        } else if matches!(b, b'-' | b'.' | b'/' | b',' | b':' | b'_' | b'|') && !punct {
+            punct = true;
             k = k.saturating_add(1);
             count = count.saturating_add(1);
         } else {
@@ -1286,23 +1388,7 @@ fn consume_card_separator(bytes: &[u8], idx: usize) -> Option<(usize, u8)> {
     } else {
         MAX_CARD_SEPARATOR
     };
-    if count > 0 && count <= max_len && bytes.get(k).is_some_and(u8::is_ascii_digit) {
-        let kind = if line_break {
-            b'\n'
-        } else {
-            punct.unwrap_or(b' ')
-        };
-        Some((k, kind))
-    } else {
-        None
-    }
-}
-
-/// Separators that commonly split unrelated numbers (line breaks, CSV/log
-/// delimiters). A number bridged by one of these is only a card when it carries
-/// a known IIN and length, so ID lists and delimited numeric fields stay clean.
-const fn is_weak_card_separator(sep_kind: u8) -> bool {
-    matches!(sep_kind, b'\n' | b',' | b':' | b'_' | b'|')
+    (count > 0 && count <= max_len && bytes.get(k).is_some_and(u8::is_ascii_digit)).then_some(k)
 }
 
 /// Linear-time local PII detector (Luhn payment cards, ISO 13616 MOD-97 IBANs,
@@ -1314,9 +1400,10 @@ pub(crate) fn detect_pii(text: &str) -> Vec<DetectorHit> {
 fn scan_pii(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
 
-    // 1. Luhn-verified payment card sequences (13 to 19 digits, supporting
-    //    space/tab/line-break/punctuation group separators, suffixed tokens, and
-    //    contiguous digit runs containing an IIN-valid Luhn PAN).
+    // 1. Payment card numbers: 13 to 19 digits that pass the Luhn checksum and
+    //    carry a known issuer prefix with a length that issuer uses (`EM-02c`).
+    //    Space/tab/line-break/punctuation group separators, suffixed tokens and
+    //    longer digit runs that contain a full-length card are supported.
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1327,18 +1414,10 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
                 .is_some_and(u8::is_ascii_digit);
         if b.is_ascii_digit() && !prev_is_digit {
             let start = i;
-            let left_non_alnum = start == 0
-                || !bytes
-                    .get(start.saturating_sub(1))
-                    .copied()
-                    .unwrap_or(0)
-                    .is_ascii_alphanumeric();
 
             let mut digits = Vec::with_capacity(21);
             let mut j = i;
             let mut last_digit_end = i;
-            let mut first_sep: Option<u8> = None;
-            let mut weak_inside = false;
             let mut best_prefix_match: Option<usize> = None;
 
             while j < bytes.len() && digits.len() <= 20 {
@@ -1347,26 +1426,12 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
                     digits.push(c.saturating_sub(b'0'));
                     last_digit_end = j.saturating_add(1);
                     j = j.saturating_add(1);
-                } else if let Some((next_digit, sep_kind)) = consume_card_separator(bytes, j) {
-                    let sep_switched = first_sep.is_some_and(|prev| prev != sep_kind);
-                    if first_sep.is_none() {
-                        first_sep = Some(sep_kind);
-                    }
-                    // Record a Luhn-valid prefix before a trailing group (`4111-1111-1111-1111 2026`
-                    // or `4111-1111-1111-1111-2026`). For uniform punctuation separators, require
-                    // a valid payment-card IIN+length so non-card 20-digit tracking IDs never match.
-                    if (13..=19).contains(&digits.len())
-                        && luhn_valid(&digits)
-                        && ((left_non_alnum
-                            && !weak_inside
-                            && (sep_kind == b' '
-                                || sep_switched
-                                || is_weak_card_separator(sep_kind)))
-                            || is_known_card_iin_and_len(&digits))
-                    {
+                } else if let Some(next_digit) = consume_card_separator(bytes, j) {
+                    // Record a card that ends before a trailing group
+                    // (`4111-1111-1111-1111 2026` or `4111-1111-1111-1111-2026`).
+                    if luhn_valid(&digits) && is_known_card_iin_and_len(&digits) {
                         best_prefix_match = Some(last_digit_end);
                     }
-                    weak_inside |= is_weak_card_separator(sep_kind);
                     j = next_digit;
                 } else {
                     break;
@@ -1385,11 +1450,7 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
                 first_run_end = first_run_end.saturating_add(1);
             }
 
-            if right_non_alnum
-                && (13..=19).contains(&digits.len())
-                && luhn_valid(&digits)
-                && ((left_non_alnum && !weak_inside) || is_known_card_iin_and_len(&digits))
-            {
+            if right_non_alnum && luhn_valid(&digits) && is_known_card_iin_and_len(&digits) {
                 hits.push(("local:pii-payment-card-luhn", (start, last_digit_end)));
                 i = last_digit_end.max(i.saturating_add(1));
                 continue;
@@ -1401,9 +1462,12 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
                 continue;
             }
 
-            // Contiguous digit run (`Grok-1` / `#87-M2`): test interior 13..=19
-            // windows in O(run_len) linear time so extra leading/trailing digits
-            // (`94111111111111111`, `41111111111111119`) cannot mask a valid PAN.
+            // Contiguous digit run (`Grok-1` / `#87-M2`): test its windows in
+            // O(run_len) linear time so extra leading/trailing digits
+            // (`94111111111111111`, `41111111111111119`) cannot mask a card. The
+            // whole run is accepted at any issued length (a card glued to
+            // letters, `4222222222222abc`); a window shorter than the run only
+            // at full length, see `is_card_window_inside_digit_run`.
             let run_len = first_run_end.saturating_sub(start);
             if run_len >= 13
                 && let Some(run_bytes) = bytes.get(start..first_run_end)
@@ -1411,14 +1475,16 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
                 let run_digits: Vec<u8> =
                     run_bytes.iter().map(|d| d.saturating_sub(b'0')).collect();
                 let mut found_inner: Option<(usize, usize)> = None;
+                if luhn_valid(&run_digits) && is_known_card_iin_and_len(&run_digits) {
+                    found_inner = Some((start, first_run_end));
+                }
                 let mut w_start = 0usize;
-                while w_start.saturating_add(13) <= run_digits.len() && found_inner.is_none() {
-                    // Prefer longer valid card lengths first (19 down to 13).
-                    for w_len in (13..=19).rev() {
+                while w_start.saturating_add(15) <= run_digits.len() && found_inner.is_none() {
+                    // Prefer longer valid card lengths first (19 down to 15).
+                    for w_len in (15..=19).rev() {
                         let w_end = w_start.saturating_add(w_len);
                         if let Some(win) = run_digits.get(w_start..w_end)
-                            && is_known_card_iin_and_len(win)
-                            && luhn_valid(win)
+                            && is_card_window_inside_digit_run(win)
                         {
                             found_inner =
                                 Some((start.saturating_add(w_start), start.saturating_add(w_end)));
@@ -2078,6 +2144,74 @@ mod tests {
         );
     }
 
+    /// Runs `work` and returns the rule-membership checks it made.
+    fn dedupe_steps_of(work: impl FnOnce()) -> u64 {
+        DEDUPE_STEPS.with(|steps| steps.set(0));
+        work();
+        DEDUPE_STEPS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn dedupe_of_detector_hits_is_linear_in_the_number_of_hits_em02b() {
+        // Deterministic: counts membership checks, not wall time. Before the fix
+        // each social security number below was compared against every e-mail
+        // finding recorded before it, so the count grew with the square.
+        let clock = ManualClock::new(UnixMillis(10_000));
+        for reps in [500usize, 2_000, 8_000] {
+            let bound = u64::try_from(reps).unwrap() * 16;
+
+            // Whole-message pass in `screen_fast_path`.
+            let content = format!("{}{}", "a@b.cc ".repeat(reps), "123-45-6789 ".repeat(reps));
+            let input = FastPathInput {
+                tenant: "acme",
+                policy_bundle_digest: Sha256Digest::from_bytes([7u8; 32]),
+                zone: DataZone::Zone3,
+                is_pinned_system_prompt: false,
+                content: &content,
+            };
+            let mut findings = 0usize;
+            let steps = dedupe_steps_of(|| {
+                let res =
+                    screen_fast_path(&clock, &pin(), WindowConfig::default(), None, None, &input)
+                        .unwrap();
+                assert_eq!(res.action, InspectionAction::RequireApproval);
+                findings = res.findings.len();
+            });
+            assert!(findings >= reps * 2);
+            assert!(
+                steps <= bound,
+                "whole-message pass: {steps} membership checks for {reps} repeats"
+            );
+
+            // Escaped-view passes in `scan_detection_view` (`%` forces the third scan).
+            let escaped = format!(
+                "{}{}",
+                "a@b.cc ".repeat(reps),
+                "123-45-6789%2C".repeat(reps)
+            );
+            let mut hits = 0usize;
+            let steps = dedupe_steps_of(|| hits = detect_pii(&escaped).len());
+            assert!(hits >= reps * 2);
+            assert!(
+                steps <= bound,
+                "escaped view: {steps} membership checks for {reps} repeats"
+            );
+
+            // Non-ASCII text forces the second (folded view) scan.
+            let folded = format!(
+                "caf\u{e9} {}{}",
+                "a@b.cc ".repeat(reps),
+                "123-45-6789 ".repeat(reps)
+            );
+            let steps = dedupe_steps_of(|| hits = detect_pii(&folded).len());
+            assert!(hits >= reps * 2);
+            assert!(
+                steps <= bound,
+                "folded view: {steps} membership checks for {reps} repeats"
+            );
+        }
+    }
+
     /// Best-of-`runs` wall time of `detect_secrets` over `unit` repeated `reps` times.
     fn scan_wall_time(unit: &str, reps: usize, runs: usize) -> std::time::Duration {
         let input = unit.repeat(reps);
@@ -2162,7 +2296,6 @@ mod tests {
             "4111|1111|1111|1111",
             "card\n4111111111111111",
             "4111111111111111\n2026",
-            "1234 5678 9012 3452,2026",
             // Known-IIN Luhn card across a newline with trailing punctuation.
             "4111 1111-\n1111 1111",
             "4111 1111\r\n1111 1111.",
@@ -2179,8 +2312,16 @@ mod tests {
             // Luhn-invalid groups on separate lines.
             "4111 1111\n1111 1112",
             "4111,1111,1111,1112",
-            // Luhn-valid but no known card IIN: only a punctuation/space-separated
-            // number is accepted on a bare left boundary, never a line-split one.
+            // Luhn-valid but no known card IIN: never a card (`EM-02c`). The
+            // list above used to hold `1234 5678 9012 3452,2026`: the detector
+            // accepted a space-separated Luhn-valid number with no issuer prefix,
+            // which is the defect that reported timestamps and order numbers as
+            // cards. (That exact sample is still reported, for another reason: its
+            // last four groups happen to form a Luhn-valid Maestro-prefixed number,
+            // so it is asserted in neither list.)
+            "1234 5678 9012 3452",
+            "1234 5678 9012 3452;2026",
+            "1234567890123452",
             "1234 5678\n9012 3452",
             "1234,5678,9012,3452",
             "1234_5678_9012_3452",

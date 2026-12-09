@@ -58,12 +58,29 @@ pub enum NormalizeError {
 }
 
 /// Signals recorded while normalising untrusted text.
+///
+/// The three stealth counters count characters that hide or reorder content,
+/// not every character the matching view drops. Characters that ordinary
+/// orthography needs are removed from the view without being counted
+/// (`EM-02a`): combining marks up to [`MAX_ORDINARY_MARKS_PER_BASE`] on one
+/// base, an emoji or text presentation selector directly after a character
+/// that takes one, joiners inside emoji sequences and inside scripts that
+/// spell with them, an ideographic variation selector directly after a Han
+/// ideograph, and single direction marks in text that contains right-to-left
+/// script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NormalizationSignals {
-    /// Count of invisible, zero-width or format characters removed.
+    /// Count of invisible, zero-width or format characters removed that
+    /// ordinary orthography does not account for: zero-width characters inside
+    /// words, variation selectors on a base that takes none or in runs, other
+    /// format and control characters, and each combining mark beyond
+    /// [`MAX_ORDINARY_MARKS_PER_BASE`] on one base.
     pub invisible_chars_stripped: usize,
     /// Count of Unicode bidirectional override/isolate control characters
-    /// removed (Trojan Source / visual spoofing).
+    /// removed (Trojan Source / visual spoofing), and of direction marks
+    /// (`U+200E`, `U+200F`, `U+061C`) used where right-to-left text does not
+    /// need them: with no right-to-left script in the text, in a run, or
+    /// between two left-to-right letters.
     pub bidi_controls_stripped: usize,
     /// Count of Unicode tag characters (`U+E0000..=U+E007F`) removed
     /// (ASCII-smuggling prompt-injection channel).
@@ -76,6 +93,8 @@ pub struct NormalizationSignals {
 
 impl NormalizationSignals {
     /// Whether any stealth-encoding or visual-spoofing character was observed.
+    /// Ordinary accents, emoji sequences and script joiners do not count; see
+    /// the type documentation.
     #[must_use]
     pub const fn has_stealth_obfuscation(self) -> bool {
         self.invisible_chars_stripped > 0
@@ -83,6 +102,16 @@ impl NormalizationSignals {
             || self.tag_chars_stripped > 0
     }
 }
+
+/// Most combining marks ordinary text puts on one base character (`EM-02a`).
+///
+/// Marks are always removed from the matching view; each mark beyond this many
+/// on one base is also counted in
+/// [`NormalizationSignals::invisible_chars_stripped`]. Vietnamese needs two,
+/// pointed Hebrew and vocalised Arabic up to four, and Burmese and Tibetan
+/// stacks reach five or six, while stacked-mark ("zalgo") obfuscation and
+/// mark-encoded payloads use far more.
+pub const MAX_ORDINARY_MARKS_PER_BASE: usize = 6;
 
 /// Result of normalising text for screening or block hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,8 +241,9 @@ pub const fn fold_confusable(ch: char) -> Option<char> {
 
 /// Normalises text for inspection and cross-turn block attribution.
 ///
-/// * Strips Unicode tag characters, bidi controls and invisible formatting
-///   characters while counting each category in [`NormalizationSignals`].
+/// * Strips Unicode tag characters, bidi controls, invisible formatting
+///   characters and combining marks, counting those that ordinary orthography
+///   does not account for in [`NormalizationSignals`].
 /// * Folds confusable Cyrillic/Greek/fullwidth/typographic characters to ASCII.
 /// * Collapses runs of whitespace into single ASCII spaces and trims leading
 ///   and trailing whitespace.
@@ -253,9 +283,165 @@ pub fn normalize_for_screening(input: &str) -> NormalizedText {
     NormalizedText { text: out, signals }
 }
 
+/// What the stealth accounting remembers about the character before the
+/// current one (`EM-02a`). It decides whether a format character that follows
+/// is ordinary orthography.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preceding {
+    /// Start of text, or a character none of the other variants describe.
+    Other,
+    /// A letter of a left-to-right script.
+    LtrLetter,
+    /// A character that takes an emoji or text presentation selector.
+    Pictograph,
+    /// A pictograph that already has its presentation selector.
+    SelectedPictograph,
+    /// `#`, `*` or an ASCII digit, the bases of keycap emoji.
+    KeycapBase,
+    /// A letter or mark of a script that spells with `U+200C`/`U+200D`.
+    JoinerScript,
+    /// A Han ideograph, the base of ideographic variation sequences.
+    Ideograph,
+    /// A direction mark (`U+200E`, `U+200F`, `U+061C`).
+    DirectionMark,
+}
+
+/// Returns `true` for characters that take an emoji (`U+FE0F`) or text
+/// (`U+FE0E`) presentation selector, and that emoji joiner sequences are built
+/// from: the pictographic blocks and the older symbols listed in Unicode's
+/// `emoji-variation-sequences.txt`.
+const fn is_pictographic(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00A9}'
+            | '\u{00AE}'
+            | '\u{203C}'
+            | '\u{2049}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2194}'..='\u{2199}'
+            | '\u{21A9}'..='\u{21AA}'
+            | '\u{231A}'..='\u{231B}'
+            | '\u{2328}'
+            | '\u{23CF}'
+            | '\u{23E9}'..='\u{23F3}'
+            | '\u{23F8}'..='\u{23FA}'
+            | '\u{24C2}'
+            | '\u{25AA}'..='\u{25AB}'
+            | '\u{25B6}'
+            | '\u{25C0}'
+            | '\u{25FB}'..='\u{25FE}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2934}'..='\u{2935}'
+            | '\u{2B05}'..='\u{2B07}'
+            | '\u{2B1B}'..='\u{2B1C}'
+            | '\u{2B50}'
+            | '\u{2B55}'
+            | '\u{3030}'
+            | '\u{303D}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+/// Returns `true` for letters and marks of scripts whose orthography uses the
+/// zero-width non-joiner and joiner: Arabic-script languages such as Persian
+/// and Urdu, and the Indic scripts.
+const fn uses_joiner_controls(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0620}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{0900}'..='\u{0DFF}'
+            | '\u{1CD0}'..='\u{1CFF}'
+            | '\u{A8E0}'..='\u{A8FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFC}'
+    ) && !is_invisible_format(ch)
+}
+
+/// Returns `true` for letters of right-to-left scripts (Hebrew, Arabic, Syriac,
+/// Thaana, N'Ko, Adlam and the historic right-to-left blocks).
+fn is_rtl_letter(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0590}'..='\u{08FF}'
+            | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFC}'
+            | '\u{10800}'..='\u{10FFF}'
+            | '\u{1E800}'..='\u{1EFFF}'
+    ) && ch.is_alphabetic()
+}
+
+/// Returns `true` for Han ideographs, which take ideographic variation
+/// selectors (`U+E0100..=U+E01EF`).
+const fn is_han_ideograph(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{20000}'..='\u{323AF}'
+    )
+}
+
+/// Classifies a character that was kept in the view for the benefit of the
+/// format character that may follow it.
+fn classify_preceding(ch: char) -> Preceding {
+    if is_pictographic(ch) {
+        Preceding::Pictograph
+    } else if matches!(ch, '#' | '*' | '0'..='9') {
+        Preceding::KeycapBase
+    } else if uses_joiner_controls(ch) {
+        Preceding::JoinerScript
+    } else if is_han_ideograph(ch) {
+        Preceding::Ideograph
+    } else if ch.is_alphabetic() && !is_rtl_letter(ch) {
+        Preceding::LtrLetter
+    } else {
+        Preceding::Other
+    }
+}
+
+/// Whether the invisible format character `ch` is ordinary orthography after
+/// `preceding` and before `next` (`EM-02a`). Returns what the character then
+/// counts as for the one after it, or `None` when it is a stealth character.
+fn ordinary_format_use(ch: char, preceding: Preceding, next: Option<char>) -> Option<Preceding> {
+    let after_pictograph = matches!(
+        preceding,
+        Preceding::Pictograph | Preceding::SelectedPictograph
+    );
+    match ch {
+        // Joiner: inside an emoji sequence, or in a script that spells with it.
+        '\u{200D}'
+            if preceding == Preceding::JoinerScript
+                || (after_pictograph && next.is_some_and(is_pictographic)) =>
+        {
+            Some(Preceding::Other)
+        }
+        // Non-joiner: only in a script that spells with it.
+        '\u{200C}' if preceding == Preceding::JoinerScript => Some(Preceding::Other),
+        // One presentation selector directly on a character that takes one.
+        '\u{FE0E}' | '\u{FE0F}' if preceding == Preceding::Pictograph => {
+            Some(Preceding::SelectedPictograph)
+        }
+        // Keycap sequence: base, emoji selector, combining enclosing keycap.
+        '\u{FE0F}' if preceding == Preceding::KeycapBase && next == Some('\u{20E3}') => {
+            Some(Preceding::Other)
+        }
+        // One ideographic variation selector directly on a Han ideograph.
+        '\u{E0100}'..='\u{E01EF}' if preceding == Preceding::Ideograph => Some(Preceding::Other),
+        _ => None,
+    }
+}
+
 /// Case-preserving inspection view for detectors with case-sensitive signatures.
 /// Compatibility decomposition exposes letters and digits from styled alphabets.
 /// This view is never emitted to the caller.
+///
+/// Every tag, bidi, invisible format and combining character is left out of the
+/// view, so detectors match the same text whatever the accounting below
+/// decides. `signals` counts only the characters that ordinary orthography does
+/// not account for (`EM-02a`); see [`NormalizationSignals`].
 pub(crate) fn detection_view<'a>(
     input: &'a str,
     signals: &mut NormalizationSignals,
@@ -269,25 +455,65 @@ pub(crate) fn detection_view<'a>(
         return std::borrow::Cow::Borrowed(input);
     }
     let mut view = String::with_capacity(input.len());
-    for original in input.chars() {
+    let mut preceding = Preceding::Other;
+    // Combining marks seen since the last base character kept in the view.
+    // Stripped format characters between marks do not start a new stack.
+    let mut marks_on_base = 0usize;
+    // Whether the text holds right-to-left script; computed on first use.
+    let mut has_rtl: Option<bool> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(original) = chars.next() {
+        let next = chars.peek().copied();
         if is_unicode_tag(original) {
             signals.tag_chars_stripped = signals.tag_chars_stripped.saturating_add(1);
+            preceding = Preceding::Other;
             continue;
         }
         if is_bidi_control(original) {
-            signals.bidi_controls_stripped = signals.bidi_controls_stripped.saturating_add(1);
+            // A direction mark is ordinary in text with right-to-left script,
+            // unless it repeats or sits between two left-to-right letters, where
+            // it can only split a word. Overrides and isolates always count.
+            let is_direction_mark = matches!(original, '\u{061C}' | '\u{200E}' | '\u{200F}');
+            let ordinary = is_direction_mark
+                && preceding != Preceding::DirectionMark
+                && !(preceding == Preceding::LtrLetter
+                    && next.is_some_and(|n| n.is_alphabetic() && !is_rtl_letter(n)))
+                && *has_rtl.get_or_insert_with(|| input.chars().any(is_rtl_letter));
+            if !ordinary {
+                signals.bidi_controls_stripped = signals.bidi_controls_stripped.saturating_add(1);
+            }
+            preceding = if is_direction_mark {
+                Preceding::DirectionMark
+            } else {
+                Preceding::Other
+            };
             continue;
         }
         if is_invisible_format(original) || original.is_control() && !original.is_ascii_whitespace()
         {
-            signals.invisible_chars_stripped = signals.invisible_chars_stripped.saturating_add(1);
+            if let Some(counts_as) = ordinary_format_use(original, preceding, next) {
+                preceding = counts_as;
+            } else {
+                signals.invisible_chars_stripped =
+                    signals.invisible_chars_stripped.saturating_add(1);
+                preceding = Preceding::Other;
+            }
             continue;
         }
         decompose_compatible(original, |ch| {
-            if is_combining_mark(ch) || is_invisible_format(ch) {
+            if is_invisible_format(ch) {
                 signals.invisible_chars_stripped =
                     signals.invisible_chars_stripped.saturating_add(1);
+            } else if is_combining_mark(ch) {
+                // Accents, vowel points and tone marks are orthography; only an
+                // abnormal stack on one base counts.
+                marks_on_base = marks_on_base.saturating_add(1);
+                if marks_on_base > MAX_ORDINARY_MARKS_PER_BASE {
+                    signals.invisible_chars_stripped =
+                        signals.invisible_chars_stripped.saturating_add(1);
+                }
             } else {
+                marks_on_base = 0;
                 let mut mapped = fold_confusable(ch).unwrap_or(ch);
                 if original.is_uppercase() {
                     mapped = mapped.to_ascii_uppercase();
@@ -298,6 +524,12 @@ pub(crate) fn detection_view<'a>(
                 view.push(mapped);
             }
         });
+        if !is_combining_mark(original) {
+            preceding = classify_preceding(original);
+        } else if uses_joiner_controls(original) {
+            // A virama or vowel sign before a joiner.
+            preceding = Preceding::JoinerScript;
+        }
     }
     std::borrow::Cow::Owned(view)
 }
@@ -934,6 +1166,66 @@ mod tests {
             assert_eq!(normalized.text, "onetwo");
             assert!(normalized.signals.has_stealth_obfuscation());
         }
+    }
+
+    #[test]
+    fn ordinary_orthography_is_stripped_from_the_view_without_stealth_signals_em02a() {
+        for (text, view) in [
+            ("Caf\u{00E9} d\u{00E9}j\u{00E0} vu", "cafe deja vu"),
+            ("cafe\u{0301}", "cafe"),
+            ("\u{304C}", "\u{304B}"),
+            ("\u{2764}\u{FE0F}", "\u{2764}"),
+            (
+                "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+                "\u{1F468}\u{1F469}\u{1F467}",
+            ),
+            ("1\u{FE0F}\u{20E3}", "1"),
+            (
+                "\u{0645}\u{06CC}\u{200C}\u{062E}",
+                "\u{0645}\u{06CC}\u{062E}",
+            ),
+            ("\u{0915}\u{094D}\u{200D}\u{0937}", "\u{0915}\u{0937}"),
+            ("\u{05E9}\u{05DC}\u{200F} ok", "\u{05E9}\u{05DC} ok"),
+            ("\u{845B}\u{E0100}\u{57CE}", "\u{845B}\u{57CE}"),
+        ] {
+            let normalized = normalize_for_screening(text);
+            assert_eq!(normalized.text, view, "{text:?}");
+            assert!(
+                !normalized.signals.has_stealth_obfuscation(),
+                "{text:?}: {:?}",
+                normalized.signals
+            );
+        }
+    }
+
+    #[test]
+    fn stealth_uses_of_the_same_characters_are_still_counted_em02a() {
+        let count = |text: &str| {
+            let signals = normalize_for_screening(text).signals;
+            (
+                signals.invisible_chars_stripped,
+                signals.bidi_controls_stripped,
+                signals.tag_chars_stripped,
+            )
+        };
+        // Joiners and selectors where no orthography puts them.
+        assert_eq!(count("ig\u{200C}no\u{200D}re"), (2, 0, 0));
+        assert_eq!(count("a\u{FE0F}"), (1, 0, 0));
+        assert_eq!(count("\u{2764}\u{FE0F}\u{FE0F}\u{FE0F}"), (2, 0, 0));
+        assert_eq!(count("\u{1F600}\u{200D}\u{200D}\u{1F600}"), (2, 0, 0));
+        assert_eq!(count("\u{0645}\u{200C}\u{200C}\u{062E}"), (1, 0, 0));
+        assert_eq!(count("\u{845B}\u{E0100}\u{E0101}"), (1, 0, 0));
+        assert_eq!(count("A\u{E0100}"), (1, 0, 0));
+        // Only the marks beyond the ordinary stack height count.
+        let stacked = format!("e{}", "\u{0301}".repeat(MAX_ORDINARY_MARKS_PER_BASE + 3));
+        assert_eq!(count(&stacked), (3, 0, 0));
+        // Direction marks need right-to-left text, alone, not inside a Latin word.
+        assert_eq!(count("abc\u{200F} def"), (0, 1, 0));
+        assert_eq!(count("\u{05E9}\u{200F}\u{200F}"), (0, 1, 0));
+        assert_eq!(count("\u{05E9} ab\u{200E}cd"), (0, 1, 0));
+        // Overrides, isolates and tags count whatever surrounds them.
+        assert_eq!(count("\u{05E9}\u{202E}\u{2067}\u{2069}"), (0, 3, 0));
+        assert_eq!(count("\u{1F3F4}\u{E0067}\u{E007F}"), (0, 0, 2));
     }
 
     #[test]
