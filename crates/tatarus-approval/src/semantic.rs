@@ -207,7 +207,10 @@ impl SemanticApprovalPolicy {
             || blast_radius.data_sensitivity >= DataSensitivity::Restricted
         {
             let reason = if scope > self.escalation_threshold {
-                format!("scope {scope:?} exceeds escalation threshold {:?}", self.escalation_threshold)
+                format!(
+                    "scope {scope:?} exceeds escalation threshold {:?}",
+                    self.escalation_threshold
+                )
             } else if matches!(reversibility, Reversibility::Irreversible { .. }) {
                 "operation is irreversible".into()
             } else {
@@ -225,7 +228,9 @@ impl SemanticApprovalPolicy {
         }
 
         // Standard approval.
-        ApprovalRequirement::StandardApproval { approvers_needed: 1 }
+        ApprovalRequirement::StandardApproval {
+            approvers_needed: 1,
+        }
     }
 }
 
@@ -264,14 +269,20 @@ impl DefaultEstimator {
             } else if lower.contains("delete") || lower.contains("destroy") {
                 worst_scale = std::cmp::max(worst_scale, BlastRadiusScale::Single);
                 is_write = true;
-            } else if lower.contains("write") || lower.contains("update") || lower.contains("create") {
+            } else if lower.contains("write")
+                || lower.contains("update")
+                || lower.contains("create")
+            {
                 worst_scale = std::cmp::max(worst_scale, BlastRadiusScale::Single);
                 is_write = true;
             }
 
             if lower.contains("secret") || lower.contains("credential") || lower.contains("key") {
                 worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Restricted);
-            } else if lower.contains("pii") || lower.contains("personal") || lower.contains("health") {
+            } else if lower.contains("pii")
+                || lower.contains("personal")
+                || lower.contains("health")
+            {
                 worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Confidential);
             } else if lower.contains("internal") {
                 worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Internal);
@@ -303,15 +314,12 @@ impl BlastRadiusEstimator for DefaultEstimator {
         action_classes: &[String],
         arguments: &serde_json::Value,
     ) -> (BlastRadius, Reversibility) {
-        let (class_scale, sensitivity, is_write) =
-            Self::classify_action_classes(action_classes);
+        let (class_scale, sensitivity, is_write) = Self::classify_action_classes(action_classes);
 
-        let has_delete = action_classes
-            .iter()
-            .any(|c| {
-                let l = c.to_ascii_lowercase();
-                l.contains("delete") || l.contains("destroy")
-            });
+        let has_delete = action_classes.iter().any(|c| {
+            let l = c.to_ascii_lowercase();
+            l.contains("delete") || l.contains("destroy")
+        });
         let has_admin = action_classes
             .iter()
             .any(|c| c.to_ascii_lowercase().contains("admin"));
@@ -442,7 +450,9 @@ mod tests {
         };
         assert_eq!(
             policy.evaluate(&br, &rev),
-            ApprovalRequirement::StandardApproval { approvers_needed: 1 }
+            ApprovalRequirement::StandardApproval {
+                approvers_needed: 1
+            }
         );
     }
 
@@ -461,7 +471,13 @@ mod tests {
             undo_mechanism: "revert".into(),
         };
         let result = policy.evaluate(&br, &rev);
-        assert!(matches!(result, ApprovalRequirement::EscalatedApproval { approvers_needed: 2, .. }));
+        assert!(matches!(
+            result,
+            ApprovalRequirement::EscalatedApproval {
+                approvers_needed: 2,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -478,7 +494,10 @@ mod tests {
         let result = policy.evaluate(&br, &rev);
         assert!(matches!(
             result,
-            ApprovalRequirement::EscalatedApproval { approvers_needed: 2, .. }
+            ApprovalRequirement::EscalatedApproval {
+                approvers_needed: 2,
+                ..
+            }
         ));
     }
 
@@ -494,7 +513,10 @@ mod tests {
             undo_mechanism: "n/a".into(),
         };
         let result = policy.evaluate(&br, &rev);
-        assert!(matches!(result, ApprovalRequirement::DenyWithoutApproval { .. }));
+        assert!(matches!(
+            result,
+            ApprovalRequirement::DenyWithoutApproval { .. }
+        ));
     }
 
     #[test]
@@ -604,7 +626,10 @@ mod tests {
         let result = policy.evaluate(&br, &rev);
         assert!(matches!(
             result,
-            ApprovalRequirement::EscalatedApproval { approvers_needed: 3, .. }
+            ApprovalRequirement::EscalatedApproval {
+                approvers_needed: 3,
+                ..
+            }
         ));
     }
 
@@ -623,12 +648,16 @@ mod tests {
     #[test]
     fn serde_round_trip_reversibility() {
         let cases = vec![
-            Reversibility::FullyReversible { undo_mechanism: "git revert".into() },
+            Reversibility::FullyReversible {
+                undo_mechanism: "git revert".into(),
+            },
             Reversibility::PartiallyReversible {
                 reversible_parts: vec!["data".into()],
                 irreversible_parts: vec!["notifications".into()],
             },
-            Reversibility::Irreversible { reason: "email sent".into() },
+            Reversibility::Irreversible {
+                reason: "email sent".into(),
+            },
         ];
         for rev in cases {
             let json = serde_json::to_string(&rev).expect("serialize");

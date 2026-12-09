@@ -128,9 +128,7 @@ impl TaintView {
 // ---------------------------------------------------------------------------
 
 /// Fine-grained taint category that distinguishes why data is tainted.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TaintCategory {
     /// Content from an untrusted source (web page, inbound email, unreviewed
     /// tool output). Maps to `TaintFlags::untrusted_content`.
@@ -465,9 +463,18 @@ mod tests {
         assert_eq!(clean.combine(dirty), dirty);
         assert_eq!(clean.combine(TaintView::Assumed), TaintView::Assumed);
         assert_eq!(clean.combine(TaintView::Unknown), TaintView::Unknown);
-        assert_eq!(TaintView::Assumed.combine(TaintView::Assumed), TaintView::Assumed);
-        assert_eq!(TaintView::Assumed.combine(TaintView::Unknown), TaintView::Unknown);
-        assert_eq!(TaintView::Unknown.combine(TaintView::Assumed), TaintView::Unknown);
+        assert_eq!(
+            TaintView::Assumed.combine(TaintView::Assumed),
+            TaintView::Assumed
+        );
+        assert_eq!(
+            TaintView::Assumed.combine(TaintView::Unknown),
+            TaintView::Unknown
+        );
+        assert_eq!(
+            TaintView::Unknown.combine(TaintView::Assumed),
+            TaintView::Unknown
+        );
         assert_eq!(TaintView::Assumed.combine(clean), TaintView::Assumed);
     }
 
@@ -559,10 +566,11 @@ mod tests {
         assert_eq!(st.tree_labels.len(), 1);
         assert!(st.field_labels.is_empty());
         assert_eq!(st.declassifications.len(), 2);
-        assert!(st
-            .declassifications
-            .iter()
-            .all(|d| d.rule == DeclassificationRule::Expired));
+        assert!(
+            st.declassifications
+                .iter()
+                .all(|d| d.rule == DeclassificationRule::Expired)
+        );
     }
 
     #[test]
@@ -581,7 +589,10 @@ mod tests {
         assert!(removed);
         assert!(!st.is_tainted(UnixMillis(4_000)));
         assert_eq!(st.declassifications.len(), 1);
-        assert_eq!(st.declassifications[0].rule, DeclassificationRule::HumanReview);
+        assert_eq!(
+            st.declassifications[0].rule,
+            DeclassificationRule::HumanReview
+        );
     }
 
     #[test]

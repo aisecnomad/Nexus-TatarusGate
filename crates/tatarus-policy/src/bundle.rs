@@ -2460,14 +2460,26 @@ mod tests {
     fn a_permit_limited_by_an_unless_clause_in_the_safe_form_loads() {
         // The safe form writes the limit as `when { if has x then ... else false }`.
         for (label, text) in [
-            ("when-if-else-false", r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
-                when { if context.input has amount_usd then context.input.amount_usd.lessThanOrEqual(decimal("500.0000")) else false };"#),
-            ("unless-no-has", r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
-                unless { context.boundary };"#),
-            ("unless-if-has-else-true", r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
-                unless { if context.input has note then context.input.note == "x" else true };"#),
-            ("unless-negated-if-has-else-false", r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
-                unless { !(if context.input has note then context.input.note != "x" else false) };"#),
+            (
+                "when-if-else-false",
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+                when { if context.input has amount_usd then context.input.amount_usd.lessThanOrEqual(decimal("500.0000")) else false };"#,
+            ),
+            (
+                "unless-no-has",
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+                unless { context.boundary };"#,
+            ),
+            (
+                "unless-if-has-else-true",
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+                unless { if context.input has note then context.input.note == "x" else true };"#,
+            ),
+            (
+                "unless-negated-if-has-else-false",
+                r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+                unless { !(if context.input has note then context.input.note != "x" else false) };"#,
+            ),
         ] {
             assert_eq!(
                 errors(&lint_team(text)),

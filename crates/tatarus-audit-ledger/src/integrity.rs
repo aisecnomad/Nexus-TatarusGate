@@ -448,10 +448,12 @@ mod tests {
         entries[2].sequence = entries[1].sequence; // duplicate
         let evidence = verify_append_only(&entries);
         assert!(!evidence.is_clean());
-        assert!(evidence.violations.iter().any(|v| matches!(
-            v,
-            IntegrityViolation::DuplicateSequence { sequence: 2 }
-        )));
+        assert!(
+            evidence
+                .violations
+                .iter()
+                .any(|v| matches!(v, IntegrityViolation::DuplicateSequence { sequence: 2 }))
+        );
     }
 
     #[test]
@@ -460,10 +462,12 @@ mod tests {
         entries[3].timestamp_ms = 1; // regression
         let evidence = verify_append_only(&entries);
         assert!(!evidence.is_clean());
-        assert!(evidence.violations.iter().any(|v| matches!(
-            v,
-            IntegrityViolation::TimestampRegression { entry: 4, .. }
-        )));
+        assert!(
+            evidence
+                .violations
+                .iter()
+                .any(|v| matches!(v, IntegrityViolation::TimestampRegression { entry: 4, .. }))
+        );
     }
 
     #[test]

@@ -175,7 +175,8 @@ mod tests {
     #[test]
     fn multiple_routes() {
         let mut idx = RouteExemptionIndex::new();
-        idx.add_exemption(route("api"), rule("team-a::r1")).expect("ok");
+        idx.add_exemption(route("api"), rule("team-a::r1"))
+            .expect("ok");
         idx.add_exemption(route("admin"), rule("team-a::r2"))
             .expect("ok");
         assert_eq!(idx.len(), 2);
@@ -195,16 +196,20 @@ mod tests {
     #[test]
     fn duplicate_add_is_idempotent() {
         let mut idx = RouteExemptionIndex::new();
-        idx.add_exemption(route("api"), rule("team-a::r1")).expect("ok");
-        idx.add_exemption(route("api"), rule("team-a::r1")).expect("ok");
+        idx.add_exemption(route("api"), rule("team-a::r1"))
+            .expect("ok");
+        idx.add_exemption(route("api"), rule("team-a::r1"))
+            .expect("ok");
         assert_eq!(idx.exempted_rules(&route("api")).len(), 1);
     }
 
     #[test]
     fn remove_exemption() {
         let mut idx = RouteExemptionIndex::new();
-        idx.add_exemption(route("api"), rule("team-a::r1")).expect("ok");
-        idx.add_exemption(route("api"), rule("team-a::r2")).expect("ok");
+        idx.add_exemption(route("api"), rule("team-a::r1"))
+            .expect("ok");
+        idx.add_exemption(route("api"), rule("team-a::r2"))
+            .expect("ok");
         assert!(idx.remove_exemption(&route("api"), &rule("team-a::r1")));
         assert!(!idx.is_exempt(&route("api"), &rule("team-a::r1")));
         assert!(idx.is_exempt(&route("api"), &rule("team-a::r2")));
@@ -214,7 +219,8 @@ mod tests {
     #[test]
     fn remove_last_rule_removes_route() {
         let mut idx = RouteExemptionIndex::new();
-        idx.add_exemption(route("api"), rule("team-a::r1")).expect("ok");
+        idx.add_exemption(route("api"), rule("team-a::r1"))
+            .expect("ok");
         idx.remove_exemption(&route("api"), &rule("team-a::r1"));
         assert!(idx.is_empty());
     }
@@ -222,8 +228,10 @@ mod tests {
     #[test]
     fn remove_route_all() {
         let mut idx = RouteExemptionIndex::new();
-        idx.add_exemption(route("api"), rule("team-a::r1")).expect("ok");
-        idx.add_exemption(route("api"), rule("team-a::r2")).expect("ok");
+        idx.add_exemption(route("api"), rule("team-a::r1"))
+            .expect("ok");
+        idx.add_exemption(route("api"), rule("team-a::r2"))
+            .expect("ok");
         let removed = idx.remove_route(&route("api"));
         assert!(removed.is_some());
         assert_eq!(removed.expect("present").len(), 2);
@@ -277,8 +285,7 @@ mod tests {
         idx.add_exemption(route("admin"), rule("team-b::some-rule"))
             .expect("ok");
         let json = serde_json::to_string(&idx).expect("serialize");
-        let deserialized: RouteExemptionIndex =
-            serde_json::from_str(&json).expect("deserialize");
+        let deserialized: RouteExemptionIndex = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(idx, deserialized);
     }
 
@@ -292,8 +299,7 @@ mod tests {
             reason: "staging environment".to_owned(),
         };
         let json = serde_json::to_string(&exemption).expect("serialize");
-        let deserialized: RouteExemption =
-            serde_json::from_str(&json).expect("deserialize");
+        let deserialized: RouteExemption = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(exemption, deserialized);
     }
 

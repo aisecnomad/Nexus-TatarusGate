@@ -91,9 +91,7 @@ impl DegradedMode {
     pub fn total_severity(&self) -> u16 {
         match self {
             Self::Normal => 0,
-            Self::ReducedCapability { shed } => {
-                shed.iter().map(|r| u16::from(r.severity())).sum()
-            }
+            Self::ReducedCapability { shed } => shed.iter().map(|r| u16::from(r.severity())).sum(),
             Self::EmergencyDeny => u16::from(u8::MAX),
         }
     }
@@ -323,7 +321,10 @@ mod tests {
     fn health_mut_allows_recording() {
         let h = healthy();
         let mut policy = DegradedModePolicy::new(h);
-        policy.health_mut().advisor.record_failure(UnixMillis(1_000));
+        policy
+            .health_mut()
+            .advisor
+            .record_failure(UnixMillis(1_000));
         assert_eq!(policy.health().advisor.consecutive_failures(), 1);
     }
 }

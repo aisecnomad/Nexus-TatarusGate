@@ -726,7 +726,10 @@ fn is_always_present_path(path: &[String]) -> bool {
         [root, mid, leaf] => {
             root == "context"
                 && mid == "tree"
-                && matches!(leaf.as_str(), "untrusted_content" | "sensitive_data" | "assumed")
+                && matches!(
+                    leaf.as_str(),
+                    "untrusted_content" | "sensitive_data" | "assumed"
+                )
         }
         _ => false,
     }

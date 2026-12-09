@@ -220,8 +220,7 @@ impl KillSwitchPolicy {
         }
 
         let payload = signal.signing_payload();
-        verify_sig(&payload, &signal.signature)
-            .map_err(|()| KillSwitchError::InvalidSignature)?;
+        verify_sig(&payload, &signal.signature).map_err(|()| KillSwitchError::InvalidSignature)?;
 
         self.last_accepted_sequence = signal.sequence;
         self.last_state_change = Some(now);
@@ -263,7 +262,11 @@ mod tests {
     fn fresh_policy_accepts_first_signal() {
         let mut policy = KillSwitchPolicy::new(Duration::ZERO);
         let signal = make_signal(1, KillSwitchState::Armed, UnixMillis(1000));
-        assert!(policy.accept(&signal, UnixMillis(1000), ok_verifier).is_ok());
+        assert!(
+            policy
+                .accept(&signal, UnixMillis(1000), ok_verifier)
+                .is_ok()
+        );
         assert_eq!(policy.last_sequence(), 1);
     }
 
@@ -274,11 +277,10 @@ mod tests {
         policy.accept(&s1, UnixMillis(1000), ok_verifier).unwrap();
 
         let s2 = make_signal(3, KillSwitchState::Armed, UnixMillis(2000));
-        let err = policy.accept(&s2, UnixMillis(2000), ok_verifier).unwrap_err();
-        assert_eq!(
-            err,
-            KillSwitchError::StaleSequence { last: 5, got: 3 }
-        );
+        let err = policy
+            .accept(&s2, UnixMillis(2000), ok_verifier)
+            .unwrap_err();
+        assert_eq!(err, KillSwitchError::StaleSequence { last: 5, got: 3 });
     }
 
     #[test]
@@ -288,7 +290,9 @@ mod tests {
         policy.accept(&s1, UnixMillis(1000), ok_verifier).unwrap();
 
         let s2 = make_signal(1, KillSwitchState::Disarmed, UnixMillis(2000));
-        let err = policy.accept(&s2, UnixMillis(2000), ok_verifier).unwrap_err();
+        let err = policy
+            .accept(&s2, UnixMillis(2000), ok_verifier)
+            .unwrap_err();
         assert!(matches!(err, KillSwitchError::StaleSequence { .. }));
     }
 
@@ -296,7 +300,9 @@ mod tests {
     fn rejects_bad_signature() {
         let mut policy = KillSwitchPolicy::new(Duration::ZERO);
         let signal = make_signal(1, KillSwitchState::Armed, UnixMillis(1000));
-        let err = policy.accept(&signal, UnixMillis(1000), bad_verifier).unwrap_err();
+        let err = policy
+            .accept(&signal, UnixMillis(1000), bad_verifier)
+            .unwrap_err();
         assert_eq!(err, KillSwitchError::InvalidSignature);
     }
 
@@ -307,7 +313,9 @@ mod tests {
         policy.accept(&s1, UnixMillis(1000), ok_verifier).unwrap();
 
         let s2 = make_signal(2, KillSwitchState::Disarmed, UnixMillis(5000));
-        let err = policy.accept(&s2, UnixMillis(5000), ok_verifier).unwrap_err();
+        let err = policy
+            .accept(&s2, UnixMillis(5000), ok_verifier)
+            .unwrap_err();
         assert!(matches!(err, KillSwitchError::TooFrequent { .. }));
 
         let s3 = make_signal(2, KillSwitchState::Disarmed, UnixMillis(11_000));
@@ -318,7 +326,9 @@ mod tests {
     fn rejects_future_signal() {
         let mut policy = KillSwitchPolicy::new(Duration::ZERO);
         let signal = make_signal(1, KillSwitchState::Armed, UnixMillis(100_000));
-        let err = policy.accept(&signal, UnixMillis(1000), ok_verifier).unwrap_err();
+        let err = policy
+            .accept(&signal, UnixMillis(1000), ok_verifier)
+            .unwrap_err();
         assert!(matches!(err, KillSwitchError::FutureSignal { .. }));
     }
 
@@ -327,7 +337,11 @@ mod tests {
         let mut policy = KillSwitchPolicy::new(Duration::ZERO);
         // 3 seconds in the future is within the 5-second MAX_FUTURE_SKEW
         let signal = make_signal(1, KillSwitchState::Armed, UnixMillis(4000));
-        assert!(policy.accept(&signal, UnixMillis(1000), ok_verifier).is_ok());
+        assert!(
+            policy
+                .accept(&signal, UnixMillis(1000), ok_verifier)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -344,7 +358,9 @@ mod tests {
             },
             UnixMillis(1000),
         );
-        policy.accept(&signal, UnixMillis(1000), ok_verifier).unwrap();
+        policy
+            .accept(&signal, UnixMillis(1000), ok_verifier)
+            .unwrap();
         assert!(policy.is_tripped());
     }
 
@@ -394,5 +410,4 @@ mod tests {
         assert!(!policy.is_tripped());
         assert!(matches!(policy.current_state(), KillSwitchState::Armed));
     }
-
 }

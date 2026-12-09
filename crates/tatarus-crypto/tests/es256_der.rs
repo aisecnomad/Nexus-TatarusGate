@@ -266,10 +266,7 @@ fn every_other_spelling_of_the_same_signature_is_refused() {
     // Padding that DER does not allow. A signature whose halves are both
     // padded is already as long as the cap, so an extra byte on it meets the
     // cap and not the parser: the cases use the three that leave room.
-    for (name, sample) in [
-        ("neither half padded", &plain),
-        ("r padded", &r_padded),
-    ] {
+    for (name, sample) in [("neither half padded", &plain), ("r padded", &r_padded)] {
         let mut r_body = vec![0];
         r_body.extend(minimal_body(&sample.r));
         respelled(

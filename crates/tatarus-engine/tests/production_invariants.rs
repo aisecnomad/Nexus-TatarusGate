@@ -122,8 +122,14 @@ fn inv_010_assumed_taint_fully_tainted() {
 fn inv_011_join_never_clears() {
     let all_states = [
         TaintFlags::CLEAN,
-        TaintFlags { untrusted_content: true, sensitive_data: false },
-        TaintFlags { untrusted_content: false, sensitive_data: true },
+        TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false,
+        },
+        TaintFlags {
+            untrusted_content: false,
+            sensitive_data: true,
+        },
         TaintFlags::ALL,
     ];
     for a in &all_states {
@@ -140,15 +146,30 @@ fn inv_011_join_never_clears() {
 fn inv_012_taint_lattice_ordering() {
     let clean = TaintView::Known(TaintFlags::CLEAN);
     assert_eq!(clean.combine(TaintView::Assumed), TaintView::Assumed);
-    assert_eq!(TaintView::Assumed.combine(TaintView::Unknown), TaintView::Unknown);
+    assert_eq!(
+        TaintView::Assumed.combine(TaintView::Unknown),
+        TaintView::Unknown
+    );
     assert_eq!(clean.combine(TaintView::Unknown), TaintView::Unknown);
 }
 
 /// INV-013: Exfiltration risk requires both untrusted content AND sensitive data.
 #[test]
 fn inv_013_exfiltration_requires_both() {
-    assert!(!TaintFlags { untrusted_content: true, sensitive_data: false }.is_exfiltration_risk());
-    assert!(!TaintFlags { untrusted_content: false, sensitive_data: true }.is_exfiltration_risk());
+    assert!(
+        !TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false
+        }
+        .is_exfiltration_risk()
+    );
+    assert!(
+        !TaintFlags {
+            untrusted_content: false,
+            sensitive_data: true
+        }
+        .is_exfiltration_risk()
+    );
     assert!(TaintFlags::ALL.is_exfiltration_risk());
     assert!(!TaintFlags::CLEAN.is_exfiltration_risk());
 }
@@ -194,7 +215,12 @@ fn inv_016_declassification_logged() {
     let mut st = ScopedTaint::default();
     let lbl = label(TaintCategory::Pii, 1_000, None);
     st.apply_tree_label(lbl.clone());
-    st.declassify(&lbl, DeclassificationRule::HumanReview, UnixMillis(5_000), "admin".into());
+    st.declassify(
+        &lbl,
+        DeclassificationRule::HumanReview,
+        UnixMillis(5_000),
+        "admin".into(),
+    );
     assert_eq!(st.declassifications.len(), 1);
 }
 
@@ -247,7 +273,9 @@ fn inv_019_release_restores_exact() {
     };
     let txn = tatarus_core::Txn::parse("del-00000000-0000-4000-8000-000000000002").unwrap();
     let now = UnixMillis(1_800_000_000_000);
-    let res = ledger.reserve(&key, &txn, 50, OutageShare::CONNECTED, now).unwrap();
+    let res = ledger
+        .reserve(&key, &txn, 50, OutageShare::CONNECTED, now)
+        .unwrap();
     assert_eq!(ledger.total_used(&key), 50);
     assert!(ledger.release(res));
     assert_eq!(ledger.total_used(&key), 0);
@@ -268,7 +296,9 @@ fn inv_020_double_release_is_noop() {
     };
     let txn = tatarus_core::Txn::parse("del-00000000-0000-4000-8000-000000000003").unwrap();
     let now = UnixMillis(1_800_000_000_000);
-    let res = ledger.reserve(&key, &txn, 50, OutageShare::CONNECTED, now).unwrap();
+    let res = ledger
+        .reserve(&key, &txn, 50, OutageShare::CONNECTED, now)
+        .unwrap();
     assert!(ledger.release(res));
     assert!(!ledger.release(res));
     assert_eq!(ledger.total_used(&key), 0);
@@ -441,12 +471,15 @@ fn inv_034_scoped_taint_serde() {
         expires_at: Some(UnixMillis(5000)),
         source: Some("test-tool".into()),
     });
-    st.apply_field_label("arg.secret".into(), TaintLabel {
-        category: TaintCategory::Credentials,
-        applied_at: UnixMillis(2000),
-        expires_at: None,
-        source: None,
-    });
+    st.apply_field_label(
+        "arg.secret".into(),
+        TaintLabel {
+            category: TaintCategory::Credentials,
+            applied_at: UnixMillis(2000),
+            expires_at: None,
+            source: None,
+        },
+    );
     let json = serde_json::to_string(&st).unwrap();
     let back: ScopedTaint = serde_json::from_str(&json).unwrap();
     assert_eq!(st, back);
@@ -457,9 +490,13 @@ fn inv_034_scoped_taint_serde() {
 fn inv_035_declassification_rule_serde() {
     let rules = [
         DeclassificationRule::HumanReview,
-        DeclassificationRule::Sanitized { sanitizer: "xss-filter".into() },
+        DeclassificationRule::Sanitized {
+            sanitizer: "xss-filter".into(),
+        },
         DeclassificationRule::Revalidated,
-        DeclassificationRule::PolicyDeclassified { rule_id: "rule-42".into() },
+        DeclassificationRule::PolicyDeclassified {
+            rule_id: "rule-42".into(),
+        },
         DeclassificationRule::Expired,
     ];
     for rule in &rules {
@@ -515,8 +552,12 @@ fn inv_038_category_covers_both_dimensions() {
     let mut has_sensitive = false;
     for cat in all_cats {
         let flags = cat.to_flags();
-        if flags.untrusted_content { has_untrusted = true; }
-        if flags.sensitive_data { has_sensitive = true; }
+        if flags.untrusted_content {
+            has_untrusted = true;
+        }
+        if flags.sensitive_data {
+            has_sensitive = true;
+        }
     }
     assert!(has_untrusted);
     assert!(has_sensitive);
@@ -598,8 +639,14 @@ fn inv_045_clean_all_inverse() {
 /// INV-046: TaintFlags join is commutative.
 #[test]
 fn inv_046_join_commutative() {
-    let a = TaintFlags { untrusted_content: true, sensitive_data: false };
-    let b = TaintFlags { untrusted_content: false, sensitive_data: true };
+    let a = TaintFlags {
+        untrusted_content: true,
+        sensitive_data: false,
+    };
+    let b = TaintFlags {
+        untrusted_content: false,
+        sensitive_data: true,
+    };
     assert_eq!(a.join(b), b.join(a));
 }
 

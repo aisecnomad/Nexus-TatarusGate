@@ -151,8 +151,7 @@ pub struct HistogramSnapshot {
 
 /// Standard latency histogram buckets in microseconds.
 const ENGINE_BUCKETS_US: &[f64] = &[
-    50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0, 25_000.0, 50_000.0,
-    100_000.0,
+    50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0, 25_000.0, 50_000.0, 100_000.0,
 ];
 
 /// Pre-configured metrics for [`crate::DecisionEngine`] evaluations.
@@ -316,11 +315,7 @@ fn write_histogram(out: &mut String, name: &str, help: &str, h: &Histogram) {
             let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
         }
     }
-    let _ = writeln!(
-        out,
-        "{name}_bucket{{le=\"+Inf\"}} {}",
-        h.count()
-    );
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", h.count());
     let _ = writeln!(out, "{name}_sum {}", h.sum());
     let _ = writeln!(out, "{name}_count {}", h.count());
     let _ = writeln!(out);
@@ -387,8 +382,8 @@ mod tests {
         assert_eq!(h.count(), 1);
         assert_eq!(h.sum(), 25.0);
         let b = h.buckets();
-        assert_eq!(b[0], (10.0, 0));  // 25 > 10
-        assert_eq!(b[1], (50.0, 1));  // 25 <= 50
+        assert_eq!(b[0], (10.0, 0)); // 25 > 10
+        assert_eq!(b[1], (50.0, 1)); // 25 <= 50
         assert_eq!(b[2], (100.0, 1)); // 25 <= 100
     }
 
@@ -402,8 +397,8 @@ mod tests {
         assert_eq!(h.count(), 4);
         assert_eq!(h.sum(), 255.0);
         let b = h.buckets();
-        assert_eq!(b[0], (10.0, 1));  // only 5
-        assert_eq!(b[1], (50.0, 2));  // 5 and 25
+        assert_eq!(b[0], (10.0, 1)); // only 5
+        assert_eq!(b[1], (50.0, 2)); // 5 and 25
         assert_eq!(b[2], (100.0, 3)); // 5, 25, and 75 (not 150)
     }
 
@@ -521,7 +516,9 @@ mod tests {
         // 500us falls into the 500 bucket and all above
         assert!(text.contains("tatarus_engine_evaluate_latency_microseconds_bucket{le=\"500\"} 1"));
         assert!(text.contains("tatarus_engine_evaluate_latency_microseconds_bucket{le=\"250\"} 0"));
-        assert!(text.contains("tatarus_engine_evaluate_latency_microseconds_bucket{le=\"+Inf\"} 1"));
+        assert!(
+            text.contains("tatarus_engine_evaluate_latency_microseconds_bucket{le=\"+Inf\"} 1")
+        );
         assert!(text.contains("tatarus_engine_evaluate_latency_microseconds_sum 500"));
         assert!(text.contains("tatarus_engine_evaluate_latency_microseconds_count 1"));
     }
@@ -532,7 +529,9 @@ mod tests {
         let text = m.expose_text();
         for label in ALL_OUTCOME_LABELS {
             assert!(
-                text.contains(&format!("tatarus_engine_outcome_total{{outcome=\"{label}\"}} 0")),
+                text.contains(&format!(
+                    "tatarus_engine_outcome_total{{outcome=\"{label}\"}} 0"
+                )),
                 "missing outcome label: {label}"
             );
         }

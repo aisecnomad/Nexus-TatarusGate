@@ -162,11 +162,7 @@ fn a_permit_limited_by_an_unless_clause_that_reads_has_is_refused_at_load() {
         };
     "#;
     let schema = schema();
-    let err = TeamPolicy::load(
-        namespace("finance"),
-        &source(&schema, permit, 2),
-    )
-    .unwrap_err();
+    let err = TeamPolicy::load(namespace("finance"), &source(&schema, permit, 2)).unwrap_err();
     assert!(
         err.findings()
             .iter()

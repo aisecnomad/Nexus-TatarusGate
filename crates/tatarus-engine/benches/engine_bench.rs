@@ -216,9 +216,7 @@ fn make_request<'a>(
             classes: single_class(ActionClass::FinancialTransaction),
             effect: Effect::Destructive,
         },
-        hold_ticket_id: Some(
-            TicketId::parse("apr-00000000-0000-4000-8000-000000000001").unwrap(),
-        ),
+        hold_ticket_id: Some(TicketId::parse("apr-00000000-0000-4000-8000-000000000001").unwrap()),
     }
 }
 
@@ -241,7 +239,13 @@ fn bench_evaluate_allow_minimal(c: &mut Criterion) {
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
                 let req = make_request(
-                    &compiled, &trace, &txn, raw_args, classes.clone(), Effect::ReadOnly, 1,
+                    &compiled,
+                    &trace,
+                    &txn,
+                    raw_args,
+                    classes.clone(),
+                    Effect::ReadOnly,
+                    1,
                 );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
@@ -265,7 +269,13 @@ fn bench_evaluate_allow_realistic(c: &mut Criterion) {
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
                 let req = make_request(
-                    &compiled, &trace, &txn, raw_args, classes.clone(), Effect::Destructive, 1,
+                    &compiled,
+                    &trace,
+                    &txn,
+                    raw_args,
+                    classes.clone(),
+                    Effect::Destructive,
+                    1,
                 );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
@@ -289,7 +299,13 @@ fn bench_evaluate_deny_floor(c: &mut Criterion) {
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
                 let req = make_request(
-                    &compiled, &trace, &txn, raw_args, classes.clone(), Effect::Destructive, 1,
+                    &compiled,
+                    &trace,
+                    &txn,
+                    raw_args,
+                    classes.clone(),
+                    Effect::Destructive,
+                    1,
                 );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
@@ -313,7 +329,13 @@ fn bench_evaluate_hold_approval(c: &mut Criterion) {
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
                 let req = make_request(
-                    &compiled, &trace, &txn, raw_args, classes.clone(), Effect::Destructive, 1,
+                    &compiled,
+                    &trace,
+                    &txn,
+                    raw_args,
+                    classes.clone(),
+                    Effect::Destructive,
+                    1,
                 );
                 engine.evaluate_call(&req, &mut advisor, now)
             },
@@ -346,7 +368,13 @@ fn bench_evaluate_budget_deny(c: &mut Criterion) {
                 // Exhaust the budget with one call.
                 let mut advisor = NoOpAdvisor;
                 let req = make_request(
-                    &compiled, &trace, &txn, raw_args, classes.clone(), Effect::ReadOnly, 1,
+                    &compiled,
+                    &trace,
+                    &txn,
+                    raw_args,
+                    classes.clone(),
+                    Effect::ReadOnly,
+                    1,
                 );
                 let _ = engine.evaluate_call(&req, &mut advisor, now);
                 engine
@@ -354,7 +382,13 @@ fn bench_evaluate_budget_deny(c: &mut Criterion) {
             |mut engine| {
                 let mut advisor = NoOpAdvisor;
                 let req = make_request(
-                    &compiled, &trace, &txn, raw_args, classes.clone(), Effect::ReadOnly, 1,
+                    &compiled,
+                    &trace,
+                    &txn,
+                    raw_args,
+                    classes.clone(),
+                    Effect::ReadOnly,
+                    1,
                 );
                 engine.evaluate_call(&req, &mut advisor, now)
             },

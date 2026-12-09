@@ -14,8 +14,8 @@
 //! ECDSA signatures are malleable ((r, s) and (r, n - s) both verify), so nothing in the product may use signature bytes as an identifier or a deduplication key.
 //! Identify a signed object by a digest of the bytes that were signed.
 
-pub(crate) mod low_s;
 mod jwk;
+pub(crate) mod low_s;
 mod public;
 mod signing;
 

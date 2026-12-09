@@ -132,9 +132,9 @@ impl EngineStateVerifier {
         self.outcomes.insert(op.clone(), outcome);
         let phase = match outcome {
             RecordedOutcome::Allow | RecordedOutcome::Hold => OperationPhase::Open,
-            RecordedOutcome::Deny
-            | RecordedOutcome::BudgetExhausted
-            | RecordedOutcome::Outage => OperationPhase::Released,
+            RecordedOutcome::Deny | RecordedOutcome::BudgetExhausted | RecordedOutcome::Outage => {
+                OperationPhase::Released
+            }
         };
         self.operations.insert(op.clone(), phase);
     }
@@ -144,7 +144,10 @@ impl EngineStateVerifier {
     /// # Errors
     /// Returns [`TransitionError`] if the operation is unknown, already
     /// settled, already released, or already closed.
-    pub fn record_settlement(&mut self, op: &OperationId) -> Result<StateTransition, TransitionError> {
+    pub fn record_settlement(
+        &mut self,
+        op: &OperationId,
+    ) -> Result<StateTransition, TransitionError> {
         self.check_transition(op, OperationPhase::Settled)
     }
 
@@ -311,9 +314,7 @@ impl EngineStateVerifier {
             (OperationPhase::Released, OperationPhase::Released) => {
                 Err(TransitionError::AlreadyReleased)
             }
-            (OperationPhase::Closed, OperationPhase::Closed) => {
-                Err(TransitionError::AlreadyClosed)
-            }
+            (OperationPhase::Closed, OperationPhase::Closed) => Err(TransitionError::AlreadyClosed),
             (OperationPhase::Closed, _) => Err(TransitionError::AlreadyClosed),
             (from, _to) => Err(TransitionError::InvalidTransition {
                 from: phase_name(from),
@@ -571,7 +572,11 @@ mod tests {
         v.operations.insert(id.clone(), OperationPhase::Settled);
         let viols = v.check_invariants();
         assert!(!viols.is_empty());
-        assert!(viols.iter().any(|vi| vi.invariant == EngineStateInvariant::SettlementComplete));
+        assert!(
+            viols
+                .iter()
+                .any(|vi| vi.invariant == EngineStateInvariant::SettlementComplete)
+        );
     }
 
     #[test]
