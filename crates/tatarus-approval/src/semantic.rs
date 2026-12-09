@@ -266,10 +266,9 @@ impl DefaultEstimator {
             if lower.contains("admin") || lower.contains("global") {
                 worst_scale = std::cmp::max(worst_scale, BlastRadiusScale::Tenant);
                 is_write = true;
-            } else if lower.contains("delete") || lower.contains("destroy") {
-                worst_scale = std::cmp::max(worst_scale, BlastRadiusScale::Single);
-                is_write = true;
-            } else if lower.contains("write")
+            } else if lower.contains("delete")
+                || lower.contains("destroy")
+                || lower.contains("write")
                 || lower.contains("update")
                 || lower.contains("create")
             {
@@ -296,10 +295,10 @@ impl DefaultEstimator {
         // Heuristic: if arguments contain array fields, the scope may be wider.
         if let Some(obj) = arguments.as_object() {
             for (_key, val) in obj {
-                if let Some(arr) = val.as_array() {
-                    if arr.len() > 10 {
-                        return BlastRadiusScale::Team;
-                    }
+                if let Some(arr) = val.as_array()
+                    && arr.len() > 10
+                {
+                    return BlastRadiusScale::Team;
                 }
             }
         }

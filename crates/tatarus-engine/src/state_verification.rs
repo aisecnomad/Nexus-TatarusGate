@@ -175,7 +175,7 @@ impl EngineStateVerifier {
         let mut violations = Vec::new();
 
         // OperationsConsistent: every entry in operations was recorded via evaluation.
-        for (op, _phase) in &self.operations {
+        for op in self.operations.keys() {
             if !self.outcomes.contains_key(op) {
                 let mut ctx = BTreeMap::new();
                 ctx.insert("operation_id".to_owned(), op.as_ref().to_owned());
@@ -188,7 +188,7 @@ impl EngineStateVerifier {
         }
 
         // OutcomeExhaustive: every evaluated operation has an outcome.
-        for (op, _outcome) in &self.outcomes {
+        for op in self.outcomes.keys() {
             if !self.operations.contains_key(op) {
                 let mut ctx = BTreeMap::new();
                 ctx.insert("operation_id".to_owned(), op.as_ref().to_owned());
@@ -202,19 +202,18 @@ impl EngineStateVerifier {
 
         // SettlementComplete: settled operations are not in the open set.
         for (op, phase) in &self.operations {
-            if *phase == OperationPhase::Settled {
-                if let Some(outcome) = self.outcomes.get(op) {
-                    if *outcome != RecordedOutcome::Allow {
-                        let mut ctx = BTreeMap::new();
-                        ctx.insert("operation_id".to_owned(), op.as_ref().to_owned());
-                        ctx.insert("outcome".to_owned(), format!("{outcome:?}"));
-                        violations.push(InvariantViolation {
-                            invariant: EngineStateInvariant::SettlementComplete,
-                            detail: "settled operation had a non-Allow outcome".to_owned(),
-                            context: ctx,
-                        });
-                    }
-                }
+            if *phase == OperationPhase::Settled
+                && let Some(outcome) = self.outcomes.get(op)
+                && *outcome != RecordedOutcome::Allow
+            {
+                let mut ctx = BTreeMap::new();
+                ctx.insert("operation_id".to_owned(), op.as_ref().to_owned());
+                ctx.insert("outcome".to_owned(), format!("{outcome:?}"));
+                violations.push(InvariantViolation {
+                    invariant: EngineStateInvariant::SettlementComplete,
+                    detail: "settled operation had a non-Allow outcome".to_owned(),
+                    context: ctx,
+                });
             }
         }
 

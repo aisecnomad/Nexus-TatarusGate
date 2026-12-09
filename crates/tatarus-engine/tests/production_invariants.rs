@@ -33,7 +33,7 @@ fn inv_001_policy_error_is_refusal() {
 #[test]
 fn inv_002_every_reason_has_kind() {
     for reason in Reason::ALL {
-        let _ = reason.kind();
+        _ = reason.kind();
     }
 }
 
@@ -341,7 +341,7 @@ fn inv_022_decision_has_three_variants() {
 fn inv_023_deny_reasons_in_all() {
     for r in Reason::ALL {
         if r.kind() == ReasonKind::Refusal {
-            let _ = format!("denied: {r:?}");
+            _ = format!("denied: {r:?}");
         }
     }
 }

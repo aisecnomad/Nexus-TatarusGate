@@ -136,8 +136,9 @@ pub fn verify_append_only(entries: &[AuditEntry]) -> TamperEvidence {
     }
 
     for window in entries.windows(2) {
-        let prev = &window[0];
-        let curr = &window[1];
+        let (Some(prev), Some(curr)) = (window.first(), window.get(1)) else {
+            continue;
+        };
 
         // Hash chain: curr.prev_hash must equal prev.entry_hash
         match &curr.prev_hash {
@@ -298,15 +299,15 @@ impl AirGappedVerifier {
         }
 
         // Timestamp
-        if let Some(prev_ts) = self.last_timestamp {
-            if entry.timestamp_ms < prev_ts {
-                self.violations
-                    .push(IntegrityViolation::TimestampRegression {
-                        entry: entry.sequence,
-                        prev_timestamp: prev_ts,
-                        entry_timestamp: entry.timestamp_ms,
-                    });
-            }
+        if let Some(prev_ts) = self.last_timestamp
+            && entry.timestamp_ms < prev_ts
+        {
+            self.violations
+                .push(IntegrityViolation::TimestampRegression {
+                    entry: entry.sequence,
+                    prev_timestamp: prev_ts,
+                    entry_timestamp: entry.timestamp_ms,
+                });
         }
 
         self.last_hash = Some(entry.entry_hash);
@@ -369,6 +370,7 @@ impl Default for AirGappedVerifier {
 mod tests {
     use super::*;
 
+    #[allow(clippy::cast_possible_truncation)]
     fn chain(start_seq: u64, count: u64) -> Vec<AuditEntry> {
         let mut entries = Vec::with_capacity(count as usize);
         let mut prev: Option<[u8; 32]> = None;
@@ -377,9 +379,13 @@ mod tests {
             let mut hash = [0u8; 32];
             hash[0] = (seq & 0xFF) as u8;
             hash[1] = ((seq >> 8) & 0xFF) as u8;
+            let ts = i64::try_from(i)
+                .unwrap_or(i64::MAX)
+                .saturating_add(1)
+                .saturating_mul(1000);
             entries.push(AuditEntry {
                 sequence: seq,
-                timestamp_ms: 1000 * (i as i64 + 1),
+                timestamp_ms: ts,
                 entry_hash: hash,
                 prev_hash: prev,
             });

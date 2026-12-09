@@ -225,7 +225,9 @@ mod tests {
                 assert!(shed.contains(&ShedRule::DropBudgetCheck));
                 assert!(shed.contains(&ShedRule::DropApproval));
             }
-            other => panic!("expected ReducedCapability, got {other:?}"),
+            other @ DegradedMode::Normal | other @ DegradedMode::EmergencyDeny => {
+                panic!("expected ReducedCapability, got {other:?}")
+            }
         }
     }
 
@@ -264,7 +266,7 @@ mod tests {
         // After recovery timeout, half-open allows probe.
         let after_recovery = UnixMillis(6_001);
         // Probe succeeds.
-        let _ = policy.health_mut().advisor.is_allowed(after_recovery);
+        _ = policy.health_mut().advisor.is_allowed(after_recovery);
         policy.health_mut().advisor.record_success();
 
         assert!(policy.evaluate(after_recovery).is_normal());

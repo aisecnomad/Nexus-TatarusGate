@@ -213,8 +213,8 @@ impl KillSwitchPolicy {
             let elapsed = now.since(last_change);
             if elapsed < self.min_interval {
                 return Err(KillSwitchError::TooFrequent {
-                    elapsed_ms: elapsed.as_millis() as i64,
-                    min_ms: self.min_interval.as_millis() as i64,
+                    elapsed_ms: i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
+                    min_ms: i64::try_from(self.min_interval.as_millis()).unwrap_or(i64::MAX),
                 });
             }
         }

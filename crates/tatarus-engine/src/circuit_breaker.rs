@@ -83,12 +83,12 @@ impl CircuitBreaker {
     /// The current state, reflecting any time-driven transition.
     #[must_use]
     pub fn state(&self, now: UnixMillis) -> State {
-        if self.state == State::Open {
-            if let Some(failed_at) = self.last_failure_at {
-                let elapsed = now.as_millis().saturating_sub(failed_at.as_millis());
-                if elapsed >= self.config.recovery_timeout_ms {
-                    return State::HalfOpen;
-                }
+        if self.state == State::Open
+            && let Some(failed_at) = self.last_failure_at
+        {
+            let elapsed = now.as_millis().saturating_sub(failed_at.as_millis());
+            if elapsed >= self.config.recovery_timeout_ms {
+                return State::HalfOpen;
             }
         }
         self.state

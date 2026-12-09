@@ -77,7 +77,7 @@ impl Histogram {
     pub fn new(buckets: &[f64]) -> Self {
         let mut bounds: Vec<f64> = Vec::with_capacity(buckets.len());
         for &b in buckets {
-            if bounds.last().map_or(true, |&prev| b > prev) {
+            if bounds.last().is_none_or(|&prev| b > prev) {
                 bounds.push(b);
             }
         }
@@ -95,8 +95,10 @@ impl Histogram {
         self.total_count = self.total_count.saturating_add(1);
         self.sum += value;
         for (i, &bound) in self.bounds.iter().enumerate() {
-            if value <= bound {
-                self.counts[i] = self.counts[i].saturating_add(1);
+            if value <= bound
+                && let Some(c) = self.counts.get_mut(i)
+            {
+                *c = c.saturating_add(1);
             }
         }
     }
@@ -240,29 +242,33 @@ impl DecisionMetrics {
             &self.cedar_latency_us,
         );
 
-        let _ = writeln!(
+        writeln!(
             out,
             "# HELP tatarus_engine_evaluations_total Total engine evaluations."
-        );
-        let _ = writeln!(out, "# TYPE tatarus_engine_evaluations_total counter");
-        let _ = writeln!(
+        )
+        .ok();
+        writeln!(out, "# TYPE tatarus_engine_evaluations_total counter").ok();
+        writeln!(
             out,
             "tatarus_engine_evaluations_total {}",
             self.total_evaluations.get()
-        );
-        let _ = writeln!(out);
+        )
+        .ok();
+        writeln!(out).ok();
 
-        let _ = writeln!(
+        writeln!(
             out,
             "# HELP tatarus_engine_outcome_total Engine evaluation outcomes by type."
-        );
-        let _ = writeln!(out, "# TYPE tatarus_engine_outcome_total counter");
+        )
+        .ok();
+        writeln!(out, "# TYPE tatarus_engine_outcome_total counter").ok();
         for (label, counter) in &self.outcomes {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "tatarus_engine_outcome_total{{outcome=\"{label}\"}} {}",
                 counter.get()
-            );
+            )
+            .ok();
         }
 
         out
@@ -305,20 +311,21 @@ fn outcome_label(outcome: RecordedOutcome) -> &'static str {
 }
 
 fn write_histogram(out: &mut String, name: &str, help: &str, h: &Histogram) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} histogram");
+    writeln!(out, "# HELP {name} {help}").ok();
+    writeln!(out, "# TYPE {name} histogram").ok();
     for (bound, cumulative) in h.buckets() {
-        // Prometheus expects le labels; integers print without decimal for cleanliness.
-        if bound == bound.floor() {
-            let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {cumulative}", bound as u64);
+        if bound == bound.floor() && bound >= 0.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let int_bound = bound as u64;
+            writeln!(out, "{name}_bucket{{le=\"{int_bound}\"}} {cumulative}").ok();
         } else {
-            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+            writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}").ok();
         }
     }
-    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", h.count());
-    let _ = writeln!(out, "{name}_sum {}", h.sum());
-    let _ = writeln!(out, "{name}_count {}", h.count());
-    let _ = writeln!(out);
+    writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", h.count()).ok();
+    writeln!(out, "{name}_sum {}", h.sum()).ok();
+    writeln!(out, "{name}_count {}", h.count()).ok();
+    writeln!(out).ok();
 }
 
 // ---------------------------------------------------------------------------
