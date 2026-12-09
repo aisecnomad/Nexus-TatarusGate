@@ -258,6 +258,56 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
   under `DEL-012` in `docs/traceability/evidence.md`.
 - Maps to: CWE-347; RFC 8725 section 3.1.
 
+**[Medium | High] 9. Key custody was the signer's word, and any code could name the caller (CR-23, closed in part here)**
+- Where: `crates/tatarus-crypto/src/keymanager.rs` and `keystore.rs`;
+  `crates/tatarus-wal/src/record.rs` at the custody gate.
+- Attack: `KeyManager::custody()` was a plain method, and `KeyManager::sign_with_root`
+  took the calling workload as an argument from application code, so (i) any
+  code with a reference to the key manager could sign as the workload assigned
+  to any key by passing that workload's SPIFFE ID, and (ii) the custody that
+  high-impact work hinges on was whatever the key manager said, with nothing
+  signed. The software store, meanwhile, trusted file modes while running as
+  root, where modes protect nothing, and did not check who owned the files.
+- Evidence (verified): before the change, the test suites of six crates
+  obtain hardware custody by wrapping the software store in a type whose
+  `custody()` returns `Hardware`; the wrapper's word was accepted everywhere.
+- Fix (done): `KeyHandle` binds a key manager to one workload at process
+  assembly (`KeyHandle::bind`) and exposes `sign_with_root`, `derive`,
+  `attest_custody` and `root_signer` with no caller parameter.
+  `CustodyAttestation` is (custody class, key id, not-after) signed by a root
+  key over a labelled, length-framed message; `verify` checks it under the
+  root public key the verifier pins and returns `VerifiedCustody`, the only
+  type with `permits_high_impact`; the software store's `attest_custody`
+  signs `evaluation` whatever a wrapper reports. Derivation is a capability:
+  `KeyManager::derive` defaults to `NoDerivation`, and only the software
+  store overrides it. The store refuses to open as root (`RunningAsRoot`)
+  unless `OpenPolicy::allow_root` is set, and refuses files owned by another
+  user (`WrongOwner`); the process user is read from `/proc/self/status` or
+  from the owner of a file the process creates, with no `libc` binding. The
+  Receipt WAL's custody gate reads the chain's custody through
+  `VerifiedCustody::of_verified_chain`, so a bare `KeyCustody` decides nothing
+  there. Tests: `a_forged_hardware_claim_is_refused`,
+  `a_wrapper_that_claims_hardware_cannot_get_a_hardware_attestation_out_of_the_store`,
+  `the_custody_gate_agrees_with_the_attestation_under_the_pinned_root`
+  (`tatarus-wal`), `a_store_is_refused_to_root_unless_the_policy_allows_it`,
+  `open_refuses_a_file_or_directory_owned_by_another_user`.
+- Structural fix, not done: the issuer in `tatarus-trust` still writes
+  `KeyManager::custody()` into certificates, the per-call trait methods stay
+  public for five callers in other crates, and `SoftwareKeyStore::create`
+  opens the store it has just written with `allow_root` because those crates'
+  test suites run as root in containers. Recorded as limits C2, C3 and C4 in
+  `known-limits.md`. The trait stays synchronous on purpose: this crate has no
+  runtime dependency and must not grow one, a root operation is rare, and a
+  remote backend is a blocking boundary the embedding binary wraps; the
+  reasoning is in the module documentation of `keymanager`.
+- Verify: `cargo test -p tatarus-crypto --lib keymanager`,
+  `cargo test -p tatarus-crypto --lib keystore`,
+  `cargo test -p tatarus-crypto --test custody_handles`,
+  `cargo test -p tatarus-wal the_custody_gate_agrees_with_the_attestation`.
+- Maps to: CWE-287 (caller named by the untrusted party); CWE-345
+  (insufficient verification of data authenticity); CWE-250 (execution with
+  unnecessary privileges).
+
 ## Examined, and nothing found
 
 Each line says how far the check went. None is a proof.
@@ -267,7 +317,7 @@ Each line says how far the check went. None is a proof.
 | Can a panic on untrusted input abort the process? Release builds use `panic = "abort"` and `overflow-checks = true`, so one would end the gateway. | No path found. `unwrap`, `expect`, `panic`, `indexing_slicing`, `unreachable`, `todo` and casts are denied in library code, and `arithmetic_side_effects` is a warning that CI turns into an error. | Verified: clippy `-D warnings` passes. Only two `#[allow(clippy::arithmetic_side_effects)]` exist in all library code, both on date arithmetic with inputs that are bounded before the call (`civil_from_days` takes at most an `i64` of milliseconds divided by 86,400,000; `seconds_since_epoch` takes a checked date of at most four digits). |
 | Panicking standard calls that clippy does not lint. | The three `split_at` calls take an index from `find` or a fixed-size array; the `copy_from_slice` calls follow a length check or a `split_at_mut_checked`; `drain(..n)` takes `n` from a count of the same buffer. No `chunks(0)`, `step_by`, `from_secs_f64` or `Duration` subtraction. | Read, by a scan of non-test code for 13 patterns. |
 | Allocation sized by an untrusted length. | None unbounded. A log frame's length is checked against `max_record_bytes` (at most 4 GiB by type, 1 MiB by default, and the option is validated) before the buffer grows; an HTTP body is read in chunks against a limit and reserves at most a fixed initial capacity; the SSE reader bounds event, stream, event count and event-type size; key and certificate files are read through `take(limit)`. | Read. The SSE and body limits have named tests. |
-| Secrets in `Debug`, logs or error text. | Every type that holds key material has a hand-written `Debug` that prints `[redacted]` or a length: `Secret`, `HmacKey`, `SigningKey`, `SealingKey`, `SoftwareKeyStore`, `RootSigner`, `WorkloadIdentity`, `IdentitySource`, `IssuedIdentity`, `DevCa`, `SessionId`, `ApprovalLink`, `ForwardRequest`, `Continuation`. Key files are read into `Zeroizing` buffers and the development authority's key PEM is a `Zeroizing<String>`. | Read, plus a scan for types that derive `Debug` while holding one of these; the seven it listed contain only types with hand-written `Debug`, or identifiers (`MintRecord` holds a `jti`, not a token). The scan matches names, so a secret held under another name would be missed. |
+| Secrets in `Debug`, logs or error text. | Every type that holds key material has a hand-written `Debug` that prints `[redacted]` or a length: `Secret`, `HmacKey`, `SigningKey`, `SealingKey`, `SoftwareKeyStore`, `RootSigner`, `KeyHandle`, `WorkloadIdentity`, `IdentitySource`, `IssuedIdentity`, `DevCa`, `SessionId`, `ApprovalLink`, `ForwardRequest`, `Continuation`. Key files are read into `Zeroizing` buffers and the development authority's key PEM is a `Zeroizing<String>`. | Read, plus a scan for types that derive `Debug` while holding one of these; the seven it listed contain only types with hand-written `Debug`, or identifiers (`MintRecord` holds a `jti`, not a token). The scan matches names, so a secret held under another name would be missed. |
 | Can a development-only crate reach a production binary? | No. `tatarus-devpki` is a `[dev-dependencies]` entry of `tatarus-net` and `tatarus-wal` and nothing else. | Verified from `cargo metadata`. |
 | Is a connection verified for one server reused for another? | No. The client's pool is keyed by the destination, which includes the expected server identity, and a test covers two destinations that differ only in it. | Read, with the named test. |
 | Does an evaluation error in a policy allow a request? | No. An error in a floor rule, a team rule or an approval rule is a deny. | Named tests in `crates/tatarus-policy/tests/errors_deny.rs`. |

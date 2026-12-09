@@ -154,6 +154,9 @@ pub(crate) struct Pki {
     pub(crate) roots: Arc<TrustRoots>,
     enrolment_key: SigningKey,
     enrolment_cert: tatarus_crypto::dsse::Envelope,
+    /// The key manager's attestation of the enrolment root's custody, as
+    /// the enrolment workload obtained it, valid for a day after [`NOW`].
+    pub(crate) custody_attestation: tatarus_crypto::CustodyAttestation,
 }
 
 /// A node: its audit key and the chain that certifies it.
@@ -210,11 +213,15 @@ impl Pki {
             },
         )
         .unwrap();
+        let custody_attestation = manager
+            .attest_custody(RootKeyClass::Enrolment, &policy.enrolment, NOW.plus(day))
+            .unwrap();
         Self {
             _dir: dir,
             roots,
             enrolment_key,
             enrolment_cert,
+            custody_attestation,
         }
     }
 

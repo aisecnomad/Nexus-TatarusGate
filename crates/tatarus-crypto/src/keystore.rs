@@ -22,11 +22,31 @@
 //! decoder (none of which is constant time) ever handles them.
 //!
 //! [`SoftwareKeyStore::open`] refuses a directory or a file that anyone but
-//! the owner can read, write or enter, and anything that is a symbolic link
-//! or not a regular file. It does not check *who* the owner is: the standard
-//! library cannot ask for the user of the process, so a store owned by
-//! another user with `0600` files fails at reading, not with a clear refusal,
-//! and a process running as root trusts whatever modes it finds.
+//! the owner can read, write or enter, anything that is a symbolic link or
+//! not a regular file, and anything whose owner is not the user the process
+//! runs as. It also refuses to open at all when the process runs as root,
+//! because root reads every file whatever its mode, so the permission checks
+//! would mean nothing; [`OpenPolicy::allow_root`] overrides that for the
+//! cases its documentation names. The user of the process is read from
+//! `/proc/self/status` on Linux and, elsewhere, from the owner of a file the
+//! process creates; see [`process_uid`] for why that is reliable without a
+//! `libc` binding.
+//!
+//! # Custody
+//!
+//! The store's custody is [`KeyCustody::Evaluation`] and it attests nothing
+//! else: [`KeyManager::attest_custody`] on a store signs an evaluation
+//! attestation whatever a wrapper around the store may report. The store has
+//! no root that a verifier pins as hardware, so it cannot sign the hardware
+//! claim, and its code has no path that writes one.
+//!
+//! # Erasure
+//!
+//! The derivation masters are held in [`Secret`] values and every key file
+//! is read into a [`Zeroizing`] buffer, both erased when dropped. The root
+//! keys are [`SigningKey`] values, which keep the private key inside the
+//! library's own key object; that object is freed by the library and this
+//! crate does not check that it is cleared.
 //!
 //! This module is Unix-only, because those permission checks are.
 
@@ -37,14 +57,16 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{KeyCustody, SpiffeId};
+use tatarus_core::{KeyCustody, SpiffeId, UnixMillis};
 use zeroize::Zeroizing;
 
 use crate::framing::frame_fields;
 use crate::kdf::hkdf_sha256_secret;
 use crate::keymanager::{
-    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, RootKeyClass,
+    AccessPolicy, CustodyAttestation, DerivationMaster, KeyManager, KeyManagerError, RootKeyClass,
+    attest_with_root,
 };
+use crate::random;
 use crate::secret::Secret;
 use crate::sig::{PublicKey, SignatureAlgorithm, SigningKey};
 
@@ -106,6 +128,28 @@ pub enum KeyStoreError {
         /// The permission bits found.
         mode: u32,
     },
+    /// Something in the store is owned by another user than the one the
+    /// process runs as. Its mode then says nothing about who can read it.
+    #[error(
+        "the {what} is owned by uid {owner}, not by this process (uid {process}); refusing to use it"
+    )]
+    WrongOwner {
+        /// The role of the file or directory.
+        what: &'static str,
+        /// The user that owns it.
+        owner: u32,
+        /// The user the process runs as.
+        process: u32,
+    },
+    /// The process runs as root and the policy did not allow it. Root reads
+    /// every file whatever its mode, so none of the permission checks would
+    /// protect the keys.
+    #[error("refusing to open a key store as root; see OpenPolicy::allow_root")]
+    RunningAsRoot,
+    /// The user the process runs as could not be determined, so neither the
+    /// root refusal nor the ownership check could be applied.
+    #[error("the user of the process could not be determined")]
+    UnknownUser,
     /// A file is larger than anything this store writes.
     #[error("the {what} is larger than a key store file can be")]
     TooLarge {
@@ -201,6 +245,40 @@ fn derivation_label(master: DerivationMaster) -> &'static [u8] {
     }
 }
 
+/// What [`SoftwareKeyStore::open_with`] permits beyond the default.
+///
+/// The default permits nothing: the process must not be root, and every
+/// file must be owned by the process's user with no access for anyone else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[must_use]
+pub struct OpenPolicy {
+    allow_root: bool,
+}
+
+impl OpenPolicy {
+    /// Permits opening the store while the process runs as root.
+    ///
+    /// **Do not set this in a service.** Root bypasses the file permissions
+    /// that are the only thing protecting these keys, so a store opened by
+    /// a root process is protected by nothing but the process boundary, and
+    /// every other process root runs can read the key files. The ownership
+    /// and mode checks still run, so a store that root created is still
+    /// held to `0700`/`0600` and root ownership. The cases for this are a
+    /// key ceremony run once by an operator in a container that has no
+    /// other user, and a test harness that cannot drop privileges. Both are
+    /// evaluation deployments; nothing with hardware custody opens a
+    /// software store at all.
+    pub const fn allow_root(self) -> Self {
+        Self { allow_root: true }
+    }
+
+    /// Whether root was permitted.
+    #[must_use]
+    pub const fn permits_root(self) -> bool {
+        self.allow_root
+    }
+}
+
 /// A [`KeyManager`] with its keys in files. For evaluation only; see the
 /// [module documentation](self).
 pub struct SoftwareKeyStore {
@@ -225,10 +303,33 @@ impl SoftwareKeyStore {
     /// must be removed by the operator; it is not cleaned up automatically,
     /// because deleting key files is not a decision this code should make.
     ///
+    /// This is the key-ceremony form: the files it writes are its own, so
+    /// the store it returns is opened with [`OpenPolicy::allow_root`], and a
+    /// ceremony or a test harness that runs as root gets its store. A
+    /// service never calls `create`; it opens an existing store with
+    /// [`open`](Self::open), which refuses root. To create under the strict
+    /// policy, call [`create_with`](Self::create_with).
+    ///
     /// # Errors
     /// Returns [`KeyStoreError::AlreadyExists`] when `dir` exists, and other
     /// [`KeyStoreError`] values when generation or the file system fails.
     pub fn create(dir: &Path, access: AccessPolicy) -> Result<Self, KeyStoreError> {
+        Self::create_with(dir, access, OpenPolicy::default().allow_root())
+    }
+
+    /// Creates a new store as [`create`](Self::create) does and opens it
+    /// under `policy`. With the default policy a root process writes the
+    /// store and is then refused it, with [`KeyStoreError::RunningAsRoot`];
+    /// the files stay for a non-root process to open.
+    ///
+    /// # Errors
+    /// Those of [`create`](Self::create) and of
+    /// [`open_with`](Self::open_with).
+    pub fn create_with(
+        dir: &Path,
+        access: AccessPolicy,
+        policy: OpenPolicy,
+    ) -> Result<Self, KeyStoreError> {
         DirBuilder::new()
             .mode(DIR_MODE)
             .create(dir)
@@ -283,20 +384,39 @@ impl SoftwareKeyStore {
                 source,
             })?;
 
-        Self::open(dir)
+        Self::open_with(dir, policy)
     }
 
-    /// Opens an existing store.
+    /// Opens an existing store under the default [`OpenPolicy`]: not as
+    /// root, and only files the process's own user owns.
     ///
     /// # Errors
-    /// Returns [`KeyStoreError::InsecurePermissions`] when the directory or
-    /// any file in use is readable, writable or executable by group or
+    /// Returns [`KeyStoreError::RunningAsRoot`] when the process runs as
+    /// root; [`KeyStoreError::UnknownUser`] when its user cannot be
+    /// determined; [`KeyStoreError::WrongOwner`] when the directory or any
+    /// file in use belongs to another user; [`KeyStoreError::InsecurePermissions`]
+    /// when one of them is readable, writable or executable by group or
     /// others; [`KeyStoreError::NotPlain`] when one of them is a symbolic
     /// link or of the wrong kind; [`KeyStoreError::Manifest`] when the
     /// manifest is of another version or does not declare evaluation
     /// custody; and other [`KeyStoreError`] values when a file is missing,
     /// oversized or does not hold a valid key.
     pub fn open(dir: &Path) -> Result<Self, KeyStoreError> {
+        Self::open_with(dir, OpenPolicy::default())
+    }
+
+    /// Opens an existing store under `policy`.
+    ///
+    /// # Errors
+    /// Those of [`open`](Self::open), except that
+    /// [`KeyStoreError::RunningAsRoot`] is not returned when the policy
+    /// allows root.
+    pub fn open_with(dir: &Path, policy: OpenPolicy) -> Result<Self, KeyStoreError> {
+        let uid = process_uid().ok_or(KeyStoreError::UnknownUser)?;
+        if uid == 0 && !policy.allow_root {
+            return Err(KeyStoreError::RunningAsRoot);
+        }
+        let owner = Owner(uid);
         // `symlink_metadata` does not follow a link in the last component,
         // so a link placed where the store should be is seen as a link. The
         // kernel does follow it when the path ends in a separator or a `.`
@@ -314,8 +434,9 @@ impl SoftwareKeyStore {
             });
         }
         check_mode(&meta, "store directory")?;
+        owner.check(&meta, "store directory")?;
 
-        let manifest = read_private_file(dir, MANIFEST_FILE, MAX_MANIFEST_LEN, "manifest")?;
+        let manifest = read_private_file(dir, MANIFEST_FILE, MAX_MANIFEST_LEN, "manifest", owner)?;
         let manifest: Manifest = serde_json::from_slice(&manifest)
             .map_err(|_| KeyStoreError::Manifest("not a manifest of this format"))?;
         if manifest.format_version != FORMAT_VERSION {
@@ -333,7 +454,7 @@ impl SoftwareKeyStore {
             }
         }
 
-        let root = |class| load_root(dir, class);
+        let root = |class| load_root(dir, class, owner);
         let roots = Roots {
             issuer: root(RootKeyClass::Issuer)?,
             revocation: root(RootKeyClass::Revocation)?,
@@ -342,7 +463,7 @@ impl SoftwareKeyStore {
             ledger_checkpoint: root(RootKeyClass::LedgerCheckpoint)?,
             agent_card: root(RootKeyClass::AgentCard)?,
         };
-        let master = |master| load_master(dir, master);
+        let master = |master| load_master(dir, master, owner);
         let masters = Masters {
             argument_hash: master(DerivationMaster::ArgumentHash)?,
             session_seal: master(DerivationMaster::SessionSeal)?,
@@ -418,6 +539,19 @@ impl KeyManager for SoftwareKeyStore {
         )
         .map_err(|_| KeyManagerError::Failed)
     }
+
+    fn attest_custody(
+        &self,
+        class: RootKeyClass,
+        caller: &SpiffeId,
+        not_after: UnixMillis,
+    ) -> Result<CustodyAttestation, KeyManagerError> {
+        // The custody is written here, not read from `custody()`, so that no
+        // wrapper that overrides `custody()` and delegates the signing to
+        // this store gets a hardware attestation out of it: the store signs
+        // the evaluation message or nothing.
+        attest_with_root(self, class, caller, KeyCustody::Evaluation, not_after)
+    }
 }
 
 impl fmt::Debug for SoftwareKeyStore {
@@ -429,15 +563,19 @@ impl fmt::Debug for SoftwareKeyStore {
     }
 }
 
-fn load_root(dir: &Path, class: RootKeyClass) -> Result<SigningKey, KeyStoreError> {
-    let pkcs8 = read_private_file(dir, &root_file(class), MAX_ROOT_KEY_LEN, "root key")?;
+fn load_root(dir: &Path, class: RootKeyClass, owner: Owner) -> Result<SigningKey, KeyStoreError> {
+    let pkcs8 = read_private_file(dir, &root_file(class), MAX_ROOT_KEY_LEN, "root key", owner)?;
     SigningKey::from_pkcs8(SignatureAlgorithm::Es256, &pkcs8)
         .map_err(|_| KeyStoreError::InvalidKey { what: "root key" })
 }
 
-fn load_master(dir: &Path, master: DerivationMaster) -> Result<Secret<32>, KeyStoreError> {
+fn load_master(
+    dir: &Path,
+    master: DerivationMaster,
+    owner: Owner,
+) -> Result<Secret<32>, KeyStoreError> {
     let what = "derivation master";
-    let bytes = read_private_file(dir, &master_file(master), MASTER_LEN, what)?;
+    let bytes = read_private_file(dir, &master_file(master), MASTER_LEN, what, owner)?;
     Secret::from_slice(&bytes).ok_or(KeyStoreError::InvalidKey { what })
 }
 
@@ -450,18 +588,84 @@ fn check_mode(meta: &fs::Metadata, what: &'static str) -> Result<(), KeyStoreErr
     Ok(())
 }
 
+/// The user every file of the store must belong to: the process's own.
+#[derive(Clone, Copy)]
+struct Owner(u32);
+
+impl Owner {
+    /// Refuses a file or directory owned by anyone else.
+    fn check(self, meta: &fs::Metadata, what: &'static str) -> Result<(), KeyStoreError> {
+        let owner = meta.uid();
+        if owner != self.0 {
+            return Err(KeyStoreError::WrongOwner {
+                what,
+                owner,
+                process: self.0,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The user the process runs as, found without a `libc` binding.
+///
+/// On Linux the effective user is the second field of the `Uid:` line of
+/// `/proc/self/status`, which the kernel writes for the reading process and
+/// no file system permission can alter. Where that file is absent (other
+/// Unix systems, or a Linux without `/proc` mounted) the fallback creates a
+/// file in the temporary directory, reads its owner through
+/// [`MetadataExt::uid`] and removes it: a file a process creates is owned by
+/// the user the kernel charges that process's file operations to, which is
+/// exactly the user whose ownership of the store matters. `None` only when
+/// both ways fail, which the caller treats as a refusal.
+#[must_use]
+pub fn process_uid() -> Option<u32> {
+    proc_self_uid().or_else(probe_uid)
+}
+
+/// The effective uid from `/proc/self/status`.
+fn proc_self_uid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("Uid:"))?;
+    // "Uid:\treal\teffective\tsaved\tfilesystem"
+    line.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// The uid that owns a file this process creates in the temporary directory.
+fn probe_uid() -> Option<u32> {
+    let suffix: [u8; 16] = random::random_array().ok()?;
+    let name: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+    let path = std::env::temp_dir().join(format!(".tatarus-uid-probe-{name}"));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .open(&path)
+        .ok()?;
+    let uid = file.metadata().ok().map(|meta| meta.uid());
+    drop(file);
+    // Removal failing leaves an empty, owner-only file behind; the answer
+    // is still right.
+    if fs::remove_file(&path).is_err() {
+        return uid;
+    }
+    uid
+}
+
 /// Whether two sets of metadata describe one file on one device.
 fn is_same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
 /// Reads a file of the store after checking that it is a regular file that
-/// only its owner can access. The result is erased when dropped.
+/// only its owner can access, and that `owner` is that owner. The result is
+/// erased when dropped.
 fn read_private_file(
     dir: &Path,
     name: &str,
     max_len: u64,
     what: &'static str,
+    owner: Owner,
 ) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
     let io_error = |source| KeyStoreError::Io { what, source };
     let path = dir.join(name);
@@ -470,6 +674,7 @@ fn read_private_file(
         return Err(KeyStoreError::NotPlain { what });
     }
     check_mode(&before, what)?;
+    owner.check(&before, what)?;
 
     let file = File::open(&path).map_err(io_error)?;
     // The checks above were on a name; the read is on an open file. Check
@@ -480,6 +685,7 @@ fn read_private_file(
         return Err(KeyStoreError::NotPlain { what });
     }
     check_mode(&meta, what)?;
+    owner.check(&meta, what)?;
     if meta.len() > max_len {
         return Err(KeyStoreError::TooLarge { what });
     }
@@ -535,6 +741,22 @@ mod tests {
     use crate::keymanager::tests::{policy, spiffe};
     use crate::sig::{SignatureError, Signer};
 
+    /// The policy the tests open stores under: strict, except that a test
+    /// process running as root is allowed through, so that the suite runs
+    /// in a container without a user as well as on a workstation.
+    fn test_policy() -> OpenPolicy {
+        if process_uid() == Some(0) {
+            OpenPolicy::default().allow_root()
+        } else {
+            OpenPolicy::default()
+        }
+    }
+
+    /// Opens a store under the test policy.
+    fn open(dir: &Path) -> Result<SoftwareKeyStore, KeyStoreError> {
+        SoftwareKeyStore::open_with(dir, test_policy())
+    }
+
     /// A new store in a fresh temporary directory.
     fn new_store() -> (tempfile::TempDir, PathBuf, SoftwareKeyStore) {
         let parent = tempfile::tempdir().unwrap();
@@ -561,7 +783,7 @@ mod tests {
     #[test]
     fn create_then_open_gives_the_same_keys() {
         let (_parent, dir, created) = new_store();
-        let opened = SoftwareKeyStore::open(&dir).unwrap();
+        let opened = open(&dir).unwrap();
         assert_eq!(opened.access_policy(), &policy());
         assert_eq!(opened.dir(), dir.as_path());
         for class in RootKeyClass::ALL {
@@ -669,7 +891,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::Manifest(reason)) if reason.contains("hardware")
         ));
     }
@@ -691,20 +913,14 @@ mod tests {
             assert!(text.contains(from), "{from}");
             fs::write(&path, text.replace(from, to)).unwrap();
             assert!(
-                matches!(
-                    SoftwareKeyStore::open(&dir),
-                    Err(KeyStoreError::Manifest(_))
-                ),
+                matches!(open(&dir), Err(KeyStoreError::Manifest(_))),
                 "{to}"
             );
         }
         fs::write(&path, b"not json").unwrap();
-        assert!(matches!(
-            SoftwareKeyStore::open(&dir),
-            Err(KeyStoreError::Manifest(_))
-        ));
+        assert!(matches!(open(&dir), Err(KeyStoreError::Manifest(_))));
         fs::write(&path, text).unwrap();
-        SoftwareKeyStore::open(&dir).unwrap();
+        open(&dir).unwrap();
     }
 
     #[test]
@@ -714,7 +930,7 @@ mod tests {
             chmod(&dir.join(&name), 0o644);
             assert!(
                 matches!(
-                    SoftwareKeyStore::open(&dir),
+                    open(&dir),
                     Err(KeyStoreError::InsecurePermissions { mode: 0o644, .. })
                 ),
                 "{name}"
@@ -730,7 +946,7 @@ mod tests {
             chmod(&file, 0o600 | bits);
             assert!(
                 matches!(
-                    SoftwareKeyStore::open(&dir),
+                    open(&dir),
                     Err(KeyStoreError::InsecurePermissions { what: "root key", mode })
                         if mode == 0o600 | bits
                 ),
@@ -738,7 +954,7 @@ mod tests {
             );
         }
         chmod(&file, 0o400);
-        SoftwareKeyStore::open(&dir).unwrap();
+        open(&dir).unwrap();
     }
 
     #[test]
@@ -746,7 +962,7 @@ mod tests {
         let (_parent, dir, _store) = new_store();
         chmod(&dir, 0o755);
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::InsecurePermissions {
                 what: "store directory",
                 mode: 0o755
@@ -755,15 +971,12 @@ mod tests {
         for mode in [0o750, 0o710, 0o705, 0o701, 0o770, 0o777] {
             chmod(&dir, mode);
             assert!(
-                matches!(
-                    SoftwareKeyStore::open(&dir),
-                    Err(KeyStoreError::InsecurePermissions { .. })
-                ),
+                matches!(open(&dir), Err(KeyStoreError::InsecurePermissions { .. })),
                 "{mode:o}"
             );
         }
         chmod(&dir, 0o700);
-        SoftwareKeyStore::open(&dir).unwrap();
+        open(&dir).unwrap();
     }
 
     #[test]
@@ -775,16 +988,13 @@ mod tests {
             fs::rename(&original, &moved).unwrap();
             symlink(&moved, &original).unwrap();
             assert!(
-                matches!(
-                    SoftwareKeyStore::open(&dir),
-                    Err(KeyStoreError::NotPlain { .. })
-                ),
+                matches!(open(&dir), Err(KeyStoreError::NotPlain { .. })),
                 "{name}"
             );
             fs::remove_file(&original).unwrap();
             fs::rename(&moved, &original).unwrap();
         }
-        SoftwareKeyStore::open(&dir).unwrap();
+        open(&dir).unwrap();
     }
 
     #[test]
@@ -793,7 +1003,7 @@ mod tests {
         let link = parent.path().join("link-to-keys");
         symlink(&dir, &link).unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&link),
+            open(&link),
             Err(KeyStoreError::NotPlain {
                 what: "store directory"
             })
@@ -811,7 +1021,7 @@ mod tests {
             let path = parent.path().join(spelling);
             assert!(
                 matches!(
-                    SoftwareKeyStore::open(&path),
+                    open(&path),
                     Err(KeyStoreError::NotPlain {
                         what: "store directory"
                     })
@@ -820,7 +1030,7 @@ mod tests {
             );
         }
         // The real directory still opens with a trailing separator.
-        SoftwareKeyStore::open(&parent.path().join("keys/")).unwrap();
+        open(&parent.path().join("keys/")).unwrap();
     }
 
     #[test]
@@ -829,7 +1039,7 @@ mod tests {
         let file = dir.join(master_file(DerivationMaster::SessionSeal));
         fs::remove_file(&file).unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::Io {
                 what: "derivation master",
                 ..
@@ -837,7 +1047,7 @@ mod tests {
         ));
         DirBuilder::new().mode(0o700).create(&file).unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::NotPlain {
                 what: "derivation master"
             })
@@ -848,7 +1058,7 @@ mod tests {
     fn open_refuses_a_missing_directory_and_a_file_in_its_place() {
         let parent = tempfile::tempdir().unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&parent.path().join("absent")),
+            open(&parent.path().join("absent")),
             Err(KeyStoreError::Io {
                 what: "store directory",
                 ..
@@ -858,7 +1068,7 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         chmod(&file, 0o600);
         assert!(matches!(
-            SoftwareKeyStore::open(&file),
+            open(&file),
             Err(KeyStoreError::NotPlain {
                 what: "store directory"
             })
@@ -872,14 +1082,14 @@ mod tests {
         let original = fs::read(&master).unwrap();
         fs::write(&master, &original[..31]).unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::InvalidKey {
                 what: "derivation master"
             })
         ));
         fs::write(&master, [original.as_slice(), &[0]].concat()).unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::TooLarge {
                 what: "derivation master"
             })
@@ -889,19 +1099,19 @@ mod tests {
         let root = dir.join(root_file(RootKeyClass::Freshness));
         fs::write(&root, vec![0x30; 600]).unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::TooLarge { what: "root key" })
         ));
         fs::write(&root, b"not a key").unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::InvalidKey { what: "root key" })
         ));
         // An Ed25519 key is not an ES256 root.
         let ed = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         fs::write(&root, ed.to_pkcs8().unwrap().as_slice()).unwrap();
         assert!(matches!(
-            SoftwareKeyStore::open(&dir),
+            open(&dir),
             Err(KeyStoreError::InvalidKey { what: "root key" })
         ));
     }
@@ -914,7 +1124,7 @@ mod tests {
             SoftwareKeyStore::create(&dir, policy()),
             Err(KeyStoreError::AlreadyExists)
         ));
-        let after = SoftwareKeyStore::open(&dir).unwrap();
+        let after = open(&dir).unwrap();
         assert_eq!(after.root_public_key(RootKeyClass::Issuer).unwrap(), before);
     }
 
@@ -1193,5 +1403,239 @@ mod tests {
                 assert!(!shown.contains(&spelling));
             }
         }
+    }
+
+    // ---- Who runs the process, and who owns the files -------------------
+
+    #[test]
+    fn the_process_uid_is_found_and_both_ways_of_finding_it_agree() {
+        let uid = process_uid().unwrap();
+        assert_eq!(
+            proc_self_uid(),
+            Some(uid),
+            "/proc/self/status is read on Linux"
+        );
+        assert_eq!(
+            probe_uid(),
+            Some(uid),
+            "a created file is owned by the process"
+        );
+        // The probe leaves nothing behind.
+        let left: Vec<_> = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tatarus-uid-probe-")
+            })
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_store_is_refused_to_root_unless_the_policy_allows_it() {
+        let (_parent, dir, _store) = new_store();
+        let strict = SoftwareKeyStore::open(&dir);
+        let allowed = SoftwareKeyStore::open_with(&dir, OpenPolicy::default().allow_root());
+        assert!(allowed.is_ok());
+        if process_uid() == Some(0) {
+            assert!(matches!(strict, Err(KeyStoreError::RunningAsRoot)));
+            assert_eq!(
+                strict.unwrap_err().to_string(),
+                "refusing to open a key store as root; see OpenPolicy::allow_root"
+            );
+        } else {
+            assert!(
+                strict.is_ok(),
+                "a non-root process opens under the default policy"
+            );
+        }
+        assert!(!OpenPolicy::default().permits_root());
+        assert!(OpenPolicy::default().allow_root().permits_root());
+    }
+
+    #[test]
+    fn create_with_the_default_policy_writes_the_store_and_then_applies_the_root_refusal() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("keys");
+        let created = SoftwareKeyStore::create_with(&dir, policy(), OpenPolicy::default());
+        let mut found: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        let mut expected = all_files();
+        expected.sort();
+        assert_eq!(
+            found, expected,
+            "the files are written whatever the policy says"
+        );
+        if process_uid() == Some(0) {
+            assert!(matches!(created, Err(KeyStoreError::RunningAsRoot)));
+            // A later open that allows root finds a complete store.
+            assert!(open(&dir).is_ok());
+        } else {
+            assert!(created.is_ok());
+        }
+    }
+
+    #[test]
+    fn open_refuses_a_file_or_directory_owned_by_another_user() {
+        // Only root can give a file away; elsewhere the check is exercised
+        // by the unit test on `Owner` below.
+        if process_uid() != Some(0) {
+            return;
+        }
+        let other = 65_534;
+        for name in all_files() {
+            let (_parent, dir, _store) = new_store();
+            std::os::unix::fs::chown(dir.join(&name), Some(other), None).unwrap();
+            assert!(
+                matches!(
+                    open(&dir),
+                    Err(KeyStoreError::WrongOwner { owner, process: 0, .. }) if owner == other
+                ),
+                "{name}"
+            );
+        }
+        let (_parent, dir, _store) = new_store();
+        std::os::unix::fs::chown(&dir, Some(other), None).unwrap();
+        assert!(matches!(
+            open(&dir),
+            Err(KeyStoreError::WrongOwner {
+                what: "store directory",
+                owner: 65_534,
+                process: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn the_owner_check_accepts_only_the_process_user() {
+        let (_parent, dir, _store) = new_store();
+        let meta = fs::metadata(dir.join(MANIFEST_FILE)).unwrap();
+        let uid = process_uid().unwrap();
+        assert!(Owner(uid).check(&meta, "manifest").is_ok());
+        let refused = Owner(uid.wrapping_add(1)).check(&meta, "manifest");
+        assert!(matches!(
+            refused,
+            Err(KeyStoreError::WrongOwner { what: "manifest", owner, process })
+                if owner == uid && process == uid.wrapping_add(1)
+        ));
+        assert!(refused.unwrap_err().to_string().contains("owned by uid"));
+        assert_eq!(
+            KeyStoreError::UnknownUser.to_string(),
+            "the user of the process could not be determined"
+        );
+    }
+
+    // ---- Custody attestation --------------------------------------------
+
+    const T: UnixMillis = UnixMillis(1_800_000_000_000);
+
+    #[test]
+    fn the_store_attests_evaluation_custody_and_the_attestation_verifies_under_its_root() {
+        let (_parent, _dir, store) = new_store();
+        let root = store.root_public_key(RootKeyClass::Enrolment).unwrap();
+        let attestation = store
+            .attest_custody(RootKeyClass::Enrolment, &spiffe("enrolment"), T)
+            .unwrap();
+        assert_eq!(attestation.custody, KeyCustody::Evaluation);
+        assert_eq!(attestation.key_id, root.key_id());
+        assert_eq!(attestation.attester, root.key_id());
+        let verified = attestation
+            .verify(&root, UnixMillis(T.as_millis() - 1))
+            .unwrap();
+        assert_eq!(verified.custody(), KeyCustody::Evaluation);
+        assert!(!verified.permits_high_impact());
+
+        // The wrong caller gets nothing, exactly as for a signature.
+        assert_eq!(
+            store.attest_custody(RootKeyClass::Enrolment, &spiffe("issuer"), T),
+            Err(KeyManagerError::AccessDenied)
+        );
+
+        // Through a handle bound to the enrolment workload.
+        let shared: std::sync::Arc<dyn KeyManager> =
+            std::sync::Arc::new(open(_dir.as_path()).unwrap());
+        let handle = crate::keymanager::KeyHandle::bind(shared, spiffe("enrolment"));
+        let again = handle.attest_custody(RootKeyClass::Enrolment, T).unwrap();
+        assert_eq!(again.custody, KeyCustody::Evaluation);
+        assert!(again.verify(&root, UnixMillis(0)).is_ok());
+    }
+
+    #[test]
+    fn a_wrapper_that_claims_hardware_cannot_get_a_hardware_attestation_out_of_the_store() {
+        /// What the test suites of other crates do to simulate hardware: a
+        /// wrapper that reports hardware and delegates everything else.
+        struct Claims<'a>(&'a SoftwareKeyStore);
+        impl KeyManager for Claims<'_> {
+            fn custody(&self) -> KeyCustody {
+                KeyCustody::Hardware
+            }
+            fn root_public_key(&self, class: RootKeyClass) -> Result<PublicKey, KeyManagerError> {
+                self.0.root_public_key(class)
+            }
+            fn sign_with_root(
+                &self,
+                class: RootKeyClass,
+                caller: &SpiffeId,
+                message: &[u8],
+            ) -> Result<Vec<u8>, KeyManagerError> {
+                self.0.sign_with_root(class, caller, message)
+            }
+            fn attest_custody(
+                &self,
+                class: RootKeyClass,
+                caller: &SpiffeId,
+                not_after: UnixMillis,
+            ) -> Result<CustodyAttestation, KeyManagerError> {
+                self.0.attest_custody(class, caller, not_after)
+            }
+        }
+        let (_parent, _dir, store) = new_store();
+        let wrapper = Claims(&store);
+        assert_eq!(wrapper.custody(), KeyCustody::Hardware);
+        let attestation = wrapper
+            .attest_custody(RootKeyClass::Enrolment, &spiffe("enrolment"), T)
+            .unwrap();
+        assert_eq!(attestation.custody, KeyCustody::Evaluation);
+
+        // Editing the claim after the fact breaks the signature.
+        let root = store.root_public_key(RootKeyClass::Enrolment).unwrap();
+        let mut forged = attestation;
+        forged.custody = KeyCustody::Hardware;
+        assert_eq!(
+            forged.verify(&root, UnixMillis(0)),
+            Err(crate::keymanager::CustodyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn the_evaluation_attestation_is_the_only_custody_message_the_store_signs_for_itself() {
+        // A wrapper that does not override `attest_custody` gets the trait
+        // default, which signs the wrapper's own word with the store's key.
+        // That is the wrapper's doing, and it is what the test suites of
+        // other crates rely on; the store itself never signs it. This test
+        // pins that the store's own method ignores `custody()`.
+        let (_parent, _dir, store) = new_store();
+        let root = store.root_public_key(RootKeyClass::Issuer).unwrap();
+        let attestation = store
+            .attest_custody(RootKeyClass::Issuer, &spiffe("issuer"), T)
+            .unwrap();
+        let hardware_message =
+            CustodyAttestation::signed_message(KeyCustody::Hardware, &root.key_id(), T);
+        let evaluation_message =
+            CustodyAttestation::signed_message(KeyCustody::Evaluation, &root.key_id(), T);
+        assert!(
+            root.verify(&evaluation_message, &attestation.signature)
+                .is_ok()
+        );
+        assert!(
+            root.verify(&hardware_message, &attestation.signature)
+                .is_err()
+        );
     }
 }

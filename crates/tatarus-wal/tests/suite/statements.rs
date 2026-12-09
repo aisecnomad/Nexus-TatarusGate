@@ -636,6 +636,64 @@ fn a_high_impact_statement_under_evaluation_custody_is_refused() {
     );
 }
 
+/// The custody a replica acts on and the custody the key manager attests
+/// agree, and the attestation is checked under the pinned enrolment root:
+/// the software store attests evaluation, so no record signed under its
+/// chain is high-impact, and a hardware claim written over its attestation
+/// is refused as a forgery.
+#[test]
+fn the_custody_gate_agrees_with_the_attestation_under_the_pinned_root() {
+    for custody in [KeyCustody::Evaluation, KeyCustody::Hardware] {
+        let pki = Pki::new(custody);
+        let node = pki.node(&engine());
+        let key = certified(&pki, &node);
+        let root = pki
+            .roots
+            .roots_for(tatarus_crypto::RootKeyClass::Enrolment, NOW)
+            .next()
+            .unwrap()
+            .key
+            .clone();
+        let attested = pki.custody_attestation.verify(&root, NOW).unwrap();
+        assert_eq!(attested.custody(), custody);
+        assert_eq!(attested.key_id(), &root.key_id());
+
+        let record = WalRecord::sign(
+            &Statement::Intent(high_impact_intent(&engine(), 1, NOW)),
+            node.key.as_ref(),
+        )
+        .unwrap();
+        let verdict = record.verify(&key);
+        assert_eq!(
+            verdict.is_ok(),
+            attested.permits_high_impact(),
+            "{custody:?}"
+        );
+        if let Ok(verified) = verdict {
+            assert_eq!(verified.custody(), attested.custody());
+        }
+
+        // A hardware claim written over the attestation does not verify.
+        let mut forged = pki.custody_attestation.clone();
+        forged.custody = KeyCustody::Hardware;
+        assert_eq!(
+            forged.verify(&root, NOW),
+            if custody == KeyCustody::Hardware {
+                Ok(attested)
+            } else {
+                Err(tatarus_crypto::CustodyError::BadSignature)
+            }
+        );
+        // And an attestation under a root the replica does not pin is not
+        // believed whatever it says.
+        let other = Pki::new(KeyCustody::Hardware);
+        assert_eq!(
+            other.custody_attestation.verify(&root, NOW),
+            Err(tatarus_crypto::CustodyError::UnknownAttester)
+        );
+    }
+}
+
 #[test]
 fn a_high_impact_statement_under_hardware_custody_is_accepted() {
     let pki = hardware();

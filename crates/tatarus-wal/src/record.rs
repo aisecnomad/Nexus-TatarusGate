@@ -420,7 +420,15 @@ fn check_attributable(statement: &Statement, key: &CertifiedKey) -> Result<(), R
     if !key.is_valid_at(statement.time()) {
         return Err(RecordError::OutsideKeyWindow);
     }
-    if statement.is_high_impact() && !key.custody().permits_high_impact() {
+    // The custody decision goes through the verified-custody type of the
+    // key manager interface, never through the bare `KeyCustody`. The
+    // custody of a `CertifiedKey` was established by `verify_node_chain`
+    // from certificates that verified under the pinned roots, which is what
+    // `of_verified_chain` records; an attestation signed by a pinned root
+    // (`tatarus_crypto::CustodyAttestation`) is the other way to obtain one,
+    // and nothing else permits high-impact work.
+    let custody = tatarus_crypto::VerifiedCustody::of_verified_chain(key.custody(), key.key_id());
+    if statement.is_high_impact() && !custody.permits_high_impact() {
         return Err(RecordError::EvaluationCustody);
     }
     Ok(())

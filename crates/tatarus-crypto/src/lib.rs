@@ -76,10 +76,11 @@ pub use digest::{Sha256, sha256};
 pub use framing::frame_fields;
 pub use kdf::{KdfError, hkdf_sha256, hkdf_sha256_secret};
 pub use keymanager::{
-    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, RootKeyClass, RootSigner,
+    AccessPolicy, CustodyAttestation, CustodyError, DerivationMaster, KeyHandle, KeyManager,
+    KeyManagerError, RootKeyClass, RootSigner, VerifiedCustody,
 };
 #[cfg(unix)]
-pub use keystore::{KeyStoreError, SoftwareKeyStore};
+pub use keystore::{KeyStoreError, OpenPolicy, SoftwareKeyStore, process_uid};
 pub use mac::{
     HmacKey, hmac_sha256, hmac_sha256_fields, verify_hmac_sha256, verify_hmac_sha256_fields,
 };
