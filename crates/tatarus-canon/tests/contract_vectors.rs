@@ -293,6 +293,16 @@ fn the_shared_jcs_contract_vectors_and_number_spelling_bounds_hold() {
         Err(tatarus_canon::ParseError::NumberOutOfRange { .. })
     ));
 
+    // The same bound on the second reading, which tracks each token's span.
+    // `1e21` is at least 2^53, so the first reading hands the document over;
+    // no run of number bytes is longer than 4,096, so the pre-scan does not
+    // send it there by itself. The 4,096-byte literal is then measured from
+    // the tracked text and must still be accepted, and so must the short
+    // literal after it, which is read when more than 4,096 bytes are taken.
+    let ok_4096_second_pass = format!("[1e21,1.{},2]", "0".repeat(4094));
+    let val = parse(ok_4096_second_pass.as_bytes(), &Limits::DEFAULT).unwrap();
+    assert_eq!(to_canonical_string(&val), "[1e+21,1,2]");
+
     // Strings longer than 4,096 numeric digits remain accepted.
     let ok_string = format!("[\"{}\"]", "0".repeat(5000));
     assert!(parse(ok_string.as_bytes(), &Limits::DEFAULT).is_ok());
