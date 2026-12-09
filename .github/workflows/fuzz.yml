@@ -1,17 +1,25 @@
 # Continuous fuzzing for the untrusted parse surfaces.
 #
-# Six libFuzzer targets (fuzz/fuzz_targets/) drive the code that first
+# Eleven libFuzzer targets (fuzz/fuzz_targets/) drive the code that first
 # touches untrusted bytes: canonical-JSON parsing and canonicalisation
-# (tatarus-canon), JSON-Schema compile and validate (tatarus-schema), and
-# MCP SSE streams, client requests, and tool-call responses (tatarus-mcp). Their bounds are
-# the same limits the gateway applies; a crash, a hang or a stack overflow
-# is a finding, a clean refusal is not.
+# (tatarus-canon), JSON-Schema compile and validate (tatarus-schema),
+# MCP SSE streams, client requests, and tool-call responses (tatarus-mcp),
+# JWS compact tokens and JWKs, DER/ES256 signatures and key encodings, and
+# DSSE envelopes (tatarus-crypto), the WAL's framed segment log
+# (tatarus-wal), and streamed-output inspection (tatarus-inspection). Their
+# bounds are the same limits the gateway applies; a crash, a hang or a stack
+# overflow is a finding, a clean refusal is not. A Go native fuzz test
+# (controller/internal/dsse) does the same for the controller's DSSE
+# envelope parser and verifier.
 #
 # The crate builds on a pinned nightly with sanitizer instrumentation, so
 # it lives in its own workspace under fuzz/ (see fuzz/README.md); nothing in
 # it is shipped and it is not a required check. This workflow runs short
 # confirmation runs when the targets or the fuzzed crates change, and a
-# longer weekly campaign on the schedule. Verified CI remains the gate.
+# longer weekly campaign on the schedule. Verified CI remains the gate. A
+# job checks that the pull_request paths below name every crate and Go
+# package the targets compile, so that a change to any of them starts the
+# short runs.
 name: Fuzz
 
 on:
@@ -26,6 +34,15 @@ on:
       - crates/tatarus-canon/**
       - crates/tatarus-schema/**
       - crates/tatarus-mcp/**
+      - crates/tatarus-wal/**
+      - crates/tatarus-inspection/**
+      - crates/tatarus-net/**
+      - crates/tatarus-trust/**
+      # The Go fuzz test and the controller packages it compiles.
+      - controller/go.mod
+      - controller/internal/dsse/**
+      - controller/internal/ed25519util/**
+      - controller/internal/jcs/**
   schedule:
     # Weekly, Saturday early morning UTC.
     - cron: '41 2 * * 6'
@@ -39,15 +56,85 @@ on:
 permissions:
   contents: read
 
+# bash -eo pipefail, as in the repository's other workflows: a pipeline fails
+# when any command in it does.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: fuzz-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  fuzz:
-    name: cargo-fuzz (canon, schema, mcp)
+  paths:
+    name: The pull_request paths cover what the targets compile
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: controller/go.mod
+          cache: false
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain;
+      # reading the fuzz workspace's metadata needs no nightly.
+      - run: rustup show active-toolchain && cargo --version
+      - name: Every crate and Go package the targets compile is in the pull_request paths
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          # The paths as this file lists them, comments skipped.
+          listed=$(awk '
+            /^  pull_request:$/ { in_pr = 1; next }
+            in_pr && /^    paths:$/ { in_paths = 1; next }
+            in_paths && /^ *#/ { next }
+            in_paths && /^      - / { sub(/^      - /, ""); print; next }
+            in_paths { exit }
+          ' .github/workflows/fuzz.yml)
+          if [ -z "$listed" ]; then
+            echo "::error::No pull_request paths found in .github/workflows/fuzz.yml"
+            exit 1
+          fi
+          # Every path package of the fuzz workspace, the fuzz crate included,
+          # and every package of the controller module that the Go fuzz test
+          # compiles, as directories relative to the checkout.
+          needed="$RUNNER_TEMP/needed.txt"
+          cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > "$RUNNER_TEMP/fuzz-metadata.json"
+          jq -r --arg root "$PWD/" '.packages[] | select(.source == null) | .manifest_path | ltrimstr($root) | rtrimstr("/Cargo.toml")' \
+            "$RUNNER_TEMP/fuzz-metadata.json" > "$needed"
+          (cd controller && go list -deps -test -f '{{with .Module}}{{if .Main}}{{$.Dir}}{{end}}{{end}}' ./internal/dsse) |
+            while IFS= read -r dir; do
+              if [ -n "$dir" ]; then echo "${dir#"$PWD"/}"; fi
+            done >> "$needed"
+          echo controller/go.mod >> "$needed"
+          missing=0
+          while IFS= read -r want; do
+            covered=false
+            while IFS= read -r path; do
+              if [ "$path" = "$want" ] || { [[ "$path" == */\*\* ]] && [[ "$want/" == "${path%\*\*}"* ]]; }; then
+                covered=true
+                break
+              fi
+            done <<< "$listed"
+            if $covered; then
+              echo "covered: $want"
+            else
+              echo "::error::The fuzz targets compile $want, but no pull_request path in .github/workflows/fuzz.yml covers it"
+              missing=1
+            fi
+          done < <(sort -u "$needed")
+          exit "$missing"
+
+  fuzz:
+    name: cargo-fuzz (canon, schema, mcp, crypto, wal)
+    runs-on: ubuntu-24.04
+    # The weekly campaign runs ten targets for 300 s each (50 min) after the
+    # toolchain install and the sanitizer build.
+    timeout-minutes: 90
     env:
       # Path indirection for the dispatch input keeps the shell script free
       # of workflow expressions.
@@ -86,11 +173,21 @@ jobs:
             echo "::error::Invalid fuzz budget seconds: $BUDGET_SECONDS (must be 1..3600)" >&2
             exit 1
           fi
-          for target in fuzz_canon_parse fuzz_schema_compile fuzz_schema_validate fuzz_mcp_sse fuzz_mcp_request fuzz_mcp_response; do
+          # fuzz_inspection_stream is built above but not run here yet: it
+          # asserts that normalize_url is idempotent, which it is not (F-1,
+          # reported on the coordination ledger with a 9-byte reproducer).
+          # Add it to this list in the change that fixes normalize_url.
+          for target in fuzz_canon_parse fuzz_schema_compile fuzz_schema_validate fuzz_mcp_sse fuzz_mcp_request fuzz_mcp_response \
+                        fuzz_jws_compact fuzz_crypto_der fuzz_dsse_envelope fuzz_wal_framed_log; do
             case "$target" in
-              fuzz_schema_compile) max_len=131072 ;;
-              fuzz_mcp_response)   max_len=4198400 ;;
-              *)                   max_len=1052672 ;;
+              fuzz_schema_compile)    max_len=131072 ;;
+              fuzz_mcp_response)      max_len=4198400 ;;
+              fuzz_jws_compact)       max_len=20480 ;;
+              fuzz_crypto_der)        max_len=1024 ;;
+              fuzz_dsse_envelope)     max_len=40960 ;;
+              fuzz_wal_framed_log)    max_len=65536 ;;
+              fuzz_inspection_stream) max_len=16384 ;;
+              *)                      max_len=1052672 ;;
             esac
             cargo +nightly-2026-12-06 fuzz run "$target" -- \
               -max_total_time="$BUDGET_SECONDS" -max_len="$max_len" -timeout=5 -rss_limit_mb=4096
@@ -101,4 +198,54 @@ jobs:
         with:
           name: fuzz-crash
           path: fuzz/artifacts/
+          retention-days: 7
+
+  go-fuzz:
+    name: go test -fuzz (controller DSSE)
+    runs-on: ubuntu-24.04
+    # Room for the longest budget the dispatch input allows (3600 s); go
+    # test's own -timeout does not apply while it fuzzes.
+    timeout-minutes: 70
+    env:
+      # The Go toolchain is the one setup-go installs from go.mod; nothing is
+      # downloaded behind its back.
+      GOTOOLCHAIN: local
+      SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '60' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: controller
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: controller/go.mod
+          cache: false
+      - name: Choose the campaign budget
+        id: budget
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            echo "seconds=300" >> "$GITHUB_OUTPUT"
+          else
+            echo "seconds=$SECONDS_PER_TARGET" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Fuzz DSSE envelope parsing and verification
+        env:
+          BUDGET_SECONDS: ${{ steps.budget.outputs.seconds }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUDGET_SECONDS" =~ ^[0-9]+$ ]] || [ "$BUDGET_SECONDS" -lt 1 ] || [ "$BUDGET_SECONDS" -gt 3600 ]; then
+            echo "::error::Invalid fuzz budget seconds: $BUDGET_SECONDS (must be 1..3600)" >&2
+            exit 1
+          fi
+          go test -run '^$' -fuzz '^FuzzEnvelope$' -fuzztime "${BUDGET_SECONDS}s" ./internal/dsse
+      # go test writes a failing input under the package's testdata/fuzz.
+      - name: Keep any failing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-fuzz-crash
+          path: controller/internal/dsse/testdata/fuzz/
           retention-days: 7

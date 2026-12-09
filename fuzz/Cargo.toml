@@ -24,8 +24,16 @@ libfuzzer-sys = "=0.4.13"
 # `--cfg fuzzing` and sanitizer coverage; their own limits bound every input.
 tatarus-canon = { path = "../crates/tatarus-canon" }
 tatarus-core = { path = "../crates/tatarus-core" }
+tatarus-crypto = { path = "../crates/tatarus-crypto" }
+tatarus-inspection = { path = "../crates/tatarus-inspection" }
 tatarus-schema = { path = "../crates/tatarus-schema" }
 tatarus-mcp = { path = "../crates/tatarus-mcp" }
+tatarus-wal = { path = "../crates/tatarus-wal" }
+
+# `FramedLog::read` runs on Tokio's blocking pool, so the WAL target needs a
+# runtime. tatarus-wal already brings this exact version with a superset of
+# these features; naming it adds no crate and no feature to the build.
+tokio = { version = "=1.54.1", default-features = false, features = ["rt"] }
 
 # One binary per target. `cargo fuzz run <name>` selects one; the names match
 # the targets listed in .github/workflows/fuzz.yml.
@@ -67,6 +75,41 @@ bench = false
 [[bin]]
 name = "fuzz_mcp_response"
 path = "fuzz_targets/fuzz_mcp_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_jws_compact"
+path = "fuzz_targets/fuzz_jws_compact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_crypto_der"
+path = "fuzz_targets/fuzz_crypto_der.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dsse_envelope"
+path = "fuzz_targets/fuzz_dsse_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wal_framed_log"
+path = "fuzz_targets/fuzz_wal_framed_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_inspection_stream"
+path = "fuzz_targets/fuzz_inspection_stream.rs"
 test = false
 doc = false
 bench = false
