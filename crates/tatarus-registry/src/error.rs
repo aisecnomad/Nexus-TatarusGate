@@ -391,6 +391,16 @@ pub enum ValidationError {
         /// The second approver to name the handle.
         person: String,
     },
+    /// Two approvers' person identifiers differ only in ASCII letter case. The Approval
+    /// Verifier treats such identifiers as one person, so enrolling both would let one human
+    /// count as two approvers.
+    #[error("approver {person} differs from approver {other} only in letter case")]
+    ApproverCaseTwin {
+        /// The approver listed second.
+        person: String,
+        /// The approver listed first.
+        other: String,
+    },
     /// A group names a person who is not an approver.
     #[error("group {group}: the member {person} is not an approver")]
     GroupUnknownPerson {

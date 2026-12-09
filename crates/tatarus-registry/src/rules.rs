@@ -915,12 +915,26 @@ fn routes(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Approvers: at least one ES256 credential each, and no credential held twice.
+/// Approvers: at least one ES256 credential each, no credential held twice, and no two
+/// person identifiers that differ only in letter case.
 fn approvers(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationError> {
     let mut keys = BTreeSet::new();
     let mut users = BTreeSet::new();
+    // Folded identifier -> the identifier as first listed. `names` has already refused
+    // exact duplicates, so a hit here is a different spelling of an enrolled person.
+    let mut folded: BTreeMap<String, &str> = BTreeMap::new();
     for (position, approver) in file.approvers.iter().enumerate() {
         let person = approver.person.as_str();
+        // A person identifier is ASCII (`PersonId`), so ASCII folding is complete. The
+        // Approval Verifier folds the same way when it decides whether two signatures came
+        // from one person, and two-person rules count Registry entries: both must see the
+        // same people.
+        if let Some(other) = folded.insert(person.to_ascii_lowercase(), person) {
+            return Err(ValidationError::ApproverCaseTwin {
+                person: person.to_owned(),
+                other: other.to_owned(),
+            });
+        }
         if approver.credentials.is_empty() {
             return Err(ValidationError::ApproverWithoutCredential {
                 person: person.to_owned(),

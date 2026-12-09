@@ -1,10 +1,13 @@
 //! One person is one person under every spelling of their identifier (EM-03b, ledger T-022b).
 //!
-//! The Registry indexes approvers by the exact `PersonId`, so it can enrol `person:alice`
-//! and `person:Alice` side by side, each with its own credential and user handle. The
-//! ticket must count the two as one human: one approval per rule, one rule per ticket when
-//! people must be distinct across rules, and every exclusion that names one spelling
-//! applies to the other.
+//! Since EM-H5 a Registry holds one spelling per person: it refuses two approvers whose
+//! identifiers differ only in letter case (the first test shows such a file does not load).
+//! A person still reaches a ticket under more than one spelling. A later Registry may
+//! respell an approver while a ticket is open, and the agent entries, the caller's exclusion
+//! list, the identity provider's revocation feed and its deactivation events each spell the
+//! identifier their own way. The ticket must count the spellings as one human: one approval
+//! per rule, one rule per ticket when people must be distinct across rules, and every
+//! exclusion that names one spelling applies to the other.
 #![cfg(test)]
 
 mod common;
@@ -15,7 +18,7 @@ use std::time::Duration;
 use tatarus_approval::{
     ApprovalError, ApproverCount, AssertionResponse, Ceremony, CodeMode, EntryCodeKey,
     ExclusionContext, HoldingRule, Ticket, TicketProgress, TicketState, VoidReason,
-    check_on_duty_availability, verify_assertion,
+    verify_assertion,
 };
 use tatarus_core::{
     ActionClass, ActionClasses, Effect, GroupName, Namespace, OperationId, PersonId, RuleId,
@@ -99,6 +102,41 @@ fn enrol(
     }
 }
 
+/// Renames the approver `from` to `to` throughout `file`: the approver entry, its group
+/// memberships and its rota places. The credential, user handle and revocation stay as they
+/// are, so the result is the same human under a corrected spelling. Agent owners keep their
+/// spelling.
+fn respell(file: &mut RegistryFile, from: &str, to: &str) {
+    let (from, to) = (person(from), person(to));
+    let rename = |id: &mut PersonId| {
+        if *id == from {
+            *id = to.clone();
+        }
+    };
+    let entry = file
+        .approvers
+        .iter_mut()
+        .find(|entry| entry.person == from)
+        .expect("respell names an enrolled approver");
+    entry.person = to.clone();
+    for group in &mut file.groups {
+        group.members.iter_mut().for_each(&rename);
+    }
+    for rota in &mut file.rotas {
+        match &mut rota.schedule {
+            RotaSchedule::AlwaysOn(people) => people.iter_mut().for_each(&rename),
+            RotaSchedule::Shifts(shifts) => shifts
+                .iter_mut()
+                .for_each(|shift| rename(&mut shift.person)),
+        }
+    }
+}
+
+/// The next Registry, in which the approver `from` is spelled `to`.
+fn respelled(world: &TestWorld, from: &str, to: &str) -> Registry {
+    world.registry_with(|file| respell(file, from, to))
+}
+
 fn finance_hold(rule_id: &str, count: ApproverCount) -> HoldingRule {
     group_hold(rule_id, "finance-approvers", "finance-oncall", count)
 }
@@ -171,20 +209,30 @@ fn not_eligible(result: Result<TicketProgress, ApprovalError>, why: &'static str
 }
 
 #[test]
-fn a_case_variant_of_one_person_cannot_satisfy_two_rules() {
+#[should_panic(expected = "ApproverCaseTwin")]
+fn a_registry_that_enrols_two_spellings_of_one_person_does_not_load() {
+    // EM-H5: one Registry holds one spelling per person. Before it, the Registry enrolled
+    // `person:carol` and `person:Carol` side by side, and the ticket had to count the two
+    // as one human on duty, and to read a revocation of either as a revocation of both.
+    // The Registry's own tests cover every spelling, the order and the revoked twin.
     let world = TestWorld::new();
-    let alice_upper = new_key();
-    let registry = world.registry_with(|file| {
+    let _ = world.registry_with(|file| {
         enrol(
             file,
-            "person:Alice",
-            0xa1,
-            &alice_upper,
+            "person:Carol",
+            0xa2,
+            &new_key(),
             false,
-            "finance-approvers",
-            "finance-oncall",
+            "audit-leads",
+            "audit-oncall",
         );
     });
+}
+
+#[test]
+fn a_person_respelled_by_a_later_registry_cannot_satisfy_two_rules() {
+    let world = TestWorld::new();
+    let upper = respelled(&world, "person:alice", "person:Alice");
     let none = ExclusionContext::default();
     let holds = || {
         vec![
@@ -194,28 +242,18 @@ fn a_case_variant_of_one_person_cannot_satisfy_two_rules() {
     };
 
     // Whichever spelling signs first, the other spelling is the same person.
-    for (first, first_key, second, second_key) in [
-        (
-            "person:alice",
-            &world.keys.alice_primary,
-            "person:Alice",
-            &alice_upper,
-        ),
-        (
-            "person:Alice",
-            &alice_upper,
-            "person:alice",
-            &world.keys.alice_primary,
-        ),
+    for ((first_registry, first), (second_registry, second)) in [
+        ((&world.registry, "person:alice"), (&upper, "person:Alice")),
+        ((&upper, "person:Alice"), (&world.registry, "person:alice")),
     ] {
-        let mut ticket = register(&world, &registry, holds(), &none, true).unwrap();
+        let mut ticket = register(&world, first_registry, holds(), &none, true).unwrap();
         assert_eq!(
             approve(
                 &world,
-                &registry,
+                first_registry,
                 &mut ticket,
                 first,
-                first_key,
+                &world.keys.alice_primary,
                 RULE_A,
                 &none,
                 at(10)
@@ -227,10 +265,10 @@ fn a_case_variant_of_one_person_cannot_satisfy_two_rules() {
         assert_eq!(
             approve(
                 &world,
-                &registry,
+                second_registry,
                 &mut ticket,
                 second,
-                second_key,
+                &world.keys.alice_primary,
                 RULE_B,
                 &none,
                 at(30)
@@ -245,7 +283,7 @@ fn a_case_variant_of_one_person_cannot_satisfy_two_rules() {
         assert_eq!(
             approve(
                 &world,
-                &registry,
+                second_registry,
                 &mut ticket,
                 "person:bob",
                 &world.keys.bob,
@@ -260,24 +298,13 @@ fn a_case_variant_of_one_person_cannot_satisfy_two_rules() {
 }
 
 #[test]
-fn a_case_variant_cannot_be_the_second_approver_of_one_rule() {
+fn a_person_respelled_by_a_later_registry_cannot_be_the_second_approver_of_one_rule() {
     let world = TestWorld::new();
-    let alice_upper = new_key();
-    let registry = world.registry_with(|file| {
-        enrol(
-            file,
-            "person:Alice",
-            0xa1,
-            &alice_upper,
-            false,
-            "finance-approvers",
-            "finance-oncall",
-        );
-    });
+    let upper = respelled(&world, "person:alice", "person:Alice");
     let none = ExclusionContext::default();
     let mut ticket = register(
         &world,
-        &registry,
+        &world.registry,
         vec![finance_hold(RULE_A, ApproverCount::Two)],
         &none,
         true,
@@ -285,7 +312,7 @@ fn a_case_variant_cannot_be_the_second_approver_of_one_rule() {
     .unwrap();
     approve(
         &world,
-        &registry,
+        &world.registry,
         &mut ticket,
         "person:alice",
         &world.keys.alice_primary,
@@ -297,10 +324,10 @@ fn a_case_variant_cannot_be_the_second_approver_of_one_rule() {
     assert_eq!(
         approve(
             &world,
-            &registry,
+            &upper,
             &mut ticket,
             "person:Alice",
-            &alice_upper,
+            &world.keys.alice_primary,
             RULE_A,
             &none,
             at(30)
@@ -311,7 +338,7 @@ fn a_case_variant_cannot_be_the_second_approver_of_one_rule() {
     assert_eq!(
         approve(
             &world,
-            &registry,
+            &upper,
             &mut ticket,
             "person:bob",
             &world.keys.bob,
@@ -324,89 +351,15 @@ fn a_case_variant_cannot_be_the_second_approver_of_one_rule() {
 }
 
 #[test]
-fn registration_counts_the_spellings_of_one_person_as_one_person_on_duty() {
-    // `audit-oncall` has one human, Carol. Enrolled under a second spelling she is still
-    // one human, so a rule that needs two people, or two rules that each need their own,
-    // cannot be satisfied and must be refused when the ticket is registered.
+fn the_requesting_user_cannot_approve_after_a_respelling() {
+    // `person:requester` is the user in `sub`. A later Registry that respells them as
+    // `person:Requester` still names the same human.
     let world = TestWorld::new();
-    let carol_upper = new_key();
-    let registry = world.registry_with(|file| {
-        enrol(
-            file,
-            "person:Carol",
-            0xa2,
-            &carol_upper,
-            false,
-            "audit-leads",
-            "audit-oncall",
-        );
-    });
-    let none = ExclusionContext::default();
-    let audit = |rule_id: &str, count| group_hold(rule_id, "audit-leads", "audit-oncall", count);
-
-    assert_eq!(
-        register(
-            &world,
-            &registry,
-            vec![audit(RULE_A, ApproverCount::Two)],
-            &none,
-            true
-        )
-        .unwrap_err(),
-        ApprovalError::ApproverUnavailable
-    );
-    let two_rules = || {
-        vec![
-            audit(RULE_A, ApproverCount::One),
-            audit(RULE_B, ApproverCount::One),
-        ]
-    };
-    assert_eq!(
-        register(&world, &registry, two_rules(), &none, true).unwrap_err(),
-        ApprovalError::ApproverUnavailable
-    );
-    let subject = world.sample_subject(&[RULE_A, RULE_B], at(900));
-    assert_eq!(
-        check_on_duty_availability(&registry, &two_rules(), &subject, &none, true, T0),
-        Err(ApprovalError::ApproverUnavailable)
-    );
-
-    // Unchanged: one person may cover both rules when the ticket opts out, and one rule
-    // that needs one person is satisfiable by Carol.
-    assert!(register(&world, &registry, two_rules(), &none, false).is_ok());
-    assert!(
-        register(
-            &world,
-            &registry,
-            vec![audit(RULE_A, ApproverCount::One)],
-            &none,
-            true
-        )
-        .is_ok()
-    );
-}
-
-#[test]
-fn the_requesting_user_cannot_approve_under_another_spelling() {
-    // `person:requester` is the user in `sub`. The same human enrolled as
-    // `person:Requester` has another user handle, which is all the old check compared.
-    let world = TestWorld::new();
-    let requester_upper = new_key();
-    let registry = world.registry_with(|file| {
-        enrol(
-            file,
-            "person:Requester",
-            0xa3,
-            &requester_upper,
-            false,
-            "finance-approvers",
-            "finance-oncall",
-        );
-    });
+    let upper = respelled(&world, "person:requester", "person:Requester");
     let none = ExclusionContext::default();
     let mut ticket = register(
         &world,
-        &registry,
+        &world.registry,
         vec![finance_hold(RULE_A, ApproverCount::One)],
         &none,
         true,
@@ -415,10 +368,10 @@ fn the_requesting_user_cannot_approve_under_another_spelling() {
     not_eligible(
         approve(
             &world,
-            &registry,
+            &upper,
             &mut ticket,
             "person:Requester",
-            &requester_upper,
+            &world.keys.requester,
             RULE_A,
             &none,
             at(10),
@@ -433,7 +386,7 @@ fn the_requesting_user_cannot_approve_under_another_spelling() {
         ticket.deny(
             &person("person:Requester"),
             &rule(RULE_A),
-            &registry,
+            &upper,
             &none,
             at(20)
         ),
@@ -447,7 +400,7 @@ fn the_requesting_user_cannot_approve_under_another_spelling() {
     not_eligible(
         approve(
             &world,
-            &registry,
+            &world.registry,
             &mut ticket,
             "person:requester",
             &world.keys.requester,
@@ -460,7 +413,7 @@ fn the_requesting_user_cannot_approve_under_another_spelling() {
     assert_eq!(
         approve(
             &world,
-            &registry,
+            &world.registry,
             &mut ticket,
             "person:alice",
             &world.keys.alice_primary,
@@ -473,43 +426,32 @@ fn the_requesting_user_cannot_approve_under_another_spelling() {
 }
 
 #[test]
-fn the_user_of_a_linked_tree_cannot_approve_under_another_spelling() {
+fn the_user_of_a_linked_tree_cannot_approve_after_a_respelling() {
     let world = TestWorld::new();
-    let linked_upper = new_key();
-    let registry = world.registry_with(|file| {
-        enrol(
-            file,
-            "person:Linked-User",
-            0xa4,
-            &linked_upper,
-            false,
-            "finance-approvers",
-            "finance-oncall",
-        );
-    });
+    let upper = respelled(&world, "person:linked-user", "person:Linked-User");
     let exclusions = ExclusionContext {
         linked_subjects: BTreeSet::from([world.linked_user_handle.clone()]),
         ..ExclusionContext::default()
     };
     let mut ticket = register(
         &world,
-        &registry,
+        &world.registry,
         vec![finance_hold(RULE_A, ApproverCount::One)],
         &exclusions,
         true,
     )
     .unwrap();
-    for (who, key) in [
-        ("person:Linked-User", &linked_upper),
-        ("person:linked-user", &world.keys.linked_user),
+    for (registry, who) in [
+        (&upper, "person:Linked-User"),
+        (&world.registry, "person:linked-user"),
     ] {
         not_eligible(
             approve(
                 &world,
-                &registry,
+                registry,
                 &mut ticket,
                 who,
-                key,
+                &world.keys.linked_user,
                 RULE_A,
                 &exclusions,
                 at(10),
@@ -522,28 +464,13 @@ fn the_user_of_a_linked_tree_cannot_approve_under_another_spelling() {
 
 #[test]
 fn agent_owners_cannot_approve_under_another_spelling() {
+    // The agent entries name their owners `person:owner-reconciler` and
+    // `person:owner-linked`. The approver table may spell the same people differently,
+    // and the Registry does not tie an owner's spelling to an approver's.
     let world = TestWorld::new();
-    let owner_upper = new_key();
-    let linked_owner_upper = new_key();
-    let registry = world.registry_with(|file| {
-        enrol(
-            file,
-            "person:Owner-Reconciler",
-            0xa5,
-            &owner_upper,
-            false,
-            "finance-approvers",
-            "finance-oncall",
-        );
-        enrol(
-            file,
-            "person:OWNER-LINKED",
-            0xa6,
-            &linked_owner_upper,
-            false,
-            "finance-approvers",
-            "finance-oncall",
-        );
+    let upper = world.registry_with(|file| {
+        respell(file, "person:owner-reconciler", "person:Owner-Reconciler");
+        respell(file, "person:owner-linked", "person:OWNER-LINKED");
     });
     // The reconciler is in the actor chain; the linked worker is in a linked tree's.
     let exclusions = ExclusionContext {
@@ -554,22 +481,34 @@ fn agent_owners_cannot_approve_under_another_spelling() {
     };
     let mut ticket = register(
         &world,
-        &registry,
+        &upper,
         vec![finance_hold(RULE_A, ApproverCount::One)],
         &exclusions,
         true,
     )
     .unwrap();
-    for (who, key) in [
-        ("person:Owner-Reconciler", &owner_upper),
-        ("person:OWNER-LINKED", &linked_owner_upper),
-        ("person:owner-reconciler", &world.keys.owner_reconciler),
-        ("person:owner-linked", &world.keys.owner_linked),
+    for (registry, who, key) in [
+        (
+            &upper,
+            "person:Owner-Reconciler",
+            &world.keys.owner_reconciler,
+        ),
+        (&upper, "person:OWNER-LINKED", &world.keys.owner_linked),
+        (
+            &world.registry,
+            "person:owner-reconciler",
+            &world.keys.owner_reconciler,
+        ),
+        (
+            &world.registry,
+            "person:owner-linked",
+            &world.keys.owner_linked,
+        ),
     ] {
         not_eligible(
             approve(
                 &world,
-                &registry,
+                registry,
                 &mut ticket,
                 who,
                 key,
@@ -581,6 +520,53 @@ fn agent_owners_cannot_approve_under_another_spelling() {
         );
     }
     assert_eq!(ticket.state(), &TicketState::Pending);
+}
+
+#[test]
+fn an_approval_is_withdrawn_at_the_mint_when_a_later_registry_revokes_the_respelled_approver() {
+    let world = TestWorld::new();
+    let none = ExclusionContext::default();
+    let spec = world.default_spec(vec![finance_hold(RULE_A, ApproverCount::One)]);
+    let subject = spec.subject.clone();
+    let mut ticket = Ticket::register(spec, &world.registry, &none).unwrap();
+    assert_eq!(
+        approve(
+            &world,
+            &world.registry,
+            &mut ticket,
+            "person:alice",
+            &world.keys.alice_primary,
+            RULE_A,
+            &none,
+            at(10)
+        ),
+        Ok(TicketProgress::AllRulesApproved)
+    );
+
+    // A later Registry spells Alice differently, and revokes her.
+    let later = world.registry_with(|file| {
+        respell(file, "person:alice", "person:ALICE");
+        let alice = person("person:ALICE");
+        file.approvers
+            .iter_mut()
+            .find(|entry| entry.person == alice)
+            .unwrap()
+            .revoked = true;
+    });
+    assert_eq!(
+        ticket
+            .redeem_at_mint(
+                &subject,
+                OperationId::from_random([0x31; 16]),
+                &later,
+                &none,
+                at(60)
+            )
+            .unwrap_err(),
+        ApprovalError::NotApproved
+    );
+    assert_eq!(ticket.state(), &TicketState::Pending);
+    assert!(ticket.approvals_by_rule()[&rule(RULE_A)].is_empty());
 }
 
 #[test]
@@ -644,98 +630,6 @@ fn exclusion_and_revocation_lists_apply_to_every_spelling() {
         ),
         Ok(TicketProgress::AllRulesApproved)
     );
-}
-
-#[test]
-fn a_person_revoked_in_the_registry_cannot_approve_under_another_spelling() {
-    // `person:revoked-dave` is revoked. Enrolled again as `person:Revoked-Dave`, unrevoked,
-    // he is the same revoked person.
-    let world = TestWorld::new();
-    let dave_upper = new_key();
-    let registry = world.registry_with(|file| {
-        enrol(
-            file,
-            "person:Revoked-Dave",
-            0xa7,
-            &dave_upper,
-            false,
-            "finance-approvers",
-            "finance-oncall",
-        );
-    });
-    let none = ExclusionContext::default();
-    let mut ticket = register(
-        &world,
-        &registry,
-        vec![finance_hold(RULE_A, ApproverCount::One)],
-        &none,
-        true,
-    )
-    .unwrap();
-    not_eligible(
-        approve(
-            &world,
-            &registry,
-            &mut ticket,
-            "person:Revoked-Dave",
-            &dave_upper,
-            RULE_A,
-            &none,
-            at(10),
-        ),
-        "approver has been revoked or deactivated",
-    );
-    assert_eq!(ticket.state(), &TicketState::Pending);
-}
-
-#[test]
-fn an_approval_is_withdrawn_at_the_mint_when_another_spelling_of_the_approver_is_revoked() {
-    let world = TestWorld::new();
-    let none = ExclusionContext::default();
-    let spec = world.default_spec(vec![finance_hold(RULE_A, ApproverCount::One)]);
-    let subject = spec.subject.clone();
-    let mut ticket = Ticket::register(spec, &world.registry, &none).unwrap();
-    assert_eq!(
-        approve(
-            &world,
-            &world.registry,
-            &mut ticket,
-            "person:alice",
-            &world.keys.alice_primary,
-            RULE_A,
-            &none,
-            at(10)
-        ),
-        Ok(TicketProgress::AllRulesApproved)
-    );
-
-    // A later Registry carries Alice a second time, spelled differently and revoked.
-    let alice_upper = new_key();
-    let later = world.registry_with(|file| {
-        enrol(
-            file,
-            "person:ALICE",
-            0xa8,
-            &alice_upper,
-            true,
-            "finance-approvers",
-            "finance-oncall",
-        );
-    });
-    assert_eq!(
-        ticket
-            .redeem_at_mint(
-                &subject,
-                OperationId::from_random([0x31; 16]),
-                &later,
-                &none,
-                at(60)
-            )
-            .unwrap_err(),
-        ApprovalError::NotApproved
-    );
-    assert_eq!(ticket.state(), &TicketState::Pending);
-    assert!(ticket.approvals_by_rule()[&rule(RULE_A)].is_empty());
 }
 
 #[test]
@@ -865,23 +759,12 @@ fn the_same_spelling_is_refused_and_allowed_exactly_as_before() {
     // The cases the duplicate checks already handled, where the identifier is the same
     // text both times, come out as they did before EM-03b.
     let world = TestWorld::new();
-    let alice_upper = new_key();
-    let registry = world.registry_with(|file| {
-        enrol(
-            file,
-            "person:Alice",
-            0xa1,
-            &alice_upper,
-            false,
-            "finance-approvers",
-            "finance-oncall",
-        );
-    });
+    let upper = respelled(&world, "person:alice", "person:Alice");
     let none = ExclusionContext::default();
     let alice = |ticket: &mut Ticket, for_rule: &str, seconds: u64| {
         approve(
             &world,
-            &registry,
+            &world.registry,
             ticket,
             "person:alice",
             &world.keys.alice_primary,
@@ -902,7 +785,7 @@ fn the_same_spelling_is_refused_and_allowed_exactly_as_before() {
 
     // The same person twice for one rule that needs two people.
     let two_people = vec![finance_hold(RULE_A, ApproverCount::Two)];
-    let mut ticket = register(&world, &registry, two_people, &none, true).unwrap();
+    let mut ticket = register(&world, &world.registry, two_people, &none, true).unwrap();
     assert_eq!(alice(&mut ticket, RULE_A, 10), one_left);
     assert_eq!(
         alice(&mut ticket, RULE_A, 30),
@@ -910,7 +793,7 @@ fn the_same_spelling_is_refused_and_allowed_exactly_as_before() {
     );
 
     // The same person for two rules, where people must be distinct across rules.
-    let mut ticket = register(&world, &registry, two_rules(), &none, true).unwrap();
+    let mut ticket = register(&world, &world.registry, two_rules(), &none, true).unwrap();
     assert_eq!(alice(&mut ticket, RULE_A, 10), one_left);
     assert_eq!(
         alice(&mut ticket, RULE_B, 30),
@@ -920,21 +803,21 @@ fn the_same_spelling_is_refused_and_allowed_exactly_as_before() {
     // Where the policy lets one person cover several rules, the same person may, under
     // the same spelling or another: the key refuses a second person, it never refuses the
     // first one twice.
-    let mut ticket = register(&world, &registry, two_rules(), &none, false).unwrap();
+    let mut ticket = register(&world, &world.registry, two_rules(), &none, false).unwrap();
     assert_eq!(alice(&mut ticket, RULE_A, 10), one_left);
     assert_eq!(
         alice(&mut ticket, RULE_B, 30),
         Ok(TicketProgress::AllRulesApproved)
     );
-    let mut ticket = register(&world, &registry, two_rules(), &none, false).unwrap();
+    let mut ticket = register(&world, &world.registry, two_rules(), &none, false).unwrap();
     assert_eq!(alice(&mut ticket, RULE_A, 10), one_left);
     assert_eq!(
         approve(
             &world,
-            &registry,
+            &upper,
             &mut ticket,
             "person:Alice",
-            &alice_upper,
+            &world.keys.alice_primary,
             RULE_B,
             &none,
             at(30)

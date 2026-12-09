@@ -1293,6 +1293,55 @@ fn two_approvers_with_one_user_handle_are_refused() {
 }
 
 #[test]
+fn approvers_whose_identifiers_differ_only_in_letter_case_are_refused() {
+    // A person identifier admits upper- and lower-case letters, and the Approval Verifier
+    // treats `person:alice` and `person:ALICE` as one person when it refuses a
+    // self-approval. A Registry that enrolled both would give a two-person rule two entries
+    // for one human. Each twin below has its own user handle, credential id and key, so no
+    // other rule refuses it.
+    let twin = |name: &str| {
+        let mut entry = crate::common::approver(name, 0x51, 0);
+        entry.credentials[0].public_key = fresh_es256_key();
+        entry
+    };
+    let case_twin = |person: &str, other: &str| ValidationError::ApproverCaseTwin {
+        person: s(person),
+        other: s(other),
+    };
+    for spelling in [
+        "person:ALICE",
+        "person:Alice",
+        "PERSON:alice",
+        "Person:aLiCe",
+    ] {
+        assert_eq!(
+            refused(|f| f.approvers.push(twin(spelling))),
+            case_twin(spelling, "person:alice"),
+            "{spelling}"
+        );
+    }
+    // Order does not matter: the entry listed second is the one named.
+    assert_eq!(
+        refused(|f| f.approvers.insert(0, twin("person:ALICE"))),
+        case_twin("person:alice", "person:ALICE")
+    );
+    // A revoked twin is refused too: revocation is a state of a person, not a second person.
+    assert_eq!(
+        refused(|f| {
+            let mut revoked = twin("person:BOB");
+            revoked.revoked = true;
+            f.approvers.push(revoked);
+        }),
+        case_twin("person:BOB", "person:bob")
+    );
+    // Identifiers that differ in anything but letter case are different people, and an
+    // upper-case identifier with no twin is an ordinary one.
+    assert!(accepted(|f| f.approvers.push(twin("person:ALICE2"))));
+    assert!(accepted(|f| f.approvers.push(twin("person:alice-2"))));
+    assert!(accepted(|f| f.approvers.push(twin("person:Erin"))));
+}
+
+#[test]
 fn a_group_that_lists_one_person_twice_is_refused() {
     let error = refused(|f| f.groups[0].members.push(person("person:alice")));
     assert_eq!(

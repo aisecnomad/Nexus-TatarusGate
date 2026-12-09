@@ -41,7 +41,10 @@ and a short code that defeats a signing page that lies.
   tree. Two approvers are two distinct people, and that holds across the
   group rules of one ticket: a person who approved one group rule cannot
   approve another, unless the ticket is registered with
-  `distinct_person_across_rules` set to false. A ticket is registered only
+  `distinct_person_across_rules` set to false. Person identifiers that
+  differ only in ASCII letter case name one person: the Registry refuses to
+  enrol both as approvers, and every eligibility, duplicate and revocation
+  check compares identifiers that way. A ticket is registered only
   if the people on duty are enough to give every approval of every group
   rule to a different person, so a shortage is refused at registration and
   not at the second signature. A user approving several self-approval rules
