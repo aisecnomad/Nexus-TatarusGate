@@ -56,7 +56,11 @@ one implementation.
    are required; `exp` and `nbf` hold, and `iat` and `auth_time` are not
    ahead, within a leeway (60 s by default, at most 5 min); `exp - iat` may
    not exceed the issuer's maximum lifetime (24 hours by default, one minute
-   to one week). Keys are not fetched at run time. A token whose `kid` names
+   to one week). *Amended under ledger item CR-09: the leeway applies to a
+   clock that runs ahead only (`iat`, `nbf`, `auth_time`); `exp` has no
+   leeway by default and at most 30 s by configuration; the maximum lifetime
+   is one hour by default and at most one day. Known limit E8 records the
+   change.* Keys are not fetched at run time. A token whose `kid` names
    no pinned key is refused: unlike the event receiver, the edge defers
    nothing, since a user's client cannot wait out a rotation.
 
@@ -97,7 +101,10 @@ one implementation.
    `client_id`), stored as a framed digest. When a request passes with a
    proof, both its session and its user and client are held to DPoP for
    `sessionHold` after it (24 hours by default, one hour to 30 days); while
-   either is held, a bearer request is refused. Holding both means a token
+   either is held, a bearer request is refused. *Amended under CR-09: the
+   in-memory session store takes its restart guard at construction and has
+   no unguarded form, so after a restart an unseen session is a dependency
+   failure, not an admission, until the guard window lapses.* Holding both means a token
    that names its session differently, or not at all, cannot step around the
    hold. "Held to that key" is enforced per
    token: a token usable with DPoP is bound by its issuer to one key, and only
