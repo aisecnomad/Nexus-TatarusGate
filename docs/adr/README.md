@@ -37,6 +37,7 @@ that supersedes the old one and link the two.
 | [0026](0026-phase2-fork-retention.md) | Phase 2 decision on thin fork retention vs unmodified upstream (`RMP-060`) | Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 PR #150 at `0fdda1d`); superseded by 0027 |
 | [0027](0027-retire-the-agentgateway-fork.md) | Retire the agentgateway fork; the gateway data plane is unmodified Envoy (ledger CR-11, CR-12) | Accepted on this branch, pending the maintainer's ledger vote; supersedes 0026 |
 | [0028](0028-provenance-per-value.md) | Provenance travels with the value, and the classifier only advises (`CR-20`) | Accepted on this branch; default behaviour unchanged, per-bundle opt-in |
+| [0029](0029-offline-attenuation-for-default-hops.md) | A default-mode hop is attenuated offline by the forwarding gateway: signed blocks that only narrow, verified against pinned attenuator keys (`CR-14`) | Proposed; accepted on this branch pending the maintainer's confirmation; library only, service wiring open (`TOK1` to `TOK5`) |
 
 ## ADR-M001 — Language follows the plane
 

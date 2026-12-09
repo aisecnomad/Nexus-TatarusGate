@@ -25,11 +25,11 @@ const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 /// [`MIN_TOKEN_LIFETIME`]. Only the tree's end or the parent's expiry can
 /// then cut a token shorter, and those are [`ExchangeError::TreeEnded`] and
 /// [`ExchangeError::ParentExpired`].
-const MIN_REQUESTED_LIFETIME: Duration = Duration::from_secs(2);
+pub(crate) const MIN_REQUESTED_LIFETIME: Duration = Duration::from_secs(2);
 
 /// Whether a token that expires at `exp`, in whole seconds, would have less
 /// than [`MIN_TOKEN_LIFETIME`] left at `now`. One that has expired has none.
-fn too_short(exp: i64, now: UnixMillis) -> bool {
+pub(crate) fn too_short(exp: i64, now: UnixMillis) -> bool {
     UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME
 }
 

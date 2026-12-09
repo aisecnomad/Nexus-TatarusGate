@@ -131,7 +131,7 @@ impl DelegationClaims {
 }
 
 /// A required string claim, through the parser the platform uses for it.
-fn parsed<T, E>(
+pub(crate) fn parsed<T, E>(
     claim: &'static str,
     value: Option<String>,
     parse: impl FnOnce(&str) -> Result<T, E>,
@@ -143,7 +143,7 @@ fn parsed<T, E>(
 /// A required NumericDate. RFC 7519 allows fractions; the platform writes
 /// whole seconds after the epoch, and the JSON reader has already refused
 /// anything that is not an integer.
-fn seconds(claim: &'static str, value: Option<i64>) -> Result<i64, ClaimsError> {
+pub(crate) fn seconds(claim: &'static str, value: Option<i64>) -> Result<i64, ClaimsError> {
     let secs = value.ok_or(ClaimsError::Missing(claim))?;
     if secs <= 0 {
         return Err(ClaimsError::Malformed(claim));
@@ -171,7 +171,7 @@ fn actor_chain(outer: ActorIn) -> Result<ActorChain, ClaimsError> {
 
 /// The `cnf` claim: exactly one confirmation method, as the base64url of a
 /// SHA-256 thumbprint.
-fn confirmation(cnf: ConfirmationIn) -> Result<Confirmation, ClaimsError> {
+pub(crate) fn confirmation(cnf: ConfirmationIn) -> Result<Confirmation, ClaimsError> {
     match (cnf.x5t_s256, cnf.jkt) {
         (Some(text), None) => thumbprint(&text).map(Confirmation::SvidThumbprint),
         (None, Some(text)) => thumbprint(&text).map(Confirmation::DpopThumbprint),
@@ -245,7 +245,7 @@ struct ActorIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConfirmationIn {
+pub(crate) struct ConfirmationIn {
     #[serde(rename = "x5t#S256", default, deserialize_with = "present")]
     x5t_s256: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -298,7 +298,7 @@ impl<'a> ActorOut<'a> {
 }
 
 #[derive(Serialize)]
-struct ConfirmationOut {
+pub(crate) struct ConfirmationOut {
     #[serde(rename = "x5t#S256", skip_serializing_if = "Option::is_none")]
     x5t_s256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

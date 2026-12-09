@@ -60,6 +60,22 @@
 //! pinned, for the conformance corpus and tests, and the tokens it verifies
 //! carry evaluation custody ([`VerifiedToken::custody`]).
 //!
+//! # Offline attenuation for default-mode hops
+//!
+//! The Token Service mints every root token and serves every high-assurance
+//! hop. For a default-mode hop the gateway that forwards the call may instead
+//! append an attenuation block to the token it holds ([`attenuate()`], ADR
+//! 0029): a block that names a subset of the parent's scope, exactly one
+//! audience, one hop fewer, a smaller call slice, an expiry no later than
+//! the parent's and a new key binding, signed with ES256 by the gateway's own
+//! certified key and chained to its parent by `jti` and digest. A reader of
+//! such a token runs [`verify_attenuated`], which verifies the root as
+//! [`verify`] does and then every block against its parent, the gateways'
+//! pinned keys ([`AttenuatorKeys`]), the Registry's allowed attenuators
+//! ([`AllowedAttenuators`]), the revocation view ([`RevocationView`]) and a
+//! seen-set that refuses a block presented twice ([`SeenBlocks`]). Wiring
+//! these into the Token Service and the gateways is not built here.
+//!
 //! # Not in this crate yet
 //!
 //! These fail closed until they are built:
@@ -143,6 +159,7 @@
 //!   not carry the caller's kind, so the mint does not refuse such an exchange
 //!   as well. It will once the Registry adapter supplies the caller's entry.
 
+mod attenuate;
 mod binding;
 mod claims;
 mod error;
@@ -156,6 +173,13 @@ mod spend;
 mod tree;
 mod wire;
 
+pub use attenuate::{
+    ATTENUATION_RECORD_SCHEMA, AllowedAttenuators, AttenuateError, Attenuated, AttenuatedToken,
+    AttenuationContext, AttenuationError, AttenuationRecord, AttenuationRequest, AttenuationSigner,
+    AttenuatorKeys, BLOCK_SEPARATOR, BLOCK_TYPE, BlockClaims, EffectiveClaims, Listing,
+    MAX_ATTENUATED_LEN, MAX_ATTENUATOR_KEYS, MAX_BLOCKS, MemorySeenBlocks, RevocationView, Seen,
+    SeenBlocks, SeenUnavailable, VerifiedAttenuated, VerifiedBlock, attenuate, verify_attenuated,
+};
 pub use binding::Confirmation;
 pub use claims::{ActorChain, DelegationClaims, MAX_ACTOR_DEPTH};
 pub use error::ExchangeError;

@@ -123,7 +123,7 @@ pub const MAX_CLOCK_SKEW: Duration = FreshnessPolicy::DEFAULT_MAX_SKEW_AHEAD;
 pub const MAX_PINNED_KEYS: usize = 64;
 
 /// The JOSE name of the one algorithm delegation tokens are signed with.
-const ALG: &str = "ES256";
+pub(crate) const ALG: &str = "ES256";
 
 /// Why a token was refused.
 ///
@@ -405,6 +405,17 @@ impl IssuerKeys {
     pub fn contains(&self, key_id: &KeyId) -> bool {
         self.keys.contains_key(key_id)
     }
+
+    /// Whether a key whose RFC 7638 thumbprint is `thumbprint` is pinned
+    /// here, under whatever `kid`. [`crate::verify_attenuated`] refuses an
+    /// attenuation block signed by such a key, so a key that may sign root
+    /// tokens never signs a block, even where it was pinned without a
+    /// certificate and under another name.
+    pub(crate) fn pins_thumbprint(&self, thumbprint: &KeyId) -> bool {
+        self.keys
+            .values()
+            .any(|pinned| pinned.key.key_id() == *thumbprint)
+    }
 }
 
 impl std::fmt::Debug for IssuerKeys {
@@ -551,13 +562,13 @@ fn checked_key_id(signer: &dyn Signer) -> Result<KeyId, SigningError> {
 
 /// The span a key's certificate lets it sign tokens in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Window {
+pub(crate) struct Window {
     not_before: UnixMillis,
     not_after: UnixMillis,
 }
 
 impl Window {
-    fn of(key: &CertifiedKey) -> Self {
+    pub(crate) fn of(key: &CertifiedKey) -> Self {
         Self {
             not_before: key.not_before(),
             not_after: key.not_after(),
@@ -574,8 +585,14 @@ impl Window {
     /// inside it. `exp` has no such allowance: a token never outlives its
     /// key's certificate.
     fn covers(self, claims: &DelegationClaims) -> bool {
-        claims.iat >= self.not_before.as_secs()
-            && seconds_to_millis(claims.exp) <= self.not_after.as_millis()
+        self.covers_span(claims.iat, claims.exp)
+    }
+
+    /// Whether a credential issued at `iat` and expiring at `exp`, both in
+    /// whole seconds, lies inside the window by the same rule as
+    /// [`Window::covers`]. An attenuation block is held to it as a token is.
+    pub(crate) fn covers_span(self, iat: i64, exp: i64) -> bool {
+        iat >= self.not_before.as_secs() && seconds_to_millis(exp) <= self.not_after.as_millis()
     }
 }
 
@@ -600,7 +617,8 @@ pub fn sign(
     if claims.iss != *issuer || !within_bounds(claims) {
         return Err(SigningError::OutOfBounds);
     }
-    let header = header_json(key.key_id.as_str()).map_err(|_| SigningError::Encoding)?;
+    let header =
+        header_json(key.key_id.as_str(), TOKEN_TYPE).map_err(|_| SigningError::Encoding)?;
     let payload = claims.to_json().map_err(|_| SigningError::Encoding)?;
     if !compact_len(header.len(), payload.len()).is_some_and(|len| len <= MAX_TOKEN_LEN) {
         return Err(SigningError::OutOfBounds);
@@ -695,23 +713,21 @@ pub(crate) fn within_bounds(claims: &DelegationClaims) -> bool {
 /// [`sign`] will compute. Claims that cannot be encoded do not fit.
 pub(crate) fn fits(claims: &DelegationClaims) -> bool {
     let kid = "0".repeat(THUMBPRINT_LEN);
-    let (Ok(header), Ok(payload)) = (header_json(&kid), claims.to_json()) else {
+    let (Ok(header), Ok(payload)) = (header_json(&kid, TOKEN_TYPE), claims.to_json()) else {
         return false;
     };
     compact_len(header.len(), payload.len()).is_some_and(|len| len <= MAX_TOKEN_LEN)
 }
 
-fn header_json(kid: &str) -> Result<Vec<u8>, serde_json::Error> {
-    serde_json::to_vec(&HeaderOut {
-        alg: ALG,
-        kid,
-        typ: TOKEN_TYPE,
-    })
+/// The header of a token or an attenuation block: `alg` `ES256`, `kid` and
+/// `typ`, in that order.
+pub(crate) fn header_json(kid: &str, typ: &str) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&HeaderOut { alg: ALG, kid, typ })
 }
 
 /// The length of a compact JWS whose header and payload have these lengths,
 /// signed with ES256, or `None` if it does not fit in a `usize`.
-fn compact_len(header: usize, payload: usize) -> Option<usize> {
+pub(crate) fn compact_len(header: usize, payload: usize) -> Option<usize> {
     let signature = b64url_len(SignatureAlgorithm::Es256.signature_len())?;
     b64url_len(header)?
         .checked_add(b64url_len(payload)?)?
@@ -737,14 +753,14 @@ struct HeaderOut<'a> {
 }
 
 /// A header with exactly the three members a delegation token has.
-struct HeaderIn {
-    alg: String,
-    kid: KeyId,
-    typ: String,
+pub(crate) struct HeaderIn {
+    pub(crate) alg: String,
+    pub(crate) kid: KeyId,
+    pub(crate) typ: String,
 }
 
 impl HeaderIn {
-    fn parse(bytes: &[u8]) -> Result<Self, TokenError> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, TokenError> {
         let wire: HeaderWire = serde_json::from_slice(bytes).map_err(|_| TokenError::Header)?;
         let (Some(alg), Some(kid), Some(typ)) = (wire.alg, wire.kid, wire.typ) else {
             return Err(TokenError::Header);
@@ -808,7 +824,7 @@ mod tests {
             &WorkingKey::uncertified(&key).unwrap(),
         )
         .unwrap();
-        let header = header_json(key.key_id().as_str()).unwrap();
+        let header = header_json(key.key_id().as_str(), TOKEN_TYPE).unwrap();
         let payload = claims.to_json().unwrap();
         assert_eq!(compact_len(header.len(), payload.len()), Some(token.len()));
     }
