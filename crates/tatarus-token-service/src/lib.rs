@@ -22,6 +22,14 @@
 //! - **Self-Protection ([`RateLimits`]):** `TOKENS_PER_SECOND_PER_CALLER` and
 //!   `DELEGATIONS_PER_HOUR_PER_ROOT` are enforced on every mint, exchange and renewal, on the
 //!   process's monotonic clock, in tables of bounded size that refuse what they cannot count.
+//! - **Durable State ([`TreeStore`], ADR 0017):** every tree, lineage record, dispatch intent,
+//!   pod binding and reservation lives behind a store port. [`EphemeralStore`] keeps them in
+//!   memory, for tests and evaluation, and is what [`TokenService::new`] builds;
+//!   [`JournaledStore`] appends every transition to a checksummed, hash-chained `tatarus-wal`
+//!   framed log before the mint is acknowledged (one append per mint) and rebuilds the indexes
+//!   by replay at open, so a service resumed with [`TokenService::resume`] still exchanges and
+//!   renews every live tree. A revocation that ends trees is part of that state once the host
+//!   applies it ([`TokenService::apply_revocation`]).
 //! - **Two-Step Working-Key Rotation:** the next key is certified and published
 //!   ([`TokenService::prepare_next_working_key`]) before it signs
 //!   ([`TokenService::activate_prepared_working_key`]); [`TokenService::rotation_due`] says when,
@@ -31,6 +39,7 @@
 pub mod claims;
 pub mod entry_file;
 pub mod service;
+pub mod store;
 
 pub use claims::{
     AT_JWT_TYP, DelegationActorChain, DelegationClaims, MAX_COMPACT_TOKEN_BYTES,
@@ -46,6 +55,11 @@ pub use service::{
     HighAssuranceCostSample, IntentRegistration, MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD,
     MAX_RATE_LIMIT_ENTRIES, MintError, MintedToken, RateLimits, RenewalRequest, RevocationSelector,
     RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE, StoreSize, TokenService, TreeState,
-    TreeStateLookup, TreeStateQuery, TreeStateUnavailable, TxnRecord, measure_assurance_cost,
+    TreeStateLookup, TreeStateQuery, TreeStateUnavailable, TxnRecord, WorkingKeyMaterial,
+    measure_assurance_cost,
+};
+pub use store::{
+    EphemeralStore, Fault, JournalError, JournalReport, JournaledStore, StoreHealth, StoreState,
+    StoreUnavailable, Transition, TreeStore,
 };
 pub use tatarus_token::{ActorChain, Confirmation, IssuerKeys, Scope, VerifiedToken, WorkingKey};

@@ -1076,9 +1076,9 @@ fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
     assert_eq!((held.trees, held.lineages), (1, 1));
     assert!(svc.txn_record(&third.claims.txn).is_some());
 
-    // A pod's binding is not dropped with its tree: a pod that held one tree's state does not
-    // serve another.
-    assert_eq!(held.pod_bindings, 3);
+    // A pod's binding is released with the last held tree whose tokens used it (CR-15 (d)):
+    // the two dropped trees' pods are free, the live tree's pod stays bound.
+    assert_eq!(held.pod_bindings, 1);
 }
 
 // ============================================================================
