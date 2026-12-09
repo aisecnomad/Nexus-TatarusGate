@@ -31,6 +31,8 @@
 use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue};
 use tatarus_canon::{Object, Value, to_canonical_bytes};
+use tatarus_core::Sha256Digest;
+use tatarus_crypto::sha256;
 
 use crate::error::HeaderFault;
 use crate::handshake::HandshakeError;
@@ -155,10 +157,19 @@ impl<'a> Upstream<'a> {
 
 /// A request for the tool server: headers and a canonical JSON body. The
 /// caller adds the method (POST), the address and the credentials.
+///
+/// The body is the payload the enforcement hook decides about and binds
+/// (CR-13): the request is `AsRef<[u8]>` over its body, so
+/// `tatarus_pep::Forward::<ForwardRequest>::bind` digests exactly these
+/// bytes, and [`ForwardRequest::body_digest`] is that same digest, computed
+/// once when the body is written. The body is never handed out as an owned
+/// value apart from its request: the way to the bytes is a borrow, so the
+/// bytes a caller sends are the bytes of the request that was bound.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ForwardRequest {
     headers: HeaderMap,
     body: Vec<u8>,
+    digest: Sha256Digest,
 }
 
 impl ForwardRequest {
@@ -168,23 +179,36 @@ impl ForwardRequest {
         &self.headers
     }
 
-    /// The body.
+    /// The body: canonical JSON (RFC 8785).
     #[must_use]
     pub fn body(&self) -> &[u8] {
         &self.body
     }
 
-    /// The headers and the body.
+    /// The SHA-256 digest of [`ForwardRequest::body`], computed over the
+    /// canonical bytes as they were written. It equals the digest a
+    /// `tatarus_pep::Binding` of this request carries, and the digest the
+    /// egress point checks the sent bytes against.
     #[must_use]
-    pub fn into_parts(self) -> (HeaderMap, Vec<u8>) {
-        (self.headers, self.body)
+    pub const fn body_digest(&self) -> Sha256Digest {
+        self.digest
     }
 
     fn new(headers: HeaderMap, message: &Object) -> Self {
+        let body = to_canonical_bytes(&Value::Object(message.clone()));
+        let digest = sha256(&body);
         Self {
             headers,
-            body: to_canonical_bytes(&Value::Object(message.clone())),
+            body,
+            digest,
         }
+    }
+}
+
+/// The bytes the enforcement hook binds: the canonical body.
+impl AsRef<[u8]> for ForwardRequest {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
     }
 }
 
@@ -195,6 +219,7 @@ impl std::fmt::Debug for ForwardRequest {
         f.debug_struct("ForwardRequest")
             .field("headers", &self.headers.len())
             .field("body_bytes", &self.body.len())
+            .field("body_digest", &self.digest)
             .finish()
     }
 }
@@ -458,5 +483,44 @@ mod tests {
             ext_meta.get("traceparent").and_then(Value::as_str),
             Some("00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01")
         );
+    }
+
+    /// The request is bound over its body (CR-13): `AsRef<[u8]>` is the body,
+    /// the stored digest is the digest of those bytes, and a request whose
+    /// arguments differ in one byte has another digest.
+    #[test]
+    fn the_request_is_bound_over_its_canonical_body() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            PROTOCOL_VERSION_HEADER,
+            HeaderValue::from_static("2026-07-28"),
+        );
+        headers.insert(METHOD_HEADER, HeaderValue::from_static("tools/call"));
+        headers.insert(NAME_HEADER, HeaderValue::from_static("lookup"));
+        let request = |arg: &str| -> ForwardRequest {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"lookup","arguments":{{"q":"{arg}"}},"_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{{}}}}}}}}"#
+            );
+            let classified = classify(&headers, body.as_bytes()).expect("valid modern tools/call");
+            let Request::ToolsCall(call) = classified.request() else {
+                panic!("not a tools/call");
+            };
+            let schema = parse(br#"{"type":"object"}"#, &Limits::DEFAULT).expect("schema");
+            let bindings = HeaderBindings::from_input_schema(&schema).expect("bindings");
+            let verified = call
+                .clone()
+                .verify_headers(&headers, &bindings)
+                .expect("verified");
+            let gw = Implementation::new("tatarus-gate", "0.1.0").expect("gw");
+            let upstream = Upstream::new(Revision::V2026_07_28, None, &gw);
+            forward_tools_call(&verified, &upstream).expect("forward")
+        };
+        let first = request("a");
+        assert_eq!(first.as_ref(), first.body());
+        assert_eq!(first.body_digest(), sha256(first.body()));
+        let flipped = request("b");
+        assert_eq!(first.body().len(), flipped.body().len());
+        assert_ne!(first.body_digest(), flipped.body_digest());
+        assert_eq!(request("a").body_digest(), first.body_digest());
     }
 }

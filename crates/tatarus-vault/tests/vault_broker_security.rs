@@ -8,13 +8,29 @@ use std::time::Duration;
 
 use tatarus_core::{BackendName, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_vault::{
-    CallHandleProof, CallerRole, CredentialError, CredentialKind, CredentialReleaseRequest,
-    DelegationTokenProof, ExternalVaultKind, InMemoryExternalVault, MODEL_ROUTE_OUTAGE_LEASE,
-    RawVaultReply, ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker,
-    VaultDenyReason, VaultError, VaultSecretRef,
+    CallHandleClaims, CallerRole, CredentialError, CredentialKind, DelegationTokenClaims,
+    ExternalVaultKind, InMemoryExternalVault, MODEL_ROUTE_OUTAGE_LEASE, ProofClaims, RawVaultReply,
+    ReleaseOutcome, ReleaseProof, ReleaseProofVerifier, RouteKind, StoredVaultSecret, VaultBroker,
+    VaultDenyReason, VaultError, VaultSecretRef, VerifiedCredentialReleaseRequest,
+    VerifiedReleaseProof,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+/// A verifier that states fixed claims for any presented proof: the trust
+/// anchor of these tests, standing in for signature verification.
+struct Claims(ProofClaims);
+
+impl ReleaseProofVerifier for Claims {
+    fn verify_proof(&self, _raw_proof: &str, _now: UnixMillis) -> Option<ProofClaims> {
+        Some(self.0.clone())
+    }
+}
+
+/// The sealed proof of `claims`, as the broker takes it.
+fn sealed(claims: ProofClaims) -> VerifiedReleaseProof {
+    VerifiedReleaseProof::verify(&Claims(claims), "presented-proof", UnixMillis::EPOCH).unwrap()
+}
 
 fn backend(name: &str) -> BackendName {
     BackendName::parse(name).unwrap()
@@ -39,8 +55,8 @@ fn deterministic_digest(transcript: &[u8]) -> Sha256Digest {
     Sha256Digest::from_bytes(acc)
 }
 
-fn valid_token(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
-    ReleaseProof::DelegationToken(DelegationTokenProof {
+fn valid_token(tenant: &str, aud: &str, exp: UnixMillis) -> VerifiedReleaseProof {
+    sealed(ProofClaims::DelegationToken(DelegationTokenClaims {
         token_id: "jti_01".to_owned(),
         subject: subject(),
         tenant_id: tenant.to_owned(),
@@ -48,11 +64,11 @@ fn valid_token(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
         expires_at: exp,
         revoked: false,
         approval_digest: None,
-    })
+    }))
 }
 
-fn valid_handle(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
-    ReleaseProof::CallHandle(CallHandleProof {
+fn valid_handle(tenant: &str, aud: &str, exp: UnixMillis) -> VerifiedReleaseProof {
+    sealed(ProofClaims::CallHandle(CallHandleClaims {
         handle_id: "ch_01".to_owned(),
         subject: subject(),
         tenant_id: tenant.to_owned(),
@@ -61,7 +77,7 @@ fn valid_handle(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
         revoked: false,
         already_consumed: false,
         approval_digest: None,
-    })
+    }))
 }
 
 #[test]
@@ -88,8 +104,8 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
 
     // 1. Valid delegation token succeeds (`ARCH-071`, `ARCH-176`, `RMP-058`).
     let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
-    match broker.release_for_egress(
-        &CredentialReleaseRequest {
+    match broker.release_for_egress_verified(
+        &VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
             route_kind: RouteKind::ToolBackend,
             target_backend: &target,
@@ -123,8 +139,8 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
     // 2. Valid call handle succeeds (`ARCH-176`).
     let handle = valid_handle("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -144,8 +160,8 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
 
     // 3. No proof -> 401 MissingProof (`ARCH-176`).
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -168,8 +184,8 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
     // 4. Expired token -> 401 ExpiredProof (`ARCH-176`).
     let expired_tok = valid_token("tenant-a", "stripe-api", T0);
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -190,7 +206,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
     ));
 
     // 5. Revoked call handle -> 401 RevokedProof (`ARCH-176`).
-    let revoked_handle = ReleaseProof::CallHandle(CallHandleProof {
+    let revoked_handle = sealed(ProofClaims::CallHandle(CallHandleClaims {
         handle_id: "ch_rev".to_owned(),
         subject: subject(),
         tenant_id: "tenant-a".to_owned(),
@@ -199,10 +215,10 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
         revoked: true,
         already_consumed: false,
         approval_digest: None,
-    });
+    }));
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -225,8 +241,8 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
     // 6. Cross-tenant token (tenant-b asking for tenant-a secret) -> 403 TenantMismatch.
     let cross_tenant = valid_token("tenant-b", "stripe-api", T0.plus(Duration::from_secs(60)));
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -249,8 +265,8 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
     // 7. Wrong audience -> 403 AudienceMismatch.
     let wrong_aud = valid_token("tenant-a", "github-api", T0.plus(Duration::from_secs(60)));
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -273,8 +289,8 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
     // 8. Required approval digest H missing -> 403 MissingOrMismatchedApprovalDigest.
     let req_digest = Sha256Digest::from_bytes([0xAB; 32]);
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -328,8 +344,8 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
 
     // Direct request by an agent workload is REFUSED with zero vault fetches (`PRIN-133`, `ARCH-072`).
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::AgentWorkload,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -352,8 +368,8 @@ fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
 
     // Egress gateway obtains the canary for the upstream call, but neither Debug output nor
     // scrubbed agent-visible response ever contains the canary (`PRIN-133`, `ARCH-072`).
-    let ReleaseOutcome::Released { credential, .. } = broker.release_for_egress(
-        &CredentialReleaseRequest {
+    let ReleaseOutcome::Released { credential, .. } = broker.release_for_egress_verified(
+        &VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
             route_kind: RouteKind::ToolBackend,
             target_backend: &target,
@@ -426,8 +442,8 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
 
     // Refresh token refused (`ARCH-177`).
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -450,8 +466,8 @@ fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversa
 
     // Over-long lifetime refused (`ARCH-177`).
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -512,8 +528,8 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
 
     // 1. Uncredentialed route makes ZERO vault calls (`ARCH-179`).
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &tool_backend,
@@ -533,8 +549,8 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
     // 2. 240 ms latency succeeds (`DEP-120`) for both tool and model routes (model acquires 60s lease).
     vault.simulated_latency = Duration::from_millis(240);
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &tool_backend,
@@ -553,8 +569,8 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
         }
     ));
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ModelProvider,
                 target_backend: &model_backend,
@@ -576,8 +592,8 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
     // 3. 260 ms exceeds 250 ms deadline -> tool route gets 503 Timeout (`DEP-120`, `DEP-121`).
     vault.simulated_latency = Duration::from_millis(260);
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &tool_backend,
@@ -599,8 +615,8 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
 
     // Tool route gets 503 IMMEDIATELY (`DEP-121`).
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &tool_backend,
@@ -621,8 +637,8 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
 
     // Model route continues on its existing 60-second lease at T0 + 60s (`DEP-122`).
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ModelProvider,
                 target_backend: &model_backend,
@@ -643,8 +659,8 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
 
     // Model route at T0 + 60,001 ms (1 ms past 60s lease) gets 503 (`DEP-122`).
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ModelProvider,
                 target_backend: &model_backend,
@@ -738,7 +754,7 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
         "provider-api",
         T0.plus(Duration::from_secs(120)),
     );
-    let request = CredentialReleaseRequest {
+    let request = VerifiedCredentialReleaseRequest {
         caller_role: CallerRole::EgressGateway,
         route_kind: RouteKind::ModelProvider,
         target_backend: &target,
@@ -772,7 +788,7 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
         let mut broker = VaultBroker::default();
         vault.forced_error = None;
         assert!(matches!(
-            broker.release_for_egress(&request, &mut vault, T0),
+            broker.release_for_egress_verified(&request, &mut vault, T0),
             ReleaseOutcome::Released {
                 served_from_model_lease: false,
                 ..
@@ -780,12 +796,12 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
         ));
         vault.forced_error = Some(error);
         assert!(matches!(
-            broker.release_for_egress(&request, &mut vault, now),
+            broker.release_for_egress_verified(&request, &mut vault, now),
             ReleaseOutcome::Outage(_)
         ));
         vault.forced_error = Some(VaultError::Unavailable);
         assert!(matches!(
-            broker.release_for_egress(&request, &mut vault, T0),
+            broker.release_for_egress_verified(&request, &mut vault, T0),
             ReleaseOutcome::Outage(_)
         ));
     }
@@ -825,8 +841,8 @@ fn raw_vault_reply_and_stored_secret_redact_debug_and_zeroize_headers() {
 
     let mut broker = VaultBroker::default();
     let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
-    match broker.release_for_egress(
-        &CredentialReleaseRequest {
+    match broker.release_for_egress_verified(
+        &VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
             route_kind: RouteKind::ToolBackend,
             target_backend: &target,
@@ -925,8 +941,8 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
 
     let weather_tok = valid_token("tenant-a", "weather-api", T0.plus(Duration::from_secs(60)));
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &weather_backend,
@@ -947,8 +963,8 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     ));
     // Unmapped secret under `strict_backend_binding` also fails closed.
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &weather_backend,
@@ -1005,8 +1021,8 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     // with or without action data (`CCA-005`).
     let unapproved_tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(30)));
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &stripe_backend,
@@ -1027,8 +1043,8 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     ));
 
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &stripe_backend,
@@ -1051,7 +1067,7 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     // Approved `CallHandle` with matching `expected_h` succeeds ONCE, clamps `expires_at` from
     // `T0 + 300s` down to `proof.expires_at()` (`T0 + 25s`), and refuses replay even when
     // re-presented with `already_consumed: false`!
-    let approved_handle = ReleaseProof::CallHandle(CallHandleProof {
+    let approved_handle = sealed(ProofClaims::CallHandle(CallHandleClaims {
         handle_id: "ch_approved_single_use".to_owned(),
         subject: subject(),
         tenant_id: "tenant-a".to_owned(),
@@ -1060,15 +1076,15 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
         revoked: false,
         already_consumed: false,
         approval_digest: Some(expected_h),
-    });
+    }));
     // A pinned digest admits only the action it was derived from (`CCA-005`): the same approved
     // handle is refused with no action data and with a different action digest, and neither
     // refusal consumes the handle or reaches the vault.
     let other_action = Sha256Digest::from_bytes([0xA5; 32]);
     for presented_action in [None, Some(other_action)] {
         assert!(matches!(
-            broker.release_for_egress(
-                &CredentialReleaseRequest {
+            broker.release_for_egress_verified(
+                &VerifiedCredentialReleaseRequest {
                     caller_role: CallerRole::EgressGateway,
                     route_kind: RouteKind::ToolBackend,
                     target_backend: &stripe_backend,
@@ -1090,8 +1106,8 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     }
     assert_eq!(vault.fetch_count, 0);
 
-    let ReleaseOutcome::Released { credential, .. } = broker.release_for_egress(
-        &CredentialReleaseRequest {
+    let ReleaseOutcome::Released { credential, .. } = broker.release_for_egress_verified(
+        &VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
             route_kind: RouteKind::ToolBackend,
             target_backend: &stripe_backend,
@@ -1108,10 +1124,10 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     };
     assert_eq!(credential.expires_at(), T0.plus(Duration::from_secs(25)));
 
-    // Second attempt with the exact same `CallHandleProof` (`already_consumed: false`) is blocked!
+    // Second attempt with the exact same `CallHandleClaims` (`already_consumed: false`) is blocked!
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &stripe_backend,
@@ -1155,8 +1171,8 @@ fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamp
     let mut slow_vault = LyingSlowVault;
     let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
     assert!(matches!(
-        plain_broker.release_for_egress(
-            &CredentialReleaseRequest {
+        plain_broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &stripe_backend,
@@ -1198,8 +1214,8 @@ fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
     broker.bind_secret_to_backend(&sref, target.clone());
     let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
     assert!(matches!(
-        broker.release_for_egress(
-            &CredentialReleaseRequest {
+        broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -1233,5 +1249,190 @@ fn degenerate_short_secrets_fail_and_encoded_echoes_are_scrubbed() {
     assert_eq!(
         scrubbed.matches("[REDACTED_BROKERED_CREDENTIAL]").count(),
         2
+    );
+}
+
+// ---- CR-25: a proof is what the verifier stated, and nothing else -----------
+
+/// A verifier that refuses every presented proof.
+struct RefusesAll;
+
+impl ReleaseProofVerifier for RefusesAll {
+    fn verify_proof(&self, _raw_proof: &str, _now: UnixMillis) -> Option<ProofClaims> {
+        None
+    }
+}
+
+fn claims_for(tenant: &str, aud: &str, exp: UnixMillis) -> CallHandleClaims {
+    CallHandleClaims {
+        handle_id: "ch_sealed".to_owned(),
+        subject: subject(),
+        tenant_id: tenant.to_owned(),
+        target_backend: backend(aud),
+        expires_at: exp,
+        revoked: false,
+        already_consumed: false,
+        approval_digest: None,
+    }
+}
+
+fn release_with(
+    broker: &mut VaultBroker,
+    vault: &mut InMemoryExternalVault,
+    sref: &VaultSecretRef,
+    target: &BackendName,
+    proof: Option<&VerifiedReleaseProof>,
+) -> ReleaseOutcome {
+    broker.release_for_egress_verified(
+        &VerifiedCredentialReleaseRequest {
+            caller_role: CallerRole::EgressGateway,
+            route_kind: RouteKind::ToolBackend,
+            target_backend: target,
+            requires_brokered_credential: true,
+            secret_ref: Some(sref),
+            proof,
+            required_approval_digest: None,
+            action_digest: None,
+        },
+        vault,
+        T0,
+    )
+}
+
+#[test]
+fn a_proof_the_verifier_refuses_is_no_proof_and_an_altered_one_is_refused() {
+    let sref = secret_ref(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "third-party/stripe/access-token",
+    );
+    let target = backend("stripe-api");
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        sref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "sk_live_sealed_secret_value_0001".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(300)),
+        },
+    );
+    let mut broker = VaultBroker::default();
+    let honest = claims_for("tenant-a", "stripe-api", T0.plus(Duration::from_secs(30)));
+
+    // Verified as stated: released.
+    let sealed_honest = sealed(ProofClaims::CallHandle(honest.clone()));
+    let ReleaseProof::CallHandle(inner) = sealed_honest.as_proof() else {
+        panic!("a call handle was sealed");
+    };
+    assert_eq!(inner.handle_id(), "ch_sealed");
+    assert_eq!(inner.tenant_id(), "tenant-a");
+    assert_eq!(inner.target_backend(), &target);
+    assert!(!inner.is_revoked());
+    assert!(!inner.already_consumed());
+    assert!(matches!(
+        release_with(
+            &mut broker,
+            &mut vault,
+            &sref,
+            &target,
+            Some(&sealed_honest)
+        ),
+        ReleaseOutcome::Released { .. }
+    ));
+    assert_eq!(vault.fetch_count, 1);
+
+    // The verifier refuses the presented string: there is no proof to seal, and
+    // a release without one is refused before the vault is reached.
+    assert!(VerifiedReleaseProof::verify(&RefusesAll, "tampered-proof", T0).is_none());
+    let out = release_with(&mut broker, &mut vault, &sref, &target, None);
+    assert!(
+        matches!(
+            out,
+            ReleaseOutcome::Denied {
+                http_status: 401,
+                detail: VaultDenyReason::MissingProof,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+
+    // Every alteration of the claims a verifier would have to state for the
+    // release to go through is refused, before the vault is reached. The
+    // sealed proof itself cannot be altered: see the compile-fail tests on
+    // `CallHandleProof` and `VerifiedReleaseProof`.
+    let altered: [(CallHandleClaims, u16, VaultDenyReason); 5] = [
+        (
+            CallHandleClaims {
+                target_backend: backend("other-api"),
+                ..honest.clone()
+            },
+            403,
+            VaultDenyReason::AudienceMismatch,
+        ),
+        (
+            CallHandleClaims {
+                tenant_id: "tenant-b".to_owned(),
+                ..honest.clone()
+            },
+            403,
+            VaultDenyReason::TenantMismatch,
+        ),
+        (
+            CallHandleClaims {
+                revoked: true,
+                ..honest.clone()
+            },
+            401,
+            VaultDenyReason::RevokedProof,
+        ),
+        (
+            CallHandleClaims {
+                expires_at: T0,
+                ..honest.clone()
+            },
+            401,
+            VaultDenyReason::ExpiredProof,
+        ),
+        (
+            CallHandleClaims {
+                already_consumed: true,
+                ..honest.clone()
+            },
+            401,
+            VaultDenyReason::ConsumedCallHandle,
+        ),
+    ];
+    for (index, (mut claims, status, why)) in altered.into_iter().enumerate() {
+        // Each altered proof is a handle of its own: the honest one was
+        // redeemed above and would be refused as consumed whatever else changed.
+        claims.handle_id = format!("ch_altered_{index}");
+        let proof = sealed(ProofClaims::CallHandle(claims));
+        let out = release_with(&mut broker, &mut vault, &sref, &target, Some(&proof));
+        match out {
+            ReleaseOutcome::Denied {
+                http_status,
+                detail,
+                ..
+            } => {
+                assert_eq!(http_status, status, "{why:?}");
+                assert_eq!(detail, why);
+            }
+            other @ (ReleaseOutcome::NotRequired
+            | ReleaseOutcome::Released { .. }
+            | ReleaseOutcome::Outage(_)) => {
+                panic!("released on altered claims {why:?}: {other:?}")
+            }
+        }
+    }
+    assert_eq!(vault.fetch_count, 1, "no altered proof reached the vault");
+
+    // Sealing the same claims again gives the same proof: the seal adds
+    // nothing a caller could vary.
+    assert_eq!(
+        sealed(ProofClaims::CallHandle(honest.clone())),
+        sealed(ProofClaims::CallHandle(honest))
     );
 }

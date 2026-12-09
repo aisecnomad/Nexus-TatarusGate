@@ -1,7 +1,7 @@
 //! The public surface of the crate, written down.
 //!
 //! The guarantees of this crate rest on what code outside it cannot do:
-//! build a `Forward` or a `Delivery`, read a payload without dispatching,
+//! build a `Forward`, a `Bound` or a `Delivery`, read a payload without dispatching,
 //! or mint a tag. Those are properties of visibility, and a `compile_fail`
 //! doctest proves only the one misuse it spells out. This test reads every
 //! file under `src/` and compares what it finds with the lists below:
@@ -362,6 +362,13 @@ fn the_public_functions_are_exactly_these() {
         "verdict::Answered::operation",
         "verdict::Answered::record",
         "verdict::Answered::tag",
+        "verdict::Binding::digest",
+        "verdict::Binding::intent",
+        "verdict::Bound::binding",
+        "verdict::Bound::dispatch",
+        "verdict::Bound::operation",
+        "verdict::Bound::target",
+        "verdict::Bound::watched",
         "verdict::Delivery::into_response",
         "verdict::Delivery::operation",
         "verdict::Delivery::settled",
@@ -369,6 +376,7 @@ fn the_public_functions_are_exactly_these() {
         "verdict::Dispatched::no_answer",
         "verdict::Dispatched::not_sent",
         "verdict::Dispatched::operation",
+        "verdict::Forward::bind",
         "verdict::Forward::dispatch",
         "verdict::Forward::operation",
         "verdict::Forward::target",
@@ -408,6 +416,7 @@ fn the_trait_implementations_are_exactly_these() {
         "ports: fmt::Debug for ResponseAnswer",
         "ports: fmt::Debug for ResponseReply",
         "verdict: fmt::Debug for Forward",
+        "verdict: fmt::Debug for Bound",
         "verdict: fmt::Debug for Delivery",
         "verdict: fmt::Debug for Completion",
         "verdict: fmt::Debug for Verdict",
@@ -431,6 +440,8 @@ fn the_crate_exports_exactly_these_names() {
         "Allowed",
         "Answered",
         "Authenticated",
+        "Binding",
+        "Bound",
         "Budget",
         "Call",
         "CallTag",
@@ -445,6 +456,7 @@ fn the_crate_exports_exactly_these_names() {
         "EngineReply",
         "Forward",
         "Freshness",
+        "IntentSeq",
         "Orphan",
         "OrphanSink",
         "Paused",
@@ -507,6 +519,7 @@ fn nothing_outside_the_crate_can_build_or_open_a_value_that_carries_a_guarantee(
         ("Admitted", 7),
         ("Cleared", 8),
         ("Forward", 3),
+        ("Bound", 2),
         ("InFlight", 6),
         ("Ended", 6),
         ("Dispatched", 1),
@@ -555,7 +568,7 @@ fn the_types_that_carry_a_guarantee_derive_exactly_this() {
     // A step, a forward, a result or a debt that could be cloned would let
     // one call be continued, ended or paid twice, and one with a default
     // could be made from nothing. A tag is a number and may be copied.
-    let expected: [(&str, &[&str]); 23] = [
+    let expected: [(&str, &[&str]); 24] = [
         (
             "CallTag",
             &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"],
@@ -568,6 +581,7 @@ fn the_types_that_carry_a_guarantee_derive_exactly_this() {
         ("Ruling", &[]),
         ("Cleared", &[]),
         ("Forward", &[]),
+        ("Bound", &[]),
         ("InFlight", &["Debug"]),
         ("Ended", &[]),
         ("Dispatched", &["Debug"]),

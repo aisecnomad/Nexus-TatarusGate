@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use http::HeaderName;
 use serde::{Deserialize, Serialize};
-use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
-use tatarus_crypto::Signer;
+use tatarus_core::{Reason, Sha256Digest, SpiffeId, TrustTier, Txn, UnixMillis};
+use tatarus_crypto::{Signer, sha256};
 use thiserror::Error;
 use zeroize::Zeroize;
 
@@ -239,6 +239,58 @@ pub struct CredentialInjectionReceipt {
     pub provider_ttl_secs: u64,
     /// Injection timestamp.
     pub injected_at: UnixMillis,
+    /// The SHA-256 digest of the body the enforcement hook authorised, which
+    /// is the digest of the body this gateway approved and the only body
+    /// [`ApprovedEgressRequest::send`] puts on the wire (CR-13). A verifier
+    /// matches the bytes that were sent to the decision with it.
+    pub body_digest: Sha256Digest,
+    /// The sequence number of the WAL record of the decision (the dispatch
+    /// intent or the receipt) the hook bound the body to (CR-13).
+    pub intent_seq: u64,
+}
+
+/// What the enforcement hook bound an outbound call to: the SHA-256 digest
+/// of the canonical body it authorised, and the sequence number of the WAL
+/// record of that decision (CR-13). It is the egress-side copy of
+/// `tatarus_pep::Binding`, which `tatarus_pep::Bound::binding` gives the
+/// adapter after every gate allowed the call.
+///
+/// This crate does not link `tatarus-pep`, so the binding arrives as two
+/// values and the gateway cannot tell who made them. What it can do, and
+/// does, is refuse every body whose digest is not the one in the binding:
+/// at [`EgressGateway::prepare_outbound`], where the body is approved, and
+/// again at [`ApprovedEgressRequest::send`], the only path that puts bytes
+/// on the wire. An adapter must copy the values from the hook's binding and
+/// from nothing else; a binding computed over the bytes to send instead
+/// would make the check vacuous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardBinding {
+    body_digest: Sha256Digest,
+    intent_seq: u64,
+}
+
+impl ForwardBinding {
+    /// The binding of a decision: `body_digest` as the hook digested the
+    /// authorised body, `intent_seq` as the WAL numbered the decision's record.
+    #[must_use]
+    pub const fn new(body_digest: Sha256Digest, intent_seq: u64) -> Self {
+        Self {
+            body_digest,
+            intent_seq,
+        }
+    }
+
+    /// The SHA-256 digest of the body the hook authorised.
+    #[must_use]
+    pub const fn body_digest(&self) -> Sha256Digest {
+        self.body_digest
+    }
+
+    /// The WAL record of the decision.
+    #[must_use]
+    pub const fn intent_seq(&self) -> u64 {
+        self.intent_seq
+    }
 }
 
 /// Specific reason an outbound request was refused by [`EgressGateway`].
@@ -275,6 +327,16 @@ pub enum EgressDenyReason {
     InvalidRequestTarget,
     /// An inbound header name or value was invalid.
     InvalidInboundHeader,
+    /// The body is not the body the enforcement hook authorised: its SHA-256
+    /// digest is not the one in the request's [`ForwardBinding`] (CR-13).
+    /// Nothing is sent.
+    BodyNotAuthorised,
+    /// The injection receipt for this call could not be recorded: the
+    /// in-memory receipt ring is full and nothing has drained it (CR-25).
+    /// No record, no action: the credential is not injected and the request
+    /// is not approved, so that no injection ever happens without a receipt
+    /// that survives to the durable spool.
+    ReceiptNotRecorded,
 }
 
 /// Outbound request submitted to [`EgressGateway::prepare_outbound`].
@@ -304,8 +366,13 @@ pub struct EgressRequest<'a> {
     pub resolved_ips: &'a [IpAddr],
     /// Inbound request headers (will be sanitized: `baggage` and caller `authorization` stripped).
     pub inbound_headers: &'a [(String, String)],
-    /// Request body bytes.
+    /// Request body bytes. Their SHA-256 digest must be the one in `forward`,
+    /// or the request is refused with [`EgressDenyReason::BodyNotAuthorised`].
     pub body: &'a [u8],
+    /// What the enforcement hook bound this call to (CR-13): the digest of
+    /// the body it authorised and the WAL record of the decision, copied
+    /// from `tatarus_pep::Bound::binding`.
+    pub forward: ForwardBinding,
     /// Optional brokered credential to inject strictly for its pinned origin (`SUP-056`).
     pub credential: Option<&'a PinnedEgressCredential>,
     /// Optional partner-route signing nonce (required on `ExternalPartner` routes).
@@ -526,9 +593,90 @@ pub struct ApprovedEgressRequest {
     /// to persist, so that a redirect of this request is refused whatever the
     /// caller reports (`IDN-128`).
     credential_injected: bool,
+    /// The binding the request was approved under: the digest of the only
+    /// body [`Self::send`] puts on the wire, and the decision's WAL record.
+    forward: ForwardBinding,
+}
+
+/// What puts an approved request on the wire, for [`ApprovedEgressRequest::send`].
+///
+/// The gateway has no transport of its own. An adapter implements this for
+/// its HTTP client; the gateway calls [`EgressTransport::send`] at most once
+/// per call to [`ApprovedEgressRequest::send`], and only with a body whose
+/// digest is the one the request was approved under. A transport dials only
+/// [`ApprovedEgressRequest::vetted_ips`] and sends
+/// [`ApprovedEgressRequest::headers`] with the body it is given.
+pub trait EgressTransport {
+    /// What the transport returns once the request is on the wire, such as
+    /// the backend's response.
+    type Sent;
+    /// Why the transport could not send.
+    type Error;
+
+    /// Sends `body` as the request `approved` describes.
+    ///
+    /// # Errors
+    /// The transport's own error, passed back in
+    /// [`SendRefusal::Transport`].
+    fn send(
+        &mut self,
+        approved: &ApprovedEgressRequest,
+        body: &[u8],
+    ) -> Result<Self::Sent, Self::Error>;
+}
+
+/// Why [`ApprovedEgressRequest::send`] did not return what the transport
+/// sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendRefusal<E> {
+    /// The bytes to send are not the bytes that were authorised: their
+    /// SHA-256 digest is not the one the request was approved under. The
+    /// transport was not called and nothing was sent (CR-13).
+    BodyNotAuthorised,
+    /// The transport was called and failed.
+    Transport(E),
 }
 
 impl ApprovedEgressRequest {
+    /// The binding this request was approved under: the SHA-256 digest of the
+    /// body the enforcement hook authorised, and the WAL record of the
+    /// decision. The receipt carries the same values.
+    #[must_use]
+    pub const fn forward(&self) -> ForwardBinding {
+        self.forward
+    }
+
+    /// The one way to put a body on the wire for this approval (CR-13).
+    ///
+    /// `body` must be the very bytes the enforcement hook authorised: their
+    /// SHA-256 digest is computed here and compared with the digest the
+    /// request was approved under, which is the digest in the hook's
+    /// binding. On a match `transport` is called once with this approval and
+    /// the body. On a mismatch, of a single bit or of the whole body, the
+    /// transport is not called and
+    /// [`SendRefusal::BodyNotAuthorised`] is returned: nothing is sent.
+    ///
+    /// How many times a call may be sent is decided by the hook's
+    /// `tatarus_pep::Dispatched`, which ends a call once; this method decides
+    /// what may be sent for it. It takes `&self` so that the approval stays
+    /// available to [`EgressGateway::validate_redirect_target_with_ips`]
+    /// after the backend answers.
+    ///
+    /// # Errors
+    /// [`SendRefusal::BodyNotAuthorised`] when the digest of `body` is not the
+    /// approved one, with nothing sent; [`SendRefusal::Transport`] with the
+    /// transport's error when it was called and failed.
+    pub fn send<T: EgressTransport>(
+        &self,
+        body: &[u8],
+        transport: &mut T,
+    ) -> Result<T::Sent, SendRefusal<T::Error>> {
+        if sha256(body) != self.forward.body_digest {
+            return Err(SendRefusal::BodyNotAuthorised);
+        }
+        transport.send(self, body).map_err(SendRefusal::Transport)
+    }
+
     /// Target origin: the origin the gateway approved, the same as
     /// [`pinned_origin`](Self::pinned_origin).
     #[must_use]
@@ -589,6 +737,7 @@ impl fmt::Debug for ApprovedEgressRequest {
             .field("stripped_baggage_count", &self.stripped_baggage_count)
             .field("vetted_ips", &self.dial.vetted_ips())
             .field("credential_injected", &self.credential_injected)
+            .field("forward", &self.forward)
             .finish()
     }
 }
@@ -619,7 +768,11 @@ pub enum EgressOutcome {
 }
 
 /// Default maximum number of [`CredentialInjectionReceipt`] entries buffered in
-/// memory on [`EgressGateway`] before oldest entries are evicted (`TG-AUD-058`).
+/// memory on [`EgressGateway`] (`TG-AUD-058`). A credentialed request that
+/// arrives while the ring is full is refused with
+/// [`EgressDenyReason::ReceiptNotRecorded`] until
+/// [`EgressGateway::drain_injection_receipts`] makes room (CR-25); no
+/// receipt is evicted.
 pub const MAX_IN_MEMORY_RECEIPTS: usize = 16_384;
 
 /// Errors returned when registering or updating an [`EgressRoutePolicy`] (`F104-2`).
@@ -705,7 +858,9 @@ impl EgressGateway {
     }
 
     /// Configures the maximum number of [`CredentialInjectionReceipt`] records
-    /// buffered in memory before oldest entries are evicted (`TG-AUD-058`).
+    /// buffered in memory (`TG-AUD-058`), at least one. A credentialed request
+    /// that finds the ring full is refused, not recorded over an older
+    /// receipt (CR-25).
     #[must_use]
     pub fn with_max_in_memory_receipts(mut self, max_receipts: usize) -> Self {
         self.max_in_memory_receipts = max_receipts.max(1);
@@ -824,7 +979,7 @@ impl EgressGateway {
     }
 
     /// Monotonic total count of [`CredentialInjectionReceipt`] records emitted
-    /// since gateway startup, independent of ring eviction or draining (`TG-AUD-058`).
+    /// since gateway startup, independent of draining (`TG-AUD-058`).
     #[must_use]
     pub const fn total_injection_receipts_emitted(&self) -> u64 {
         self.total_receipts_emitted
@@ -986,7 +1141,12 @@ impl EgressGateway {
     /// 3. Default-deny destination allowlist (`REL-074`).
     /// 4. Untrusted-tier pool isolation, on the gateway's own pool (`DEP-035`).
     /// 5. Non-agentic caller refusal on a route registered as a model or an
-    ///    agent, or a call the data plane classified as one (`DEL-080`).
+    ///    agent, or a call the data plane classified as one (`DEL-080`). Then
+    ///    the request target must be a valid origin-form target, and the body
+    ///    must be the body the enforcement hook authorised: its SHA-256
+    ///    digest is the one in [`EgressRequest::forward`] (CR-13). The
+    ///    approval keeps the binding, [`ApprovedEgressRequest::send`] sends
+    ///    no other body, and the receipt records it.
     /// 6. SSRF check on the resolved IP addresses: never empty, globally
     ///    routable on an external route, and no loopback, unspecified,
     ///    link-local, multicast or cloud-metadata address on an internal one. On an
@@ -997,6 +1157,11 @@ impl EgressGateway {
     ///    caller `authorization` when injecting brokered credentials. Pin the authority.
     /// 9. Partner-route outbound cryptographic signature (`RMP-055`).
     /// 10. Exactly-one receipt emission per credential injection (`IDN-142`, `OBS-008`).
+    ///     A receipt that cannot be kept, because the in-memory ring is full
+    ///     and nothing has drained it, refuses the request before the
+    ///     credential is injected (CR-25): no record, no action. Nothing is
+    ///     evicted to make room, so every receipt reaches
+    ///     [`Self::drain_injection_receipts`].
     pub fn prepare_outbound(
         &mut self,
         req: &EgressRequest<'_>,
@@ -1022,6 +1187,16 @@ impl EgressGateway {
                 http_status: 403,
                 reason: Reason::PolicyError,
                 detail: EgressDenyReason::InvalidRequestTarget,
+            };
+        }
+
+        // 5b. The body is the one the enforcement hook authorised (CR-13). A
+        //     body that differs, in one bit or wholly, is not this decision's.
+        if sha256(req.body) != req.forward.body_digest() {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyError,
+                detail: EgressDenyReason::BodyNotAuthorised,
             };
         }
 
@@ -1174,8 +1349,17 @@ impl EgressGateway {
         };
 
         // 10. Inject brokered credential and emit EXACTLY ONE receipt (`IDN-139`, `IDN-142`, `OBS-008`).
+        //     The receipt is recorded first, and only if it can be kept: a full
+        //     ring refuses the request with the credential still uninjected
+        //     (CR-25, "no record, no action"). Nothing is evicted.
         let injection_receipt = if let Some(cred) = req.credential {
-            headers.push((cred.header_name.clone(), cred.formatted_value()));
+            if self.receipt_log.len() >= self.max_in_memory_receipts {
+                return EgressOutcome::Deny {
+                    http_status: 503,
+                    reason: Reason::RecordUnavailable,
+                    detail: EgressDenyReason::ReceiptNotRecorded,
+                };
+            }
             let receipt = CredentialInjectionReceipt {
                 tenant_id: req.tenant_id.to_owned(),
                 workload: req.workload.clone(),
@@ -1184,18 +1368,12 @@ impl EgressGateway {
                 header_name: cred.header_name.clone(),
                 provider_ttl_secs: cred.provider_ttl().as_secs(),
                 injected_at: now,
+                body_digest: req.forward.body_digest(),
+                intent_seq: req.forward.intent_seq(),
             };
-            if self.receipt_log.len() >= self.max_in_memory_receipts {
-                let drop_count = if self.max_in_memory_receipts <= 1024 {
-                    1
-                } else {
-                    self.max_in_memory_receipts / 8
-                };
-                self.receipt_log
-                    .drain(0..drop_count.min(self.receipt_log.len()));
-            }
             self.receipt_log.push(receipt.clone());
             self.total_receipts_emitted = self.total_receipts_emitted.saturating_add(1);
+            headers.push((cred.header_name.clone(), cred.formatted_value()));
             Some(receipt)
         } else {
             None
@@ -1208,6 +1386,7 @@ impl EgressGateway {
             injection_receipt,
             stripped_baggage_count,
             dial,
+            forward: req.forward,
         }))
     }
 }

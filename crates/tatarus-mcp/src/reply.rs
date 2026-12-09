@@ -19,28 +19,78 @@
 //!
 //! # Codes
 //!
-//! The gateway's refusal code is `-32080`. MCP revision 2026-07-28 reserves
-//! `-32020..=-32099` for the specification and says implementations must not
-//! use that range for their own errors. `-32080` is inside it. The spec
-//! defines only `-32020`, `-32021` and `-32022` so far, so no code collides
-//! today, but a later revision may allocate `-32080`. The value comes from
-//! `tatarus_core::JSONRPC_REFUSAL` and is chosen there; this crate uses it
-//! as it is and does not hide the conflict. A caller must tell a refusal
-//! from the specification's errors by the `data.reason` member, which a
-//! specification error does not have.
+//! Every JSON-RPC error code the gateway writes on its own behalf comes from
+//! one table in this module: [`GATEWAY_REFUSAL_CODE`] for a refusal, a
+//! pending group approval and an unknown outcome, chosen by
+//! [`gateway_code`] from the reason. The table is the whole list; a new
+//! code is added here or not at all.
+//!
+//! The gateway's codes live in the block `-31000..=-31099`. JSON-RPC 2.0
+//! reserves `-32768..=-32000` for its own errors, and MCP revision
+//! 2026-07-28 reserves `-32020..=-32099`, inside that block, for the
+//! specification and forbids implementations the range. The specification
+//! text of this product names `-32080`, which sits in the forbidden range
+//! (open question C-3, spec issue S4); emitting it would make a gateway
+//! refusal indistinguishable, by code, from an error a later MCP revision
+//! may define there. The block just below the reserved one keeps the
+//! specification's numbering in the last two digits (`80` for a refusal),
+//! so a reader of the specification finds the code, and it stays clear of
+//! `-32001` (A2A task not found, legacy MCP session expiry) and `-32042`
+//! (URL elicitation). The move is a deliberate wire change, recorded in
+//! `docs/spec/open-questions.md` under C-3; `tatarus_core::JSONRPC_REFUSAL`
+//! still records the specification's value and is not used here.
+//!
+//! The two codes the specification defines keep their values: `-32020` for
+//! a header that disagrees with the body
+//! (`tatarus_core::JSONRPC_HEADER_BODY_MISMATCH`) and `-32042` for a URL
+//! elicitation toward a revision-2025-11-25 client
+//! (`tatarus_core::JSONRPC_URL_ELICITATION_REQUIRED`). A caller still tells
+//! a gateway refusal from a specification error by the `data.reason`
+//! member, which a specification error does not have.
 
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use tatarus_canon::{Object, Value, to_canonical_bytes};
 use tatarus_core::{
-    GroupName, JSONRPC_URL_ELICITATION_REQUIRED, OperationId, Reason, ReasonKind, Refusal, Stage,
-    TicketId, TraceId,
+    GroupName, JSONRPC_HEADER_BODY_MISMATCH, JSONRPC_URL_ELICITATION_REQUIRED, OperationId, Reason,
+    ReasonKind, Refusal, Stage, TicketId, TraceId,
 };
 
 use crate::jsonrpc::RequestId;
 use crate::meta::Implementation;
 use crate::revision::{Era, Revision};
 use crate::wire::{int, object, put, text, uint};
+
+/// The JSON-RPC error code of a refusal, a pending group approval and an
+/// unknown outcome: the one code the gateway gives on its own behalf. It is
+/// `-31080`: the specification's `80`, in the application block
+/// `-31000..=-31099` that lies outside the range JSON-RPC reserves
+/// (`-32768..=-32000`) and so outside the range MCP forbids implementations
+/// (`-32020..=-32099`). See the module documentation for why the
+/// specification's `-32080` is not emitted.
+pub const GATEWAY_REFUSAL_CODE: i32 = -31080;
+
+/// The gateway's application block of JSON-RPC error codes, as an inclusive
+/// range. Every code the gateway gives on its own behalf is in it, and the
+/// block does not meet the range JSON-RPC 2.0 reserves (`-32768..=-32000`);
+/// a unit test pins both.
+pub const GATEWAY_CODE_BLOCK: std::ops::RangeInclusive<i32> = -31099..=-31000;
+
+/// The JSON-RPC error code the gateway writes for `reason`.
+///
+/// A header that disagrees with the body is the specification's own error
+/// and keeps the specification's code. Every other reason, whatever its
+/// kind, is [`GATEWAY_REFUSAL_CODE`]: the `data.reason` member, not the
+/// code, tells the reasons apart. This replaces `Reason::jsonrpc_code`, which
+/// records the value the specification text names.
+#[must_use]
+pub const fn gateway_code(reason: Reason) -> i32 {
+    if matches!(reason, Reason::HeaderBodyMismatch) {
+        JSONRPC_HEADER_BODY_MISMATCH
+    } else {
+        GATEWAY_REFUSAL_CODE
+    }
+}
 
 /// A complete answer to a client's POST: status, headers and body.
 ///
@@ -397,7 +447,7 @@ fn refusal_data(refusal: &Refusal) -> Object {
 
 /// The reply for a [`Refusal`].
 ///
-/// The JSON-RPC code is [`Reason::jsonrpc_code`], the HTTP status is
+/// The JSON-RPC code is [`gateway_code`], the HTTP status is
 /// [`Refusal::http_status`], and `Retry-After` is set when the refusal
 /// carries a delay and its reason is one that may be retried
 /// ([`Reason::carries_retry_after`]). The error `data` has the members
@@ -412,7 +462,7 @@ pub fn refusal_reply(id: Option<&RequestId>, refusal: &Refusal) -> HttpReply {
     let body = id.map(|id| {
         error_body(
             id,
-            refusal.reason.jsonrpc_code(),
+            gateway_code(refusal.reason),
             message(refusal.reason),
             Some(refusal_data(refusal)),
         )
@@ -425,7 +475,7 @@ pub fn refusal_reply(id: Option<&RequestId>, refusal: &Refusal) -> HttpReply {
 }
 
 /// The reply when a call was sent and its outcome is not known: 504, code
-/// `-32080`, the operation to resolve, and no `Retry-After`, because a retry
+/// [`GATEWAY_REFUSAL_CODE`], the operation to resolve, and no `Retry-After`, because a retry
 /// could do the thing twice.
 #[must_use]
 pub fn outcome_unknown_reply(
@@ -458,7 +508,7 @@ pub fn outcome_unknown_reply(
 /// - Anything else, including every revision-2025-06-18 client, a client that
 ///   did not declare URL elicitation, and every approval by a group: a
 ///   refusal with reason `approval_required` or `approval_pending_group`
-///   (HTTP 403, `-32080`) that carries the ticket and, for the user's own
+///   (HTTP 403, [`GATEWAY_REFUSAL_CODE`]) that carries the ticket and, for the user's own
 ///   approval, the link.
 ///
 /// The stage is always gate 7.
@@ -500,7 +550,7 @@ pub fn pause_reply(
         }
     }
     let reason = pause.reason();
-    let body = error_body(id, reason.jsonrpc_code(), message(reason), Some(data));
+    let body = error_body(id, gateway_code(reason), message(reason), Some(data));
     HttpReply::new(reason.http_status(), Some(&body))
 }
 
@@ -702,7 +752,7 @@ mod tests {
         assert_eq!(names(&body), ["error", "id", "jsonrpc"]);
         let error = member(&body, "error");
         assert_eq!(names(error), ["code", "data", "message"]);
-        assert_eq!(member(error, "code"), &int(-32080));
+        assert_eq!(member(error, "code"), &int(i64::from(GATEWAY_REFUSAL_CODE)));
         let data = member(error, "data");
         assert_eq!(
             names(data),
@@ -723,7 +773,7 @@ mod tests {
             let body = json(&reply);
             assert_eq!(
                 member(member(&body, "error"), "code"),
-                &int(i64::from(reason.jsonrpc_code())),
+                &int(i64::from(gateway_code(*reason))),
                 "{reason}"
             );
             assert_eq!(
@@ -771,7 +821,7 @@ mod tests {
         assert!(!reply.headers().contains_key(RETRY_AFTER));
         let body = json(&reply);
         let error = member(&body, "error");
-        assert_eq!(member(error, "code"), &int(-32080));
+        assert_eq!(member(error, "code"), &int(i64::from(GATEWAY_REFUSAL_CODE)));
         let data = member(error, "data");
         assert_eq!(names(data), ["operation_id", "reason", "stage", "trace_id"]);
         assert_eq!(member(data, "operation_id"), &text(operation.as_str()));
@@ -859,7 +909,7 @@ mod tests {
             assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{revision:?}");
             let body = json(&reply);
             let error = member(&body, "error");
-            assert_eq!(member(error, "code"), &int(-32080));
+            assert_eq!(member(error, "code"), &int(i64::from(GATEWAY_REFUSAL_CODE)));
             let data = member(error, "data");
             assert_eq!(
                 names(data),
@@ -892,7 +942,7 @@ mod tests {
                 assert_eq!(reply.status(), StatusCode::FORBIDDEN);
                 let body = json(&reply);
                 let error = member(&body, "error");
-                assert_eq!(member(error, "code"), &int(-32080));
+                assert_eq!(member(error, "code"), &int(i64::from(GATEWAY_REFUSAL_CODE)));
                 let data = member(error, "data");
                 assert_eq!(
                     names(data),
@@ -966,5 +1016,45 @@ mod tests {
             member(result, "capabilities"),
             &Value::Object(object([("tools", Value::Object(Object::new()))]))
         );
+    }
+
+    #[test]
+    fn every_gateway_code_is_outside_the_reserved_range() {
+        const JSONRPC_RESERVED: std::ops::RangeInclusive<i32> = -32768..=-32000;
+        assert!(GATEWAY_CODE_BLOCK.contains(&GATEWAY_REFUSAL_CODE));
+        for code in GATEWAY_CODE_BLOCK {
+            assert!(!JSONRPC_RESERVED.contains(&code), "{code}");
+        }
+        // The specification's own codes stay where the specification put them.
+        assert_eq!(gateway_code(Reason::HeaderBodyMismatch), -32020);
+        assert!(JSONRPC_RESERVED.contains(&JSONRPC_URL_ELICITATION_REQUIRED));
+        // The value the specification text names is not emitted for any reason.
+        for &reason in Reason::ALL {
+            assert_ne!(
+                gateway_code(reason),
+                tatarus_core::JSONRPC_REFUSAL,
+                "{reason}"
+            );
+            assert_ne!(gateway_code(reason), -32001, "{reason}");
+            assert_ne!(
+                gateway_code(reason),
+                JSONRPC_URL_ELICITATION_REQUIRED,
+                "{reason}"
+            );
+            if reason != Reason::HeaderBodyMismatch {
+                assert_eq!(gateway_code(reason), GATEWAY_REFUSAL_CODE, "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gateway_refusal_code_is_minus_31080_on_the_wire() {
+        assert_eq!(GATEWAY_REFUSAL_CODE, -31080);
+        let refusal = Refusal::new(Reason::PolicyDenied, Stage::Authorize);
+        let reply = refusal_reply(Some(&id()), &refusal);
+        let body = reply.body().unwrap();
+        let text = std::str::from_utf8(body).unwrap();
+        assert!(text.contains("\"code\":-31080"), "{text}");
+        assert!(!text.contains("-32080"), "{text}");
     }
 }

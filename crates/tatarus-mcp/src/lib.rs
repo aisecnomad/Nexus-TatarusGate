@@ -62,20 +62,22 @@
 //! # The refusal code and the reserved range
 //!
 //! The gateway's JSON-RPC code for a refusal, a pending group approval and an
-//! unknown outcome is `-32080` (`tatarus_core::JSONRPC_REFUSAL`). MCP
-//! revision 2026-07-28 reserves `-32020..=-32099` for the specification and
-//! says implementations must not use the range for their own errors.
-//! `-32080` is inside it. The specification defines only `-32020`, `-32021`
-//! and `-32022` today, and the gateway uses `-32020` for its meaning
-//! (a header that disagrees with the body), so nothing collides now. A later
-//! revision may allocate `-32080`. A client tells a gateway refusal from a
+//! unknown outcome is [`GATEWAY_REFUSAL_CODE`], `-31080`, chosen by
+//! [`gateway_code`] from one table in [`reply`]. MCP revision 2026-07-28
+//! reserves `-32020..=-32099` for the specification and says implementations
+//! must not use the range for their own errors; the specification text of
+//! this product names `-32080`, which is inside it (open question C-3). The
+//! gateway's codes therefore live in the application block
+//! `-31000..=-31099`, outside everything JSON-RPC 2.0 reserves, with the
+//! specification's numbering kept in the last two digits. The move is a
+//! deliberate wire change. A client tells a gateway refusal from a
 //! specification error by `error.data.reason`, which a specification error
-//! does not carry. This is a known conflict, recorded here and in the report
-//! of the work, and not hidden by a different number: the number is chosen
-//! in `tatarus-core` and is part of the published interface.
+//! does not carry.
 //!
-//! `-32042` is used only toward a client in revision 2025-11-25 that
-//! declared URL elicitation. Revision 2026-07-28 forbids emitting it.
+//! `-32020` (a header that disagrees with the body) and `-32042` (URL
+//! elicitation, only toward a client in revision 2025-11-25 that declared
+//! it; revision 2026-07-28 forbids emitting it) are the specification's own
+//! codes and keep their values.
 //!
 //! # Example
 //!
@@ -141,8 +143,9 @@ pub use meta::{Cursor, Implementation, ImplementationError, ModernMeta, TraceCon
 pub use method::Method;
 pub use origin::{AllowedOrigins, OriginListError};
 pub use reply::{
-    ApprovalLink, ApprovalLinkError, HttpReply, Pause, UrlElicitationSupport, accepted_reply,
-    discover_reply, outcome_unknown_reply, pause_reply, ping_reply, refusal_reply, result_reply,
+    ApprovalLink, ApprovalLinkError, GATEWAY_CODE_BLOCK, GATEWAY_REFUSAL_CODE, HttpReply, Pause,
+    UrlElicitationSupport, accepted_reply, discover_reply, gateway_code, outcome_unknown_reply,
+    pause_reply, ping_reply, refusal_reply, result_reply,
 };
 pub use request::{
     CancelledNotification, Classified, Continuation, DiscoverRequest, InitializeRequest, Request,

@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use tatarus_core::{OperationId, Outcome, Reason, Refusal, Stage, TicketId, TraceId};
+use tatarus_core::{OperationId, Outcome, Reason, Refusal, Sha256Digest, Stage, TicketId, TraceId};
 
 use crate::call::{CallTag, Target};
 use crate::obligation::{Debt, Debtor, Duty, Handoff, Orphan, OrphanSink};
@@ -498,6 +498,12 @@ impl<P> Forward<P> {
     /// Hands over what to send. The [`Dispatched`] value that comes with it
     /// must be ended by exactly one of [`Dispatched::not_sent`],
     /// [`Dispatched::no_answer`] and [`Dispatched::answered`].
+    ///
+    /// This path hands the payload over unbound: nothing ties the bytes the
+    /// adapter then sends to this decision. An adapter whose payload is the
+    /// bytes it sends should take [`Forward::bind`] instead, whose
+    /// [`Bound::dispatch`] comes with the [`Binding`] the egress point checks
+    /// the sent bytes against.
     #[must_use = "the dispatched call must be ended"]
     pub fn dispatch(self) -> (P, Dispatched) {
         let Self {
@@ -507,6 +513,148 @@ impl<P> Forward<P> {
         } = self;
         flight.obligation.payload_taken();
         (payload, Dispatched { flight })
+    }
+}
+
+impl<P: AsRef<[u8]>> Forward<P> {
+    /// Binds this forward to the bytes it will send.
+    ///
+    /// `sha256` is the workspace's SHA-256 (`tatarus_crypto::sha256`), which
+    /// this crate does not link; it is applied here, to the payload this
+    /// forward holds and to nothing else, so the digest in the [`Binding`]
+    /// is the digest of exactly the bytes the Engine allowed. `intent` is the
+    /// sequence number of the record the WAL holds for this decision. The
+    /// egress point refuses to send bytes whose digest is not the one in the
+    /// binding, and the receipt carries both values, so a verifier can match
+    /// what was sent to what was decided.
+    #[must_use = "a bound forward must be dispatched and then ended"]
+    pub fn bind(self, intent: IntentSeq, sha256: impl FnOnce(&[u8]) -> Sha256Digest) -> Bound<P> {
+        let digest = sha256(self.payload.as_ref());
+        Bound {
+            forward: self,
+            binding: Binding { digest, intent },
+        }
+    }
+}
+
+/// The sequence number of the record the WAL holds for a decision: the
+/// dispatch intent, or the receipt, that was written for the call before it
+/// is sent. The adapter that wrote the record supplies it; this crate only
+/// carries it next to the body digest, so that a verifier reading the
+/// receipt can find the record the sent bytes belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IntentSeq(pub u64);
+
+/// What ties a forwarded call to the bytes it sends: the SHA-256 digest of
+/// the canonical body the Engine allowed, and the WAL record of the
+/// decision.
+///
+/// A binding is a statement, not a capability: it sends nothing and ends no
+/// call, so it may be copied into a receipt or handed to the egress point.
+/// Only [`Forward::bind`] makes one, over the payload a [`Forward`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    digest: Sha256Digest,
+    intent: IntentSeq,
+}
+
+impl Binding {
+    /// The SHA-256 digest of the exact bytes that were authorised.
+    #[must_use]
+    pub const fn digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
+    /// The WAL record of the decision.
+    #[must_use]
+    pub const fn intent(&self) -> IntentSeq {
+        self.intent
+    }
+}
+
+/// A [`Forward`] bound to the bytes it sends.
+///
+/// It is made only by [`Forward::bind`], from a forward that every gate
+/// allowed, and it carries the [`Binding`] of that forward's payload. Like a
+/// forward it has no public constructor, no `Clone` and no `Default`, and
+/// the payload leaves it only through [`Bound::dispatch`]:
+///
+/// ```compile_fail,E0451
+/// fn forge(seen: tatarus_pep::Bound<Vec<u8>>) -> tatarus_pep::Bound<Vec<u8>> {
+///     tatarus_pep::Bound { ..seen }
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn twice(seen: &tatarus_pep::Bound<Vec<u8>>) -> tatarus_pep::Bound<Vec<u8>> {
+///     Clone::clone(seen)
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn from_nothing() -> tatarus_pep::Bound<Vec<u8>> {
+///     Default::default()
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn peek(seen: &tatarus_pep::Bound<Vec<u8>>) -> &Vec<u8> {
+///     seen.payload()
+/// }
+/// ```
+#[must_use = "a bound forward must be dispatched and then ended"]
+pub struct Bound<P> {
+    forward: Forward<P>,
+    binding: Binding,
+}
+
+impl<P> fmt::Debug for Bound<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bound")
+            .field("forward", &self.forward)
+            .field("binding", &self.binding)
+            .finish()
+    }
+}
+
+impl<P> Bound<P> {
+    /// Names who is told if this call is dropped before it has ended. See
+    /// [`Forward::watched`].
+    #[must_use = "a bound forward must be dispatched and then ended"]
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        let Self { forward, binding } = self;
+        Self {
+            forward: forward.watched(sink),
+            binding,
+        }
+    }
+
+    /// What ties this call to the bytes it sends. Give it to the egress
+    /// point with the bytes, and write it in the receipt.
+    #[must_use]
+    pub const fn binding(&self) -> Binding {
+        self.binding
+    }
+
+    /// The operation this call is recorded under.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        self.forward.operation()
+    }
+
+    /// What the call is addressed to, as the Engine resolved it.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        self.forward.target()
+    }
+
+    /// Hands over what to send: the very bytes [`Bound::binding`] digests.
+    /// The [`Dispatched`] value that comes with it must be ended by exactly
+    /// one of [`Dispatched::not_sent`], [`Dispatched::no_answer`] and
+    /// [`Dispatched::answered`].
+    #[must_use = "the dispatched call must be ended"]
+    pub fn dispatch(self) -> (P, Dispatched) {
+        self.forward.dispatch()
     }
 }
 

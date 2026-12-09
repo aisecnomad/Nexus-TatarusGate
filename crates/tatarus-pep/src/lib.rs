@@ -24,7 +24,7 @@
 //! | 3 | [`Reserved::route_rules`] | the route's require rules | 403, or 503 |
 //! | 4 to 7 | [`Admitted::engine`] | the Engine's reply, with the call's tag | the Engine's own |
 //! | 7 | [`Cleared::revocation`] | the node's revocation copy as it is after the reply | 401, or 503 when stale |
-//! | 7 | [`Forward::dispatch`], then [`Dispatched`] | whether the backend was reached and answered | 503 or 504 |
+//! | 7 | [`Forward::bind`], [`Bound::dispatch`], then [`Dispatched`] | whether the backend was reached and answered | 503 or 504 |
 //! | 8 | [`Answered::record`] | the Engine's reply on the response | response withheld |
 //!
 //! [`decide`] runs the request side against a [`Ports`] implementation, for
@@ -61,7 +61,8 @@
 //!    adapter misread before the body was validated, or a copy that went
 //!    stale while the Engine worked, cannot carry a call past a stale node.
 //! 5. **This crate hands nothing over around a gate.** The payload leaves a
-//!    [`Forward`] only through [`Forward::dispatch`], with a [`Dispatched`]
+//!    [`Forward`] only through [`Forward::dispatch`], or through
+//!    [`Forward::bind`] and [`Bound::dispatch`], with a [`Dispatched`]
 //!    value that must say how the send went. A [`Delivery`] is created only
 //!    by an explicit release at gate 8. The adapter itself built the payload
 //!    from the Engine's reply and holds the backend's raw response, so it
@@ -83,6 +84,15 @@
 //!    reservation the limiter creates is not tracked until
 //!    [`Verified::admit`] receives it; its documentation says what the
 //!    adapter must do about that.
+//! 7. **The bytes sent are the bytes allowed.** [`Forward::bind`] digests
+//!    the payload a forward holds, with the SHA-256 the adapter links, and
+//!    carries the digest and the WAL record of the decision as a
+//!    [`Binding`] (CR-13). The egress point (`tatarus-egress`) takes the
+//!    binding with the bytes to send and refuses, sending nothing, when
+//!    their digest differs; its receipt carries both values. This crate
+//!    does not link a hash, so the binding crosses to the egress point as
+//!    two values, not as a type; the adapter copies them from
+//!    [`Bound::binding`] and nothing else.
 //!
 //! # Freshness policy for model routes
 //!
@@ -171,5 +181,6 @@ pub use ports::{
     TokenFacts,
 };
 pub use verdict::{
-    Answered, Budget, Completion, Decider, Delivery, Dispatched, Forward, Paused, Refused, Verdict,
+    Answered, Binding, Bound, Budget, Completion, Decider, Delivery, Dispatched, Forward,
+    IntentSeq, Paused, Refused, Verdict,
 };

@@ -8,12 +8,27 @@ use std::time::Duration;
 use proptest::prelude::*;
 use tatarus_core::{BackendName, Subject, UnixMillis};
 use tatarus_vault::{
-    CallerRole, CredentialKind, CredentialReleaseRequest, DelegationTokenProof, ExternalVaultKind,
-    InMemoryExternalVault, ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker,
-    VaultError, VaultSecretRef,
+    CallerRole, CredentialKind, DelegationTokenClaims, ExternalVaultKind, InMemoryExternalVault,
+    ProofClaims, ReleaseOutcome, ReleaseProofVerifier, RouteKind, StoredVaultSecret, VaultBroker,
+    VaultError, VaultSecretRef, VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+/// A verifier that states fixed claims for any presented proof: the trust
+/// anchor of these tests, standing in for signature verification.
+struct Claims(ProofClaims);
+
+impl ReleaseProofVerifier for Claims {
+    fn verify_proof(&self, _raw_proof: &str, _now: UnixMillis) -> Option<ProofClaims> {
+        Some(self.0.clone())
+    }
+}
+
+/// The sealed proof of `claims`, as the broker takes it.
+fn sealed(claims: ProofClaims) -> VerifiedReleaseProof {
+    VerifiedReleaseProof::verify(&Claims(claims), "presented-proof", UnixMillis::EPOCH).unwrap()
+}
 
 proptest! {
     #[test]
@@ -33,7 +48,7 @@ proptest! {
         );
         vault.simulated_latency = Duration::from_millis(latency_ms);
 
-        let tok = ReleaseProof::DelegationToken(DelegationTokenProof {
+        let tok = sealed(ProofClaims::DelegationToken(DelegationTokenClaims {
             token_id: "jti".to_owned(),
             subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
             tenant_id: "t1".to_owned(),
@@ -41,11 +56,11 @@ proptest! {
             expires_at: T0.plus(Duration::from_secs(300)),
             revoked: false,
             approval_digest: None,
-        });
+        }));
 
         let mut broker = VaultBroker::default();
-        let outcome = broker.release_for_egress(
-            &CredentialReleaseRequest {
+        let outcome = broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
@@ -91,7 +106,7 @@ proptest! {
                 expires_at: T0.plus(Duration::from_secs(300)),
             },
         );
-        let tok = ReleaseProof::DelegationToken(DelegationTokenProof {
+        let tok = sealed(ProofClaims::DelegationToken(DelegationTokenClaims {
             token_id: "jti".to_owned(),
             subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
             tenant_id: "t1".to_owned(),
@@ -99,12 +114,12 @@ proptest! {
             expires_at: T0.plus(Duration::from_secs(600)),
             revoked: false,
             approval_digest: None,
-        });
+        }));
 
         let mut broker = VaultBroker::default();
         // Warm lease at T0.
-        let _ = broker.release_for_egress(
-            &CredentialReleaseRequest {
+        let _ = broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind,
                 target_backend: &target,
@@ -120,8 +135,8 @@ proptest! {
 
         // Vault goes down.
         vault.forced_error = Some(VaultError::Unavailable);
-        let outcome = broker.release_for_egress(
-            &CredentialReleaseRequest {
+        let outcome = broker.release_for_egress_verified(
+            &VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind,
                 target_backend: &target,

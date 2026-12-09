@@ -8,12 +8,13 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
-use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random, sha256};
 use tatarus_egress::{
     ApprovedEgressRequest, DestinationClass, EgressDenyReason, EgressGateway, EgressOutcome,
-    EgressPool, EgressRequest, EgressRoutePolicy, EgressTrafficKind, PartnerKeyRing,
-    PartnerMessage, PartnerMessageSignature, PartnerMessageVerifier, PartnerSignatureError,
-    PinnedEgressCredential, PinnedOrigin,
+    EgressPool, EgressRequest, EgressRoutePolicy, EgressTrafficKind, EgressTransport,
+    ForwardBinding, PartnerKeyRing, PartnerMessage, PartnerMessageSignature,
+    PartnerMessageVerifier, PartnerSignatureError, PinnedEgressCredential, PinnedOrigin,
+    SendRefusal,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -33,6 +34,33 @@ fn public_ip() -> Vec<IpAddr> {
 fn fresh_nonce() -> String {
     let raw = random::random_array::<16>().unwrap();
     b64url_encode(&raw)
+}
+
+/// The binding the enforcement hook would make over `body`, under WAL record 1.
+fn binding(body: &[u8]) -> ForwardBinding {
+    ForwardBinding::new(sha256(body), 1)
+}
+
+/// A transport that records what it was asked to send and answers with the
+/// number of bytes.
+#[derive(Default)]
+struct Recorder {
+    sent: Vec<Vec<u8>>,
+}
+
+impl EgressTransport for Recorder {
+    type Sent = usize;
+    type Error = &'static str;
+
+    fn send(
+        &mut self,
+        approved: &ApprovedEgressRequest,
+        body: &[u8],
+    ) -> Result<usize, &'static str> {
+        assert_eq!(approved.forward().body_digest(), sha256(body));
+        self.sent.push(body.to_vec());
+        Ok(body.len())
+    }
 }
 
 #[test]
@@ -73,6 +101,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
                 ("baggage".to_owned(), "internal_user=alice".to_owned()),
             ],
             body,
+            forward: binding(body),
             credential: None,
             partner_nonce: Some(&nonce_one),
             break_glass_bypass: false,
@@ -230,6 +259,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
                 resolved_ips: &ips,
                 inbound_headers: &[],
                 body,
+                forward: binding(body),
                 credential: None,
                 partner_nonce: Some(&nonce_two),
                 break_glass_bypass: false,
@@ -308,6 +338,7 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
                 ("Signature_Input".into(), "caller".into()),
             ],
             body: b"",
+            forward: binding(b""),
             credential: Some(&cred_for_a),
             partner_nonce: None,
             break_glass_bypass: false,
@@ -365,6 +396,7 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
                 resolved_ips: &ips,
                 inbound_headers: &[],
                 body: b"",
+                forward: binding(b""),
                 credential: Some(&cred_for_a),
                 partner_nonce: None,
                 break_glass_bypass: true,
@@ -460,6 +492,7 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 resolved_ips: &ips,
                 inbound_headers: &[],
                 body: b"",
+                forward: binding(b""),
                 credential: None,
                 partner_nonce: None,
                 break_glass_bypass: false,
@@ -487,6 +520,7 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 resolved_ips: &ips,
                 inbound_headers: &[],
                 body: b"{}",
+                forward: binding(b"{}"),
                 credential: None,
                 partner_nonce: None,
                 break_glass_bypass: false,
@@ -522,6 +556,7 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 resolved_ips: &ips,
                 inbound_headers: &[],
                 body: &[],
+                forward: binding(&[]),
                 credential: None,
                 partner_nonce: None,
                 break_glass_bypass: false,
@@ -570,6 +605,7 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 resolved_ips: &imds_ips,
                 inbound_headers: &[],
                 body: b"",
+                forward: binding(b""),
                 credential: None,
                 partner_nonce: None,
                 break_glass_bypass: false,
@@ -607,6 +643,7 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 resolved_ips: &ips,
                 inbound_headers: &[],
                 body: b"",
+                forward: binding(b""),
                 credential: Some(&live_cred),
                 partner_nonce: None,
                 break_glass_bypass: true,
@@ -637,6 +674,7 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
                 resolved_ips: &ips,
                 inbound_headers: &[],
                 body: b"",
+                forward: binding(b""),
                 credential: None,
                 partner_nonce: None,
                 break_glass_bypass: true,
@@ -749,6 +787,7 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
                 resolved_ips: &ips,
                 inbound_headers: &[("x-custom".to_owned(), "good\r\nX-Injected: evil".to_owned())],
                 body: b"{}",
+                forward: binding(b"{}"),
                 credential: None,
                 partner_nonce: Some(&fresh_nonce()),
                 break_glass_bypass: false,
@@ -782,6 +821,7 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
                 ("x-tatarus-partner-sig".to_owned(), "forged-sig".to_owned()),
             ],
             body: b"{}",
+            forward: binding(b"{}"),
             credential: None,
             partner_nonce: Some(&fresh_nonce()),
             break_glass_bypass: false,
@@ -847,6 +887,7 @@ fn uncredentialed_external_egress_strips_caller_auth_internal_headers_and_blocks
                 ("accept".to_owned(), "application/json".to_owned()),
             ],
             body: b"",
+            forward: binding(b""),
             credential: None,
             partner_nonce: None,
             break_glass_bypass: false,
@@ -980,9 +1021,14 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
         .is_err()
     );
 
+    // The ring holds three receipts. The first three credentialed calls are
+    // approved and recorded; the fourth and the fifth find the ring full and
+    // are refused with the credential uninjected (CR-25): no record, no
+    // action. Nothing is evicted, so the drained receipts are exactly the
+    // ones of the calls that were approved.
     for idx in 1..=5_u8 {
         let tree = txn(&format!("del-00000000-0000-4000-8000-00000000000{idx}"));
-        let EgressOutcome::Allow(approved) = gw.prepare_outbound(
+        let outcome = gw.prepare_outbound(
             &EgressRequest {
                 tenant_id: "tenant-a",
                 workload: &workload,
@@ -1000,15 +1046,32 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
                     ("content-type".to_owned(), "application/json".to_owned()),
                 ],
                 body: b"{}",
+                forward: binding(b"{}"),
                 credential: Some(&cred),
                 partner_nonce: None,
                 break_glass_bypass: false,
             },
             None,
             T0.plus(Duration::from_secs(u64::from(idx))),
-        ) else {
-            panic!("expected Allow");
+        );
+        let approved = match outcome {
+            EgressOutcome::Allow(approved) => approved,
+            EgressOutcome::Deny {
+                http_status,
+                reason,
+                detail,
+            } => {
+                assert!(idx > 3, "call {idx} refused: {detail:?}");
+                assert_eq!(http_status, 503);
+                assert_eq!(reason, Reason::RecordUnavailable);
+                assert_eq!(detail, EgressDenyReason::ReceiptNotRecorded);
+                assert_eq!(gw.total_injection_receipts_emitted(), 3);
+                continue;
+            }
         };
+        assert!(idx <= 3, "call {idx} approved with the ring full");
+        assert!(approved.credential_injected());
+        assert_eq!(approved.injection_receipt.as_ref().unwrap().intent_seq, 1);
         for stripped in [
             "mcp-param-tenant",
             "mcp_method",
@@ -1021,15 +1084,43 @@ fn enforces_bounded_receipt_ring_route_downgrade_refusal_mcp_stripping_and_per_p
             );
         }
     }
-    assert_eq!(gw.total_injection_receipts_emitted(), 5);
+    assert_eq!(gw.total_injection_receipts_emitted(), 3);
     assert_eq!(gw.injection_receipts().len(), 3);
     assert_eq!(
         gw.injection_receipts()[0].txn.as_str(),
+        "del-00000000-0000-4000-8000-000000000001"
+    );
+    assert_eq!(
+        gw.injection_receipts()[2].txn.as_str(),
         "del-00000000-0000-4000-8000-000000000003"
     );
     let drained = gw.drain_injection_receipts();
     assert_eq!(drained.len(), 3);
     assert!(gw.injection_receipts().is_empty());
+    // With the ring drained the next credentialed call is recorded and approved again.
+    let tree = txn("del-00000000-0000-4000-8000-000000000006");
+    let again = EgressRequest {
+        tenant_id: "tenant-a",
+        workload: &workload,
+        txn: &tree,
+        traffic_kind: EgressTrafficKind::ToolCall,
+        method: "POST",
+        destination: &saas_origin,
+        path_and_query: "/v1/invoke",
+        resolved_ips: &ips,
+        inbound_headers: &[],
+        body: b"{}",
+        forward: binding(b"{}"),
+        credential: Some(&cred),
+        partner_nonce: None,
+        break_glass_bypass: false,
+    };
+    assert!(matches!(
+        gw.prepare_outbound(&again, None, T0.plus(Duration::from_secs(6))),
+        EgressOutcome::Allow(_)
+    ));
+    assert_eq!(gw.total_injection_receipts_emitted(), 4);
+    assert_eq!(gw.injection_receipts().len(), 1);
 
     // 3. `F104-6`: Per-partner replay quota prevents noisy `partner-noisy` from starving `partner-honest`!
     let noisy_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
@@ -1108,6 +1199,7 @@ fn request<'a>(
         resolved_ips,
         inbound_headers: &[],
         body: b"{}",
+        forward: binding(b"{}"),
         credential: None,
         partner_nonce: None,
         break_glass_bypass: false,
@@ -2207,4 +2299,233 @@ fn register_route_returns_the_refusal_to_change_an_existing_partner_routes_partn
     );
     assert_eq!(gw.register_route(policy("partner-b")), Ok(()));
     assert_eq!(signs_as(&mut gw), "partner-b");
+}
+
+// ---- CR-13: forward by construction ------------------------------------------
+
+/// A gateway with one external SaaS route and the workload registered for it.
+fn saas_gateway() -> (EgressGateway, PinnedOrigin, SpiffeId, Txn) {
+    let origin = PinnedOrigin::parse("https://api.bound.example").unwrap();
+    let mut gw = EgressGateway::new(EgressPool::Trusted);
+    gw.register_route(EgressRoutePolicy {
+        origin: origin.clone(),
+        class: DestinationClass::ExternalRemoteSaas,
+        kind: EgressTrafficKind::ToolCall,
+        partner_id: None,
+    })
+    .unwrap();
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/bound");
+    let tree = txn("del-00000000-0000-4000-8000-0000000000aa");
+    (gw, origin, workload, tree)
+}
+
+const AUTHORISED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{"q":"a"},"name":"lookup"}}"#;
+
+/// `AUTHORISED` with one bit of one byte flipped: the same length, one byte apart.
+fn flipped() -> Vec<u8> {
+    let mut bytes = AUTHORISED.to_vec();
+    if let Some(last) = bytes.last_mut() {
+        *last ^= 0x01;
+    }
+    bytes
+}
+
+#[test]
+fn identical_bytes_are_sent_once_and_the_approval_carries_the_binding() {
+    let (mut gw, origin, workload, tree) = saas_gateway();
+    let ips = public_ip();
+    let mut req = request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips);
+    req.body = AUTHORISED;
+    req.forward = ForwardBinding::new(sha256(AUTHORISED), 42);
+    let approved = approve(&mut gw, &req);
+    assert_eq!(approved.forward(), req.forward);
+    assert_eq!(approved.forward().intent_seq(), 42);
+
+    let mut transport = Recorder::default();
+    let sent = approved.send(AUTHORISED, &mut transport);
+    assert_eq!(sent, Ok(AUTHORISED.len()));
+    assert_eq!(transport.sent, vec![AUTHORISED.to_vec()]);
+}
+
+#[test]
+fn a_single_flipped_byte_is_refused_with_nothing_sent() {
+    let (mut gw, origin, workload, tree) = saas_gateway();
+    let ips = public_ip();
+    let mut req = request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips);
+    req.body = AUTHORISED;
+    req.forward = ForwardBinding::new(sha256(AUTHORISED), 42);
+    let approved = approve(&mut gw, &req);
+
+    let mut transport = Recorder::default();
+    let flipped = flipped();
+    assert_ne!(flipped, AUTHORISED);
+    assert_eq!(
+        approved.send(&flipped, &mut transport),
+        Err(SendRefusal::BodyNotAuthorised)
+    );
+    assert_eq!(
+        approved.send(b"", &mut transport),
+        Err(SendRefusal::BodyNotAuthorised)
+    );
+    let mut longer = AUTHORISED.to_vec();
+    longer.push(b' ');
+    assert_eq!(
+        approved.send(&longer, &mut transport),
+        Err(SendRefusal::BodyNotAuthorised)
+    );
+    assert!(
+        transport.sent.is_empty(),
+        "the transport was called with a body that was not authorised"
+    );
+
+    // The authorised bytes still go, and a transport failure is passed back as such.
+    struct Down;
+    impl EgressTransport for Down {
+        type Sent = ();
+        type Error = &'static str;
+        fn send(&mut self, _: &ApprovedEgressRequest, _: &[u8]) -> Result<(), &'static str> {
+            Err("connection refused")
+        }
+    }
+    assert_eq!(
+        approved.send(AUTHORISED, &mut Down),
+        Err(SendRefusal::Transport("connection refused"))
+    );
+}
+
+#[test]
+fn a_body_that_is_not_the_bound_body_is_refused_before_approval() {
+    let (mut gw, origin, workload, tree) = saas_gateway();
+    let ips = public_ip();
+    let flipped = flipped();
+    let mut req = request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips);
+    req.body = &flipped;
+    // The hook bound the authorised body; the adapter is about to send another.
+    req.forward = ForwardBinding::new(sha256(AUTHORISED), 42);
+    match gw.prepare_outbound(&req, None, T0) {
+        EgressOutcome::Deny {
+            http_status,
+            reason,
+            detail,
+        } => {
+            assert_eq!(http_status, 403);
+            assert_eq!(reason, Reason::PolicyError);
+            assert_eq!(detail, EgressDenyReason::BodyNotAuthorised);
+        }
+        EgressOutcome::Allow(approved) => {
+            panic!("approved a body the hook did not bind: {approved:?}")
+        }
+    }
+    // A credentialed call that is refused this way emits no receipt.
+    let cred = PinnedEgressCredential::new(
+        origin.clone(),
+        "authorization",
+        "Bearer",
+        "short_lived_bound_tok".to_owned(),
+        T0.plus(Duration::from_secs(60)),
+        T0,
+    )
+    .unwrap();
+    req.credential = Some(&cred);
+    assert!(matches!(
+        gw.prepare_outbound(&req, None, T0),
+        EgressOutcome::Deny {
+            detail: EgressDenyReason::BodyNotAuthorised,
+            ..
+        }
+    ));
+    assert_eq!(gw.total_injection_receipts_emitted(), 0);
+    assert!(gw.injection_receipts().is_empty());
+}
+
+#[test]
+fn the_injection_receipt_carries_the_body_digest_and_the_decision_record() {
+    let (mut gw, origin, workload, tree) = saas_gateway();
+    let ips = public_ip();
+    let cred = PinnedEgressCredential::new(
+        origin.clone(),
+        "authorization",
+        "Bearer",
+        "short_lived_bound_tok".to_owned(),
+        T0.plus(Duration::from_secs(60)),
+        T0,
+    )
+    .unwrap();
+    let mut req = request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips);
+    req.body = AUTHORISED;
+    req.forward = ForwardBinding::new(sha256(AUTHORISED), 42);
+    req.credential = Some(&cred);
+    let approved = approve(&mut gw, &req);
+    let receipt = approved.injection_receipt.as_ref().unwrap();
+    assert_eq!(receipt.body_digest, sha256(AUTHORISED));
+    assert_eq!(receipt.intent_seq, 42);
+    assert_eq!(gw.injection_receipts(), std::slice::from_ref(receipt));
+    // The digest has one spelling, so a verifier can compare the receipt as
+    // text with the hook's record.
+    assert_eq!(
+        receipt.body_digest.to_prefixed(),
+        format!("sha256:{}", sha256(AUTHORISED).to_hex())
+    );
+    // And what is sent is what the receipt names.
+    let mut transport = Recorder::default();
+    assert_eq!(
+        approved.send(AUTHORISED, &mut transport),
+        Ok(AUTHORISED.len())
+    );
+    assert_eq!(sha256(&transport.sent[0]), receipt.body_digest);
+}
+
+#[test]
+fn a_credentialed_call_with_the_receipt_ring_full_is_refused_and_an_uncredentialed_one_is_not() {
+    let (mut gw, origin, workload, tree) = saas_gateway();
+    let mut gw = std::mem::replace(&mut gw, EgressGateway::new(EgressPool::Trusted))
+        .with_max_in_memory_receipts(1);
+    let ips = public_ip();
+    let cred = PinnedEgressCredential::new(
+        origin.clone(),
+        "authorization",
+        "Bearer",
+        "short_lived_bound_tok".to_owned(),
+        T0.plus(Duration::from_secs(60)),
+        T0,
+    )
+    .unwrap();
+    let mut req = request(&workload, &tree, EgressTrafficKind::ToolCall, &origin, &ips);
+    req.credential = Some(&cred);
+
+    // Present: the first receipt is recorded and the call approved.
+    let first = approve(&mut gw, &req);
+    assert!(first.credential_injected());
+    assert_eq!(gw.injection_receipts().len(), 1);
+
+    // Full: the next credentialed call is refused, the credential is not
+    // injected, and no receipt is written or evicted.
+    match gw.prepare_outbound(&req, None, T0) {
+        EgressOutcome::Deny {
+            http_status,
+            reason,
+            detail,
+        } => {
+            assert_eq!(http_status, 503);
+            assert_eq!(reason, Reason::RecordUnavailable);
+            assert_eq!(detail, EgressDenyReason::ReceiptNotRecorded);
+        }
+        EgressOutcome::Allow(approved) => {
+            panic!("approved with no room for its receipt: {approved:?}")
+        }
+    }
+    assert_eq!(gw.total_injection_receipts_emitted(), 1);
+    assert_eq!(gw.injection_receipts().len(), 1);
+
+    // A call that injects no credential needs no receipt and is not held up.
+    req.credential = None;
+    let plain = approve(&mut gw, &req);
+    assert!(!plain.credential_injected());
+    assert!(plain.injection_receipt.is_none());
+
+    // Draining the ring to the durable spool makes room again.
+    assert_eq!(gw.drain_injection_receipts().len(), 1);
+    req.credential = Some(&cred);
+    assert!(approve(&mut gw, &req).credential_injected());
+    assert_eq!(gw.total_injection_receipts_emitted(), 2);
 }

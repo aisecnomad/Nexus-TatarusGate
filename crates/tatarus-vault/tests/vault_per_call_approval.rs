@@ -10,13 +10,29 @@ use std::time::Duration;
 
 use tatarus_core::{BackendName, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_vault::{
-    CallHandleProof, CallerRole, CredentialKind, CredentialReleaseRequest, DelegationTokenProof,
-    ExternalVaultKind, InMemoryExternalVault, MAX_REF_LEN, MAX_TRACKED_PER_TENANT, ReleaseOutcome,
-    ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason, VaultError,
-    VaultSecretRef, compute_call_approval_digest,
+    CallHandleClaims, CallerRole, CredentialKind, DelegationTokenClaims, ExternalVaultKind,
+    InMemoryExternalVault, MAX_REF_LEN, MAX_TRACKED_PER_TENANT, ProofClaims, ReleaseOutcome,
+    ReleaseProofVerifier, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason, VaultError,
+    VaultSecretRef, VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
+    compute_call_approval_digest,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+/// A verifier that states fixed claims for any presented proof: the trust
+/// anchor of these tests, standing in for signature verification.
+struct Claims(ProofClaims);
+
+impl ReleaseProofVerifier for Claims {
+    fn verify_proof(&self, _raw_proof: &str, _now: UnixMillis) -> Option<ProofClaims> {
+        Some(self.0.clone())
+    }
+}
+
+/// The sealed proof of `claims`, as the broker takes it.
+fn sealed(claims: ProofClaims) -> VerifiedReleaseProof {
+    VerifiedReleaseProof::verify(&Claims(claims), "presented-proof", UnixMillis::EPOCH).unwrap()
+}
 
 /// Test-only transcript commitment (distinct inputs map to distinct 32-byte digests).
 fn deterministic_digest(transcript: &[u8]) -> Sha256Digest {
@@ -72,8 +88,12 @@ fn approval_for(sref: &VaultSecretRef, action_digest: &Sha256Digest) -> Sha256Di
     )
 }
 
-fn token(id: &str, expires_at: UnixMillis, approval_digest: Option<Sha256Digest>) -> ReleaseProof {
-    ReleaseProof::DelegationToken(DelegationTokenProof {
+fn token(
+    id: &str,
+    expires_at: UnixMillis,
+    approval_digest: Option<Sha256Digest>,
+) -> VerifiedReleaseProof {
+    sealed(ProofClaims::DelegationToken(DelegationTokenClaims {
         token_id: id.to_owned(),
         subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
         tenant_id: "tenant-a".to_owned(),
@@ -81,11 +101,15 @@ fn token(id: &str, expires_at: UnixMillis, approval_digest: Option<Sha256Digest>
         expires_at,
         revoked: false,
         approval_digest,
-    })
+    }))
 }
 
-fn handle(id: &str, expires_at: UnixMillis, approval_digest: Option<Sha256Digest>) -> ReleaseProof {
-    ReleaseProof::CallHandle(CallHandleProof {
+fn handle(
+    id: &str,
+    expires_at: UnixMillis,
+    approval_digest: Option<Sha256Digest>,
+) -> VerifiedReleaseProof {
+    sealed(ProofClaims::CallHandle(CallHandleClaims {
         handle_id: id.to_owned(),
         subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
         tenant_id: "tenant-a".to_owned(),
@@ -94,20 +118,20 @@ fn handle(id: &str, expires_at: UnixMillis, approval_digest: Option<Sha256Digest
         revoked: false,
         already_consumed: false,
         approval_digest,
-    })
+    }))
 }
 
 fn release(
     broker: &mut VaultBroker,
     vault: &mut InMemoryExternalVault,
     sref: &VaultSecretRef,
-    proof: &ReleaseProof,
+    proof: &VerifiedReleaseProof,
     echo: Option<Sha256Digest>,
     action_digest: Option<Sha256Digest>,
 ) -> ReleaseOutcome {
     let target = backend();
-    broker.release_for_egress(
-        &CredentialReleaseRequest {
+    broker.release_for_egress_verified(
+        &VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
             route_kind: RouteKind::ToolBackend,
             target_backend: &target,

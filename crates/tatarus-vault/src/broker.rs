@@ -70,9 +70,10 @@ pub enum RouteKind {
     ModelProvider,
 }
 
-/// Request sent by the egress boundary to [`VaultBroker::release_for_egress`].
+/// The request [`VaultBroker::release_for_egress_verified`] evaluates once the
+/// sealed proof has been opened: the crate's own shape, which no caller builds.
 #[derive(Debug, Clone)]
-pub struct CredentialReleaseRequest<'a> {
+pub(crate) struct CredentialReleaseRequest<'a> {
     /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
     pub caller_role: CallerRole,
     /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
@@ -85,6 +86,30 @@ pub struct CredentialReleaseRequest<'a> {
     pub secret_ref: Option<&'a VaultSecretRef>,
     /// Delegation token or call handle authorizing release (`ARCH-176`).
     pub proof: Option<&'a ReleaseProof>,
+    /// See [`VerifiedCredentialReleaseRequest::required_approval_digest`].
+    pub required_approval_digest: Option<Sha256Digest>,
+    /// See [`VerifiedCredentialReleaseRequest::action_digest`].
+    pub action_digest: Option<Sha256Digest>,
+}
+
+/// Request sent by the egress boundary to [`VaultBroker::release_for_egress_verified`],
+/// the one release path, with a sealed [`VerifiedReleaseProof`] (`F101-3`,
+/// `TG-AUD-019`, CR-25). There is no path that takes a raw proof: a proof the
+/// broker reads is one a [`crate::ReleaseProofVerifier`] produced, unaltered.
+#[derive(Debug, Clone)]
+pub struct VerifiedCredentialReleaseRequest<'a> {
+    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
+    pub caller_role: CallerRole,
+    /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
+    pub route_kind: RouteKind,
+    /// Target backend receiving the outbound call.
+    pub target_backend: &'a BackendName,
+    /// Whether this target needs a brokered third-party credential (`ARCH-179`).
+    pub requires_brokered_credential: bool,
+    /// External vault secret reference (present when `requires_brokered_credential`).
+    pub secret_ref: Option<&'a VaultSecretRef>,
+    /// Sealed authorization proof produced by a [`crate::ReleaseProofVerifier`].
+    pub proof: Option<&'a VerifiedReleaseProof>,
     /// Optional caller assertion of the approval digest `H` the proof must
     /// carry. It can only tighten a release: on a route registered through
     /// [`VaultBroker::require_approval_for_route`] or
@@ -100,28 +125,6 @@ pub struct CredentialReleaseRequest<'a> {
     /// it is about to forward and never copy it from caller or agent input:
     /// the broker can recompute `H` from the value it is given but cannot
     /// check that the value describes the request actually sent.
-    pub action_digest: Option<Sha256Digest>,
-}
-
-/// Request sent by the egress boundary to [`VaultBroker::release_for_egress_verified`]
-/// using a sealed [`VerifiedReleaseProof`] (`F101-3`, `TG-AUD-019`).
-#[derive(Debug, Clone)]
-pub struct VerifiedCredentialReleaseRequest<'a> {
-    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
-    pub caller_role: CallerRole,
-    /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
-    pub route_kind: RouteKind,
-    /// Target backend receiving the outbound call.
-    pub target_backend: &'a BackendName,
-    /// Whether this target needs a brokered third-party credential (`ARCH-179`).
-    pub requires_brokered_credential: bool,
-    /// External vault secret reference (present when `requires_brokered_credential`).
-    pub secret_ref: Option<&'a VaultSecretRef>,
-    /// Sealed authorization proof produced by a [`crate::ReleaseProofVerifier`].
-    pub proof: Option<&'a VerifiedReleaseProof>,
-    /// Optional caller assertion of the approval digest `H` the proof must carry.
-    pub required_approval_digest: Option<Sha256Digest>,
-    /// Digest of the concrete action this release serves (`CCA-005`, `NTG-SWARM-002`).
     pub action_digest: Option<Sha256Digest>,
 }
 
@@ -259,7 +262,7 @@ pub struct VaultOutage {
     pub detail: VaultError,
 }
 
-/// Outcome of [`VaultBroker::release_for_egress`].
+/// Outcome of [`VaultBroker::release_for_egress_verified`].
 #[derive(Debug)]
 pub enum ReleaseOutcome {
     /// Target route does not need a brokered credential (`ARCH-179`); zero
@@ -306,18 +309,18 @@ fn single_use_entry(proof: &ReleaseProof) -> Option<(SingleUseKey, UnixMillis)> 
         ReleaseProof::CallHandle(h) => Some((
             (
                 SingleUseKind::CallHandle,
-                h.tenant_id.clone(),
-                h.handle_id.clone(),
+                h.tenant_id().to_owned(),
+                h.handle_id().to_owned(),
             ),
-            h.expires_at,
+            h.expires_at(),
         )),
-        ReleaseProof::DelegationToken(t) if t.approval_digest.is_some() => Some((
+        ReleaseProof::DelegationToken(t) if t.approval_digest().is_some() => Some((
             (
                 SingleUseKind::DelegationToken,
-                t.tenant_id.clone(),
-                t.token_id.clone(),
+                t.tenant_id().to_owned(),
+                t.token_id().to_owned(),
             ),
-            t.expires_at,
+            t.expires_at(),
         )),
         ReleaseProof::DelegationToken(_) => None,
     }
@@ -433,7 +436,7 @@ impl VaultBroker {
 
     /// Marks `(backend, secret_ref)` as requiring a verified human-approval
     /// digest `H` on every release (`NTG-SWARM-002`). The broker recomputes `H`
-    /// from [`CredentialReleaseRequest::action_digest`] per call, so a caller
+    /// from [`VerifiedCredentialReleaseRequest::action_digest`] per call, so a caller
     /// can neither omit nor echo the expected value (`CCA-005`).
     pub fn require_approval_for_route(
         &mut self,
@@ -492,10 +495,13 @@ impl VaultBroker {
         self.max_credential_ttl
     }
 
-    /// Evaluates a sealed [`VerifiedCredentialReleaseRequest`] (requiring a
-    /// [`VerifiedReleaseProof`] minted by a [`crate::ReleaseProofVerifier`]) and
-    /// releases a short-lived third-party credential strictly for egress injection
-    /// at explicit timestamp `now` (`F101-3`, `TG-AUD-019`).
+    /// Evaluates a [`VerifiedCredentialReleaseRequest`], whose proof is a
+    /// [`VerifiedReleaseProof`] minted by a [`crate::ReleaseProofVerifier`], and
+    /// releases a short-lived third-party credential strictly for egress
+    /// injection at explicit timestamp `now` (`F101-3`, `TG-AUD-019`).
+    ///
+    /// This is the one release path (CR-25). A proof reaches it sealed, as the
+    /// verifier stated it; no path takes a proof a caller built or changed.
     pub fn release_for_egress_verified(
         &mut self,
         request: &VerifiedCredentialReleaseRequest<'_>,
@@ -512,12 +518,12 @@ impl VaultBroker {
             required_approval_digest: request.required_approval_digest,
             action_digest: request.action_digest,
         };
-        self.release_for_egress(&inner_request, vault, now)
+        self.release(&inner_request, vault, now)
     }
 
     /// Evaluates authorization proofs and releases a short-lived third-party
     /// credential strictly for egress injection at explicit timestamp `now`.
-    pub fn release_for_egress(
+    fn release(
         &mut self,
         request: &CredentialReleaseRequest<'_>,
         vault: &mut dyn ExternalVaultPort,
@@ -567,11 +573,7 @@ impl VaultBroker {
                 detail: VaultDenyReason::ExpiredProof,
             };
         }
-        let proof_id = match proof {
-            ReleaseProof::CallHandle(handle) => handle.handle_id.as_str(),
-            ReleaseProof::DelegationToken(token) => token.token_id.as_str(),
-        };
-        if !is_valid_proof_id(proof_id) {
+        if !is_valid_proof_id(proof.id()) {
             return ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyError,
@@ -603,7 +605,7 @@ impl VaultBroker {
         if let Some((key, _)) = &single_use {
             let handle_flagged = matches!(
                 proof,
-                ReleaseProof::CallHandle(handle) if handle.already_consumed
+                ReleaseProof::CallHandle(handle) if handle.already_consumed()
             );
             if handle_flagged
                 || self

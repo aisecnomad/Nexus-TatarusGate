@@ -10,13 +10,29 @@ use std::time::Duration;
 
 use tatarus_core::{BackendName, Reason, Subject, UnixMillis};
 use tatarus_vault::{
-    CallHandleProof, CallerRole, CredentialKind, CredentialReleaseRequest, DelegationTokenProof,
-    ExternalVaultKind, InMemoryExternalVault, MAX_REF_LEN, MAX_SINGLE_USE_PROOF_LIFETIME,
-    MAX_TRACKED_CALL_HANDLES, MAX_TRACKED_PER_TENANT, ReleaseOutcome, ReleaseProof, RouteKind,
-    StoredVaultSecret, VaultBroker, VaultDenyReason, VaultError, VaultSecretRef,
+    CallHandleClaims, CallerRole, CredentialKind, DelegationTokenClaims, ExternalVaultKind,
+    InMemoryExternalVault, MAX_REF_LEN, MAX_SINGLE_USE_PROOF_LIFETIME, MAX_TRACKED_CALL_HANDLES,
+    MAX_TRACKED_PER_TENANT, ProofClaims, ReleaseOutcome, ReleaseProof, ReleaseProofVerifier,
+    RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason, VaultError, VaultSecretRef,
+    VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+/// A verifier that states fixed claims for any presented proof: the trust
+/// anchor of these tests, standing in for signature verification.
+struct Claims(ProofClaims);
+
+impl ReleaseProofVerifier for Claims {
+    fn verify_proof(&self, _raw_proof: &str, _now: UnixMillis) -> Option<ProofClaims> {
+        Some(self.0.clone())
+    }
+}
+
+/// The sealed proof of `claims`, as the broker takes it.
+fn sealed(claims: ProofClaims) -> VerifiedReleaseProof {
+    VerifiedReleaseProof::verify(&Claims(claims), "presented-proof", UnixMillis::EPOCH).unwrap()
+}
 const TENANT_A: &str = "tenant-a";
 const TENANT_B: &str = "tenant-b";
 
@@ -58,8 +74,8 @@ fn vault_with_secret(sref: &VaultSecretRef) -> InMemoryExternalVault {
     vault_with_secrets(&[sref])
 }
 
-fn handle_for(tenant: &str, id: &str, expires_at: UnixMillis) -> ReleaseProof {
-    ReleaseProof::CallHandle(CallHandleProof {
+fn handle_for(tenant: &str, id: &str, expires_at: UnixMillis) -> VerifiedReleaseProof {
+    sealed(ProofClaims::CallHandle(CallHandleClaims {
         handle_id: id.to_owned(),
         subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
         tenant_id: tenant.to_owned(),
@@ -68,10 +84,10 @@ fn handle_for(tenant: &str, id: &str, expires_at: UnixMillis) -> ReleaseProof {
         revoked: false,
         already_consumed: false,
         approval_digest: None,
-    })
+    }))
 }
 
-fn handle(id: &str, expires_at: UnixMillis) -> ReleaseProof {
+fn handle(id: &str, expires_at: UnixMillis) -> VerifiedReleaseProof {
     handle_for(TENANT_A, id, expires_at)
 }
 
@@ -79,13 +95,13 @@ fn release(
     broker: &mut VaultBroker,
     vault: &mut InMemoryExternalVault,
     sref: &VaultSecretRef,
-    proof: &ReleaseProof,
+    proof: &VerifiedReleaseProof,
     route_kind: RouteKind,
     now: UnixMillis,
 ) -> ReleaseOutcome {
     let target = backend();
-    broker.release_for_egress(
-        &CredentialReleaseRequest {
+    broker.release_for_egress_verified(
+        &VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
             route_kind,
             target_backend: &target,
@@ -379,8 +395,8 @@ fn a_single_use_proof_cannot_claim_a_life_past_the_mint_bound() {
 }
 
 /// An approval-bound delegation token of tenant A: single-use on every route.
-fn approval_token(id: &str, expires_at: UnixMillis) -> ReleaseProof {
-    ReleaseProof::DelegationToken(DelegationTokenProof {
+fn approval_token(id: &str, expires_at: UnixMillis) -> VerifiedReleaseProof {
+    sealed(ProofClaims::DelegationToken(DelegationTokenClaims {
         token_id: id.to_owned(),
         subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
         tenant_id: TENANT_A.to_owned(),
@@ -388,7 +404,7 @@ fn approval_token(id: &str, expires_at: UnixMillis) -> ReleaseProof {
         expires_at,
         revoked: false,
         approval_digest: Some(tatarus_core::Sha256Digest::from_bytes([0x5A; 32])),
-    })
+    }))
 }
 
 #[test]
@@ -458,16 +474,27 @@ fn a_handle_flagged_as_already_consumed_is_refused_before_the_vault() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
     let mut broker = VaultBroker::default();
-    let ReleaseProof::CallHandle(mut flagged) = handle("flagged", T0.plus(Duration::from_secs(30)))
-    else {
-        panic!("handle() builds a call handle");
+    // The verifier states that the handle was already redeemed; the sealed
+    // proof carries that statement and nobody can clear it afterwards.
+    let flagged = sealed(ProofClaims::CallHandle(CallHandleClaims {
+        handle_id: "flagged".to_owned(),
+        subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
+        tenant_id: "tenant-a".to_owned(),
+        target_backend: backend(),
+        expires_at: T0.plus(Duration::from_secs(30)),
+        revoked: false,
+        already_consumed: true,
+        approval_digest: None,
+    }));
+    let ReleaseProof::CallHandle(inner) = flagged.as_proof() else {
+        panic!("a call handle was sealed");
     };
-    flagged.already_consumed = true;
+    assert!(inner.already_consumed());
     let out = release(
         &mut broker,
         &mut vault,
         &sref,
-        &ReleaseProof::CallHandle(flagged),
+        &flagged,
         RouteKind::ToolBackend,
         T0,
     );

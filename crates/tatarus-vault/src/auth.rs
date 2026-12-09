@@ -201,7 +201,7 @@ where
     sha256_fn(&transcript)
 }
 
-/// Validates a `CallHandleProof::handle_id` or `DelegationTokenProof::token_id`
+/// Validates a call handle identifier or a delegation token identifier ([`ReleaseProof::id`])
 /// against length (`1..=MAX_REF_LEN`) and visible ASCII characters (`CCA-015`).
 #[must_use]
 pub fn is_valid_proof_id(id: &str) -> bool {
@@ -218,9 +218,15 @@ pub enum CallerRole {
     AgentWorkload,
 }
 
-/// Verified delegation token proof presented at egress (`ARCH-176`).
+/// What a verifier states about a delegation token it has verified: the
+/// claims a [`DelegationTokenProof`] is sealed from (`ARCH-176`).
+///
+/// This is the one shape with public fields, and it authorises nothing: the
+/// broker takes only a [`VerifiedReleaseProof`], which is made from claims
+/// solely by [`VerifiedReleaseProof::verify`], after a
+/// [`ReleaseProofVerifier`] has produced them for a presented proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DelegationTokenProof {
+pub struct DelegationTokenClaims {
     /// Unique token identifier (`jti`).
     pub token_id: String,
     /// Authenticated delegation subject.
@@ -237,9 +243,11 @@ pub struct DelegationTokenProof {
     pub approval_digest: Option<Sha256Digest>,
 }
 
-/// Verified sandbox call-handle proof presented at egress (`ARCH-176`).
+/// What a verifier states about a sandbox call handle it has verified: the
+/// claims a [`CallHandleProof`] is sealed from (`ARCH-176`). See
+/// [`DelegationTokenClaims`] for what claims are and are not.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallHandleProof {
+pub struct CallHandleClaims {
     /// Opaque handle identifier.
     pub handle_id: String,
     /// Authenticated delegation subject.
@@ -258,7 +266,193 @@ pub struct CallHandleProof {
     pub approval_digest: Option<Sha256Digest>,
 }
 
+/// The claims a [`ReleaseProofVerifier`] states for a presented proof
+/// (`ARCH-176`). Sealed into a [`VerifiedReleaseProof`] by
+/// [`VerifiedReleaseProof::verify`] and accepted by the broker in no other
+/// form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofClaims {
+    /// A delegation token the verifier checked.
+    DelegationToken(DelegationTokenClaims),
+    /// A call handle the verifier checked.
+    CallHandle(CallHandleClaims),
+}
+
+/// Verified delegation token proof presented at egress (`ARCH-176`).
+///
+/// Opaque: its fields are read through methods and written by nobody. It is
+/// made only inside this crate, from [`DelegationTokenClaims`] a
+/// [`ReleaseProofVerifier`] produced, so a proof the broker reads is the
+/// proof that verified. Neither of these compiles outside the crate:
+///
+/// ```compile_fail,E0451
+/// fn forge(subject: tatarus_core::Subject) -> tatarus_vault::DelegationTokenProof {
+///     tatarus_vault::DelegationTokenProof {
+///         token_id: "jti".to_owned(),
+///         subject,
+///         tenant_id: "t".to_owned(),
+///         audience: tatarus_core::BackendName::parse("b").unwrap(),
+///         expires_at: tatarus_core::UnixMillis(0),
+///         revoked: false,
+///         approval_digest: None,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn unrevoke(proof: &mut tatarus_vault::DelegationTokenProof) {
+///     proof.revoked = false;
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationTokenProof {
+    token_id: String,
+    subject: Subject,
+    tenant_id: String,
+    audience: BackendName,
+    expires_at: UnixMillis,
+    revoked: bool,
+    approval_digest: Option<Sha256Digest>,
+}
+
+impl DelegationTokenProof {
+    /// Unique token identifier (`jti`).
+    #[must_use]
+    pub fn token_id(&self) -> &str {
+        &self.token_id
+    }
+
+    /// Authenticated delegation subject.
+    #[must_use]
+    pub const fn subject(&self) -> &Subject {
+        &self.subject
+    }
+
+    /// Tenant owning the token.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    /// Audience backend this token was minted for.
+    #[must_use]
+    pub const fn audience(&self) -> &BackendName {
+        &self.audience
+    }
+
+    /// Token expiration timestamp (`exp`).
+    #[must_use]
+    pub const fn expires_at(&self) -> UnixMillis {
+        self.expires_at
+    }
+
+    /// Whether the token or its delegation tree has been revoked.
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// Verified approval digest `H`, when the target call required approval.
+    #[must_use]
+    pub const fn approval_digest(&self) -> Option<Sha256Digest> {
+        self.approval_digest
+    }
+}
+
+/// Verified sandbox call-handle proof presented at egress (`ARCH-176`).
+///
+/// Opaque, like [`DelegationTokenProof`]: made only inside this crate from
+/// [`CallHandleClaims`] a verifier produced, read through methods, and
+/// altered by nobody. A handle that was redeemed cannot be made fresh again:
+///
+/// ```compile_fail,E0616
+/// fn replay(proof: &mut tatarus_vault::CallHandleProof) {
+///     proof.already_consumed = false;
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// fn forge(subject: tatarus_core::Subject) -> tatarus_vault::CallHandleProof {
+///     tatarus_vault::CallHandleProof {
+///         handle_id: "ch".to_owned(),
+///         subject,
+///         tenant_id: "t".to_owned(),
+///         target_backend: tatarus_core::BackendName::parse("b").unwrap(),
+///         expires_at: tatarus_core::UnixMillis(0),
+///         revoked: false,
+///         already_consumed: false,
+///         approval_digest: None,
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallHandleProof {
+    handle_id: String,
+    subject: Subject,
+    tenant_id: String,
+    target_backend: BackendName,
+    expires_at: UnixMillis,
+    revoked: bool,
+    already_consumed: bool,
+    approval_digest: Option<Sha256Digest>,
+}
+
+impl CallHandleProof {
+    /// Opaque handle identifier.
+    #[must_use]
+    pub fn handle_id(&self) -> &str {
+        &self.handle_id
+    }
+
+    /// Authenticated delegation subject.
+    #[must_use]
+    pub const fn subject(&self) -> &Subject {
+        &self.subject
+    }
+
+    /// Tenant owning the handle.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    /// Target backend bound to this call handle.
+    #[must_use]
+    pub const fn target_backend(&self) -> &BackendName {
+        &self.target_backend
+    }
+
+    /// Handle expiration timestamp.
+    #[must_use]
+    pub const fn expires_at(&self) -> UnixMillis {
+        self.expires_at
+    }
+
+    /// Whether this call handle has been revoked.
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// Whether this single-use call handle has already been redeemed.
+    #[must_use]
+    pub const fn already_consumed(&self) -> bool {
+        self.already_consumed
+    }
+
+    /// Verified approval digest `H`, when the sandboxed call required approval (`NTG-SWARM-002`).
+    #[must_use]
+    pub const fn approval_digest(&self) -> Option<Sha256Digest> {
+        self.approval_digest
+    }
+}
+
 /// Proof authorizing a credential release at egress (`ARCH-176`).
+///
+/// A read-only view: both variants hold an opaque proof that only this crate
+/// makes, from claims a [`ReleaseProofVerifier`] produced, so no code outside
+/// the crate can build or alter one. The broker accepts it only inside a
+/// [`VerifiedReleaseProof`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseProof {
     /// Valid delegation token verified by the gateway.
@@ -268,9 +462,44 @@ pub enum ReleaseProof {
 }
 
 impl ReleaseProof {
+    /// Seals the claims a verifier stated. The only constructor, and it is
+    /// the crate's: [`VerifiedReleaseProof::verify`] is the one caller.
+    pub(crate) fn from_claims(claims: ProofClaims) -> Self {
+        match claims {
+            ProofClaims::DelegationToken(c) => Self::DelegationToken(DelegationTokenProof {
+                token_id: c.token_id,
+                subject: c.subject,
+                tenant_id: c.tenant_id,
+                audience: c.audience,
+                expires_at: c.expires_at,
+                revoked: c.revoked,
+                approval_digest: c.approval_digest,
+            }),
+            ProofClaims::CallHandle(c) => Self::CallHandle(CallHandleProof {
+                handle_id: c.handle_id,
+                subject: c.subject,
+                tenant_id: c.tenant_id,
+                target_backend: c.target_backend,
+                expires_at: c.expires_at,
+                revoked: c.revoked,
+                already_consumed: c.already_consumed,
+                approval_digest: c.approval_digest,
+            }),
+        }
+    }
+
+    /// The identifier of the proof: the token's `jti` or the handle's id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::DelegationToken(t) => &t.token_id,
+            Self::CallHandle(h) => &h.handle_id,
+        }
+    }
+
     /// Subject bound to this proof.
     #[must_use]
-    pub fn subject(&self) -> &Subject {
+    pub const fn subject(&self) -> &Subject {
         match self {
             Self::DelegationToken(t) => &t.subject,
             Self::CallHandle(h) => &h.subject,
@@ -288,7 +517,7 @@ impl ReleaseProof {
 
     /// Backend audience bound to this proof.
     #[must_use]
-    pub fn target_backend(&self) -> &BackendName {
+    pub const fn target_backend(&self) -> &BackendName {
         match self {
             Self::DelegationToken(t) => &t.audience,
             Self::CallHandle(h) => &h.target_backend,
@@ -323,27 +552,36 @@ impl ReleaseProof {
     }
 }
 
-/// Cryptographic verifier boundary producing a sealed [`VerifiedReleaseProof`]
-/// (`F101-3`, `TG-AUD-019`).
+/// Cryptographic verifier boundary producing the claims a
+/// [`VerifiedReleaseProof`] is sealed from (`F101-3`, `TG-AUD-019`).
 ///
 /// Production adapters implement this trait using signature-verified delegation
 /// tokens (`tatarus-token::verify`) and server-side authenticated dispatch-record
-/// call handles so raw callers cannot fabricate mutable [`ReleaseProof`] structs.
+/// call handles. The verifier is the trust anchor: what it states is what the
+/// broker enforces. Everything after it is sealed, so a caller can neither
+/// fabricate a proof the verifier did not state nor alter one it did.
 pub trait ReleaseProofVerifier {
-    /// Verifies `raw_proof` at `now` and returns the authenticated [`ReleaseProof`]
-    /// if valid, or `None` if signature, key binding, revocation, or handle lookup fails.
-    fn verify_proof(&self, raw_proof: &str, now: UnixMillis) -> Option<ReleaseProof>;
+    /// Verifies `raw_proof` at `now` and returns what it says, or `None` if
+    /// signature, key binding, revocation, or handle lookup fails.
+    fn verify_proof(&self, raw_proof: &str, now: UnixMillis) -> Option<ProofClaims>;
 }
 
 /// Cryptographically authenticated [`ReleaseProof`] sealed against external
-/// struct fabrication (`F101-3`, `TG-AUD-019`).
+/// struct fabrication and alteration (`F101-3`, `TG-AUD-019`).
 ///
 /// Outside `tatarus-vault`, a `VerifiedReleaseProof` can ONLY be produced by
-/// [`VerifiedReleaseProof::verify`] through a [`ReleaseProofVerifier`]:
+/// [`VerifiedReleaseProof::verify`] through a [`ReleaseProofVerifier`], and
+/// the proof inside it can only be read:
 ///
 /// ```compile_fail,E0451
 /// fn forge(inner: tatarus_vault::ReleaseProof) -> tatarus_vault::VerifiedReleaseProof {
 ///     tatarus_vault::VerifiedReleaseProof { inner }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn swap(verified: &mut tatarus_vault::VerifiedReleaseProof, other: tatarus_vault::ReleaseProof) {
+///     verified.inner = other;
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,16 +591,16 @@ pub struct VerifiedReleaseProof {
 
 impl VerifiedReleaseProof {
     /// Verifies `raw_proof` through `verifier` at `now`, returning a sealed
-    /// [`VerifiedReleaseProof`] on success.
+    /// [`VerifiedReleaseProof`] of the claims it stated on success.
     #[must_use]
     pub fn verify(
         verifier: &dyn ReleaseProofVerifier,
         raw_proof: &str,
         now: UnixMillis,
     ) -> Option<Self> {
-        verifier
-            .verify_proof(raw_proof, now)
-            .map(|inner| Self { inner })
+        verifier.verify_proof(raw_proof, now).map(|claims| Self {
+            inner: ReleaseProof::from_claims(claims),
+        })
     }
 
     /// Read-only view of the authenticated [`ReleaseProof`].
