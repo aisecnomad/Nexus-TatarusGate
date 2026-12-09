@@ -8,10 +8,13 @@ use std::time::Duration;
 use proptest::prelude::*;
 use tatarus_core::{BackendName, Subject, UnixMillis};
 use tatarus_vault::{
-    CallerRole, CredentialKind, CredentialReleaseRequest, DelegationTokenProof, ExternalVaultKind,
-    InMemoryExternalVault, ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker,
-    VaultError, VaultSecretRef,
+    CallerRole, CredentialKind, DelegationTokenProof, ExternalVaultKind, InMemoryExternalVault,
+    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultError,
+    VaultSecretRef, VerifiedCredentialReleaseRequest,
 };
+
+mod common;
+use common::ProofIssuer;
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 
@@ -33,25 +36,25 @@ proptest! {
         );
         vault.simulated_latency = Duration::from_millis(latency_ms);
 
-        let tok = ReleaseProof::DelegationToken(DelegationTokenProof {
+        let mut issuer = ProofIssuer::new();
+        let tok = issuer.issue(ReleaseProof::DelegationToken(DelegationTokenProof {
             token_id: "jti".to_owned(),
             subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
             tenant_id: "t1".to_owned(),
             audience: target.clone(),
             expires_at: T0.plus(Duration::from_secs(300)),
-            revoked: false,
             approval_digest: None,
-        });
+        }));
 
         let mut broker = VaultBroker::default();
-        let outcome = broker.release_for_egress(
-            &CredentialReleaseRequest {
+        let outcome = broker.release_for_egress_verified(
+            VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind: RouteKind::ToolBackend,
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: Some(&tok),
+                proof: issuer.verify(&tok, T0),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -91,26 +94,30 @@ proptest! {
                 expires_at: T0.plus(Duration::from_secs(300)),
             },
         );
-        let tok = ReleaseProof::DelegationToken(DelegationTokenProof {
+        let mut issuer = ProofIssuer::new();
+        let tok = issuer.issue(ReleaseProof::DelegationToken(DelegationTokenProof {
             token_id: "jti".to_owned(),
             subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
             tenant_id: "t1".to_owned(),
             audience: target.clone(),
             expires_at: T0.plus(Duration::from_secs(600)),
-            revoked: false,
             approval_digest: None,
-        });
+        }));
 
         let mut broker = VaultBroker::default();
+        // The route is a registered model route; what varies is the kind the
+        // request declares, and a request that declares a tool backend never
+        // uses the lease (`EM-05`).
+        broker.register_model_route(target.clone(), &sref);
         // Warm lease at T0.
-        let _ = broker.release_for_egress(
-            &CredentialReleaseRequest {
+        let _ = broker.release_for_egress_verified(
+            VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind,
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: Some(&tok),
+                proof: issuer.verify(&tok, T0),
                 required_approval_digest: None,
                 action_digest: None,
             },
@@ -120,14 +127,14 @@ proptest! {
 
         // Vault goes down.
         vault.forced_error = Some(VaultError::Unavailable);
-        let outcome = broker.release_for_egress(
-            &CredentialReleaseRequest {
+        let outcome = broker.release_for_egress_verified(
+            VerifiedCredentialReleaseRequest {
                 caller_role: CallerRole::EgressGateway,
                 route_kind,
                 target_backend: &target,
                 requires_brokered_credential: true,
                 secret_ref: Some(&sref),
-                proof: Some(&tok),
+                proof: issuer.verify(&tok, T0.plus(Duration::from_millis(elapsed_ms))),
                 required_approval_digest: None,
                 action_digest: None,
             },

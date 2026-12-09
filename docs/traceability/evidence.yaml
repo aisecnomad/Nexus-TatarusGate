@@ -91,7 +91,7 @@ evidence:
   tests:
   - tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed
   - tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug
-  shows: '`VaultBroker::release_for_egress` refuses any direct request from `CallerRole::AgentWorkload`
+  shows: '`VaultBroker::release_for_egress_verified` refuses any direct request from `CallerRole::AgentWorkload`
     (403 `DirectAgentReadForbidden`) with zero vault calls. Released `EgressCredential` values zeroize
     on drop, redact in `Debug`, omit `Display`/`Serialize`, and scrub echoed canary credentials from agent-visible
     responses via `scrub_agent_visible_text`.
@@ -104,7 +104,7 @@ evidence:
   covers: partial
   tests:
   - tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs
-  shows: '`VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort`
+  shows: '`VaultBroker::release_for_egress_verified` fetches third-party credentials through `ExternalVaultPort`
     for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats
     them strictly for egress header injection.
 
@@ -149,14 +149,15 @@ evidence:
   covers: partial
   tests:
   - tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs
-  shows: '`VaultBroker::release_for_egress` releases a credential for a valid unexpired delegation token
+  shows: '`VaultBroker::release_for_egress_verified` releases a credential for a valid unexpired delegation token
     or call handle matching tenant, audience and optional approval digest `H`, and refuses missing proof,
     expired token, revoked handle, consumed handle, audience mismatch and tenant mismatch with zero vault
     calls.
 
     '
-  not_shown: 'Cryptographic verification of the presented delegation token JWS and call-handle MAC inside
-    the broker (the caller supplies already-verified proof structs).
+  not_shown: 'Cryptographic verification of the presented delegation token JWS and call-handle MAC. The
+    broker takes only a sealed `VerifiedReleaseProof`, which a `ReleaseProofVerifier` port produces; the
+    repository has no production implementation of that port.
 
     '
 - requirement: ARCH-177
@@ -176,7 +177,7 @@ evidence:
   covers: partial
   tests:
   - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
-  shows: 'When `requires_brokered_credential` is `false`, `VaultBroker::release_for_egress` returns `ReleaseOutcome::NotRequired`
+  shows: 'When `requires_brokered_credential` is `false`, `VaultBroker::release_for_egress_verified` returns `ReleaseOutcome::NotRequired`
     and issues zero calls to `ExternalVaultPort`; when `true`, it issues one release call at egress.
 
     '
@@ -4565,7 +4566,7 @@ evidence:
   tests:
   - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
   - tatarus-vault::property_invariants::deadline_is_strictly_250_ms
-  shows: '`VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed
+  shows: '`VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress_verified` accepts replies with `elapsed
     <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout`
     (HTTP 503).
 
@@ -4579,7 +4580,7 @@ evidence:
   - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
   - tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease
   shows: 'When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route,
-    `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable`
+    `VaultBroker::release_for_egress_verified` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable`
     and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential.
 
     '

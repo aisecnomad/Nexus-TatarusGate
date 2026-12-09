@@ -87,7 +87,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `VaultBroker::release_for_egress` refuses any direct request from `CallerRole::AgentWorkload` (403 `DirectAgentReadForbidden`) with zero vault calls. Released `EgressCredential` values zeroize on drop, redact in `Debug`, omit `Display`/`Serialize`, and scrub echoed canary credentials from agent-visible responses via `scrub_agent_visible_text`.
+**Shows.** `VaultBroker::release_for_egress_verified` refuses any direct request from `CallerRole::AgentWorkload` (403 `DirectAgentReadForbidden`) with zero vault calls. Released `EgressCredential` values zeroize on drop, redact in `Debug`, omit `Display`/`Serialize`, and scrub echoed canary credentials from agent-visible responses via `scrub_agent_visible_text`.
 
 **Does not show.** Running a live egress proxy and external API fixture with end-to-end model-context capture.
 
@@ -99,7 +99,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort` for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats them strictly for egress header injection.
+**Shows.** `VaultBroker::release_for_egress_verified` fetches third-party credentials through `ExternalVaultPort` for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats them strictly for egress header injection.
 
 **Does not show.** Live network adapters to external vault products and the Phase 4 native Token Vault store.
 
@@ -135,9 +135,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `VaultBroker::release_for_egress` releases a credential for a valid unexpired delegation token or call handle matching tenant, audience and optional approval digest `H`, and refuses missing proof, expired token, revoked handle, consumed handle, audience mismatch and tenant mismatch with zero vault calls.
+**Shows.** `VaultBroker::release_for_egress_verified` releases a credential for a valid unexpired delegation token or call handle matching tenant, audience and optional approval digest `H`, and refuses missing proof, expired token, revoked handle, consumed handle, audience mismatch and tenant mismatch with zero vault calls.
 
-**Does not show.** Cryptographic verification of the presented delegation token JWS and call-handle MAC inside the broker (the caller supplies already-verified proof structs).
+**Does not show.** Cryptographic verification of the presented delegation token JWS and call-handle MAC. The broker takes only a sealed `VerifiedReleaseProof`, which a `ReleaseProofVerifier` port produces; the repository has no production implementation of that port.
 
 Tests:
 - `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
@@ -158,7 +158,7 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** When `requires_brokered_credential` is `false`, `VaultBroker::release_for_egress` returns `ReleaseOutcome::NotRequired` and issues zero calls to `ExternalVaultPort`; when `true`, it issues one release call at egress.
+**Shows.** When `requires_brokered_credential` is `false`, `VaultBroker::release_for_egress_verified` returns `ReleaseOutcome::NotRequired` and issues zero calls to `ExternalVaultPort`; when `true`, it issues one release call at egress.
 
 **Does not show.** Distributed tracing spans across a deployed gateway egress proxy.
 
@@ -3705,7 +3705,7 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout` (HTTP 503).
+**Shows.** `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress_verified` accepts replies with `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout` (HTTP 503).
 
 **Does not show.** Measuring wall-clock network timeouts against a live delayed external vault server.
 
@@ -3717,7 +3717,7 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route, `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential.
+**Shows.** When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route, `VaultBroker::release_for_egress_verified` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential.
 
 **Does not show.** Stopping a live external vault server behind a running egress proxy.
 

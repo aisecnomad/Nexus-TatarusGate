@@ -66,16 +66,36 @@ pub enum RouteKind {
     /// Tool backend: ALWAYS fails closed with 503 during vault outage (`DEP-121`).
     ToolBackend,
     /// Model provider: may continue on one existing 60-second lease during
-    /// vault outage (`DEP-122`), and fails closed with 503 once it ends.
+    /// vault outage (`DEP-122`), and fails closed with 503 once it ends. Only
+    /// for a route registered through [`VaultBroker::register_model_route`].
     ModelProvider,
 }
 
-/// Request sent by the egress boundary to [`VaultBroker::release_for_egress`].
-#[derive(Debug, Clone)]
-pub struct CredentialReleaseRequest<'a> {
+/// Request sent by the egress boundary to
+/// [`VaultBroker::release_for_egress_verified`], the only way to ask for a
+/// credential (`F101-3`, `TG-AUD-019`, `EM-05`).
+///
+/// The request owns its [`VerifiedReleaseProof`], so one verification serves
+/// one release attempt and the request is not `Clone`. No request type carries
+/// unsealed claims:
+///
+/// ```compile_fail,E0432
+/// use tatarus_vault::CredentialReleaseRequest;
+/// ```
+#[derive(Debug)]
+pub struct VerifiedCredentialReleaseRequest<'a> {
     /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
+    ///
+    /// The broker cannot authenticate its caller. The host sets this from the
+    /// peer it authenticated on the transport, never from request content.
     pub caller_role: CallerRole,
     /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
+    ///
+    /// It can only tighten a release. [`RouteKind::ModelProvider`] takes
+    /// effect only on a route registered through
+    /// [`VaultBroker::register_model_route`]; on any other route, and whenever
+    /// this says [`RouteKind::ToolBackend`], the release is a tool backend's
+    /// (`EM-05`).
     pub route_kind: RouteKind,
     /// Target backend receiving the outbound call.
     pub target_backend: &'a BackendName,
@@ -83,8 +103,10 @@ pub struct CredentialReleaseRequest<'a> {
     pub requires_brokered_credential: bool,
     /// External vault secret reference (present when `requires_brokered_credential`).
     pub secret_ref: Option<&'a VaultSecretRef>,
-    /// Delegation token or call handle authorizing release (`ARCH-176`).
-    pub proof: Option<&'a ReleaseProof>,
+    /// Delegation token or call handle authorizing release (`ARCH-176`), as
+    /// [`VerifiedReleaseProof::verify`] sealed it at this release's `now`.
+    /// `None` when nothing was presented or the verifier did not authenticate it.
+    pub proof: Option<VerifiedReleaseProof>,
     /// Optional caller assertion of the approval digest `H` the proof must
     /// carry. It can only tighten a release: on a route registered through
     /// [`VaultBroker::require_approval_for_route`] or
@@ -100,28 +122,6 @@ pub struct CredentialReleaseRequest<'a> {
     /// it is about to forward and never copy it from caller or agent input:
     /// the broker can recompute `H` from the value it is given but cannot
     /// check that the value describes the request actually sent.
-    pub action_digest: Option<Sha256Digest>,
-}
-
-/// Request sent by the egress boundary to [`VaultBroker::release_for_egress_verified`]
-/// using a sealed [`VerifiedReleaseProof`] (`F101-3`, `TG-AUD-019`).
-#[derive(Debug, Clone)]
-pub struct VerifiedCredentialReleaseRequest<'a> {
-    /// Role of caller (`AgentWorkload` is ALWAYS refused — `PRIN-133`, `ARCH-072`).
-    pub caller_role: CallerRole,
-    /// Tool backend vs model provider route (`DEP-121`, `DEP-122`).
-    pub route_kind: RouteKind,
-    /// Target backend receiving the outbound call.
-    pub target_backend: &'a BackendName,
-    /// Whether this target needs a brokered third-party credential (`ARCH-179`).
-    pub requires_brokered_credential: bool,
-    /// External vault secret reference (present when `requires_brokered_credential`).
-    pub secret_ref: Option<&'a VaultSecretRef>,
-    /// Sealed authorization proof produced by a [`crate::ReleaseProofVerifier`].
-    pub proof: Option<&'a VerifiedReleaseProof>,
-    /// Optional caller assertion of the approval digest `H` the proof must carry.
-    pub required_approval_digest: Option<Sha256Digest>,
-    /// Digest of the concrete action this release serves (`CCA-005`, `NTG-SWARM-002`).
     pub action_digest: Option<Sha256Digest>,
 }
 
@@ -259,7 +259,7 @@ pub struct VaultOutage {
     pub detail: VaultError,
 }
 
-/// Outcome of [`VaultBroker::release_for_egress`].
+/// Outcome of [`VaultBroker::release_for_egress_verified`].
 #[derive(Debug)]
 pub enum ReleaseOutcome {
     /// Target route does not need a brokered credential (`ARCH-179`); zero
@@ -366,6 +366,7 @@ pub struct VaultBroker {
     strict_backend_binding: bool,
     approval_required_routes: BTreeSet<(BackendName, SecretBindingKey)>,
     route_approval_digests: BTreeMap<(BackendName, SecretBindingKey), Sha256Digest>,
+    model_routes: BTreeSet<(BackendName, SecretBindingKey)>,
     consumed_single_use: BTreeMap<SingleUseKey, UnixMillis>,
     tracked_per_tenant: BTreeMap<String, usize>,
     /// The latest `now` of any release that reached the single-use tracker. The
@@ -394,6 +395,7 @@ impl VaultBroker {
             strict_backend_binding: false,
             approval_required_routes: BTreeSet::new(),
             route_approval_digests: BTreeMap::new(),
+            model_routes: BTreeSet::new(),
             consumed_single_use: BTreeMap::new(),
             tracked_per_tenant: BTreeMap::new(),
             tracker_clock: UnixMillis::EPOCH,
@@ -433,8 +435,8 @@ impl VaultBroker {
 
     /// Marks `(backend, secret_ref)` as requiring a verified human-approval
     /// digest `H` on every release (`NTG-SWARM-002`). The broker recomputes `H`
-    /// from [`CredentialReleaseRequest::action_digest`] per call, so a caller
-    /// can neither omit nor echo the expected value (`CCA-005`).
+    /// from [`VerifiedCredentialReleaseRequest::action_digest`] per call, so a
+    /// caller can neither omit nor echo the expected value (`CCA-005`).
     pub fn require_approval_for_route(
         &mut self,
         backend: BackendName,
@@ -486,40 +488,112 @@ impl VaultBroker {
         expected
     }
 
+    /// Records that `(backend, secret_ref)` is a model-provider route, as the
+    /// Registry has it (`DEP-122`).
+    ///
+    /// Only a registered route is ever served as [`RouteKind::ModelProvider`].
+    /// On any other route a request that declares a model provider is handled
+    /// as a tool backend, so what a request says cannot lift the `DEP-121`
+    /// outage refusal or the clamp of the credential's expiry to the proof's
+    /// (`TG-AUD-057`, `EM-05`).
+    pub fn register_model_route(&mut self, backend: BackendName, secret_ref: &VaultSecretRef) {
+        self.model_routes
+            .insert((backend, SecretBindingKey::of(secret_ref)));
+    }
+
     /// Configured short-lived credential ceiling (`<= 15 minutes`).
     #[must_use]
     pub const fn max_credential_ttl(&self) -> Duration {
         self.max_credential_ttl
     }
 
-    /// Evaluates a sealed [`VerifiedCredentialReleaseRequest`] (requiring a
-    /// [`VerifiedReleaseProof`] minted by a [`crate::ReleaseProofVerifier`]) and
-    /// releases a short-lived third-party credential strictly for egress injection
-    /// at explicit timestamp `now` (`F101-3`, `TG-AUD-019`).
+    /// Evaluates `request` at explicit timestamp `now` and releases a
+    /// short-lived third-party credential strictly for egress injection
+    /// (`F101-3`, `TG-AUD-019`, `EM-05`).
+    ///
+    /// This is the only release path. It takes the request by value and with
+    /// it the [`VerifiedReleaseProof`] that [`VerifiedReleaseProof::verify`]
+    /// sealed, so a release cannot be reached without asking a
+    /// [`crate::ReleaseProofVerifier`], and each release asks it again:
+    ///
+    /// ```
+    /// use tatarus_vault::{
+    ///     InMemoryExternalVault, ReleaseOutcome, VaultBroker, VerifiedCredentialReleaseRequest,
+    /// };
+    ///
+    /// fn release(
+    ///     broker: &mut VaultBroker,
+    ///     request: VerifiedCredentialReleaseRequest<'_>,
+    ///     vault: &mut InMemoryExternalVault,
+    ///     now: tatarus_core::UnixMillis,
+    /// ) -> ReleaseOutcome {
+    ///     broker.release_for_egress_verified(request, vault, now)
+    /// }
+    /// ```
+    ///
+    /// The path that took unsealed claims no longer exists:
+    ///
+    /// ```compile_fail,E0599
+    /// use tatarus_vault::{
+    ///     InMemoryExternalVault, ReleaseOutcome, VaultBroker, VerifiedCredentialReleaseRequest,
+    /// };
+    ///
+    /// fn release(
+    ///     broker: &mut VaultBroker,
+    ///     request: VerifiedCredentialReleaseRequest<'_>,
+    ///     vault: &mut InMemoryExternalVault,
+    ///     now: tatarus_core::UnixMillis,
+    /// ) -> ReleaseOutcome {
+    ///     broker.release_for_egress(request, vault, now)
+    /// }
+    /// ```
+    ///
+    /// So claims that nobody verified, with the favourable answers written in
+    /// by hand, release nothing: this compiled before `EM-05` was closed.
+    ///
+    /// ```compile_fail
+    /// use tatarus_core::{BackendName, Subject, UnixMillis};
+    /// use tatarus_vault::{
+    ///     CallerRole, CredentialReleaseRequest, DelegationTokenProof, InMemoryExternalVault,
+    ///     ReleaseOutcome, ReleaseProof, RouteKind, VaultBroker, VaultSecretRef,
+    /// };
+    ///
+    /// fn release_without_verification(
+    ///     broker: &mut VaultBroker,
+    ///     vault: &mut InMemoryExternalVault,
+    ///     target: &BackendName,
+    ///     secret_ref: &VaultSecretRef,
+    ///     subject: Subject,
+    ///     now: UnixMillis,
+    /// ) -> ReleaseOutcome {
+    ///     let forged = ReleaseProof::DelegationToken(DelegationTokenProof {
+    ///         token_id: "jti-forged".to_owned(),
+    ///         subject,
+    ///         tenant_id: secret_ref.tenant_id().to_owned(),
+    ///         audience: target.clone(),
+    ///         expires_at: UnixMillis(now.0 + 60_000),
+    ///         revoked: false,
+    ///         approval_digest: None,
+    ///     });
+    ///     broker.release_for_egress(
+    ///         &CredentialReleaseRequest {
+    ///             caller_role: CallerRole::EgressGateway,
+    ///             route_kind: RouteKind::ToolBackend,
+    ///             target_backend: target,
+    ///             requires_brokered_credential: true,
+    ///             secret_ref: Some(secret_ref),
+    ///             proof: Some(&forged),
+    ///             required_approval_digest: None,
+    ///             action_digest: None,
+    ///         },
+    ///         vault,
+    ///         now,
+    ///     )
+    /// }
+    /// ```
     pub fn release_for_egress_verified(
         &mut self,
-        request: &VerifiedCredentialReleaseRequest<'_>,
-        vault: &mut dyn ExternalVaultPort,
-        now: UnixMillis,
-    ) -> ReleaseOutcome {
-        let inner_request = CredentialReleaseRequest {
-            caller_role: request.caller_role,
-            route_kind: request.route_kind,
-            target_backend: request.target_backend,
-            requires_brokered_credential: request.requires_brokered_credential,
-            secret_ref: request.secret_ref,
-            proof: request.proof.map(VerifiedReleaseProof::as_proof),
-            required_approval_digest: request.required_approval_digest,
-            action_digest: request.action_digest,
-        };
-        self.release_for_egress(&inner_request, vault, now)
-    }
-
-    /// Evaluates authorization proofs and releases a short-lived third-party
-    /// credential strictly for egress injection at explicit timestamp `now`.
-    pub fn release_for_egress(
-        &mut self,
-        request: &CredentialReleaseRequest<'_>,
+        request: VerifiedCredentialReleaseRequest<'_>,
         vault: &mut dyn ExternalVaultPort,
         now: UnixMillis,
     ) -> ReleaseOutcome {
@@ -545,15 +619,17 @@ impl VaultBroker {
             };
         };
 
-        // 3. Validate delegation token or call handle (`ARCH-176`).
-        let Some(proof) = request.proof else {
+        // 3. Validate delegation token or call handle (`ARCH-176`). Only what
+        //    a `ReleaseProofVerifier` answered reaches this point (`EM-05`).
+        let Some(verified) = request.proof.as_ref() else {
             return ReleaseOutcome::Denied {
                 http_status: 401,
                 reason: Reason::InvalidToken,
                 detail: VaultDenyReason::MissingProof,
             };
         };
-        if proof.is_revoked() {
+        let proof = verified.as_proof();
+        if verified.is_revoked() {
             return ReleaseOutcome::Denied {
                 http_status: 401,
                 reason: Reason::Revoked,
@@ -600,26 +676,21 @@ impl VaultBroker {
             }
         }
         self.evict_expired_single_use(tracker_now);
-        if let Some((key, _)) = &single_use {
-            let handle_flagged = matches!(
-                proof,
-                ReleaseProof::CallHandle(handle) if handle.already_consumed
-            );
-            if handle_flagged
+        if let Some((key, _)) = &single_use
+            && (verified.is_consumed()
                 || self
                     .consumed_single_use
                     .get(key)
-                    .is_some_and(|exp| exp.0 > tracker_now.0)
-            {
-                return ReleaseOutcome::Denied {
-                    http_status: 401,
-                    reason: Reason::InvalidToken,
-                    detail: match key.0 {
-                        SingleUseKind::CallHandle => VaultDenyReason::ConsumedCallHandle,
-                        SingleUseKind::DelegationToken => VaultDenyReason::ConsumedDelegationToken,
-                    },
-                };
-            }
+                    .is_some_and(|exp| exp.0 > tracker_now.0))
+        {
+            return ReleaseOutcome::Denied {
+                http_status: 401,
+                reason: Reason::InvalidToken,
+                detail: match key.0 {
+                    SingleUseKind::CallHandle => VaultDenyReason::ConsumedCallHandle,
+                    SingleUseKind::DelegationToken => VaultDenyReason::ConsumedDelegationToken,
+                },
+            };
         }
         if proof.target_backend() != request.target_backend {
             return ReleaseOutcome::Denied {
@@ -734,6 +805,17 @@ impl VaultBroker {
             });
         }
 
+        // 3e. The route kind is the registered one (`DEP-121`, `DEP-122`). What
+        //     the request declares can make a model route a tool route and
+        //     never the reverse (`EM-05`).
+        let route_kind = if request.route_kind == RouteKind::ModelProvider
+            && self.model_routes.contains(&route_key)
+        {
+            RouteKind::ModelProvider
+        } else {
+            RouteKind::ToolBackend
+        };
+
         // 4. Call external vault with strict 250 ms monotonic deadline (`DEP-120`, `TG-AUD-057`).
         let started = Instant::now();
         let live_res = match vault.fetch_short_lived_credential(secret_ref, VAULT_DEADLINE) {
@@ -748,7 +830,7 @@ impl VaultBroker {
                     self.max_credential_ttl,
                 )
                 .map(|mut cred| {
-                    if request.route_kind == RouteKind::ToolBackend {
+                    if route_kind == RouteKind::ToolBackend {
                         cred.clamp_expiry(proof.expires_at());
                     }
                     cred
@@ -763,7 +845,7 @@ impl VaultBroker {
             Ok(cred) => {
                 self.record_consumed_proof(single_use, tracker_now);
                 // Only model routes record a single 60-second outage lease (`DEP-122`).
-                if request.route_kind == RouteKind::ModelProvider {
+                if route_kind == RouteKind::ModelProvider {
                     let max_lease_end = now.plus(MODEL_ROUTE_OUTAGE_LEASE);
                     let lease_expires_at = UnixMillis(cred.expires_at().0.min(max_lease_end.0));
                     let lease_cred = cred.clone_for_model_lease(cred.expires_at());
@@ -792,7 +874,7 @@ impl VaultBroker {
                 ) {
                     self.model_leases.remove(secret_ref);
                 }
-                if request.route_kind == RouteKind::ModelProvider
+                if route_kind == RouteKind::ModelProvider
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
                 {
                     let lease_hit = self.model_leases.get(secret_ref).and_then(|entry| {

@@ -10,11 +10,14 @@ use std::time::Duration;
 
 use tatarus_core::{BackendName, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_vault::{
-    CallHandleProof, CallerRole, CredentialKind, CredentialReleaseRequest, DelegationTokenProof,
-    ExternalVaultKind, InMemoryExternalVault, MAX_REF_LEN, MAX_TRACKED_PER_TENANT, ReleaseOutcome,
-    ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason, VaultError,
-    VaultSecretRef, compute_call_approval_digest,
+    CallHandleProof, CallerRole, CredentialKind, DelegationTokenProof, ExternalVaultKind,
+    InMemoryExternalVault, MAX_REF_LEN, MAX_TRACKED_PER_TENANT, ReleaseOutcome, ReleaseProof,
+    RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason, VaultError, VaultSecretRef,
+    VerifiedCredentialReleaseRequest, compute_call_approval_digest,
 };
+
+mod common;
+use common::ProofIssuer;
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 
@@ -72,48 +75,62 @@ fn approval_for(sref: &VaultSecretRef, action_digest: &Sha256Digest) -> Sha256Di
     )
 }
 
-fn token(id: &str, expires_at: UnixMillis, approval_digest: Option<Sha256Digest>) -> ReleaseProof {
-    ReleaseProof::DelegationToken(DelegationTokenProof {
+/// Issues a delegation token that carries `approval_digest` and gives back
+/// the text its holder presents.
+fn token(
+    issuer: &mut ProofIssuer,
+    id: &str,
+    expires_at: UnixMillis,
+    approval_digest: Option<Sha256Digest>,
+) -> String {
+    issuer.issue(ReleaseProof::DelegationToken(DelegationTokenProof {
         token_id: id.to_owned(),
         subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
         tenant_id: "tenant-a".to_owned(),
         audience: backend(),
         expires_at,
-        revoked: false,
         approval_digest,
-    })
+    }))
 }
 
-fn handle(id: &str, expires_at: UnixMillis, approval_digest: Option<Sha256Digest>) -> ReleaseProof {
-    ReleaseProof::CallHandle(CallHandleProof {
+/// Issues a call handle that carries `approval_digest` and gives back the
+/// text its holder presents.
+fn handle(
+    issuer: &mut ProofIssuer,
+    id: &str,
+    expires_at: UnixMillis,
+    approval_digest: Option<Sha256Digest>,
+) -> String {
+    issuer.issue(ReleaseProof::CallHandle(CallHandleProof {
         handle_id: id.to_owned(),
         subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
         tenant_id: "tenant-a".to_owned(),
         target_backend: backend(),
         expires_at,
-        revoked: false,
-        already_consumed: false,
         approval_digest,
-    })
+    }))
 }
 
+/// Presents `presented` as a gateway would: the crate verifies it through the
+/// issuer's port, and the broker decides, both at `T0`.
 fn release(
     broker: &mut VaultBroker,
     vault: &mut InMemoryExternalVault,
+    issuer: &ProofIssuer,
     sref: &VaultSecretRef,
-    proof: &ReleaseProof,
+    presented: &str,
     echo: Option<Sha256Digest>,
     action_digest: Option<Sha256Digest>,
 ) -> ReleaseOutcome {
     let target = backend();
-    broker.release_for_egress(
-        &CredentialReleaseRequest {
+    broker.release_for_egress_verified(
+        VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::EgressGateway,
             route_kind: RouteKind::ToolBackend,
             target_backend: &target,
             requires_brokered_credential: true,
             secret_ref: Some(sref),
-            proof: Some(proof),
+            proof: issuer.verify(presented, T0),
             required_approval_digest: echo,
             action_digest,
         },
@@ -147,9 +164,11 @@ fn require_only_broker(sref: &VaultSecretRef) -> VaultBroker {
 fn a_proof_for_action_a_releases_for_a_is_refused_for_b_and_is_single_use() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = require_only_broker(&sref);
     let (a, b) = (action(0xA1), action(0xB2));
     let proof = token(
+        &mut issuer,
         "jti_approved",
         T0.plus(Duration::from_secs(60)),
         Some(approval_for(&sref, &a)),
@@ -157,18 +176,42 @@ fn a_proof_for_action_a_releases_for_a_is_refused_for_b_and_is_single_use() {
 
     // Action B: the recomputed H differs from the one the approver signed.
     for echo in [None, Some(approval_for(&sref, &a))] {
-        let out = release(&mut broker, &mut vault, &sref, &proof, echo, Some(b));
+        let out = release(
+            &mut broker,
+            &mut vault,
+            &issuer,
+            &sref,
+            &proof,
+            echo,
+            Some(b),
+        );
         assert_digest_denied(&out);
     }
     assert_eq!(vault.fetch_count, 0, "refusals must not reach the vault");
 
     // Action A releases once.
-    let out = release(&mut broker, &mut vault, &sref, &proof, None, Some(a));
+    let out = release(
+        &mut broker,
+        &mut vault,
+        &issuer,
+        &sref,
+        &proof,
+        None,
+        Some(a),
+    );
     assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
 
     // The same token_id is refused on a second release, even for action A.
     let fetches = vault.fetch_count;
-    let out = release(&mut broker, &mut vault, &sref, &proof, None, Some(a));
+    let out = release(
+        &mut broker,
+        &mut vault,
+        &issuer,
+        &sref,
+        &proof,
+        None,
+        Some(a),
+    );
     assert!(
         matches!(
             out,
@@ -188,7 +231,13 @@ fn a_require_only_route_without_a_recomputable_digest_denies_even_when_the_echo_
     let sref = secret_ref();
     let a = action(0xA1);
     let h_a = approval_for(&sref, &a);
-    let proof = token("jti_echo", T0.plus(Duration::from_secs(60)), Some(h_a));
+    let mut issuer = ProofIssuer::new();
+    let proof = token(
+        &mut issuer,
+        "jti_echo",
+        T0.plus(Duration::from_secs(60)),
+        Some(h_a),
+    );
 
     // 1. Hasher configured but the request carries no action data.
     let mut vault = vault_with_secret(&sref);
@@ -196,6 +245,7 @@ fn a_require_only_route_without_a_recomputable_digest_denies_even_when_the_echo_
     assert_digest_denied(&release(
         &mut broker,
         &mut vault,
+        &issuer,
         &sref,
         &proof,
         Some(h_a),
@@ -208,6 +258,7 @@ fn a_require_only_route_without_a_recomputable_digest_denies_even_when_the_echo_
     assert_digest_denied(&release(
         &mut unhashed,
         &mut vault,
+        &issuer,
         &sref,
         &proof,
         Some(h_a),
@@ -216,10 +267,16 @@ fn a_require_only_route_without_a_recomputable_digest_denies_even_when_the_echo_
 
     // 3. A caller echo that equals the proof digest but not the recomputed H.
     let forged = Sha256Digest::from_bytes([0xEE; 32]);
-    let forged_proof = token("jti_forged", T0.plus(Duration::from_secs(60)), Some(forged));
+    let forged_proof = token(
+        &mut issuer,
+        "jti_forged",
+        T0.plus(Duration::from_secs(60)),
+        Some(forged),
+    );
     assert_digest_denied(&release(
         &mut broker,
         &mut vault,
+        &issuer,
         &sref,
         &forged_proof,
         Some(forged),
@@ -227,10 +284,16 @@ fn a_require_only_route_without_a_recomputable_digest_denies_even_when_the_echo_
     ));
 
     // 4. A matching echo cannot override a missing proof digest.
-    let bare = token("jti_bare", T0.plus(Duration::from_secs(60)), None);
+    let bare = token(
+        &mut issuer,
+        "jti_bare",
+        T0.plus(Duration::from_secs(60)),
+        None,
+    );
     assert_digest_denied(&release(
         &mut broker,
         &mut vault,
+        &issuer,
         &sref,
         &bare,
         Some(h_a),
@@ -245,17 +308,39 @@ fn a_pinned_digest_also_requires_the_recomputed_digest_to_match_the_pin() {
     let sref = secret_ref();
     let (a, b) = (action(0xA1), action(0xB2));
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = VaultBroker::default().with_approval_hasher(deterministic_digest);
     let pinned = broker.bind_route_approval_action_with(backend(), &sref, &a, deterministic_digest);
     // Even a proof carrying the pinned digest is refused for another action,
     // or with no action data at all: the pin is not a static pass.
-    let proof = token("jti_pin", T0.plus(Duration::from_secs(60)), Some(pinned));
+    let proof = token(
+        &mut issuer,
+        "jti_pin",
+        T0.plus(Duration::from_secs(60)),
+        Some(pinned),
+    );
     for presented in [None, Some(b)] {
-        let out = release(&mut broker, &mut vault, &sref, &proof, None, presented);
+        let out = release(
+            &mut broker,
+            &mut vault,
+            &issuer,
+            &sref,
+            &proof,
+            None,
+            presented,
+        );
         assert_digest_denied(&out);
     }
     assert_eq!(vault.fetch_count, 0);
-    let out = release(&mut broker, &mut vault, &sref, &proof, None, Some(a));
+    let out = release(
+        &mut broker,
+        &mut vault,
+        &issuer,
+        &sref,
+        &proof,
+        None,
+        Some(a),
+    );
     assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
 }
 
@@ -263,10 +348,16 @@ fn a_pinned_digest_also_requires_the_recomputed_digest_to_match_the_pin() {
 fn a_token_without_an_approval_digest_stays_reusable_on_a_route_without_approval() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = VaultBroker::default();
-    let proof = token("jti_plain", T0.plus(Duration::from_secs(60)), None);
+    let proof = token(
+        &mut issuer,
+        "jti_plain",
+        T0.plus(Duration::from_secs(60)),
+        None,
+    );
     for _ in 0..3 {
-        let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
+        let out = release(&mut broker, &mut vault, &issuer, &sref, &proof, None, None);
         assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
     }
 }
@@ -275,14 +366,23 @@ fn a_token_without_an_approval_digest_stays_reusable_on_a_route_without_approval
 fn a_consumed_call_handle_never_shadows_a_token_with_the_same_identifier() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = VaultBroker::default();
     let expires_at = T0.plus(Duration::from_secs(60));
     let h = approval_for(&sref, &action(1));
-    let first = handle("shared-id", expires_at, None);
-    let out = release(&mut broker, &mut vault, &sref, &first, None, None);
+    let first = handle(&mut issuer, "shared-id", expires_at, None);
+    let out = release(&mut broker, &mut vault, &issuer, &sref, &first, None, None);
     assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
-    let second = token("shared-id", expires_at, Some(h));
-    let out = release(&mut broker, &mut vault, &sref, &second, Some(h), None);
+    let second = token(&mut issuer, "shared-id", expires_at, Some(h));
+    let out = release(
+        &mut broker,
+        &mut vault,
+        &issuer,
+        &sref,
+        &second,
+        Some(h),
+        None,
+    );
     assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
 }
 
@@ -290,11 +390,20 @@ fn a_consumed_call_handle_never_shadows_a_token_with_the_same_identifier() {
 fn malformed_token_identifiers_are_denied_before_the_vault_is_contacted() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = VaultBroker::default();
     let h = approval_for(&sref, &action(1));
     for id in [String::new(), "x".repeat(MAX_REF_LEN + 1)] {
-        let proof = token(&id, T0.plus(Duration::from_secs(60)), Some(h));
-        let out = release(&mut broker, &mut vault, &sref, &proof, Some(h), None);
+        let proof = token(&mut issuer, &id, T0.plus(Duration::from_secs(60)), Some(h));
+        let out = release(
+            &mut broker,
+            &mut vault,
+            &issuer,
+            &sref,
+            &proof,
+            Some(h),
+            None,
+        );
         assert!(
             matches!(
                 out,
@@ -314,22 +423,39 @@ fn malformed_token_identifiers_are_denied_before_the_vault_is_contacted() {
 fn a_full_tenant_share_fails_closed_for_tokens_and_never_evicts_a_consumed_token() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = VaultBroker::default();
     let expires_at = T0.plus(Duration::from_secs(60));
     let h = approval_for(&sref, &action(1));
 
-    let t1 = token("t1", expires_at, Some(h));
-    let out = release(&mut broker, &mut vault, &sref, &t1, Some(h), None);
+    let t1 = token(&mut issuer, "t1", expires_at, Some(h));
+    let out = release(&mut broker, &mut vault, &issuer, &sref, &t1, Some(h), None);
     assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
     for i in 1..MAX_TRACKED_PER_TENANT {
-        let filler = token(&format!("filler-{i}"), expires_at, Some(h));
-        let out = release(&mut broker, &mut vault, &sref, &filler, Some(h), None);
+        let filler = token(&mut issuer, &format!("filler-{i}"), expires_at, Some(h));
+        let out = release(
+            &mut broker,
+            &mut vault,
+            &issuer,
+            &sref,
+            &filler,
+            Some(h),
+            None,
+        );
         assert!(matches!(out, ReleaseOutcome::Released { .. }), "filler {i}");
     }
 
     let fetches = vault.fetch_count;
-    let fresh = token("fresh", expires_at, Some(h));
-    let out = release(&mut broker, &mut vault, &sref, &fresh, Some(h), None);
+    let fresh = token(&mut issuer, "fresh", expires_at, Some(h));
+    let out = release(
+        &mut broker,
+        &mut vault,
+        &issuer,
+        &sref,
+        &fresh,
+        Some(h),
+        None,
+    );
     let ReleaseOutcome::Outage(o) = out else {
         panic!("expected fail-closed 503 for a full tenant share, got {out:?}");
     };
@@ -337,7 +463,7 @@ fn a_full_tenant_share_fails_closed_for_tokens_and_never_evicts_a_consumed_token
     assert_eq!(o.detail, VaultError::TenantTrackerShareFull);
     assert_eq!(vault.fetch_count, fetches);
 
-    let out = release(&mut broker, &mut vault, &sref, &t1, Some(h), None);
+    let out = release(&mut broker, &mut vault, &issuer, &sref, &t1, Some(h), None);
     assert!(
         matches!(
             out,
@@ -357,9 +483,11 @@ fn a_pin_refuses_another_action_even_when_the_proof_was_approved_for_it() {
     let sref = secret_ref();
     let (a, b) = (action(0xA1), action(0xB2));
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = VaultBroker::default().with_approval_hasher(deterministic_digest);
     broker.bind_route_approval_action_with(backend(), &sref, &a, deterministic_digest);
     let proof = token(
+        &mut issuer,
         "jti_b",
         T0.plus(Duration::from_secs(60)),
         Some(approval_for(&sref, &b)),
@@ -367,6 +495,7 @@ fn a_pin_refuses_another_action_even_when_the_proof_was_approved_for_it() {
     assert_digest_denied(&release(
         &mut broker,
         &mut vault,
+        &issuer,
         &sref,
         &proof,
         None,
@@ -382,8 +511,10 @@ fn a_caller_echo_can_only_tighten_the_recomputed_digest() {
     let sref = secret_ref();
     let (a, b) = (action(0xA1), action(0xB2));
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = require_only_broker(&sref);
     let proof = token(
+        &mut issuer,
         "jti_b",
         T0.plus(Duration::from_secs(60)),
         Some(approval_for(&sref, &b)),
@@ -392,6 +523,7 @@ fn a_caller_echo_can_only_tighten_the_recomputed_digest() {
     assert_digest_denied(&release(
         &mut broker,
         &mut vault,
+        &issuer,
         &sref,
         &proof,
         echo,
@@ -399,7 +531,15 @@ fn a_caller_echo_can_only_tighten_the_recomputed_digest() {
     ));
     assert_eq!(vault.fetch_count, 0);
     // Without the conflicting echo the same proof releases for action B.
-    let out = release(&mut broker, &mut vault, &sref, &proof, None, Some(b));
+    let out = release(
+        &mut broker,
+        &mut vault,
+        &issuer,
+        &sref,
+        &proof,
+        None,
+        Some(b),
+    );
     assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
 }
 
@@ -409,12 +549,18 @@ fn an_approval_bound_token_is_single_use_even_on_a_route_without_approval() {
     // presented, so a route that ignores the digest still spends it.
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = VaultBroker::default();
     let h = approval_for(&sref, &action(1));
-    let proof = token("jti_bound", T0.plus(Duration::from_secs(60)), Some(h));
-    let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
+    let proof = token(
+        &mut issuer,
+        "jti_bound",
+        T0.plus(Duration::from_secs(60)),
+        Some(h),
+    );
+    let out = release(&mut broker, &mut vault, &issuer, &sref, &proof, None, None);
     assert!(matches!(out, ReleaseOutcome::Released { .. }), "{out:?}");
-    let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
+    let out = release(&mut broker, &mut vault, &issuer, &sref, &proof, None, None);
     assert!(
         matches!(
             out,
@@ -432,10 +578,11 @@ fn an_approval_bound_token_is_single_use_even_on_a_route_without_approval() {
 fn a_reusable_token_with_a_malformed_identifier_is_refused() {
     let sref = secret_ref();
     let mut vault = vault_with_secret(&sref);
+    let mut issuer = ProofIssuer::new();
     let mut broker = VaultBroker::default();
     for id in [String::new(), "x".repeat(MAX_REF_LEN + 1)] {
-        let proof = token(&id, T0.plus(Duration::from_secs(60)), None);
-        let out = release(&mut broker, &mut vault, &sref, &proof, None, None);
+        let proof = token(&mut issuer, &id, T0.plus(Duration::from_secs(60)), None);
+        let out = release(&mut broker, &mut vault, &issuer, &sref, &proof, None, None);
         assert!(
             matches!(
                 out,
