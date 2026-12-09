@@ -371,7 +371,12 @@ pub fn rollback_platform_bundle(
 ///
 /// - When `current_envelope` parses cleanly as a platform floor, computes the complete
 ///   co-signed `rollback_exceptions` covering BOTH removed and weakened floor rules and
-///   proves `last_good` against `current_envelope`'s floor (`POL-062`).
+///   proves `last_good` against `current_envelope`'s floor (`POL-062`). A rule of the
+///   current floor counts as weakened when it reads an attribute that `last_good`'s schema
+///   declares differently, in a way its reading sees, or when it has a construct that can raise
+///   an evaluation error ([`FallibleConstruct`](crate::FallibleConstruct)) and `last_good` does
+///   not keep it exactly as it was (T-016). An attribute that only `last_good`'s floor reads
+///   needs no exception: a rule over it comes back as a new rule.
 /// - When `current_envelope` has a corrupt/unloadable schema or floor (`NTG-SWARM-018`),
 ///   still verifies `current_envelope`'s DSSE signatures, trust domain, and version so
 ///   emergency rollback is never trapped by a broken active bundle!

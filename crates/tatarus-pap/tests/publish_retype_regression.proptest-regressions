@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0864287c7153fbd606be556ad7ffb70b7cfcabc200b6375fb3ac61733e35b9ba # shrinks to (old_tt, old_inclusive, candidate) = (2454523, true, Long { inclusive: false, dollars: 245 })

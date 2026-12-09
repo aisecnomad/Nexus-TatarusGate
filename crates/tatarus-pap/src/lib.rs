@@ -5,18 +5,41 @@
 //!
 //! 1. **One library evaluates (`POL-053`, `RMP-049`)**: Every publish-time proof,
 //!    static lint check, shadow evaluation, and rollback verification links and
-//!    runs [`tatarus_policy`] directly. A property proved before signing holds on
-//!    every running Engine.
+//!    runs [`tatarus_policy`] directly, so a request evaluated before signing gets
+//!    the decision a running Engine gives it. The publish-time proofs are
+//!    conservative static checks and evaluated probes, not formal proofs: what
+//!    they accept holds on every Engine only as far as they are right (see
+//!    [`proofs`]).
 //! 2. **Three mandatory signing proofs (`POL-060..065`)**: Before any policy
-//!    bundle is signed, [`proofs`] proves:
+//!    bundle is signed, [`proofs`] checks:
 //!    - **Team confinement (`POL-061`)**: Every team `permit` is confined to that
 //!      team's own principals and resources; any permit that can match a foreign
 //!      team's agent or tool is refused with a concrete counterexample verified
 //!      through [`tatarus_policy::evaluate`].
-//!    - **Floor monotonicity (`POL-062`)**: Every request that the previous
-//!      platform floor denied or held is still denied or held with at least equal
-//!      strength by the candidate floor, unless two distinct [`tatarus_trust::Role::PolicySigner`]
-//!      signers explicitly declare the rule identifier in `floor_exceptions`.
+//!    - **Floor monotonicity (`POL-062`)**: Every rule of the previous platform
+//!      floor is matched by a candidate rule that, reading each condition as true
+//!      or false, matches at least the requests it matched and denies or holds
+//!      them at least as strongly (a conservative syntactic check, with probes
+//!      evaluated on both floors), unless two distinct
+//!      [`tatarus_trust::Role::PolicySigner`] signers explicitly declare the rule
+//!      identifier in `floor_exceptions`. The candidate schema may not retype,
+//!      remove, make optional or newly declare an attribute that a previous floor
+//!      rule reads, unless that exception names every previous floor rule that
+//!      reads it (a rule that only tests it with `has` is not concerned by a
+//!      change of its type alone); an attribute that no previous floor rule reads
+//!      may change. Because an evaluation error denies and Cedar evaluates
+//!      conditions in order, a previous floor rule must be kept exactly as it was
+//!      or excepted when any construct in its conditions is not on a list known
+//!      to be free of evaluation errors ([`FallibleConstruct`]): literals,
+//!      variables and attribute paths from them, the boolean, comparison, set,
+//!      `in`, `has`, `hasTag`, `like`, `is` and `if` forms, `Long` arithmetic on
+//!      literals that does not overflow, and `decimal` and `ip` on a string
+//!      literal with their methods. Anything else holds the rule, such as `Long`
+//!      arithmetic on anything but literals, an attribute of an entity the rule
+//!      names, `getTag`, or a `datetime` or `duration` operation. So, for a
+//!      request valid under both schemas, what the previous floor's non-excepted
+//!      rules deny or hold, the candidate floor denies or holds at least as
+//!      strongly, as far as the check's patterns and that list are right.
 //!    - **Non-skippable guarded forbids (`POL-055`, `POL-056`, `POL-063`)**: Every
 //!      restricting rule guards every optional attribute it reads without `||`
 //!      short-circuit bypasses, pairs unqualified `amount` comparisons with an
@@ -70,9 +93,9 @@ pub use bundle::{
     sign_team_bundle, team_version_scope, verify_policy_bundle_envelope,
 };
 pub use proofs::{
-    ConfinementAxis, ConfinementCounterexample, FloorCounterexample, OutcomeSummary,
-    PapLintFinding, PapLintKind, ProofError, ProofReport, TeamInventory, lint_bundle,
-    prove_platform_bundle, prove_team_bundle,
+    AttributeRedeclaration, ConfinementAxis, ConfinementCounterexample, FallibleConstruct,
+    FloorCounterexample, OutcomeSummary, PapLintFinding, PapLintKind, ProofError, ProofReport,
+    TeamInventory, lint_bundle, prove_platform_bundle, prove_team_bundle,
 };
 pub use rollout::{
     CanaryOutcome, CanaryThresholds, DecisionDiff, EngineBundleFreshness, EngineNodeStatus,
