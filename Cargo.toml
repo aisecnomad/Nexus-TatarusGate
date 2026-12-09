@@ -34,7 +34,7 @@ tatarus-pep = { path = "crates/tatarus-pep", version = "0.1.0" }
 tatarus-idp-events = { path = "crates/tatarus-idp-events", version = "0.1.0" }
 
 # Third-party crates: serialisation.
-serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
 # `float_roundtrip` makes number parsing correctly rounded. Canonical JSON and
 # decimal conversion both depend on reading the exact double a number denotes.
 serde_json = { version = "=1.0.157", default-features = false, features = ["std", "float_roundtrip"] }
