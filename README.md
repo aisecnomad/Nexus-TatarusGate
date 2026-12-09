@@ -62,9 +62,9 @@ Principles: deterministic policy evaluation, cryptographic delegation, hardware-
 
 | Phase | Scope | Code / Library Status | Operational Exit Gate | Details |
 |-------|-------|-----------------------|-----------------------|---------|
-| **Phase 0** | Foundations, thin `agentgateway` fork, revocation, local spool, CI gates | ~85% built (incl. V21 `MPL-2.0` replacement) | Open (8-vCPU rig, 30-day drill, upstream hooks, HSM ceremony) | [Phase 0](docs/phase-0.md) |
+| **Phase 0** | Foundations, gateway data plane (fork retired by [ADR 0027](docs/adr/0027-retire-the-agentgateway-fork.md); stock Envoy per CR-11), revocation, local spool, CI gates | ~85% built (incl. V21 `MPL-2.0` replacement) | Open (8-vCPU rig, 30-day drill, upstream hooks, HSM ceremony) | [Phase 0](docs/phase-0.md) |
 | **Phase 1** | SPIFFE mTLS, Token Service, RFC 8693, IdP termination, Receipt WAL, Audit Ledger, fenced state | 100% of libraries merged (`17/17`) | Open (networked service binaries, live 3-AZ DB/SPIRE, rig costs) | [Phase 1](docs/phase-1.md) |
-| **Phase 2** | Cedar Engine, PAP proofs, Registry, Envoy `ext_authz`/`ext_proc`, egress, vault/ReBAC adapters, global revocation | 100% of libraries merged (`13/13`) | Open (Cedar `< 100 µs` target, live Envoy/fork wire diff, 3-region kill) | [Phase 2](docs/phase-2.md) |
+| **Phase 2** | Cedar Engine, PAP proofs, Registry, Envoy `ext_authz`/`ext_proc`, egress, vault/ReBAC adapters, global revocation | 100% of libraries merged (`13/13`) | Open (Cedar `< 100 µs` target, live Envoy wire diff against `tatarus-pep` per CR-11, 3-region kill) | [Phase 2](docs/phase-2.md) |
 | **Phase 3a (Release 1a)** | Human approval, static taint, sandbox pods/shim, behaviour detector, runbooks | ~25% (`tatarus-approval` core + static taint merged) | Open | [Roadmap](docs/roadmap.md#phase-3a--the-deterministic-boundary) |
 | **Phase 3b (Release 1b)** | Data zones, spotlighting, fast-path & deep-path inspection, live taint | ~55% (`tatarus-inspection` deterministic core merged; no GPU/auditor inference yet) | Open | [Roadmap](docs/roadmap.md#phase-3b--inspection-and-live-taint) |
 | **Phase 4–5 (Release 2)** | Sidecar/middleware/hooks, memory guard, native vault, AgentBOM compiler, discovery loop, MNPI, FIPS | Primitives only (~0–5%) | Open | [Roadmap](docs/roadmap.md#phase-4--modes-memory-and-vault) |
@@ -145,16 +145,19 @@ Zone 3 content is spotlighted with per-tree markers, scanned, and tracked throug
 
 ## Enforcement Modes
 
-TatarusGate targets the same Engine across four deployment modes. Choose the one that fits your infrastructure:
+TatarusGate runs the same Engine behind two enforcement modes, which can block, and two telemetry-only modes, which cannot. Choose the one that fits your infrastructure:
 
-| Mode | Where It Runs | Assurance | Target Phase / Status | Use Case |
+| Enforcement mode | Where It Runs | Assurance | Target Phase / Status | Use Case |
 |------|--------------|-----------|-----------------------|----------|
-| **Gateway** | Standalone proxy (`agentgateway` fork) or unmodified Envoy `ext_authz`/`ext_proc` | Highest — agent cannot bypass | **Phases 0–2 (libraries & rehearsals merged)** | Production Kubernetes, explicit gateway |
+| **Gateway** | Unmodified Envoy 1.40+ with `ext_authz` + `ext_proc` over `tatarus-pep` ([ADR 0027](docs/adr/0027-retire-the-agentgateway-fork.md), ledger CR-11) | Highest — agent cannot bypass | **Phase 2 (libraries & stock-Envoy wire rehearsal merged)** | Production Kubernetes, explicit gateway |
 | **Boundary Sidecar** | Pod-level sidecar with network policy | High — agent sees the proxy but egress is locked | **Planned (Phase 4)** | Kubernetes workloads needing per-pod enforcement |
-| **Middleware** | In-process with the agent framework | Medium — advisory without a gateway | **Planned (Phase 4)** | LangGraph, OpenAI Agents SDK integration |
-| **Tool Hook** | Pre/post hooks on tool invocations | Medium — advisory without a gateway | **Planned (Phase 4)** | Claude Code, Codex CLI, Cursor, IDE agents |
 
-High-impact actions always require confirmation from a gateway or boundary sidecar, regardless of which mode originated the request.
+| Telemetry only, cannot block | Where It Runs | What It Gives | Target Phase / Status | Use Case |
+|------|--------------|-----------|-----------------------|----------|
+| **Middleware** | In-process with the agent framework | Advisory decisions and lower-assurance receipts | **Planned (Phase 4)** | LangGraph, OpenAI Agents SDK integration |
+| **Tool Hook** | Pre/post hooks on tool invocations | Advisory decisions and lower-assurance receipts | **Planned (Phase 4)** | Claude Code, Codex CLI, Cursor, IDE agents |
+
+Middleware and tool hooks are not enforcement modes because code in the agent's own process can remove them, so nothing they decide can be relied on to block. High-impact actions always require confirmation from a gateway or boundary sidecar, regardless of which mode originated the request.
 
 ## Supply-Chain Controls
 

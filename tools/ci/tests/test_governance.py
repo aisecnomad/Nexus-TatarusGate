@@ -267,12 +267,24 @@ class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
                     self.assertNotRegex(line, r"(^|[;&|(\s])(source|\.)\s+\S*\.lock\b")
         for script, lock, prefix in (
             ("fetch_gitleaks.sh", "gitleaks.lock", "GITLEAKS_"),
-            ("fetch_agentgateway.sh", "agentgateway.lock", "AGENTGATEWAY_"),
             ("fetch_slsa_verifier.sh", "slsa-verifier.lock", "SLSA_VERIFIER_"),
         ):
             with self.subTest(script=script):
                 code = code_lines((ROOT / "tools" / "ci" / script).read_text(encoding="utf-8"))
                 self.assertIn(f'read_lock "$here/{lock}" {prefix}', code)
+
+    def test_the_agentgateway_fetch_script_and_lock_are_gone(self):
+        # ADR 0027 retired the agentgateway fork. The fetch script, its lock and the fork
+        # rehearsal harness are deleted; a reappearance is a reviewed decision, not a drift.
+        ci = ROOT / "tools" / "ci"
+        for path in ("fetch_agentgateway.sh", "agentgateway.lock", "agentgateway"):
+            with self.subTest(path=path):
+                self.assertFalse((ci / path).exists(), f"tools/ci/{path} was retired by ADR 0027")
+        self.assertEqual({lock.name for lock in ci.glob("*.lock")}, {"gitleaks.lock", "release.lock", "slsa-verifier.lock"})
+        for path in sorted(ci.glob("*.sh")) + sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
+            for line in code_lines(path.read_text(encoding="utf-8")):
+                with self.subTest(path=path.name, line=line.strip()):
+                    self.assertNotIn("agentgateway", line.lower())
 
 
 CHECKOUT = ["      - uses: actions/checkout@<pinned>", "        with:", "          persist-credentials: false"]
@@ -638,12 +650,6 @@ REFERENCE = (
         ],
         ["      - run: python -m unittest discover -s tests -v"],
         [
-            "      - name: OAuth discovery on the pinned agentgateway release",
-            "        run: |",
-            '          bash "$GITHUB_WORKSPACE/tools/ci/fetch_agentgateway.sh" "$RUNNER_TEMP/agentgateway"',
-            '          python -m tests.verify_agentgateway_discovery "$RUNNER_TEMP/agentgateway"',
-        ],
-        [
             "      - name: Run both identity flows on the pinned Keycloak release",
             "        run: |",
             '          archive="$RUNNER_TEMP/keycloak-26.8.2.tar.gz"',
@@ -797,8 +803,8 @@ class TheGatesRunWhole(unittest.TestCase):
         }
         expected = {name: [f"if: needs.inventory.outputs.has_{lane} == 'true'"] for name, lane in LANE_OF_JOB.items()}
         expected.update({"inventory": [], "workflows": [], "secrets": [], "verified-ci": ["if: always()"]})
-        expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
         self.assertEqual(conditions, expected)
+        self.assertNotIn("fork", conditions)  # the fork job was retired by ADR 0027
 
     def test_the_workflow_environment_is_exactly_this(self):
         top = self.code[: self.code.index("jobs:")]
@@ -823,30 +829,22 @@ class TheGatesRunWhole(unittest.TestCase):
             with self.subTest(job=name):
                 found = [line.strip() for line in job_lines(self.code, name) if "RUSTFLAGS" in line or "RUSTC" in line]
                 expected = ['RUSTFLAGS: ""'] if name in ("deny", "msrv") else []
-                if name == "fork":
-                    # The external workspace sets tokio_unstable and its frame-pointer flag in
-                    # its pinned Cargo config. Its own Clippy invocation still denies warnings.
-                    expected = [
-                        "unset RUSTFLAGS NETWORK RUST_LOG LOG_FORMAT",
-                        "env -u RUSTFLAGS cargo +1.100.0 clippy --workspace --locked -- -D warnings",
-                        "env -u RUSTFLAGS cargo +1.100.0 install --locked --version 0.22.3 cargo-deny",
-                    ]
                 self.assertEqual(found, expected)
 
-    def test_fork_runs_isolated_snapshot_and_remaining_workspace_tests(self):
-        _, steps = job_parts(self.code, "fork")
-        step = next(s for s in steps if s[0].strip() == "- name: Test the locked workspace")
-        self.assertEqual([line.strip() for line in step[1:]], [
-            "run: |",
-            "set -euo pipefail",
-            'cd "$RUNNER_TEMP/fork-source"',
-            "unset RUSTFLAGS NETWORK RUST_LOG LOG_FORMAT",
-            "snapshot=tests::connect::incoming_connect_snapshots_request_for_cel_logging",
-            'cargo +1.100.0 test --locked -p agentgateway --test integration -- --exact "$snapshot" '
-            '--color never | tee "$RUNNER_TEMP/connect-snapshot.log"',
-            "grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' \"$RUNNER_TEMP/connect-snapshot.log\"",
-            'cargo +1.100.0 test --workspace --locked -- --exact --skip "$snapshot"',
-        ])
+    def test_the_fork_job_and_its_agentgateway_steps_are_gone(self):
+        # ADR 0027 retired the agentgateway fork with its `fork` job, which rehearsed the
+        # compatibility patch and ran `cargo test -p agentgateway` on the patched workspace, and
+        # the reference job's OAuth-discovery step on the pinned agentgateway binary. The data
+        # plane is unmodified Envoy; a job or step that brings the fork back is a reviewed change.
+        self.assertNotIn("fork", job_names(self.code))
+        for line in self.code:
+            with self.subTest(line=line.strip()):
+                self.assertNotIn("agentgateway", line.lower())
+                self.assertNotIn("fork_mode", line)
+                self.assertNotIn("fork-source", line)
+                self.assertNotIn("compatibility.patch", line)
+        _, steps = job_parts(self.code, "reference")
+        self.assertFalse(any("OAuth discovery" in s[0] for s in steps), [s[0] for s in steps])
 
     def test_the_rust_lane_runs_its_gates_first_and_whole(self):
         header, steps = job_parts(self.code, "rust")

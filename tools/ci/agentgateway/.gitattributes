@@ -1,2 +1,0 @@
-# The context and blank context lines in unified patches are significant.
-*.patch -whitespace

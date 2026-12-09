@@ -56,13 +56,6 @@ updates:
     cooldown:
       default-days: 3
   - package-ecosystem: docker
-    directory: /examples/fork-benchmark
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    cooldown:
-      default-days: 3
-  - package-ecosystem: docker
     directory: /examples/revocation-cluster
     schedule:
       interval: weekly

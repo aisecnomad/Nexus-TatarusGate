@@ -34,7 +34,8 @@ that supersedes the old one and link the two.
 | [0023](0023-identity-provider-events.md) | Identity-provider events are signed security event tokens, checked against pinned issuers | Accepted (merged in PR #143 at `953f604`; 0021 and 0022 reserved from pre-merge branch history) |
 | [0024](0024-session-check-and-expiry-rule.md) | The session check and the expiry rule | Accepted (merged in PR #143 at `953f604`) |
 | [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server: pinned RFC 9068 tokens, DPoP when offered, sessions held to DPoP | Accepted, pending confirmation of decision 5 (merged in PR #143 at `953f604`; IDN-Q13 open) |
-| [0026](0026-phase2-fork-retention.md) | Phase 2 decision on thin fork retention vs unmodified upstream (`RMP-060`) | Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 PR #150 at `0fdda1d`) |
+| [0026](0026-phase2-fork-retention.md) | Phase 2 decision on thin fork retention vs unmodified upstream (`RMP-060`) | Accepted (Phase 2 exit gate `RMP-060`; updated for Round 13 V21 PR #150 at `0fdda1d`); superseded by 0027 |
+| [0027](0027-retire-the-agentgateway-fork.md) | Retire the agentgateway fork; the gateway data plane is unmodified Envoy (ledger CR-11, CR-12) | Accepted on this branch, pending the maintainer's ledger vote; supersedes 0026 |
 
 ## ADR-M001 — Language follows the plane
 
@@ -44,7 +45,7 @@ The record is the rows both texts share, plus the items the session ballot appro
 
 ## Scope of these records
 
-These records cover the Rust workspace under `crates/` and repository-wide plane decisions (`0001`, `0026`). Other implementations
+These records cover the Rust workspace under `crates/` and repository-wide plane decisions (`0001`, `0026`, `0027`). Other implementations
 in this repository (the Python reference gateway under `reference/`, the TypeScript conformance suite under `conformance/`, and the
 Go packages under `controller/` and `contracts/`) make their own package-level decisions
 and are coordinated through the

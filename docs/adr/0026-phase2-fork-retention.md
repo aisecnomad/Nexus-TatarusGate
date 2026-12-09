@@ -41,3 +41,15 @@ Moving back to unmodified upstream becomes eligible at any future release gate o
 
 - **Positive**: Preserves fail-closed byte-exact MCP enforcement and carries the merged V21 `MPL-2.0` clean-room replacements on our own schedule without blocking on external upstream release cycles. Customers requiring an unmodified proxy binary have unmodified Envoy 1.40+ (`tatarus-envoy`) as a first-class Phase 2 data plane.
 - **Cost**: Ongoing weekly rebase rehearsal (`tools/ci/agentgateway/rehearse.sh` in `Verified CI`) and strict `<= 20`-path patch discipline until all four exit criteria above are met.
+
+## Amendment (2026-12-09): superseded by ADR 0027
+
+The decision above is superseded by [ADR 0027](0027-retire-the-agentgateway-fork.md),
+which retires the `agentgateway` fork (ledger item CR-12) in favour of
+unmodified Envoy `ext_authz` + `ext_proc` (ledger item CR-11). The four exit
+conditions listed under "Conditions Required to Revisit" were not met as
+written; ADR 0027 records how each is met by removal, carried over to the
+Envoy path, or waived as moot, and lists every path deleted. The paths this
+record names (`tools/ci/agentgateway/rehearse.sh`, `docs/agentgateway-patches.md`
+as a patch plan, the `fork` job in `Verified CI`) no longer exist in the form
+described. The text above is kept unchanged as history.

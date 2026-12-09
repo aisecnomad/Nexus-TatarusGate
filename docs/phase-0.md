@@ -190,7 +190,7 @@ Use separate receipt and revocation keys. Receipt callers supply opaque identifi
 
 ## Upstream baseline
 
-Pin agentgateway `v1.8.1` at commit `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`. The Linux amd64 smoke rig verifies the executable against the pinned release digest before launching it. It runs a loopback fixture and checks an allowed request and a missing-header CEL refusal. Its round-trip sample is local and includes the fixture. The 15% fork performance exit gate requires the production-shaped rig and matched upstream and fork runs. [Pinned source](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf) · [Release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1)
+Pin agentgateway `v1.8.1` at commit `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`. The Linux amd64 smoke rig verifies the executable against the pinned release digest before launching it. It runs a loopback fixture and checks an allowed request and a missing-header CEL refusal. Its round-trip sample is local and includes the fixture. The 15% fork performance exit gate required the production-shaped rig and matched upstream and fork runs; the fork is retired (see [ADR 0027](adr/0027-retire-the-agentgateway-fork.md)), so that gate now measures the Envoy data plane against this upstream baseline. [Pinned source](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf) · [Release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1)
 
 ```bash
 gh release download v1.8.1 --repo agentgateway/agentgateway \
@@ -219,8 +219,8 @@ bash examples/upstream-cluster/run.sh \
 The script uses a Docker host that supports kind, creates a fresh cluster with
 its own kubeconfig, and emits a JSON report. The hosted job saves that report
 with the run. The test exercises the shipped kind network policy controller
-while healthy. Production CNI fault behavior, the fork's performance
-comparison and deployed kill propagation require their own qualification.
+while healthy. Production CNI fault behavior, the Envoy data plane's performance
+comparison (the fork is retired, see [ADR 0027](adr/0027-retire-the-agentgateway-fork.md)) and deployed kill propagation require their own qualification.
 
 The hosted baseline also runs OpenTelemetry Collector 0.166.0 from its
 checksum-pinned release. Pass the Collector's Linux amd64 release archive
@@ -260,7 +260,7 @@ ShadowScan `0.1.4` ran from `cecf6775edf99b39a03ad60da7eb59be4fe35889` with hash
 | --- | --- |
 | 0 | Submit the two generic hooks upstream (`RMP-010`), qualify the 8-vCPU `10k req/s` reference rig (`<= 15%` overhead), collect a rolling 30-day deployed kill p99, choose the HSM/KMS and run a live ceremony, clear remaining non-MPL `agentgateway` binary-distribution licence findings, and record the Phase 0 re-estimation. |
 | 1 | Libraries for all 17 Phase 1 deliverables are merged on `main` (see [Phase 1](phase-1.md)); networked service binaries, live 3-AZ PostgreSQL/Valkey and SPIRE deployment, live Entra/Okta/STS runs, live node-compromise re-sign drill, and 3-AZ high-assurance cost measurements remain open. |
-| 2 | Libraries for all 13 Phase 2 deliverables are merged on `main` (see [Phase 2](phase-2.md)); Cedar `< 100 µs` latency optimization, live paired fork-vs-Envoy wire differential replay, live MCP pin-mutation drill, live 3-region kill propagation (`<= 5 s`), and 8-vCPU deterministic unit costs remain open. |
+| 2 | Libraries for all 13 Phase 2 deliverables are merged on `main` (see [Phase 2](phase-2.md)); Cedar `< 100 µs` latency optimization, live paired wire differential replay on Envoy (the fork is retired, see [ADR 0027](adr/0027-retire-the-agentgateway-fork.md)), live MCP pin-mutation drill, live 3-region kill propagation (`<= 5 s`), and 8-vCPU deterministic unit costs remain open. |
 | 3a, Release 1a | `tatarus-approval` core and static taint are merged; own-origin Approval Verifier frontend & Token Service ticket binding, sandbox pods/shim/operation templates, behaviour detector, hourly control canary, runbooks & drills, regional restore/legal holds, and independent pentest/crypto review remain open. |
 | 3b, Release 1b | `tatarus-inspection` deterministic zones, spotlighting, PII/secrets/injection scanners, risk router, and streaming hold-back are merged; GPU fast-path and deep-path auditor inference services, calibrated quality/latency bars, live taint watermark/leases, and hosted-tool handling remain open. |
 | 4 | Implement boundary sidecars, cooperative middleware and hooks, persistent memory guards, native Vault, image inspection, and regional failover. |

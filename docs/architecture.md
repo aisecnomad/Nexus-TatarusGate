@@ -146,7 +146,7 @@ The same Engine runs in four modes. The mode determines where the enforcement po
 
 | Mode | Deployment | Agent Can Bypass? | Receipt Assurance | High-Impact Capable? |
 |------|-----------|:-:|:-:|:-:|
-| **Gateway** | Standalone proxy (agentgateway fork) or Envoy ext_authz + ext_proc | No | Full | Yes |
+| **Gateway** | Envoy ext_authz + ext_proc (the agentgateway fork is retired, see [ADR 0027](adr/0027-retire-the-agentgateway-fork.md)) | No | Full | Yes |
 | **Boundary Sidecar** | Pod-level sidecar with default-deny network policy | No (egress locked) | Full | Yes |
 | **Middleware** | In-process (LangGraph, OpenAI Agents SDK) | Yes | Lower — labelled | Only with gateway confirmation |
 | **Tool Hook** | Pre/post hooks (Claude Code, Codex CLI, Cursor, Grok Build) | Yes | Lower — labelled | Only with gateway confirmation |
@@ -155,7 +155,7 @@ The same Engine runs in four modes. The mode determines where the enforcement po
 
 ### The Thin Fork
 
-The agentgateway fork modifies approximately 20 upstream files. Everything that can be a separate process is: the Engine, the inspection services, and all trust services run outside the proxy. The fork adds delegation-token validation at gate 2, stream reset for revocation, rate limits at gate 3, and the Engine call at gate 5.
+The agentgateway fork is retired (see [ADR 0027](adr/0027-retire-the-agentgateway-fork.md)); the gateway is unmodified Envoy calling the shared decision path. Everything that can be a separate process is: the Engine, the inspection services, and all trust services run outside the proxy. The external authorization server supplies delegation-token validation at gate 2, stream reset for revocation and rate limits at gate 3, and the external processing server fronts the Engine call at gate 5.
 
 A weekly rebase with performance and licence gates keeps the fork thin. Generic hardening is offered upstream first. If the fork cannot be kept thin, the fallback is Envoy mode — the same Engine already runs behind plain Envoy.
 

@@ -85,7 +85,7 @@ class ReadLock(unittest.TestCase):
         self.assertEqual(result.stdout, "1")
 
     def test_every_lock_in_the_repository_reads(self) -> None:
-        self.assertEqual({lock.name for lock in LOCKS}, {"agentgateway.lock", "gitleaks.lock", "release.lock", "slsa-verifier.lock"})
+        self.assertEqual({lock.name for lock in LOCKS}, {"gitleaks.lock", "release.lock", "slsa-verifier.lock"})
         for lock in LOCKS:
             with self.subTest(lock=lock.name):
                 script = f'set -euo pipefail; source "{READ_LOCK}"; read_lock "{lock}" {prefix_of(lock)}'

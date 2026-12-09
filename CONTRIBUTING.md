@@ -107,29 +107,9 @@ These are non-negotiable:
 - **Model output is untrusted.** Code that handles model output, tool results, or agent messages must treat them as untrusted input. Apply the same scrutiny you would to user-supplied data crossing a trust boundary.
 - **No secrets in code.** Credentials go through the Token Vault or call handles, never in source, configuration files, or environment variables checked into the repository.
 
-## The Thin Fork Rule
+## No proxy fork
 
-The agentgateway fork has a budget of approximately **20 upstream files**. The fork adds only what must run inside the proxy, in separate crates behind small hooks:
-
-- Delegation-token validation and revocation lookup (gate 2)
-- Stream reset, rate limits, identity-keyed budgets (gate 3)
-- The call to the Engine, approval pause signal relay, local receipt spool
-
-**Everything else is a separate process.** The Engine, inspection services, and trust services are not in the fork.
-
-### Upstream first
-
-Generic hardening is offered to agentgateway before the fork carries it. If upstream accepts the hooks TatarusGate needs, the fork moves back onto unmodified upstream. When contributing to the fork:
-
-- Keep changes minimal and in separate crates
-- Never edit upstream resource kinds — new kinds are additive
-- Run the upstream test suite alongside TatarusGate's own
-
-### Rebase cadence
-
-- Weekly rebase with test and performance gates
-- Upstream minor releases adopted within 2 working days
-- Upstream security fixes shipped within 72 hours
+The thin agentgateway fork, its 20-file budget and its rebase cadence were retired by [ADR 0027](docs/adr/0027-retire-the-agentgateway-fork.md): the gateway data plane is unmodified Envoy calling the shared decision path in `tatarus-pep`, and everything that can be a separate process (the Engine, inspection services, trust services) is one.
 
 ## Licensing
 

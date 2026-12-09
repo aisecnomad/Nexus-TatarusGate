@@ -12,7 +12,7 @@
 
 | Topology | Where It Runs | Shape | Use Case |
 |----------|--------------|-------|----------|
-| **Kubernetes, explicit gateway** | Production default | agentgateway fork at ingress, a gateway between services, and an egress enforcement point. SPIFFE mTLS. Configured via Kubernetes Gateway API resources, updated over xDS without dropping streams. | Production Kubernetes clusters |
+| **Kubernetes, explicit gateway** | Production default | Unmodified Envoy (the agentgateway fork is retired, see [ADR 0027](adr/0027-retire-the-agentgateway-fork.md)) at ingress, a gateway between services, and an egress enforcement point. SPIFFE mTLS. Configured via Kubernetes Gateway API resources, updated over xDS without dropping streams. | Production Kubernetes clusters |
 | **Kubernetes + Istio ambient** | Preview until qualified | A waypoint per namespace. Upstream takes workload certs from Istio's CA; Istio's built-in waypoint class does not apply TatarusGate policy. Qualified after first release. | Organisations already on Istio ambient |
 | **Existing Envoy estate** | Beside the Envoy fleet | TatarusGate's external authorization and external processing servers, with the same Engine and trust services | Organisations running Envoy, Envoy Gateway, or Agent Router |
 | **Sidecar** | VMs, batch, other clusters | One enforcement point and Engine beside the agent, with policy pulled from the administration point | Agents outside Kubernetes |

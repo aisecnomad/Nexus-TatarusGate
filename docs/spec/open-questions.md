@@ -36,6 +36,7 @@ Implemented fail-closed default (CR-07): `tatarus_policy::evaluate` refuses a ho
 **C-14. RFC 8693 on the wire.** The source gives the token exchange RFC 8693 semantics on an internal JSON endpoint. Interoperating with an external security token service needs the form-encoded RFC 8693 body as well. Both forms are not specified. The architecture document's Token Service text has been annotated against the code: signing is ES256 only with RS256 a possibility that is not built, the PostgreSQL txn record is marked as the target design with the current library holding it in memory, and the mint-time approval and taint check is noted as sitting behind a caller-supplied lookup port; none of that settles the wire form of the exchange, and this question stays open.
 
 **C-15. JSON Schema.** The source says gate 4 validates with JSON Schema 2020-12 in full. An implementation of a subset can fail closed and still not be the validator the sentence promises. Whether the sentence is qualified, or a full validator is required, is not chosen.
+CR-18 (2026-12-09): what reaches that validator is now pinned across implementations by `tests/fixtures/conformance/canonical/vectors.json` (105 documents written by Rust, replayed by TypeScript and Python); the validator question itself is unchanged, and the decision vectors in `conformance/vectors/decisions.json` are still written by the TypeScript kernel, not by Rust.
 
 **C-16. Schedule.** The source says the schedule is not yet estimated and is set at the Phase 0 exit. No estimate is added here.
 
@@ -48,7 +49,7 @@ These are not gaps in a sentence. They are choices only the maintainer can make.
 - Whether this publication of the specification should remain public. Reverting or restricting publication is the maintainer's decision.
 - Whether the maintainer controls `tatarusgate.dev`. Examples in this repository do not use that domain. The Kubernetes API group is undecided.
 - Whether the repository merge convention is merge commits or squashes.
-- Whether MIT code may sit inside an Apache-2.0 fork of agentgateway (see [ADR 0026](../adr/0026-phase2-fork-retention.md)).
+- Whether MIT code may sit inside an Apache-2.0 fork of agentgateway (see [ADR 0026](../adr/0026-phase2-fork-retention.md)). Moot since [ADR 0027](../adr/0027-retire-the-agentgateway-fork.md) retired the fork; no TatarusGate code is distributed inside agentgateway.
 - How the Go controller is integrated: a thin fork of the upstream controller, or an import of a pinned release.
 - Who the compliance owner is, and who the accountable AI owner is.
 - Team size and calendar. The specification defers the estimate to the Phase 0 exit.

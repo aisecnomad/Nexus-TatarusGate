@@ -11,7 +11,7 @@
 | `inventory` | always | no tracked Cargo output anywhere (`check_tracked_output.py`); which lanes have code in this tree (`lanes.py`); on a pull request, no lane that exists on the base commit is switched off by the change (`lanes_guard.py`, run against a checkout of the base) |
 | `workflows` | always | every action pinned by commit SHA, read-only token, `persist-credentials: false` (`check_action_pins.py`); zizmor audit of every workflow |
 | `secrets` | always | gitleaks over every commit reachable from the checked-out ref (the PR merge commit, or `main`), binary fetched at a pinned version and SHA-256 |
-| `reference` | when `reference/tests` exists | the Python reference gateway tests; OAuth discovery on the pinned agentgateway release (binary fetched by `fetch_agentgateway.sh` at a pinned version and SHA-256); the local drill, and its exported receipt chain authenticated by Nexus-Symbiote at a pinned commit, and the shared tool-pin contract replayed through it, when those scripts exist |
+| `reference` | when `reference/tests` exists | the Python reference gateway tests; the local drill, and its exported receipt chain authenticated by Nexus-Symbiote at a pinned commit, and the shared tool-pin contract replayed through it, when those scripts exist |
 | `rust` | when a root `Cargo.toml` exists | fmt, clippy `-D warnings`, tests, build, rustdoc with warnings denied, licence review, cargo-deny when `deny.toml` exists |
 | `controller` | when `controller/go.mod` exists | gofmt, vet, race tests, no external dependencies, no command packages, no non-internal Go package across tracked Go modules imports a differential package (`check_go_differential.py`), canonical-JSON fuzzing |
 | `contracts` | when `tests/fixtures/contracts` exists | every `SHA256SUMS` manifest under it against its files; `tests/check_contracts.py` when present; the Python and Go canonical-JSON oracles under `contracts/jcs` when present |
@@ -19,7 +19,6 @@
 | `deny` | when a root `Cargo.toml` exists | `deny.toml` is present, and cargo-deny 0.22.3, built from crates.io with `--locked`, passes advisories, bans, licences and sources with `--locked --all-features` |
 | `msrv` | when a root `Cargo.toml` exists | the workspace checks (`cargo check --workspace --all-targets --locked`) on the `rust-version` the root `Cargo.toml` declares, which must be present |
 | `traceability` | when `docs/traceability/requirements` or `tools/traceability` exists | the requirements register validates; `coverage.md` is current; the tools' own tests. PyYAML from `requirements-traceability.txt` (hash-locked). The evidence check, which asks cargo to list each named test, runs in the `rust` lane after the test build |
-| `fork` | when `tools/ci/agentgateway` exists | replays `tools/ci/agentgateway/compatibility.patch` cleanly onto the pinned `agentgateway` base (`rehearse.sh`) and verifies the patched workspace |
 | `verified-ci` | always | the three repository-wide jobs succeeded and no lane failed (a lane may only be skipped because its directory is absent) |
 
 The workflow also runs weekly (Monday 05:23 UTC) so that cargo-deny sees new advisories, and the pinned tools are fetched and checked, without waiting for a push.
@@ -65,7 +64,6 @@ Lock files are data, never sourced: `read_lock.sh <file> <PREFIX_>` sets each `P
 
 - `tools/ci/requirements.txt`: Python tools installed with `--require-hashes`.
 - `tools/ci/gitleaks.lock`: gitleaks version and archive SHA-256, consumed by `fetch_gitleaks.sh`.
-- `tools/ci/agentgateway.lock`: agentgateway release and Linux AMD64 binary SHA-256, consumed by `fetch_agentgateway.sh`; `reference/tests/verify_agentgateway_discovery.py` pins the same digest and both must change together.
 - `tools/ci/slsa-verifier.lock`: slsa-verifier release and Linux AMD64 binary SHA-256 (the value the project publishes in its `SHA256SUM.md`), consumed by `fetch_slsa_verifier.sh` in the release gate.
 - `tools/ci/release.lock`: what a release attestation must name: source repository and its immutable repository and owner ids, entry point, builder id, build type and subject name. `release_gate.py` refuses an attestation that differs in any value.
 

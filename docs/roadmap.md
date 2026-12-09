@@ -14,7 +14,7 @@ Every new tunable control ships off, runs in audit mode for two weeks, then enfo
 
 | Phase | Code / Library Status on `main` | Operational Exit Gate | Detailed Ledger |
 |-------|---------------------------------|-----------------------|-----------------|
-| **Phase 0** | ~85% built (thin fork + V21 `MPL-2.0` replacement, CI gates, revocation service & local/kind drills, spool, fixtures, token conformance) | Open (8-vCPU rig, 30-day drill, upstream hooks, HSM ceremony, re-estimation) | [Phase 0](phase-0.md) |
+| **Phase 0** | ~85% built (gateway data plane on stock Envoy per CR-11, fork retired by [ADR 0027](adr/0027-retire-the-agentgateway-fork.md); CI gates, revocation service & local/kind drills, spool, fixtures, token conformance) | Open (8-vCPU rig, 30-day drill, upstream hooks, HSM ceremony, re-estimation) | [Phase 0](phase-0.md) |
 | **Phase 1** | **100% of libraries merged (`17/17`)** (`tatarus-token`, `tatarus-token-service`, `tatarus-exchange-proof`, `tatarus-edge-auth`, `tatarus-federation`, `tatarus-idp-*`, `tatarus-wal`, `tatarus-audit-ledger`, `tatarus-state-store`, `tatarus-node-state`) | Open (networked service binaries, live 3-AZ DB/SPIRE, rig costs) | [Phase 1](phase-1.md) |
 | **Phase 2** | **100% of libraries merged (`13/13`)** (`tatarus-engine`, `tatarus-policy`, `tatarus-pap`, `tatarus-registry`, `tatarus-envoy`, `tatarus-egress`, `tatarus-dataplane-diff`, `tatarus-relationship`, `tatarus-vault`, `tatarus-revocation-global`, Go `controller/`) | Open (`RMP-066` Cedar CI active; Cedar `< 100 µs`, live wire diff & 3-region kill open) | [Phase 2](phase-2.md) |
 | **Phase 3a (Release 1a)** | ~25% (`tatarus-approval` WebAuthn/lanes/rotas kernel + static taint merged) | Open (Approval Verifier origin, sandbox/shim, behaviour detector, runbooks, pentest) | Below |
@@ -42,11 +42,11 @@ The grey diamond after Phase 0 is where the plan is re-estimated. Every later da
 
 **Months 1–2** | Capabilities: 8, 11
 
-The base platform: a thin fork that can be deployed, observed, killed, and rolled back — before any policy enforces.
+The base platform: a gateway data plane that can be deployed, observed, killed, and rolled back — before any policy enforces. The thin fork this phase originally delivered was retired by [ADR 0027](adr/0027-retire-the-agentgateway-fork.md); the data plane is unmodified Envoy `ext_authz` + `ext_proc` (ledger CR-11).
 
 ### Delivers
 
-- Thin agentgateway fork with weekly rebase, CI gates for licences and performance, and two generic hooks submitted upstream
+- Unmodified Envoy data plane over `tatarus-pep` (CR-11; replaces the thin agentgateway fork retired by ADR 0027), CI gates for licences and performance
 - Hardened release pipeline: second builder under a different administrative domain, short-lived publishing credentials, provenance gate that checks source repository and builder against pinned values
 - Reference performance rig, canary, and rollback test on every release
 - Unmodified upstream running in a production-shaped environment
@@ -137,7 +137,7 @@ Deterministic policy evaluation and the component registry — the control plane
 |-----------|--------|
 | Policy evaluation latency | <100 µs |
 | Changed tool definition | Caught by pin check |
-| Conformance matrix | Passes on fork and on plain Envoy |
+| Conformance matrix | Passes on plain Envoy against `tatarus-pep` (fork row withdrawn by ADR 0027) |
 | Cross-cluster kill | Reaches every cluster within 5 s |
 | Cedar scenarios | Run in CI |
 | Deterministic path unit costs | Published |
@@ -271,7 +271,7 @@ Knowing what a release lacks matters as much as knowing what it delivers.
 - **No content inspection.** No classifiers, no spotlighting, no deep path
 - **No PII/secret detection or redaction.** Policy should limit external model routes to data the organisation already accepts sending
 - **No taint tracking beyond the static floor.** An agent whose tools combine a sensitive source, an external sink, and a Zone 3 source needs approval on its sinks for every tree
-- **Gateway mode only.** Fork and plain Envoy; no sidecar, middleware, or hook enforcement
+- **Gateway mode only.** Plain Envoy (CR-11; fork retired by ADR 0027); no sidecar, middleware, or hook enforcement
 - **Restore-based recovery only.** No cross-region failover; a lost region is recovered by restore
 
 ### Release 1b (after Phase 3b)
@@ -334,7 +334,7 @@ The last row is deliberate. Reviews added work that no estimate has sized: the A
 
 Three tracks, 12–14 engineers:
 
-- **Data plane and enforcement** — the fork, Envoy integration, sidecars, middleware, hooks
+- **Data plane and enforcement** — Envoy integration (CR-11), sidecars, middleware, hooks
 - **Trust services and policy** — Token Service, delegation, Cedar engine, approval, registry
 - **Inspection, audit, and governance** — fast path, deep path, receipts, AgentBOMs, scanner integration
 
