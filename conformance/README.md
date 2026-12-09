@@ -34,7 +34,21 @@ The rules are the ones the architecture pins down outside the model.
 holds each scenario's full call and its verdict. A Rust or Go implementation
 parses `input`, runs its own decision function, and compares `result`. The
 parser refuses unknown keys. This decision fixture accepts safe integers. The shared wire-number contract
-is covered by the V9 vectors in `tests/fixtures/contracts/jcs/`.
+is covered by the V9 vectors in `tests/fixtures/contracts/jcs/`. The file is written by the
+TypeScript kernel and read back as an oracle by [`test/decision-oracle.test.ts`](test/decision-oracle.test.ts);
+no Rust harness reads its `input` schema yet, so Rust does not write it (CR-18).
+
+`src/canonical.ts` is a consumer of the Rust canonical JSON rule
+(`crates/tatarus-canon`, decision V9 `Range`), not a profile of its own.
+[`test/canonical-vectors.test.ts`](test/canonical-vectors.test.ts) replays
+`tests/fixtures/conformance/canonical/vectors.json`, which only the Rust test
+`canonical_vectors.rs` writes: 105 documents covering integers at and beyond
+2^53, negative zero, fractions, exponents, duplicate names, invalid UTF-8, lone
+surrogates, nesting and size at the limit. `parseStrict` reads bytes with the
+Rust limits and refusal kinds; `canonicalize` writes `1.0` as `1`, `-0` as `0`,
+`1e21` as `1e+21`, and refuses a double from 2^53 up to 10^21 because it cannot
+know which integer it stands for. Where this runner cannot hold a number
+faithfully it refuses; it never approximates.
 
 [`vectors/policy-rule-rejections.json`](vectors/policy-rule-rejections.json) contains
 rules that the policy fixture decoder and the published policy rule schema must
@@ -70,6 +84,6 @@ document package this work was built from. The scenario ids here belong to this
 kernel. They are not release-gate ids from a missing sheet.
 
 What this does not do: mutual TLS, SPIRE, a Cedar SMT proof, WebAuthn ceremonies,
-the proxy, sandboxes, a full RFC 8785 implementation (fractions are rejected;
-money is integer minor units before it is digested), or a measured latency
-target. Those stay open until the workstream that owns them publishes evidence.
+the proxy, sandboxes, a general RFC 8785 library beyond the strict profile the
+Rust vectors pin (money is still integer minor units before it is digested), or
+a measured latency target. Those stay open until the workstream that owns them publishes evidence.

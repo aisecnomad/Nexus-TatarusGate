@@ -25,6 +25,7 @@
 mod action;
 mod custody;
 mod digest;
+pub mod freshness;
 mod ids;
 pub mod limits;
 mod mode;

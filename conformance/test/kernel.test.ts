@@ -50,10 +50,14 @@ test("hmac matches node crypto", () => {
   assert.equal(toHex(mac), node.toString("hex"));
 });
 
-test("canonical form sorts keys and rejects fractions", () => {
+test("canonical form sorts keys and follows the Rust V9 number rule", () => {
   assert.equal(canonicalize({ b: 1, a: "x" }), '{"a":"x","b":1}');
-  assert.throws(() => canonicalize(1.5));
-  assert.throws(() => canonicalize(Number.NaN));
+  // A fraction is a double with one canonical spelling; -0 is 0; a value from
+  // 2^53 up to 10^21 stands for many integers and is refused, never rounded.
+  assert.equal(canonicalize(1.5), "1.5");
+  assert.equal(canonicalize(-0), "0");
+  assert.throws(() => canonicalize(2 ** 53), { name: "CanonicalError", kind: "number_out_of_range" });
+  assert.throws(() => canonicalize(Number.NaN), { name: "CanonicalError", kind: "number_out_of_range" });
 });
 
 test("the finance-tool token narrows, caps lifetime at parent.exp, and does not spend a hop", () => {
