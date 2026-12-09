@@ -7,17 +7,56 @@
 //! Cedar's own authorizer has two behaviours this module does not rely on.
 //! It skips a policy whose evaluation raises an error, so a forbid that fails
 //! stops forbidding. And it reports a deny without saying whether a permit
-//! would have matched. Here every stage is evaluated on its own, every
-//! response must have one of two exact shapes, and one error anywhere denies
-//! the request.
+//! would have matched. Here every stage is read on its own, every response
+//! must have one of a few exact shapes, and one error anywhere denies the
+//! request.
+//!
+//! # What is built when
+//!
+//! Everything that depends only on the signed bundles is built once, when the
+//! bundles are loaded and the [`PolicyStore`] is built, and is kept in the
+//! store: each bundle's policies, validated against the schema by the loader;
+//! the schema's action entities; one compiled policy set per team, holding
+//! the floor's rules and the team's rules together; and the authorizer. A
+//! request builds only what is its own: its principal and tool entities,
+//! added to a copy of the action entities and checked against the schema,
+//! the context, and one Cedar request per pass, checked against the schema.
+//! The context's argument records are translated once per decision and the
+//! approvals that a pass assumes are added to them, so the second pass of a
+//! held call parses no argument twice.
+//!
+//! # How many times the authorizer runs
+//!
+//! In a compiled set every rule is a permit with its own scope and
+//! conditions, so Cedar's answer names every rule that was satisfied,
+//! forbids and approval rules included, and every rule that failed. Each is
+//! filed back under the stage of its bundle and kind, which gives the same
+//! stages, and the same decision, as evaluating the floor's forbids and each
+//! team's forbids and permits on their own. The floor is in the first team's
+//! set only, so each floor rule is evaluated once per pass. One pass runs
+//! Cedar once for each team that applies, and the pass that assumes the
+//! approvals runs only when the first pass found a hold:
+//!
+//! | Decision | Calls inside one namespace | Calls across two namespaces |
+//! |---|---|---|
+//! | Denied before policy (foreign trust domain, no namespace, request or context refused, no bundle) | 0 | 0 |
+//! | Allow | 1 | 2 |
+//! | Deny by a forbid, for want of a permit, by an evaluation error or an unexpected response, or for a hold nobody may approve | 1 | 2 |
+//! | Hold, or deny because the approval would not lift the hold | 2 | 4 |
+//!
+//! Before the compiled sets a pass ran Cedar once for the floor and twice for
+//! each team, with a new authorizer each time: three calls inside one
+//! namespace and five across two, in every pass, so six and ten for a hold.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use cedar_policy::{
-    AuthorizationError, Authorizer, Decision as CedarDecision, Entities, EvaluationError, PolicyId,
-    Request,
+    AuthorizationError, Authorizer, Decision as CedarDecision, Effect as CedarEffect,
+    EvaluationError, Policy, PolicyId, PolicySet, Response,
 };
+#[cfg(test)]
+use cedar_policy::{Entities, Request};
 use tatarus_core::{ActionClass, Effect, Namespace, RuleId, TrustDomain};
 
 use crate::approval::{ApproverCount, Approvers, CodeMode, Hold, HoldSpec};
@@ -26,7 +65,7 @@ use crate::decision::{
     Decision, Denial, DenialDetail, EvaluationErrorKind, Holds, PassTrace, Permit, RequestFault,
     RuleFailure, StageKind, StageTrace, Trace,
 };
-use crate::input::{DecisionInput, Prepared, Tool};
+use crate::input::{DecisionInput, FixedContext, Prepared, Tool};
 use crate::schema::PolicySchema;
 
 /// Why a set of bundles cannot form a store.
@@ -40,6 +79,18 @@ pub enum StoreError {
     /// against another could read what a request does not carry.
     #[error("the bundle of namespace `{0}` was validated against another schema than the floor")]
     SchemaMismatch(Namespace),
+    /// A rule of a team bundle has the identifier of a rule of the floor, so
+    /// the two cannot be evaluated in one policy set. The loader qualifies
+    /// every identifier with its owner and refuses a team in the floor's
+    /// namespace, so this is a defect in a bundle that did not pass it.
+    #[error("a rule of the bundle of namespace `{0}` has the identifier of a floor rule")]
+    RuleCollision(Namespace),
+    /// A rule of the floor or of the team bundle of this namespace could not
+    /// be put into the form the store evaluates. A rule that passed the
+    /// loader always can, so this is a defect, and the store is refused
+    /// rather than evaluating without the rule.
+    #[error("a rule for namespace `{0}` could not be compiled for evaluation")]
+    Uncompilable(Namespace),
 }
 
 /// The policy in force: the platform floor, one bundle per team, the one
@@ -58,29 +109,69 @@ pub struct PolicyStore {
     trust_domain: TrustDomain,
     schema: PolicySchema,
     floor: PlatformFloor,
-    teams: BTreeMap<Namespace, TeamPolicy>,
+    teams: BTreeMap<Namespace, Team>,
+    authorizer: Authorizer,
+    /// How many times [`evaluate`] has run the authorizer, for the tests
+    /// that pin the number of calls per decision.
+    #[cfg(test)]
+    runs: std::sync::atomic::AtomicUsize,
+}
+
+/// One team's bundle, with the policy sets compiled for it when the store
+/// was built.
+///
+/// In a compiled set every rule is written as a permit with its own scope
+/// and conditions, whatever its effect in the bundle. A permit and a forbid
+/// of one body are satisfied by the same requests and fail on the same
+/// requests, and Cedar names every satisfied permit of an allow, so one run
+/// over a compiled set tells which forbids, approval rules and permits were
+/// satisfied and which failed. Over the bundle's own sets Cedar names the
+/// forbids of a deny and hides the permits, which took one run per stage.
+/// The rule's effect is still read from the bundle: [`read_compiled`] files
+/// each satisfied rule by the kind the bundle records for it.
+struct Team {
+    policy: TeamPolicy,
+    /// The floor's forbids and approval rules with the team's forbids,
+    /// approval rules and permits, for the team that is evaluated first.
+    with_floor: PolicySet,
+    /// The team's own rules alone, for a team evaluated after another one
+    /// in the same pass, which has evaluated the floor already.
+    alone: PolicySet,
 }
 
 impl PolicyStore {
     /// Builds a store from loaded bundles, for the principals of one trust
-    /// domain.
+    /// domain, and compiles the policy sets that decisions evaluate.
     ///
     /// # Errors
-    /// Returns [`StoreError`] when two bundles belong to one namespace or a
-    /// team bundle was validated against another schema than the floor.
+    /// Returns [`StoreError`] when two bundles belong to one namespace, a
+    /// team bundle was validated against another schema than the floor, or a
+    /// team rule has a floor rule's identifier.
     pub fn new(
         trust_domain: TrustDomain,
         floor: PlatformFloor,
         teams: impl IntoIterator<Item = TeamPolicy>,
     ) -> Result<Self, StoreError> {
         let schema = floor.0.schema().clone();
+        // The floor's rules as permits, once, for every team's set. A floor
+        // rule that cannot be rewritten is refused under the namespace of the
+        // first team, as no team's set can be built without it.
+        let floor_rules = as_permits(&floor.0, false);
         let mut by_namespace = BTreeMap::new();
         for team in teams {
             let namespace = team.namespace().clone();
             if !team.bundle.schema().same_as(&schema) {
                 return Err(StoreError::SchemaMismatch(namespace));
             }
-            if by_namespace.insert(namespace.clone(), team).is_some() {
+            let with_floor = compile(&floor_rules, &team.bundle)
+                .map_err(|fault| fault.into_error(&namespace))?;
+            let alone = compile(&[], &team.bundle).map_err(|fault| fault.into_error(&namespace))?;
+            let compiled = Team {
+                policy: team,
+                with_floor,
+                alone,
+            };
+            if by_namespace.insert(namespace.clone(), compiled).is_some() {
                 return Err(StoreError::DuplicateTeam(namespace));
             }
         }
@@ -89,6 +180,9 @@ impl PolicyStore {
             schema,
             floor,
             teams: by_namespace,
+            authorizer: Authorizer::new(),
+            #[cfg(test)]
+            runs: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -115,8 +209,83 @@ impl PolicyStore {
     /// bundle for the namespace.
     #[must_use]
     pub fn team_version(&self, namespace: &Namespace) -> Option<BundleVersion> {
-        self.teams.get(namespace).map(TeamPolicy::version)
+        self.teams.get(namespace).map(|team| team.policy.version())
     }
+}
+
+/// Why a compiled set could not be built.
+#[derive(Clone, Copy)]
+enum CompileFault {
+    /// Two rules share an identifier.
+    Collision,
+    /// A rule could not be rewritten as a permit.
+    Rewrite,
+}
+
+impl CompileFault {
+    fn into_error(self, namespace: &Namespace) -> StoreError {
+        match self {
+            Self::Collision => StoreError::RuleCollision(namespace.clone()),
+            Self::Rewrite => StoreError::Uncompilable(namespace.clone()),
+        }
+    }
+}
+
+/// Every forbid and approval rule of a bundle, and with `permits` every
+/// permit, each written as a permit of the same identifier, scope and
+/// conditions. The catch-all permit of the bundle's forbid set is left out.
+/// A rule that cannot be rewritten gives `Err`, kept in place so the set
+/// that would hold it is refused.
+///
+/// The floor's are taken without its permits: the floor may only forbid, and
+/// the loader refuses a floor with a permit, so no floor permit is evaluated.
+fn as_permits(bundle: &Bundle, permits: bool) -> Vec<Result<Policy, CompileFault>> {
+    let forbids = bundle
+        .forbids()
+        .policies()
+        .filter(|policy| AsRef::<str>::as_ref(policy.id()) != CATCH_ALL_ID);
+    let permits = bundle.permits().policies().filter(|_| permits);
+    forbids.chain(permits).map(as_permit).collect()
+}
+
+/// One rule written as a permit: the same policy with its effect replaced.
+///
+/// The rewrite goes through Cedar's JSON form of the policy. It is checked by
+/// writing the rewritten policy back to that form: with the effect set back,
+/// it must be the original, so that nothing but the effect has changed.
+fn as_permit(policy: &Policy) -> Result<Policy, CompileFault> {
+    if policy.effect() == CedarEffect::Permit {
+        return Ok(policy.clone());
+    }
+    let original = policy.to_json().map_err(|_| CompileFault::Rewrite)?;
+    let with_effect = |mut json: serde_json::Value, effect: &str| {
+        let slot = json.get_mut("effect").ok_or(CompileFault::Rewrite)?;
+        *slot = serde_json::Value::String(effect.to_owned());
+        Ok::<_, CompileFault>(json)
+    };
+    let rewritten = Policy::from_json(
+        Some(policy.id().clone()),
+        with_effect(original.clone(), "permit")?,
+    )
+    .map_err(|_| CompileFault::Rewrite)?;
+    let back = rewritten.to_json().map_err(|_| CompileFault::Rewrite)?;
+    if rewritten.effect() != CedarEffect::Permit || with_effect(back, "forbid")? != original {
+        return Err(CompileFault::Rewrite);
+    }
+    Ok(rewritten)
+}
+
+/// Puts the floor's rewritten rules, when given, and every rule of the team
+/// bundle, rewritten as a permit, into one policy set.
+fn compile(
+    floor: &[Result<Policy, CompileFault>],
+    team: &Bundle,
+) -> Result<PolicySet, CompileFault> {
+    let mut set = PolicySet::new();
+    for policy in floor.iter().cloned().chain(as_permits(team, true)) {
+        set.add(policy?).map_err(|_| CompileFault::Collision)?;
+    }
+    Ok(set)
 }
 
 impl fmt::Debug for PolicyStore {
@@ -149,11 +318,15 @@ impl fmt::Debug for PolicyStore {
 /// 5. A matching forbid without `@effect("require_approval")` is a deny. A
 ///    team none of whose permits match is a deny.
 /// 6. With no rule holding the call, the answer is allow. The [`Permit`]
-///    records the digest of the canonical form of `input`; see
-///    [`Permit::covers`]. A request that has no canonical form is denied.
+///    records what it covers and the digest of the canonical form of
+///    `input`; see [`Permit::covers`]. A request that has no canonical form
+///    is denied.
 /// 7. Otherwise every stage is evaluated again as if each holding rule were
 ///    approved. Unless that gives a clean allow the request is denied now,
 ///    and nobody is asked for an approval that could not help.
+///
+/// How many times Cedar runs for each kind of decision is in the module
+/// documentation.
 ///
 /// A rule that holds the call for approval by `sub` itself (`@approvers
 /// ("self")`) while `sub` is not a user is a deny with the reason
@@ -170,6 +343,28 @@ impl fmt::Debug for PolicyStore {
 /// names a group is held for that group as on a clean tree.
 #[must_use]
 pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
+    decide(store, input, Passes::Compiled)
+}
+
+/// The same decision, reached by running Cedar once for every stage of every
+/// pass, as the evaluator did before the compiled sets. It is the oracle the
+/// equivalence test compares [`evaluate`] with.
+#[cfg(test)]
+pub(crate) fn evaluate_by_stages(store: &PolicyStore, input: &DecisionInput) -> Decision {
+    decide(store, input, Passes::ByStage)
+}
+
+/// How a pass runs Cedar.
+#[derive(Clone, Copy)]
+enum Passes {
+    /// Once per applicable team, over the compiled set.
+    Compiled,
+    /// Once per stage: the floor, then each team's forbids and permits.
+    #[cfg(test)]
+    ByStage,
+}
+
+fn decide(store: &PolicyStore, input: &DecisionInput, passes: Passes) -> Decision {
     let mut trace = Trace {
         floor_version: store.floor.version(),
         team_versions: Vec::new(),
@@ -203,7 +398,7 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
     for namespace in namespaces {
         match store.teams.get(&namespace) {
             Some(team) => {
-                trace.team_versions.push((namespace, team.version()));
+                trace.team_versions.push((namespace, team.policy.version()));
                 teams.push(team);
             }
             None => {
@@ -215,10 +410,21 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
         return deny(DenialDetail::NoBundle { namespace }, None, trace);
     }
 
+    // The context is translated once, here, where the first pass used to
+    // translate it: a context that Cedar cannot read is denied after the
+    // teams are known, as before, and the second pass reads the same
+    // translation.
+    let fixed = match prepared.fixed_context() {
+        Ok(fixed) => fixed,
+        Err(detail) => return deny(detail, None, trace),
+    };
+
     let call = Call {
         store,
         teams: &teams,
         prepared: &prepared,
+        fixed: &fixed,
+        passes,
         tool: &input.resource,
         sub_is_user: input.context.sub.as_user().is_some(),
         // The same reading of the view that the Cedar context carries, so
@@ -269,7 +475,8 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
     // second evaluation always gives a clean allow: only an approval rule's
     // own clause can read the approvals. It is run all the same, because the
     // decision to open an approval should rest on an evaluation and not on a
-    // property proved about another piece of code.
+    // property proved about another piece of code. It runs only here, for a
+    // call that a rule holds.
     let mut assumed: BTreeSet<RuleId> = approved.clone();
     assumed.extend(holds.iter().map(|hold| hold.rule.clone()));
     let second = match call.pass(&assumed) {
@@ -318,15 +525,7 @@ fn allow(input: &DecisionInput, rules: Vec<RuleId>, trace: Trace) -> Decision {
             trace,
         );
     };
-    Decision::Allow(Permit::new(
-        input.principal.id.clone(),
-        input.action,
-        input.resource.backend.clone(),
-        input.resource.name.clone(),
-        input_digest,
-        rules,
-        trace,
-    ))
+    Decision::Allow(Permit::new(input, input_digest, rules, trace))
 }
 
 /// The outcome of one evaluation of every stage.
@@ -349,11 +548,63 @@ struct StageResult {
     holds: Vec<(RuleId, HoldSpec)>,
 }
 
+impl StageResult {
+    /// A stage of this kind over this bundle in which nothing has been found
+    /// yet.
+    fn empty(kind: StageKind, bundle: &Bundle) -> Self {
+        Self {
+            trace: StageTrace {
+                kind,
+                owner: bundle.owner().clone(),
+                version: bundle.version(),
+                satisfied: Vec::new(),
+                errored: Vec::new(),
+                unexpected_response: false,
+            },
+            plain_forbids: Vec::new(),
+            holds: Vec::new(),
+        }
+    }
+
+    /// Records that this rule's condition was satisfied, and what the rule
+    /// does when it is. A permit filed as a forbid, or the reverse, is a
+    /// response this library does not accept.
+    fn satisfied(&mut self, rule: &RuleId, kind: &RuleKind) {
+        let expected = match (self.trace.kind, kind) {
+            (StageKind::FloorForbids | StageKind::TeamForbids, RuleKind::Forbid) => {
+                self.plain_forbids.push(rule.clone());
+                true
+            }
+            (StageKind::FloorForbids | StageKind::TeamForbids, RuleKind::Hold(spec)) => {
+                self.holds.push((rule.clone(), spec.clone()));
+                true
+            }
+            (StageKind::TeamPermits, RuleKind::Permit) => true,
+            (StageKind::FloorForbids | StageKind::TeamForbids, RuleKind::Permit)
+            | (StageKind::TeamPermits, RuleKind::Forbid | RuleKind::Hold(_)) => false,
+        };
+        if expected {
+            self.trace.satisfied.push(rule.clone());
+        } else {
+            self.trace.unexpected_response = true;
+        }
+    }
+
+    fn sort(&mut self) {
+        self.trace.satisfied.sort();
+        self.trace.errored.sort_by(|a, b| a.rule.cmp(&b.rule));
+        self.plain_forbids.sort();
+        self.holds.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+}
+
 /// One request and the bundles that apply to it.
 struct Call<'a> {
     store: &'a PolicyStore,
-    teams: &'a [&'a TeamPolicy],
+    teams: &'a [&'a Team],
     prepared: &'a Prepared<'a>,
+    fixed: &'a FixedContext,
+    passes: Passes,
     tool: &'a Tool,
     /// Whether `sub` is a user, which decides whether a hold whose approver
     /// is `sub` can ever be resolved.
@@ -372,37 +623,79 @@ impl Call<'_> {
             || self
                 .teams
                 .iter()
-                .any(|team| team.bundle.is_self_approval(rule))
+                .any(|team| team.policy.bundle.is_self_approval(rule))
     }
 
     /// Evaluates every stage against one set of approvals.
     ///
-    /// Every stage runs even after one of them has decided, so the trace
+    /// Every stage is read even after one of them has decided, so the trace
     /// shows everything that applies to the request. The cost is bounded by
-    /// the size of at most three bundles.
+    /// the size of at most three bundles, and Cedar runs once per applicable
+    /// team.
     fn pass(&self, approved: &BTreeSet<RuleId>) -> Result<(PassTrace, Verdict), DenialDetail> {
-        let request = self.prepared.request(&self.store.schema, approved)?;
+        let request = self
+            .prepared
+            .request_with(&self.store.schema, self.fixed, approved)?;
         let entities = self.prepared.entities();
 
-        let mut stages = vec![run_stage(
-            StageKind::FloorForbids,
-            &self.store.floor.0,
-            &request,
-            entities,
-        )];
+        let mut stages = Vec::with_capacity(self.teams.len().saturating_mul(2).saturating_add(1));
         let mut without_permit = None;
-        for team in self.teams {
-            stages.push(run_stage(
-                StageKind::TeamForbids,
-                &team.bundle,
-                &request,
-                entities,
-            ));
-            let permits = run_stage(StageKind::TeamPermits, &team.bundle, &request, entities);
-            if permits.trace.satisfied.is_empty() {
-                without_permit.get_or_insert_with(|| team.namespace().clone());
+        match self.passes {
+            Passes::Compiled => {
+                for (index, team) in self.teams.iter().enumerate() {
+                    let bundle = &team.policy.bundle;
+                    // The floor is in the first team's set and nowhere else,
+                    // so one pass evaluates each floor rule once.
+                    let (floor, set) = match index {
+                        0 => (Some(&self.store.floor.0), &team.with_floor),
+                        _ => (None, &team.alone),
+                    };
+                    let response = self.store.authorizer.is_authorized(&request, set, entities);
+                    #[cfg(test)]
+                    self.store
+                        .runs
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let found = read_compiled(&response, floor, bundle);
+                    if found.permits.trace.satisfied.is_empty() {
+                        without_permit.get_or_insert_with(|| team.policy.namespace().clone());
+                    }
+                    stages.extend(found.floor);
+                    stages.push(found.forbids);
+                    stages.push(found.permits);
+                }
             }
-            stages.push(permits);
+            #[cfg(test)]
+            Passes::ByStage => {
+                let authorizer = &self.store.authorizer;
+                stages.push(run_stage(
+                    authorizer,
+                    StageKind::FloorForbids,
+                    &self.store.floor.0,
+                    &request,
+                    entities,
+                ));
+                for team in self.teams {
+                    let bundle = &team.policy.bundle;
+                    stages.push(run_stage(
+                        authorizer,
+                        StageKind::TeamForbids,
+                        bundle,
+                        &request,
+                        entities,
+                    ));
+                    let permits = run_stage(
+                        authorizer,
+                        StageKind::TeamPermits,
+                        bundle,
+                        &request,
+                        entities,
+                    );
+                    if permits.trace.satisfied.is_empty() {
+                        without_permit.get_or_insert_with(|| team.policy.namespace().clone());
+                    }
+                    stages.push(permits);
+                }
+            }
         }
 
         let verdict = self.judge(&stages, without_permit);
@@ -509,6 +802,120 @@ impl Call<'_> {
     }
 }
 
+/// What one run of Cedar over a compiled set found, split into the stages
+/// the trace shows.
+struct Compiled {
+    /// The floor's stage, when the set held the floor.
+    floor: Option<StageResult>,
+    forbids: StageResult,
+    permits: StageResult,
+}
+
+/// Where a policy of a compiled set comes from.
+#[derive(Clone, Copy)]
+enum Place {
+    Floor,
+    Team,
+}
+
+/// Whether the bundle holds this rule with the effect its kind says: a
+/// forbid or an approval rule in the forbid set as a forbid, a permit in the
+/// permit set as a permit. The loader files every rule so; a rule filed
+/// otherwise is a response this library does not accept.
+fn filed_as_written(bundle: &Bundle, id: &PolicyId, kind: &RuleKind) -> bool {
+    let (set, effect) = match kind {
+        RuleKind::Permit => (bundle.permits(), CedarEffect::Permit),
+        RuleKind::Forbid | RuleKind::Hold(_) => (bundle.forbids(), CedarEffect::Forbid),
+    };
+    set.policy(id)
+        .is_some_and(|policy| policy.effect() == effect)
+}
+
+/// Reads Cedar's answer over a compiled set, in which every rule is a
+/// permit, and checks that it has one of the two shapes expected: allow,
+/// decided by a non-empty set of rules of the floor or the team, or deny,
+/// decided by nothing, when no rule was satisfied. Each satisfied or failing
+/// rule is filed under the stage of its bundle and kind, which gives the
+/// stages the stage-by-stage evaluation gave. Any other answer, a rule the
+/// bundles do not hold, or a rule whose effect in its bundle is not the one
+/// its kind says, marks a stage as unexpected, which denies the request.
+fn read_compiled(response: &Response, floor: Option<&Bundle>, team: &Bundle) -> Compiled {
+    let mut found = Compiled {
+        floor: floor.map(|bundle| StageResult::empty(StageKind::FloorForbids, bundle)),
+        forbids: StageResult::empty(StageKind::TeamForbids, team),
+        permits: StageResult::empty(StageKind::TeamPermits, team),
+    };
+
+    let resolve = |id: &PolicyId| {
+        floor
+            .and_then(|bundle| bundle.rule(id).map(|rule| (Place::Floor, bundle, rule)))
+            .or_else(|| team.rule(id).map(|rule| (Place::Team, team, rule)))
+    };
+    // The stage a rule of this place and kind is filed under. A floor rule
+    // is filed under the floor's stage whatever its kind, where a permit is
+    // unexpected; `None` for a floor rule when the set has no floor.
+    fn stage<'s>(
+        found: &'s mut Compiled,
+        place: Place,
+        kind: &RuleKind,
+    ) -> Option<&'s mut StageResult> {
+        match (place, kind) {
+            (Place::Floor, _) => found.floor.as_mut(),
+            (Place::Team, RuleKind::Permit) => Some(&mut found.permits),
+            (Place::Team, RuleKind::Forbid | RuleKind::Hold(_)) => Some(&mut found.forbids),
+        }
+    }
+
+    let diagnostics = response.diagnostics();
+    for error in diagnostics.errors() {
+        match error {
+            AuthorizationError::PolicyEvaluationError(error) => {
+                match resolve(error.policy_id()).and_then(|(place, _, (rule, kind))| {
+                    stage(&mut found, place, kind).map(|stage| (stage, rule))
+                }) {
+                    Some((stage, rule)) => stage.trace.errored.push(RuleFailure {
+                        rule: rule.clone(),
+                        kind: error_kind(error.inner()),
+                    }),
+                    None => found.forbids.trace.unexpected_response = true,
+                }
+            }
+        }
+    }
+
+    let deciding: Vec<&PolicyId> = diagnostics.reason().collect();
+    match response.decision() {
+        // A set of permits allows exactly when one of them is satisfied, and
+        // then names it.
+        CedarDecision::Allow if deciding.is_empty() => {
+            found.permits.trace.unexpected_response = true;
+        }
+        CedarDecision::Allow => {}
+        CedarDecision::Deny if deciding.is_empty() => {}
+        CedarDecision::Deny => found.forbids.trace.unexpected_response = true,
+    }
+    for id in deciding {
+        match resolve(id) {
+            Some((place, bundle, (rule, kind))) => {
+                let sound = filed_as_written(bundle, id, kind);
+                match stage(&mut found, place, kind) {
+                    Some(stage) if sound => stage.satisfied(rule, kind),
+                    Some(stage) => stage.trace.unexpected_response = true,
+                    None => found.forbids.trace.unexpected_response = true,
+                }
+            }
+            None => found.forbids.trace.unexpected_response = true,
+        }
+    }
+
+    if let Some(stage) = found.floor.as_mut() {
+        stage.sort();
+    }
+    found.forbids.sort();
+    found.permits.sort();
+    found
+}
+
 /// Evaluates the forbids or the permits of one bundle and checks that Cedar's
 /// answer has one of the shapes expected for that stage.
 ///
@@ -520,7 +927,12 @@ impl Call<'_> {
 /// the bundle's permits; or deny, decided by nothing.
 ///
 /// Any other answer marks the stage as unexpected, which denies the request.
+///
+/// This is how [`evaluate`] ran every stage before the compiled sets; it is
+/// kept as the oracle the equivalence tests compare with.
+#[cfg(test)]
 fn run_stage(
+    authorizer: &Authorizer,
     kind: StageKind,
     bundle: &Bundle,
     request: &Request,
@@ -530,31 +942,25 @@ fn run_stage(
         StageKind::FloorForbids | StageKind::TeamForbids => bundle.forbids(),
         StageKind::TeamPermits => bundle.permits(),
     };
-    let response = Authorizer::new().is_authorized(request, policies, entities);
+    let response = authorizer.is_authorized(request, policies, entities);
     let diagnostics = response.diagnostics();
 
-    let mut unexpected = false;
-    let mut errored = Vec::new();
+    let mut stage = StageResult::empty(kind, bundle);
     for error in diagnostics.errors() {
         match error {
             AuthorizationError::PolicyEvaluationError(error) => {
                 match bundle.rule(error.policy_id()) {
-                    Some((rule, _)) => errored.push(RuleFailure {
+                    Some((rule, _)) => stage.trace.errored.push(RuleFailure {
                         rule: rule.clone(),
                         kind: error_kind(error.inner()),
                     }),
-                    None => unexpected = true,
+                    None => stage.trace.unexpected_response = true,
                 }
             }
         }
     }
-    errored.sort_by(|a, b| a.rule.cmp(&b.rule));
 
     let deciding: Vec<&PolicyId> = diagnostics.reason().collect();
-    let mut satisfied = Vec::new();
-    let mut plain_forbids = Vec::new();
-    let mut holds = Vec::new();
-
     match (kind, response.decision()) {
         (StageKind::FloorForbids | StageKind::TeamForbids, CedarDecision::Allow) => {
             let by_catch_all_alone = match deciding.as_slice() {
@@ -562,60 +968,29 @@ fn run_stage(
                 [] | [_, _, ..] => false,
             };
             if !by_catch_all_alone {
-                unexpected = true;
+                stage.trace.unexpected_response = true;
             }
         }
-        (StageKind::FloorForbids | StageKind::TeamForbids, CedarDecision::Deny) => {
+        (StageKind::FloorForbids | StageKind::TeamForbids, CedarDecision::Deny)
+        | (StageKind::TeamPermits, CedarDecision::Allow) => {
             if deciding.is_empty() {
-                unexpected = true;
+                stage.trace.unexpected_response = true;
             }
             for id in deciding {
                 match bundle.rule(id) {
-                    Some((rule, RuleKind::Forbid)) => {
-                        satisfied.push(rule.clone());
-                        plain_forbids.push(rule.clone());
-                    }
-                    Some((rule, RuleKind::Hold(spec))) => {
-                        satisfied.push(rule.clone());
-                        holds.push((rule.clone(), spec.clone()));
-                    }
-                    Some((_, RuleKind::Permit)) | None => unexpected = true,
-                }
-            }
-        }
-        (StageKind::TeamPermits, CedarDecision::Allow) => {
-            if deciding.is_empty() {
-                unexpected = true;
-            }
-            for id in deciding {
-                match bundle.rule(id) {
-                    Some((rule, RuleKind::Permit)) => satisfied.push(rule.clone()),
-                    Some((_, RuleKind::Forbid | RuleKind::Hold(_))) | None => unexpected = true,
+                    Some((rule, rule_kind)) => stage.satisfied(rule, rule_kind),
+                    None => stage.trace.unexpected_response = true,
                 }
             }
         }
         (StageKind::TeamPermits, CedarDecision::Deny) => {
             if !deciding.is_empty() {
-                unexpected = true;
+                stage.trace.unexpected_response = true;
             }
         }
     }
-    satisfied.sort();
-    plain_forbids.sort();
-    holds.sort_by(|a, b| a.0.cmp(&b.0));
-
-    StageResult {
-        trace: StageTrace {
-            kind,
-            owner: bundle.owner().clone(),
-            version: bundle.version(),
-            satisfied,
-            errored,
-            unexpected_response: unexpected,
-        },
-        plain_forbids,
-        holds,
-    }
+    stage.sort();
+    stage
 }
 
 /// Reduces a Cedar evaluation error to its kind. The message is dropped: it
@@ -1033,5 +1408,676 @@ mod tests {
             PolicyStore::new(TrustDomain::parse("prod.example").unwrap(), floor, [team]),
             Err(StoreError::SchemaMismatch(_))
         ));
+    }
+
+    // ---- The compiled sets decide as the stage-by-stage evaluation did -----
+
+    /// A floor and two teams with every kind of rule that the compiled
+    /// evaluation has to file under the right stage: forbids and holds of
+    /// the floor, holds for the user and for a group, a forbid that errs for
+    /// some requests only, permits of one team for another team's agents.
+    /// Built unchecked, so that the erring rule is in it.
+    fn equivalence_store() -> PolicyStore {
+        let schema = schema();
+        let group_hold = RuleKind::Hold(HoldSpec {
+            approvers: Approvers::Group {
+                group: tatarus_core::GroupName::parse("finance-leads").unwrap(),
+                rota: tatarus_core::GroupName::parse("finance-oncall").unwrap(),
+            },
+            approver_count: ApproverCount::One,
+            code_mode: CodeMode::Compare,
+        });
+        let floor = PlatformFloor::unchecked(
+            &schema,
+            &[
+                (
+                    "no-code-on-untrusted-content",
+                    RuleKind::Forbid,
+                    r#"forbid (principal, action, resource)
+                    when { resource.classes.contains("code_execution") && context.tree.untrusted_content };"#,
+                ),
+                (
+                    "sensitive-needs-user",
+                    hold(),
+                    r#"forbid (principal, action, resource)
+                    when { context.tree.sensitive_data && resource.effect != "read_only" }
+                    unless { context.approved_rules.contains("platform::sensitive-needs-user") };"#,
+                ),
+                (
+                    "errs-at-seven-hops",
+                    RuleKind::Forbid,
+                    r#"forbid (principal, action, resource)
+                    when { context.hops_left == 7 && context.sub < 3 };"#,
+                ),
+            ],
+        );
+        let finance = TeamPolicy::unchecked(
+            "finance",
+            &schema,
+            &[
+                (
+                    "allow-reads",
+                    RuleKind::Permit,
+                    r#"permit (principal, action, resource)
+                    when { resource.namespace == principal.namespace && resource.effect == "read_only" };"#,
+                ),
+                (
+                    "allow-ticket-reads",
+                    RuleKind::Permit,
+                    r#"permit (principal, action, resource)
+                    when { resource.backend == "tickets" && resource.effect == "read_only" };"#,
+                ),
+                (
+                    "allow-refunds",
+                    RuleKind::Permit,
+                    r#"permit (principal, action, resource)
+                    when { resource.backend == "erp" && resource.name == "issue_refund" };"#,
+                ),
+                (
+                    "allow-closing",
+                    RuleKind::Permit,
+                    r#"permit (principal, action, resource)
+                    when { resource.backend == "erp" && resource.name == "close_books" };"#,
+                ),
+                (
+                    "refund-limit",
+                    RuleKind::Forbid,
+                    r#"forbid (principal, action, resource == Tatarus::Tool::"erp/issue_refund")
+                    when { if context.input has amount_usd
+                           then context.input.amount_usd.greaterThan(decimal("10000.0000"))
+                           else true };"#,
+                ),
+                (
+                    "refunds-over-500",
+                    group_hold,
+                    r#"forbid (principal, action, resource == Tatarus::Tool::"erp/issue_refund")
+                    when { if context.input has amount_usd
+                           then context.input.amount_usd.greaterThan(decimal("500.0000"))
+                           else true }
+                    unless { context.approved_rules.contains("finance::refunds-over-500") };"#,
+                ),
+                (
+                    "closing-needs-user",
+                    hold(),
+                    r#"forbid (principal, action, resource == Tatarus::Tool::"erp/close_books")
+                    unless { context.approved_rules.contains("finance::closing-needs-user") };"#,
+                ),
+                (
+                    "no-zone-3-amounts",
+                    RuleKind::Forbid,
+                    r#"forbid (principal, action, resource)
+                    when { context.arg_zones has amount_usd && context.arg_zones.amount_usd == 3 };"#,
+                ),
+            ],
+        );
+        let support = TeamPolicy::unchecked(
+            "support",
+            &schema,
+            &[(
+                "finance-may-read-tickets",
+                RuleKind::Permit,
+                r#"permit (principal, action, resource)
+                when { principal.namespace == "finance" && resource.backend == "tickets"
+                       && resource.effect == "read_only" };"#,
+            )],
+        );
+        PolicyStore::new(
+            TrustDomain::parse("prod.example").unwrap(),
+            floor,
+            [finance, support],
+        )
+        .unwrap()
+    }
+
+    /// Every combination of the facts that steer the rules above: clean
+    /// allows, each kind of deny, holds for the user and for a group, holds
+    /// lifted by approvals, calls across two teams, requests the schema
+    /// refuses, requests Cedar cannot read, and requests without a canonical
+    /// form.
+    fn equivalence_inputs() -> Vec<DecisionInput> {
+        let principals = [
+            "spiffe://prod.example/ns/finance/sa/refund-bot",
+            "spiffe://prod.example/ns/support/sa/desk-bot",
+            "spiffe://prod.example/ns/ops/sa/nobody",
+            "spiffe://other.example/ns/finance/sa/refund-bot",
+        ];
+        let tools: [(&str, &str, &str, Effect, &[ActionClass]); 5] = [
+            (
+                "finance",
+                "ledger",
+                "get_entry",
+                Effect::ReadOnly,
+                &[ActionClass::InternalRecord],
+            ),
+            (
+                "finance",
+                "erp",
+                "issue_refund",
+                Effect::Additive,
+                &[ActionClass::FinancialTransaction],
+            ),
+            (
+                "finance",
+                "erp",
+                "close_books",
+                Effect::Destructive,
+                &[ActionClass::InternalRecord],
+            ),
+            (
+                "support",
+                "tickets",
+                "get_ticket",
+                Effect::ReadOnly,
+                &[ActionClass::CodeExecution],
+            ),
+            ("finance", "crm", "update_contact", Effect::Additive, &[]),
+        ];
+        let decimal = |text: &str| json!({ "__extn": { "fn": "decimal", "arg": text } });
+        let amounts: [Option<(serde_json::Value, serde_json::Value)>; 8] = [
+            None,
+            Some((decimal("120.0000"), json!(2))),
+            Some((decimal("600.0000"), json!(2))),
+            Some((decimal("600.0000"), json!(3))),
+            Some((decimal("20000.0000"), json!(1))),
+            Some((json!("600.0000"), json!(2))),
+            Some((json!(null), json!(2))),
+            Some((json!(1.5), json!(2))),
+        ];
+        let taints = [
+            TaintView::Known(TaintFlags::CLEAN),
+            TaintView::Known(TaintFlags {
+                untrusted_content: false,
+                sensitive_data: true,
+            }),
+            TaintView::Known(TaintFlags {
+                untrusted_content: true,
+                sensitive_data: false,
+            }),
+            TaintView::Unknown,
+        ];
+        let subjects = [
+            "usr_3f9a1c2b7d4e5f60",
+            "spiffe://prod.example/ns/finance/sa/scheduler",
+        ];
+        let approvals: [&[&str]; 4] = [
+            &[],
+            &["finance::refunds-over-500"],
+            &[
+                "finance::closing-needs-user",
+                "platform::sensitive-needs-user",
+            ],
+            &[
+                "finance::refunds-over-500",
+                "finance::closing-needs-user",
+                "platform::sensitive-needs-user",
+            ],
+        ];
+        let hops = [2, 7];
+
+        let mut inputs = Vec::new();
+        for principal in principals {
+            for (namespace, backend, name, effect, classes) in tools {
+                for amount in &amounts {
+                    for taint in taints {
+                        for subject in subjects {
+                            for approved in approvals {
+                                for hops_left in hops {
+                                    let mut call = input();
+                                    call.principal.id = SpiffeId::parse(principal).unwrap();
+                                    call.resource = Tool {
+                                        namespace: Namespace::parse(namespace).unwrap(),
+                                        backend: BackendName::parse(backend).unwrap(),
+                                        name: ToolName::parse(name).unwrap(),
+                                        classes: ActionClasses::from_recorded(Some(classes)),
+                                        effect,
+                                        server_trust_tier: TrustTier::new(1).unwrap(),
+                                        agentic: false,
+                                    };
+                                    if let Some((value, zone)) = amount {
+                                        call.context.input = json!({ "amount_usd": value });
+                                        call.context.arg_zones = json!({ "amount_usd": zone });
+                                    }
+                                    call.context.tree = taint;
+                                    call.context.sub = Subject::parse(subject).unwrap();
+                                    call.context.approved_rules =
+                                        VerifiedApprovals::from_verified_assertions(
+                                            approved.iter().map(|id| rule(id)),
+                                        );
+                                    call.context.hops_left = hops_left;
+                                    inputs.push(call);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        inputs
+    }
+
+    #[test]
+    fn the_compiled_sets_decide_every_request_as_the_stage_by_stage_evaluation_does() {
+        let store = equivalence_store();
+        let inputs = equivalence_inputs();
+        let mut kinds = BTreeMap::new();
+        for input in &inputs {
+            let compiled = evaluate(&store, input);
+            let by_stages = evaluate_by_stages(&store, input);
+            assert_eq!(compiled, by_stages, "{input:?}");
+            let kind = match &compiled {
+                Decision::Allow(_) => "allow".to_owned(),
+                Decision::RequireApproval(holds) => format!("hold x{}", holds.count()),
+                Decision::Deny(denial) => format!("deny {:?}", denial.detail()),
+            };
+            *kinds.entry(kind).or_insert(0usize) += 1;
+        }
+        // The grid reaches every kind of decision, so the equality above is
+        // not one between two denies for a reason that comes before policy.
+        for expected in [
+            "allow",
+            "hold x1",
+            "hold x2",
+            "deny Forbidden",
+            "deny ForeignTrustDomain",
+            "deny SelfApprovalWithoutUser",
+            "deny SelfApprovalUnderUntrustedContent",
+            "deny EvaluationError(TypeError)",
+            "deny RequestInvalid(Schema)",
+            "deny RequestInvalid(Context)",
+        ] {
+            assert!(
+                kinds.contains_key(expected),
+                "{expected} not reached: {kinds:?}"
+            );
+        }
+        assert!(
+            kinds.keys().any(|kind| kind.starts_with("deny NoPermit")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.keys().any(|kind| kind.starts_with("deny NoBundle")),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn the_authorizer_runs_once_per_applicable_team_and_pass_and_the_second_pass_only_for_a_hold() {
+        use std::sync::atomic::Ordering;
+        let store = equivalence_store();
+        // (decision kind, teams) -> calls, as the module documentation states.
+        let mut seen: BTreeMap<(&str, usize), BTreeSet<usize>> = BTreeMap::new();
+        for input in equivalence_inputs() {
+            let before = store.runs.load(Ordering::Relaxed);
+            let decision = evaluate(&store, &input);
+            let runs = store.runs.load(Ordering::Relaxed) - before;
+            let trace = explain(&decision);
+            let teams = trace.team_versions.len();
+            let passes = trace.passes.len();
+            // Every pass that ran called Cedar once per team, and no other
+            // call was made.
+            assert_eq!(runs, teams * passes, "{input:?}");
+            let kind = match &decision {
+                Decision::Allow(_) => "allow",
+                Decision::RequireApproval(_) => "hold",
+                Decision::Deny(denial) if passes == 0 => {
+                    assert_eq!(runs, 0, "{:?}", denial.detail());
+                    "denied before policy"
+                }
+                Decision::Deny(denial)
+                    if denial.detail() == &DenialDetail::ApprovalDoesNotLiftHold =>
+                {
+                    "hold not lifted"
+                }
+                Decision::Deny(_) => "deny",
+            };
+            seen.entry((kind, teams)).or_default().insert(runs);
+        }
+        let expected: BTreeMap<(&str, usize), BTreeSet<usize>> = [
+            (("allow", 1), 1),
+            (("allow", 2), 2),
+            (("deny", 1), 1),
+            (("deny", 2), 2),
+            (("hold", 1), 2),
+        ]
+        .into_iter()
+        .map(|(key, runs)| (key, BTreeSet::from([runs])))
+        .collect();
+        for (key, runs) in &expected {
+            assert_eq!(seen.get(key), Some(runs), "{key:?}: {seen:?}");
+        }
+        for (key, runs) in &seen {
+            match key.0 {
+                "denied before policy" => assert_eq!(runs, &BTreeSet::from([0])),
+                "hold not lifted" => assert_eq!(runs, &BTreeSet::from([2 * key.1])),
+                // A hold across two namespaces is not in the grid; it runs
+                // both passes for both teams.
+                "hold" => assert_eq!(runs, &BTreeSet::from([2 * key.1])),
+                _ => assert_eq!(expected.get(key), Some(runs), "{key:?}"),
+            }
+        }
+        assert!(seen.keys().any(|key| key.0 == "denied before policy"));
+    }
+
+    #[test]
+    fn the_compiled_sets_refuse_a_misfiled_rule_as_the_stage_by_stage_evaluation_does() {
+        // A permit filed as a forbid, or a forbid filed as a permit, is a
+        // bundle the loader never produces. Both evaluations deny it as an
+        // unexpected response when the misfiled rule is satisfied. The
+        // compiled evaluation sees every satisfied rule, so it is the
+        // stricter of the two: a misfiled permit satisfied beside a real
+        // forbid is unexpected there, where the stage-by-stage evaluation
+        // saw only the forbid, which Cedar names alone, and denied it as
+        // forbidden. The traces can differ in which stages carry the flag.
+        // The decision is what the caller acts on: a deny either way.
+        let forbid = "forbid (principal, action, resource);";
+        for (floor, team) in [
+            (
+                vec![],
+                vec![
+                    ("allow", RuleKind::Permit, PERMIT),
+                    ("misfiled", RuleKind::Forbid, PERMIT),
+                ],
+            ),
+            (
+                vec![],
+                vec![
+                    ("allow", RuleKind::Permit, PERMIT),
+                    ("misfiled", RuleKind::Permit, forbid),
+                ],
+            ),
+            (
+                vec![],
+                vec![
+                    ("allow", RuleKind::Permit, PERMIT),
+                    ("hold", hold(), HOLD),
+                    ("misfiled", RuleKind::Permit, forbid),
+                ],
+            ),
+            (
+                vec![("misfiled", RuleKind::Forbid, PERMIT)],
+                vec![("allow", RuleKind::Permit, PERMIT)],
+            ),
+            (
+                vec![("misfiled", RuleKind::Forbid, PERMIT)],
+                vec![
+                    ("allow", RuleKind::Permit, PERMIT),
+                    ("misfiled", RuleKind::Permit, forbid),
+                ],
+            ),
+        ] {
+            let store = store(&floor, &team);
+            let compiled = denial(&evaluate(&store, &input())).clone();
+            let by_stages = denial(&evaluate_by_stages(&store, &input())).clone();
+            assert_eq!(compiled.detail(), &DenialDetail::UnexpectedEngineResponse);
+            assert_eq!(compiled.detail(), by_stages.detail());
+            assert_eq!(compiled.deciding_rule(), by_stages.deciding_rule());
+        }
+    }
+
+    #[test]
+    fn the_compiled_sets_report_an_erring_rule_as_the_stage_by_stage_evaluation_does() {
+        let store = store(
+            &[(
+                "broken-floor",
+                RuleKind::Forbid,
+                "forbid (principal, action, resource) when { context.hops_left == 7 && context.sub < 3 };",
+            )],
+            &[
+                ("allow", RuleKind::Permit, PERMIT),
+                ("hold", hold(), HOLD),
+                (
+                    "broken",
+                    RuleKind::Forbid,
+                    "forbid (principal, action, resource) when { context.sub < 3 };",
+                ),
+                (
+                    "broken-permit",
+                    RuleKind::Permit,
+                    "permit (principal, action, resource) when { context.hops_left == 7 && context.sub < 3 };",
+                ),
+            ],
+        );
+        for hops_left in [2, 7] {
+            let mut call = input();
+            call.context.hops_left = hops_left;
+            let decision = evaluate(&store, &call);
+            assert_eq!(decision, evaluate_by_stages(&store, &call));
+            assert!(matches!(
+                denial(&decision).detail(),
+                DenialDetail::EvaluationError(EvaluationErrorKind::TypeError)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_team_rule_with_a_floor_rules_identifier_cannot_form_a_store() {
+        // The loader refuses a team in the floor's namespace, so this needs
+        // the unchecked constructor. The compiled set would have two policies
+        // of one identifier, and the store refuses to be built.
+        let schema = schema();
+        let floor = PlatformFloor::unchecked(
+            &schema,
+            &[(
+                "same",
+                RuleKind::Forbid,
+                "forbid (principal, action, resource);",
+            )],
+        );
+        let team =
+            TeamPolicy::unchecked("platform", &schema, &[("same", RuleKind::Permit, PERMIT)]);
+        assert!(matches!(
+            PolicyStore::new(TrustDomain::parse("prod.example").unwrap(), floor, [team]),
+            Err(StoreError::RuleCollision(_))
+        ));
+    }
+
+    /// A store of the `typical` size of the latency test: a floor of 24
+    /// rules and two teams of 48, with the rules the requests below need.
+    fn timing_store() -> PolicyStore {
+        let schema = schema();
+        let mut floor: Vec<(String, RuleKind, String)> = vec![(
+            "no-code-on-untrusted-content".to_owned(),
+            RuleKind::Forbid,
+            r#"forbid (principal, action, resource)
+            when { resource.classes.contains("code_execution") && context.tree.untrusted_content };"#
+                .to_owned(),
+        )];
+        for index in 1..24 {
+            floor.push((
+                format!("floor-{index}"),
+                RuleKind::Forbid,
+                format!(
+                    r#"forbid (principal, action, resource)
+                    when {{ resource.classes.contains("external_sink") && context.tree.sensitive_data
+                           && resource.server_trust_tier > {} && context.hops_left < 1 }};"#,
+                    index % 3
+                ),
+            ));
+        }
+        let group_hold = RuleKind::Hold(HoldSpec {
+            approvers: Approvers::Group {
+                group: tatarus_core::GroupName::parse("finance-leads").unwrap(),
+                rota: tatarus_core::GroupName::parse("finance-oncall").unwrap(),
+            },
+            approver_count: ApproverCount::One,
+            code_mode: CodeMode::Compare,
+        });
+        let filler = |rules: &mut Vec<(String, RuleKind, String)>, from: usize| {
+            for index in from..48 {
+                rules.push(match index % 3 {
+                    0 => (
+                        format!("filler-{index}"),
+                        RuleKind::Forbid,
+                        format!(
+                            r#"forbid (principal, action, resource == Tatarus::Tool::"svc{index}/op{index}")
+                            when {{ context.tree.sensitive_data }};"#
+                        ),
+                    ),
+                    1 => (
+                        format!("filler-{index}"),
+                        RuleKind::Forbid,
+                        r#"forbid (principal, action, resource)
+                        when { resource.classes.contains("external_sink") && context.tree.sensitive_data
+                               && principal.trust_tier > 2 };"#
+                            .to_owned(),
+                    ),
+                    _ => (
+                        format!("filler-{index}"),
+                        RuleKind::Permit,
+                        format!(
+                            r#"permit (principal, action, resource)
+                            when {{ resource.backend == "svc{index}" && resource.effect == "read_only" }};"#
+                        ),
+                    ),
+                });
+            }
+        };
+        let mut finance: Vec<(String, RuleKind, String)> = vec![
+            (
+                "allow-reads".to_owned(),
+                RuleKind::Permit,
+                r#"permit (principal, action, resource)
+                when { resource.namespace == principal.namespace && resource.effect == "read_only" };"#
+                    .to_owned(),
+            ),
+            (
+                "allow-ticket-reads".to_owned(),
+                RuleKind::Permit,
+                r#"permit (principal, action, resource)
+                when { resource.backend == "tickets" && resource.effect == "read_only" };"#
+                    .to_owned(),
+            ),
+            (
+                "allow-refunds".to_owned(),
+                RuleKind::Permit,
+                r#"permit (principal, action, resource)
+                when { resource.backend == "erp" && resource.name == "issue_refund" };"#
+                    .to_owned(),
+            ),
+            (
+                "refund-limit".to_owned(),
+                RuleKind::Forbid,
+                r#"forbid (principal, action, resource == Tatarus::Tool::"erp/issue_refund")
+                when { if context.input has amount_usd
+                       then context.input.amount_usd.greaterThan(decimal("10000.0000")) else true };"#
+                    .to_owned(),
+            ),
+            (
+                "refunds-over-500".to_owned(),
+                group_hold,
+                r#"forbid (principal, action, resource == Tatarus::Tool::"erp/issue_refund")
+                when { if context.input has amount_usd
+                       then context.input.amount_usd.greaterThan(decimal("500.0000")) else true }
+                unless { context.approved_rules.contains("finance::refunds-over-500") };"#
+                    .to_owned(),
+            ),
+        ];
+        filler(&mut finance, 5);
+        let mut support: Vec<(String, RuleKind, String)> = vec![(
+            "finance-may-read-tickets".to_owned(),
+            RuleKind::Permit,
+            r#"permit (principal, action, resource)
+            when { principal.namespace == "finance" && resource.backend == "tickets"
+                   && resource.effect == "read_only" };"#
+                .to_owned(),
+        )];
+        filler(&mut support, 1);
+        fn as_refs(rules: &[(String, RuleKind, String)]) -> Vec<(&str, RuleKind, &str)> {
+            rules
+                .iter()
+                .map(|(id, kind, text)| (id.as_str(), kind.clone(), text.as_str()))
+                .collect()
+        }
+        PolicyStore::new(
+            TrustDomain::parse("prod.example").unwrap(),
+            PlatformFloor::unchecked(&schema, &as_refs(&floor)),
+            [
+                TeamPolicy::unchecked("finance", &schema, &as_refs(&finance)),
+                TeamPolicy::unchecked("support", &schema, &as_refs(&support)),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Times the compiled evaluation against the stage-by-stage one on the
+    /// same requests, interleaved, so that both see the same machine. A
+    /// release build on a quiet machine is the only one whose times mean
+    /// anything:
+    ///
+    /// ```text
+    /// cargo test --release -p tatarus-policy --lib -- --ignored compiled_against_stage_by_stage --nocapture
+    /// ```
+    #[test]
+    #[ignore = "a timing: run it in a release build on a quiet machine"]
+    fn compiled_against_stage_by_stage_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let store = timing_store();
+        let read = input();
+        let refund = |amount: &str| {
+            let mut call = input();
+            call.resource.backend = BackendName::parse("erp").unwrap();
+            call.resource.name = ToolName::parse("issue_refund").unwrap();
+            call.resource.classes =
+                ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction]));
+            call.resource.effect = Effect::Additive;
+            call.context.input =
+                json!({ "amount_usd": { "__extn": { "fn": "decimal", "arg": amount } } });
+            call.context.arg_zones = json!({ "amount_usd": 2 });
+            call
+        };
+        let mut read_only = read.clone();
+        read_only.resource.effect = Effect::ReadOnly;
+        let mut other_team = read_only.clone();
+        other_team.resource.namespace = Namespace::parse("support").unwrap();
+        other_team.resource.backend = BackendName::parse("tickets").unwrap();
+        other_team.resource.name = ToolName::parse("get_ticket").unwrap();
+        let mut no_permit = read.clone();
+        no_permit.resource.backend = BackendName::parse("crm").unwrap();
+        let requests = [
+            ("read, allowed", read_only),
+            ("refund with a typed amount, allowed", refund("120.0000")),
+            ("refund held for approval", refund("600.0000")),
+            ("refund over the team's limit, denied", refund("20000.0000")),
+            ("no permit matches, denied", no_permit),
+            (
+                "read of another team's tool, allowed by both teams",
+                other_team,
+            ),
+        ];
+        let iterations: usize = 20_000;
+        let percentile = |sorted: &[std::time::Duration], per_mille: usize| {
+            sorted[(sorted.len() - 1) * per_mille / 1000].as_secs_f64() * 1e6
+        };
+        println!(
+            "{:<52} {:>9} {:>9} {:>9} {:>9}",
+            "typical bundle (24 floor, 48 per team)", "old p50", "new p50", "old p99", "new p99"
+        );
+        for (name, call) in &requests {
+            let mut old = Vec::with_capacity(iterations);
+            let mut new = Vec::with_capacity(iterations);
+            for _ in 0..iterations / 10 {
+                black_box(evaluate(&store, call));
+                black_box(evaluate_by_stages(&store, call));
+            }
+            for _ in 0..iterations {
+                let start = Instant::now();
+                let a = evaluate_by_stages(black_box(&store), black_box(call));
+                old.push(start.elapsed());
+                let start = Instant::now();
+                let b = evaluate(black_box(&store), black_box(call));
+                new.push(start.elapsed());
+                assert_eq!(a, b);
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            println!(
+                "{name:<52} {:>9.1} {:>9.1} {:>9.1} {:>9.1}",
+                percentile(&old, 500),
+                percentile(&new, 500),
+                percentile(&old, 990),
+                percentile(&new, 990)
+            );
+        }
     }
 }

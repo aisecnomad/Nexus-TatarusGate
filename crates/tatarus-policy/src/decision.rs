@@ -3,10 +3,14 @@
 //!
 //! Architecture specification, "How the stages compose".
 
-use tatarus_core::{BackendName, Namespace, Reason, RuleId, Sha256Digest, SpiffeId, ToolName};
+use serde_json::Value;
+use tatarus_core::{
+    BackendName, Namespace, Reason, RuleId, Sha256Digest, SpiffeId, TaintFlags, ToolName,
+};
 
 use crate::approval::Hold;
 use crate::bundle::{BundleOwner, BundleVersion};
+use crate::evaluate::PolicyStore;
 use crate::input::{DecisionInput, PolicyAction};
 
 /// The answer to one request.
@@ -35,15 +39,21 @@ pub enum Decision {
 ///
 /// # What a permit covers
 ///
-/// A permit records the principal, the action, the backend and the tool, and
-/// the SHA-256 digest of the canonical form (RFC 8785) of the whole
-/// [`DecisionInput`] that was evaluated: the arguments, their zones, the
-/// scopes, the taint of the tree, the approvals and every other fact policy
-/// read. [`Permit::covers`] recomputes that digest for an input and compares.
+/// A permit records what it was issued for: the principal, the action, the
+/// tool with its namespace and backend, the arg-zone record and the
+/// effective taint of the tree the call was decided under, the versions of
+/// the floor and of each team bundle that decided, and the SHA-256 digest of
+/// the canonical form (RFC 8785) of the whole [`DecisionInput`] that was
+/// evaluated: the arguments, their zones, the scopes, the taint, the
+/// approvals and every other fact policy read. [`Permit::covers`] compares
+/// each recorded fact with the input it is given and recomputes the digest;
+/// it is `false` for any difference. [`Permit::issued_under`] compares the
+/// recorded bundle versions with a store's.
 ///
-/// **The dispatcher must call [`Permit::covers`] on the exact request it
-/// forwards, immediately before it forwards it, and must refuse to forward
-/// when it returns `false`.** Without that call a permit proves only that
+/// **The dispatcher must call [`Permit::authorizes`] (which is
+/// [`Permit::covers`] and [`Permit::issued_under`]) on the exact request it
+/// forwards and the store in force, immediately before it forwards it, and
+/// must refuse to forward when it returns `false`.** Without that call a permit proves only that
 /// some request for this tool was allowed. A permit for a refund of 5 does
 /// not cover a refund of 50 000, and a permit for a `tools/list` does not
 /// cover a `tools/call`; `covers` is what tells them apart.
@@ -64,6 +74,7 @@ pub enum Decision {
 /// use tatarus_policy::{Permit, PolicyAction, Trace};
 /// fn forge(
 ///     principal: tatarus_core::SpiffeId,
+///     namespace: tatarus_core::Namespace,
 ///     backend: tatarus_core::BackendName,
 ///     tool: tatarus_core::ToolName,
 ///     input_digest: tatarus_core::Sha256Digest,
@@ -72,11 +83,14 @@ pub enum Decision {
 ///     Permit {
 ///         principal,
 ///         action: PolicyAction::ToolsCall,
+///         namespace,
 ///         backend,
 ///         tool,
+///         arg_zones: Box::new(serde_json::json!({})),
+///         taint: tatarus_core::TaintFlags::CLEAN,
 ///         input_digest,
 ///         rules: Vec::new(),
-///         trace,
+///         trace: Box::new(trace),
 ///     }
 /// }
 /// ```
@@ -84,23 +98,9 @@ pub enum Decision {
 /// The constructor is private to the crate as well:
 ///
 /// ```compile_fail,E0624
-/// use tatarus_policy::{Permit, PolicyAction, Trace};
-/// fn forge(
-///     principal: tatarus_core::SpiffeId,
-///     backend: tatarus_core::BackendName,
-///     tool: tatarus_core::ToolName,
-///     input_digest: tatarus_core::Sha256Digest,
-///     trace: Trace,
-/// ) -> Permit {
-///     Permit::new(
-///         principal,
-///         PolicyAction::ToolsCall,
-///         backend,
-///         tool,
-///         input_digest,
-///         Vec::new(),
-///         trace,
-///     )
+/// use tatarus_policy::{DecisionInput, Permit, Trace};
+/// fn forge(input: &DecisionInput, digest: tatarus_core::Sha256Digest, trace: Trace) -> Permit {
+///     Permit::new(input, digest, Vec::new(), trace)
 /// }
 /// ```
 ///
@@ -137,50 +137,104 @@ pub enum Decision {
 pub struct Permit {
     principal: SpiffeId,
     action: PolicyAction,
+    namespace: Namespace,
     backend: BackendName,
     tool: ToolName,
+    arg_zones: Box<Value>,
+    taint: TaintFlags,
     input_digest: Sha256Digest,
     rules: Vec<RuleId>,
-    trace: Trace,
+    /// Boxed, with the arg-zone record, so that a permit stays small enough
+    /// to be one variant of the decision types that carry it by value.
+    trace: Box<Trace>,
 }
 
 impl Permit {
+    /// Records what the input the permit is issued for carries. `input_digest`
+    /// is the digest of that same input; the caller has computed it, so that
+    /// an input without a canonical form is refused before a permit exists.
     pub(crate) fn new(
-        principal: SpiffeId,
-        action: PolicyAction,
-        backend: BackendName,
-        tool: ToolName,
+        input: &DecisionInput,
         input_digest: Sha256Digest,
         rules: Vec<RuleId>,
         trace: Trace,
     ) -> Self {
         Self {
-            principal,
-            action,
-            backend,
-            tool,
+            principal: input.principal.id.clone(),
+            action: input.action,
+            namespace: input.resource.namespace.clone(),
+            backend: input.resource.backend.clone(),
+            tool: input.resource.name.clone(),
+            arg_zones: Box::new(input.context.arg_zones.clone()),
+            taint: input.context.tree.effective(),
             input_digest,
             rules,
-            trace,
+            trace: Box::new(trace),
         }
     }
 
     /// Whether this permit was issued for exactly this input.
     ///
-    /// Recomputes the digest of the canonical form of `input` and compares it
-    /// with the one recorded when the request was evaluated. It is `false`
-    /// for any difference in the principal, action, tool, arguments, zones,
-    /// scopes, taint, approvals or any other fact that policy reads, and
-    /// `false` for an input that has no canonical form.
+    /// Compares the principal, the action, the tool with its namespace and
+    /// backend, the arg-zone record and the effective taint that the permit
+    /// recorded with the input's, then recomputes the digest of the canonical
+    /// form of `input` and compares it with the one recorded when the request
+    /// was evaluated. It is `false` for any difference in those, or in the
+    /// arguments, scopes, approvals or any other fact that policy reads, and
+    /// `false` for an input that has no canonical form. The recorded facts
+    /// are compared on their own and not only through the digest, so that
+    /// a difference in one of them is refused whatever the digest says.
     ///
     /// The dispatcher must call this on the input built from the exact
     /// request it forwards, and must not forward the request when it returns
-    /// `false`. See the type's documentation.
+    /// `false`. See the type's documentation. Whether the store that issued
+    /// the permit is still the one in force is [`issued_under`](Self::issued_under).
     #[must_use]
     pub fn covers(&self, input: &DecisionInput) -> bool {
-        input
-            .digest()
-            .is_ok_and(|digest| digest == self.input_digest)
+        self.principal == input.principal.id
+            && self.action == input.action
+            && self.namespace == input.resource.namespace
+            && self.backend == input.resource.backend
+            && self.tool == input.resource.name
+            && self.taint == input.context.tree.effective()
+            && *self.arg_zones == input.context.arg_zones
+            && input
+                .digest()
+                .is_ok_and(|digest| digest == self.input_digest)
+    }
+
+    /// Whether the permit was issued by policy of the versions this store
+    /// holds: the same floor version and, for every team that decided, the
+    /// same team bundle version.
+    ///
+    /// A store is replaced as a whole when a bundle is published, so a permit
+    /// issued under the previous store may rest on a rule that no longer
+    /// exists. A dispatcher that holds the permit across a store replacement
+    /// checks this beside [`covers`](Self::covers). It is `false` for a
+    /// permit no team decided, which `evaluate` never issues.
+    ///
+    /// It is also `false` for a store of another trust domain than the
+    /// principal's, which could not have issued the permit.
+    #[must_use]
+    pub fn issued_under(&self, store: &PolicyStore) -> bool {
+        !self.trace.team_versions.is_empty()
+            && store.trust_domain().as_str() == self.principal.trust_domain()
+            && self.trace.floor_version == store.floor_version()
+            && self
+                .trace
+                .team_versions
+                .iter()
+                .all(|(namespace, version)| store.team_version(namespace) == Some(*version))
+    }
+
+    /// Whether this permit allows forwarding exactly this input under the
+    /// policy this store holds: [`issued_under`](Self::issued_under) the
+    /// store and [`covers`](Self::covers) the input. This is the one check a
+    /// dispatcher makes immediately before it forwards; it is `false` when
+    /// any recorded fact, the digest or a bundle version differs.
+    #[must_use]
+    pub fn authorizes(&self, store: &PolicyStore, input: &DecisionInput) -> bool {
+        self.issued_under(store) && self.covers(input)
     }
 
     /// The digest of the canonical form of the input that was evaluated, for
@@ -203,6 +257,12 @@ impl Permit {
         self.action
     }
 
+    /// The namespace of the tool the call was allowed on.
+    #[must_use]
+    pub fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
+
     /// The backend of the tool the call was allowed on.
     #[must_use]
     pub fn backend(&self) -> &BackendName {
@@ -213,6 +273,20 @@ impl Permit {
     #[must_use]
     pub fn tool(&self) -> &ToolName {
         &self.tool
+    }
+
+    /// The arg-zone record of the request that was allowed, as the caller
+    /// recorded it: the zone of each argument whose zone was recorded.
+    #[must_use]
+    pub fn arg_zones(&self) -> &Value {
+        &self.arg_zones
+    }
+
+    /// The effective taint of the tree the call was decided under. An
+    /// unknown taint record was decided as fully tainted and is recorded so.
+    #[must_use]
+    pub fn taint(&self) -> TaintFlags {
+        self.taint
     }
 
     /// The permit rules that matched, over every applicable team, sorted.

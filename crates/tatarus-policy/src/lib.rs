@@ -30,11 +30,14 @@
 //!    trust domain is not the store's is denied before any policy is read.
 //!
 //! Only [`evaluate`] can create a [`Permit`]. A permit is proof that policy
-//! allowed *the input that was evaluated*: it records the digest of that
-//! input's canonical form, and [`Permit::covers`] says whether another input
-//! is the same one. A function that takes a `&Permit` and forwards a request
-//! must call `covers` on the exact request it forwards; holding a permit
-//! proves nothing about a request that `covers` does not accept.
+//! allowed *the input that was evaluated*: it records the tool, the arg-zone
+//! record, the taint, the bundle versions and the digest of that input's
+//! canonical form, and [`Permit::covers`] says whether another input is the
+//! same one, [`Permit::issued_under`] whether a store holds the same policy,
+//! and [`Permit::authorizes`] both. A function that takes a `&Permit` and
+//! forwards a request must call `authorizes` on the exact request it
+//! forwards and the store in force; holding a permit proves nothing about a
+//! request that it does not accept.
 //!
 //! # What this crate does not do
 //!

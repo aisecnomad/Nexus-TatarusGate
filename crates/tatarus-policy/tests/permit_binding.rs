@@ -192,6 +192,180 @@ fn a_permit_covers_only_the_input_for_every_fact_that_policy_reads() {
 }
 
 #[test]
+fn a_permit_records_what_it_covered() {
+    let store = store("", &[("finance", PERMIT_REFUNDS)]);
+    let mut call = refund("100.0000");
+    call.context.tree = TaintView::Unknown;
+    let permit = expect_allow(evaluate(&store, &call));
+    assert_eq!(permit.principal(), &call.principal.id);
+    assert_eq!(permit.action(), PolicyAction::ToolsCall);
+    assert_eq!(permit.namespace(), &namespace("finance"));
+    assert_eq!(permit.backend(), &call.resource.backend);
+    assert_eq!(permit.tool(), &call.resource.name);
+    assert_eq!(permit.arg_zones(), &json!({ "amount_usd": 2 }));
+    // An unknown taint record was decided as fully tainted, and is recorded
+    // as what it was decided as.
+    assert_eq!(permit.taint(), TaintFlags::ALL);
+    assert_eq!(
+        permit.input_digest(),
+        expect_allow(evaluate(&store, &call)).input_digest()
+    );
+    assert_eq!(permit.floor_version(), store.floor_version());
+    assert_eq!(
+        permit.team_versions(),
+        &[(
+            namespace("finance"),
+            store.team_version(&namespace("finance")).unwrap()
+        )]
+    );
+    assert!(permit.issued_under(&store));
+}
+
+#[test]
+fn a_permit_for_one_request_does_not_cover_another_that_differs_in_a_recorded_fact() {
+    // Each change touches one of the facts the permit records on its own,
+    // beside the digest. `covers` refuses each of them.
+    let store = store("", &[("finance", &format!("{PERMIT_REFUNDS}{PERMIT_ERP}"))]);
+    let base = refund("100.0000");
+    let permit = expect_allow(evaluate(&store, &base));
+    assert!(permit.covers(&base));
+
+    let changes: Vec<Change> = vec![
+        (
+            "principal",
+            Box::new(|c| {
+                c.principal.id =
+                    SpiffeId::parse("spiffe://prod.example/ns/finance/sa/other-bot").unwrap();
+            }),
+        ),
+        ("action", Box::new(|c| c.action = PolicyAction::ToolsList)),
+        (
+            "namespace",
+            Box::new(|c| c.resource.namespace = namespace("support")),
+        ),
+        (
+            "backend",
+            Box::new(|c| c.resource.backend = tatarus_core::BackendName::parse("erp2").unwrap()),
+        ),
+        (
+            "tool",
+            Box::new(|c| c.resource.name = ToolName::parse("issue_credit").unwrap()),
+        ),
+        (
+            "arg-zone record",
+            Box::new(|c| c.context.arg_zones = json!({ "amount_usd": 1 })),
+        ),
+        (
+            "taint",
+            Box::new(|c| {
+                c.context.tree = TaintView::Known(TaintFlags {
+                    untrusted_content: false,
+                    sensitive_data: true,
+                });
+            }),
+        ),
+        (
+            "taint unknown",
+            Box::new(|c| c.context.tree = TaintView::Unknown),
+        ),
+        (
+            "digest only: an argument value",
+            Box::new(|c| c.context.input = json!({ "amount_usd": decimal("100.0001") })),
+        ),
+    ];
+    for (what, change) in changes {
+        let mut changed = base.clone();
+        change(&mut changed);
+        assert!(!permit.covers(&changed), "{what}");
+        // The same change made to a request that is then evaluated gives a
+        // permit of its own, which does not cover the first request either.
+        if let tatarus_policy::Decision::Allow(other) = evaluate(&store, &changed) {
+            assert!(!other.covers(&base), "{what}");
+            assert!(other.covers(&changed), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_permit_is_issued_under_the_store_that_decided_and_no_other() {
+    let issuing = store("", &[("finance", PERMIT_REFUNDS), ("support", PERMIT_ERP)]);
+    let call = refund("100.0000");
+    let permit = expect_allow(evaluate(&issuing, &call));
+    assert!(permit.issued_under(&issuing));
+
+    // The same bundles at other versions, and a store without the team.
+    let schema = schema();
+    let other_floor = PlatformFloor::load(&source(&schema, "", 9)).unwrap();
+    let same_team =
+        TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 2)).unwrap();
+    let new_floor = PolicyStore::new(trust_domain(), other_floor, [same_team]).unwrap();
+    assert!(!permit.issued_under(&new_floor));
+
+    let same_floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let other_team =
+        TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 9)).unwrap();
+    let new_team = PolicyStore::new(trust_domain(), same_floor, [other_team]).unwrap();
+    assert!(!permit.issued_under(&new_team));
+
+    let same_floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let unrelated =
+        TeamPolicy::load(namespace("support"), &source(&schema, PERMIT_ERP, 3)).unwrap();
+    let without_team = PolicyStore::new(trust_domain(), same_floor, [unrelated]).unwrap();
+    assert!(!permit.issued_under(&without_team));
+
+    // A store that differs only in a team the permit did not need is still
+    // the policy the permit was decided under.
+    let same_floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let same_team =
+        TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 2)).unwrap();
+    let other_support =
+        TeamPolicy::load(namespace("support"), &source(&schema, PERMIT_ERP, 9)).unwrap();
+    let other_team_changed =
+        PolicyStore::new(trust_domain(), same_floor, [same_team, other_support]).unwrap();
+    assert!(permit.issued_under(&other_team_changed));
+}
+
+#[test]
+fn a_permit_is_not_issued_under_a_store_of_another_trust_domain() {
+    let issuing = store("", &[("finance", PERMIT_REFUNDS)]);
+    let permit = expect_allow(evaluate(&issuing, &refund("100.0000")));
+    // The same bundles at the same versions, for another trust domain.
+    let schema = schema();
+    let floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let team = TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 2)).unwrap();
+    let elsewhere =
+        PolicyStore::new(TrustDomain::parse("other.example").unwrap(), floor, [team]).unwrap();
+    assert!(!permit.issued_under(&elsewhere));
+    assert!(!permit.authorizes(&elsewhere, &refund("100.0000")));
+}
+
+#[test]
+fn a_permit_authorizes_only_its_input_under_the_store_that_issued_it() {
+    let issuing = store("", &[("finance", PERMIT_REFUNDS)]);
+    let call = refund("100.0000");
+    let permit = expect_allow(evaluate(&issuing, &call));
+    assert!(permit.authorizes(&issuing, &call));
+    // A store built again from the same bundles at the same versions is the
+    // same policy.
+    let rebuilt = store("", &[("finance", PERMIT_REFUNDS)]);
+    assert!(permit.authorizes(&rebuilt, &call));
+
+    // Another input under the same store.
+    assert!(!permit.authorizes(&issuing, &refund("100.0001")));
+    let mut tainted = call.clone();
+    tainted.context.tree = TaintView::Unknown;
+    assert!(!permit.authorizes(&issuing, &tainted));
+
+    // The same input under a store with another bundle version.
+    let schema = schema();
+    let floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let team = TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 3)).unwrap();
+    let republished = PolicyStore::new(trust_domain(), floor, [team]).unwrap();
+    assert!(permit.covers(&call));
+    assert!(!permit.authorizes(&republished, &call));
+}
+
+#[test]
 fn an_input_without_a_canonical_form_is_never_covered() {
     let store = store("", &[("finance", PERMIT_REFUNDS)]);
     let permit = expect_allow(evaluate(&store, &refund("100.0000")));

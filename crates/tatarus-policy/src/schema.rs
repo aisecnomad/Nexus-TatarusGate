@@ -15,8 +15,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use cedar_policy::{
-    EntityId, EntityTypeName, EntityUid, PolicySet, Schema, SchemaFragment, ValidationMode,
-    Validator,
+    Entities, EntityId, EntityTypeName, EntityUid, PolicySet, Schema, SchemaFragment,
+    ValidationMode, Validator,
 };
 use serde_json::{Map, Value};
 use tatarus_core::limits::MIB;
@@ -226,6 +226,9 @@ struct Inner {
     tool_type: EntityTypeName,
     tools_call: EntityUid,
     tools_list: EntityUid,
+    /// The action entities the schema declares, built once. Every request
+    /// adds its own two entities to a copy.
+    actions: Entities,
 }
 
 /// A Cedar schema that has been checked to cover the fixed entities, actions
@@ -326,6 +329,10 @@ impl PolicySchema {
 
         let probe = PolicySet::from_str(CONFORMANCE_PROBE)
             .map_err(|_| SchemaError::Internal("conformance probe"))?;
+        // The entities every request shares: the schema's actions. Built here
+        // once, so that a request only adds its own principal and tool.
+        let actions = Entities::from_entities([], Some(&schema))
+            .map_err(|_| SchemaError::Internal("action entities"))?;
         let validator = Validator::new(schema);
         let result = validator.validate(&probe, ValidationMode::Strict);
         if let Some(error) = result.validation_errors().next() {
@@ -349,6 +356,7 @@ impl PolicySchema {
                     .map_err(|_| SchemaError::Internal("tool type name"))?,
                 tools_call,
                 tools_list,
+                actions,
             }),
         })
     }
@@ -396,6 +404,12 @@ impl PolicySchema {
 
     pub(crate) fn tools_list(&self) -> &EntityUid {
         &self.inner.tools_list
+    }
+
+    /// The action entities of the schema, which every request's entities
+    /// hold beside its own principal and tool.
+    pub(crate) fn action_entities(&self) -> &Entities {
+        &self.inner.actions
     }
 }
 

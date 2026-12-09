@@ -285,6 +285,11 @@ fn has_float(value: &Value) -> bool {
 
 /// A request translated for Cedar, apart from the approvals, which differ
 /// between the two evaluations of one decision.
+///
+/// Building it is the request-specific part of a decision: the two entities
+/// and the three identifiers of the Cedar request. Everything that depends
+/// only on the bundles is built when the [`PolicyStore`](crate::PolicyStore)
+/// is, and nothing here is rebuilt between the passes of one decision.
 pub(crate) struct Prepared<'a> {
     entities: Entities,
     principal: EntityUid,
@@ -294,6 +299,17 @@ pub(crate) struct Prepared<'a> {
     /// The zones the Cedar request carries, from [`effective_zones`], in place
     /// of `context.arg_zones`.
     arg_zones: Value,
+}
+
+/// The part of the Cedar context that is the same in every pass of one
+/// decision: every attribute but `approved_rules`, already translated into
+/// Cedar values.
+///
+/// Translating the two argument records is the costly part of a context, so
+/// it is done once per decision and not once per pass. A pass adds the
+/// approvals it assumes and checks the whole against the schema.
+pub(crate) struct FixedContext {
+    pairs: Vec<(String, RestrictedExpression)>,
 }
 
 impl<'a> Prepared<'a> {
@@ -353,9 +369,13 @@ impl<'a> Prepared<'a> {
         )
         .map_err(entities_fault)?;
 
-        // Passing the schema makes Cedar check both entities against their
-        // declared types, and adds the action entities.
-        let entities = Entities::from_entities([agent, tool_entity], Some(schema.cedar()))
+        // The action entities were built with the schema, once. Passing the
+        // schema here makes Cedar check both entities of the request against
+        // their declared types; it does not add the actions a second time.
+        let entities = schema
+            .action_entities()
+            .clone()
+            .add_entities([agent, tool_entity], Some(schema.cedar()))
             .map_err(|_| DenialDetail::RequestInvalid(RequestFault::Entities))?;
 
         let action = match input.action {
@@ -377,18 +397,16 @@ impl<'a> Prepared<'a> {
         })
     }
 
-    /// Builds the Cedar request for one set of approvals.
+    /// Translates every fact of the context but the approvals into Cedar
+    /// values, once per decision.
     ///
-    /// The context is parsed without the schema and then checked against it.
-    /// Parsed with the schema, Cedar would convert a plain JSON string in a
-    /// decimal slot into a decimal; parsed without, a string stays a string
-    /// and the check refuses it. An argument of the wrong type is therefore a
-    /// deny and never a silent conversion.
-    pub(crate) fn request(
-        &self,
-        schema: &PolicySchema,
-        approved: &BTreeSet<RuleId>,
-    ) -> Result<Request, DenialDetail> {
+    /// The two argument records are parsed without the schema, and the
+    /// request is checked against it later. Parsed with the schema, Cedar
+    /// would convert a plain JSON string in a decimal slot into a decimal;
+    /// parsed without, a string stays a string and the check refuses it. An
+    /// argument of the wrong type is therefore a deny and never a silent
+    /// conversion.
+    pub(crate) fn fixed_context(&self) -> Result<FixedContext, DenialDetail> {
         let facts = self.context;
         let tree = facts.tree.effective();
         let invalid = || DenialDetail::RequestInvalid(RequestFault::Context);
@@ -410,25 +428,50 @@ impl<'a> Prepared<'a> {
                 .iter()
                 .map(|s| RestrictedExpression::new_string(s.as_str().to_owned())),
         );
+        let pairs = arguments
+            .into_iter()
+            .chain([
+                text("sub", facts.sub.as_str()),
+                flag("sub_is_user", facts.sub.as_user().is_some()),
+                ("scope".into(), scope),
+                ("tree".into(), tree),
+                flag("record_in_task_scope", facts.record_in_task_scope),
+                text("mode", facts.mode.as_str()),
+                flag("boundary", facts.mode.is_boundary()),
+                flag("high_assurance", facts.high_assurance),
+                long("hops_left", facts.hops_left),
+                text("key_custody", facts.key_custody.as_str()),
+            ])
+            .collect();
+        Ok(FixedContext { pairs })
+    }
+
+    /// Builds the Cedar request for one set of approvals from the fixed
+    /// context of this decision, and checks the whole request against the
+    /// schema.
+    ///
+    /// The check runs on every pass, although the passes differ only in the
+    /// approvals: whether a request fits the schema is decided by an
+    /// evaluation each time and not by a property of the code that built it.
+    pub(crate) fn request_with(
+        &self,
+        schema: &PolicySchema,
+        fixed: &FixedContext,
+        approved: &BTreeSet<RuleId>,
+    ) -> Result<Request, DenialDetail> {
         let approvals = RestrictedExpression::new_set(
             approved
                 .iter()
                 .map(|rule| RestrictedExpression::new_string(rule.as_str().to_owned())),
         );
-        let context = Context::from_pairs(arguments.into_iter().chain([
-            text("sub", facts.sub.as_str()),
-            flag("sub_is_user", facts.sub.as_user().is_some()),
-            ("scope".into(), scope),
-            ("tree".into(), tree),
-            flag("record_in_task_scope", facts.record_in_task_scope),
-            text("mode", facts.mode.as_str()),
-            flag("boundary", facts.mode.is_boundary()),
-            flag("high_assurance", facts.high_assurance),
-            long("hops_left", facts.hops_left),
-            text("key_custody", facts.key_custody.as_str()),
-            ("approved_rules".into(), approvals),
-        ]))
-        .map_err(|_| invalid())?;
+        let context = Context::from_pairs(
+            fixed
+                .pairs
+                .iter()
+                .cloned()
+                .chain([("approved_rules".into(), approvals)]),
+        )
+        .map_err(|_| DenialDetail::RequestInvalid(RequestFault::Context))?;
         Request::new(
             self.principal.clone(),
             self.action.clone(),
@@ -437,6 +480,19 @@ impl<'a> Prepared<'a> {
             Some(schema.cedar()),
         )
         .map_err(|_| DenialDetail::RequestInvalid(RequestFault::Schema))
+    }
+
+    /// Builds the Cedar request for one set of approvals, translating the
+    /// context first. [`request_with`](Self::request_with) is the same in
+    /// two steps; the evaluator uses those, and this form is for tests.
+    #[cfg(test)]
+    pub(crate) fn request(
+        &self,
+        schema: &PolicySchema,
+        approved: &BTreeSet<RuleId>,
+    ) -> Result<Request, DenialDetail> {
+        let fixed = self.fixed_context()?;
+        self.request_with(schema, &fixed, approved)
     }
 
     pub(crate) fn entities(&self) -> &Entities {

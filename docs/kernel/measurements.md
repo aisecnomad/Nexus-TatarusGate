@@ -26,6 +26,49 @@ cargo test --release -p tatarus-policy --test latency -- --ignored --nocapture
 - `TATARUS_POLICY_GATE=all` also gates the large bundle.
 - The test is ignored in an ordinary `cargo test`, because a debug build or a busy runner gives a meaningless time. Two other tests in the same file do run every time. They check that each timed request still gets the decision its name states, and that each timed denial comes from a rule and not from an early error.
 
+### One compiled set per team, 9 December 2026
+
+CR-19 changed how `evaluate` runs Cedar, and nothing it decides. Each team's policy set is now compiled once, when the `PolicyStore` is built: the floor's forbids and approval rules with the team's rules, every rule written as a permit of the same scope and conditions, so that one Cedar run names every rule that was satisfied or failed. The schema's action entities are built once with the schema, and the authorizer once with the store. A request builds its two entities, its context (once per decision) and one Cedar request per pass, and checks each against the schema as before. Cedar now runs once per applicable team and pass, and the second pass runs only for a hold:
+
+| Decision | Cedar runs before, one namespace / two | Cedar runs now, one namespace / two |
+| --- | ---: | ---: |
+| Allow, or any deny decided by policy | 3 / 5 | 1 / 2 |
+| Hold, or a hold the approval would not lift | 6 / 10 | 2 / 4 |
+| Denied before policy (foreign trust domain, request refused, no bundle) | 0 / 0 | 0 / 0 |
+
+The equivalence test `the_compiled_sets_decide_every_request_as_the_stage_by_stage_evaluation_does` compares every decision and trace of a grid of 10,240 requests with the stage-by-stage evaluation, and `the_authorizer_runs_once_per_applicable_team_and_pass_and_the_second_pass_only_for_a_hold` pins the counts above.
+
+| | |
+|---|---|
+| Date | 2026-12-09 |
+| Before | the committed `tatarus-policy` of `4e0bf60`, built from `git archive` of that commit in its own target directory |
+| After | the CR-19 working tree on top of it (uncommitted when measured) |
+| Command | `cargo test --release -p tatarus-policy --test latency -- --ignored --nocapture`, run in each tree |
+| Machine | shared cloud container, 4 virtual CPUs, Intel Xeon at 2.10 GHz, Linux 6.18, rustc 1.100.0, workspace release profile (thin LTO, overflow checks on), Cedar 4.15.0 |
+| Order | before, after, before, after, each a full run of 24 lines with 2,000 untimed and 20,000 timed decisions per line |
+
+**Caveat.** Other agents were building and testing on the same four CPUs throughout: the load average was between 1.9 and 4.3 at the start of each run. The two runs of one revision differ by up to 50% at the 99th percentile on some lines, which is more than most of the differences between revisions. Read the medians, and read the tails as noise. Times are microseconds per decision, the two runs separated by a slash.
+
+| Bundle and request | Before p50 | After p50 | Before p99 | After p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Small, read allowed | 71.0 / 69.7 | 66.6 / 87.4 | 154.9 / 148.0 | 152.5 / 216.1 |
+| Small, refund held for approval | 189.0 / 189.0 | 143.2 / 142.8 | 480.8 / 356.2 | 249.0 / 273.3 |
+| Small, no permit matches, denied | 54.3 / 54.7 | 51.3 / 57.2 | 84.7 / 112.0 | 101.6 / 137.5 |
+| Typical, read allowed | 153.6 / 159.1 | 141.0 / 148.8 | 254.5 / 432.9 | 261.8 / 294.1 |
+| Typical, typed refund allowed | 191.5 / 195.6 | 180.5 / 241.2 | 328.8 / 361.7 | 329.1 / 389.0 |
+| Typical, refund held for approval | 352.4 / 375.1 | 298.1 / 323.9 | 455.9 / 697.2 | 509.7 / 602.6 |
+| Typical, refund allowed after approval | 198.9 / 199.1 | 179.4 / 181.8 | 396.3 / 386.6 | 345.0 / 397.1 |
+| Typical, refund over the limit, denied | 170.5 / 174.6 | 161.1 / 160.5 | 232.0 / 315.2 | 279.3 / 244.4 |
+| Typical, no permit matches, denied | 138.4 / 142.4 | 130.6 / 128.4 | 237.3 / 280.6 | 251.4 / 182.2 |
+| Typical, taint unknown, denied by the floor | 150.1 / 147.5 | 135.2 / 133.3 | 491.8 / 313.3 | 221.1 / 178.5 |
+| Typical, cross-namespace read allowed | 223.7 / 230.3 | 205.7 / 212.4 | 475.7 / 536.9 | 377.1 / 374.5 |
+| Large, read allowed | 734.8 / 733.8 | 687.1 / 682.4 | 1277.9 / 1339.4 | 1210.9 / 1212.0 |
+| Large, refund held for approval | 1519.1 / 1520.0 | 1414.6 / 1399.2 | 2550.7 / 2730.2 | 3615.5 / 2381.9 |
+
+Summed over both runs, the median fell on 22 of the 24 lines: by 4% to 10% for most, and by 15% (typical) to 24% (small) for a held refund, which ran Cedar six times before and twice now. The two exceptions, the small read and the typical typed refund, fell in the first pair of runs and rose in the second. **At the 99th percentile, 61 of the 64 gated readings (16 lines in each of four runs) are over the 100 µs budget; the three under it are small-bundle denials, two before and one after. The release gate is not met on this machine.**
+
+What the numbers say about the cost that remains: the time grows by about 1.4 µs for each rule in the bundles a request is evaluated against (from small to typical, and from typical to large), and Cedar evaluates every rule of the applicable sets in each pass. Fewer authorizer runs did not change that count, because the compiled set holds the same rules the separate stages held. What is left is the per-rule work inside Cedar and a per-request cost of roughly 40 µs (extrapolated to a bundle with no rules) for the entities, the context and the request checked against the schema, and the digest of an allow. The next step that would move the typical bundle is evaluating fewer rules per request, for instance by indexing rules on their resource scope at load. That changes which rules a request sees and needs its own equivalence argument; it is not done here.
+
 ### Native Cedar request construction, 6 December 2026
 
 The previous evaluator converted every verified field to JSON and cloned the whole context for each approval pass. The new evaluator borrows the decision input and constructs fixed fields with Cedar's typed API. Cedar still parses the two argument records without schema coercion and validates the complete request against the action schema on each pass.
@@ -100,7 +143,7 @@ The owner of `tatarus-policy` read `evaluate.rs`, `input.rs` and the authorizer 
 
 - **Built once per decision:** the two entities, checked against the schema.
 - **Built once per pass:** the Cedar request and its context, checked against the schema. A hold has two passes.
-- **Run once per stage of a pass:** Cedar's authorizer, for the floor and then for the forbids and the permits of each team that applies. That is 3 runs for a call inside one namespace and 5 across two.
+- **Run once per stage of a pass:** Cedar's authorizer, for the floor and then for the forbids and the permits of each team that applies. That is 3 runs for a call inside one namespace and 5 across two. (Since 9 December 2026 it runs once per applicable team and pass; see above.)
 - **The cost per rule is inside Cedar.** Its authorizer evaluates every policy of a stage, with no early exit, and records each result with the policy's ID and annotations. The crate uses that record to name the rule that erred, and has no loop over rules of its own.
 - **The second pass of a hold is by design.** It is how the crate knows that an approval would be enough before anyone is asked for one. A cheaper form would run the second pass only over the stages that hold a satisfied approval rule. For the stages it skips, that form relies on the loader's rule that only an approval rule's own clause reads the approvals. Today's second pass does not rely on it. If the loader had a defect there, the cost would be an approval that cannot lift the hold, so a person is asked in vain. It would not allow a call without approval, because a call that carries the approval is evaluated again in full. The owner would not change it before the measurement is repeated on the reference rig.
 
