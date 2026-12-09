@@ -246,6 +246,7 @@ fn generate_policy_schema_from_tool_sets(
   type Tree = {{
     untrusted_content: Bool,
     sensitive_data: Bool,
+    assumed: Bool,
   }};
 
   type CallContext = {{
