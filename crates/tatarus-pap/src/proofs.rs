@@ -2422,13 +2422,11 @@ fn validator_warnings(
     };
     let mut warnings: BTreeMap<RuleId, BTreeSet<String>> = BTreeMap::new();
     for finding in lint(&BundleOwner::Platform, &source) {
-        let message = match finding.kind {
-            FindingKind::ValidationWarning(ref m) | FindingKind::FloorRuleNeverApplies(ref m) => {
-                Some(m.clone())
-            }
-            _ => None,
-        };
-        if let (Some(PolicyRef::Rule(rule)), Some(msg)) = (finding.policy, message) {
+        if let (
+            Some(PolicyRef::Rule(rule)),
+            FindingKind::ValidationWarning(msg) | FindingKind::FloorRuleNeverApplies(msg),
+        ) = (finding.policy, finding.kind)
+        {
             warnings.entry(rule).or_default().insert(msg);
         }
     }
