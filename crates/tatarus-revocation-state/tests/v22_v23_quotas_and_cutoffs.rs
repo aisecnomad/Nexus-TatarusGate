@@ -11,6 +11,8 @@ use tatarus_revocation_state::signing_key_from_seed;
 use tempfile::tempdir;
 
 const CLUSTER: &str = "cluster-v22-v23";
+/// A clock reading at which none of the persistent entries below has expired.
+const NOW: u64 = 1_796_309_511_000;
 
 fn user_selector(tenant: &str, user: &str) -> Selector {
     Selector {
@@ -76,7 +78,7 @@ fn v22_per_tenant_isolation_and_operator_reserve_survive_bursts_and_reopen() -> 
             "idp_user_disabled",
         ))?;
         assert_eq!(
-            authority.remaining_automated_slots_for_tenant("tenant-a"),
+            authority.remaining_automated_slots_for_tenant("tenant-a", NOW),
             0
         );
 
@@ -118,7 +120,7 @@ fn v22_per_tenant_isolation_and_operator_reserve_survive_bursts_and_reopen() -> 
 
         // Automated pool (5/5) is now exhausted: even a brand-new Tenant D automated write is refused.
         assert_eq!(
-            authority.remaining_automated_slots_for_tenant("tenant-d"),
+            authority.remaining_automated_slots_for_tenant("tenant-d", NOW),
             0
         );
         assert!(
@@ -130,13 +132,19 @@ fn v22_per_tenant_isolation_and_operator_reserve_survive_bursts_and_reopen() -> 
                 ))
                 .is_err()
         );
-        assert_eq!(authority.remaining_operator_slots(), 3);
+        assert_eq!(authority.remaining_operator_slots(NOW), 3);
     }
 
     // Reopen from disk: V22 counters must reconstruct accurately so restart cannot bypass quotas.
     let (mut reopened, _, _) = open_with_cap(&path, cap)?;
-    assert_eq!(reopened.remaining_automated_slots_for_tenant("tenant-a"), 0);
-    assert_eq!(reopened.remaining_automated_slots_for_tenant("tenant-d"), 0);
+    assert_eq!(
+        reopened.remaining_automated_slots_for_tenant("tenant-a", NOW),
+        0
+    );
+    assert_eq!(
+        reopened.remaining_automated_slots_for_tenant("tenant-d", NOW),
+        0
+    );
     assert!(
         reopened
             .kill(Kill::automated(
@@ -156,7 +164,7 @@ fn v22_per_tenant_isolation_and_operator_reserve_survive_bursts_and_reopen() -> 
         ))?;
         assert_eq!(record.body.payload.origin, KillOrigin::Operator);
     }
-    assert_eq!(reopened.remaining_operator_slots(), 0);
+    assert_eq!(reopened.remaining_operator_slots(NOW), 0);
 
     // Once all 8 total slots are consumed, a 9th distinct kill is refused.
     assert!(

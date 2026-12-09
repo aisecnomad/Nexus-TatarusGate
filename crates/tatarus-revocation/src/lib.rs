@@ -11,11 +11,28 @@ const RESTRICT_AT: Duration = Duration::from_secs(5);
 const PAGE_AT: Duration = Duration::from_secs(30);
 const CONTAIN_AT: Duration = Duration::from_secs(15 * 60);
 
+/// The age at which a verifier's copy of the revocation list is hard-stale
+/// and permits nothing, whatever the operation or the tree.
+///
+/// [`Freshness::at_gateway`] itself stays the specification's ladder, which
+/// ends at [`Freshness::Contained`]: reads on trees that began before the last
+/// trusted heartbeat. No delegation tree lives longer than eight hours
+/// (`tatarus_core::limits::delegation::TREE_MAX_TTL`, which
+/// `tatarus-revocation-api` pins to this value at compile time), so a tree
+/// that began before a heartbeat this old has ended, and there is nothing
+/// left that a copy this old could rightly permit. A verifier that keeps its
+/// last verified copy through a head mismatch, so that the ladder rather than
+/// an immediate loss of proof governs what is permitted, reports
+/// [`Freshness::Unverified`] from this age on (`Replica::freshness` in
+/// `tatarus-revocation-state` does).
+pub const HARD_STALE_AT: Duration = Duration::from_secs(8 * 60 * 60);
+
 const _: () = {
     assert!(WARNING_AT.as_millis() * 2 == RESTRICT_AT.as_millis());
     assert!(WARNING_AT.as_millis() < RESTRICT_AT.as_millis());
     assert!(RESTRICT_AT.as_millis() < PAGE_AT.as_millis());
     assert!(PAGE_AT.as_millis() < CONTAIN_AT.as_millis());
+    assert!(CONTAIN_AT.as_millis() < HARD_STALE_AT.as_millis());
 };
 
 /// The state of a gateway or a boundary sidecar on the push stream.

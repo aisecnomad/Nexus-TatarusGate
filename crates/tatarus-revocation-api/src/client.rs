@@ -8,11 +8,12 @@ use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Reason, Refusal, SpiffeId};
 use tatarus_net::{Address, BodyError, Client, ClientError, Destination, ExpectedServer};
 use tatarus_revocation_state::revocation::{
-    Head, PULL_PAGE_ENTRIES, PullEnd, PullPage, PullRequest, StreamEvent,
+    Head, PULL_PAGE_ENTRIES, PullEnd, PullPage, PullRequest, SNAPSHOT_LIMITS, Snapshot,
+    SnapshotRequest, StreamEvent,
 };
 use tokio::time::{Instant, timeout_at};
 
-use crate::{PULL_PATH, REQUEST_LIMITS, STREAM_CONTENT_TYPE, STREAM_PATH};
+use crate::{PULL_PATH, REQUEST_LIMITS, SNAPSHOT_PATH, STREAM_CONTENT_TYPE, STREAM_PATH};
 
 const PAGE_LIMITS: Limits = Limits {
     max_bytes: 512 * 1024,
@@ -99,6 +100,23 @@ impl DistributionClient {
             return Err(ReadError::InvalidProof);
         }
         Ok(page)
+    }
+
+    /// Read the authority's current signed snapshot of the effective set.
+    ///
+    /// The caller verifies and installs it with `Replica::install_snapshot`,
+    /// which also refuses one that would roll the replica back. Parsing is
+    /// bounded by [`SNAPSHOT_LIMITS`].
+    ///
+    /// # Errors
+    /// Returns a transport, timeout or protocol error if no snapshot is available.
+    pub async fn snapshot(&self, deadline: Instant) -> Result<Snapshot, ReadError> {
+        let response = self
+            .send(SNAPSHOT_PATH, &SnapshotRequest::default(), deadline)
+            .await?;
+        let body = checked_body(response, "application/json", deadline).await?;
+        let json = read_body(body, SNAPSHOT_LIMITS.max_bytes, deadline).await?;
+        parse_as(&json, &SNAPSHOT_LIMITS).map_err(|_| ReadError::InvalidProof)
     }
 
     /// Start reading signed events from a previously verified journal head.

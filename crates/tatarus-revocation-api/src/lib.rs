@@ -18,13 +18,16 @@ use http_body_util::{Either, Full, channel::Channel};
 use hyper::body::Incoming;
 use serde::de::DeserializeOwned;
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
+use tatarus_core::limits::delegation::TREE_MAX_TTL;
 use tatarus_core::{Reason, Refusal, SpiffeId, Stage, TraceId};
 use tatarus_crypto::random::random_array;
 use tatarus_net::{
     BodyError, PeerIdentity, ServerLimits, ServerTls, ShutdownReport, json_response,
     read_limited_within, strip_untrusted_headers,
 };
-use tatarus_revocation_state::revocation::{Authority, Head, PullRequest};
+use tatarus_revocation_state::revocation::{
+    Authority, HARD_STALE_AT, Head, PullRequest, SnapshotRequest, TREE_CEILING_MS, unix_ms,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
@@ -42,8 +45,19 @@ type DistributionBody = Either<Full<Bytes>, Channel<Bytes, io::Error>>;
 pub const PULL_PATH: &str = "/v1/revocations/pull";
 /// POST a verified journal head here to start a JSON sequence subscription.
 pub const STREAM_PATH: &str = "/v1/revocations/stream";
+/// POST an empty object here for the authority's current signed snapshot of
+/// the effective set, to resume a replica whose head the authority rejected.
+pub const SNAPSHOT_PATH: &str = "/v1/revocations/snapshot";
 /// Content type for a sequence of RFC 7464 framed JSON events.
 pub const STREAM_CONTENT_TYPE: &str = "application/json-seq";
+
+// The revocation crates cannot depend on `tatarus-core`, so the tree lifetime
+// ceiling that bounds a kill's expiry and the hard-stale age of a replica's
+// copy are pinned to the specification's limit here.
+const _: () = {
+    assert!(TREE_CEILING_MS as u128 == TREE_MAX_TTL.as_millis());
+    assert!(HARD_STALE_AT.as_millis() == TREE_MAX_TTL.as_millis());
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const HEADER_TIMEOUT: Duration = Duration::from_millis(1250);
@@ -60,7 +74,7 @@ struct Distribution {
     subscriptions: Option<stream::Subscriptions>,
 }
 
-/// Serve bounded revocation pulls until shutdown.
+/// Serve bounded revocation pulls and snapshots until shutdown.
 ///
 /// Supply exact reader identities from verified deployment policy. All
 /// connections authenticate with the provided TLS configuration. The
@@ -154,6 +168,10 @@ async fn handle(
             Ok(request) => pull_page(request, state, deadline).await,
             Err((reason, stage)) => refuse(reason, stage),
         },
+        SNAPSHOT_PATH => match read_json::<SnapshotRequest>(request, deadline).await {
+            Ok(_) => snapshot(state, deadline).await,
+            Err((reason, stage)) => refuse(reason, stage),
+        },
         STREAM_PATH => {
             let Some(subscriptions) = &state.subscriptions else {
                 return refuse(Reason::UnsupportedOperation, Stage::Validate);
@@ -232,6 +250,29 @@ async fn pull_page(
     match timeout_at(deadline, snapshot).await {
         Ok(Ok(Ok(Some(document)))) => json_response(StatusCode::OK, document).map(Either::Left),
         Ok(Ok(Ok(None))) => refuse(Reason::StaleFreshness, Stage::VerifyTokens),
+        _ => refuse(Reason::DependencyUnavailable, Stage::VerifyTokens),
+    }
+}
+
+/// Serve the authority's current snapshot. It is signed at most once per
+/// cadence or head change ([`Authority::current_snapshot`]), so a burst of
+/// resyncing replicas does not cost a signing each; the journal lock is held
+/// only for the copy, and the pull permits bound the concurrency.
+async fn snapshot(state: &Distribution, deadline: Instant) -> Response<DistributionBody> {
+    let Ok(permit) = state.slots.clone().try_acquire_owned() else {
+        return refuse(Reason::Overloaded, Stage::Admit);
+    };
+    let authority = state.authority.clone();
+    let document = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let now = unix_ms().map_err(|_| ())?;
+        let snapshot = lock_authority(&authority)
+            .current_snapshot(now)
+            .map_err(|_| ())?;
+        canonical_bytes_of(&snapshot).map_err(|_| ())
+    });
+    match timeout_at(deadline, document).await {
+        Ok(Ok(Ok(document))) => json_response(StatusCode::OK, document).map(Either::Left),
         _ => refuse(Reason::DependencyUnavailable, Stage::VerifyTokens),
     }
 }

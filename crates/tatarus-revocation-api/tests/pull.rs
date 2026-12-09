@@ -16,10 +16,12 @@ use tatarus_net::{
     Address, Client, Destination, ExpectedServer, IdentitySource, ServerTlsPolicy, ShutdownReport,
     WorkloadIdentity, read_limited_within, server_config,
 };
-use tatarus_revocation_api::{DistributionClient, PULL_PATH, ReadError, serve_distribution};
+use tatarus_revocation_api::{
+    DistributionClient, PULL_PATH, ReadError, SNAPSHOT_PATH, serve_distribution,
+};
 use tatarus_revocation_state::revocation::{
     Authority, Block, Freshness, Head, Kill, Kind, Operation, PULL_PAGE_ENTRIES, PullEnd, PullPage,
-    PullRequest, Replica, Selector, StreamEvent, unix_ms,
+    PullRequest, Replica, SESSION_KILL_LIFETIME_MS, Selector, Snapshot, StreamEvent, unix_ms,
 };
 use tatarus_revocation_state::signing_key_from_seed;
 use tempfile::TempDir;
@@ -156,9 +158,18 @@ async fn request(
     address: &Destination,
     body: impl Into<Bytes>,
 ) -> (StatusCode, HeaderMap, Bytes) {
+    request_path(client, address, PULL_PATH, body).await
+}
+
+async fn request_path(
+    client: &Client,
+    address: &Destination,
+    path: &str,
+    body: impl Into<Bytes>,
+) -> (StatusCode, HeaderMap, Bytes) {
     let request = Request::builder()
         .method(Method::POST)
-        .uri(PULL_PATH)
+        .uri(path)
         .header(CONTENT_TYPE, "application/json")
         .header("x-spiffe-id", spiffe("reader").as_str())
         .body(Full::new(body.into()))
@@ -358,4 +369,129 @@ async fn subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown() 
         resumed.next(deadline()).await,
         Err(ReadError::Closed)
     ));
+}
+
+#[tokio::test]
+async fn a_replica_the_authority_rejected_resumes_from_a_verified_snapshot() {
+    let mut rig = Rig::start(3).await;
+    let entry_key = signing_key_from_seed(&[11; 32]).unwrap().public_key();
+    let client = rig.client(&rig.reader);
+    let now_ms = unix_ms().unwrap();
+    // A cutoff that has already expired is in the chain but not in the effective set.
+    rig.authority
+        .lock()
+        .unwrap()
+        .kill(Kill::session_cutoff(
+            "drill",
+            "old-user",
+            "idp:okta",
+            "session_revoked",
+            now_ms - SESSION_KILL_LIFETIME_MS - 1_000,
+        ))
+        .unwrap();
+    let authority_head = rig.authority.lock().unwrap().head().clone();
+
+    // Authorization precedes the snapshot as it precedes a pull, and the body must parse.
+    let (status, _, _) = request_path(&rig.unrelated, &rig.address, SNAPSHOT_PATH, "{}").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = request_path(
+        &rig.reader,
+        &rig.address,
+        SNAPSHOT_PATH,
+        r#"{"audit":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, bytes) = request_path(&rig.reader, &rig.address, SNAPSHOT_PATH, "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: Snapshot = parse_as(&bytes, &RESPONSE_LIMIT).unwrap();
+    snapshot.verify("local", &entry_key).unwrap();
+    assert_eq!(snapshot.head(), &authority_head);
+    assert_eq!(snapshot.entries().len(), 3);
+
+    // A replica on a history the authority does not know is rejected, fetches the
+    // snapshot, installs it and continues from the snapshot head.
+    let mut wrong = rig.replica.head().clone();
+    wrong.sequence = 2;
+    wrong.hash = Some("0".repeat(64));
+    let error = client.subscribe(&wrong, deadline()).await.err().unwrap();
+    assert!(matches!(error, ReadError::ResumeRejected));
+    let fetched = client.snapshot(deadline()).await.unwrap();
+    rig.replica.install_snapshot(&fetched).unwrap();
+    assert_eq!(rig.replica.head(), &authority_head);
+    assert_eq!(rig.replica.freshness(Instant::now()), Freshness::Unverified);
+    for number in 0..3 {
+        assert!(
+            rig.replica
+                .view(&[selector(number)], None, Instant::now())
+                .unwrap()
+                .listed
+        );
+    }
+    let old_user = Selector {
+        tenant: "drill".into(),
+        kind: Kind::User,
+        value: "old-user".into(),
+    };
+    assert!(
+        !rig.replica
+            .view(std::slice::from_ref(&old_user), Some(1), Instant::now())
+            .unwrap()
+            .listed
+    );
+
+    // A tampered snapshot is refused and leaves the replica where it was. The outer
+    // signature is the last one in the canonical document; one hex digit is changed.
+    let mut tampered = canonical_bytes_of(&fetched).unwrap();
+    let marker = b"\"signature\":\"";
+    let at = tampered
+        .windows(marker.len())
+        .rposition(|window| window == marker)
+        .unwrap()
+        + marker.len();
+    tampered[at] = if tampered[at] == b'0' { b'1' } else { b'0' };
+    let tampered: Snapshot = parse_as(&tampered, &RESPONSE_LIMIT).unwrap();
+    assert!(tampered.verify("local", &entry_key).is_err());
+    assert!(rig.replica.install_snapshot(&tampered).is_err());
+    assert_eq!(rig.replica.head(), &authority_head);
+
+    // Later entries continue from the snapshot head over the subscription.
+    let mut subscription = client
+        .subscribe(rig.replica.head(), deadline())
+        .await
+        .unwrap();
+    let StreamEvent::Heartbeat(initial) = subscription.next(deadline()).await.unwrap() else {
+        panic!("expected a heartbeat at the snapshot head");
+    };
+    rig.replica
+        .apply_heartbeat(&initial, unix_ms().unwrap(), Instant::now())
+        .unwrap();
+    assert_eq!(rig.replica.freshness(Instant::now()), Freshness::Fresh);
+    let target = selector(9);
+    let entry = rig
+        .authority
+        .lock()
+        .unwrap()
+        .kill(Kill::operator(target.clone(), "test-operator", "drill"))
+        .unwrap();
+    rig.updates.send_replace(());
+    let StreamEvent::Entry(pushed) = subscription.next(deadline()).await.unwrap() else {
+        panic!("expected the committed record");
+    };
+    assert_eq!(pushed.body.previous_hash, authority_head.hash);
+    rig.replica.apply_entry(&pushed).unwrap();
+    assert_eq!(pushed.body.sequence, entry.body.sequence);
+    assert_eq!(
+        rig.replica
+            .check(&[target], Operation::HighImpact, Instant::now()),
+        Err(Block::Revoked)
+    );
+    // The cached snapshot still describes the earlier head until the cadence passes; it is
+    // not behind any replica that installed it, and a replica past it refuses to go back.
+    let again = client.snapshot(deadline()).await.unwrap();
+    assert!(again.head().sequence <= rig.replica.head().sequence);
+    if again.head().sequence < rig.replica.head().sequence {
+        assert!(rig.replica.install_snapshot(&again).is_err());
+    }
+    rig.stop().await;
 }

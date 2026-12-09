@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::local_file;
 pub use crate::signed::{Head, Record};
-use crate::signed::{Journal, MAX_SAFE_INTEGER, replay, require_ed25519, validate_id};
+use crate::signed::{Journal, MAX_SAFE_INTEGER, Segment, replay, require_ed25519, validate_id};
 
 const DOMAIN: &str = "nexus-tatarusgate/local-decision-receipt/v1";
 const MAX_RECEIPTS: usize = 100_000;
@@ -109,12 +109,17 @@ impl Spool {
             );
         }
         let mut checkpoint_found = checkpoint.is_none();
+        let start = Head::default();
+        let segment = Segment {
+            domain: DOMAIN,
+            stream: node,
+            start: &start,
+            limit: MAX_RECEIPTS,
+        };
         let journal = Journal::open(
             path,
-            DOMAIN,
-            node,
+            &segment,
             key,
-            MAX_RECEIPTS,
             checkpoint.is_none(),
             |record: Record<DecisionReceipt>| {
                 record.body.payload.validate()?;
@@ -151,12 +156,17 @@ pub fn verify(path: &Path, node: &str, key: &PublicKey, expected: Option<&Head>)
     require_ed25519(key)?;
     let mut file = local_file::open_trusted_read(path)?;
     file.try_lock_shared().context("receipt spool is in use")?;
+    let start = Head::default();
+    let segment = Segment {
+        domain: DOMAIN,
+        stream: node,
+        start: &start,
+        limit: MAX_RECEIPTS,
+    };
     let head = replay(
         &mut file,
-        DOMAIN,
-        node,
+        &segment,
         key,
-        MAX_RECEIPTS,
         |record: Record<DecisionReceipt>| record.body.payload.validate(),
     )?;
     if let Some(expected) = expected {

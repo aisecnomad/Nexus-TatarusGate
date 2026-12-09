@@ -1,3 +1,17 @@
+//! The watcher's two feeds and how each recovers.
+//!
+//! A disconnect lets a feed's last verified heartbeat age through the ladder.
+//! A heartbeat for a head the feed has not replayed is refused and leaves the
+//! feed's copy ageing in the same way until the reconnect, one second later,
+//! resumes from the feed's head and delivers what it missed. When the
+//! authority rejects a feed's head outright (the feed is on a history the
+//! authority does not hold, or the authority compacted its journal past that
+//! head), a network feed fetches the authority's signed snapshot, installs it
+//! and continues from the snapshot head; if that fails, or the snapshot would
+//! roll the feed back, the feed's proof is withdrawn at once as before. The
+//! Unix-socket drill transport has no snapshot endpoint, so there a rejected
+//! head still withdraws the proof.
+
 use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -166,9 +180,58 @@ async fn read_stream(dir: &Path, state: &RefCell<Watch>) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Feed {
+    Push,
+    Pull,
+}
+
+impl Feed {
+    fn replica(self, watch: &mut Watch) -> &mut Replica {
+        match self {
+            Self::Push => &mut watch.push,
+            Self::Pull => &mut watch.pull,
+        }
+    }
+}
+
+/// Fetch the authority's signed snapshot and continue the feed from its head.
+///
+/// No borrow of the shared state is held across the network read. When the
+/// snapshot cannot be fetched, does not verify, or would roll the feed back,
+/// the feed's proof is withdrawn: the authority has disowned this feed's head
+/// and nothing current replaces it.
+async fn resync(client: &DistributionClient, state: &RefCell<Watch>, feed: Feed) -> Result<()> {
+    let snapshot = client.snapshot(deadline(PULL_TIMEOUT)).await;
+    let mut watch = state.borrow_mut();
+    let installed = match snapshot {
+        Ok(snapshot) => feed.replica(&mut watch).install_snapshot(&snapshot),
+        Err(error) => Err(error.into()),
+    };
+    if installed.is_err() {
+        feed.replica(&mut watch).require_fresh_heartbeat();
+    }
+    watch.report();
+    installed.context("resume from the authority's snapshot")
+}
+
 async fn read_network_stream(client: &DistributionClient, state: &RefCell<Watch>) -> Result<()> {
+    if state.borrow().push.needs_snapshot() {
+        resync(client, state, Feed::Push)
+            .await
+            .context("rebase the push feed before its history limit")?;
+    }
     let head = state.borrow().push.head().clone();
-    let opened = client.subscribe(&head, deadline(PULL_TIMEOUT)).await;
+    let opened = match client.subscribe(&head, deadline(PULL_TIMEOUT)).await {
+        Err(ReadError::ResumeRejected) => {
+            resync(client, state, Feed::Push)
+                .await
+                .context("authority rejected the verified resume head")?;
+            let head = state.borrow().push.head().clone();
+            client.subscribe(&head, deadline(PULL_TIMEOUT)).await
+        }
+        opened => opened,
+    };
     let mut stream = check_network(opened, &mut state.borrow_mut().push)?;
     loop {
         let event = stream.next(deadline(STREAM_TIMEOUT)).await;
@@ -261,8 +324,20 @@ async fn read_page(dir: &Path, state: &RefCell<Watch>) -> Result<Page> {
 }
 
 async fn read_network_page(client: &DistributionClient, state: &RefCell<Watch>) -> Result<Page> {
+    if state.borrow().pull.needs_snapshot() {
+        resync(client, state, Feed::Pull)
+            .await
+            .context("rebase the pull feed before its history limit")?;
+    }
     let request = pull_request(state)?;
     let page = client.pull(&request, deadline(PULL_TIMEOUT)).await;
+    if matches!(page, Err(ReadError::ResumeRejected)) {
+        resync(client, state, Feed::Pull)
+            .await
+            .context("authority rejected the verified pull head")?;
+        // The next poll pulls from the snapshot head and earns its heartbeat.
+        return Ok(Page::Complete);
+    }
     let mut watch = state.borrow_mut();
     let page = check_network(page, &mut watch.pull)?;
     for entry in &page.entries {
@@ -317,15 +392,117 @@ fn check_frame(received: Result<Frame, FrameReadError>, replica: &mut Replica) -
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
-    use tatarus_revocation_state::revocation::{Authority, Freshness, Kill, Kind};
+    use tatarus_core::{ManualClock, SpiffeId, TrustDomain, UnixMillis};
+    use tatarus_devpki::DevCa;
+    use tatarus_net::{
+        Address, Client, IdentitySource, ServerTlsPolicy, WorkloadIdentity, server_config,
+    };
+    use tatarus_revocation_api::serve_distribution;
+    use tatarus_revocation_state::revocation::{
+        Authority, Freshness, HARD_STALE_AT, Kill, Kind, SESSION_KILL_LIFETIME_MS,
+    };
     use tatarus_revocation_state::signing_key_from_seed;
     use tokio::io::AsyncWriteExt;
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::net::{TcpListener, UnixListener, UnixStream};
+    use tokio::sync::oneshot;
 
     const CLUSTER: &str = "local";
     const TIME: u64 = 1_796_309_511_000;
     const FRESHNESS_SEED: [u8; 32] = [94; 32];
+    const PATIENCE: Duration = Duration::from_secs(10);
+    /// The rig's TLS clock: certificates are valid for an hour from here.
+    const TLS_NOW: UnixMillis = UnixMillis(1_796_309_511_000);
+
+    fn spiffe(role: &str) -> SpiffeId {
+        SpiffeId::parse(&format!("spiffe://dev.example/ns/test/sa/{role}")).unwrap()
+    }
+
+    fn identity(ca: &DevCa, id: &SpiffeId, clock: Arc<ManualClock>) -> Arc<IdentitySource> {
+        let leaf = ca
+            .issue_workload(id, None, Duration::from_secs(3600), TLS_NOW)
+            .unwrap();
+        let credentials = WorkloadIdentity::from_pem(
+            leaf.cert_chain_pem().as_bytes(),
+            leaf.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        IdentitySource::fixed(credentials, clock)
+    }
+
+    /// A loopback mTLS authority for the network feeds.
+    struct Rig {
+        authority: Arc<Mutex<Authority>>,
+        updates: tokio::sync::watch::Sender<()>,
+        client: DistributionClient,
+        shutdown: oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<tatarus_net::ShutdownReport>,
+    }
+
+    impl Rig {
+        async fn start(authority: Authority) -> Result<Self> {
+            let trust_domain = TrustDomain::parse("dev.example")?;
+            let ca = DevCa::generate(&trust_domain)?;
+            let clock = Arc::new(ManualClock::new(TLS_NOW));
+            let server_id = spiffe("revocation");
+            let reader_id = spiffe("reader");
+            let tls = server_config(
+                identity(&ca, &server_id, clock.clone()),
+                ServerTlsPolicy {
+                    allowed_trust_domains: [trust_domain].into(),
+                    require_pod_uid: false,
+                },
+            )?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = Address::from(listener.local_addr()?);
+            let authority = Arc::new(Mutex::new(authority));
+            let (updates, published) = tokio::sync::watch::channel(());
+            let (shutdown, done) = oneshot::channel();
+            let server = tokio::spawn(serve_distribution(
+                listener,
+                tls,
+                authority.clone(),
+                [reader_id.clone()].into(),
+                published,
+                async move {
+                    let _shutdown = done.await;
+                },
+            ));
+            let client = DistributionClient::new(
+                Client::new(identity(&ca, &reader_id, clock)),
+                address,
+                server_id,
+            );
+            Ok(Self {
+                authority,
+                updates,
+                client,
+                shutdown,
+                server,
+            })
+        }
+
+        async fn stop(self) -> Result<()> {
+            self.shutdown
+                .send(())
+                .map_err(|()| anyhow::anyhow!("server already stopped"))?;
+            timeout(PATIENCE, self.server).await??;
+            Ok(())
+        }
+    }
+
+    /// Run the push stream, which only returns on a transport error, for a while.
+    async fn follow_for(client: &DistributionClient, state: &RefCell<Watch>, for_: Duration) {
+        assert!(
+            timeout(for_, read_network_stream(client, state))
+                .await
+                .is_err(),
+            "the stream ended with an error"
+        );
+    }
 
     fn selector(value: &str) -> Selector {
         Selector {
@@ -592,5 +769,257 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_heartbeat_for_a_newer_head_leaves_the_watch_on_the_ladder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("kills");
+        Authority::initialize(&journal)?;
+        let key = signing_key_from_seed(&[92; 32])?;
+        let freshness = signing_key_from_seed(&FRESHNESS_SEED)?;
+        let mut watch = Watch::new(
+            CLUSTER,
+            key.public_key(),
+            freshness.public_key(),
+            selector("protected"),
+            None,
+            false,
+        )?;
+        let mut authority = Authority::open(&journal, CLUSTER, key, freshness)?;
+        let first = authority.kill(kill("first"))?;
+        watch.push.apply_entry(&first)?;
+        watch.pull.apply_entry(&first)?;
+        let now = Instant::now();
+        let challenge = [3; 32];
+        watch
+            .push
+            .apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
+        watch.pull.apply_pull_heartbeat(
+            &authority.pull_heartbeat(TIME, challenge)?,
+            TIME,
+            now,
+            challenge,
+        )?;
+        assert_eq!(watch.check(now).0, Ok(()));
+
+        // The authority moves on and proves its new head; both feeds refuse the proof but
+        // keep their copies, so clearance follows the age of the heartbeat they hold.
+        authority.kill(kill("protected"))?;
+        assert!(
+            watch
+                .push
+                .apply_heartbeat(&authority.heartbeat(TIME + 1)?, TIME + 1, now)
+                .is_err()
+        );
+        assert!(
+            watch
+                .pull
+                .apply_pull_heartbeat(
+                    &authority.pull_heartbeat(TIME + 1, challenge)?,
+                    TIME + 1,
+                    now,
+                    challenge
+                )
+                .is_err()
+        );
+        assert_eq!(watch.push.freshness(now), Freshness::Fresh);
+        assert_eq!(watch.check(now).0, Ok(()));
+        assert_eq!(watch.check(now + Duration::from_millis(4_999)).0, Ok(()));
+        assert_eq!(
+            watch.check(now + Duration::from_secs(5)).0,
+            Err(Block::Unavailable)
+        );
+        assert_eq!(
+            watch.push.freshness(now + Duration::from_secs(15 * 60)),
+            Freshness::Contained
+        );
+        assert_eq!(
+            watch.push.freshness(now + HARD_STALE_AT),
+            Freshness::Unverified
+        );
+        assert_eq!(watch.check(now + HARD_STALE_AT).0, Err(Block::Unavailable));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_network_feeds_resume_from_the_snapshot_and_follow_later_entries() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("kills");
+        let fork_journal = dir.path().join("fork");
+        Authority::initialize(&journal)?;
+        Authority::initialize(&fork_journal)?;
+        let key = signing_key_from_seed(&[92; 32])?;
+        let public = key.public_key();
+        let freshness_pin = signing_key_from_seed(&FRESHNESS_SEED)?.public_key();
+        let mut authority = Authority::open(
+            &journal,
+            CLUSTER,
+            key,
+            signing_key_from_seed(&FRESHNESS_SEED)?,
+        )?;
+        let mut fork = Authority::open(
+            &fork_journal,
+            CLUSTER,
+            signing_key_from_seed(&[92; 32])?,
+            signing_key_from_seed(&FRESHNESS_SEED)?,
+        )?;
+        let now_ms = unix_ms()?;
+        authority.kill(kill("killed"))?;
+        // An expired cutoff is in the chain but not in the snapshot.
+        authority.kill(Kill::session_cutoff(
+            "drill",
+            "old-user",
+            "idp:okta",
+            "session_revoked",
+            now_ms - SESSION_KILL_LIFETIME_MS - 1_000,
+        ))?;
+        let head = authority.head().clone();
+        let rig = Rig::start(authority).await?;
+
+        // Both feeds sit on a history the authority does not hold.
+        let forked = fork.kill(kill("elsewhere"))?;
+        let mut watch = Watch::new(
+            CLUSTER,
+            public.clone(),
+            freshness_pin.clone(),
+            selector("killed"),
+            None,
+            false,
+        )?;
+        watch.push.apply_entry(&forked)?;
+        watch.pull.apply_entry(&forked)?;
+        let state = RefCell::new(watch);
+
+        // The pull feed is rejected, resyncs from the snapshot, and the next poll earns a
+        // challenge-bound heartbeat at the snapshot head.
+        assert!(matches!(
+            read_network_page(&rig.client, &state).await?,
+            Page::Complete
+        ));
+        assert_eq!(state.borrow().pull.head(), &head);
+        assert_eq!(state.borrow().pull.base(), &head);
+        assert_eq!(
+            state.borrow().pull.freshness(Instant::now()),
+            Freshness::Unverified
+        );
+        assert!(matches!(
+            read_network_page(&rig.client, &state).await?,
+            Page::Complete
+        ));
+        assert_eq!(
+            state.borrow().pull.freshness(Instant::now()),
+            Freshness::Fresh
+        );
+
+        // The push feed is rejected, resyncs, and follows the stream from the snapshot head.
+        follow_for(&rig.client, &state, Duration::from_secs(3)).await;
+        {
+            let watch = state.borrow();
+            assert_eq!(watch.push.head(), &head);
+            assert_eq!(watch.push.base(), &head);
+            assert_eq!(watch.push.freshness(Instant::now()), Freshness::Fresh);
+            assert_eq!(watch.check(Instant::now()).0, Err(Block::Revoked));
+            let old_user = Selector {
+                tenant: "drill".into(),
+                kind: Kind::User,
+                value: "old-user".into(),
+            };
+            assert!(
+                !watch
+                    .push
+                    .view(std::slice::from_ref(&old_user), Some(1), Instant::now())?
+                    .listed
+            );
+        }
+
+        // A later kill continues the chain from the snapshot head on both feeds.
+        let later = rig
+            .authority
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authority poisoned"))?
+            .kill(kill("later"))?;
+        rig.updates.send_replace(());
+        assert_eq!(later.body.previous_hash, head.hash);
+        follow_for(&rig.client, &state, Duration::from_secs(3)).await;
+        assert!(matches!(
+            read_network_page(&rig.client, &state).await?,
+            Page::Complete
+        ));
+        {
+            let mut watch = state.borrow_mut();
+            assert_eq!(watch.push.head().sequence, later.body.sequence);
+            assert_eq!(watch.pull.head().sequence, later.body.sequence);
+            watch.selector = selector("later");
+            assert_eq!(watch.check(Instant::now()).0, Err(Block::Revoked));
+            watch.selector = selector("spared");
+            assert_eq!(watch.check(Instant::now()).0, Ok(()));
+        }
+        rig.stop().await
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_behind_a_rejected_feed_withdraws_its_proof_instead() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("kills");
+        let fork_journal = dir.path().join("fork");
+        Authority::initialize(&journal)?;
+        Authority::initialize(&fork_journal)?;
+        let key = signing_key_from_seed(&[92; 32])?;
+        let public = key.public_key();
+        let freshness_pin = signing_key_from_seed(&FRESHNESS_SEED)?.public_key();
+        let mut authority = Authority::open(
+            &journal,
+            CLUSTER,
+            key,
+            signing_key_from_seed(&FRESHNESS_SEED)?,
+        )?;
+        let mut fork = Authority::open(
+            &fork_journal,
+            CLUSTER,
+            signing_key_from_seed(&[92; 32])?,
+            signing_key_from_seed(&FRESHNESS_SEED)?,
+        )?;
+        authority.kill(kill("one"))?;
+        let rig = Rig::start(authority).await?;
+
+        // The feeds are ahead of the authority on another history, with a fresh proof from
+        // that history's signer. The authority rejects them; its snapshot is behind them and
+        // cannot roll them back, so the proof is withdrawn as before.
+        let mut watch = Watch::new(
+            CLUSTER,
+            public,
+            freshness_pin,
+            selector("protected"),
+            None,
+            false,
+        )?;
+        for value in ["a", "b"] {
+            let record = fork.kill(kill(value))?;
+            watch.push.apply_entry(&record)?;
+            watch.pull.apply_entry(&record)?;
+        }
+        let now = Instant::now();
+        let challenge = [5; 32];
+        watch
+            .push
+            .apply_heartbeat(&fork.heartbeat(TIME)?, TIME, now)?;
+        watch.pull.apply_pull_heartbeat(
+            &fork.pull_heartbeat(TIME, challenge)?,
+            TIME,
+            now,
+            challenge,
+        )?;
+        let before = watch.push.head().clone();
+        let state = RefCell::new(watch);
+        assert!(read_network_page(&rig.client, &state).await.is_err());
+        assert!(read_network_stream(&rig.client, &state).await.is_err());
+        let watch = state.into_inner();
+        assert_eq!(watch.push.head(), &before);
+        assert_eq!(watch.pull.head(), &before);
+        assert_eq!(watch.push.freshness(now), Freshness::Unverified);
+        assert_eq!(watch.pull.freshness(now), Freshness::Unverified);
+        rig.stop().await
     }
 }

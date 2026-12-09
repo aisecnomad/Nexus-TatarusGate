@@ -115,14 +115,27 @@ impl<T: Serialize> Record<T> {
 }
 
 impl Head {
-    pub(crate) fn is_checkpoint(&self, limit: usize) -> bool {
-        (1..=limit as u64).contains(&self.sequence)
+    /// Whether this is a well-formed cursor into a nonempty history: a
+    /// sequence in the interoperable range and a lowercase SHA-256 hash.
+    /// A chain that has been compacted into segments can run past any one
+    /// file's record limit, so this check does not bound the sequence by it.
+    pub(crate) fn is_cursor(&self) -> bool {
+        (1..=MAX_SAFE_INTEGER).contains(&self.sequence)
             && self.hash.as_deref().is_some_and(|hash| {
                 hash.len() == 64
                     && hash
                         .bytes()
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             })
+    }
+
+    /// Whether this is the empty head or a well-formed cursor.
+    pub(crate) fn is_well_formed(&self) -> bool {
+        (self.sequence == 0 && self.hash.is_none()) || self.is_cursor()
+    }
+
+    pub(crate) fn is_checkpoint(&self, limit: usize) -> bool {
+        self.sequence <= limit as u64 && self.is_cursor()
     }
 
     pub(crate) fn advance<T: Serialize>(
@@ -148,6 +161,18 @@ impl Head {
     }
 }
 
+/// What a file of signed records is a segment of: the protocol domain, the
+/// stream it names, the head its first record must continue (empty for a
+/// whole chain, a signed anchor for a compacted segment) and the most
+/// records the one file may hold after that head.
+#[derive(Clone, Copy)]
+pub(crate) struct Segment<'a> {
+    pub(crate) domain: &'static str,
+    pub(crate) stream: &'a str,
+    pub(crate) start: &'a Head,
+    pub(crate) limit: usize,
+}
+
 /// An exclusively locked, append-only journal of signed records, one
 /// canonical JSON record per line.
 pub(crate) struct Journal<T> {
@@ -156,7 +181,11 @@ pub(crate) struct Journal<T> {
     stream: String,
     key: SigningKey,
     head: Head,
+    /// The head this file continues from: empty for a whole chain, the
+    /// anchor of a compacted segment otherwise.
+    start: Head,
     failed: bool,
+    /// The most records this one file may hold after its start.
     limit: usize,
     /// How many bytes of an unterminated final line [`Journal::open`] removed.
     repaired_tail_bytes: u64,
@@ -166,6 +195,10 @@ pub(crate) struct Journal<T> {
 impl<T: Serialize + DeserializeOwned> Journal<T> {
     /// Opens the journal at `path`, takes the writer's lock, verifies every
     /// record in it and hands each to `visit` in order.
+    ///
+    /// `start` is the head the file's first record must continue: the empty
+    /// head for a whole chain, or the signed anchor of a compacted segment.
+    /// `limit` bounds the records in this one file, not the chain's sequence.
     ///
     /// # Recovery
     ///
@@ -199,35 +232,81 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     /// once the checkpoint is found in the verified history.
     pub(crate) fn open(
         path: &Path,
-        domain: &'static str,
-        stream: &str,
+        segment: &Segment<'_>,
         key: SigningKey,
-        limit: usize,
         create: bool,
         visit: impl FnMut(Record<T>) -> Result<()>,
     ) -> Result<Self> {
         require_ed25519(&key.public_key())?;
-        validate_id(stream)?;
+        validate_id(segment.stream)?;
+        ensure!(
+            segment.start.is_well_formed(),
+            "invalid journal segment anchor"
+        );
         let mut file = local_file::open_journal(path, create)?;
         file.try_lock().context("journal already in use")?;
         // A durable record also needs a durable directory entry for a new file.
         file.sync_all()?;
         local_file::sync_parent(path)?;
-        let verified = scan(&mut file, domain, stream, &key.public_key(), limit, visit)?;
+        let verified = scan(&mut file, segment, &key.public_key(), visit)?;
         if verified.torn_bytes != 0 {
             truncate_torn_tail(&file, path, verified.complete_bytes)?;
         }
         Ok(Self {
             file,
-            domain,
-            stream: stream.into(),
+            domain: segment.domain,
+            stream: segment.stream.into(),
             key,
             head: verified.head,
+            start: segment.start.clone(),
             failed: false,
-            limit,
+            limit: segment.limit,
             repaired_tail_bytes: verified.torn_bytes,
             marker: std::marker::PhantomData,
         })
+    }
+
+    /// Moves this writer onto a new, empty segment file at `path` that
+    /// continues from `start`, which must be this journal's current head.
+    /// The old file's lock is released only once the new file is locked and
+    /// verified empty, so a failure leaves this writer on its old file.
+    pub(crate) fn restart(&mut self, path: &Path, start: &Head) -> Result<()> {
+        self.require_healthy()?;
+        ensure!(
+            &self.head == start,
+            "a new segment must continue from the journal head"
+        );
+        let mut file = local_file::open_journal(path, false)?;
+        file.try_lock()
+            .context("new journal segment already in use")?;
+        let segment = Segment {
+            domain: self.domain,
+            stream: &self.stream,
+            start,
+            limit: self.limit,
+        };
+        let verified = scan::<T>(&mut file, &segment, &self.key.public_key(), |_| Ok(()))?;
+        ensure!(
+            verified.head == *start && verified.torn_bytes == 0 && verified.complete_bytes == 0,
+            "new journal segment is not empty"
+        );
+        file.sync_all()?;
+        local_file::sync_parent(path)?;
+        self.file = file;
+        self.start = start.clone();
+        self.repaired_tail_bytes = 0;
+        Ok(())
+    }
+
+    /// Stops this writer until operator recovery: used when the on-disk
+    /// layout no longer matches the file this writer holds.
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
+    /// How many records this file holds after its start.
+    pub(crate) fn records_in_file(&self) -> u64 {
+        self.head.sequence.saturating_sub(self.start.sequence)
     }
 
     /// How many bytes of an unterminated final line [`Journal::open`]
@@ -256,7 +335,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     ) -> Result<(Record<T>, Option<u64>)> {
         self.require_healthy()?;
         ensure!(
-            self.head.sequence < self.limit as u64,
+            self.records_in_file() < self.limit as u64,
             "journal record limit reached"
         );
         let sequence = self
@@ -323,13 +402,11 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
 /// lock, or [`repair_torn_tail`] removes one.
 pub(crate) fn replay<T: Serialize + DeserializeOwned>(
     file: &mut File,
-    domain: &str,
-    stream: &str,
+    segment: &Segment<'_>,
     key: &PublicKey,
-    limit: usize,
     visit: impl FnMut(Record<T>) -> Result<()>,
 ) -> Result<Head> {
-    let verified = scan(file, domain, stream, key, limit, visit)?;
+    let verified = scan(file, segment, key, visit)?;
     ensure!(verified.torn_bytes == 0, "incomplete journal record");
     Ok(verified.head)
 }
@@ -343,33 +420,41 @@ fn truncate_torn_tail(file: &File, path: &Path, complete_bytes: u64) -> Result<(
     local_file::sync_parent(path)
 }
 
+/// Repairs the file at `path` as [`Journal::open`] would, but only once the
+/// retained `checkpoint` is found in its verified history. The segment's
+/// `start` is the head the file continues from (the empty head for a whole
+/// chain, the signed anchor of a compacted segment). A checkpoint equal to a
+/// segment's anchor counts as found, since the anchor was verified before
+/// this call. The empty head counts as found only while the file holds no
+/// complete record: that is how an independently recorded empty head
+/// recovers a torn first append without standing in for a real checkpoint.
 pub(crate) fn repair_torn_tail<T: Serialize + DeserializeOwned>(
     path: &Path,
-    domain: &str,
-    stream: &str,
+    segment: &Segment<'_>,
     key: &PublicKey,
-    limit: usize,
     checkpoint: &Head,
     mut visit: impl FnMut(Record<T>) -> Result<()>,
 ) -> Result<(Head, u64)> {
+    let start = segment.start;
     require_ed25519(key)?;
-    validate_id(stream)?;
-    let empty_checkpoint = *checkpoint == Head::default();
+    validate_id(segment.stream)?;
+    ensure!(start.is_well_formed(), "invalid journal segment anchor");
     ensure!(
-        empty_checkpoint || checkpoint.is_checkpoint(limit),
+        checkpoint.is_well_formed(),
         "invalid retained journal checkpoint"
     );
 
     let mut file = local_file::open_journal(path, false)?;
     file.try_lock().context("journal already in use")?;
     let mut checkpoint_found = false;
-    let verified = scan(&mut file, domain, stream, key, limit, |record| {
+    let verified = scan(&mut file, segment, key, |record| {
         checkpoint_found |= record.body.sequence == checkpoint.sequence
             && checkpoint.hash.as_ref() == Some(&record.hash);
         visit(record)
     })?;
     ensure!(
-        checkpoint_found || (empty_checkpoint && verified.head == *checkpoint),
+        checkpoint_found
+            || (checkpoint == start && (start.sequence > 0 || verified.head == *start)),
         "journal does not include the retained revocation checkpoint"
     );
 
@@ -399,14 +484,21 @@ struct Scan {
 
 fn scan<T: Serialize + DeserializeOwned>(
     file: &mut File,
-    domain: &str,
-    stream: &str,
+    segment: &Segment<'_>,
     key: &PublicKey,
-    limit: usize,
     mut visit: impl FnMut(Record<T>) -> Result<()>,
 ) -> Result<Scan> {
+    let Segment {
+        domain,
+        stream,
+        start,
+        limit,
+    } = *segment;
     let mut reader = BufReader::new(file);
-    let mut verified = Scan::default();
+    let mut verified = Scan {
+        head: start.clone(),
+        ..Scan::default()
+    };
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -422,7 +514,7 @@ fn scan<T: Serialize + DeserializeOwned>(
             return Ok(verified);
         }
         ensure!(
-            verified.head.sequence < limit as u64,
+            verified.head.sequence.saturating_sub(start.sequence) < limit as u64,
             "journal record limit reached"
         );
         let limits = Limits {
@@ -444,6 +536,7 @@ fn scan<T: Serialize + DeserializeOwned>(
 mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
 
     use super::*;
 
@@ -458,11 +551,26 @@ mod tests {
         crate::signing_key_from_seed(&[7; 32]).unwrap()
     }
 
+    fn segment<'a>(start: &'a Head, limit: usize) -> Segment<'a> {
+        Segment {
+            domain: DOMAIN,
+            stream: "stream-a",
+            start,
+            limit,
+        }
+    }
+
     fn open(path: &Path, create: bool, seen: &mut Vec<u64>) -> Result<Journal<Note>> {
-        Journal::open(path, DOMAIN, "stream-a", key(), 16, create, |record| {
-            seen.push(record.body.sequence);
-            Ok(())
-        })
+        Journal::open(
+            path,
+            &segment(&Head::default(), 16),
+            key(),
+            create,
+            |record| {
+                seen.push(record.body.sequence);
+                Ok(())
+            },
+        )
     }
 
     #[test]
@@ -535,5 +643,75 @@ mod tests {
             assert!(open(&path, false, &mut Vec::new()).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes, "the file was changed");
         }
+    }
+
+    #[test]
+    fn a_segment_continues_from_its_anchor_and_refuses_a_whole_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut journal = open(&path, true, &mut Vec::new()).unwrap();
+        journal.append(Note { text: "one".into() }).unwrap();
+        journal.append(Note { text: "two".into() }).unwrap();
+        let anchor = journal.head().clone();
+        assert_eq!(journal.records_in_file(), 2);
+
+        // The writer moves onto an empty segment that continues the chain.
+        let segment_path = dir.path().join("segment");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&segment_path)
+            .unwrap();
+        journal.restart(&segment_path, &anchor).unwrap();
+        assert_eq!(journal.records_in_file(), 0);
+        let third = journal
+            .append(Note {
+                text: "three".into(),
+            })
+            .unwrap();
+        assert_eq!(third.body.sequence, 3);
+        assert_eq!(third.body.previous_hash, anchor.hash);
+        drop(journal);
+
+        // Reopening the segment needs the same anchor; the whole chain's
+        // first record does not continue it, and the segment does not start
+        // a whole chain.
+        let mut seen = Vec::new();
+        let reopened = Journal::<Note>::open(
+            &segment_path,
+            &segment(&anchor, 16),
+            key(),
+            false,
+            |record| {
+                seen.push(record.body.sequence);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![3]);
+        assert_eq!(reopened.records_in_file(), 1);
+        drop(reopened);
+        assert!(open(&segment_path, false, &mut Vec::new()).is_err());
+        assert!(
+            Journal::<Note>::open(&path, &segment(&anchor, 16), key(), false, |_| Ok(())).is_err()
+        );
+        // A segment's record limit counts records in the file, not the
+        // chain's sequence.
+        let mut journal = Journal::<Note>::open(
+            &segment_path,
+            &segment(&anchor, 1),
+            key(),
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(
+            journal
+                .append(Note {
+                    text: "four".into()
+                })
+                .is_err()
+        );
     }
 }

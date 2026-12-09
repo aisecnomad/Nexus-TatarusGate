@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tatarus_revocation::{Freshness, Operation};
+use tatarus_revocation::{Freshness, HARD_STALE_AT, Operation};
 
 #[test]
 fn gateway_freshness_changes_at_the_specified_boundaries() {
@@ -17,6 +17,7 @@ fn gateway_freshness_changes_at_the_specified_boundaries() {
         (30_000, Freshness::SustainedPartition),
         (899_999, Freshness::SustainedPartition),
         (900_000, Freshness::Contained),
+        (u64::MAX, Freshness::Contained),
     ] {
         assert_eq!(
             Freshness::at_gateway(Some(Duration::from_millis(millis))),
@@ -24,6 +25,20 @@ fn gateway_freshness_changes_at_the_specified_boundaries() {
             "heartbeat age {millis} ms"
         );
     }
+}
+
+#[test]
+fn the_hard_stale_age_is_the_tree_ceiling_and_the_ladder_itself_stays_the_specification() {
+    // The verifier that holds a copy applies `HARD_STALE_AT`; the shared ladder does not
+    // change, so an enforcement point that classifies an age it was handed sees the
+    // specification's states only.
+    assert_eq!(HARD_STALE_AT, Duration::from_secs(8 * 60 * 60));
+    assert_eq!(
+        Freshness::at_gateway(Some(HARD_STALE_AT)),
+        Freshness::Contained
+    );
+    assert!(Freshness::at_gateway(Some(HARD_STALE_AT)).permits(Operation::ReadOnly, true));
+    assert!(!Freshness::Unverified.permits(Operation::ReadOnly, true));
 }
 
 #[test]
