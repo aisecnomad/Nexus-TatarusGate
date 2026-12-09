@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{KeyId, SpiffeId, UnixMillis};
+use tatarus_core::{KeyId, UnixMillis};
 use tatarus_crypto::dsse::{self, Envelope};
-use tatarus_crypto::keymanager::{KeyManager, RootKeyClass};
+use tatarus_crypto::keymanager::{KeyHandle, RootKeyClass};
 use tatarus_crypto::sha256;
 use tatarus_revocation::Freshness;
 use tatarus_trust::{RollbackError, TrustRoots, VersionGuard, payload_type};
@@ -183,12 +183,15 @@ pub enum TimeError {
 
 /// Signs a [`FreshnessStatement`] with the deployment's [`RootKeyClass::Freshness`] root key.
 ///
+/// `keys` is the freshness workload's handle, bound once where the process is assembled
+/// ([`KeyHandle::bind`]); the key manager checks that workload against its access policy, and
+/// nothing here names a caller.
+///
 /// # Errors
 /// Fails closed if `time_source` is unauthenticated, canonical serialization fails,
 /// or the key manager refuses signing.
 pub fn sign_freshness_statement(
-    manager: &dyn KeyManager,
-    caller: &SpiffeId,
+    keys: &KeyHandle,
     statement: &FreshnessStatement,
 ) -> Result<Envelope, TimeError> {
     if !ALLOWED_TIME_SOURCES.contains(&statement.time_source.as_str()) {
@@ -196,11 +199,11 @@ pub fn sign_freshness_statement(
     }
     let payload = canonical_bytes_of(statement).map_err(|_| TimeError::Canonical)?;
     let pae = dsse::pae(payload_type::FRESHNESS, &payload);
-    let key = manager
+    let key = keys
         .root_public_key(RootKeyClass::Freshness)
         .map_err(|_| TimeError::Signature)?;
-    let sig_bytes = manager
-        .sign_with_root(RootKeyClass::Freshness, caller, &pae)
+    let sig_bytes = keys
+        .sign_with_root(RootKeyClass::Freshness, &pae)
         .map_err(|_| TimeError::Signature)?;
     Ok(Envelope {
         payload_type: payload_type::FRESHNESS.to_owned(),

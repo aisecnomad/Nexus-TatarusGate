@@ -13,8 +13,8 @@ use tatarus_core::{
     UnixMillis, UserHandle,
 };
 use tatarus_crypto::{
-    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore, sha256,
+    AccessPolicy, DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey,
+    RootKeyClass, Secret, SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_trust::{
     CertificateRequest, NodeCertificateRequest, NodeChain, TrustRoot, TrustRoots,
@@ -96,12 +96,18 @@ pub(crate) fn clock() -> Arc<ManualClock> {
 
 // ---- A key manager that says it holds keys in hardware --------------------
 
-/// A key manager that holds the same keys as a software store and says its
-/// custody is hardware. Only tests can build one: the software store reports
-/// evaluation custody and cannot be configured to say otherwise.
-struct HardwareManager<'a>(&'a SoftwareKeyStore);
+/// A stand-in for a hardware module: it holds the same keys as a software
+/// store and says its custody is hardware. Only tests can build one: the
+/// software store reports and attests evaluation custody and cannot be
+/// configured to say otherwise.
+///
+/// It leaves `attest_custody` to the trait default, which signs a hardware
+/// attestation with the root it holds, as a module would. The issuer of the
+/// enrolment certificate verifies that attestation under the pinned roots
+/// before it writes hardware custody.
+struct HardwareManager(Arc<SoftwareKeyStore>);
 
-impl KeyManager for HardwareManager<'_> {
+impl KeyManager for HardwareManager {
     fn custody(&self) -> KeyCustody {
         KeyCustody::Hardware
     }
@@ -155,7 +161,8 @@ pub(crate) struct Pki {
     enrolment_key: SigningKey,
     enrolment_cert: tatarus_crypto::dsse::Envelope,
     /// The key manager's attestation of the enrolment root's custody, as
-    /// the enrolment workload obtained it, valid for a day after [`NOW`].
+    /// the enrolment workload obtained it, valid for a day after [`NOW`]. The
+    /// enrolment certificate was issued on it and names it.
     pub(crate) custody_attestation: tatarus_crypto::CustodyAttestation,
 }
 
@@ -166,17 +173,19 @@ pub(crate) struct Node {
 }
 
 impl Pki {
-    /// An authority whose key manager reports `custody` (hardware or
-    /// evaluation).
+    /// An authority whose key manager reports and attests `custody`
+    /// (hardware or evaluation).
     pub(crate) fn new(custody: KeyCustody) -> Self {
         let dir = TempDir::new().unwrap();
         let policy = access_policy();
-        let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap();
-        let hardware = HardwareManager(&store);
-        let manager: &dyn KeyManager = match custody {
-            KeyCustody::Hardware => &hardware,
-            _ => &store,
+        let store =
+            Arc::new(SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap());
+        let manager: Arc<dyn KeyManager> = match custody {
+            KeyCustody::Hardware => Arc::new(HardwareManager(store)),
+            _ => store,
         };
+        // The enrolment workload's handle, bound once as its process would.
+        let enrolment = KeyHandle::bind(manager, policy.enrolment.clone());
         let day = Duration::from_secs(24 * 60 * 60);
         let roots: Vec<TrustRoot> = [
             RootKeyClass::Issuer,
@@ -187,7 +196,7 @@ impl Pki {
         .into_iter()
         .map(|class| TrustRoot {
             class,
-            key: manager.root_public_key(class).unwrap(),
+            key: enrolment.root_public_key(class).unwrap(),
             not_before: NOW.minus(day),
             not_after: NOW.plus(day.saturating_mul(100)),
         })
@@ -198,10 +207,14 @@ impl Pki {
 
         let hour = Duration::from_secs(60 * 60);
         let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let custody_attestation = enrolment
+            .attest_custody(RootKeyClass::Enrolment, NOW.plus(day))
+            .unwrap();
         let enrolment_cert = issue_key_certificate(
-            manager,
+            &enrolment,
             RootKeyClass::Enrolment,
-            &policy.enrolment,
+            &custody_attestation,
+            &roots,
             CertificateRequest {
                 class: WorkingKeyClass::EnrolmentSigning,
                 key: enrolment_key.public_key(),
@@ -213,9 +226,6 @@ impl Pki {
             },
         )
         .unwrap();
-        let custody_attestation = manager
-            .attest_custody(RootKeyClass::Enrolment, &policy.enrolment, NOW.plus(day))
-            .unwrap();
         Self {
             _dir: dir,
             roots,

@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -39,7 +40,7 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::{self, Envelope};
 use tatarus_crypto::{
-    DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
+    DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
     SignatureAlgorithm, SigningKey, sha256,
 };
 use tatarus_trust::{
@@ -183,10 +184,21 @@ impl World {
 
         let enrolment_key = seeded_ed25519("enrolment signing key");
         let enrolment_caller = spiffe("enrolment");
+        // The roots come from fixed seeds, so a second seeded manager holds the same root keys;
+        // the enrolment workload's handle on it signs, under its root's custody attestation.
+        let enrolment =
+            KeyHandle::bind(Arc::new(SeededKeyManager::new()), enrolment_caller.clone());
+        let custody = enrolment
+            .attest_custody(
+                RootKeyClass::Enrolment,
+                T0.plus(Duration::from_secs(12 * 60 * 60)),
+            )
+            .unwrap();
         let enrolment_cert = issue_key_certificate(
-            &km,
+            &enrolment,
             RootKeyClass::Enrolment,
-            &enrolment_caller,
+            &custody,
+            &roots,
             CertificateRequest {
                 class: WorkingKeyClass::EnrolmentSigning,
                 key: enrolment_key.public_key(),

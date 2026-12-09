@@ -33,17 +33,33 @@
 //! the enrolment key has expired, so the chain is checked as of the moment
 //! the node certificate was issued: the enrolment certificate must have been
 //! in force then, and only the node certificate must be in force now.
+//!
+//! # Custody is attested before it is certified
+//!
+//! The custody a certificate states is not the key manager's word.
+//! [`issue_key_certificate`] is given a [`CustodyAttestation`] and the pinned
+//! trust roots, verifies the attestation under a root of the certifying class
+//! that was in force at the time of issue, requires it to be about the root
+//! that is about to sign, and writes the custody it proves, together with a
+//! [`CustodyAttestationRef`] (the attestation's digest and attester). A
+//! verifier reads the custody of a root-signed certificate as evaluation
+//! unless the certificate names an attestation signed by a pinned root of its
+//! certifying class in force when it was issued; a party that holds the
+//! attestation checks it again with [`verify_custody_attestation`]. A node
+//! audit certificate names none: its custody is bounded by the enrolment
+//! certificate above it.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{EncodeError, Limits, canonical_bytes_of};
 use tatarus_core::limits::{audit, keys};
-use tatarus_core::{KeyCustody, KeyId, PodUid, SpiffeId, UnixMillis};
+use tatarus_core::{KeyCustody, KeyId, PodUid, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_crypto::dsse::{self, DsseError, Envelope};
 use tatarus_crypto::random::random_array;
 use tatarus_crypto::{
-    KeyManager, KeyManagerError, PublicKey, RandomError, RootKeyClass, RootSigner, Signer,
+    CustodyAttestation, CustodyError, KeyHandle, KeyManagerError, PublicKey, RandomError,
+    RootKeyClass, Signer, VerifiedCustody, sha256,
 };
 
 use crate::hex;
@@ -208,17 +224,56 @@ pub struct KeyCertificate {
     pub not_before: UnixMillis,
     /// The first moment the key may no longer be used.
     pub not_after: UnixMillis,
-    /// The custody of the key manager that certified the key (for a node
-    /// certificate, the custody of the enrolment certificate it descends
-    /// from).
+    /// The custody of the root that certified the key, as an attestation
+    /// verified by the issuer proved it (for a node certificate, the custody
+    /// of the enrolment certificate it descends from).
     pub custody: KeyCustody,
+    /// The custody attestation the issuer verified before it wrote
+    /// `custody`. [`issue_key_certificate`] always writes one and
+    /// [`issue_node_certificate`] never does. A verifier reads the custody of
+    /// a root-signed certificate as evaluation when this is absent (as it is
+    /// in certificates issued before issuers demanded an attestation) or
+    /// names an attester that is not a pinned root of the certifying class in
+    /// force at `issued_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_attestation: Option<CustodyAttestationRef>,
     /// Names this issuance.
     pub serial: CertificateSerial,
 }
 
+/// The custody attestation on which an issuer wrote a certificate's custody,
+/// named by its digest and its signer.
+///
+/// A certificate does not carry the attestation itself. A verifier of the
+/// certificate needs to know only that the issuer held one signed by a root
+/// it pins; a party that holds the attestation can check that it is the one
+/// named, and check it again, with [`verify_custody_attestation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodyAttestationRef {
+    /// The SHA-256 of the attestation written as RFC 8785 canonical JSON.
+    pub digest: Sha256Digest,
+    /// The identifier of the root key that signed the attestation.
+    pub attester: KeyId,
+}
+
+impl CustodyAttestationRef {
+    /// The reference that names `attestation`.
+    ///
+    /// # Errors
+    /// Returns [`EncodeError`] when the attestation cannot be written as
+    /// canonical JSON.
+    pub fn of(attestation: &CustodyAttestation) -> Result<Self, EncodeError> {
+        Ok(Self {
+            digest: sha256(&canonical_bytes_of(attestation)?),
+            attester: attestation.attester.clone(),
+        })
+    }
+}
+
 /// What an issuer decides about a certificate. The schema, the custody and
 /// the serial are not the caller's to choose: the issuing function writes
-/// them.
+/// them, the custody from a verified attestation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertificateRequest {
     /// The kind of working key. It must be one that the root passed to
@@ -335,6 +390,26 @@ pub enum CertificateError {
     /// The enrolment certificate does not certify the key that is signing.
     #[error("the enrolment certificate is for another key than the signing key")]
     EnrolmentKeyMismatch,
+    /// The custody attestation offered to the issuer is not signed by a root
+    /// of the certifying class that the trust roots pin and that is in force
+    /// at the time of issue.
+    #[error("the custody attestation is not signed by a pinned root in force at the time of issue")]
+    CustodyAttesterNotPinned,
+    /// The custody attestation did not verify under the pinned root that it
+    /// names: its signature does not cover what it claims (a forged custody
+    /// class), or it had expired at the time of issue.
+    #[error("the custody attestation was refused: {0}")]
+    Custody(#[from] CustodyError),
+    /// The custody attestation is about another key than the root that signs
+    /// the certificate.
+    #[error("the custody attestation is for another key than the signing root")]
+    CustodyKeyMismatch,
+    /// The certified key's chain names no custody attestation to check.
+    #[error("the certificate names no custody attestation")]
+    NoCustodyAttestation,
+    /// The attestation offered is not the one the certificate names.
+    #[error("the custody attestation is not the one the certificate names")]
+    CustodyAttestationMismatch,
     /// The key manager refused or could not sign.
     #[error("the key manager did not sign: {0}")]
     KeyManager(#[from] KeyManagerError),
@@ -366,6 +441,18 @@ pub struct CertifiedKey {
     serial: CertificateSerial,
     enrolment_serial: Option<CertificateSerial>,
     enrolment_key_id: Option<KeyId>,
+    attestation: Option<AttestationAnchor>,
+}
+
+/// Where the custody of a certified key's chain was attested: the reference
+/// its root-signed certificate (for a node key, the enrolment certificate)
+/// carries, the pinned root that signed that certificate, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttestationAnchor {
+    reference: CustodyAttestationRef,
+    root_class: RootKeyClass,
+    root_key_id: KeyId,
+    issued_at: UnixMillis,
 }
 
 impl CertifiedKey {
@@ -420,10 +507,20 @@ impl CertifiedKey {
     /// The custody of the key's chain of trust: the weakest of the
     /// certificate's custody, every certificate above it, and the custody the
     /// trust roots declare. One evaluation link makes the whole chain
-    /// evaluation.
+    /// evaluation, and so does a root-signed certificate that names no custody
+    /// attestation by a pinned root.
     #[must_use]
     pub fn custody(&self) -> KeyCustody {
         self.custody
+    }
+
+    /// The custody attestation the chain's root-signed certificate names (for
+    /// a node audit key, the enrolment certificate's), where it names one by
+    /// a pinned root. [`verify_custody_attestation`] checks an attestation
+    /// against it.
+    #[must_use]
+    pub fn custody_attestation(&self) -> Option<&CustodyAttestationRef> {
+        self.attestation.as_ref().map(|anchor| &anchor.reference)
     }
 
     /// The serial of the certificate.
@@ -522,6 +619,7 @@ fn check_payload_type(envelope: &Envelope) -> Result<(), CertificateError> {
 fn certified(
     cert: KeyCertificate,
     custody: KeyCustody,
+    attestation: Option<AttestationAnchor>,
     enrolment_serial: Option<CertificateSerial>,
     enrolment_key_id: Option<KeyId>,
 ) -> CertifiedKey {
@@ -537,34 +635,100 @@ fn certified(
         serial: cert.serial,
         enrolment_serial,
         enrolment_key_id,
+        attestation,
     }
+}
+
+/// Checks a custody attestation the way an issuer must before it writes the
+/// custody into a certificate that the root `signing_root` of `root_class`
+/// signs at `at`.
+///
+/// The attestation must be signed by a root of `root_class` that `roots` pin
+/// and that is in force at `at`, must verify under it at `at` (so a forged
+/// class and an expired attestation are refused), and must be about
+/// `signing_root`.
+fn check_attestation(
+    attestation: &CustodyAttestation,
+    roots: &TrustRoots,
+    root_class: RootKeyClass,
+    signing_root: &KeyId,
+    at: UnixMillis,
+) -> Result<VerifiedCustody, CertificateError> {
+    let attester = roots
+        .root_of_class_by_key(root_class, &attestation.attester)
+        .filter(|root| root.is_valid_at(at))
+        .ok_or(CertificateError::CustodyAttesterNotPinned)?;
+    let verified = attestation.verify(&attester.key, at)?;
+    if verified.key_id() != signing_root {
+        return Err(CertificateError::CustodyKeyMismatch);
+    }
+    Ok(verified)
+}
+
+/// Whether a root of `class` with this identifier is pinned and was in force
+/// at `at`.
+fn pinned_in_force(
+    roots: &TrustRoots,
+    class: RootKeyClass,
+    key_id: &KeyId,
+    at: UnixMillis,
+) -> bool {
+    roots
+        .root_of_class_by_key(class, key_id)
+        .is_some_and(|root| root.is_valid_at(at))
 }
 
 /// Signs a certificate for a working key with a root key of the key manager.
 ///
-/// The custody written into the certificate is [`KeyManager::custody`]. The
-/// serial is drawn here. The caller chooses neither, so a software key store
-/// cannot issue a certificate that claims hardware custody. The request is
-/// held to the same rules a verifier applies, so a mis-configured issuer
-/// learns at once instead of producing certificates that every verifier
-/// refuses.
+/// `keys` is the issuing workload's handle; the key manager checks its
+/// identity against the access policy when it signs. `custody` is the key
+/// manager's attestation of the custody of the root of class `root`, and
+/// `roots` are the pinned trust roots the certificate is issued under. Before
+/// anything is signed:
 ///
-/// `caller` is the workload identity the key manager checks against its
-/// access policy.
+/// * the root that is about to sign must be a pinned root of class `root` in
+///   force at `request.issued_at`;
+/// * the attestation must be signed by a pinned root of that class in force
+///   at `request.issued_at`, and verify under it at that time, so a custody
+///   class its signature does not cover and an expired attestation are both
+///   refused;
+/// * the attestation must be about the root that is about to sign.
+///
+/// The custody written into the certificate is the one the attestation
+/// proves, never the key manager's own report, and the certificate names the
+/// attestation by digest and attester ([`CustodyAttestationRef`]). The serial
+/// is drawn here. The caller chooses neither. The request is held to the same
+/// rules a verifier applies, including the trust domain of `roots`, so a
+/// mis-configured issuer learns at once instead of producing certificates
+/// that every verifier refuses.
 ///
 /// # Errors
-/// Returns [`CertificateError`] when `root` may not certify the requested
-/// class, when the window breaks a rule, when the key manager refuses or is
-/// unavailable, or when the random source fails.
+/// Returns [`CertificateError::WrongRootClass`] when `root` may not certify
+/// the requested class, [`CertificateError::NoRootInForce`] when the signing
+/// root is not pinned and in force at the time of issue,
+/// [`CertificateError::CustodyAttesterNotPinned`],
+/// [`CertificateError::Custody`] or [`CertificateError::CustodyKeyMismatch`]
+/// when the attestation does not prove the custody of the signing root, the
+/// window and trust-domain errors of the verifier when the request breaks a
+/// rule, [`CertificateError::KeyManager`] or [`CertificateError::Dsse`] when
+/// the key manager refuses or is unavailable, and
+/// [`CertificateError::Random`] when the random source fails.
 pub fn issue_key_certificate(
-    key_manager: &dyn KeyManager,
+    keys: &KeyHandle,
     root: RootKeyClass,
-    caller: &SpiffeId,
+    custody: &CustodyAttestation,
+    roots: &TrustRoots,
     request: CertificateRequest,
 ) -> Result<Envelope, CertificateError> {
     if request.class.certifying_root() != Some(root) {
         return Err(CertificateError::WrongRootClass);
     }
+    let signer = keys.root_signer(root)?;
+    let signing_root = signer.key_id();
+    if !pinned_in_force(roots, root, &signing_root, request.issued_at) {
+        return Err(CertificateError::NoRootInForce);
+    }
+    let verified = check_attestation(custody, roots, root, &signing_root, request.issued_at)?;
     let cert = KeyCertificate {
         schema: KEY_CERTIFICATE_SCHEMA.to_owned(),
         class: request.class,
@@ -574,12 +738,13 @@ pub fn issue_key_certificate(
         issued_at: request.issued_at,
         not_before: request.not_before,
         not_after: request.not_after,
-        custody: key_manager.custody(),
+        custody: verified.custody(),
+        custody_attestation: Some(CustodyAttestationRef::of(custody)?),
         serial: CertificateSerial::random()?,
     };
     check_shape(&cert)?;
+    check_trust_domain(&cert, roots)?;
     let payload = canonical_bytes_of(&cert)?;
-    let signer = RootSigner::new(key_manager, root, caller)?;
     Ok(dsse::sign(
         payload_type::KEY_CERTIFICATE,
         &payload,
@@ -595,7 +760,8 @@ pub fn issue_key_certificate(
 /// been in force at `request.issued_at`. It is not verified; the verifier
 /// does that against the pinned roots. The custody of the node certificate is
 /// the enrolment certificate's, since a node key cannot be better protected
-/// than the key that vouches for it.
+/// than the key that vouches for it, and the node certificate names no
+/// custody attestation: the enrolment certificate's is the one that counts.
 ///
 /// # Errors
 /// Returns [`CertificateError`] when the enrolment certificate is not a
@@ -627,6 +793,7 @@ pub fn issue_node_certificate(
         not_before: request.not_before,
         not_after: request.not_after,
         custody: enrolment.custody,
+        custody_attestation: None,
         serial: CertificateSerial::random()?,
     };
     check_shape(&cert)?;
@@ -638,6 +805,45 @@ pub fn issue_node_certificate(
     })
 }
 
+/// A root-signed certificate that verified, with the pinned root that signed
+/// it while in force.
+struct RootSigned {
+    cert: KeyCertificate,
+    root_class: RootKeyClass,
+    root_key_id: KeyId,
+}
+
+impl RootSigned {
+    /// The custody the certificate may claim, and where it was attested.
+    ///
+    /// That is the custody it states when it names a custody attestation
+    /// whose attester is a pinned root of its certifying class in force when
+    /// the certificate was issued, which is what an issuer that verified the
+    /// attestation writes. Without one the custody is evaluation, whatever
+    /// the certificate states.
+    fn attested(&self, roots: &TrustRoots) -> (KeyCustody, Option<AttestationAnchor>) {
+        match &self.cert.custody_attestation {
+            Some(reference)
+                if pinned_in_force(
+                    roots,
+                    self.root_class,
+                    &reference.attester,
+                    self.cert.issued_at,
+                ) =>
+            {
+                let anchor = AttestationAnchor {
+                    reference: reference.clone(),
+                    root_class: self.root_class,
+                    root_key_id: self.root_key_id.clone(),
+                    issued_at: self.cert.issued_at,
+                };
+                (self.cert.custody, Some(anchor))
+            }
+            _ => (KeyCustody::Evaluation, None),
+        }
+    }
+}
+
 /// Checks everything about a root-signed certificate that does not depend on
 /// the time of use: the type, the signature, the class, the shape, and that
 /// the signing root was in force when the certificate was issued.
@@ -645,7 +851,7 @@ fn verify_root_signed(
     envelope: &Envelope,
     roots: &TrustRoots,
     expected_class: WorkingKeyClass,
-) -> Result<KeyCertificate, CertificateError> {
+) -> Result<RootSigned, CertificateError> {
     let root_class = expected_class
         .certifying_root()
         .ok_or(CertificateError::NotRootCertified)?;
@@ -670,15 +876,17 @@ fn verify_root_signed(
     // The root must have been in force when it signed. It need not be in
     // force now: a root may be retired while the certificates it signed are
     // still inside their (at most 12 hour) windows.
-    let signed_in_force = verified.signers().iter().any(|id| {
-        roots
-            .root_of_class_by_key(root_class, id)
-            .is_some_and(|root| root.is_valid_at(cert.issued_at))
-    });
-    if !signed_in_force {
-        return Err(CertificateError::NoRootInForce);
-    }
-    Ok(cert)
+    let root_key_id = verified
+        .signers()
+        .iter()
+        .find(|id| pinned_in_force(roots, root_class, id, cert.issued_at))
+        .cloned()
+        .ok_or(CertificateError::NoRootInForce)?;
+    Ok(RootSigned {
+        cert,
+        root_class,
+        root_key_id,
+    })
 }
 
 /// Verifies a working key's certificate against the pinned roots.
@@ -686,6 +894,9 @@ fn verify_root_signed(
 /// `expected_class` is what the caller is about to use the key for. A
 /// certificate for another class is refused even when it is otherwise
 /// valid. The result is valid at `as_of` and says so only for that moment.
+/// Its custody is evaluation unless the certificate names a custody
+/// attestation by a pinned root (see [`KeyCertificate::custody_attestation`]),
+/// and never stronger than the trust roots declare.
 ///
 /// # Errors
 /// Returns [`CertificateError`] for any rule that does not hold. A
@@ -697,10 +908,11 @@ pub fn verify_key_certificate(
     expected_class: WorkingKeyClass,
     as_of: UnixMillis,
 ) -> Result<CertifiedKey, CertificateError> {
-    let cert = verify_root_signed(envelope, roots, expected_class)?;
-    check_window(&cert, as_of)?;
-    let custody = cert.custody.weakest(roots.custody());
-    Ok(certified(cert, custody, None, None))
+    let signed = verify_root_signed(envelope, roots, expected_class)?;
+    check_window(&signed.cert, as_of)?;
+    let (custody, anchor) = signed.attested(roots);
+    let custody = custody.weakest(roots.custody());
+    Ok(certified(signed.cert, custody, anchor, None, None))
 }
 
 /// Verifies a node's audit key certificate and the enrolment certificate
@@ -713,7 +925,8 @@ pub fn verify_key_certificate(
 /// * The node certificate must be signed by the enrolment key and be in force
 ///   at `as_of`.
 /// * The custody of the result is the weakest of the node certificate, the
-///   enrolment certificate and the trust roots.
+///   enrolment certificate as its custody attestation allows (evaluation
+///   when it names none by a pinned root), and the trust roots.
 ///
 /// A node certificate signed directly by a root does not verify: only the
 /// enrolment key can sign one.
@@ -732,8 +945,8 @@ pub fn verify_node_chain(
     )?;
 
     check_payload_type(&chain.node_certificate)?;
-    let enrolment_key_id = enrolment.key.key_id();
-    let resolve = |id: &KeyId| (*id == enrolment_key_id).then(|| enrolment.key.clone());
+    let enrolment_key_id = enrolment.cert.key.key_id();
+    let resolve = |id: &KeyId| (*id == enrolment_key_id).then(|| enrolment.cert.key.clone());
     let verified = dsse::verify(&chain.node_certificate, &resolve, MAX_CERTIFICATE_BYTES)?;
 
     let node: KeyCertificate = parse_canonical_exact(verified.payload(), &LIMITS)?;
@@ -745,19 +958,71 @@ pub fn verify_node_chain(
 
     // The enrolment key signed the node certificate at `node.issued_at`, so
     // that is the moment its certificate has to cover.
-    check_window(&enrolment, node.issued_at).map_err(|_| CertificateError::EnrolmentNotInForce)?;
+    check_window(&enrolment.cert, node.issued_at)
+        .map_err(|_| CertificateError::EnrolmentNotInForce)?;
     check_window(&node, as_of)?;
 
+    let (enrolment_custody, anchor) = enrolment.attested(roots);
     let custody = node
         .custody
-        .weakest(enrolment.custody)
+        .weakest(enrolment_custody)
         .weakest(roots.custody());
     Ok(certified(
         node,
         custody,
-        Some(enrolment.serial),
+        anchor,
+        Some(enrolment.cert.serial),
         Some(enrolment_key_id),
     ))
+}
+
+/// Checks `attestation` again, as the issuer checked it, against the custody
+/// attestation that a certified key's chain names, and returns the custody it
+/// proves.
+///
+/// The attestation must be the one the certificate names (its digest), be
+/// signed by a root of the certifying class that `roots` pin and that was in
+/// force when the certificate was issued, verify at that time, and be about
+/// the root that signed the certificate. For a node audit key the
+/// certificate in question is the enrolment certificate above it. The
+/// custody returned is never stronger than [`CertifiedKey::custody`]: where
+/// the chain or the trust roots are evaluation, so is the result.
+///
+/// This is how a consumer that must decide on custody obtains a
+/// [`VerifiedCustody`] that rests on a checked attestation rather than on the
+/// certificate's word.
+///
+/// # Errors
+/// Returns [`CertificateError::NoCustodyAttestation`] when the chain names
+/// none, [`CertificateError::CustodyAttestationMismatch`] when `attestation`
+/// is not the one it names, [`CertificateError::Encode`] when the attestation
+/// cannot be written as canonical JSON, and the attestation errors of
+/// [`issue_key_certificate`] when it no longer verifies under `roots`.
+pub fn verify_custody_attestation(
+    certified: &CertifiedKey,
+    attestation: &CustodyAttestation,
+    roots: &TrustRoots,
+) -> Result<VerifiedCustody, CertificateError> {
+    let anchor = certified
+        .attestation
+        .as_ref()
+        .ok_or(CertificateError::NoCustodyAttestation)?;
+    if CustodyAttestationRef::of(attestation)? != anchor.reference {
+        return Err(CertificateError::CustodyAttestationMismatch);
+    }
+    let verified = check_attestation(
+        attestation,
+        roots,
+        anchor.root_class,
+        &anchor.root_key_id,
+        anchor.issued_at,
+    )?;
+    // The attestation cannot raise what the chain and the roots allow.
+    if verified.custody().weakest(certified.custody) == verified.custody() {
+        Ok(verified)
+    } else {
+        Ok(VerifiedCustody::unattested(verified.key_id().clone()))
+    }
 }
 
 #[cfg(test)]
@@ -791,7 +1056,23 @@ mod tests {
 
     /// Roots for the four classes, in force from `T0` for 100 days.
     fn pinned(store: &Store, custody: KeyCustody) -> TrustRoots {
-        load(&document(custody, store.certifying_roots(), Vec::new()))
+        store.pinned(custody)
+    }
+
+    /// Issues under `store`'s roots with its own handle and attestation for
+    /// `root`, which is how an evaluation deployment issues.
+    fn issue_request(
+        store: &Store,
+        root: RootKeyClass,
+        request: CertificateRequest,
+    ) -> Result<Envelope, CertificateError> {
+        issue_key_certificate(
+            &store.handle(root),
+            root,
+            &store.attest(root),
+            &pinned(store, KeyCustody::Evaluation),
+            request,
+        )
     }
 
     fn request(
@@ -816,13 +1097,7 @@ mod tests {
         class: WorkingKeyClass,
         key: &SigningKey,
     ) -> Envelope {
-        issue_key_certificate(
-            &store.store,
-            root,
-            &store.caller(root),
-            request(class, key, T0),
-        )
-        .unwrap()
+        issue_request(store, root, request(class, key, T0)).unwrap()
     }
 
     fn payload_of(envelope: &Envelope) -> KeyCertificate {
@@ -861,13 +1136,7 @@ mod tests {
         let uid = PodUid::parse("8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33").unwrap();
         let mut req = request(WorkingKeyClass::TokenSigning, &key, T0);
         req.pod_uid = Some(uid.clone());
-        let envelope = issue_key_certificate(
-            &store.store,
-            RootKeyClass::Issuer,
-            &store.caller(RootKeyClass::Issuer),
-            req,
-        )
-        .unwrap();
+        let envelope = issue_request(&store, RootKeyClass::Issuer, req).unwrap();
         let certified =
             verify_key_certificate(&envelope, &roots, WorkingKeyClass::TokenSigning, T0).unwrap();
         assert_eq!(certified.pod_uid(), Some(&uid));
@@ -910,12 +1179,7 @@ mod tests {
         for (root, _) in ROOT_CLASSES {
             for class in WorkingKeyClass::ALL {
                 let wanted = class.certifying_root();
-                let result = issue_key_certificate(
-                    &store.store,
-                    root,
-                    &store.caller(root),
-                    request(class, &key, T0),
-                );
+                let result = issue_request(&store, root, request(class, &key, T0));
                 if wanted == Some(root) {
                     assert!(result.is_ok(), "{root} should certify {class:?}");
                 } else {
@@ -929,10 +1193,9 @@ mod tests {
         }
         // The two root classes that certify nothing.
         for root in [RootKeyClass::LedgerCheckpoint, RootKeyClass::AgentCard] {
-            let result = issue_key_certificate(
-                &store.store,
+            let result = issue_request(
+                &store,
                 root,
-                &store.caller(root),
                 request(WorkingKeyClass::TokenSigning, &key, T0),
             );
             assert_eq!(result.unwrap_err(), CertificateError::WrongRootClass);
@@ -943,11 +1206,14 @@ mod tests {
     fn the_key_manager_decides_who_may_sign() {
         let store = Store::new();
         let key = working_key();
-        // The freshness workload may not use the issuer root.
+        // The freshness workload may not use the issuer root. It holds the
+        // issuer workload's attestation, which is public, and that is not
+        // enough: the key manager refuses to sign for it.
         let result = issue_key_certificate(
-            &store.store,
+            &store.handle(RootKeyClass::Freshness),
             RootKeyClass::Issuer,
-            &store.caller(RootKeyClass::Freshness),
+            &store.attest(RootKeyClass::Issuer),
+            &pinned(&store, KeyCustody::Evaluation),
             request(WorkingKeyClass::TokenSigning, &key, T0),
         );
         assert!(matches!(
@@ -1051,13 +1317,7 @@ mod tests {
         let mut req = request(WorkingKeyClass::TokenSigning, &key, T0);
         req.not_before = T0.plus(HOUR);
         req.not_after = T0.plus(HOUR).plus(twelve_hours());
-        let envelope = issue_key_certificate(
-            &store.store,
-            RootKeyClass::Issuer,
-            &store.caller(RootKeyClass::Issuer),
-            req,
-        )
-        .unwrap();
+        let envelope = issue_request(&store, RootKeyClass::Issuer, req).unwrap();
         let class = WorkingKeyClass::TokenSigning;
         assert_eq!(
             verify_key_certificate(&envelope, &roots, class, T0.plus(HOUR).minus(millisecond()))
@@ -1100,7 +1360,7 @@ mod tests {
             let mut req = request(class, &key, T0);
             req.not_after = T0.plus(longest).plus(millisecond());
             assert_eq!(
-                issue_key_certificate(&store.store, root, &store.caller(root), req).unwrap_err(),
+                issue_request(&store, root, req).unwrap_err(),
                 CertificateError::LifetimeTooLong
             );
         }
@@ -1348,8 +1608,8 @@ mod tests {
             T0.plus(HOUR),
         );
         let bytes = tatarus_canon::canonical_bytes_of(&cert).unwrap();
-        let caller = store.caller(RootKeyClass::Issuer);
-        let signer = RootSigner::new(&store.store, RootKeyClass::Issuer, &caller).unwrap();
+        let handle = store.handle(RootKeyClass::Issuer);
+        let signer = handle.root_signer(RootKeyClass::Issuer).unwrap();
         let mut envelope = dsse::sign(payload_type::REVOCATION_ENTRY, &bytes, &[&signer]).unwrap();
         envelope.payload_type = payload_type::KEY_CERTIFICATE.to_owned();
         assert!(matches!(
@@ -1366,8 +1626,8 @@ mod tests {
         let class = WorkingKeyClass::TokenSigning;
         let cert = certificate(class, &key.public_key(), T0, T0, T0.plus(HOUR));
         let pretty = serde_json::to_vec_pretty(&cert).unwrap();
-        let caller = store.caller(RootKeyClass::Issuer);
-        let signer = RootSigner::new(&store.store, RootKeyClass::Issuer, &caller).unwrap();
+        let handle = store.handle(RootKeyClass::Issuer);
+        let signer = handle.root_signer(RootKeyClass::Issuer).unwrap();
         let envelope = dsse::sign(payload_type::KEY_CERTIFICATE, &pretty, &[&signer]).unwrap();
         assert_eq!(
             verify_key_certificate(&envelope, &roots, class, T0).unwrap_err(),
@@ -1390,8 +1650,8 @@ mod tests {
         json["pod_uid"] = serde_json::Value::Null;
         let bytes = to_canonical_bytes(&tatarus_canon::from_serde_json(&json).unwrap());
         assert_ne!(bytes, tatarus_canon::canonical_bytes_of(&cert).unwrap());
-        let caller = store.caller(RootKeyClass::Issuer);
-        let signer = RootSigner::new(&store.store, RootKeyClass::Issuer, &caller).unwrap();
+        let handle = store.handle(RootKeyClass::Issuer);
+        let signer = handle.root_signer(RootKeyClass::Issuer).unwrap();
         let envelope = dsse::sign(payload_type::KEY_CERTIFICATE, &bytes, &[&signer]).unwrap();
         assert_eq!(
             verify_key_certificate(&envelope, &roots, class, T0).unwrap_err(),
@@ -1417,8 +1677,8 @@ mod tests {
         let mut json = serde_json::to_value(&good).unwrap();
         json["admin"] = true.into();
         let bytes = to_canonical_bytes(&tatarus_canon::from_serde_json(&json).unwrap());
-        let caller = store.caller(RootKeyClass::Issuer);
-        let signer = RootSigner::new(&store.store, RootKeyClass::Issuer, &caller).unwrap();
+        let handle = store.handle(RootKeyClass::Issuer);
+        let signer = handle.root_signer(RootKeyClass::Issuer).unwrap();
         let envelope = dsse::sign(payload_type::KEY_CERTIFICATE, &bytes, &[&signer]).unwrap();
         assert!(matches!(
             verify_key_certificate(&envelope, &roots, class, T0),
@@ -1470,14 +1730,13 @@ mod tests {
     #[test]
     fn custody_is_the_weakest_of_the_certificate_and_the_roots() {
         let store = Store::new();
-        let hardware = HardwareManager(&store.store);
         let key = working_key();
         let class = WorkingKeyClass::TokenSigning;
-        let caller = store.caller(RootKeyClass::Issuer);
         let by_hardware = issue_key_certificate(
-            &hardware,
+            &store.hardware_handle(RootKeyClass::Issuer),
             RootKeyClass::Issuer,
-            &caller,
+            &store.attest_hardware(RootKeyClass::Issuer),
+            &pinned(&store, KeyCustody::Hardware),
             request(class, &key, T0),
         )
         .unwrap();
@@ -1524,6 +1783,473 @@ mod tests {
         let certified =
             verify_key_certificate(&envelope, &roots, WorkingKeyClass::TokenSigning, T0).unwrap();
         assert_eq!(certified.custody(), KeyCustody::Evaluation);
+    }
+
+    // -- Custody attestation at issue ------------------------------------
+
+    #[test]
+    fn a_forged_hardware_claim_cannot_get_a_hardware_certificate() {
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Hardware);
+        let key = working_key();
+        let root = RootKeyClass::Issuer;
+        let class = WorkingKeyClass::TokenSigning;
+        let issue_with = |keys: &KeyHandle, attestation: &CustodyAttestation| {
+            issue_key_certificate(keys, root, attestation, &roots, request(class, &key, T0))
+        };
+
+        // The store's own attestation, with its class rewritten to hardware.
+        // Whatever the key manager says of itself, the signature covers
+        // evaluation and nothing else.
+        let mut rewritten = store.attest(root);
+        assert_eq!(rewritten.custody, KeyCustody::Evaluation);
+        rewritten.custody = KeyCustody::Hardware;
+        for keys in [store.handle(root), store.hardware_handle(root)] {
+            assert_eq!(
+                issue_with(&keys, &rewritten).unwrap_err(),
+                CertificateError::Custody(CustodyError::BadSignature)
+            );
+        }
+
+        // A genuine hardware attestation, by a root of another deployment.
+        let other = Store::new();
+        let foreign = other.attest_hardware(root);
+        assert_eq!(foreign.custody, KeyCustody::Hardware);
+        assert_eq!(
+            issue_with(&store.hardware_handle(root), &foreign).unwrap_err(),
+            CertificateError::CustodyAttesterNotPinned
+        );
+        // The same, relabelled as the pinned root's own: the signature is
+        // not the pinned root's.
+        let mut relabelled = foreign;
+        relabelled.attester = store.handle(root).root_public_key(root).unwrap().key_id();
+        relabelled.key_id = relabelled.attester.clone();
+        assert_eq!(
+            issue_with(&store.hardware_handle(root), &relabelled).unwrap_err(),
+            CertificateError::Custody(CustodyError::BadSignature)
+        );
+
+        // A genuine hardware attestation by a pinned root of another class:
+        // the revocation root does not vouch for the issuer root.
+        let revocation = store.attest_hardware(RootKeyClass::Revocation);
+        assert_eq!(
+            issue_with(&store.hardware_handle(root), &revocation).unwrap_err(),
+            CertificateError::CustodyAttesterNotPinned
+        );
+    }
+
+    #[test]
+    fn an_evaluation_attestation_yields_an_evaluation_certificate() {
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Hardware);
+        let key = working_key();
+        let root = RootKeyClass::Issuer;
+        let class = WorkingKeyClass::TokenSigning;
+
+        // A key manager that reports hardware, offering the evaluation
+        // attestation the software store signs: the certificate says what
+        // the attestation proves.
+        let keys = store.hardware_handle(root);
+        assert_eq!(keys.custody(), KeyCustody::Hardware);
+        let evaluation = store.attest(root);
+        let envelope =
+            issue_key_certificate(&keys, root, &evaluation, &roots, request(class, &key, T0))
+                .unwrap();
+        let cert = payload_of(&envelope);
+        assert_eq!(cert.custody, KeyCustody::Evaluation);
+        assert_eq!(
+            cert.custody_attestation,
+            Some(CustodyAttestationRef::of(&evaluation).unwrap())
+        );
+        let certified = verify_key_certificate(&envelope, &roots, class, T0).unwrap();
+        assert_eq!(certified.custody(), KeyCustody::Evaluation);
+
+        // The hardware attestation of the same root, under the same roots,
+        // gives a hardware certificate.
+        let hardware = store.attest_hardware(root);
+        let envelope =
+            issue_key_certificate(&keys, root, &hardware, &roots, request(class, &key, T0))
+                .unwrap();
+        assert_eq!(payload_of(&envelope).custody, KeyCustody::Hardware);
+        assert_eq!(
+            verify_key_certificate(&envelope, &roots, class, T0)
+                .unwrap()
+                .custody(),
+            KeyCustody::Hardware
+        );
+    }
+
+    #[test]
+    fn an_attestation_for_another_key_than_the_signing_root_is_refused() {
+        let store = Store::new();
+        let next = Store::new();
+        let root = RootKeyClass::Enrolment;
+        // The next enrolment root is pinned beside the current one, as it is
+        // while one replaces the other.
+        let mut both = store.certifying_roots();
+        both.push(next.root(root, T0, T0.plus(days(100))));
+        let roots = load(&document(KeyCustody::Hardware, both, Vec::new()));
+        let key = working_key();
+        let req = || request(WorkingKeyClass::EnrolmentSigning, &key, T0);
+        let keys = store.hardware_handle(root);
+
+        // The next root's attestation is genuine and by a pinned root of the
+        // class, and it is about the next root, not the one that signs.
+        let theirs = next.attest_hardware(root);
+        assert!(
+            theirs
+                .verify(&next.handle(root).root_public_key(root).unwrap(), T0)
+                .is_ok()
+        );
+        assert_eq!(
+            issue_key_certificate(&keys, root, &theirs, &roots, req()).unwrap_err(),
+            CertificateError::CustodyKeyMismatch
+        );
+
+        // The signing root attesting the custody of another key.
+        let signing = keys.root_public_key(root).unwrap();
+        let other = next.handle(root).root_public_key(root).unwrap().key_id();
+        let until = attested_until();
+        let message = CustodyAttestation::signed_message(KeyCustody::Hardware, &other, until);
+        let about_another = CustodyAttestation {
+            custody: KeyCustody::Hardware,
+            key_id: other,
+            not_after: until,
+            attester: signing.key_id(),
+            signature: keys.sign_with_root(root, &message).unwrap(),
+        };
+        assert!(about_another.verify(&signing, T0).is_ok());
+        assert_eq!(
+            issue_key_certificate(&keys, root, &about_another, &roots, req()).unwrap_err(),
+            CertificateError::CustodyKeyMismatch
+        );
+
+        // With an attestation of its own custody, the signing root issues.
+        let own = store.attest_hardware(root);
+        assert!(issue_key_certificate(&keys, root, &own, &roots, req()).is_ok());
+    }
+
+    #[test]
+    fn an_expired_attestation_is_refused() {
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Hardware);
+        let root = RootKeyClass::Issuer;
+        let keys = store.hardware_handle(root);
+        let key = working_key();
+        let issued_at = T0.plus(HOUR);
+        let req = || request(WorkingKeyClass::TokenSigning, &key, issued_at);
+
+        for not_after in [issued_at, T0] {
+            let lapsed = keys.attest_custody(root, not_after).unwrap();
+            assert_eq!(
+                issue_key_certificate(&keys, root, &lapsed, &roots, req()).unwrap_err(),
+                CertificateError::Custody(CustodyError::Expired),
+                "{not_after:?}"
+            );
+        }
+        // An attestation that lapses one millisecond after the time of issue
+        // still holds at it.
+        let last = keys
+            .attest_custody(root, issued_at.plus(millisecond()))
+            .unwrap();
+        let envelope = issue_key_certificate(&keys, root, &last, &roots, req()).unwrap();
+        assert_eq!(payload_of(&envelope).custody, KeyCustody::Hardware);
+    }
+
+    #[test]
+    fn the_issuer_signs_only_with_a_pinned_root_in_force_for_a_workload_of_its_domain() {
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Evaluation);
+        let root = RootKeyClass::Issuer;
+        let class = WorkingKeyClass::TokenSigning;
+        let key = working_key();
+
+        // Another deployment's key manager, with its own genuine attestation:
+        // its root is not one these roots pin.
+        let other = Store::new();
+        assert_eq!(
+            issue_key_certificate(
+                &other.handle(root),
+                root,
+                &other.attest(root),
+                &roots,
+                request(class, &key, T0)
+            )
+            .unwrap_err(),
+            CertificateError::NoRootInForce
+        );
+
+        // The pinned root, before it comes into force.
+        let mut later = store.certifying_roots();
+        later[0].not_before = T0.plus(HOUR);
+        let later = load(&document(KeyCustody::Evaluation, later, Vec::new()));
+        assert_eq!(
+            issue_key_certificate(
+                &store.handle(root),
+                root,
+                &store.attest(root),
+                &later,
+                request(class, &key, T0)
+            )
+            .unwrap_err(),
+            CertificateError::NoRootInForce
+        );
+
+        // An attestation by a pinned root of the class that is not yet in
+        // force, about the root that signs.
+        let next = Store::new();
+        let mut with_next = store.certifying_roots();
+        with_next.push(next.root(root, T0.plus(HOUR), T0.plus(days(100))));
+        let with_next = load(&document(KeyCustody::Evaluation, with_next, Vec::new()));
+        let signing = store.handle(root).root_public_key(root).unwrap().key_id();
+        let next_keys = next.handle(root);
+        let until = attested_until();
+        let early = CustodyAttestation {
+            custody: KeyCustody::Evaluation,
+            key_id: signing.clone(),
+            not_after: until,
+            attester: next_keys.root_public_key(root).unwrap().key_id(),
+            signature: next_keys
+                .sign_with_root(
+                    root,
+                    &CustodyAttestation::signed_message(KeyCustody::Evaluation, &signing, until),
+                )
+                .unwrap(),
+        };
+        assert_eq!(
+            issue_key_certificate(
+                &store.handle(root),
+                root,
+                &early,
+                &with_next,
+                request(class, &key, T0)
+            )
+            .unwrap_err(),
+            CertificateError::CustodyAttesterNotPinned
+        );
+
+        // A workload outside the trust domain of the roots.
+        let mut foreign = request(class, &key, T0);
+        foreign.subject = SpiffeId::parse("spiffe://other.example/ns/a/sa/b").unwrap();
+        assert_eq!(
+            issue_request(&store, root, foreign).unwrap_err(),
+            CertificateError::TrustDomain
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_names_no_attestation_by_a_pinned_root_is_evaluation() {
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Hardware);
+        let key = working_key();
+        let class = WorkingKeyClass::TokenSigning;
+        let root = RootKeyClass::Issuer;
+        let custody = |cert: &KeyCertificate| {
+            verify_key_certificate(&store.forge(root, cert), &roots, class, T0)
+                .unwrap()
+                .custody()
+        };
+        let mut cert = certificate(class, &key.public_key(), T0, T0, T0.plus(HOUR));
+        cert.custody = KeyCustody::Hardware;
+
+        // What an issuer wrote before it demanded an attestation.
+        assert_eq!(custody(&cert), KeyCustody::Evaluation);
+        // An attestation by a pinned root of another class, or by a root of
+        // another deployment.
+        for attestation in [
+            store.attest_hardware(RootKeyClass::Revocation),
+            Store::new().attest_hardware(root),
+        ] {
+            cert.custody_attestation = Some(CustodyAttestationRef::of(&attestation).unwrap());
+            assert_eq!(custody(&cert), KeyCustody::Evaluation);
+        }
+        // By the pinned issuer root: the certificate's custody stands.
+        let own = store.attest_hardware(root);
+        cert.custody_attestation = Some(CustodyAttestationRef::of(&own).unwrap());
+        assert_eq!(custody(&cert), KeyCustody::Hardware);
+
+        // A node chain under an enrolment certificate that names none is
+        // evaluation, whatever the node certificate copies from it.
+        let enrolment_key = working_key();
+        let mut enrolment = certificate(
+            WorkingKeyClass::EnrolmentSigning,
+            &enrolment_key.public_key(),
+            T0,
+            T0,
+            T0.plus(HOUR),
+        );
+        enrolment.custody = KeyCustody::Hardware;
+        let chain = issue_node_certificate(
+            &enrolment_key,
+            &store.forge(RootKeyClass::Enrolment, &enrolment),
+            NodeCertificateRequest {
+                key: working_key().public_key(),
+                subject: spiffe("node-7"),
+                pod_uid: None,
+                issued_at: T0,
+                not_before: T0,
+                not_after: T0.plus(DAY),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            payload_of(&chain.node_certificate).custody,
+            KeyCustody::Hardware
+        );
+        let node = verify_node_chain(&chain, &roots, T0).unwrap();
+        assert_eq!(node.custody(), KeyCustody::Evaluation);
+        assert_eq!(node.custody_attestation(), None);
+    }
+
+    #[test]
+    fn the_attestation_a_certificate_names_can_be_checked_again() {
+        let store = Store::new();
+        let hardware_roots = pinned(&store, KeyCustody::Hardware);
+        let evaluation_roots = pinned(&store, KeyCustody::Evaluation);
+        let root = RootKeyClass::Enrolment;
+        let class = WorkingKeyClass::EnrolmentSigning;
+        let attestation = store.attest_hardware(root);
+        let enrolment_key = working_key();
+        let enrolment_cert = issue_key_certificate(
+            &store.hardware_handle(root),
+            root,
+            &attestation,
+            &hardware_roots,
+            request(class, &enrolment_key, T0),
+        )
+        .unwrap();
+        let certified =
+            verify_key_certificate(&enrolment_cert, &hardware_roots, class, T0).unwrap();
+        let reference = CustodyAttestationRef::of(&attestation).unwrap();
+        assert_eq!(certified.custody_attestation(), Some(&reference));
+        assert_eq!(reference.attester, attestation.attester);
+
+        let verified =
+            verify_custody_attestation(&certified, &attestation, &hardware_roots).unwrap();
+        assert_eq!(verified.custody(), KeyCustody::Hardware);
+        assert!(verified.permits_high_impact());
+        assert_eq!(
+            verified.key_id(),
+            &store.handle(root).root_public_key(root).unwrap().key_id()
+        );
+        assert_eq!(verified.not_after(), Some(attested_until()));
+
+        // A node key under that enrolment certificate names the same
+        // attestation, and it checks again for the node key.
+        let chain = issue_node_certificate(
+            &enrolment_key,
+            &enrolment_cert,
+            NodeCertificateRequest {
+                key: working_key().public_key(),
+                subject: spiffe("node-7"),
+                pod_uid: None,
+                issued_at: T0,
+                not_before: T0,
+                not_after: T0.plus(DAY),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            payload_of(&chain.node_certificate).custody_attestation,
+            None
+        );
+        let node = verify_node_chain(&chain, &hardware_roots, T0.plus(HOUR)).unwrap();
+        assert_eq!(node.custody(), KeyCustody::Hardware);
+        assert_eq!(node.custody_attestation(), Some(&reference));
+        assert!(
+            verify_custody_attestation(&node, &attestation, &hardware_roots)
+                .unwrap()
+                .permits_high_impact()
+        );
+
+        // Another attestation, as good as the first, is not the one named.
+        let another = store.attest_hardware(root);
+        assert_eq!(
+            verify_custody_attestation(&node, &another, &hardware_roots).unwrap_err(),
+            CertificateError::CustodyAttestationMismatch
+        );
+        // Neither is the named one with its class rewritten.
+        let mut rewritten = attestation.clone();
+        rewritten.custody = KeyCustody::Evaluation;
+        assert_eq!(
+            verify_custody_attestation(&node, &rewritten, &hardware_roots).unwrap_err(),
+            CertificateError::CustodyAttestationMismatch
+        );
+
+        // Under roots that declare evaluation, the attestation does not raise
+        // the chain.
+        let under_evaluation = verify_node_chain(&chain, &evaluation_roots, T0).unwrap();
+        assert_eq!(under_evaluation.custody(), KeyCustody::Evaluation);
+        let checked =
+            verify_custody_attestation(&under_evaluation, &attestation, &evaluation_roots).unwrap();
+        assert_eq!(checked.custody(), KeyCustody::Evaluation);
+        assert!(!checked.permits_high_impact());
+
+        // Under roots that no longer pin the attester, it does not check.
+        let moved = pinned(&Store::new(), KeyCustody::Hardware);
+        assert_eq!(
+            verify_custody_attestation(&certified, &attestation, &moved).unwrap_err(),
+            CertificateError::CustodyAttesterNotPinned
+        );
+
+        // A certificate that names none has nothing to check.
+        let mut legacy = certificate(class, &enrolment_key.public_key(), T0, T0, T0.plus(HOUR));
+        legacy.custody = KeyCustody::Hardware;
+        let legacy =
+            verify_key_certificate(&store.forge(root, &legacy), &hardware_roots, class, T0)
+                .unwrap();
+        assert_eq!(legacy.custody_attestation(), None);
+        assert_eq!(
+            verify_custody_attestation(&legacy, &attestation, &hardware_roots).unwrap_err(),
+            CertificateError::NoCustodyAttestation
+        );
+    }
+
+    #[test]
+    fn a_certificate_names_its_custody_attestation_in_one_spelling() {
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Evaluation);
+        let key = working_key();
+        let class = WorkingKeyClass::TokenSigning;
+        let root = RootKeyClass::Issuer;
+        let envelope = issue(&store, root, class, &key);
+        let json: serde_json::Value = serde_json::from_slice(&envelope.payload).unwrap();
+        let reference = json["custody_attestation"].as_object().unwrap();
+        assert_eq!(reference.len(), 2);
+        assert_eq!(
+            reference["attester"],
+            store
+                .handle(root)
+                .root_public_key(root)
+                .unwrap()
+                .key_id()
+                .as_str()
+        );
+        assert!(reference["digest"].is_string());
+
+        let handle = store.handle(root);
+        let signer = handle.root_signer(root).unwrap();
+        let sign = |json: &serde_json::Value| {
+            let bytes = to_canonical_bytes(&tatarus_canon::from_serde_json(json).unwrap());
+            dsse::sign(payload_type::KEY_CERTIFICATE, &bytes, &[&signer]).unwrap()
+        };
+        // `null` reads as an absent reference, so it is a second spelling.
+        let mut cert = certificate(class, &key.public_key(), T0, T0, T0.plus(HOUR));
+        let mut json = serde_json::to_value(&cert).unwrap();
+        json["custody_attestation"] = serde_json::Value::Null;
+        assert_eq!(
+            verify_key_certificate(&sign(&json), &roots, class, T0).unwrap_err(),
+            CertificateError::Payload(PayloadError::NotCanonical)
+        );
+        // A reference has exactly its two members.
+        cert.custody_attestation = Some(CustodyAttestationRef::of(&store.attest(root)).unwrap());
+        let mut json = serde_json::to_value(&cert).unwrap();
+        assert!(verify_key_certificate(&sign(&json), &roots, class, T0).is_ok());
+        json["custody_attestation"]["custody"] = "hardware".into();
+        assert!(matches!(
+            verify_key_certificate(&sign(&json), &roots, class, T0),
+            Err(CertificateError::Payload(PayloadError::Decode(_)))
+        ));
     }
 
     // -- Node chains ----------------------------------------------------
@@ -1943,21 +2669,19 @@ mod tests {
     #[test]
     fn node_chain_custody_is_the_weakest_link() {
         let store = Store::new();
-        let hardware = HardwareManager(&store.store);
         let enrolment_key = working_key();
         let node_key = working_key();
-        let caller = store.caller(RootKeyClass::Enrolment);
         let hardware_enrolment = issue_key_certificate(
-            &hardware,
+            &store.hardware_handle(RootKeyClass::Enrolment),
             RootKeyClass::Enrolment,
-            &caller,
+            &store.attest_hardware(RootKeyClass::Enrolment),
+            &pinned(&store, KeyCustody::Hardware),
             request(WorkingKeyClass::EnrolmentSigning, &enrolment_key, T0),
         )
         .unwrap();
-        let software_enrolment = issue_key_certificate(
-            &store.store,
+        let software_enrolment = issue_request(
+            &store,
             RootKeyClass::Enrolment,
-            &caller,
             request(WorkingKeyClass::EnrolmentSigning, &enrolment_key, T0),
         )
         .unwrap();

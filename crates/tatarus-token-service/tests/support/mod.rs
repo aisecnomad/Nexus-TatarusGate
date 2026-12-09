@@ -21,8 +21,8 @@ use tatarus_core::{
     SpiffeId, Subject, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
-    sha256,
+    AccessPolicy, KeyHandle, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey,
+    SoftwareKeyStore, sha256,
 };
 use tatarus_net::{
     ExpectedServer, IdentitySource, PeerIdentity, ServerTlsPolicy, WorkloadIdentity, client_config,
@@ -99,7 +99,10 @@ pub(crate) fn edge_peer(world: &Phase1World) -> PeerIdentity {
 pub(crate) struct Phase1World {
     pub(crate) transport_ca: tatarus_devpki::DevCa,
     _dir: TempDir,
-    pub(crate) km: SoftwareKeyStore,
+    /// The key store, for the parts of a test that stand in for other workloads.
+    pub(crate) km: Arc<SoftwareKeyStore>,
+    /// The Token Service's handle on the key store, bound once to its identity.
+    pub(crate) keys: KeyHandle,
     pub(crate) roots: TrustRoots,
     pub(crate) reviewer_a_key: SigningKey,
     pub(crate) reviewer_b_key: SigningKey,
@@ -124,7 +127,8 @@ impl Phase1World {
             approval_code: spiffe("tatarus-system", "approval-verifier"),
             subject_map: token_svc_spiffe.clone(),
         };
-        let km = SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap();
+        let km = Arc::new(SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap());
+        let keys = KeyHandle::bind(km.clone(), token_svc_spiffe.clone());
         let days_100 = Duration::from_secs(100 * 24 * 60 * 60);
 
         let root_entries: Vec<TrustRoot> = RootKeyClass::ALL
@@ -174,6 +178,7 @@ impl Phase1World {
                 .unwrap(),
             _dir: dir,
             km,
+            keys,
             roots,
             reviewer_a_key,
             reviewer_b_key,
@@ -307,7 +312,8 @@ impl Phase1World {
             self.token_svc_spiffe.clone(),
             self.issuer_uri.clone(),
             SignatureAlgorithm::Es256,
-            &self.km,
+            &self.keys,
+            &self.roots,
             catalog,
             T0,
         )

@@ -3,13 +3,13 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tatarus_core::{KeyCustody, PersonId, SpiffeId, TrustDomain, UnixMillis};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
-    sha256,
+    AccessPolicy, KeyHandle, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_node_state::{FreshnessStatement, sign_freshness_statement};
 use tatarus_trust::{Role, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner};
@@ -35,8 +35,8 @@ pub(crate) fn seconds_after_now(seconds: u64) -> UnixMillis {
 
 pub(crate) struct Authority {
     _dir: tempfile::TempDir,
-    store: SoftwareKeyStore,
-    caller: SpiffeId,
+    /// The freshness workload's handle on the store, bound once here.
+    freshness: KeyHandle,
     pub(crate) roots: TrustRoots,
 }
 
@@ -56,7 +56,9 @@ impl Authority {
             subject_map: id("d"),
         };
         let dir = tempfile::tempdir().unwrap();
-        let store = SoftwareKeyStore::create(&dir.path().join("ks"), access.clone()).unwrap();
+        let store =
+            Arc::new(SoftwareKeyStore::create(&dir.path().join("ks"), access.clone()).unwrap());
+        let freshness = KeyHandle::bind(store, access.freshness);
         let person = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
         let doc = TrustRootsDocument::new(
             TrustDomain::parse("example.org").unwrap(),
@@ -64,7 +66,7 @@ impl Authority {
             KeyCustody::Evaluation,
             vec![TrustRoot {
                 class: RootKeyClass::Freshness,
-                key: store.root_public_key(RootKeyClass::Freshness).unwrap(),
+                key: freshness.root_public_key(RootKeyClass::Freshness).unwrap(),
                 not_before: t_old().minus(THIRTY_DAYS),
                 not_after: t_now().plus(THIRTY_DAYS),
             }],
@@ -79,8 +81,7 @@ impl Authority {
         let roots = TrustRoots::load(&bytes, &sha256(&bytes)).unwrap();
         Self {
             _dir: dir,
-            store,
-            caller: access.freshness,
+            freshness,
             roots,
         }
     }
@@ -92,8 +93,7 @@ impl Authority {
         bundle_version: u64,
     ) -> Envelope {
         sign_freshness_statement(
-            &self.store,
-            &self.caller,
+            &self.freshness,
             &FreshnessStatement {
                 cluster: CLUSTER.into(),
                 revocation_seq,

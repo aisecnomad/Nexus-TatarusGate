@@ -17,7 +17,7 @@ use tatarus_core::{
     KeyCustody, PodUid, Sha256Digest, SpiffeId, Subject, TrustDomain, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, Signer, SigningKey,
+    AccessPolicy, KeyHandle, RootKeyClass, SignatureAlgorithm, Signer, SigningKey,
     SoftwareKeyStore, sha256,
 };
 use tatarus_node_state::{
@@ -54,8 +54,11 @@ fn subject() -> Subject {
 
 struct TestPki {
     _dir: TempDir,
-    store: SoftwareKeyStore,
-    policy: AccessPolicy,
+    /// The freshness workload's handle on the key store, bound once here as
+    /// the freshness service's process would bind it.
+    freshness: KeyHandle,
+    /// The enrolment workload's handle, which may not sign freshness.
+    enrolment: KeyHandle,
     roots: TrustRoots,
     enrolment_key: SigningKey,
     enrolment_cert: tatarus_crypto::dsse::Envelope,
@@ -77,7 +80,10 @@ impl TestPki {
             approval_code: named("approvals"),
             subject_map: named("subject-map"),
         };
-        let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap();
+        let store =
+            Arc::new(SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap());
+        let freshness = KeyHandle::bind(store.clone(), policy.freshness.clone());
+        let enrolment = KeyHandle::bind(store, policy.enrolment.clone());
         let day = Duration::from_secs(24 * 60 * 60);
         let trust_roots: Vec<TrustRoot> = [
             RootKeyClass::Issuer,
@@ -88,7 +94,7 @@ impl TestPki {
         .into_iter()
         .map(|class| TrustRoot {
             class,
-            key: store.root_public_key(class).unwrap(),
+            key: enrolment.root_public_key(class).unwrap(),
             not_before: NOW.minus(day),
             not_after: NOW.plus(day.saturating_mul(100)),
         })
@@ -104,9 +110,12 @@ impl TestPki {
         let roots = TrustRoots::load(&bytes, &sha256(&bytes)).unwrap();
         let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let enrolment_cert = issue_key_certificate(
-            &store,
+            &enrolment,
             RootKeyClass::Enrolment,
-            &policy.enrolment,
+            &enrolment
+                .attest_custody(RootKeyClass::Enrolment, NOW.plus(day))
+                .unwrap(),
+            &roots,
             CertificateRequest {
                 class: WorkingKeyClass::EnrolmentSigning,
                 key: enrolment_key.public_key(),
@@ -120,8 +129,8 @@ impl TestPki {
         .unwrap();
         Self {
             _dir: dir,
-            store,
-            policy,
+            freshness,
+            enrolment,
             roots,
             enrolment_key,
             enrolment_cert,
@@ -235,7 +244,7 @@ fn authenticated_time_refuses_unauthenticated_and_skewed_sources_and_steps_down_
     let skewed = NOW.plus(Duration::from_secs(5));
     let nts = TimeSourceKind::AuthenticatedNts {
         server_key_id: pki
-            .store
+            .freshness
             .root_public_key(RootKeyClass::Freshness)
             .unwrap()
             .key_id(),
@@ -253,7 +262,7 @@ fn authenticated_time_refuses_unauthenticated_and_skewed_sources_and_steps_down_
         authenticated_at: NOW,
         time_source: "rfc8915-nts".to_owned(),
     };
-    let env = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt).unwrap();
+    let env = sign_freshness_statement(&pki.freshness, &stmt).unwrap();
     guard
         .accept_freshness_statement(&env, &pki.roots, NOW.plus(Duration::from_millis(200)))
         .unwrap();
@@ -291,6 +300,38 @@ fn authenticated_time_refuses_unauthenticated_and_skewed_sources_and_steps_down_
     assert_eq!(
         guard.freshness_at(NOW.minus(Duration::from_secs(1))),
         Freshness::Unverified
+    );
+}
+
+#[test]
+fn a_freshness_statement_is_signed_only_through_the_freshness_workloads_handle() {
+    let pki = TestPki::new();
+    let stmt = FreshnessStatement {
+        cluster: "cluster-a".to_owned(),
+        revocation_seq: 1,
+        bundle_version: 1,
+        authenticated_at: NOW,
+        time_source: "signed-freshness".to_owned(),
+    };
+    // The handle carries its workload into the key manager; the enrolment
+    // workload is not assigned the freshness root, so nothing is signed.
+    assert_eq!(
+        sign_freshness_statement(&pki.enrolment, &stmt).unwrap_err(),
+        TimeError::Signature
+    );
+    let env = sign_freshness_statement(&pki.freshness, &stmt).unwrap();
+    let mut guard = AuthenticatedTimeGuard::new("cluster-a", MAX_AUTH_TIME_SKEW);
+    guard
+        .accept_freshness_statement(&env, &pki.roots, NOW)
+        .unwrap();
+    // An unauthenticated source is refused before the key manager is asked.
+    let unauthenticated = FreshnessStatement {
+        time_source: "ntp".to_owned(),
+        ..stmt
+    };
+    assert_eq!(
+        sign_freshness_statement(&pki.freshness, &unauthenticated).unwrap_err(),
+        TimeError::UnauthenticatedSource
     );
 }
 
@@ -381,7 +422,7 @@ fn handles_positive_skew_untrusted_nts_keys_enrolment_revocation_and_atomic_dril
         authenticated_at: NOW.plus(Duration::from_millis(500)),
         time_source: "signed-freshness".to_owned(),
     };
-    let env = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt).unwrap();
+    let env = sign_freshness_statement(&pki.freshness, &stmt).unwrap();
     guard
         .accept_freshness_statement(&env, &pki.roots, NOW)
         .unwrap();
@@ -653,7 +694,7 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
         authenticated_at: NOW,
         time_source: "signed-freshness".to_owned(),
     };
-    let env_v5 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_v5).unwrap();
+    let env_v5 = sign_freshness_statement(&pki.freshness, &stmt_v5).unwrap();
     guard
         .accept_freshness_statement(&env_v5, &pki.roots, NOW)
         .unwrap();
@@ -666,7 +707,7 @@ fn authoritative_compromise_resign_stateful_verifier_and_bundle_monotonicity_def
         authenticated_at: NOW.plus(Duration::from_secs(1)),
         time_source: "signed-freshness".to_owned(),
     };
-    let env_v4 = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt_v4).unwrap();
+    let env_v4 = sign_freshness_statement(&pki.freshness, &stmt_v4).unwrap();
     assert_eq!(
         guard
             .accept_freshness_statement(&env_v4, &pki.roots, NOW.plus(Duration::from_secs(1)))

@@ -21,8 +21,8 @@ use tatarus_core::{
     TrustDomain, Txn, UnixMillis,
 };
 use tatarus_crypto::{
-    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore,
+    AccessPolicy, DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey,
+    RootKeyClass, Secret, SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore,
 };
 use tatarus_dispatch_record::{DispatchRecorder, IntentFacts, RecorderConfig};
 use tatarus_net::Address;
@@ -94,11 +94,16 @@ pub fn sort(records: impl IntoIterator<Item = VerifiedRecord>) -> VerifiedRecord
 
 // ---- The authority ------------------------------------------------------------
 
-/// A key manager that holds the same keys as a software store and reports
-/// hardware custody. Only tests can build one.
-struct HardwareManager<'a>(&'a SoftwareKeyStore);
+/// A stand-in for a hardware module: it holds the same keys as a software
+/// store and reports hardware custody. Only tests can build one.
+///
+/// It leaves `attest_custody` to the trait default, which signs a hardware
+/// attestation with the root it holds, as a module would; the issuer verifies
+/// that attestation under the pinned roots before it certifies hardware
+/// custody.
+struct HardwareManager(Arc<SoftwareKeyStore>);
 
-impl KeyManager for HardwareManager<'_> {
+impl KeyManager for HardwareManager {
     fn custody(&self) -> KeyCustody {
         KeyCustody::Hardware
     }
@@ -155,12 +160,14 @@ impl Pki {
     pub fn new(custody: KeyCustody) -> Self {
         let dir = TempDir::new().unwrap();
         let policy = access_policy();
-        let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap();
-        let hardware = HardwareManager(&store);
-        let manager: &dyn KeyManager = match custody {
-            KeyCustody::Hardware => &hardware,
-            _ => &store,
+        let store =
+            Arc::new(SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap());
+        let manager: Arc<dyn KeyManager> = match custody {
+            KeyCustody::Hardware => Arc::new(HardwareManager(store)),
+            _ => store,
         };
+        // The enrolment workload's handle, bound once as its process would.
+        let enrolment = KeyHandle::bind(manager, policy.enrolment.clone());
         let day = Duration::from_secs(24 * 60 * 60);
         let roots: Vec<TrustRoot> = [
             RootKeyClass::Issuer,
@@ -171,7 +178,7 @@ impl Pki {
         .into_iter()
         .map(|class| TrustRoot {
             class,
-            key: manager.root_public_key(class).unwrap(),
+            key: enrolment.root_public_key(class).unwrap(),
             not_before: NOW.minus(day),
             not_after: NOW.plus(day.saturating_mul(100)),
         })
@@ -181,10 +188,14 @@ impl Pki {
         let bytes = document.to_canonical_bytes().unwrap();
         let roots = Arc::new(TrustRoots::load(&bytes, &tatarus_crypto::sha256(&bytes)).unwrap());
         let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let custody_attestation = enrolment
+            .attest_custody(RootKeyClass::Enrolment, NOW.plus(day))
+            .unwrap();
         let enrolment_cert = issue_key_certificate(
-            manager,
+            &enrolment,
             RootKeyClass::Enrolment,
-            &policy.enrolment,
+            &custody_attestation,
+            &roots,
             CertificateRequest {
                 class: WorkingKeyClass::EnrolmentSigning,
                 key: enrolment_key.public_key(),

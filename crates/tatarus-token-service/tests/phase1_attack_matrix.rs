@@ -22,8 +22,8 @@ use tatarus_core::{
     SpiffeId, Subject, ToolName, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
-    sha256,
+    AccessPolicy, KeyHandle, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey,
+    SoftwareKeyStore, sha256,
 };
 use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ReplayError, ReplayStore, sign as sign_exchange_proof,
@@ -140,7 +140,10 @@ fn edge_peer(world: &Phase1World) -> tatarus_net::PeerIdentity {
 struct Phase1World {
     transport_ca: tatarus_devpki::DevCa,
     _dir: TempDir,
-    km: SoftwareKeyStore,
+    /// The key store, for the parts of a test that stand in for other workloads.
+    km: Arc<SoftwareKeyStore>,
+    /// The Token Service's handle on the key store, bound once to its identity.
+    keys: KeyHandle,
     roots: TrustRoots,
     reviewer_a_key: SigningKey,
     reviewer_b_key: SigningKey,
@@ -165,7 +168,8 @@ impl Phase1World {
             approval_code: spiffe("tatarus-system", "approval-verifier"),
             subject_map: token_svc_spiffe.clone(),
         };
-        let km = SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap();
+        let km = Arc::new(SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap());
+        let keys = KeyHandle::bind(km.clone(), token_svc_spiffe.clone());
         let days_100 = Duration::from_secs(100 * 24 * 60 * 60);
 
         let root_entries: Vec<TrustRoot> = RootKeyClass::ALL
@@ -215,6 +219,7 @@ impl Phase1World {
                 .unwrap(),
             _dir: dir,
             km,
+            keys,
             roots,
             reviewer_a_key,
             reviewer_b_key,
@@ -331,7 +336,8 @@ impl Phase1World {
             self.token_svc_spiffe.clone(),
             self.issuer_uri.clone(),
             SignatureAlgorithm::Es256,
-            &self.km,
+            &self.keys,
+            &self.roots,
             catalog,
             T0,
         )
@@ -357,7 +363,7 @@ fn confused_deputy() {
     // Mint a root token for `planner-agent` targeting `ledger-mcp` (`aud = https://ledger.internal/mcp`).
     let user_handle = svc
         .derive_user_handle(
-            &world.km,
+            &world.keys,
             &Namespace::parse("finance").unwrap(),
             "https://idp.example.com",
             "alice@example.com",
@@ -617,7 +623,7 @@ fn idp_termination() {
 
     let finance = Namespace::parse("finance").unwrap();
     let user_sub = Subject::User(
-        svc.derive_user_handle(&world.km, &finance, "https://idp.example.com", "bob")
+        svc.derive_user_handle(&world.keys, &finance, "https://idp.example.com", "bob")
             .unwrap(),
     );
     let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000021").unwrap();
@@ -805,7 +811,8 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         world.token_svc_spiffe.clone(),
         world.issuer_uri.clone(),
         SignatureAlgorithm::Es256,
-        &world.km,
+        &world.keys,
+        &world.roots,
         catalog,
         T0,
     )
@@ -1289,11 +1296,11 @@ fn state_isolation() {
 
     let finance = Namespace::parse("finance").unwrap();
     let alice = Subject::User(
-        svc.derive_user_handle(&world.km, &finance, "https://idp.example.com", "alice")
+        svc.derive_user_handle(&world.keys, &finance, "https://idp.example.com", "alice")
             .unwrap(),
     );
     let mallory = Subject::User(
-        svc.derive_user_handle(&world.km, &finance, "https://idp.example.com", "mallory")
+        svc.derive_user_handle(&world.keys, &finance, "https://idp.example.com", "mallory")
             .unwrap(),
     );
 
@@ -1659,7 +1666,8 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
             world.token_svc_spiffe.clone(),
             world.issuer_uri.clone(),
             SignatureAlgorithm::Ed25519,
-            &world.km,
+            &world.keys,
+            &world.roots,
             catalog_for_ed,
             T0,
         )
@@ -1917,7 +1925,12 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
     // Advance past WORKING_KEY_TTL (12h) and still within root trust lifetime (100d).
     let after_key_expiry = T0.plus(Duration::from_secs(12 * 3600 + 10));
     let new_cert = svc
-        .rotate_working_key(SignatureAlgorithm::Es256, &world.km, after_key_expiry)
+        .rotate_working_key(
+            SignatureAlgorithm::Es256,
+            &world.keys,
+            &world.roots,
+            after_key_expiry,
+        )
         .unwrap();
 
     let fresh_tok = svc

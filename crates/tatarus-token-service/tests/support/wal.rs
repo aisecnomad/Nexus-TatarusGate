@@ -15,7 +15,7 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
-    DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
+    DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
     SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_trust::{
@@ -71,12 +71,16 @@ pub(crate) fn intent(node: &SpiffeId, n: u8, time: UnixMillis) -> DispatchIntent
     }
 }
 
-/// A key manager that holds the keys of a software store and says its custody is hardware.
-/// A node audit key signs for the Receipt WAL only under roots held in hardware, and only a
-/// test can build this: the software store reports evaluation custody.
-struct HardwareManager<'a>(&'a SoftwareKeyStore);
+/// A stand-in for a hardware module: it holds the keys of a software store and says its custody
+/// is hardware. A node audit key signs for the Receipt WAL only under roots held in hardware, and
+/// only a test can build this: the software store reports and attests evaluation custody.
+///
+/// It leaves [`KeyManager::attest_custody`] to the trait default, which signs a hardware
+/// attestation with the root it holds, as a module would; the issuer verifies that attestation
+/// under the pinned roots before it writes hardware custody into a certificate.
+struct HardwareManager(Arc<SoftwareKeyStore>);
 
-impl KeyManager for HardwareManager<'_> {
+impl KeyManager for HardwareManager {
     fn custody(&self) -> KeyCustody {
         KeyCustody::Hardware
     }
@@ -117,7 +121,12 @@ pub(crate) struct ReceiptWal {
 
 impl ReceiptWal {
     pub(crate) fn new(world: &Phase1World) -> Self {
-        let manager = HardwareManager(&world.km);
+        let enrolment = spiffe("tatarus-system", "enrolment");
+        // The enrolment workload's handle on the module, bound once.
+        let manager = KeyHandle::bind(
+            Arc::new(HardwareManager(world.km.clone())),
+            enrolment.clone(),
+        );
         let roots: Vec<TrustRoot> = RootKeyClass::ALL
             .into_iter()
             .map(|class| TrustRoot {
@@ -137,12 +146,15 @@ impl ReceiptWal {
         let bytes = document.to_canonical_bytes().unwrap();
         let roots = TrustRoots::load(&bytes, &sha256(&bytes)).unwrap();
 
-        let enrolment = spiffe("tatarus-system", "enrolment");
         let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let custody = manager
+            .attest_custody(RootKeyClass::Enrolment, T0.plus(HOUR.saturating_mul(24)))
+            .unwrap();
         let enrolment_cert = issue_key_certificate(
             &manager,
             RootKeyClass::Enrolment,
-            &enrolment,
+            &custody,
+            &roots,
             CertificateRequest {
                 class: WorkingKeyClass::EnrolmentSigning,
                 key: enrolment_key.public_key(),

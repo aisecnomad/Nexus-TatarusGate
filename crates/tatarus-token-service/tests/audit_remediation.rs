@@ -332,8 +332,13 @@ fn a_refused_root_mint_binds_no_pod() {
         Err(MintError::KeyManagement(_))
     ));
 
-    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, after_key_expiry)
-        .unwrap();
+    svc.rotate_working_key(
+        SignatureAlgorithm::Es256,
+        &world.keys,
+        &world.roots,
+        after_key_expiry,
+    )
+    .unwrap();
     support::mint_root(&mut svc, &world, request, &rev, after_key_expiry).unwrap();
 }
 
@@ -449,7 +454,7 @@ fn user_root(
 ) -> RootMintRequest {
     let finance = tatarus_core::Namespace::parse("finance").unwrap();
     let user = svc
-        .derive_user_handle(&world.km, &finance, "https://idp.example.com", "carol")
+        .derive_user_handle(&world.keys, &finance, "https://idp.example.com", "carol")
         .unwrap();
     RootMintRequest {
         sub: Subject::User(user),
@@ -677,15 +682,25 @@ fn a_superseded_working_key_is_retired() {
 
     // In its grace, a superseded key still verifies the tokens it signed.
     let in_flight = root(&mut svc, 70, T0);
-    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, rotated_at)
-        .unwrap();
+    svc.rotate_working_key(
+        SignatureAlgorithm::Es256,
+        &world.keys,
+        &world.roots,
+        rotated_at,
+    )
+    .unwrap();
     assert_eq!(svc.published_working_certificates().len(), 2);
     renew_at(&mut svc, &in_flight.compact_jws, rotated_at).unwrap();
 
     // Retired, it verifies nothing.
     let suspect = root(&mut svc, 71, rotated_at);
-    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, rotated_at)
-        .unwrap();
+    svc.rotate_working_key(
+        SignatureAlgorithm::Es256,
+        &world.keys,
+        &world.roots,
+        rotated_at,
+    )
+    .unwrap();
     svc.retire_superseded_working_keys();
     assert_eq!(
         svc.published_working_certificates(),
@@ -697,8 +712,13 @@ fn a_superseded_working_key_is_retired() {
     ));
 
     // Left alone, a superseded certificate stops being published when its grace ends.
-    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, rotated_at)
-        .unwrap();
+    svc.rotate_working_key(
+        SignatureAlgorithm::Es256,
+        &world.keys,
+        &world.roots,
+        rotated_at,
+    )
+    .unwrap();
     assert_eq!(svc.published_working_certificates().len(), 2);
     let grace = svc.superseded_key_grace();
     svc.prune_working_certificates(rotated_at.plus(grace));
@@ -714,7 +734,7 @@ fn rapid_rotation_is_refused_before_it_stops_verification() {
     let rev = RevocationSet::new();
     let mut rotations = 0_usize;
     while svc
-        .rotate_working_key(SignatureAlgorithm::Es256, &world.km, T0)
+        .rotate_working_key(SignatureAlgorithm::Es256, &world.keys, &world.roots, T0)
         .is_ok()
     {
         rotations = rotations.checked_add(1).unwrap();
@@ -741,9 +761,58 @@ fn rapid_rotation_is_refused_before_it_stops_verification() {
 
     // Once the grace has passed, rotation is possible again.
     let grace = svc.superseded_key_grace();
-    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, T0.plus(grace))
-        .unwrap();
+    svc.rotate_working_key(
+        SignatureAlgorithm::Es256,
+        &world.keys,
+        &world.roots,
+        T0.plus(grace),
+    )
+    .unwrap();
     assert_eq!(svc.published_working_certificates().len(), 2);
+}
+
+/// `CR-23`: the service certifies its working keys and derives user handles only through a key
+/// handle bound to its own identity, and the certificate's custody is what the Key Manager's
+/// attestation of the issuer root proves under the pinned roots: evaluation, for a software store,
+/// with the attestation named in the certificate.
+#[test]
+fn the_service_uses_keys_only_through_its_own_handle_and_certifies_attested_custody() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let stranger =
+        tatarus_crypto::KeyHandle::bind(world.km.clone(), spiffe("tatarus-system", "revocation"));
+    let before = svc.published_working_certificates().to_vec();
+    for result in [
+        svc.prepare_next_working_key(SignatureAlgorithm::Es256, &stranger, &world.roots, T0),
+        svc.rotate_working_key(SignatureAlgorithm::Es256, &stranger, &world.roots, T0),
+    ] {
+        assert!(matches!(result, Err(MintError::KeyManagement(_))));
+    }
+    assert_eq!(svc.published_working_certificates(), before.as_slice());
+    assert!(matches!(
+        svc.derive_user_handle(
+            &stranger,
+            &tatarus_core::Namespace::parse("finance").unwrap(),
+            "https://idp.example.com",
+            "carol",
+        ),
+        Err(MintError::KeyManagement(_))
+    ));
+
+    let cert = svc
+        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.keys, &world.roots, T0)
+        .unwrap();
+    let payload: tatarus_trust::KeyCertificate = serde_json::from_slice(&cert.payload).unwrap();
+    assert_eq!(payload.custody, tatarus_core::KeyCustody::Evaluation);
+    let reference = payload.custody_attestation.unwrap();
+    assert_eq!(
+        reference.attester,
+        world
+            .keys
+            .root_public_key(tatarus_crypto::RootKeyClass::Issuer)
+            .unwrap()
+            .key_id()
+    );
 }
 
 /// `CC-SWARM-029`: an entry that declares a namespace other than its workload identity's is not
@@ -1315,7 +1384,8 @@ fn a_lookup_that_does_not_answer_refuses_every_exchange_and_renewal() {
         world.token_svc_spiffe.clone(),
         world.issuer_uri.clone(),
         SignatureAlgorithm::Es256,
-        &world.km,
+        &world.keys,
+        &world.roots,
         catalog,
         T0,
     )
@@ -1655,7 +1725,12 @@ fn a_prepared_working_key_is_published_before_it_signs() {
     let first_cert = svc.active_working_certificate().clone();
     let prepared_at = T0.plus(Duration::from_secs(1));
     let next_cert = svc
-        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, prepared_at)
+        .prepare_next_working_key(
+            SignatureAlgorithm::Es256,
+            &world.keys,
+            &world.roots,
+            prepared_at,
+        )
         .unwrap();
     assert_ne!(next_cert, first_cert);
     assert_eq!(svc.prepared_working_certificate(), Some(&next_cert));
@@ -1757,7 +1832,7 @@ fn rotation_is_due_at_two_thirds_of_the_working_keys_window() {
     assert!(svc.rotation_due(due_at));
     assert!(svc.rotation_due(T0.plus(WORKING_KEY_TTL)));
 
-    svc.prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, due_at)
+    svc.prepare_next_working_key(SignatureAlgorithm::Es256, &world.keys, &world.roots, due_at)
         .unwrap();
     assert!(
         svc.rotation_due(due_at),
@@ -1797,7 +1872,12 @@ fn activation_needs_a_prepared_key_whose_certificate_is_in_force() {
     );
 
     let first = svc
-        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, second(1))
+        .prepare_next_working_key(
+            SignatureAlgorithm::Es256,
+            &world.keys,
+            &world.roots,
+            second(1),
+        )
         .unwrap();
     // A clock that ran back since the preparation, or a key prepared a whole window ago.
     assert_eq!(
@@ -1812,7 +1892,12 @@ fn activation_needs_a_prepared_key_whose_certificate_is_in_force() {
     assert_eq!(svc.active_working_certificate(), &active);
 
     let replacement = svc
-        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, second(2))
+        .prepare_next_working_key(
+            SignatureAlgorithm::Es256,
+            &world.keys,
+            &world.roots,
+            second(2),
+        )
         .unwrap();
     assert_eq!(
         svc.published_working_certificates(),
@@ -1821,7 +1906,12 @@ fn activation_needs_a_prepared_key_whose_certificate_is_in_force() {
     assert_eq!(svc.active_working_certificate(), &active);
 
     let rotated = svc
-        .rotate_working_key(SignatureAlgorithm::Es256, &world.km, second(3))
+        .rotate_working_key(
+            SignatureAlgorithm::Es256,
+            &world.keys,
+            &world.roots,
+            second(3),
+        )
         .unwrap();
     assert_eq!(
         svc.published_working_certificates(),
@@ -1831,7 +1921,12 @@ fn activation_needs_a_prepared_key_whose_certificate_is_in_force() {
     assert!(svc.prepared_working_certificate().is_none());
 
     let prepared = svc
-        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, second(4))
+        .prepare_next_working_key(
+            SignatureAlgorithm::Es256,
+            &world.keys,
+            &world.roots,
+            second(4),
+        )
         .unwrap();
     svc.retire_superseded_working_keys();
     assert_eq!(
@@ -1861,7 +1956,8 @@ fn the_superseded_key_grace_is_fifteen_minutes_unless_built_otherwise() {
             world.token_svc_spiffe.clone(),
             world.issuer_uri.clone(),
             SignatureAlgorithm::Es256,
-            &world.km,
+            &world.keys,
+            &world.roots,
             catalog,
             grace,
             T0,
@@ -1884,7 +1980,7 @@ fn the_superseded_key_grace_is_fifteen_minutes_unless_built_otherwise() {
     let mut short = build(SUPERSEDED_KEY_GRACE).unwrap();
     assert_eq!(short.superseded_key_grace(), SUPERSEDED_KEY_GRACE);
     short
-        .rotate_working_key(SignatureAlgorithm::Es256, &world.km, T0)
+        .rotate_working_key(SignatureAlgorithm::Es256, &world.keys, &world.roots, T0)
         .unwrap();
     short.prune_working_certificates(T0.plus(SUPERSEDED_KEY_GRACE).minus(millisecond));
     assert_eq!(short.published_working_certificates().len(), 2);

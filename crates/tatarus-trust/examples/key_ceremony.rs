@@ -2,13 +2,14 @@
 
 use std::error::Error;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{Clock, KeyCustody, PersonId, SpiffeId, SystemClock, TrustDomain};
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, Signer, SigningKey,
+    AccessPolicy, KeyHandle, KeyManager, RootKeyClass, SignatureAlgorithm, Signer, SigningKey,
     SoftwareKeyStore, sha256,
 };
 use tatarus_trust::{
@@ -120,11 +121,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     let directory = tempfile::tempdir()?;
-    let store = SoftwareKeyStore::create(&directory.path().join("evaluation"), access.clone())?;
+    let store: Arc<dyn KeyManager> = Arc::new(SoftwareKeyStore::create(
+        &directory.path().join("evaluation"),
+        access.clone(),
+    )?);
     let mut public_roots = Vec::with_capacity(RootKeyClass::ALL.len());
     for class in RootKeyClass::ALL {
-        let key = store.root_public_key(class)?;
-        let proof = store.sign_with_root(class, access.root_user(class), &plan)?;
+        // Each root proves itself through a handle bound to the one workload
+        // the access policy assigns it, as that workload's process would.
+        let workload = KeyHandle::bind(store.clone(), access.root_user(class).clone());
+        let key = workload.root_public_key(class)?;
+        let proof = workload.sign_with_root(class, &plan)?;
         key.verify(&plan, &proof)?;
         public_roots.push(json!({ "class": class, "key": key }));
     }

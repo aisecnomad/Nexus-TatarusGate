@@ -877,8 +877,10 @@ fn a_caller_is_told_only_the_reason_and_an_outage_never_looks_final() {
 
 #[cfg(unix)]
 mod certified {
+    use std::sync::Arc;
+
     use tatarus_core::{KeyCustody, TrustDomain};
-    use tatarus_crypto::{AccessPolicy, KeyManager, RootKeyClass, SoftwareKeyStore, sha256};
+    use tatarus_crypto::{AccessPolicy, KeyHandle, RootKeyClass, SoftwareKeyStore, sha256};
     use tatarus_trust::{
         CertificateRequest, TrustRoot, TrustRoots, TrustRootsDocument, WorkingKeyClass,
         issue_key_certificate, verify_key_certificate,
@@ -912,10 +914,12 @@ mod certified {
             subject_map: workload("subject-map"),
         };
         let kms = SoftwareKeyStore::create(&dir.path().join("keys"), policy).unwrap();
+        // The Token Service's handle on the key manager, bound once.
+        let issuer = KeyHandle::bind(Arc::new(kms), workload("token-service"));
         let day = Duration::from_secs(24 * 60 * 60);
         let root = |class| TrustRoot {
             class,
-            key: kms.root_public_key(class).unwrap(),
+            key: issuer.root_public_key(class).unwrap(),
             not_before: NOW.minus(day),
             not_after: NOW.plus(day),
         };
@@ -939,13 +943,12 @@ mod certified {
             not_before,
             not_after: NOW.plus(Duration::from_secs(30)),
         };
-        let envelope = issue_key_certificate(
-            &kms,
-            RootKeyClass::Issuer,
-            &workload("token-service"),
-            request,
-        )
-        .unwrap();
+        let custody = issuer
+            .attest_custody(RootKeyClass::Issuer, NOW.plus(day))
+            .unwrap();
+        let envelope =
+            issue_key_certificate(&issuer, RootKeyClass::Issuer, &custody, &roots, request)
+                .unwrap();
         let certificate =
             verify_key_certificate(&envelope, &roots, WorkingKeyClass::TokenSigning, not_before)
                 .unwrap();

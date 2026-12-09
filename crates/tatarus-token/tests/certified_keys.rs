@@ -6,7 +6,8 @@
 //! key's certificate covers.
 //!
 //! The certificates here are issued by a software key store through
-//! `tatarus_trust::issue_key_certificate` and checked by
+//! `tatarus_trust::issue_key_certificate`, on the key manager's attestation
+//! of the issuer root's custody, and checked by
 //! `tatarus_trust::verify_key_certificate`, the path a deployment takes.
 
 // Integration tests assert with `unwrap` and indexing, which the workspace
@@ -21,6 +22,7 @@
 )]
 #![cfg(unix)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use proptest::prelude::*;
@@ -30,8 +32,8 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
-    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
+    AccessPolicy, DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey,
+    RootKeyClass, Secret, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_token::{
     ActorChain, Confirmation, DelegationClaims, IssuerKeys, MAX_PINNED_KEYS, PinError, Scope,
@@ -73,7 +75,7 @@ fn es256() -> SigningKey {
 /// the Revocation service.
 struct Kms {
     _dir: TempDir,
-    store: SoftwareKeyStore,
+    store: Arc<dyn KeyManager>,
 }
 
 impl Kms {
@@ -92,15 +94,22 @@ impl Kms {
             subject_map: workload("subject-map"),
         };
         let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy).unwrap();
-        Self { _dir: dir, store }
+        Self {
+            _dir: dir,
+            store: Arc::new(store),
+        }
     }
 }
 
 /// The same keys, in a key manager that reports hardware custody, as a
 /// module would. Only a test can make one.
-struct Hardware<'a>(&'a SoftwareKeyStore);
+///
+/// It leaves `attest_custody` to the trait default, which signs a hardware
+/// attestation with the root it holds, as a module would; the issuer
+/// verifies it under the pinned roots before it certifies hardware custody.
+struct Hardware(Arc<dyn KeyManager>);
 
-impl KeyManager for Hardware<'_> {
+impl KeyManager for Hardware {
     fn custody(&self) -> KeyCustody {
         KeyCustody::Hardware
     }
@@ -130,8 +139,8 @@ impl KeyManager for Hardware<'_> {
 
 /// The trust roots a verifier pins by the digest of their file: the issuer
 /// and revocation roots of `kms`, in force from a day before [`T0`] for 100
-/// days, under the custody the file declares.
-fn roots(kms: &dyn KeyManager, custody: KeyCustody) -> TrustRoots {
+/// days, under the custody the file declares. Its issuer pins the same.
+fn roots(kms: &Arc<dyn KeyManager>, custody: KeyCustody) -> TrustRoots {
     let root = |class| TrustRoot {
         class,
         key: kms.root_public_key(class).unwrap(),
@@ -150,9 +159,11 @@ fn roots(kms: &dyn KeyManager, custody: KeyCustody) -> TrustRoots {
 }
 
 /// A certificate for `key` from the root that certifies `class`, naming
-/// `subject`, issued at `not_before` and valid until `not_after`.
+/// `subject`, issued at `not_before` and valid until `not_after`: through the
+/// handle of the workload assigned that root, on the key manager's
+/// attestation of the root's custody, under the roots of `kms`.
 fn certificate(
-    kms: &dyn KeyManager,
+    kms: &Arc<dyn KeyManager>,
     class: WorkingKeyClass,
     key: &PublicKey,
     subject: &SpiffeId,
@@ -177,13 +188,18 @@ fn certificate(
         not_before,
         not_after,
     };
-    issue_key_certificate(kms, root, &caller, request).unwrap()
+    let keys = KeyHandle::bind(kms.clone(), caller);
+    let custody = keys
+        .attest_custody(root, T0.plus(Duration::from_secs(100 * 24 * 60 * 60)))
+        .unwrap();
+    let pinned = roots(kms, KeyCustody::Evaluation);
+    issue_key_certificate(&keys, root, &custody, &pinned, request).unwrap()
 }
 
 /// A certificate as a verifier holds it once it has checked it against its
 /// roots at the start of its window.
 fn certified(
-    kms: &dyn KeyManager,
+    kms: &Arc<dyn KeyManager>,
     roots: &TrustRoots,
     class: WorkingKeyClass,
     key: &PublicKey,
@@ -203,7 +219,7 @@ struct Replica {
 }
 
 impl Replica {
-    fn new(kms: &dyn KeyManager, roots: &TrustRoots, start: UnixMillis) -> Self {
+    fn new(kms: &Arc<dyn KeyManager>, roots: &TrustRoots, start: UnixMillis) -> Self {
         let key = es256();
         let certificate = certified(
             kms,
@@ -647,15 +663,15 @@ fn the_next_key_can_be_pinned_before_it_starts() {
 // ---------------------------------------------------------------------------
 
 /// A token carries the custody of its key's whole chain: hardware only when
-/// the key manager that certified the key and the roots file both say
-/// hardware. A key pinned without a certificate is evaluation custody, on
+/// the key manager that certified the key attests hardware and the roots
+/// file says hardware. A key pinned without a certificate is evaluation custody, on
 /// which the platform refuses high-impact routes.
 #[test]
 fn a_token_carries_the_weakest_custody_of_its_keys_chain() {
     let kms = Kms::new();
-    let module = Hardware(&kms.store);
+    let module: Arc<dyn KeyManager> = Arc::new(Hardware(kms.store.clone()));
     let at = T0.plus(HOUR);
-    let custody_of = |certifier: &dyn KeyManager, declared: KeyCustody| {
+    let custody_of = |certifier: &Arc<dyn KeyManager>, declared: KeyCustody| {
         let roots = roots(certifier, declared);
         let replica = Replica::new(certifier, &roots, T0);
         let token = sign(&minted_at(at), &uri(ISSUER), &replica.working()).unwrap();

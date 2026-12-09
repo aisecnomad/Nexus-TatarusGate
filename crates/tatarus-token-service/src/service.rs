@@ -49,7 +49,7 @@ use tatarus_core::{
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
 use tatarus_crypto::{
-    DerivationMaster, KeyManager, KeyManagerError, RandomError, RootKeyClass, SignatureAlgorithm,
+    DerivationMaster, KeyHandle, KeyManagerError, RandomError, RootKeyClass, SignatureAlgorithm,
     SigningKey, Zeroizing,
 };
 use tatarus_exchange_proof::{
@@ -1198,7 +1198,12 @@ pub struct TokenService {
 
 impl TokenService {
     /// Bootstraps a [`TokenService`] with a fresh ES256 `WorkingKeyClass::TokenSigning` key certified
-    /// by `key_manager` (`RootKeyClass::Issuer`, `RMP-031`) and a verified [`SignedEntryCatalog`] (`RMP-043`).
+    /// through `keys` (`RootKeyClass::Issuer`, `RMP-031`) and a verified [`SignedEntryCatalog`] (`RMP-043`).
+    ///
+    /// `keys` is the service's handle on the Key Manager, bound to `service_spiffe` where the
+    /// process is assembled ([`KeyHandle::bind`]); a handle bound to another workload is refused.
+    /// The certificate's custody is what the Key Manager's attestation of the issuer root proves
+    /// under `roots`, the pinned trust roots ([`issue_key_certificate`]), never its own report.
     ///
     /// **The service built here keeps its state in memory only** ([`EphemeralStore`]): it is
     /// given no directory, so a restart loses every tree, lineage record, intent and pod binding,
@@ -1221,7 +1226,8 @@ impl TokenService {
         service_spiffe: SpiffeId,
         issuer_uri: ResourceUri,
         alg: SignatureAlgorithm,
-        key_manager: &dyn KeyManager,
+        keys: &KeyHandle,
+        roots: &TrustRoots,
         catalog: SignedEntryCatalog,
         now: UnixMillis,
     ) -> Result<Self, MintError> {
@@ -1229,7 +1235,8 @@ impl TokenService {
             service_spiffe,
             issuer_uri,
             alg,
-            key_manager,
+            keys,
+            roots,
             catalog,
             DEFAULT_SUPERSEDED_KEY_GRACE,
             now,
@@ -1244,11 +1251,16 @@ impl TokenService {
     /// # Errors
     /// Returns [`MintError::InvalidParameter`] for a grace outside that range, and
     /// [`MintError`] if key generation or Key-Manager certification fails.
+    // The service's identity, its key handle and the pinned roots are separate inputs: the
+    // handle is checked against the identity, and the roots are the deployment's, not the
+    // Key Manager's.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_superseded_key_grace(
         service_spiffe: SpiffeId,
         issuer_uri: ResourceUri,
         alg: SignatureAlgorithm,
-        key_manager: &dyn KeyManager,
+        keys: &KeyHandle,
+        roots: &TrustRoots,
         catalog: SignedEntryCatalog,
         superseded_key_grace: Duration,
         now: UnixMillis,
@@ -1257,7 +1269,8 @@ impl TokenService {
             service_spiffe,
             issuer_uri,
             alg,
-            key_manager,
+            keys,
+            roots,
             catalog,
             Box::new(EphemeralStore::new()),
             now,
@@ -1266,8 +1279,8 @@ impl TokenService {
         Ok(service)
     }
 
-    /// [`TokenService::new`] over `store`: a fresh working key, certified by `key_manager`, and
-    /// the trees, lineage records, intents and pod bindings `store` holds.
+    /// [`TokenService::new`] over `store`: a fresh working key, certified through `keys` under
+    /// `roots`, and the trees, lineage records, intents and pod bindings `store` holds.
     ///
     /// For a deployment, `store` is a [`JournaledStore`](crate::store::JournaledStore), and
     /// every mint is then durable before it is acknowledged (ADR 0017). A store opened from a
@@ -1277,17 +1290,22 @@ impl TokenService {
     ///
     /// # Errors
     /// Returns [`MintError`] if key generation or Key-Manager certification fails.
+    // The service's identity, its key handle and the pinned roots are separate inputs: the
+    // handle is checked against the identity, and the roots are the deployment's, not the
+    // Key Manager's.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_store(
         service_spiffe: SpiffeId,
         issuer_uri: ResourceUri,
         alg: SignatureAlgorithm,
-        key_manager: &dyn KeyManager,
+        keys: &KeyHandle,
+        roots: &TrustRoots,
         catalog: SignedEntryCatalog,
         store: Box<dyn TreeStore>,
         now: UnixMillis,
     ) -> Result<Self, MintError> {
         let (working_key, working_cert, working_window) =
-            Self::certify_working_key(key_manager, &service_spiffe, alg, now)?;
+            Self::certify_working_key(keys, roots, &service_spiffe, alg, now)?;
         Ok(Self::assemble(
             service_spiffe,
             issuer_uri,
@@ -1442,10 +1460,15 @@ impl TokenService {
         self.store.health()
     }
 
-    /// Generates an ES256 `TokenSigning` key and has `key_manager` certify it for
-    /// [`WORKING_KEY_TTL`] from `now`.
+    /// Generates an ES256 `TokenSigning` key and has the issuer root certify it through `keys`
+    /// for [`WORKING_KEY_TTL`] from `now`, under `roots`.
+    ///
+    /// The Key Manager attests the custody of the issuer root for as long as the certificate
+    /// lasts, and [`issue_key_certificate`] verifies that attestation under `roots` and writes the
+    /// custody it proves.
     fn certify_working_key(
-        key_manager: &dyn KeyManager,
+        keys: &KeyHandle,
+        roots: &TrustRoots,
         service_spiffe: &SpiffeId,
         alg: SignatureAlgorithm,
         now: UnixMillis,
@@ -1455,12 +1478,17 @@ impl TokenService {
                 "tatarus-token pins ES256 for WorkingKeyClass::TokenSigning".to_owned(),
             ));
         }
+        bound_to_service(keys, service_spiffe)?;
         let key = SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
         let window = (now, now.plus(WORKING_KEY_TTL));
+        let custody = keys
+            .attest_custody(RootKeyClass::Issuer, window.1)
+            .map_err(|e: KeyManagerError| MintError::KeyManagement(e.to_string()))?;
         let cert = issue_key_certificate(
-            key_manager,
+            keys,
             RootKeyClass::Issuer,
-            service_spiffe,
+            &custody,
+            roots,
             CertificateRequest {
                 class: WorkingKeyClass::TokenSigning,
                 key: key.public_key(),
@@ -1499,16 +1527,18 @@ impl TokenService {
     pub fn rotate_working_key(
         &mut self,
         alg: SignatureAlgorithm,
-        key_manager: &dyn KeyManager,
+        keys: &KeyHandle,
+        roots: &TrustRoots,
         now: UnixMillis,
     ) -> Result<Envelope, MintError> {
-        let next_cert = self.prepare_next_working_key(alg, key_manager, now)?;
+        let next_cert = self.prepare_next_working_key(alg, keys, roots, now)?;
         self.activate_prepared_working_key(now)?;
         Ok(next_cert)
     }
 
-    /// Prepares the next ES256 `TokenSigning` working key: generates it, has `key_manager`
-    /// certify it for [`WORKING_KEY_TTL`] from `now`, and publishes the certificate
+    /// Prepares the next ES256 `TokenSigning` working key: generates it, has the issuer root
+    /// certify it through `keys` under `roots` for [`WORKING_KEY_TTL`] from `now`, as
+    /// [`TokenService::new`] does, and publishes the certificate
     /// ([`published_working_certificates`](Self::published_working_certificates)). The active
     /// key keeps signing; the prepared one signs nothing until
     /// [`activate_prepared_working_key`](Self::activate_prepared_working_key).
@@ -1526,7 +1556,8 @@ impl TokenService {
     pub fn prepare_next_working_key(
         &mut self,
         alg: SignatureAlgorithm,
-        key_manager: &dyn KeyManager,
+        keys: &KeyHandle,
+        roots: &TrustRoots,
         now: UnixMillis,
     ) -> Result<Envelope, MintError> {
         self.prune_working_certificates(now);
@@ -1541,7 +1572,7 @@ impl TokenService {
             ));
         }
         let (key, cert, window) =
-            Self::certify_working_key(key_manager, &self.service_spiffe, alg, now)?;
+            Self::certify_working_key(keys, roots, &self.service_spiffe, alg, now)?;
         // Every refusal is above this line. The prepared certificate is the last published.
         if self.prepared.take().is_some() {
             self.published_certs.pop();
@@ -1969,14 +2000,15 @@ impl TokenService {
         })
     }
 
-    /// Derives an opaque, pseudonymous [`UserHandle`] (`usr_<16hex>`) via [`KeyManager::derive`]
-    /// under [`DerivationMaster::SubjectMap`] (`RMP-020`).
+    /// Derives an opaque, pseudonymous [`UserHandle`] (`usr_<16hex>`) via [`KeyHandle::derive`]
+    /// under [`DerivationMaster::SubjectMap`] (`RMP-020`), through the service's handle `keys`.
     ///
     /// # Errors
-    /// Returns [`MintError::KeyManagement`] if `key_manager` refuses or fails derivation.
+    /// Returns [`MintError::KeyManagement`] if `keys` is bound to another workload than the
+    /// service, or the Key Manager refuses or fails derivation.
     pub fn derive_user_handle(
         &self,
-        key_manager: &dyn KeyManager,
+        keys: &KeyHandle,
         tenant: &Namespace,
         idp_issuer: &str,
         idp_subject: &str,
@@ -1986,10 +2018,10 @@ impl TokenService {
                 "idp_issuer and idp_subject must be non-empty",
             ));
         }
-        let derived = key_manager
+        bound_to_service(keys, &self.service_spiffe)?;
+        let derived = keys
             .derive(
                 DerivationMaster::SubjectMap,
-                &self.service_spiffe,
                 &[
                     tenant.as_str().as_bytes(),
                     idp_issuer.as_bytes(),
@@ -3081,6 +3113,19 @@ impl TokenService {
             claims,
             mint_record,
         })
+    }
+}
+
+/// Refuses a key handle that is bound to another workload than the service. The issuer root
+/// and the subject-map master are used as the service, and the certificate names the service as
+/// its subject, so the handle must act as the service and nothing else.
+fn bound_to_service(keys: &KeyHandle, service_spiffe: &SpiffeId) -> Result<(), MintError> {
+    if keys.caller() == service_spiffe {
+        Ok(())
+    } else {
+        Err(MintError::KeyManagement(
+            "the key handle is bound to another workload than the Token Service".to_owned(),
+        ))
     }
 }
 

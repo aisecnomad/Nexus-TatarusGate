@@ -1,14 +1,15 @@
 //! Shared scaffolding for tests: a software key store in a temporary
-//! directory, a key manager that claims hardware custody, people with keys,
-//! and builders for trust-roots files and certificates.
+//! directory, a key manager that stands in for a hardware module, people
+//! with keys, and builders for trust-roots files and certificates.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tatarus_core::{KeyCustody, PersonId, SpiffeId, TrustDomain, UnixMillis};
 use tatarus_crypto::dsse::{self, Envelope};
 use tatarus_crypto::{
-    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass,
-    RootSigner, Secret, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
+    AccessPolicy, CustodyAttestation, DerivationMaster, KeyHandle, KeyManager, KeyManagerError,
+    PublicKey, RootKeyClass, Secret, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
 };
 use tempfile::TempDir;
 
@@ -54,10 +55,16 @@ fn access_policy() -> AccessPolicy {
     }
 }
 
+/// How long the custody attestations of these tests last: as long as the
+/// roots that [`Store::certifying_roots`] pins.
+pub(crate) fn attested_until() -> UnixMillis {
+    T0.plus(days(100))
+}
+
 /// A software key store in a temporary directory.
 pub(crate) struct Store {
     _dir: TempDir,
-    pub(crate) store: SoftwareKeyStore,
+    pub(crate) store: Arc<SoftwareKeyStore>,
     pub(crate) policy: AccessPolicy,
 }
 
@@ -68,7 +75,7 @@ impl Store {
         let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap();
         Self {
             _dir: dir,
-            store,
+            store: Arc::new(store),
             policy,
         }
     }
@@ -76,6 +83,44 @@ impl Store {
     /// The workload that may use the root key of `class`.
     pub(crate) fn caller(&self, class: RootKeyClass) -> SpiffeId {
         self.policy.root_user(class).clone()
+    }
+
+    /// The store, bound to the workload that may use the root key of
+    /// `class`, as the process that holds that workload's identity would
+    /// bind it.
+    pub(crate) fn handle(&self, class: RootKeyClass) -> KeyHandle {
+        KeyHandle::bind(self.store.clone(), self.caller(class))
+    }
+
+    /// A stand-in for a hardware module holding the store's keys, bound to
+    /// the workload that may use the root key of `class`.
+    pub(crate) fn hardware_handle(&self, class: RootKeyClass) -> KeyHandle {
+        KeyHandle::bind(
+            Arc::new(HardwareManager(self.store.clone())),
+            self.caller(class),
+        )
+    }
+
+    /// The store's attestation of the custody of its root of `class`:
+    /// evaluation, which is all a software store signs.
+    pub(crate) fn attest(&self, class: RootKeyClass) -> CustodyAttestation {
+        self.handle(class)
+            .attest_custody(class, attested_until())
+            .unwrap()
+    }
+
+    /// The hardware stand-in's attestation of the custody of the root of
+    /// `class`: hardware, signed by that root.
+    pub(crate) fn attest_hardware(&self, class: RootKeyClass) -> CustodyAttestation {
+        self.hardware_handle(class)
+            .attest_custody(class, attested_until())
+            .unwrap()
+    }
+
+    /// The four certifying roots, in force for 100 days from [`T0`], under
+    /// a file that declares `custody`.
+    pub(crate) fn pinned(&self, custody: KeyCustody) -> TrustRoots {
+        load(&document(custody, self.certifying_roots(), Vec::new()))
     }
 
     /// The root key of `class`, in force over `[not_before, not_after)`.
@@ -111,17 +156,23 @@ impl Store {
     /// make certificates that no issuing function would write.
     pub(crate) fn forge(&self, class: RootKeyClass, cert: &KeyCertificate) -> Envelope {
         let bytes = tatarus_canon::canonical_bytes_of(cert).unwrap();
-        let caller = self.caller(class);
-        let signer = RootSigner::new(&self.store, class, &caller).unwrap();
+        let handle = self.handle(class);
+        let signer = handle.root_signer(class).unwrap();
         dsse::sign(payload_type::KEY_CERTIFICATE, &bytes, &[&signer]).unwrap()
     }
 }
 
-/// A key manager that holds the same keys as a software store and says its
-/// custody is hardware. Only tests can build one.
-pub(crate) struct HardwareManager<'a>(pub(crate) &'a SoftwareKeyStore);
+/// A stand-in for a hardware module: it holds the same keys as a software
+/// store and reports hardware custody. Only tests can build one.
+///
+/// It does not override [`KeyManager::attest_custody`], so the trait default
+/// signs a hardware attestation with the root it holds, as a module would.
+/// The attestation is real: it verifies under that root, and a verifier that
+/// pins the root as hardware accepts it. What this stands in for is the
+/// module's promise that the root never left it.
+pub(crate) struct HardwareManager(pub(crate) Arc<SoftwareKeyStore>);
 
-impl KeyManager for HardwareManager<'_> {
+impl KeyManager for HardwareManager {
     fn custody(&self) -> KeyCustody {
         KeyCustody::Hardware
     }
@@ -149,8 +200,8 @@ impl KeyManager for HardwareManager<'_> {
     }
 }
 
-/// A certificate document with sensible defaults: issued and valid from
-/// `issued_at` for twelve hours, evaluation custody.
+/// A certificate document with sensible defaults: the window given,
+/// evaluation custody and no custody attestation.
 pub(crate) fn certificate(
     class: WorkingKeyClass,
     key: &PublicKey,
@@ -168,6 +219,7 @@ pub(crate) fn certificate(
         not_before,
         not_after,
         custody: KeyCustody::Evaluation,
+        custody_attestation: None,
         serial: CertificateSerial::random().unwrap(),
     }
 }

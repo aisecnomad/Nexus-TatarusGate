@@ -672,6 +672,13 @@ fn the_custody_gate_agrees_with_the_attestation_under_the_pinned_root() {
         if let Ok(verified) = verdict {
             assert_eq!(verified.custody(), attested.custody());
         }
+        // The enrolment certificate above the node key names the attestation
+        // it was issued on, and it checks again through the chain.
+        let rechecked =
+            tatarus_trust::verify_custody_attestation(&key, &pki.custody_attestation, &pki.roots)
+                .unwrap();
+        assert_eq!(rechecked.custody(), attested.custody());
+        assert_eq!(rechecked.key_id(), attested.key_id());
 
         // A hardware claim written over the attestation does not verify.
         let mut forged = pki.custody_attestation.clone();

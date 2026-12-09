@@ -1,6 +1,7 @@
 //! Shared deterministic fixtures for `tatarus-audit-ledger` integration and adversarial tests.
 #![allow(dead_code)]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -15,8 +16,8 @@ use tatarus_core::{
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
-    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
+    AccessPolicy, DerivationMaster, KeyHandle, KeyManager, KeyManagerError, PublicKey,
+    RootKeyClass, Secret, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_trust::{
     CertificateRequest, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument,
@@ -33,11 +34,14 @@ pub(crate) fn spiffe(sa: &str) -> SpiffeId {
 
 /// Wrapper around [`SoftwareKeyStore`] that claims `KeyCustody::Hardware` (so high-impact WAL
 /// records verify cleanly) and supports fault-injecting `KeyManagerError::Unavailable` (`OBS-075`).
+/// A clone shares the store and the fault switch, so a [`KeyHandle`] bound to a clone acts on the
+/// same keys.
+#[derive(Clone)]
 pub(crate) struct ToggleableHsmKeyManager {
-    _dir: TempDir,
-    inner: SoftwareKeyStore,
+    _dir: Arc<TempDir>,
+    inner: Arc<SoftwareKeyStore>,
     pub(crate) policy: AccessPolicy,
-    unavailable: AtomicBool,
+    unavailable: Arc<AtomicBool>,
 }
 
 impl ToggleableHsmKeyManager {
@@ -57,10 +61,10 @@ impl ToggleableHsmKeyManager {
         };
         let inner = SoftwareKeyStore::create(&dir.path().join("km"), policy.clone()).unwrap();
         Self {
-            _dir: dir,
-            inner,
+            _dir: Arc::new(dir),
+            inner: Arc::new(inner),
             policy,
-            unavailable: AtomicBool::new(false),
+            unavailable: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -142,10 +146,17 @@ impl AuditTestWorld {
 
         let enrolment_signing_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let enrolment_caller = km.policy.enrolment.clone();
+        // The enrolment workload's own handle signs; the certificate's custody is the one its
+        // root's attestation states (Hardware, as this wrapper claims), not `custody()`.
+        let enrolment = KeyHandle::bind(Arc::new(km.clone()), enrolment_caller.clone());
+        let custody = enrolment
+            .attest_custody(RootKeyClass::Enrolment, T0.plus(days_100))
+            .unwrap();
         let enrolment_cert = issue_key_certificate(
-            &km,
+            &enrolment,
             RootKeyClass::Enrolment,
-            &enrolment_caller,
+            &custody,
+            &roots,
             CertificateRequest {
                 class: WorkingKeyClass::EnrolmentSigning,
                 key: enrolment_signing_key.public_key(),

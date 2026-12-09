@@ -7,9 +7,11 @@
 //! * [`TrustRoots`] is the set of keys a node pins at start-up, by the digest
 //!   of the file, and the people and roles that may sign statements.
 //! * [`KeyCertificate`] binds a short-lived working key to the one workload
-//!   that may use it, under a pinned root. [`verify_key_certificate`] and
-//!   [`verify_node_chain`] check one, and return a [`CertifiedKey`] that
-//!   cannot be built any other way.
+//!   that may use it, under a pinned root. [`issue_key_certificate`] writes
+//!   the custody that a [`CustodyAttestation`](tatarus_crypto::CustodyAttestation)
+//!   verified under the pinned roots proves, never the key manager's own
+//!   word. [`verify_key_certificate`] and [`verify_node_chain`] check one,
+//!   and return a [`CertifiedKey`] that cannot be built any other way.
 //! * [`verify_signed_statement`] and [`verify_and_parse`] count the distinct
 //!   people who signed a statement in a given role, which is how the
 //!   two-person rules are enforced.
@@ -52,9 +54,10 @@ mod statement;
 mod testkit;
 
 pub use certificate::{
-    CertificateError, CertificateRequest, CertificateSerial, CertifiedKey, KEY_CERTIFICATE_SCHEMA,
-    KeyCertificate, NodeCertificateRequest, NodeChain, SerialParseError, WorkingKeyClass,
-    issue_key_certificate, issue_node_certificate, verify_key_certificate, verify_node_chain,
+    CertificateError, CertificateRequest, CertificateSerial, CertifiedKey, CustodyAttestationRef,
+    KEY_CERTIFICATE_SCHEMA, KeyCertificate, NodeCertificateRequest, NodeChain, SerialParseError,
+    WorkingKeyClass, issue_key_certificate, issue_node_certificate, verify_custody_attestation,
+    verify_key_certificate, verify_node_chain,
 };
 pub use payload::PayloadError;
 pub use role::Role;
