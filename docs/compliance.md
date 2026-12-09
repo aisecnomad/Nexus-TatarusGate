@@ -2,12 +2,14 @@
 
 TatarusGate is a control and a source of evidence. It is not a certificate, and it holds none. This document states what is claimed, who is responsible for what, which frameworks the evidence serves, and what an auditor can ask for.
 
+> **Status: target posture.** This document describes what the product claims at release. No release exists yet, so no claim below has release evidence behind it. A row marked *Target* is not yet true of the code on `main`. The [README](../README.md) states what is built today.
+
 ## What Is Claimed and What Is Not
 
 | Subject | Claimed | Not Claimed |
 |---------|---------|-------------|
 | **Build integrity** | Provenance at the SLSA Build level each release proves (target: L3), a signed bill of materials, and a reproducible second build — all verifiable by the customer | Freedom from vulnerabilities |
-| **Cryptography** | The FIPS build links a validated module. Root keys sit in a key manager validated to FIPS 140-3 Level 3 | A validated product. Cryptography done outside the module is not covered |
+| **Cryptography** | *Target, not yet built:* a separate FIPS build that links a validated module, with root keys in a key manager validated to FIPS 140-3 Level 3. Today the workspace links `aws-lc-rs` without its FIPS module, and the only key store is the software keystore, whose custody is always reported as `Evaluation` | A validated product. Cryptography done outside the module is not covered |
 | **OWASP agentic risks** | A control, a piece of evidence, and at least one acceptance test for each of ASI01 through ASI10 | That any risk is eliminated. Residual risks are stated per risk |
 | **NIST SP 800-53** | A mapping of controls to mechanisms | An assessment, or a FedRAMP authorization. The mapping helps an assessor and does not replace one |
 | **SOC 2 / ISO 27001** | A mapping, a shared-responsibility table, and an evidence pack | A report or a certificate for the product |
