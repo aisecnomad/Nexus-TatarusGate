@@ -1325,11 +1325,14 @@ pub enum PauseSignal {
         /// Approval Verifier URL for the user in `sub`.
         approval_url: String,
     },
-    /// Group approval pending (`-32080`, `approval_pending_group`, `APR-057`, `APR-060`).
+    /// Group approval pending ([`JSONRPC_REFUSAL`], `approval_pending_group`, `APR-057`, `APR-060`).
+    ///
+    /// The specification names `-32080`; the constant is `-31080`, outside the
+    /// range MCP reserves (deviation D14, ADR 0013).
     ///
     /// Carries **no** URL link; orchestrators checkpoint and poll after `poll_after_ms`.
     GroupPending {
-        /// Always `-32080` ([`JSONRPC_REFUSAL`]).
+        /// Always `-31080` ([`JSONRPC_REFUSAL`]).
         jsonrpc_code: i32,
         /// Always [`Reason::ApprovalPendingGroup`].
         reason: Reason,

@@ -225,7 +225,10 @@ pub enum FederationError {
     /// `iss` does not exactly match the configured pinned issuer.
     #[error("issuer mismatch")]
     IssuerMismatch,
-    /// `aud` does not match the configured audience allowlist.
+    /// `aud` does not name exactly one audience, the configured one (gate 2
+    /// checks a single audience). `aud` may be written as a string or as an
+    /// array of one string; an empty array, an array of two or more members,
+    /// and any other single audience are refused with this reason.
     #[error("audience mismatch")]
     AudienceMismatch,
     /// Tenant / AWS account / GCP project / role / client allowlist mismatch.

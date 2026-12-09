@@ -18,6 +18,12 @@
 //!   paired AWS `(account_id, role_name)` allowlists, and GCP project/pool binding
 //!   (`principal://` and `principalSet://`) are checked fail-closed before
 //!   returning an [`ExchangeBootstrap`].
+//! - **One audience:** gate 2 checks a single audience. Every adapter accepts
+//!   `aud` written as a string or as an array of one string when it is the
+//!   configured audience, and refuses an empty array or an array of two or
+//!   more members with [`FederationError::AudienceMismatch`], even when the
+//!   configured audience is among them: such a token is also another
+//!   resource's.
 
 pub mod adapters;
 pub mod types;

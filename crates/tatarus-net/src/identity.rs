@@ -29,7 +29,7 @@ use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::peer::{PeerIdentity, PeerIdentityError};
-use crate::tls::provider;
+use crate::tls::{RevokedSerials, provider};
 use crate::uds::PeerCredPolicy;
 use crate::workload::{WorkloadApiError, connect_and_read, follow, peer_policy_or_default};
 
@@ -602,6 +602,10 @@ impl fmt::Debug for WorkloadIdentity {
 /// The TLS configurations built by this crate keep a reference to the source
 /// and read the current identity at every handshake, so a reload takes effect
 /// on the next connection without a restart.
+///
+/// The source also holds the certificate deny list those configurations
+/// consult ([`IdentitySource::revoked_serials`]). It starts empty, and the
+/// embedder replaces it; the identity's own reloads never touch it.
 pub struct IdentitySource {
     current: watch::Sender<Arc<WorkloadIdentity>>,
     paths: Option<IdentityPaths>,
@@ -609,6 +613,7 @@ pub struct IdentitySource {
     pin: Option<SpiffeId>,
     withdrawn: AtomicBool,
     workload_task: OnceLock<AbortHandle>,
+    revoked: RevokedSerials,
 }
 
 impl IdentitySource {
@@ -625,6 +630,7 @@ impl IdentitySource {
             pin: None,
             withdrawn: AtomicBool::new(false),
             workload_task: OnceLock::new(),
+            revoked: RevokedSerials::new(),
         })
     }
 
@@ -679,6 +685,7 @@ impl IdentitySource {
             pin,
             withdrawn: AtomicBool::new(false),
             workload_task: OnceLock::new(),
+            revoked: RevokedSerials::new(),
         }))
     }
 
@@ -783,6 +790,20 @@ impl IdentitySource {
     #[must_use]
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
+    }
+
+    /// The certificate deny list every TLS configuration built from this
+    /// source consults, at each handshake and, on the server side, at each
+    /// request of a connection already open.
+    ///
+    /// The embedder clones the handle and calls [`RevokedSerials::replace`]
+    /// whenever it learns of a revocation; a clone shares the list. A
+    /// certificate on it is refused after its chain has verified and before
+    /// its names are taken for an identity. The list starts empty, and an
+    /// empty list changes nothing.
+    #[must_use]
+    pub fn revoked_serials(&self) -> &RevokedSerials {
+        &self.revoked
     }
 
     /// The current certificate and key, unless the certificate has expired.

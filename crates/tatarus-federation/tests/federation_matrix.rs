@@ -1167,94 +1167,123 @@ fn aws_sts_pairs_account_and_role_without_cross_account_substitution() {
     }
 }
 
+/// Gate 2 checks a single audience. `aud` may be written as a string or, as
+/// RFC 7519 allows, as an array of one string; both name one audience and are
+/// accepted when it is this resource. An empty array and an array of two or
+/// more members are refused with the audience reason, whatever the members
+/// are, and so is a lone audience that is not this resource. The same rule is
+/// applied by all five adapters; the GCP adapter is exercised directly and the
+/// Keycloak adapter, whose provider emits the array form, through the router.
 #[test]
-fn audience_supports_string_or_array_with_single_or_allowlisted_enforcement() {
+fn an_audience_is_one_string_or_an_array_of_one_and_more_than_one_is_refused() {
     let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
     let mut keys = PinnedKeySet::new();
     keys.insert("gcp-k1", key.public_key()).unwrap();
-    let base_cfg = GcpStsConfig {
+    let adapter = GcpStsAdapter::new(GcpStsConfig {
         issuer: "https://sts.googleapis.com".to_owned(),
         audience: "tatarus-gateway".to_owned(),
         allowed_principal_prefixes: BTreeSet::from(["10987654321".to_owned()]),
         allowed_typs: BTreeSet::from(["JWT".to_owned()]),
         namespace: ns("finance"),
         keys,
-    };
-    let single_only = GcpStsAdapter::new(base_cfg.clone());
-    let allowlisted = GcpStsAdapter::new(base_cfg)
-        .with_allowed_audiences(BTreeSet::from(["companion-aud".to_owned()]));
+    });
     let iat = NOW.as_secs();
     let exp = iat.saturating_add(600);
-
-    // Single-element array matches primary audience.
-    let arr_single = sign_jwt(
-        &key,
-        "gcp-k1",
-        &json!({
-            "iss": "https://sts.googleapis.com",
-            "aud": ["tatarus-gateway"],
-            "sub": "10987654321",
-            "jti": "aud-1",
-            "iat": iat,
-            "exp": exp,
-        }),
-    );
-    assert!(
-        single_only
-            .verify(&arr_single, AuthFlow::TwoLegged, NOW)
-            .is_ok()
-    );
-
-    // Multi-audience rejected when only single audience configured; accepted when companion allowlisted.
-    let arr_multi = sign_jwt(
-        &key,
-        "gcp-k1",
-        &json!({
-            "iss": "https://sts.googleapis.com",
-            "aud": ["tatarus-gateway", "companion-aud"],
-            "sub": "10987654321",
-            "jti": "aud-2",
-            "iat": iat,
-            "exp": exp,
-        }),
-    );
-    assert_eq!(
-        single_only
-            .verify(&arr_multi, AuthFlow::TwoLegged, NOW)
-            .unwrap_err(),
-        FederationError::AudienceMismatch
-    );
-    assert!(
-        allowlisted
-            .verify(&arr_multi, AuthFlow::TwoLegged, NOW)
-            .is_ok()
-    );
-
-    // Empty array, duplicate array, and unlisted third audience fail closed.
-    for bad_aud in [
-        json!([]),
-        json!(["tatarus-gateway", "tatarus-gateway"]),
-        json!(["tatarus-gateway", "companion-aud", "evil-aud"]),
-        json!(["companion-aud"]),
-    ] {
-        let tok = sign_jwt(
+    let token = |aud: serde_json::Value, jti: &str| {
+        sign_jwt(
             &key,
             "gcp-k1",
             &json!({
                 "iss": "https://sts.googleapis.com",
-                "aud": bad_aud,
+                "aud": aud,
                 "sub": "10987654321",
+                "jti": jti,
                 "iat": iat,
                 "exp": exp,
             }),
-        );
+        )
+    };
+
+    // One audience, as a string and as an array of one.
+    let as_string = token(json!("tatarus-gateway"), "aud-string");
+    let as_array = token(json!(["tatarus-gateway"]), "aud-array");
+    let from_string = adapter
+        .verify(&as_string, AuthFlow::TwoLegged, NOW)
+        .unwrap();
+    let from_array = adapter.verify(&as_array, AuthFlow::TwoLegged, NOW).unwrap();
+    assert_eq!(from_string.principal, from_array.principal);
+
+    // More than one audience is refused even when this resource is among
+    // them: such a token is also another resource's.
+    for (bad_aud, jti) in [
+        (json!(["tatarus-gateway", "companion-aud"]), "aud-two"),
+        (
+            json!(["companion-aud", "tatarus-gateway"]),
+            "aud-two-reversed",
+        ),
+        (
+            json!(["tatarus-gateway", "tatarus-gateway"]),
+            "aud-duplicate",
+        ),
+        (json!(["tatarus-gateway", "a", "b", "c"]), "aud-many"),
+        (json!([]), "aud-empty"),
+        (json!(["companion-aud"]), "aud-other"),
+        (json!("companion-aud"), "aud-other-string"),
+    ] {
         assert_eq!(
-            allowlisted
-                .verify(&tok, AuthFlow::TwoLegged, NOW)
+            adapter
+                .verify(&token(bad_aud.clone(), jti), AuthFlow::TwoLegged, NOW)
                 .unwrap_err(),
-            FederationError::AudienceMismatch
+            FederationError::AudienceMismatch,
+            "{bad_aud}"
         );
     }
+
+    // An array member that is not a string is not an audience at all.
+    assert_eq!(
+        adapter
+            .verify(&token(json!([1]), "aud-number"), AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::MalformedCredential
+    );
+
+    // Keycloak, through the router, follows the same rule.
+    let (router, keys) = build_router();
+    let keycloak = |aud: serde_json::Value| {
+        sign_jwt(
+            &keys.keycloak,
+            "kc-k1",
+            &json!({
+                "iss": "https://idp.eval.example/realms/finance",
+                "aud": aud,
+                "sub": "sa-uuid-aud",
+                "azp": "kc-agent-client",
+                "client_id": "kc-agent-client",
+                "scope": "payments:read",
+                "iat": iat,
+                "exp": exp,
+            }),
+        )
+    };
+    let bootstrap = |compact: &str| {
+        router.bootstrap_exchange(
+            ProviderKind::Keycloak,
+            AuthFlow::TwoLegged,
+            &ns("finance"),
+            target_aud(),
+            compact,
+            NOW,
+        )
+    };
+    assert!(bootstrap(&keycloak(json!(["tatarus-gateway"]))).is_ok());
+    assert_eq!(
+        bootstrap(&keycloak(json!(["tatarus-gateway", "account"]))).unwrap_err(),
+        FederationError::AudienceMismatch
+    );
+    assert_eq!(
+        bootstrap(&keycloak(json!([]))).unwrap_err(),
+        FederationError::AudienceMismatch
+    );
 }
 
 #[test]

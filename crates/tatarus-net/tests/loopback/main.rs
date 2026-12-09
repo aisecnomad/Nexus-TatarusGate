@@ -17,6 +17,8 @@ mod handshake;
 #[cfg(test)]
 mod http_server;
 #[cfg(test)]
+mod revocation;
+#[cfg(test)]
 mod rotation;
 #[cfg(test)]
 mod unix_sockets;

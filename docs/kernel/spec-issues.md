@@ -24,10 +24,17 @@ each register entry is this project's reading.
 ## S3. "Envelope compatible with runtime-receipt/v1" and the field list cannot both hold in one record
 
 The Nexus-Symbiote v1 verifier rejects a record with any member beyond its
-28. The specification's receipt has more fields. Resolution:
-[0009](../adr/0009-receipts.md). **Recommendation:** say which fields are in
-the v1 record and which are in a detail record, or give the format an
-extension member.
+28. The specification's receipt has more fields. Resolution: the amendment of
+2026-12-09 to [0009](../adr/0009-receipts.md). A receipt is not a v1 record:
+it is the Audit Ledger's DSSE envelope over a `tatarusgate/receipt/v1` body
+that carries the specification's fields directly. The two-layer design (a v1
+record committing to a detail record) is withdrawn, and compatibility with
+the Nexus-Symbiote verifier is not claimed. The exported chain is verified by
+Go `VerifyExport` and Rust `verify_chain_export` against one fixture corpus;
+the flat v1 verifier stays only for chains Nexus-Symbiote produces.
+**Recommendation:** drop the "envelope compatible with runtime-receipt/v1"
+sentence from the specification and name the DSSE envelope and the
+`tatarusgate/receipt/v1` body instead.
 
 ## S4. JSON-RPC `-32080` is inside a range MCP 2026-07-28 reserves
 
@@ -36,7 +43,12 @@ forbids other uses. The specification mandates `-32080` for refusals, and
 justifies it by avoiding `-32001` and `-32042`. **Recommendation:** pick a
 code outside `-32768..-32000` for refusals. `-32020` for a header/body
 mismatch is correct: MCP defines it with the same meaning. Record:
-[0013](../adr/0013-mcp-mediation.md).
+[0013](../adr/0013-mcp-mediation.md). As built (CR-25 and the amendment of
+2026-12-09 to that record): the code is `-31080` everywhere, from
+`tatarus_mcp::GATEWAY_REFUSAL_CODE` and `tatarus_core::JSONRPC_REFUSAL`
+alike, in the application block `-31099..=-31000` that keeps the
+specification's `80`; `-32080` is emitted by nothing (deviation D14). The
+specification text is still to be amended (open question C-3).
 
 ## S5. The tool-definition allowlist rejects conformant tools
 

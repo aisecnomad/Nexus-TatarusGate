@@ -21,10 +21,25 @@ use serde::{Deserialize, Serialize};
 /// JSON-RPC application error code for a policy or inspection refusal, a
 /// pending group approval and an unknown outcome.
 ///
-/// The value avoids `-32001`, which A2A uses for a task that is not found and
-/// legacy MCP servers use for session expiry, and `-32042`, which MCP
-/// 2025-11-25 uses for URL elicitation.
-pub const JSONRPC_REFUSAL: i32 = -32080;
+/// The value is `-31080`, in the application block `-31099..=-31000`. The
+/// architecture specification names `-32080`, but JSON-RPC 2.0 reserves
+/// `-32768..=-32000` for its own errors, and MCP revision 2026-07-28 reserves
+/// `-32099..=-32020`, inside that range, for the protocol and forbids an
+/// implementation to define a code there (spec issue S4, open question C-3).
+/// The block lies wholly outside the range JSON-RPC 2.0 reserves and keeps
+/// the specification's numbering in the last two digits, `80` for a refusal,
+/// so a reader of the specification still finds the code. It also stays
+/// clear of `-32001`, which A2A uses for a task that is not found and legacy
+/// MCP servers use for session expiry, and of `-32042`, which MCP 2025-11-25
+/// uses for URL elicitation.
+///
+/// Every path that answers inside JSON-RPC gives this value: the MCP
+/// adapter's own table (`tatarus_mcp::GATEWAY_REFUSAL_CODE`), and
+/// [`Reason::jsonrpc_code`], which the Envoy immediate response and the
+/// approval ticket's group-pending reply use. The specification's `-32080`
+/// is emitted by nothing. The move is recorded in the amendment to ADR 0013
+/// and in deviation D14. A client reads `error.data.reason`, not the code.
+pub const JSONRPC_REFUSAL: i32 = -31080;
 
 /// JSON-RPC error code for a request whose HTTP header disagrees with the body
 /// it mirrors, such as an `Mcp-Method` header that names another method.
@@ -620,9 +635,22 @@ mod tests {
 
     #[test]
     fn refusal_code_avoids_codes_other_protocols_use() {
-        assert_eq!(JSONRPC_REFUSAL, -32080);
+        const JSONRPC_RESERVED: std::ops::RangeInclusive<i32> = -32768..=-32000;
+        const APPLICATION_BLOCK: std::ops::RangeInclusive<i32> = -31099..=-31000;
+        assert_eq!(JSONRPC_REFUSAL, -31080);
+        assert!(APPLICATION_BLOCK.contains(&JSONRPC_REFUSAL));
+        for code in APPLICATION_BLOCK {
+            assert!(!JSONRPC_RESERVED.contains(&code), "{code}");
+        }
+        // The specification's value sits inside the range MCP reserves and is
+        // not the constant's value.
+        assert!(JSONRPC_RESERVED.contains(&-32080));
+        assert_ne!(JSONRPC_REFUSAL, -32080);
         assert_ne!(JSONRPC_REFUSAL, -32001);
         assert_ne!(JSONRPC_REFUSAL, JSONRPC_URL_ELICITATION_REQUIRED);
+        // The specification's own codes keep their values.
+        assert!(JSONRPC_RESERVED.contains(&JSONRPC_HEADER_BODY_MISMATCH));
+        assert!(JSONRPC_RESERVED.contains(&JSONRPC_URL_ELICITATION_REQUIRED));
         assert_eq!(Reason::OutcomeUnknown.jsonrpc_code(), JSONRPC_REFUSAL);
         assert_eq!(Reason::ApprovalPendingGroup.jsonrpc_code(), JSONRPC_REFUSAL);
         assert_eq!(Reason::HeaderBodyMismatch.jsonrpc_code(), -32020);

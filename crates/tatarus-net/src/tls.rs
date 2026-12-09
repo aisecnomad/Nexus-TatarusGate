@@ -6,13 +6,17 @@
 //! and the trust bundle the other side is verified against. Rotating either
 //! therefore needs no new configuration and no restart.
 //!
+//! Both also consult the certificate deny list the source holds,
+//! [`RevokedSerials`]: a peer whose verified chain is listed is refused, at
+//! the handshake and, on the server side, on a connection already open.
+//!
 //! [`WorkloadIdentity`]: crate::identity::WorkloadIdentity
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -213,6 +217,304 @@ fn refusal(error: PeerIdentityError) -> rustls::Error {
     rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(error))))
 }
 
+/// The refusal of a peer whose certificate is on the deny list.
+///
+/// It is the same whatever entry matched and wherever the check ran: a
+/// handshake fails with [`HandshakeError::Certificate`] carrying this error
+/// (and, when the verifier found the entry during the handshake, the peer is
+/// sent the `certificate_revoked` alert), and an open connection lapses as
+/// it would at its peer's `notAfter`.
+const REVOKED: rustls::Error = rustls::Error::InvalidCertificate(CertificateError::Revoked);
+
+/// One certificate on a [`RevokedSerials`] deny list: the issuer that signed
+/// it and the serial number that issuer gave it, the pair RFC 5280 says
+/// identifies a certificate (section 4.1.2.2) and the pair a CRL entry
+/// names.
+///
+/// The issuer is held as the SHA-256 digest of the DER encoding of its
+/// distinguished name, the certificate's `issuer` field exactly as it appears
+/// there, tag and length included. A CRL's own `issuer` field is the same
+/// bytes for the certificates it covers, so an embedder that reads a CRL can
+/// hash that field as it stands. The serial number is compared without its
+/// leading zero bytes: the DER content of the `serialNumber` integer and the
+/// bare magnitude that tools print for a positive serial number name the same
+/// certificate. (The cost is that a non-conforming negative serial number
+/// matches the positive one with the same digits, under the same issuer;
+/// that refuses more, never less.)
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RevokedSerial {
+    issuer: Sha256Digest,
+    serial: Box<[u8]>,
+}
+
+/// Why a [`RevokedSerial`] could not be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RevokedSerialError {
+    /// The issuer name is not exactly one DER `SEQUENCE`.
+    #[error("the issuer name is not one DER-encoded distinguished name")]
+    IssuerName,
+    /// The certificate is not a DER X.509 certificate this crate can read.
+    #[error("the certificate is not a readable DER X.509 certificate")]
+    Certificate,
+}
+
+impl RevokedSerial {
+    /// The entry for the certificate with `serial`, issued by the authority
+    /// whose distinguished name has the SHA-256 digest `issuer_name_digest`.
+    ///
+    /// `serial` is the big-endian serial number, as the DER content of the
+    /// `serialNumber` integer or as its magnitude; leading zero bytes are
+    /// ignored.
+    #[must_use]
+    pub fn new(issuer_name_digest: Sha256Digest, serial: &[u8]) -> Self {
+        let start = serial
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(serial.len());
+        Self {
+            issuer: issuer_name_digest,
+            serial: serial.get(start..).unwrap_or_default().into(),
+        }
+    }
+
+    /// The entry for the certificate with `serial`, issued by the authority
+    /// whose distinguished name is `issuer_name_der`: the DER encoding of
+    /// the name, tag and length included, as a certificate's or a CRL's
+    /// `issuer` field holds it.
+    ///
+    /// # Errors
+    /// Returns [`RevokedSerialError::IssuerName`] when `issuer_name_der` is
+    /// not exactly one DER `SEQUENCE` of under 64 KiB. Only the outer
+    /// encoding is checked; a name that is well framed and wrong matches
+    /// nothing.
+    pub fn for_issuer_name(
+        issuer_name_der: &[u8],
+        serial: &[u8],
+    ) -> Result<Self, RevokedSerialError> {
+        match crate::x509::take_der_sequence(issuer_name_der) {
+            Ok((_, [])) => Ok(Self::new(tatarus_crypto::sha256(issuer_name_der), serial)),
+            _ => Err(RevokedSerialError::IssuerName),
+        }
+    }
+
+    /// The entry that names `certificate`: its issuer and its serial number,
+    /// as the TLS library's own certificate reader sees them.
+    ///
+    /// # Errors
+    /// Returns [`RevokedSerialError::Certificate`] when `certificate` cannot
+    /// be read.
+    pub fn of_certificate(certificate: &CertificateDer<'_>) -> Result<Self, RevokedSerialError> {
+        Self::read(certificate).ok_or(RevokedSerialError::Certificate)
+    }
+
+    /// The entry of a certificate, or `None` when it cannot be read.
+    fn read(certificate: &CertificateDer<'_>) -> Option<Self> {
+        let parsed = webpki::EndEntityCert::try_from(certificate).ok()?;
+        Some(Self::new(
+            sequence_digest(parsed.issuer())?,
+            parsed.serial(),
+        ))
+    }
+
+    /// The SHA-256 digest of the issuer's DER-encoded distinguished name.
+    #[must_use]
+    pub fn issuer_name_digest(&self) -> &Sha256Digest {
+        &self.issuer
+    }
+
+    /// The serial number, big-endian, without leading zero bytes. Empty for
+    /// a serial number of zero.
+    #[must_use]
+    pub fn serial(&self) -> &[u8] {
+        &self.serial
+    }
+}
+
+/// The SHA-256 digest of the DER `SEQUENCE` whose content is `content`.
+///
+/// The certificate reader gives the content of the issuer name without its
+/// tag and length. DER has one encoding of a length, the shortest, so putting
+/// them back gives the bytes the certificate holds. `None` only for a length
+/// that no certificate could carry.
+fn sequence_digest(content: &[u8]) -> Option<Sha256Digest> {
+    let mut digest = tatarus_crypto::Sha256::new();
+    digest.update(&[0x30]);
+    match u8::try_from(content.len()) {
+        Ok(short) if short < 0x80 => digest.update(&[short]),
+        _ => {
+            let length = content.len().to_be_bytes();
+            let first = length.iter().position(|byte| *byte != 0)?;
+            let significant = length.get(first..)?;
+            digest.update(&[0x80 | u8::try_from(significant.len()).ok()?]);
+            digest.update(significant);
+        }
+    }
+    digest.update(content);
+    Some(digest.finish())
+}
+
+impl fmt::Debug for RevokedSerial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let serial: String = self
+            .serial
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        f.debug_struct("RevokedSerial")
+            .field("issuer_name_digest", &self.issuer)
+            .field("serial", &serial)
+            .finish()
+    }
+}
+
+/// A deny list of certificates, held in memory and replaced as a whole by
+/// the embedder, which is the one that knows a workload was killed.
+///
+/// There is no CRL or OCSP fetching here (known limit N5): an embedder that
+/// learns of a revocation, from the Revocation service, a CRL it reads or an
+/// operator, calls [`RevokedSerials::replace`] with the complete list. The
+/// list is shared by every handle cloned from it, and each
+/// [`IdentitySource`] holds one, which [`IdentitySource::revoked_serials`]
+/// hands out.
+///
+/// Every TLS configuration built from that source consults the list:
+///
+/// - during each handshake, after the peer's chain has verified against the
+///   trust bundle and before any name in its certificate is read, so a
+///   listed certificate is never an identity;
+/// - once more on the verified chain when the handshake returns, before the
+///   [`PeerIdentity`] is handed on;
+/// - and on every request and every credential check of a connection a
+///   server already holds, so a replacement takes effect on open connections
+///   within the server's credential check interval as well as on new ones.
+///   A connection refused this way stays refused if the entry is later
+///   removed. A client's pooled connections are judged at their handshake
+///   only.
+///
+/// The leaf is matched, and so is every intermediate the peer sent that can
+/// be read; an intermediate that cannot be read cannot have been on the path
+/// that verified, because the chain verifier skips it too. A listed
+/// certificate is refused with one fixed error whichever entry matched: see
+/// [`HandshakeError::Certificate`] and `CertificateError::Revoked`. An empty
+/// list refuses nothing, and the handshake checks then do not read the
+/// certificates at all.
+#[derive(Clone, Default)]
+pub struct RevokedSerials {
+    listed: Arc<RwLock<BTreeSet<RevokedSerial>>>,
+}
+
+impl RevokedSerials {
+    /// An empty list.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the whole list with `entries`.
+    ///
+    /// The new list is built first and installed in one step, so a handshake
+    /// sees the old list or the new one and never a mixture. Handshakes that
+    /// begin afterwards, and requests on open connections, are judged against
+    /// the new list.
+    pub fn replace<I>(&self, entries: I)
+    where
+        I: IntoIterator<Item = RevokedSerial>,
+    {
+        let fresh: BTreeSet<RevokedSerial> = entries.into_iter().collect();
+        let count = fresh.len();
+        *self.listed.write().unwrap_or_else(PoisonError::into_inner) = fresh;
+        tracing::info!(entries = count, "certificate deny list replaced");
+    }
+
+    /// How many certificates are listed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.listed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Whether no certificate is listed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.listed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Whether `entry` is listed.
+    #[must_use]
+    pub fn contains(&self, entry: &RevokedSerial) -> bool {
+        self.listed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(entry)
+    }
+
+    /// Refuses a chain whose leaf, or any intermediate the peer sent, is
+    /// listed. Runs on a chain that has already verified.
+    pub(crate) fn check(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> Result<(), rustls::Error> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if self.lists_any(chain_entries(end_entity, intermediates).as_deref()) {
+            Err(REVOKED)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether any of `entries` is listed. `None`, a chain whose leaf could
+    /// not be read, is refused unless the list is empty.
+    fn lists_any(&self, entries: Option<&[RevokedSerial]>) -> bool {
+        let listed = self.listed.read().unwrap_or_else(PoisonError::into_inner);
+        if listed.is_empty() {
+            return false;
+        }
+        entries.is_none_or(|entries| entries.iter().any(|entry| listed.contains(entry)))
+    }
+}
+
+impl fmt::Debug for RevokedSerials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevokedSerials")
+            .field("entries", &self.len())
+            .finish()
+    }
+}
+
+/// The deny-list entries a chain could match: the leaf's, then those of the
+/// intermediates that can be read. `None` when the leaf cannot be read.
+fn chain_entries(
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+) -> Option<Vec<RevokedSerial>> {
+    let mut entries = Vec::with_capacity(intermediates.len().saturating_add(1));
+    entries.push(RevokedSerial::read(end_entity)?);
+    entries.extend(intermediates.iter().filter_map(RevokedSerial::read));
+    Some(entries)
+}
+
+/// The deny-list check after a handshake, on the chain the peer proved.
+fn check_revoked(
+    source: &IdentitySource,
+    certificates: Option<&[CertificateDer<'_>]>,
+) -> Result<(), HandshakeError> {
+    let (leaf, intermediates) = certificates
+        .and_then(<[CertificateDer<'_>]>::split_first)
+        .ok_or(HandshakeError::Identity(PeerIdentityError::NoCertificate))?;
+    source
+        .revoked_serials()
+        .check(leaf, intermediates)
+        .map_err(HandshakeError::Certificate)
+}
+
 /// The time the TLS library judges certificates against: the injected clock.
 #[derive(Debug)]
 struct ClockTime(Arc<dyn Clock>);
@@ -293,6 +595,11 @@ impl ClientCertVerifier for SpiffeClientVerifier {
         identity
             .client_chain_verifier()
             .verify_client_cert(end_entity, intermediates, now)?;
+        // A chain that verified and is on the deny list is refused before
+        // anything in it is taken for an identity.
+        self.source
+            .revoked_serials()
+            .check(end_entity, intermediates)?;
         // Only a certificate that passed is read for names.
         let peer = PeerIdentity::from_validated_leaf(end_entity).map_err(refusal)?;
         self.policy.check(&peer).map_err(refusal)?;
@@ -372,6 +679,11 @@ impl ServerCertVerifier for SpiffeServerVerifier {
             now,
             self.provider.signature_verification_algorithms.all,
         )?;
+        // A verified chain on the deny list is refused before its names are
+        // read, as on the server side.
+        self.source
+            .revoked_serials()
+            .check(end_entity, intermediates)?;
         // The server name is deliberately not compared with the
         // certificate's DNS names: a name is not an identity. The SPIFFE ID
         // is, and it is pinned here.
@@ -482,10 +794,14 @@ impl ServerTls {
             .accept(io)
             .await
             .map_err(HandshakeError::classify)?;
-        let peer = peer_of(stream.get_ref().1.peer_certificates())?;
-        // The verifier applied the policy during the handshake. It is cheap,
-        // so it is applied again to the value that is handed on.
+        let certificates = stream.get_ref().1.peer_certificates();
+        let peer = peer_of(certificates)?;
+        // The verifier applied the policy and the deny list during the
+        // handshake. Both are cheap, so they are applied again to the value
+        // that is handed on, which also catches a list replaced while the
+        // handshake ran.
         self.policy.check(&peer).map_err(HandshakeError::Identity)?;
+        check_revoked(&self.source, certificates)?;
         Ok((stream, peer))
     }
 }
@@ -496,7 +812,9 @@ impl ServerTls {
 pub(crate) enum Lapse {
     /// This listener's own certificate has expired.
     OwnCertificate,
-    /// The certificate the peer proved at the handshake has expired.
+    /// The certificate the peer proved at the handshake has expired, or it
+    /// or an intermediate the peer sent with it is now on the deny list
+    /// ([`RevokedSerials`]).
     PeerCertificate,
     /// The trust bundle was replaced by one that no longer vouches for the
     /// chain the peer proved.
@@ -515,22 +833,48 @@ pub(crate) enum Lapse {
 /// the peer is gone, and the connection lapses for good. A lapse is never
 /// undone, so a bundle that comes back does not revive a connection that was
 /// already refused.
+///
+/// The deny list is applied the same way: the chain's entries are read once,
+/// when the connection is made, and looked up in the list as it stands at
+/// each check. A connection whose chain is found listed is revoked for good,
+/// and removing the entry later does not revive it.
 pub(crate) struct Vouching {
     /// The leaf first, then the intermediates, as the peer sent them.
     chain: Vec<CertificateDer<'static>>,
+    /// The deny-list entries of the chain; `None` when the leaf could not be
+    /// read, which any non-empty list refuses.
+    entries: Option<Vec<RevokedSerial>>,
     judged_against: Mutex<Sha256Digest>,
     withdrawn: AtomicBool,
+    revoked: AtomicBool,
 }
 
 impl Vouching {
     /// `judged_against` is the bundle digest read before the handshake began;
     /// see [`ServerTls::trust_bundle_digest`].
     pub(crate) fn new(chain: Vec<CertificateDer<'static>>, judged_against: Sha256Digest) -> Self {
+        let entries = chain
+            .split_first()
+            .and_then(|(leaf, intermediates)| chain_entries(leaf, intermediates));
         Self {
             chain,
+            entries,
             judged_against: Mutex::new(judged_against),
             withdrawn: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the chain is on `list` now, or was at an earlier check.
+    fn is_revoked(&self, list: &RevokedSerials) -> bool {
+        if self.revoked.load(Ordering::Acquire) {
+            return true;
+        }
+        let listed = list.lists_any(self.entries.as_deref());
+        if listed {
+            self.revoked.store(true, Ordering::Release);
+        }
+        listed
     }
 
     /// Whether the bundle of `identity` still vouches for the chain, judging
@@ -610,7 +954,7 @@ impl ServerTls {
     /// still holds.
     ///
     /// The handshake judges both certificates once. An HTTP/2 connection can
-    /// stay open for days, and the product's only revocation is a short
+    /// stay open for days, and the product's main revocation is a short
     /// certificate lifetime, so a request is served only while both
     /// certificates are still inside their validity period (Architecture
     /// specification, "Identity and trust", identity rule 7: a node whose
@@ -618,14 +962,16 @@ impl ServerTls {
     /// revoked-by-expiry caller keeps its authority for as long as it keeps
     /// the connection open. The same holds for the trust bundle: a peer that
     /// was verified against an authority that has since left the bundle is
-    /// not served on the strength of that verification.
+    /// not served on the strength of that verification. And it holds for the
+    /// deny list: a peer whose certificate the embedder has since listed in
+    /// [`RevokedSerials`] is not served either.
     pub(crate) fn lapse(&self, peer: &PeerIdentity, vouching: &Vouching) -> Option<Lapse> {
         let now = self.source.clock().now();
         let identity = self.source.current();
         if self.source.is_withdrawn() || now > identity.not_after() {
             return Some(Lapse::OwnCertificate);
         }
-        if peer.is_expired_at(now) {
+        if peer.is_expired_at(now) || vouching.is_revoked(self.source.revoked_serials()) {
             return Some(Lapse::PeerCertificate);
         }
         if !vouching.holds(&identity, now) {
@@ -638,8 +984,9 @@ impl ServerTls {
     /// by the identity source's clock; zero when the authentication of the
     /// connection has already lapsed for any reason in [`Lapse`].
     ///
-    /// A replaced trust bundle is found when this is asked again, not at a
-    /// time it predicts, so a caller asks at least every few seconds.
+    /// A replaced trust bundle or deny list is found when this is asked
+    /// again, not at a time it predicts, so a caller asks at least every few
+    /// seconds.
     pub(crate) fn authentication_left(&self, peer: &PeerIdentity, vouching: &Vouching) -> Duration {
         if self.lapse(peer, vouching).is_some() {
             return Duration::ZERO;
@@ -788,7 +1135,9 @@ impl ClientTls {
             .connect(placeholder, io)
             .await
             .map_err(HandshakeError::classify)?;
-        let peer = peer_of(stream.get_ref().1.peer_certificates())?;
+        let certificates = stream.get_ref().1.peer_certificates();
+        let peer = peer_of(certificates)?;
+        check_revoked(&self.source, certificates)?;
         Ok((stream, peer))
     }
 }
@@ -933,5 +1282,219 @@ mod tests {
         // With no chain to judge, only the digest can answer.
         let vouching = Vouching::new(Vec::new(), *unchanged.trust_bundle_digest());
         assert!(vouching.holds(&unchanged, NOW));
+    }
+
+    // ---- The certificate deny list ---------------------------------------
+
+    /// The certificate of the authority itself, which a peer may send along
+    /// as if it were an intermediate.
+    fn authority_certificate(ca: &DevCa) -> CertificateDer<'static> {
+        use rustls::pki_types::pem::PemObject;
+        CertificateDer::from_pem_slice(ca.bundle_pem().as_bytes()).unwrap()
+    }
+
+    fn is_revoked(result: &Result<(), rustls::Error>) -> bool {
+        matches!(
+            result,
+            Err(rustls::Error::InvalidCertificate(CertificateError::Revoked))
+        )
+    }
+
+    /// The entry read from a certificate is its issuer's encoded name and its
+    /// serial number as a second, independent reader sees them.
+    #[test]
+    fn an_entry_names_the_issuer_and_serial_another_reader_sees() {
+        let ca = authority();
+        for certificate in [client_chain(&ca).remove(0), authority_certificate(&ca)] {
+            let (_, parsed) = x509_parser::parse_x509_certificate(certificate.as_ref()).unwrap();
+            let entry = RevokedSerial::of_certificate(&certificate).unwrap();
+            let expected =
+                RevokedSerial::for_issuer_name(parsed.issuer().as_raw(), parsed.raw_serial())
+                    .unwrap();
+            assert_eq!(entry, expected);
+            assert_eq!(
+                entry.issuer_name_digest(),
+                &tatarus_crypto::sha256(parsed.issuer().as_raw())
+            );
+            assert_eq!(
+                entry.serial(),
+                parsed
+                    .raw_serial()
+                    .strip_prefix(&[0])
+                    .unwrap_or(parsed.raw_serial())
+            );
+        }
+        assert_eq!(
+            RevokedSerial::of_certificate(&CertificateDer::from(b"not a certificate".to_vec())),
+            Err(RevokedSerialError::Certificate)
+        );
+    }
+
+    /// The DER content of a serial number and its bare magnitude are the same
+    /// serial number; an issuer name is one whole DER `SEQUENCE` or nothing.
+    #[test]
+    fn leading_zero_bytes_are_ignored_and_an_issuer_name_must_be_one_sequence() {
+        let issuer = tatarus_crypto::sha256(b"issuer");
+        assert_eq!(
+            RevokedSerial::new(issuer, &[0x00, 0x80, 0x01]),
+            RevokedSerial::new(issuer, &[0x80, 0x01])
+        );
+        assert_eq!(
+            RevokedSerial::new(issuer, &[0x00, 0x00]).serial(),
+            &[] as &[u8]
+        );
+        assert_ne!(
+            RevokedSerial::new(issuer, &[0x01]),
+            RevokedSerial::new(tatarus_crypto::sha256(b"other"), &[0x01])
+        );
+        // An empty name is `30 00`; the content alone, a truncated encoding
+        // and trailing bytes are refused.
+        assert!(RevokedSerial::for_issuer_name(&[0x30, 0x00], &[1]).is_ok());
+        for bad in [
+            &[][..],
+            &[0x31, 0x00],
+            &[0x30, 0x02, 0x05],
+            &[0x30, 0x00, 0x00],
+        ] {
+            assert_eq!(
+                RevokedSerial::for_issuer_name(bad, &[1]),
+                Err(RevokedSerialError::IssuerName),
+                "{bad:02x?}"
+            );
+        }
+    }
+
+    /// The tag and length put back in front of an issuer name's content are
+    /// the DER encoding, in the short form and in the long forms alike.
+    #[test]
+    fn a_name_is_hashed_with_its_der_tag_and_length() {
+        for length in [0_usize, 1, 127, 128, 255, 256, 65_535, 65_536] {
+            let content = vec![0x31_u8; length];
+            let mut encoded = vec![0x30_u8];
+            if length < 0x80 {
+                encoded.push(u8::try_from(length).unwrap());
+            } else {
+                let bytes = length.to_be_bytes();
+                let first = bytes.iter().position(|byte| *byte != 0).unwrap();
+                encoded.push(0x80 | u8::try_from(bytes.len() - first).unwrap());
+                encoded.extend_from_slice(&bytes[first..]);
+            }
+            encoded.extend_from_slice(&content);
+            assert_eq!(
+                sequence_digest(&content),
+                Some(tatarus_crypto::sha256(&encoded)),
+                "{length}"
+            );
+            // A name given by the embedder is read with this crate's DER
+            // reader, which takes lengths under 64 KiB, as a certificate's.
+            let given = RevokedSerial::for_issuer_name(&encoded, &[1]);
+            if length < 65_536 {
+                assert_eq!(
+                    given.unwrap().issuer_name_digest(),
+                    &tatarus_crypto::sha256(&encoded),
+                    "{length}"
+                );
+            } else {
+                assert_eq!(given, Err(RevokedSerialError::IssuerName), "{length}");
+            }
+        }
+    }
+
+    /// An empty list refuses nothing and reads nothing, not even a
+    /// certificate that cannot be read.
+    #[test]
+    fn an_empty_list_changes_nothing() {
+        let list = RevokedSerials::new();
+        assert!(list.is_empty());
+        let garbage = CertificateDer::from(b"not a certificate".to_vec());
+        assert!(list.check(&garbage, &[]).is_ok());
+        let ca = authority();
+        let chain = client_chain(&ca);
+        assert!(list.check(&chain[0], &[]).is_ok());
+        list.replace([]);
+        assert!(list.check(&chain[0], &[authority_certificate(&ca)]).is_ok());
+    }
+
+    /// A listed leaf is refused with the one fixed reason; a certificate with
+    /// another serial, or the same serial from another issuer, is not.
+    #[test]
+    fn a_listed_leaf_is_refused_and_an_unlisted_one_is_not() {
+        let ca = authority();
+        let listed = client_chain(&ca).remove(0);
+        let unlisted = client_chain(&ca).remove(0);
+        let entry = RevokedSerial::of_certificate(&listed).unwrap();
+        let list = RevokedSerials::new();
+        list.replace([entry.clone()]);
+        assert_eq!(list.len(), 1);
+        assert!(list.contains(&entry));
+
+        assert!(is_revoked(&list.check(&listed, &[])));
+        assert!(list.check(&unlisted, &[]).is_ok());
+
+        // The same serial number under another issuer is another certificate.
+        let elsewhere =
+            RevokedSerial::new(tatarus_crypto::sha256(b"another issuer"), entry.serial());
+        list.replace([elsewhere]);
+        assert!(list.check(&listed, &[]).is_ok());
+    }
+
+    /// An intermediate the peer sent is matched as the leaf is; one that
+    /// cannot be read is passed over, because no chain verifier could have
+    /// used it; a leaf that cannot be read is refused by a list that is not
+    /// empty.
+    #[test]
+    fn an_intermediate_is_matched_and_an_unreadable_leaf_is_refused() {
+        let ca = authority();
+        let leaf = client_chain(&ca).remove(0);
+        let intermediate = authority_certificate(&ca);
+        let garbage = CertificateDer::from(b"not a certificate".to_vec());
+        let list = RevokedSerials::new();
+        list.replace([RevokedSerial::of_certificate(&intermediate).unwrap()]);
+
+        assert!(list.check(&leaf, &[]).is_ok());
+        assert!(is_revoked(
+            &list.check(&leaf, std::slice::from_ref(&intermediate))
+        ));
+        assert!(is_revoked(
+            &list.check(&leaf, &[garbage.clone(), intermediate])
+        ));
+        assert!(list.check(&leaf, std::slice::from_ref(&garbage)).is_ok());
+        assert!(is_revoked(&list.check(&garbage, &[])));
+    }
+
+    /// Replacing the list takes effect at the next check, both ways, and a
+    /// clone of the handle shares the list.
+    #[test]
+    fn a_replaced_list_takes_effect_at_the_next_check() {
+        let ca = authority();
+        let leaf = client_chain(&ca).remove(0);
+        let list = RevokedSerials::new();
+        let embedder = list.clone();
+        assert!(list.check(&leaf, &[]).is_ok());
+        embedder.replace([RevokedSerial::of_certificate(&leaf).unwrap()]);
+        assert!(is_revoked(&list.check(&leaf, &[])));
+        embedder.replace([]);
+        assert!(list.check(&leaf, &[]).is_ok());
+    }
+
+    /// An open connection whose chain is listed is revoked for good: removing
+    /// the entry later does not revive it. With an empty list, even a
+    /// connection whose chain could not be read is not revoked.
+    #[test]
+    fn an_open_connection_found_listed_stays_revoked() {
+        let ca = authority();
+        let (vouching, _) = vouched_by(&ca);
+        let list = RevokedSerials::new();
+        assert!(!vouching.is_revoked(&list));
+        list.replace([RevokedSerial::of_certificate(&vouching.chain[0]).unwrap()]);
+        assert!(vouching.is_revoked(&list));
+        list.replace([]);
+        assert!(vouching.is_revoked(&list));
+
+        let digest = *identity(&ca, ca.bundle_pem()).trust_bundle_digest();
+        let unreadable = Vouching::new(vec![CertificateDer::from(b"junk".to_vec())], digest);
+        assert!(!unreadable.is_revoked(&list));
+        list.replace([RevokedSerial::new(tatarus_crypto::sha256(b"x"), &[1])]);
+        assert!(unreadable.is_revoked(&list));
     }
 }

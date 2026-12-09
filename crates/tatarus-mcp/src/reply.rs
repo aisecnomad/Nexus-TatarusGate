@@ -38,7 +38,8 @@
 //! `-32001` (A2A task not found, legacy MCP session expiry) and `-32042`
 //! (URL elicitation). The move is a deliberate wire change, recorded in
 //! `docs/spec/open-questions.md` under C-3; `tatarus_core::JSONRPC_REFUSAL`
-//! still records the specification's value and is not used here.
+//! now holds the same value, and the specification's `-32080` is emitted
+//! for no reason.
 //!
 //! The two codes the specification defines keep their values: `-32020` for
 //! a header that disagrees with the body
@@ -1028,13 +1029,11 @@ mod tests {
         // The specification's own codes stay where the specification put them.
         assert_eq!(gateway_code(Reason::HeaderBodyMismatch), -32020);
         assert!(JSONRPC_RESERVED.contains(&JSONRPC_URL_ELICITATION_REQUIRED));
-        // The value the specification text names is not emitted for any reason.
+        // The value the specification text names is not emitted for any reason,
+        // and the core constant agrees with this table.
+        assert_eq!(tatarus_core::JSONRPC_REFUSAL, GATEWAY_REFUSAL_CODE);
         for &reason in Reason::ALL {
-            assert_ne!(
-                gateway_code(reason),
-                tatarus_core::JSONRPC_REFUSAL,
-                "{reason}"
-            );
+            assert_ne!(gateway_code(reason), -32080, "{reason}");
             assert_ne!(gateway_code(reason), -32001, "{reason}");
             assert_ne!(
                 gateway_code(reason),

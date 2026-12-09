@@ -38,8 +38,11 @@ use tatarus_core::{Reason, ReasonKind as K};
 type Row = (Reason, &'static str, K, u16, i32);
 
 /// A refusal, a limit, an outage or an unknown outcome inside JSON-RPC
-/// (architecture.md, "Status and error codes").
-const APP: i32 = -32080;
+/// (architecture.md, "Status and error codes", which names `-32080`). The
+/// value is `-31080`: the specification's `80` in the application block below
+/// the range JSON-RPC 2.0 reserves, because MCP 2026-07-28 reserves `-32080`
+/// (spec issue S4, deviation D14, ADR 0013).
+const APP: i32 = -31080;
 
 // One row to a line, aligned by hand: rustfmt would put every field of a row on a line of
 // its own, and a table is read down its columns.
@@ -82,7 +85,8 @@ const TABLE: &[Row] = &[
     // "Denied by policy or by an inspection verdict", 403.
     (Reason::InspectionBlocked,     "inspection_blocked",     K::Refusal,        403, APP),
     // Gate 7. A call held for a person is a 403 where the protocol has no pause
-    // signal of its own (as built). Inside JSON-RPC it is -32080, which the
+    // signal of its own (as built). Inside JSON-RPC it is the refusal code
+    // (-31080, for the specification's -32080), which the
     // specification names for a group; an adapter replaces the code for the
     // user's own approval where the protocol has a pause signal.
     (Reason::ApprovalRequired,      "approval_required",      K::Pending,        403, APP),
@@ -111,11 +115,33 @@ const TABLE: &[Row] = &[
     // decision.
     (Reason::BackendUnavailable,    "backend_unavailable",    K::Outage,         503, APP),
     // 504: "A state-changing call was sent and its outcome could not be
-    // established", with no Retry-After, and -32080 inside JSON-RPC.
+    // established", with no Retry-After, and the refusal code inside JSON-RPC
+    // (-31080, for the specification's -32080).
     (Reason::OutcomeUnknown,        "outcome_unknown",        K::OutcomeUnknown, 504, APP),
     // Gate 8. as built.
     (Reason::ResponseWithheld,      "response_withheld",      K::Refusal,        403, APP),
 ];
+
+/// The application code is outside the range JSON-RPC 2.0 reserves and is not
+/// the value the specification text names, which MCP 2026-07-28 reserves.
+#[test]
+fn the_application_code_is_outside_the_reserved_range_and_is_not_the_specifications() {
+    const JSONRPC_RESERVED: std::ops::RangeInclusive<i32> = -32768..=-32000;
+    assert_eq!(tatarus_core::JSONRPC_REFUSAL, APP);
+    assert!(!JSONRPC_RESERVED.contains(&APP));
+    assert!(JSONRPC_RESERVED.contains(&-32080));
+    assert_ne!(APP, -32080);
+    for &reason in Reason::ALL {
+        let code = reason.jsonrpc_code();
+        // Every code is either the application code or one the specification,
+        // JSON-RPC 2.0 or MCP defines; the reserved range is never entered
+        // with a code of the gateway's own choosing.
+        assert!(
+            code == APP || [-32600, -32602, -32020].contains(&code),
+            "{reason}: {code}"
+        );
+    }
+}
 
 #[test]
 fn each_reason_is_answered_as_the_table_says() {

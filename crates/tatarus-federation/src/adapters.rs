@@ -40,7 +40,10 @@ pub const DEFAULT_FEDERATED_FRESHNESS: FreshnessPolicy =
     };
 const MAX_IDENTIFIER_BYTES: usize = 512;
 const MAX_JTI_BYTES: usize = 256;
-const MAX_AUDIENCES: usize = 16;
+/// How many members of an `aud` array are kept before the rest are read and
+/// dropped. One is accepted; two is enough to tell "more than one" apart from
+/// one, and nothing beyond the second is stored.
+const MAX_AUDIENCES_KEPT: usize = 2;
 
 #[derive(Deserialize)]
 struct JwtHeader {
@@ -58,6 +61,14 @@ fn deserialize_opt_string<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
+/// Reads `aud` in either form RFC 7519 section 4.1.3 allows: one string, or
+/// an array of strings. The array form is read so that a provider which always
+/// emits an array (Keycloak does, when a token has more than one audience) is
+/// not refused for its syntax; whether the audiences it names are acceptable is
+/// [`check_audience`]'s decision, which admits exactly one. At most
+/// [`MAX_AUDIENCES_KEPT`] members are stored; the rest are read and dropped so
+/// that the count, not the content, is what a long array contributes. A member
+/// that is not a string is a malformed credential.
 fn deserialize_audience<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
@@ -80,10 +91,9 @@ fn deserialize_audience<'de, D: serde::Deserializer<'de>>(
         ) -> Result<Vec<String>, A::Error> {
             let mut audiences = Vec::new();
             while let Some(audience) = seq.next_element::<String>()? {
-                if audiences.len() >= MAX_AUDIENCES {
-                    return Err(serde::de::Error::custom("too many audiences"));
+                if audiences.len() < MAX_AUDIENCES_KEPT {
+                    audiences.push(audience);
                 }
-                audiences.push(audience);
             }
             Ok(audiences)
         }
@@ -146,34 +156,19 @@ fn validate_typ(typ: Option<&str>, allowed_typs: &BTreeSet<String>) -> Result<()
     }
 }
 
-fn check_audience(
-    auds: &[String],
-    primary: &str,
-    extra_allowed: &BTreeSet<String>,
-) -> Result<(), FederationError> {
-    if auds.is_empty() {
-        return Err(FederationError::AudienceMismatch);
-    }
-    let mut seen = BTreeSet::new();
-    for aud in auds {
-        if !is_clean_identifier(aud) || !seen.insert(aud.as_str()) {
-            return Err(FederationError::AudienceMismatch);
-        }
-    }
-    if extra_allowed.is_empty() {
-        if auds.len() == 1 && auds.first().map(String::as_str) == Some(primary) {
-            return Ok(());
-        }
-        return Err(FederationError::AudienceMismatch);
-    }
-    let has_primary = auds.iter().any(|aud| aud == primary);
-    let all_allowed = auds
-        .iter()
-        .all(|aud| aud == primary || extra_allowed.contains(aud));
-    if has_primary && all_allowed {
-        Ok(())
-    } else {
-        Err(FederationError::AudienceMismatch)
+/// Gate 2 checks a single audience (architecture specification, "The request
+/// path", gate 2; RFC 8707 section 2 and RFC 9068 section 3 bind an access
+/// token to the one resource it is for). A credential is accepted only when it
+/// names exactly one audience and that audience is `expected`, whether `aud`
+/// was written as a string or as an array of one string. An empty array, an
+/// array of two or more members, and a member that is not a clean identifier
+/// are refused with [`FederationError::AudienceMismatch`]. A token that also
+/// names another resource could be replayed to that resource, so it is not
+/// this one's.
+fn check_audience(auds: &[String], expected: &str) -> Result<(), FederationError> {
+    match auds {
+        [only] if is_clean_identifier(only) && only == expected => Ok(()),
+        _ => Err(FederationError::AudienceMismatch),
     }
 }
 
@@ -512,7 +507,8 @@ pub struct EntraConfig {
     pub tenant_id: String,
     /// Exact pinned issuer (`https://login.microsoftonline.com/<tenant_id>/v2.0`).
     pub issuer: String,
-    /// Expected primary `aud` claim.
+    /// The one audience a token must name: `aud` as this string or as an
+    /// array holding only this string (FED3).
     pub audience: String,
     /// Allowed Entra client application IDs (`azp` claim).
     pub allowed_clients: BTreeSet<String>,
@@ -554,7 +550,6 @@ struct EntraClaims {
 #[derive(Debug, Clone)]
 pub struct EntraAdapter {
     config: EntraConfig,
-    extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
     freshness: FreshnessPolicy,
@@ -566,7 +561,6 @@ impl EntraAdapter {
     pub fn new(config: EntraConfig) -> Self {
         Self {
             config,
-            extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
             freshness: DEFAULT_FEDERATED_FRESHNESS,
@@ -587,13 +581,6 @@ impl EntraAdapter {
     #[must_use]
     pub const fn freshness(&self) -> &FreshnessPolicy {
         &self.freshness
-    }
-
-    /// Configures additional allowlisted companion audiences alongside `config.audience`.
-    #[must_use]
-    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
-        self.extra_audiences = audiences;
-        self
     }
 
     /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
@@ -628,7 +615,7 @@ impl EntraAdapter {
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
+        check_audience(&claims.aud, &self.config.audience)?;
         if claims.tid != self.config.tenant_id {
             return Err(FederationError::TenantMismatch);
         }
@@ -725,7 +712,8 @@ impl EntraAdapter {
 pub struct OktaConfig {
     /// Exact pinned issuer URL (`https://<org>/oauth2/<server>`).
     pub issuer: String,
-    /// Expected primary `aud` claim.
+    /// The one audience a token must name: `aud` as this string or as an
+    /// array holding only this string (FED3).
     pub audience: String,
     /// Allowed OAuth client IDs (`cid`).
     pub allowed_clients: BTreeSet<String>,
@@ -761,7 +749,6 @@ struct OktaClaims {
 #[derive(Debug, Clone)]
 pub struct OktaAdapter {
     config: OktaConfig,
-    extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
     freshness: FreshnessPolicy,
@@ -773,7 +760,6 @@ impl OktaAdapter {
     pub fn new(config: OktaConfig) -> Self {
         Self {
             config,
-            extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
             freshness: DEFAULT_FEDERATED_FRESHNESS,
@@ -794,13 +780,6 @@ impl OktaAdapter {
     #[must_use]
     pub const fn freshness(&self) -> &FreshnessPolicy {
         &self.freshness
-    }
-
-    /// Configures additional allowlisted companion audiences alongside `config.audience`.
-    #[must_use]
-    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
-        self.extra_audiences = audiences;
-        self
     }
 
     /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
@@ -834,7 +813,7 @@ impl OktaAdapter {
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
+        check_audience(&claims.aud, &self.config.audience)?;
         if !is_clean_segment(&claims.cid) || !self.config.allowed_clients.contains(&claims.cid) {
             return Err(FederationError::TenantMismatch);
         }
@@ -902,7 +881,8 @@ impl OktaAdapter {
 pub struct KeycloakConfig {
     /// Exact pinned realm issuer URL.
     pub issuer: String,
-    /// Expected primary `aud` claim.
+    /// The one audience a token must name: `aud` as this string or as an
+    /// array holding only this string (FED3).
     pub audience: String,
     /// Allowed authorized party (`azp`) client IDs for two-legged `client_credentials` flows.
     pub two_legged_clients: BTreeSet<String>,
@@ -957,7 +937,6 @@ struct KeycloakClaims {
 #[derive(Debug, Clone)]
 pub struct KeycloakAdapter {
     config: KeycloakConfig,
-    extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
     freshness: FreshnessPolicy,
@@ -969,7 +948,6 @@ impl KeycloakAdapter {
     pub fn new(config: KeycloakConfig) -> Self {
         Self {
             config,
-            extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
             freshness: DEFAULT_FEDERATED_FRESHNESS,
@@ -990,13 +968,6 @@ impl KeycloakAdapter {
     #[must_use]
     pub const fn freshness(&self) -> &FreshnessPolicy {
         &self.freshness
-    }
-
-    /// Configures additional allowlisted companion audiences alongside `config.audience`.
-    #[must_use]
-    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
-        self.extra_audiences = audiences;
-        self
     }
 
     /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
@@ -1030,7 +1001,7 @@ impl KeycloakAdapter {
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
+        check_audience(&claims.aud, &self.config.audience)?;
         if !is_clean_segment(&claims.azp) {
             return Err(FederationError::TenantMismatch);
         }
@@ -1125,7 +1096,8 @@ impl KeycloakAdapter {
 pub struct AwsStsConfig {
     /// Expected pinned attestation issuer (e.g. `https://sts.us-east-1.amazonaws.com`).
     pub issuer: String,
-    /// Expected primary audience.
+    /// The one audience a token must name: `aud` as this string or as an
+    /// array holding only this string (FED3).
     pub audience: String,
     /// Allowed `(12-digit AWS account_id, IAM role_name)` pairs (prevents cross-account substitution).
     pub allowed_account_roles: BTreeSet<(String, String)>,
@@ -1157,7 +1129,6 @@ struct AwsStsClaims {
 #[derive(Debug, Clone)]
 pub struct AwsStsAdapter {
     config: AwsStsConfig,
-    extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
     freshness: FreshnessPolicy,
@@ -1169,7 +1140,6 @@ impl AwsStsAdapter {
     pub fn new(config: AwsStsConfig) -> Self {
         Self {
             config,
-            extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
             freshness: DEFAULT_FEDERATED_FRESHNESS,
@@ -1190,13 +1160,6 @@ impl AwsStsAdapter {
     #[must_use]
     pub const fn freshness(&self) -> &FreshnessPolicy {
         &self.freshness
-    }
-
-    /// Configures additional allowlisted companion audiences alongside `config.audience`.
-    #[must_use]
-    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
-        self.extra_audiences = audiences;
-        self
     }
 
     /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
@@ -1233,7 +1196,7 @@ impl AwsStsAdapter {
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
+        check_audience(&claims.aud, &self.config.audience)?;
         if claims.account.len() != 12 || !claims.account.bytes().all(|b| b.is_ascii_digit()) {
             return Err(FederationError::TenantMismatch);
         }
@@ -1300,7 +1263,8 @@ impl AwsStsAdapter {
 pub struct GcpStsConfig {
     /// Pinned Google issuer (`https://accounts.google.com` or `https://sts.googleapis.com`).
     pub issuer: String,
-    /// Expected primary audience.
+    /// The one audience a token must name: `aud` as this string or as an
+    /// array holding only this string (FED3).
     pub audience: String,
     /// Allowed Google Cloud project numbers or Workload Identity Pool prefixes
     /// (`principal://` or `principalSet://`).
@@ -1334,7 +1298,6 @@ struct GcpStsClaims {
 #[derive(Debug, Clone)]
 pub struct GcpStsAdapter {
     config: GcpStsConfig,
-    extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
     freshness: FreshnessPolicy,
@@ -1346,7 +1309,6 @@ impl GcpStsAdapter {
     pub fn new(config: GcpStsConfig) -> Self {
         Self {
             config,
-            extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
             freshness: DEFAULT_FEDERATED_FRESHNESS,
@@ -1367,13 +1329,6 @@ impl GcpStsAdapter {
     #[must_use]
     pub const fn freshness(&self) -> &FreshnessPolicy {
         &self.freshness
-    }
-
-    /// Configures additional allowlisted companion audiences alongside `config.audience`.
-    #[must_use]
-    pub fn with_allowed_audiences(mut self, audiences: BTreeSet<String>) -> Self {
-        self.extra_audiences = audiences;
-        self
     }
 
     /// Sets the bounded replay guard entry capacity (clamped to [`MAX_REPLAY_ENTRIES`]).
@@ -1410,7 +1365,7 @@ impl GcpStsAdapter {
         if claims.iss != self.config.issuer {
             return Err(FederationError::IssuerMismatch);
         }
-        check_audience(&claims.aud, &self.config.audience, &self.extra_audiences)?;
+        check_audience(&claims.aud, &self.config.audience)?;
         if !is_clean_identifier(&claims.sub)
             || !self
                 .config

@@ -76,3 +76,30 @@ is for the architecture specification to choose a code outside −32768 to
   response path with one shape to inspect and record.
 - A tool server that relies on a method outside the allowlist cannot be
   fronted.
+
+## Amendment (2026-12-09): the refusal code is −31080 everywhere
+
+The section "Specification issue: −32080" above is kept as history. CR-25
+moved the MCP adapter's own codes into the application block −31000 to −31099,
+which lies outside the range JSON-RPC 2.0 reserves (−32768 to −32000) and so
+outside the range in which MCP 2026-07-28 forbids an implementation to define
+codes of its own; the refusal, the
+pending group approval and the unknown outcome are −31080, the
+specification's `80` with the block changed. That left two constants that
+disagreed: `tatarus_mcp::GATEWAY_REFUSAL_CODE` at −31080 on the wire, and
+`tatarus_core::JSONRPC_REFUSAL`, which `Reason::jsonrpc_code` returns and
+`tatarus-envoy` and `tatarus-approval` use, still at the specification's
+−32080.
+
+This amendment moves `tatarus_core::JSONRPC_REFUSAL` to −31080 as well, so
+that every path that answers inside JSON-RPC gives the same code: the MCP
+adapter's table, the Envoy immediate response and the approval ticket's
+`GroupPending` reply. The constant's documentation states the block and the
+reason for it; `tests/reason_statuses.rs` pins the value, that it is outside
+the reserved range, and that no reason enters the reserved range with a code
+of the gateway's own. −32020 (header and body disagree) and −32042 (URL
+elicitation) keep the values MCP defines for them.
+
+The specification text still names −32080; open question C-3 and spec issue
+S4 remain open for the owner's choice of wording. Deviation D14 records the
+state as built: the specification's code is not emitted anywhere.
