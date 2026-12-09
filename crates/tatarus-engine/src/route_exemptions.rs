@@ -33,9 +33,47 @@ pub struct RouteExemption {
 /// Each entry maps one [`RouteId`] to the set of [`RuleId`]s that should not
 /// apply when a request arrives on that route. Platform floor rules cannot
 /// be added.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(into = "RouteExemptionIndexRaw")]
 pub struct RouteExemptionIndex {
     entries: BTreeMap<RouteId, BTreeSet<RuleId>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RouteExemptionIndexRaw {
+    entries: BTreeMap<RouteId, BTreeSet<RuleId>>,
+}
+
+impl From<RouteExemptionIndex> for RouteExemptionIndexRaw {
+    fn from(idx: RouteExemptionIndex) -> Self {
+        Self {
+            entries: idx.entries,
+        }
+    }
+}
+
+impl TryFrom<RouteExemptionIndexRaw> for RouteExemptionIndex {
+    type Error = ExemptionError;
+
+    fn try_from(raw: RouteExemptionIndexRaw) -> Result<Self, ExemptionError> {
+        for rules in raw.entries.values() {
+            for rule in rules {
+                if rule.is_platform() {
+                    return Err(ExemptionError::FloorRuleExempted);
+                }
+            }
+        }
+        Ok(Self {
+            entries: raw.entries,
+        })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RouteExemptionIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RouteExemptionIndexRaw::deserialize(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
 }
 
 impl RouteExemptionIndex {

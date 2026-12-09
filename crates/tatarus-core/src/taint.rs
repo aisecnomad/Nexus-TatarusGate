@@ -266,11 +266,14 @@ impl ScopedTaint {
         now: UnixMillis,
         actor: String,
     ) -> bool {
-        let removed = self.tree_labels.remove(label)
-            || self
-                .field_labels
-                .values_mut()
-                .any(|labels| labels.remove(label));
+        let removed_tree = self.tree_labels.remove(label);
+        let mut removed_field = false;
+        for labels in self.field_labels.values_mut() {
+            if labels.remove(label) {
+                removed_field = true;
+            }
+        }
+        let removed = removed_tree || removed_field;
         if removed {
             self.declassifications.push(Declassification {
                 label: label.clone(),
