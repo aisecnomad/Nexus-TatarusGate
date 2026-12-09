@@ -265,3 +265,14 @@ attacks that held.
   holder of the key makes.
 - After a restart, every proof is refused for 10 s, and a client whose clock
   runs more than 10 s fast is refused until it corrects it (known limit E2).
+
+## Amendment 2026-12-09: the edge's leeway is the outside-party rule (CR-18)
+
+The leeway for `iat`, `nbf` and `auth_time` falls from 60 s to 30 s by
+default: `tatarus_core::freshness::FreshnessPolicy::OUTSIDE_PARTY`, the rule
+the federation adapters and the security event receiver apply to the same
+identity providers. A token whose `iat` is 31 to 60 s ahead was taken at the
+edge and refused by federation; one provider is now judged by one rule. The
+cap (5 min) and the expiry leeway (none by default, at most 30 s) are
+unchanged. An adversarial review found the mismatch.
+

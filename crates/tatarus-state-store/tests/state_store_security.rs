@@ -14,9 +14,9 @@ use tatarus_core::{
     PersonId, Sha256Digest, SpiffeId, Subject, TaintFlags, TicketId, Txn, UnixMillis,
 };
 use tatarus_state_store::{
-    ClusterDbState, ErasableSubjectDirectory, FencedTokenDatabase, MintTransaction,
-    PRIMARY_LOSS_TREE_SURVIVAL, ReplayCacheError, StateStoreError, StoreDeploymentConfig,
-    StoreEncryptionConfig, TopologyError, TxnRecord, VolatileReplayCache,
+    ClusterDbState, ErasableSubjectDirectory, FencedTokenDatabase, MAX_REPLAY_CLOCK_SKEW,
+    MintTransaction, PRIMARY_LOSS_TREE_SURVIVAL, ReplayCacheError, StateStoreError,
+    StoreDeploymentConfig, StoreEncryptionConfig, TopologyError, TxnRecord, VolatileReplayCache,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -494,12 +494,25 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
         ),
         Err(ReplayCacheError::PredatesFailoverRebuild)
     );
-    // Fresh proof created at or after rebuild succeeds.
+    // A proof created at the rebuild could have been accepted up to the skew before
+    // it, in the cache the rebuild cleared, so it is refused too; one created a skew
+    // after the rebuild succeeds.
+    assert_eq!(
+        cache.check_and_record(
+            &replay_actor(),
+            d2,
+            rebuild_ts,
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(2),
+            T0.plus(Duration::from_secs(11)),
+        ),
+        Err(ReplayCacheError::PredatesFailoverRebuild)
+    );
     cache
         .check_and_record(
             &replay_actor(),
             d2,
-            rebuild_ts,
+            rebuild_ts.plus(MAX_REPLAY_CLOCK_SKEW),
             T0.plus(Duration::from_secs(60)),
             Duration::from_millis(2),
             T0.plus(Duration::from_secs(11)),
@@ -646,7 +659,7 @@ fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
 #[test]
 fn enforces_quorum_unavailable_call_budget_exhaustion_replay_bounds_and_valkey_canonicalization() {
     use tatarus_core::Sha256Digest;
-    use tatarus_state_store::{MAX_REPLAY_CLOCK_SKEW, MAX_REPLAY_PROOF_TTL};
+    use tatarus_state_store::MAX_REPLAY_PROOF_TTL;
 
     // 1. `AG-AUD-035`: Call budget exhaustion and 2-of-3 quorum loss fail closed.
     let (mut db, lease) = FencedTokenDatabase::new(
@@ -1037,4 +1050,57 @@ fn a_failover_onto_the_only_zone_left_is_refused_and_changes_nothing() {
     let promoted = db.complete_failover("pg-primary-az3", "az-3").unwrap();
     assert!(promoted.epoch() > lease.epoch());
     assert_eq!(db.db_state(), ClusterDbState::Healthy);
+}
+
+#[test]
+fn a_forward_dated_proof_seen_before_a_rebuild_is_not_accepted_again_after_it() {
+    // Review finding: the failover guard compared a proof's claimed creation time with
+    // the rebuild, but a proof dated up to the skew ahead is accepted that much before
+    // its creation time. Seen, then a rebuild before its creation time, then replayed:
+    // the replay was accepted (`DEP-093`).
+    let mut cache = VolatileReplayCache::new(T0);
+    let latency = Duration::from_millis(2);
+    let first_seen = T0.plus(Duration::from_secs(10));
+    let created = first_seen.plus(MAX_REPLAY_CLOCK_SKEW);
+    let expires = created.plus(Duration::from_secs(60));
+    let digest = Sha256Digest::from_bytes([0x5a; 32]);
+    cache
+        .check_and_record(
+            &replay_actor(),
+            digest,
+            created,
+            expires,
+            latency,
+            first_seen,
+        )
+        .unwrap();
+    assert_eq!(
+        cache.check_and_record(
+            &replay_actor(),
+            digest,
+            created,
+            expires,
+            latency,
+            first_seen.plus(Duration::from_millis(100)),
+        ),
+        Err(ReplayCacheError::ReplayDetected)
+    );
+
+    let rebuild = first_seen.plus(Duration::from_millis(500));
+    assert!(
+        rebuild < created,
+        "the rebuild precedes the claimed creation time"
+    );
+    cache.rebuild_after_failover(rebuild);
+    assert_eq!(
+        cache.check_and_record(
+            &replay_actor(),
+            digest,
+            created,
+            expires,
+            latency,
+            rebuild.plus(Duration::from_millis(100)),
+        ),
+        Err(ReplayCacheError::PredatesFailoverRebuild)
+    );
 }

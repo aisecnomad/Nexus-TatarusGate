@@ -101,8 +101,10 @@ impl FreshnessPolicy {
     /// The cluster's heartbeat holds only its own nodes to a second, so a
     /// party outside it gets [`Self::OUTSIDE_PARTY_MAX_SKEW_AHEAD`]. Expiry
     /// still gets no leeway. Every verifier of an outside party's clock
-    /// starts here, so one identity provider is judged by one rule whether
-    /// it sends a token or an event.
+    /// defaults to it: the edge's access tokens (`tatarus-edge-auth`), the
+    /// federation adapters, the security event receiver and partner
+    /// messages, so one identity provider is judged by one rule whether it
+    /// sends an access token, an identity token or an event.
     pub const OUTSIDE_PARTY: Self = Self {
         max_skew_ahead: Self::OUTSIDE_PARTY_MAX_SKEW_AHEAD,
         expiry_leeway: Self::DEFAULT_EXPIRY_LEEWAY,

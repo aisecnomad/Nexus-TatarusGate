@@ -23,7 +23,7 @@ const DAY: u64 = 24 * 60 * 60;
 /// most that can be configured rather than a week.
 #[test]
 fn every_limit_has_the_value_adr_0025_gives() {
-    assert_eq!(DEFAULT_LEEWAY, Duration::from_secs(60));
+    assert_eq!(DEFAULT_LEEWAY, Duration::from_secs(30));
     assert_eq!(MAX_LEEWAY, Duration::from_secs(300));
     assert_eq!(DEFAULT_EXP_LEEWAY, Duration::ZERO);
     assert_eq!(MAX_EXP_LEEWAY, Duration::from_secs(30));
@@ -141,11 +141,11 @@ fn an_issuer_may_pin_exactly_eight_keys() {
 #[test]
 fn a_sign_in_exactly_a_leeway_ahead_is_accepted() {
     let mut claims = claims(OKTA);
-    claims["auth_time"] = json!(NOW_SECS + 60);
+    claims["auth_time"] = json!(NOW_SECS + 30);
     let token = okta_token(&claims);
     let config = config();
     let verified = verify_access_token(&token, &config, now()).unwrap();
-    assert_eq!(verified.auth_time(), Some(secs(60)));
+    assert_eq!(verified.auth_time(), Some(secs(30)));
     assert_eq!(verified.jti(), claims["jti"].as_str().unwrap());
     let debug = format!("{verified:?}");
     assert!(debug.starts_with("VerifiedAccessToken"));

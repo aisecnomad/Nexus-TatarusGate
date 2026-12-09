@@ -1755,3 +1755,64 @@ fn an_adapter_judges_time_by_its_freshness_policy_and_can_be_tightened() {
     let taken = lenient.verify(&token_at(now_s + 6), AuthFlow::TwoLegged, NOW);
     assert!(taken.is_ok(), "{taken:?}");
 }
+
+#[test]
+fn a_token_is_remembered_for_as_long_as_an_expiry_leeway_lets_it_be_taken() {
+    // Review finding: with an expiry leeway the adapter took a token until
+    // `exp` plus the leeway, but the replay guard forgot it at `exp`, so the
+    // same token was taken again and again inside the leeway.
+    use tatarus_core::freshness::FreshnessPolicy;
+
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut aws_keys = PinnedKeySet::new();
+    aws_keys.insert("aws-k1", key.public_key()).unwrap();
+    let config = AwsStsConfig {
+        issuer: "https://sts.us-east-1.amazonaws.com".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_account_roles: BTreeSet::from([(
+            "123456789012".to_owned(),
+            "TatarusAgentRole".to_owned(),
+        )]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys: aws_keys,
+    };
+    let leeway = Duration::from_secs(30);
+    let adapter = AwsStsAdapter::new(config)
+        .with_freshness(FreshnessPolicy::new(Duration::from_secs(30), leeway).unwrap());
+    let now_s = NOW.as_secs();
+    let exp = now_s + 10;
+    let token = sign_jwt(
+        &key,
+        "aws-k1",
+        &json!({
+            "iss": "https://sts.us-east-1.amazonaws.com",
+            "aud": "tatarus-gateway",
+            "account": "123456789012",
+            "arn": "arn:aws:sts::123456789012:assumed-role/TatarusAgentRole/pod-01",
+            "jti": "jti-leeway",
+            "iat": exp - 600,
+            "exp": exp,
+        }),
+    );
+    let at = |secs: i64| UnixMillis::from_secs(secs);
+
+    assert!(adapter.verify(&token, AuthFlow::TwoLegged, NOW).is_ok());
+    for replay_at in [now_s + 1, exp, exp + 1, exp + 29] {
+        assert_eq!(
+            adapter
+                .verify(&token, AuthFlow::TwoLegged, at(replay_at))
+                .unwrap_err(),
+            FederationError::ReplayDetected,
+            "replayed at exp{:+}",
+            replay_at - exp
+        );
+    }
+    // Past the leeway the token is out of its window, remembered or not.
+    assert_eq!(
+        adapter
+            .verify(&token, AuthFlow::TwoLegged, at(exp + 30))
+            .unwrap_err(),
+        FederationError::TimeWindow
+    );
+}

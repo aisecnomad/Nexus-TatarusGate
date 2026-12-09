@@ -29,12 +29,15 @@ pub const MAX_KID_LEN: usize = 256;
 /// token issued a second from now is not refused as issued in the future.
 /// It is never applied to `exp`, whose leeway is [`DEFAULT_EXP_LEEWAY`].
 ///
-/// This is the edge's own default, wider than
-/// [`FreshnessPolicy::DEFAULT_MAX_SKEW_AHEAD`]: the tokens the edge judges
-/// come from an outside identity provider whose clock the product does not
-/// discipline, where the one-second default is for credentials minted
-/// inside the cluster.
-pub const DEFAULT_LEEWAY: Duration = Duration::from_secs(60);
+/// It is the skew of [`FreshnessPolicy::OUTSIDE_PARTY`], thirty seconds,
+/// wider than [`FreshnessPolicy::DEFAULT_MAX_SKEW_AHEAD`]: the tokens the
+/// edge judges come from an outside identity provider whose clock the
+/// product does not discipline, where the one-second default is for
+/// credentials minted inside the cluster. The federation adapters and the
+/// security event receiver judge the same providers by the same rule, so a
+/// token is not fresh at one gate and refused at the next (CR-18; it was
+/// 60 s until then).
+pub const DEFAULT_LEEWAY: Duration = FreshnessPolicy::OUTSIDE_PARTY_MAX_SKEW_AHEAD;
 /// The most clock leeway that may be configured for `iat`, `nbf` and
 /// `auth_time`: the product-wide cap [`FreshnessPolicy::MAX_SKEW_AHEAD`].
 /// RFC 9068 section 4 allows "some small leeway, usually no more than a few

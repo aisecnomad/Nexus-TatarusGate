@@ -19,14 +19,18 @@ pub const MAX_REPLAY_PROOF_TTL: Duration = Duration::from_secs(300);
 pub const MAX_REPLAY_CLOCK_SKEW: Duration = REPLAY_PROOF_FRESHNESS.max_skew_ahead();
 
 /// The clock rule the cache judges a proof's creation and expiry by (CR-18):
-/// thirty seconds ahead, no leeway on expiry.
+/// one second ahead, the in-cluster default, and no leeway on expiry.
 ///
 /// The cache is the backstop behind the proof's verifier, which holds a
-/// workload's exchange proof to 500 ms (`tatarus_exchange_proof::PROOF_FRESHNESS`).
-/// It is looser on purpose: it must never refuse a proof the verifier took,
-/// and its skew only bounds how long an entry can be held
-/// (creation skew plus [`MAX_REPLAY_PROOF_TTL`]).
-pub const REPLAY_PROOF_FRESHNESS: FreshnessPolicy = FreshnessPolicy::OUTSIDE_PARTY;
+/// workload's exchange proof to 500 ms (`tatarus_exchange_proof::PROOF_FRESHNESS`),
+/// so one second never refuses a proof the verifier took. The skew is not
+/// only a bound on how long an entry is held: a proof dated `skew` ahead can
+/// be accepted `skew` before its creation time, so the failover guard must
+/// refuse every proof created less than `skew` after a rebuild (see
+/// [`VolatileReplayCache::check_and_record`]). The wider the skew, the longer
+/// every new proof is refused after a failover; it was 30 s until a review
+/// showed a forward-dated proof replayed across a rebuild.
+pub const REPLAY_PROOF_FRESHNESS: FreshnessPolicy = FreshnessPolicy::DEFAULT;
 
 /// Hard upper bound on live entries tracked by [`VolatileReplayCache`] (`NTG-SWARM-025`).
 pub const MAX_REPLAY_CACHE_ENTRIES: usize = 65_536;
@@ -113,7 +117,8 @@ impl ReplayCacheError {
 ///   and NEVER accepts unchecked (`DEP-092`, `DEP-153`).
 /// - After any failover or rebuild (`rebuild_after_failover(now)`), clears volatile
 ///   entries and monotonically advances `rebuilt_at = max(rebuilt_at, now)` so ANY
-///   proof created before `rebuilt_at` is refused (`DEP-093`).
+///   proof created before `rebuilt_at` plus [`REPLAY_PROOF_FRESHNESS`]'s skew is
+///   refused: such a proof could have been accepted before the rebuild (`DEP-093`).
 /// - Bounds the entries one workload may hold at
 ///   [`MAX_REPLAY_ENTRIES_PER_WORKLOAD`] beside the global
 ///   [`MAX_REPLAY_CACHE_ENTRIES`], keeps the last [`REPLAY_RESERVED_ENTRIES`]
@@ -229,14 +234,21 @@ impl VolatileReplayCache {
         if !self.reachable || observed_latency > VALKEY_DEADLINE {
             return Err(ReplayCacheError::Unavailable503);
         }
-        if proof_created_at.0 < self.rebuilt_at.0 {
-            return Err(ReplayCacheError::PredatesFailoverRebuild);
-        }
         if proof_expires_at.0 <= proof_created_at.0
             || REPLAY_PROOF_FRESHNESS.is_not_yet_valid(proof_created_at, now)
             || proof_expires_at.since(proof_created_at) > MAX_REPLAY_PROOF_TTL
         {
             return Err(ReplayCacheError::InvalidProofWindow);
+        }
+        // A proof is acceptable from `skew` before its creation time, so one
+        // created less than `skew` after the rebuild may have been seen
+        // before it, in the cache the rebuild cleared (`DEP-093`).
+        if proof_created_at
+            .minus(REPLAY_PROOF_FRESHNESS.max_skew_ahead())
+            .0
+            < self.rebuilt_at.0
+        {
+            return Err(ReplayCacheError::PredatesFailoverRebuild);
         }
         if REPLAY_PROOF_FRESHNESS.is_expired(proof_expires_at, now) {
             return Err(ReplayCacheError::ExpiredProof);

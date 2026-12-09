@@ -83,9 +83,9 @@ proptest! {
             Some(TokenRefusal::MalformedClaims)
         } else if at >= exp {
             Some(TokenRefusal::Expired)
-        } else if iat > at + 60 {
+        } else if iat > at + 30 {
             Some(TokenRefusal::IssuedInFuture)
-        } else if nbf.is_some_and(|nbf| nbf > at + 60) {
+        } else if nbf.is_some_and(|nbf| nbf > at + 30) {
             Some(TokenRefusal::NotYetValid)
         } else if exp - iat > 3_600 {
             Some(TokenRefusal::LifetimeTooLong)

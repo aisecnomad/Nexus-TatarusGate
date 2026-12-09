@@ -682,8 +682,12 @@ impl EntraAdapter {
         )?;
         let subject_key =
             JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
-        self.replay
-            .check_and_record(replay_key, subject_key, expires_at, now)?;
+        self.replay.check_and_record(
+            replay_key,
+            subject_key,
+            expires_at.plus(self.freshness.expiry_leeway()),
+            now,
+        )?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Entra,
             flow: expected_flow,
@@ -851,8 +855,12 @@ impl OktaAdapter {
         )?;
         let subject_key =
             JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
-        self.replay
-            .check_and_record(replay_key, subject_key, expires_at, now)?;
+        self.replay.check_and_record(
+            replay_key,
+            subject_key,
+            expires_at.plus(self.freshness.expiry_leeway()),
+            now,
+        )?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Okta,
             flow: expected_flow,
@@ -1066,8 +1074,12 @@ impl KeycloakAdapter {
         )?;
         let subject_key =
             JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &principal);
-        self.replay
-            .check_and_record(replay_key, subject_key, expires_at, now)?;
+        self.replay.check_and_record(
+            replay_key,
+            subject_key,
+            expires_at.plus(self.freshness.expiry_leeway()),
+            now,
+        )?;
         Ok(FederatedIdentity {
             provider: ProviderKind::Keycloak,
             flow: expected_flow,
@@ -1233,8 +1245,12 @@ impl AwsStsAdapter {
         )?;
         let subject_key =
             JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &claims.arn);
-        self.replay
-            .check_and_record(replay_key, subject_key, expires_at, now)?;
+        self.replay.check_and_record(
+            replay_key,
+            subject_key,
+            expires_at.plus(self.freshness.expiry_leeway()),
+            now,
+        )?;
         Ok(FederatedIdentity {
             provider: ProviderKind::AwsSts,
             flow: AuthFlow::TwoLegged,
@@ -1387,8 +1403,12 @@ impl GcpStsAdapter {
         )?;
         let subject_key =
             JtiReplayGuard::compute_subject_key(&self.config.namespace, &claims.iss, &claims.sub);
-        self.replay
-            .check_and_record(replay_key, subject_key, expires_at, now)?;
+        self.replay.check_and_record(
+            replay_key,
+            subject_key,
+            expires_at.plus(self.freshness.expiry_leeway()),
+            now,
+        )?;
         Ok(FederatedIdentity {
             provider: ProviderKind::GcpSts,
             flow: AuthFlow::TwoLegged,

@@ -243,11 +243,11 @@ fn expiry_and_issue_times_hold_within_the_leeway() {
         })
     };
     assert_eq!(check(&ahead(1)), Ok(()));
-    assert_eq!(check(&ahead(60)), Ok(()));
-    assert_eq!(check(&ahead(61)), Err(TokenRefusal::IssuedInFuture));
+    assert_eq!(check(&ahead(30)), Ok(()));
+    assert_eq!(check(&ahead(31)), Err(TokenRefusal::IssuedInFuture));
     // To the millisecond: an `iat` exactly the leeway ahead is taken, and
     // one millisecond further ahead (a clock one millisecond earlier) is not.
-    let exactly = ahead(60);
+    let exactly = ahead(30);
     assert_eq!(check_at(&exactly, secs(0)), Ok(()));
     assert_eq!(
         check_at(&exactly, UnixMillis(secs(0).as_millis() + 1)),
@@ -261,8 +261,8 @@ fn expiry_and_issue_times_hold_within_the_leeway() {
     // nbf at most a leeway ahead.
     let nbf = |offset: i64| okta_with(|claims| claims["nbf"] = json!(NOW_SECS + offset));
     assert_eq!(check(&nbf(1)), Ok(()));
-    assert_eq!(check(&nbf(60)), Ok(()));
-    assert_eq!(check(&nbf(61)), Err(TokenRefusal::NotYetValid));
+    assert_eq!(check(&nbf(30)), Ok(()));
+    assert_eq!(check(&nbf(31)), Err(TokenRefusal::NotYetValid));
 
     // exp after iat, and no longer after it than the issuer may issue: an
     // hour by default (issuer A sets nothing), to the second.
@@ -289,7 +289,7 @@ fn expiry_and_issue_times_hold_within_the_leeway() {
     assert_eq!(verified_at, secs(290));
 
     // auth_time may not be in the future either.
-    let signed_in_later = okta_with(|claims| claims["auth_time"] = json!(NOW_SECS + 61));
+    let signed_in_later = okta_with(|claims| claims["auth_time"] = json!(NOW_SECS + 31));
     assert_eq!(check(&signed_in_later), Err(TokenRefusal::IssuedInFuture));
 }
 

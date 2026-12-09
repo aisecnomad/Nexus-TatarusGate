@@ -186,6 +186,10 @@ pub enum EgressPolicyError {
 /// | IPv4 | `127.0.0.0/8` | loopback |
 /// | IPv4 | `169.254.0.0/16` | link-local, the cloud metadata address `169.254.169.254` included |
 /// | IPv4 | `192.0.0.0/24` | IETF protocol assignments (RFC 6890) |
+/// | IPv4 | `168.63.129.16/32` | Azure's platform endpoint (WireServer), a metadata service outside link-local |
+/// | IPv4 | `198.18.0.0/15` | benchmarking (RFC 2544), not routed on the internet |
+/// | IPv4 | `192.88.99.0/24` | the retired 6to4 relay anycast (RFC 7526) |
+/// | IPv4 | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` | documentation (RFC 5737) |
 /// | IPv4 | `224.0.0.0/4` | multicast |
 /// | IPv4 | `240.0.0.0/4` | reserved, the broadcast address `255.255.255.255` included |
 /// | IPv6 | `::`, `::1` | unspecified, loopback |
@@ -196,6 +200,10 @@ pub enum EgressPolicyError {
 /// | IPv6 | `::/96` | the deprecated IPv4-compatible form, refused whole |
 /// | IPv6 | `64:ff9b::/96`, `2002::/16` | NAT64 and 6to4: judged as the IPv4 address they embed |
 /// | IPv6 | `64:ff9b:1::/48` | local-use NAT64 (RFC 8215) |
+/// | IPv6 | `::ffff:0:0:0/96` | IPv4-translated (RFC 2765): judged as the IPv4 address it carries |
+/// | IPv6 | `2001::/32` | Teredo, refused whole: its server and client fields embed IPv4 addresses, the metadata address included |
+/// | IPv6 | `2001:db8::/32` | documentation (RFC 3849) |
+/// | IPv6 | `100::/64` | discard-only (RFC 6666) |
 ///
 /// Everything else is permitted. A range added with
 /// [`EgressPolicy::allowing`] permits the addresses in it whether or not the
@@ -294,13 +302,16 @@ fn refused_by_default(address: IpAddr) -> bool {
 
 /// The table's IPv4 rows.
 fn refused_v4(address: Ipv4Addr) -> bool {
-    let [a, b, c, _] = address.octets();
+    let [a, b, c, d] = address.octets();
     match a {
         0 | 10 | 127 => true,
         100 => (64..=127).contains(&b),
+        168 => [b, c, d] == [63, 129, 16],
         169 => b == 254,
         172 => (16..=31).contains(&b),
-        192 => b == 168 || (b == 0 && c == 0),
+        192 => b == 168 || (b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99),
+        198 => b == 18 || b == 19 || (b == 51 && c == 100),
+        203 => b == 0 && c == 113,
         224..=255 => true,
         _ => false,
     }
@@ -332,6 +343,21 @@ fn refused_v6(address: Ipv6Addr) -> bool {
     }
     // The deprecated IPv4-compatible form, ::/96 (RFC 4291 section 2.5.5.1).
     if [s0, s1, s2, s3, s4, s5] == [0; 6] {
+        return true;
+    }
+    // IPv4-translated, ::ffff:0:0:0/96 (RFC 2765): the IPv4 address is the
+    // last 32 bits.
+    if [s0, s1, s2, s3, s4, s5] == [0, 0, 0, 0, 0xffff, 0] {
+        return refused_v4(embedded(s6, s7));
+    }
+    // Teredo, 2001::/32 (RFC 4380), refused whole: it reaches an IPv4 host
+    // through a relay, and both of its IPv4 fields are the sender's to choose.
+    // Documentation, 2001:db8::/32 (RFC 3849).
+    if s0 == 0x2001 && (s1 == 0 || s1 == 0x0db8) {
+        return true;
+    }
+    // Discard-only, 100::/64 (RFC 6666).
+    if [s0, s1, s2, s3] == [0x0100, 0, 0, 0] {
         return true;
     }
     // Link-local fe80::/10, site-local fec0::/10, unique local fc00::/7,
@@ -380,6 +406,15 @@ mod tests {
         "172.31.255.255",
         "192.0.0.0",
         "192.0.0.255",
+        "168.63.129.16",
+        "198.18.0.0",
+        "198.19.255.255",
+        "192.88.99.0",
+        "192.88.99.255",
+        "192.0.2.0",
+        "192.0.2.255",
+        "198.51.100.1",
+        "203.0.113.1",
         "192.168.0.0",
         "192.168.255.255",
         "224.0.0.1",
@@ -410,6 +445,18 @@ mod tests {
         "::ffff:192.168.0.1",
         "::ffff:224.0.0.1",
         "::ffff:255.255.255.255",
+        "::ffff:168.63.129.16",
+        // IPv4-translated forms of refused IPv4 addresses.
+        "::ffff:0:a9fe:a9fe",
+        "::ffff:0:7f00:1",
+        // Teredo, whatever it carries (here the metadata address as server and
+        // client), documentation and discard-only.
+        "2001:0:a9fe:a9fe::5601:5601",
+        "2001::1",
+        "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+        "2001:db8::1",
+        "100::1",
+        "100::ffff:ffff:ffff:ffff",
         // The deprecated IPv4-compatible form, whatever it carries.
         "::7f00:1",
         "::8.8.8.8",
@@ -442,23 +489,36 @@ mod tests {
         "172.15.255.255",
         "172.32.0.0",
         "192.0.1.0",
+        "192.0.3.0",
+        "168.63.129.15",
+        "168.63.129.17",
+        "198.17.255.255",
+        "198.20.0.0",
+        "192.88.98.255",
+        "192.88.100.0",
+        "198.51.99.255",
+        "198.51.101.0",
+        "203.0.112.255",
+        "203.0.114.0",
         "192.167.255.255",
         "192.169.0.0",
-        "203.0.113.1",
         "223.255.255.255",
         "2001:4860:4860::8888",
         "2606:4700::1111",
-        "2001:db8::1",
         "fe7f:ffff::1",
         "fe00::1",
         "fbff:ffff::1",
         "::ffff:8.8.8.8",
-        "::ffff:203.0.113.9",
+        "::ffff:203.0.114.9",
+        "::ffff:0:808:808",
+        "2001:1::1",
+        "2001:db9::1",
+        "100:0:0:1::1",
         "64:ff9b::808:808",
-        "64:ff9b::cb00:7101",
+        "64:ff9b::cb00:7201",
         "64:ff9b:2::1",
         "2002:808:808::",
-        "2002:cb00:7101::1",
+        "2002:cb00:7201::1",
     ];
 
     #[test]
