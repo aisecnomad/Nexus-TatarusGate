@@ -13,9 +13,9 @@ It is for platform and security teams that must let autonomous agents act in pro
 
 The design rests on one premise. No model reliably separates data from instructions against an adaptive attacker, so the security boundary cannot live inside the model.
 
-The guarantees below hold for traffic that crosses an enforcement point on a configured route, in a deployment that meets the conditions this document states: egress from governed workloads is denied by default, credentials come only from the vault, and the acceptance tests in the Control matrix tab pass for the release in use. Traffic that never reaches an enforcement point is outside them. Finding it is the discovery scanner's job.
+The guarantees below hold for traffic that crosses an enforcement point on a configured route, in a deployment that meets the conditions this document states: egress from governed workloads is denied by default, credentials come only from the vault, and the acceptance tests in the [Control matrix](control-matrix.md) pass for the release in use. Traffic that never reaches an enforcement point is outside them. Finding it is the discovery scanner's job.
 
-> **Note.** The Control matrix tab is not yet published in this repository ([open questions](open-questions.md) C-1). Until it is, its acceptance tests cannot be run from here, the condition above cannot be checked, and the guarantees table below is informative only. The later references to the tab in this document stand as written and point at the same missing material.
+> **Note.** The source's Control matrix tab was not supplied ([open questions](open-questions.md) C-1). The [Control matrix](control-matrix.md) in this repository is written from the code on this branch, one row per guarantee below, and every reference to the tab in this document points at it. Every row has at least one named test for its mechanism, and none is shown on a running gateway, because none is built. These have no test: row 3's bound, a fast path under 100 ms; part of row 4's mechanism, a display the approval broker cannot alter (only the template is tested); row 5's bounds, under 1 s p99 in the cluster and 5 s across clusters. Two of the three conditions above, egress denied by default and credentials only from the vault, are deployment conditions with no test here, and no release gate runs the matrix's tests.
 
 
 | Guarantee | Mechanism | Bound |
@@ -695,7 +695,7 @@ That reading of an annotation is TatarusGate's own, so it is pinned down in four
 
 - The semantics carry a version. Every bundle names its annotationSemantics version, and an Engine refuses a bundle whose version it does not implement.
 - One library evaluates. The publish-time checker, the CI scenarios and the running Engine link the same evaluation library. A proof about one is a proof about the others.
-- Scenarios are a required check. The enumerated policy scenarios in the Control matrix tab run on every change to a bundle or to the library, together with three known-bad patterns: an operator that does not parse, a forbid that reads an optional attribute without a guard, and a guard written with ||, which the validator rejects.
+- Scenarios are a required check. The enumerated policy scenarios in the [Control matrix](control-matrix.md) run on every change to a bundle or to the library, together with three known-bad patterns: an operator that does not parse, a forbid that reads an optional attribute without a guard, and a guard written with ||, which the validator rejects.
 - Standardisation is pursued upstream. A proposal for a first-class third effect in Cedar is tracked under Open questions. The design does not depend on it.
 Approval facts enter the context only from an assertion the Engine has verified. A team policy cannot set them.
 
@@ -1892,7 +1892,7 @@ Two failures at once. The table takes one compromise at a time, with the agent a
 | ASI09 Human-agent trust exploitation | Approval of raw arguments on an origin of its own, an independent notice, code entry, rate limits and drills | A human who approves a harmful request that was shown accurately. A lying signing page, for approvals in compare mode |
 | ASI10 Rogue agents | A named owner and an expiry for every agent, behaviour detection, the kill switch, discovery scans | Agents that never touch an enforcement point, until discovery. Work that a backend accepted before the kill |
 
-The Control matrix tab lists the evidence an auditor can ask for under each risk, and a mapping to NIST SP 800-53.
+The [Control matrix](control-matrix.md) lists the evidence an auditor can ask for under each risk, and a mapping to NIST SP 800-53.
 
 The product does not solve manipulation of the model itself, covert channels inside output that policy allows, or traffic that never reaches it.
 
@@ -2345,8 +2345,8 @@ TatarusGate is a control and a source of evidence. It is not a certificate, and 
 |---|---|---|
 | Build integrity | Provenance at the SLSA Build level that each release proves, with L3 as the target, a signed bill of materials and a reproducible second build, all verifiable by the customer | Freedom from vulnerabilities |
 | Cryptography | The FIPS build links a validated module. Root keys sit in a key manager validated to FIPS 140-3 Level 3 | A validated product. Cryptography done outside the module is not covered |
-| OWASP agentic risks | A control, a piece of evidence and at least one acceptance test for each of ASI01 to ASI10 | That any risk is eliminated. Residual risks are listed in the Control matrix tab |
-| NIST SP 800-53 | A mapping of controls to mechanisms, in the Control matrix tab. A FedRAMP assessment can take it as input | An assessment, or a FedRAMP authorisation. The mapping helps an assessor and does not replace one |
+| OWASP agentic risks | A control, a piece of evidence and at least one acceptance test for each of ASI01 to ASI10 | That any risk is eliminated. Residual risks are listed in the [Control matrix](control-matrix.md) |
+| NIST SP 800-53 | A mapping of controls to mechanisms, in the [Control matrix](control-matrix.md). A FedRAMP assessment can take it as input | An assessment, or a FedRAMP authorisation. The mapping helps an assessor and does not replace one |
 | SOC 2 and ISO/IEC 27001 | A mapping, a shared-responsibility table and an evidence pack | A report or a certificate for the product |
 | EU AI Act | Evidence for record-keeping, human oversight and cybersecurity duties | A conformity assessment, or a view on whether a system is high-risk |
 
@@ -2376,7 +2376,7 @@ TatarusGate is software the organisation runs. Its auditors therefore see three 
 |---|---|---|
 | SOC 2 trust services criteria | Logical access (CC6), system operations (CC7), change management (CC8), vendor risk (CC9.2), availability (A1), confidentiality (C1) | Receipts, policy history with signers, registry inventory, drill results, the availability measurements |
 | ISO/IEC 27001:2022 Annex A | Access and identity (5.15 to 5.18, 8.2 to 8.5), suppliers and the ICT supply chain (5.19 to 5.23), incidents and continuity (5.24 to 5.30), records and personal data (5.33, 5.34), deletion, masking and leakage prevention (8.10 to 8.12), logging, monitoring and clocks (8.15 to 8.17), cryptography (8.24), secure development and change (8.25 to 8.32) | The same, plus key ceremony records and release provenance |
-| NIST SP 800-53 Rev. 5 | See the Control matrix tab | See the Control matrix tab |
+| NIST SP 800-53 Rev. 5 | See the [Control matrix](control-matrix.md) | See the [Control matrix](control-matrix.md) |
 | EU AI Act, Regulation (EU) 2024/1689 | Article 12, record-keeping: receipts record each decision automatically. Article 14, human oversight: approval of the exact action, autonomy levels and the kill switch. Article 15, accuracy, robustness and cybersecurity: policy outside the model, inspection, supply-chain admission and the published auditor quality bar. Articles 19 and 26: logs kept at least six months, against a default of 400 days | Receipts and checkpoints, approval records, kill-drill series, the auditor's measured results |
 | ISO/IEC 42001:2023 | Operation and monitoring (A.6.2.6), event logs (A.6.2.8), responsible use (A.9), suppliers (A.10.3) | Registry inventory, receipts, policy history |
 | NIST AI RMF 1.0 and its generative AI profile | Govern: roles and two-person rules. Map: the Registry as inventory. Measure: acceptance tests, the adaptive attack loop, drills. Manage: policy, approval, kill | The acceptance test results published with each release |
@@ -2457,7 +2457,7 @@ The three coloured diamonds are the releases. The grey one after Phase 0 is wher
 | 4 Modes, memory and vault. Months 13 to 16 | The boundary sidecar, with its three conditions tested on each supported CNI, and the devcontainer proxy. Middleware adapters for LangGraph and the OpenAI Agents SDK. Tool hooks for Claude Code and Codex CLI, with the offline workstation profile. The memory guard with owner scopes and trust partitions, in its own database. Skill scanning, pinning and the check at load. The native Token Vault. Images through OCR, with a vision-language judge as an opt-in adapter. Qualification of Envoy Gateway, Agent Router and Istio ambient. The cross-region replica and the first regional failover | 6, 10, 12, 13 | Hook and sidecar coverage reconciles with gateway traffic. Memory partitions hold under attack. Errors deny in all four modes. A regional failover meets its targets |
 | 5 Governance, MNPI and the full matrix. Months 17 to 20. Release 2 | AgentBOM compilation and verification, in audit mode and then enforcing. The inventory and findings loop with the discovery scanner, under the automation budget. MNPI barriers, the silent watch list with its store lifecycle, and the processing-domain matrix. The remaining middleware adapters and hook translators. Audio and video conversion. The erasure orchestrator. The FIPS build. A four-week soak, game days and an outside red team | 3, 6, 7, 12 | An unsigned or altered AgentBOM never reaches configuration, and neither does an image whose provenance names a builder the namespace does not pin. An unapproved agent planted in the mesh is found and held within the automation budget, and an incomplete scan holds and revokes nothing. The regression pack passes on the FIPS build. All thirteen capabilities are present |
 
-The Control matrix tab names the phase from which each acceptance test gates a release.
+The [Control matrix](control-matrix.md) names the phase from which each acceptance test gates a release.
 
 
 ### Adopting it in one deployment

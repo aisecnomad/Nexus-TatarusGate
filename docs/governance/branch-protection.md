@@ -57,7 +57,7 @@ The recommended check names the GitHub Actions app (`integration_id` 15368, read
 
 Required approving reviews stay at zero until there is a second maintainer who can review. Requiring a signature on every commit is not in this ruleset. The history is not signed, and turning that rule on now would reject the current contributors. Signed commits and tags belong in the ruleset after the maintainers have published the keys they will sign with.
 
-Code-owner review is not required yet. `CODEOWNERS` names the paths that should gain that requirement when it is turned on.
+Code-owner review is not required yet. The root `CODEOWNERS`, the repository's only one, names the paths that should gain that requirement when it is turned on. The settings the review policy asks for, and the order to apply them in, are in [review-policy.md](review-policy.md).
 
 ## Settings that are not a ruleset
 

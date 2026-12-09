@@ -1,24 +1,39 @@
-# Code owners are consulted only when branch protection requires a review
-# from them. That requirement is off. See docs/governance/branch-protection.md.
+# Code owners. Policy: docs/governance/review-policy.md.
 #
-# The owner listed here is the repository owner.
+# A SECOND OWNER IS NEEDED. Every path below names one person. GitHub never
+# counts an author's own approval, and every change here, including those AI
+# sessions write, is authored under that one person's account, so code-owner
+# review (require_code_owner_review on ruleset 28669761) stays off until a
+# second human with write access is added to every line of this file. Turning
+# it on before then blocks every merge.
+#
+# This is the only CODEOWNERS file. GitHub reads .github/CODEOWNERS before
+# this one, so none may be added there.
 
-/.github/          @aisecnomad
-/CODEOWNERS        @aisecnomad
-/SECURITY.md       @aisecnomad
-/Cargo.toml        @aisecnomad
-/Cargo.lock        @aisecnomad
-/deny.toml         @aisecnomad
-/.gitleaks.toml    @aisecnomad
-/tools/ci/         @aisecnomad
-/crates/           @aisecnomad
-/controller/       @aisecnomad
-/conformance/      @aisecnomad
-/schemas/          @aisecnomad
-/fuzz/             @aisecnomad
-/docs/governance/  @aisecnomad
-/docs/adr/         @aisecnomad
-/docs/spec/        @aisecnomad
-/reference/        @aisecnomad
-/contracts/        @aisecnomad
-/tests/            @aisecnomad
+# Every path.
+*                    @aisecnomad
+
+# The paths where the second owner is needed first: the gates, the code that
+# enforces the invariants, and the documents that say what is claimed.
+/.github/            @aisecnomad
+/CODEOWNERS          @aisecnomad
+/SECURITY.md         @aisecnomad
+/Cargo.toml          @aisecnomad
+/Cargo.lock          @aisecnomad
+/deny.toml           @aisecnomad
+/.gitleaks.toml      @aisecnomad
+/tools/              @aisecnomad
+/crates/             @aisecnomad
+/controller/         @aisecnomad
+/conformance/        @aisecnomad
+/schemas/            @aisecnomad
+/fuzz/               @aisecnomad
+/contracts/          @aisecnomad
+/reference/          @aisecnomad
+/tests/              @aisecnomad
+/docs/governance/    @aisecnomad
+/docs/adr/           @aisecnomad
+/docs/spec/          @aisecnomad
+/docs/kernel/        @aisecnomad
+/docs/traceability/  @aisecnomad
+/docs/security-*.md  @aisecnomad
