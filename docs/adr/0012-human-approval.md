@@ -56,8 +56,17 @@ and a short code that defeats a signing page that lies.
   marked redeemed in the same transaction that mints the token carrying H.
   Nothing leads out of Redeemed, Denied, Expired or Void.
 - **Display.** The signing page and the notice are built by one function
-  from the stored ticket. Every string shown to an approver is bounded and
-  has control and bidirectional-override characters replaced.
+  from the stored ticket alone. The annotations they show are checked and
+  frozen when the ticket is registered. Every character shown is printable
+  ASCII: any other code point is written as a visible `\uXXXX` escape, and an
+  argument name is shown as a quoted JSON string. Each field therefore reads
+  back exactly as the signed text, and two different signed texts never look
+  alike, right-to-left, confusable and canonically equivalent spellings
+  included. That holds for a template that shows each field whole, in a fixed
+  slot, left to right, in a monospace font whose ASCII glyphs can be told
+  apart. Nothing is truncated: a request whose text, notice or annotations
+  exceed the display bounds, or are mostly escapes, is refused when it is
+  registered.
 
 ## Limitations of this release
 

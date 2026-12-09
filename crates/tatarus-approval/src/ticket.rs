@@ -21,7 +21,7 @@ use crate::code::{
     utc_day_for,
 };
 use crate::digest::{ApprovalSubject, PreviewBinding};
-use crate::display::{MAX_DISPLAY_ARGUMENTS, ensure_displayable};
+use crate::display::{DisplayInput, MAX_DISPLAY_ARGUMENTS, ensure_displayable};
 use crate::webauthn::{VerifiedAssertion, encoded_webauthn_challenge};
 
 /// Default ticket lifetime for a single-approver hold (`15 minutes`, `APR-085`).
@@ -126,13 +126,15 @@ pub struct ExclusionContext {
 /// revocation, the people counted as on duty, and the approvers written to the WAL.
 ///
 /// A `PersonId` is opaque text, and one person reaches this module under spellings that
-/// differ in letter case. The Registry indexes approvers by the exact identifier, so it can
-/// enrol `person:alice` and `person:Alice` side by side, each with its own credential and
-/// user handle. An agent's owner, the identity provider's revocation and membership feeds
-/// and the mint log each spell the identifier their own way. The project's rule is that such
-/// spellings name one person (`TG-AUD-098`; `tatarus-trust` counts the signers of a statement
-/// the same way). The key is therefore the identifier with its ASCII letters in lower case,
-/// and nothing in this module compares two people except by comparing their keys.
+/// differ in letter case. The Registry refuses approvers whose identifiers differ only in
+/// letter case (`EM-H5`, `ValidationError::ApproverCaseTwin`), so its approver table holds
+/// one spelling per person. The other sources still spell the identifier their own way: an
+/// agent's owner, the requesting user, the identity provider's revocation and membership
+/// feeds, the mint log, and a later version of the Registry that respells the approver.
+/// The project's rule is that such spellings name one person (`TG-AUD-098`;
+/// `tatarus-trust` counts the signers of a statement the same way), so the fold stays. The
+/// key is the identifier with its ASCII letters in lower case, and nothing in this module
+/// compares two people except by comparing their keys.
 ///
 /// Why that fold, and why it is safe:
 /// - **It is the whole of case folding for this type.** `tatarus-core` admits only ASCII
@@ -145,10 +147,12 @@ pub struct ExclusionContext {
 ///   so no respelling of an identifier is a second approver, an unexcluded approver or an
 ///   unrevoked one.
 /// - **It cannot merge two people into a grant.** Two identifiers share a key only by
-///   differing in case alone, which the rule above defines as one person. A Registry that
-///   nevertheless enrols two humans that way has them counted as one, and that can only
-///   refuse: a duplicate, an exclusion, a revocation, a seat already taken. The key never
-///   confers anything. Authority is still read from the exact identifier, in
+///   differing in case alone, which the rule above defines as one person. The Registry
+///   refuses to enrol two approvers that way (`EM-H5`); should a spelling from another
+///   source (an owner, a feed, the mint log, a later Registry) meet an enrolled approver's
+///   key, the two are counted as one, and that can only refuse: a duplicate, an exclusion,
+///   a revocation, a seat already taken. The key never confers anything. Authority is
+///   still read from the exact identifier, in
 ///   [`Registry::approver_by_person`], in the credential binding and in group membership,
 ///   so a person never gains the user handle, the credentials or the groups enrolled under
 ///   another spelling.
@@ -162,13 +166,15 @@ impl PersonKey {
     }
 }
 
-/// What the Registry's approver table holds against a person, taken over every spelling
-/// it enrols them under (`EM-03b`).
+/// What the Registry's approver table holds against a person, taken over every entry whose
+/// identifier has the person's key (`EM-03b`).
 ///
-/// [`Registry::approver_by_person`] returns the entry of one exact spelling. A second entry
-/// for the same person has its own `revoked` flag and its own user handle, and "the approver
-/// is not the user in `sub`" is decided on the handle. Read from one entry alone, each of
-/// these facts is escaped by enrolling the person again under another spelling.
+/// [`Registry::approver_by_person`] returns the entry of one exact spelling, and "the
+/// approver is not the user in `sub`" is decided on that entry's user handle. Within one
+/// Registry there is one entry per person: it refuses approvers whose identifiers differ
+/// only in letter case (`EM-H5`). The scan over all entries stays as defence in depth, so
+/// that a revoked flag or a user handle is never missed because it sits under another
+/// spelling of the same person.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct EnrolledStanding {
     /// Some spelling of the person is revoked.
@@ -548,6 +554,14 @@ pub struct TicketSpec {
     /// affected: their only eligible approver is the user in `sub`. Set `false` only when
     /// policy accepts one person covering several group rules.
     pub distinct_person_across_rules: bool,
+    /// What the signing page shows beside the signed request: provenance, record names,
+    /// taint, spend, the preview summary and the auditor verdict (`APR-026..030`).
+    ///
+    /// None of it is in `H`, so it is fixed here (`EM-03a`): [`Ticket::register`] checks it
+    /// with the signed request ([`ensure_displayable`]) and stores it, and
+    /// [`crate::render_views`] shows only what was stored. Every rendering of the ticket is
+    /// therefore the same page, and a ticket that registers always renders.
+    pub display: DisplayInput,
 }
 
 impl TicketSpec {
@@ -603,6 +617,8 @@ pub struct Ticket {
     distinct_person_across_rules: bool,
     fast_decision_flagged: bool,
     state: TicketState,
+    /// The annotations of the signing page, fixed at registration (`EM-03a`).
+    display: DisplayInput,
 }
 
 /// Output of single-use mint redemption (`Ticket::redeem_at_mint`).
@@ -637,8 +653,10 @@ impl Ticket {
     /// Registers a new pending [`Ticket`] after validating `H`, TTL, separation-of-duties
     /// actors in `&Registry`, and on-duty rota availability (`APR-115`, `APR-116`).
     ///
-    /// A request whose signed fields cannot be shown in full on the signing page is
-    /// refused here, so it never becomes a ticket (`EM-03a`, [`ensure_displayable`]).
+    /// A request that cannot be shown in full is refused here, so it never becomes a
+    /// ticket (`EM-03a`, [`ensure_displayable`]): its signed fields, the annotations of
+    /// [`TicketSpec::display`] and its notice are all checked, and the annotations are
+    /// stored, so the ticket returned always renders and always to the same views.
     ///
     /// # Errors
     /// Returns [`ApprovalError`] if any structural, eligibility, rota, or display check fails.
@@ -698,10 +716,10 @@ impl Ticket {
         )?;
 
         let h = spec.subject.digest()?;
-        // `EM-03a`: what the approver will sign must be showable in full. A request with
-        // a value too long for the signing page is refused here, so it never becomes a
-        // ticket and no challenge is ever issued for a page that would have to cut it.
-        ensure_displayable(&spec.subject)?;
+        // `EM-03a`: what the approver will sign must be showable in full, with the
+        // annotations it will be shown with. A request that has no page is refused here,
+        // so it never becomes a ticket and no challenge is ever issued for it.
+        ensure_displayable(&spec.subject, &spec.display)?;
         let code_mode = effective_code_mode(&spec.action_classes, spec.effect, &spec.holds);
         let approvals_by_rule = holds_map
             .keys()
@@ -724,6 +742,7 @@ impl Ticket {
             distinct_person_across_rules: spec.distinct_person_across_rules,
             fast_decision_flagged: false,
             state: TicketState::Pending,
+            display: spec.display,
         })
     }
 
@@ -755,6 +774,13 @@ impl Ticket {
     #[must_use]
     pub const fn h(&self) -> &Sha256Digest {
         &self.h
+    }
+
+    /// The annotations of the signing page, as checked and stored at registration
+    /// ([`TicketSpec::display`]).
+    #[must_use]
+    pub const fn display_input(&self) -> &DisplayInput {
+        &self.display
     }
 
     /// Effective code mode (`Compare` or `Entry`).

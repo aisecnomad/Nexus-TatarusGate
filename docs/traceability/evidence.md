@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 626 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 630 named tests.
 
 ## By section
 
@@ -2357,13 +2357,17 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `render_views` builds `SigningPageView` from the stored ticket in a fixed struct layout with the sanitised backend, raw tool name, target URI and canonical JSON arguments in deterministic member order, recording each argument's referenced record name, provenance source label and sorted, deduplicated `DataZone` list (defaulting unattributed arguments to `Zone3`), while writing control, zero-width and Unicode bidirectional-override characters as visible `\uXXXX` escapes and refusing a request whose signed text exceeds the display bounds instead of truncating it.
+**Shows.** `render_views` builds `SigningPageView` from the stored ticket alone, in a fixed struct layout with the backend, tool name, target URI and canonical JSON arguments in deterministic member order, each argument name shown as a quoted JSON string, recording each argument's referenced record name, provenance source label and sorted, deduplicated `DataZone` list (defaulting unattributed arguments to `Zone3`); the annotations are checked and frozen when the ticket is registered. Every character shown is printable ASCII and every other code point is a visible `\uXXXX` escape, so each field reads back exactly as the signed text and two different signed texts are never shown alike, right-to-left, confusable and canonically equivalent spellings included. A request whose signed text, notice or annotations exceed the display bounds, or are mostly escapes, is refused at registration instead of being truncated.
 
-**Does not show.** An HTTP server or HTML template rendering `SigningPageView` in a browser, or the upstream Engine populating `DisplayInput.argument_metadata` from live Gate 6 provenance records.
+**Does not show.** An HTTP server or HTML template rendering `SigningPageView` in a browser, or the template contract the glyph-level guarantee assumes (each field whole in a fixed slot, left to right, in a monospace font whose 95 ASCII glyphs can be told apart); the upstream Engine populating `DisplayInput.argument_metadata` from live Gate 6 provenance records.
 
 Tests:
 - `tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels`
 - `tatarus-approval::display_and_throughput::sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely`
+- `tatarus-approval::display_glyphs::right_to_left_text_cannot_reorder_digits_or_punctuation`
+- `tatarus-approval::display_glyphs::canonically_equivalent_and_confusable_spellings_are_shown_differently`
+- `tatarus-approval::display_glyphs::any_text_is_written_in_printable_ascii_and_injectively`
+- `tatarus-approval::display_glyphs::the_annotations_are_frozen_and_checked_at_registration`
 
 ### APR-027: The signing page marks pasted or unattested values and shows the tree's taint flags
 

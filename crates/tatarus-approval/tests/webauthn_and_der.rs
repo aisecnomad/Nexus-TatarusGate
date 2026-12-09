@@ -402,6 +402,27 @@ fn strict_minimal_der_rejects_all_ber_and_non_canonical_respellings() {
 }
 
 #[test]
+fn der_sequence_length_one_off_in_either_direction_is_refused() {
+    // L7: only the SEQUENCE length byte is wrong. `r` and `s` still parse from the bytes
+    // that follow and nothing trails them, so the length check alone refuses these.
+    let mut raw = [0x11_u8; 64];
+    raw[0] = 0x80;
+    raw[32] = 0x7f;
+    let valid_der = fixed_es256_to_der(&raw);
+    assert_eq!(der_signature_to_fixed(&valid_der), Some(raw));
+    let body_len = valid_der.len() - 2;
+    assert_eq!(usize::from(valid_der[1]), body_len);
+
+    let mut one_long = valid_der.clone();
+    one_long[1] += 1;
+    assert!(der_signature_to_fixed(&one_long).is_none());
+
+    let mut one_short = valid_der;
+    one_short[1] -= 1;
+    assert!(der_signature_to_fixed(&one_short).is_none());
+}
+
+#[test]
 fn verify_assertion_rejects_credential_not_owned_by_approver() {
     let world = TestWorld::new();
     let alice = world

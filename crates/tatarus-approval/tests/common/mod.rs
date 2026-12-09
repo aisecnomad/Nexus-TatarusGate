@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tatarus_approval::{
     ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode,
-    DEFAULT_DISTINCT_PERSON_ACROSS_RULES, HoldingRule, PreviewBinding, RelyingParty,
+    DEFAULT_DISTINCT_PERSON_ACROSS_RULES, DisplayInput, HoldingRule, PreviewBinding, RelyingParty,
     SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
 };
 use tatarus_canon::{Limits, Object, Value, canonical_bytes_of, parse};
@@ -457,6 +457,9 @@ impl TestWorld {
             max_wrong_code_attempts: 3,
             min_read_duration: Duration::from_secs(3),
             distinct_person_across_rules: DEFAULT_DISTINCT_PERSON_ACROSS_RULES,
+            // EM-03a: the annotations are fixed at registration. A test that shows some
+            // sets them on the spec before it registers.
+            display: DisplayInput::default(),
         }
     }
 }

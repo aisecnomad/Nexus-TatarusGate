@@ -10,7 +10,9 @@ mod common;
 use proptest::prelude::*;
 // `DisplayRefusal`, `MAX_DISPLAY_TOTAL_CHARS` and `ensure_displayable` are new with EM-03a
 // and are reached through the `display` module: `lib.rs` is unchanged.
-use tatarus_approval::display::{DisplayRefusal, MAX_DISPLAY_TOTAL_CHARS, ensure_displayable};
+use tatarus_approval::display::{
+    DisplayRefusal, MAX_DISPLAY_FIELD_ESCAPES, MAX_DISPLAY_TOTAL_CHARS, ensure_displayable,
+};
 use tatarus_approval::{
     ApprovalError, ArgumentMetadata, CodeMode, DisplayInput, ExclusionContext,
     MAX_DISPLAY_ARGUMENTS, MAX_DISPLAY_FIELD_CHARS, PreviewBanner, PreviewBinding, Ticket,
@@ -68,6 +70,16 @@ fn shown_label(display: &str) -> String {
     text
 }
 
+/// The name a displayed argument name denotes. EM-03a review (L3): a name is shown as a
+/// JSON string, quotation marks included, so it is read as JSON.
+fn shown_name(display: &str) -> String {
+    let read = parse(display.as_bytes(), &Limits::DEFAULT).unwrap();
+    let Value::String(text) = read else {
+        panic!("a name must read back as a JSON string, got {read:?}");
+    };
+    text
+}
+
 /// Whether a browser would show every character of `text` as written: nothing invisible,
 /// nothing that reorders or breaks the line, and no run of spaces it could collapse.
 fn every_character_is_visible(text: &str) -> bool {
@@ -97,10 +109,11 @@ fn a_value_of_513_characters_is_shown_in_full() {
     let memo = "a".repeat(513);
     let arguments = object(&[("memo", Value::from(memo.as_str()))]);
     let ticket = register(&world, arguments).unwrap();
-    let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
 
     let row = &page.arguments[0];
-    assert_eq!(row.name.as_str(), "memo");
+    // EM-03a review (L3): the name is a JSON string, and a notice line is `"name":value`.
+    assert_eq!(row.name.as_str(), r#""memo""#);
     assert_eq!(row.canonical_value.as_str(), format!("\"{memo}\""));
     assert_eq!(
         shown_value(row.canonical_value.as_str()),
@@ -109,37 +122,51 @@ fn a_value_of_513_characters_is_shown_in_full() {
     assert!(!row.canonical_value.truncated());
     assert_eq!(page.total_truncated_fields, 0);
 
-    assert_eq!(notice.key_arguments[0].as_str(), format!("memo=\"{memo}\""));
+    assert_eq!(
+        notice.key_arguments[0].as_str(),
+        format!("\"memo\":\"{memo}\"")
+    );
     assert!(!notice.key_arguments[0].truncated());
     assert_eq!(notice.total_truncated_fields, 0);
 }
 
 #[test]
-fn a_multi_kilobyte_value_is_shown_in_full_and_reads_back_exactly() {
+fn a_value_near_the_field_bound_is_shown_in_full_and_reads_back_exactly() {
+    // EM-03a review. This test was `a_multi_kilobyte_value_...` with a 6,000-character body.
+    // The field bound is now 2,048 characters (one page is what a person reads inside one
+    // five-minute challenge, and a field is half a page), so the body is sized to come
+    // close to it. Accents and an emoji are now escapes, and are kept to a line so that
+    // the value is not mostly escapes.
     let world = TestWorld::new();
     // An ordinary long e-mail body: paragraphs, quotation marks, a path, accents, an emoji.
-    let paragraph = "Dear Zoë,\n\nPlease find the \"Q3 forecast\" under C:\\finance\\q3 — \
-                     naïve totals are ¥1,250,000 and €9.80 per unit. Thanks 🙂\n";
-    let mut body = String::new();
-    while body.chars().count() < 6_000 {
+    let paragraph =
+        "Please find the \"Q3 forecast\" under C:\\finance\\q3: totals are 1,250,000 per unit.\n";
+    let mut body = String::from("Dear Zoë,\n\n");
+    while body.chars().count() < 1_700 {
         body.push_str(paragraph);
     }
+    body.push_str("Naïve totals in ¥ and € follow — thanks 🙂\n");
     body.push_str("Final line: wire to acct_991 only.");
     let arguments = object(&[
         ("body", Value::from(body.as_str())),
         ("to", Value::from("zoe@example.com")),
     ]);
     let ticket = register(&world, arguments.clone()).unwrap();
-    let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
 
     let row = page
         .arguments
         .iter()
-        .find(|a| a.name.as_str() == "body")
+        .find(|a| a.name.as_str() == r#""body""#)
         .unwrap();
     assert_eq!(
         shown_value(row.canonical_value.as_str()),
         Value::from(body.as_str())
+    );
+    let written = row.canonical_value.as_str().chars().count();
+    assert!(
+        written > 1_750 && written <= MAX_DISPLAY_FIELD_CHARS,
+        "{written}"
     );
     assert!(
         row.canonical_value
@@ -153,7 +180,7 @@ fn a_multi_kilobyte_value_is_shown_in_full_and_reads_back_exactly() {
     for row in &page.arguments {
         shown
             .insert(
-                shown_label(row.name.as_str()),
+                shown_name(row.name.as_str()),
                 shown_value(row.canonical_value.as_str()),
             )
             .unwrap();
@@ -164,11 +191,11 @@ fn a_multi_kilobyte_value_is_shown_in_full_and_reads_back_exactly() {
     let line = notice
         .key_arguments
         .iter()
-        .find(|l| l.as_str().starts_with("body="))
+        .find(|l| l.as_str().starts_with(r#""body":"#))
         .unwrap();
     assert_eq!(
         line.as_str(),
-        format!("body={}", row.canonical_value.as_str())
+        format!("\"body\":{}", row.canonical_value.as_str())
     );
 }
 
@@ -181,10 +208,11 @@ fn nested_long_values_are_shown_in_full() {
         r#"{{"payload":{{"rows":["{inner_a}",{{"note":"{inner_b}","n":[1,2,{{"deep":"{inner_a}"}}]}}]}}}}"#
     ));
     let ticket = register(&world, arguments.clone()).unwrap();
-    let (page, _notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, _notice) = render_views(&ticket, None).unwrap();
 
     let row = &page.arguments[0];
-    assert_eq!(row.name.as_str(), "payload");
+    // EM-03a review (L3): the name is a JSON string.
+    assert_eq!(row.name.as_str(), r#""payload""#);
     let payload = arguments.get("payload").unwrap();
     assert_eq!(row.canonical_value.as_str(), to_canonical_string(payload));
     assert_eq!(&shown_value(row.canonical_value.as_str()), payload);
@@ -235,7 +263,7 @@ fn invisible_and_bidirectional_characters_are_shown_not_hidden() {
     for c in hidden {
         let text = format!("pay acct_99{c}1");
         let ticket = register(&world, object(&[("memo", Value::from(text.as_str()))])).unwrap();
-        let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+        let (page, notice) = render_views(&ticket, None).unwrap();
         let shown = page.arguments[0].canonical_value.as_str().to_owned();
 
         assert!(
@@ -265,7 +293,7 @@ fn a_value_cannot_fake_another_field_or_another_line() {
     let line_break = "ok\namount_minor: 1\r\ntarget: https://mcp.eval.example/ledger";
     let arguments = object(&[("a", Value::from(closing)), ("b", Value::from(line_break))]);
     let ticket = register(&world, arguments).unwrap();
-    let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
 
     assert_eq!(page.arguments.len(), 2);
     for (row, original) in page.arguments.iter().zip([closing, line_break]) {
@@ -295,7 +323,7 @@ fn argument_names_that_differ_only_invisibly_are_shown_differently() {
     ];
     let members: Vec<(&str, Value)> = names.iter().map(|n| (*n, Value::from("x"))).collect();
     let ticket = register(&world, object(&members)).unwrap();
-    let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
 
     assert_eq!(page.arguments.len(), names.len());
     let mut shown_names = std::collections::BTreeSet::new();
@@ -309,7 +337,8 @@ fn argument_names_that_differ_only_invisibly_are_shown_differently() {
         );
         assert!(!shown.contains('\u{FFFD}'));
         shown_names.insert(shown.to_owned());
-        read_back.insert(shown_label(shown));
+        // EM-03a review (L3): a name is a JSON string.
+        read_back.insert(shown_name(shown));
     }
     assert_eq!(shown_names.len(), names.len());
     assert_eq!(
@@ -336,7 +365,7 @@ fn a_long_target_is_shown_in_full() {
     let mut spec = spec_with(&world, json(r#"{"n":1}"#));
     spec.subject.target = ResourceUri::parse(&uri).unwrap();
     let ticket = Ticket::register(spec, &world.registry, &ExclusionContext::default()).unwrap();
-    let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
     assert_eq!(page.target.as_str(), uri);
     assert_eq!(notice.target.as_str(), uri);
     assert!(!page.target.truncated());
@@ -351,10 +380,11 @@ fn a_long_preview_summary_and_long_record_names_are_shown_in_full() {
         digest: sha256(summary.as_bytes()),
         enforced_at_commit: true,
     };
-    let ticket = Ticket::register(spec, &world.registry, &ExclusionContext::default()).unwrap();
     let record_name = format!("{} (closed 2019)", "Operating Account ".repeat(40));
     let source_label = format!("mcp:{}", "crm-".repeat(150));
-    let input = DisplayInput {
+    // EM-03a review (M4): the annotations are fixed on the spec at registration instead of
+    // being passed to `render_views`.
+    spec.display = DisplayInput {
         argument_metadata: vec![ArgumentMetadata {
             name: "account".to_owned(),
             referenced_record_name: Some(record_name.clone()),
@@ -365,7 +395,8 @@ fn a_long_preview_summary_and_long_record_names_are_shown_in_full() {
         preview_summary: Some(summary.clone()),
         ..DisplayInput::default()
     };
-    let (page, _notice) = render_views(&ticket, &input, None).unwrap();
+    let ticket = Ticket::register(spec, &world.registry, &ExclusionContext::default()).unwrap();
+    let (page, _notice) = render_views(&ticket, None).unwrap();
 
     let PreviewBanner::EnforcedAtCommit { summary: shown, .. } = &page.preview else {
         panic!("unexpected preview banner: {:?}", page.preview);
@@ -386,8 +417,10 @@ fn a_long_preview_summary_and_long_record_names_are_shown_in_full() {
 fn two_provenance_entries_for_one_argument_are_refused() {
     // The first entry used to win and the second was dropped, so a warning carried by
     // the second ("pasted", zone 3) never reached the page.
+    //
+    // EM-03a review (M4): the annotations are checked when the ticket is registered, so a
+    // refusal now stops the ticket instead of a later render.
     let world = TestWorld::new();
-    let ticket = register(&world, json(r#"{"memo":"hello"}"#)).unwrap();
     let entry = |zone: DataZone, pasted: bool| ArgumentMetadata {
         name: "memo".to_owned(),
         referenced_record_name: None,
@@ -395,29 +428,40 @@ fn two_provenance_entries_for_one_argument_are_refused() {
         zones: vec![zone],
         pasted_or_unattested: pasted,
     };
-    let input = DisplayInput {
-        argument_metadata: vec![entry(DataZone::Zone1, false), entry(DataZone::Zone3, true)],
-        ..DisplayInput::default()
+    let register_with = |metadata: Vec<ArgumentMetadata>| {
+        let mut spec = spec_with(&world, json(r#"{"memo":"hello"}"#));
+        spec.display = DisplayInput {
+            argument_metadata: metadata,
+            ..DisplayInput::default()
+        };
+        Ticket::register(spec, &world.registry, &ExclusionContext::default())
     };
     assert_eq!(
-        render_views(&ticket, &input, None),
+        register_with(vec![
+            entry(DataZone::Zone1, false),
+            entry(DataZone::Zone3, true)
+        ]),
         Err(ApprovalError::Invalid(
             DisplayRefusal::DuplicateArgumentMetadata.message()
         ))
     );
 
-    // One entry is shown; an entry that names no argument of the request shows nothing.
-    let single = DisplayInput {
-        argument_metadata: vec![entry(DataZone::Zone3, true), {
-            let mut other = entry(DataZone::Zone1, false);
-            other.name = "memo ".to_owned();
-            other
-        }],
-        ..DisplayInput::default()
-    };
-    let (page, _notice) = render_views(&ticket, &single, None).unwrap();
+    // One entry is shown.
+    let ticket = register_with(vec![entry(DataZone::Zone3, true)]).unwrap();
+    let (page, _notice) = render_views(&ticket, None).unwrap();
     assert_eq!(page.arguments[0].zones, vec![DataZone::Zone3]);
     assert!(page.arguments[0].pasted_or_unattested);
+
+    // EM-03a review (M4): an entry that names no argument of the request used to be dropped
+    // without a word. Whatever it says would be lost, so it is refused.
+    let mut other = entry(DataZone::Zone1, false);
+    other.name = "memo ".to_owned();
+    assert_eq!(
+        register_with(vec![entry(DataZone::Zone3, true), other]),
+        Err(ApprovalError::Invalid(
+            DisplayRefusal::MetadataForUnknownArgument.message()
+        ))
+    );
 }
 
 /// The length of `texts` together, in characters.
@@ -448,6 +492,32 @@ fn signed_chars(page: &tatarus_approval::SigningPageView) -> usize {
     chars_of(fixed.into_iter().chain(rows))
 }
 
+/// The length of every annotation of `page`, as written: record names, source labels and
+/// the preview summary.
+fn annotation_chars(page: &tatarus_approval::SigningPageView) -> usize {
+    let rows = page.arguments.iter().flat_map(|row| {
+        row.referenced_record_name
+            .iter()
+            .chain(std::iter::once(&row.source_label))
+            .map(|text| text.as_str())
+    });
+    let summary = match &page.preview {
+        PreviewBanner::EnforcedAtCommit { summary, .. }
+        | PreviewBanner::UnenforcedAfterDispatchWarning { summary, .. } => Some(summary.as_str()),
+        PreviewBanner::NoLivePreviewExists { .. } | PreviewBanner::NotApplicable => None,
+    };
+    chars_of(rows.chain(summary))
+}
+
+/// The length of the text of `notice`: the tool, the target and every line.
+fn notice_chars(notice: &tatarus_approval::IndependentNoticeView) -> usize {
+    chars_of(
+        [notice.tool.as_str(), notice.target.as_str()]
+            .into_iter()
+            .chain(notice.key_arguments.iter().map(|line| line.as_str())),
+    )
+}
+
 #[test]
 fn the_field_bound_is_exact_and_over_it_the_refusal_is_typed() {
     let world = TestWorld::new();
@@ -456,18 +526,22 @@ fn the_field_bound_is_exact_and_over_it_the_refusal_is_typed() {
     // included, is shown whole.
     let at_bound = "v".repeat(MAX_DISPLAY_FIELD_CHARS - 2);
     let ticket = register(&world, object(&[("body", Value::from(at_bound.as_str()))])).unwrap();
-    let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
     let shown = page.arguments[0].canonical_value.as_str();
     assert_eq!(shown.chars().count(), MAX_DISPLAY_FIELD_CHARS);
     assert_eq!(shown, format!("\"{at_bound}\""));
-    assert_eq!(notice.key_arguments[0].as_str(), format!("body={shown}"));
+    // EM-03a review (L3): a notice line is the member `"name":value`.
+    assert_eq!(
+        notice.key_arguments[0].as_str(),
+        format!("\"body\":{shown}")
+    );
 
     // One character more and there is no ticket. The refusal is typed, and reaches the
     // caller of `Ticket::register` as `Invalid` with that refusal's own message.
     let over = object(&[("body", Value::from("v".repeat(MAX_DISPLAY_FIELD_CHARS - 1)))]);
     let spec = spec_with(&world, over);
     assert_eq!(
-        ensure_displayable(&spec.subject),
+        ensure_displayable(&spec.subject, &spec.display),
         Err(DisplayRefusal::FieldTooLong)
     );
     assert_eq!(
@@ -477,68 +551,92 @@ fn the_field_bound_is_exact_and_over_it_the_refusal_is_typed() {
         ))
     );
 
-    // The bound counts what is written. A value of far fewer characters is over it when
-    // they are invisible, because each is written as a six-character escape: 1,365 of
-    // them and the two quotation marks fill the field, and 1,366 do not fit.
-    let fills_the_field = MAX_DISPLAY_FIELD_CHARS / 6;
-    assert_eq!(fills_the_field * 6 + 2, MAX_DISPLAY_FIELD_CHARS);
-    let invisible = "\u{200B}".repeat(fills_the_field);
-    let spec = spec_with(&world, object(&[("body", Value::from(invisible.as_str()))]));
-    assert_eq!(ensure_displayable(&spec.subject), Ok(()));
-    let invisible = "\u{200B}".repeat(fills_the_field + 1);
-    let spec = spec_with(&world, object(&[("body", Value::from(invisible.as_str()))]));
+    // The bound counts what is written: an invisible character costs its six-character
+    // escape. EM-03a review (M3): this used to fill the field with nothing but invisible
+    // characters; a field that is mostly escapes is now refused as unreadable, so the
+    // escapes here are as many as a field may hold whatever their share, among ordinary
+    // text that fills the rest exactly.
+    let escapes = MAX_DISPLAY_FIELD_ESCAPES;
+    let filled = |padding: usize| format!("{}{}", "\u{200B}".repeat(escapes), "p".repeat(padding));
+    let padding = MAX_DISPLAY_FIELD_CHARS - 2 - 6 * escapes;
+    let spec = spec_with(&world, object(&[("body", Value::from(filled(padding)))]));
+    assert_eq!(ensure_displayable(&spec.subject, &spec.display), Ok(()));
+    let spec = spec_with(
+        &world,
+        object(&[("body", Value::from(filled(padding + 1)))]),
+    );
     assert_eq!(
-        ensure_displayable(&spec.subject),
+        ensure_displayable(&spec.subject, &spec.display),
         Err(DisplayRefusal::FieldTooLong)
     );
 
-    // An argument name is a field like any other.
-    let name_at_bound = "n".repeat(MAX_DISPLAY_FIELD_CHARS);
+    // An argument name is a field like any other. EM-03a review (L3): it is written as a
+    // JSON string, and its two quotation marks count.
+    let name_at_bound = "n".repeat(MAX_DISPLAY_FIELD_CHARS - 2);
     let spec = spec_with(&world, object(&[(name_at_bound.as_str(), json("1"))]));
-    assert_eq!(ensure_displayable(&spec.subject), Ok(()));
-    let name_over = "n".repeat(MAX_DISPLAY_FIELD_CHARS + 1);
+    assert_eq!(ensure_displayable(&spec.subject, &spec.display), Ok(()));
+    let name_over = "n".repeat(MAX_DISPLAY_FIELD_CHARS - 1);
     let spec = spec_with(&world, object(&[(name_over.as_str(), json("1"))]));
     assert_eq!(
-        ensure_displayable(&spec.subject),
+        ensure_displayable(&spec.subject, &spec.display),
         Err(DisplayRefusal::FieldTooLong)
     );
 }
 
 #[test]
 fn the_page_bound_is_exact_and_over_it_the_refusal_is_typed() {
+    // EM-03a review (M3, M4). The page bound is now 4,096 characters, twice the field
+    // bound, so the page holds one value of full length and a second that takes what is
+    // left. It counts the annotations too (here the source label "unattributed" each
+    // argument gets), because they are fixed and checked at registration.
     let world = TestWorld::new();
     let fixed = fixed_chars(&spec_with(&world, json("{}")));
-
-    // Three values of full length, and a fourth that takes exactly what is left.
     let full = Value::from("v".repeat(MAX_DISPLAY_FIELD_CHARS - 2));
-    let names = ["a", "b", "c", "d"];
-    let left = MAX_DISPLAY_TOTAL_CHARS - fixed - names.len() - 3 * MAX_DISPLAY_FIELD_CHARS;
+    let names = chars_of([r#""a""#, r#""b""#]);
+    let labels = 2 * "unattributed".len();
+    let left = MAX_DISPLAY_TOTAL_CHARS - fixed - names - MAX_DISPLAY_FIELD_CHARS - labels;
     assert!(left < MAX_DISPLAY_FIELD_CHARS);
     let page_with_last = |written: usize| {
         object(&[
             ("a", full.clone()),
-            ("b", full.clone()),
-            ("c", full.clone()),
-            ("d", Value::from("w".repeat(written - 2))),
+            ("b", Value::from("w".repeat(written - 2))),
         ])
     };
 
-    // Exactly at the bound the request registers, and what registers has a page: the
-    // source label each argument gets at render time does not count against it.
+    // Exactly at the bound, annotations included, the request registers and has its page,
+    // and its notice fits too.
     let ticket = register(&world, page_with_last(left)).unwrap();
-    let (page, _notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
-    assert_eq!(signed_chars(&page), MAX_DISPLAY_TOTAL_CHARS);
-    assert_eq!(page.arguments.len(), 4);
+    let (page, notice) = render_views(&ticket, None).unwrap();
+    assert_eq!(
+        signed_chars(&page) + annotation_chars(&page),
+        MAX_DISPLAY_TOTAL_CHARS
+    );
+    assert_eq!(page.arguments.len(), 2);
     assert!(
         page.arguments
             .iter()
             .all(|row| row.source_label.as_str() == "unattributed")
     );
+    assert!(notice_chars(&notice) <= MAX_DISPLAY_TOTAL_CHARS);
 
-    // One character more, in a value that is itself well under the field bound.
+    // One character more: the signed text fits, the annotations no longer do.
     let spec = spec_with(&world, page_with_last(left + 1));
     assert_eq!(
-        ensure_displayable(&spec.subject),
+        ensure_displayable(&spec.subject, &spec.display),
+        Err(DisplayRefusal::AnnotationsTooLong)
+    );
+    assert_eq!(
+        Ticket::register(spec, &world.registry, &ExclusionContext::default()),
+        Err(ApprovalError::Invalid(
+            DisplayRefusal::AnnotationsTooLong.message()
+        ))
+    );
+
+    // The signed text alone one character over the page, in a value that is itself well
+    // under the field bound.
+    let spec = spec_with(&world, page_with_last(left + labels + 1));
+    assert_eq!(
+        ensure_displayable(&spec.subject, &spec.display),
         Err(DisplayRefusal::PageTooLong)
     );
     assert_eq!(
@@ -551,43 +649,45 @@ fn the_page_bound_is_exact_and_over_it_the_refusal_is_typed() {
 
 #[test]
 fn annotations_that_do_not_fit_refuse_the_page_and_are_never_cut() {
+    // EM-03a review (M4): the annotations are fixed and checked at registration, so every
+    // refusal below stops the ticket from being registered, and a ticket that registers
+    // always renders.
     let world = TestWorld::new();
     let summary_at_bound = "s".repeat(MAX_DISPLAY_FIELD_CHARS);
     let summary_over = "s".repeat(MAX_DISPLAY_FIELD_CHARS + 1);
-    let ticket_with_preview = |summary: &str| {
+    let metadata = |name: &str, record: Option<String>, source: String| ArgumentMetadata {
+        name: name.to_owned(),
+        referenced_record_name: record,
+        source_label: source,
+        zones: vec![DataZone::Zone1],
+        pasted_or_unattested: false,
+    };
+    let spec_with_preview = |summary: &str, argument_metadata: Vec<ArgumentMetadata>| {
         let mut spec = spec_with(&world, json(r#"{"a":1,"b":2,"c":3,"d":4}"#));
         spec.subject.preview = PreviewBinding::Digest {
             digest: sha256(summary.as_bytes()),
             enforced_at_commit: false,
         };
-        Ticket::register(spec, &world.registry, &ExclusionContext::default()).unwrap()
+        spec.display = DisplayInput {
+            argument_metadata,
+            preview_summary: Some(summary.to_owned()),
+            ..DisplayInput::default()
+        };
+        spec
     };
-    let metadata = |name: &str, record: String, source: String| ArgumentMetadata {
-        name: name.to_owned(),
-        referenced_record_name: Some(record),
-        source_label: source,
-        zones: vec![DataZone::Zone1],
-        pasted_or_unattested: false,
-    };
+    let register_spec =
+        |spec: TicketSpec| Ticket::register(spec, &world.registry, &ExclusionContext::default());
 
-    // A preview summary at the field bound is shown whole; one character over it, the
-    // page is refused.
-    let ticket = ticket_with_preview(&summary_at_bound);
-    let input = DisplayInput {
-        preview_summary: Some(summary_at_bound.clone()),
-        ..DisplayInput::default()
-    };
-    let (page, _notice) = render_views(&ticket, &input, None).unwrap();
+    // A preview summary at the field bound is shown whole; one character over it, there is
+    // no ticket.
+    let ticket = register_spec(spec_with_preview(&summary_at_bound, Vec::new())).unwrap();
+    let (page, _notice) = render_views(&ticket, None).unwrap();
     let PreviewBanner::UnenforcedAfterDispatchWarning { summary, .. } = &page.preview else {
         panic!("unexpected preview banner: {:?}", page.preview);
     };
     assert_eq!(summary.as_str(), summary_at_bound);
-    let over = DisplayInput {
-        preview_summary: Some(summary_over.clone()),
-        ..DisplayInput::default()
-    };
     assert_eq!(
-        render_views(&ticket_with_preview(&summary_over), &over, None),
+        register_spec(spec_with_preview(&summary_over, Vec::new())),
         Err(ApprovalError::Invalid(
             DisplayRefusal::FieldTooLong.message()
         ))
@@ -599,59 +699,57 @@ fn annotations_that_do_not_fit_refuse_the_page_and_are_never_cut() {
         (long.clone(), "crm".to_owned()),
         ("Operating Account".to_owned(), long.clone()),
     ] {
-        let input = DisplayInput {
-            argument_metadata: vec![metadata("a", record, source)],
-            preview_summary: Some(summary_at_bound.clone()),
-            ..DisplayInput::default()
-        };
         assert_eq!(
-            render_views(&ticket, &input, None),
+            register_spec(spec_with_preview(
+                "ok",
+                vec![metadata("a", Some(record), source)]
+            )),
             Err(ApprovalError::Invalid(
                 DisplayRefusal::FieldTooLong.message()
             ))
         );
     }
 
-    // Annotations each within the field bound, together exactly at the page bound, are
-    // all shown. The summary and two record names are of full length. The third record
-    // name leaves room for the three source labels and for the label of the argument
-    // that has no metadata.
-    assert_eq!(MAX_DISPLAY_TOTAL_CHARS, 4 * MAX_DISPLAY_FIELD_CHARS);
-    let full = "r".repeat(MAX_DISPLAY_FIELD_CHARS);
-    let room = 3 * "crm".len() + "unattributed".len();
-    let shorter = "r".repeat(MAX_DISPLAY_FIELD_CHARS - room);
-    let fits = DisplayInput {
-        argument_metadata: vec![
-            metadata("a", full.clone(), "crm".to_owned()),
-            metadata("b", full.clone(), "crm".to_owned()),
-            metadata("c", shorter.clone(), "crm".to_owned()),
-        ],
-        preview_summary: Some(summary_at_bound.clone()),
-        ..DisplayInput::default()
+    // Annotations each within the field bound and together filling the page exactly are
+    // all shown: the summary at full length, four source labels, and one record name that
+    // takes the rest.
+    let signed = fixed_chars(&spec_with(&world, json("{}"))) + 4 * (r#""a""#.len() + 1);
+    let labels = 4 * "crm".len();
+    let record = MAX_DISPLAY_TOTAL_CHARS - signed - MAX_DISPLAY_FIELD_CHARS - labels;
+    assert!(record <= MAX_DISPLAY_FIELD_CHARS);
+    let entries = |record_name: String| {
+        vec![
+            metadata("a", Some(record_name), "crm".to_owned()),
+            metadata("b", None, "crm".to_owned()),
+            metadata("c", None, "crm".to_owned()),
+            metadata("d", None, "crm".to_owned()),
+        ]
     };
-    let (page, _notice) = render_views(&ticket, &fits, None).unwrap();
+    let ticket = register_spec(spec_with_preview(
+        &summary_at_bound,
+        entries("r".repeat(record)),
+    ))
+    .unwrap();
+    let (page, _notice) = render_views(&ticket, None).unwrap();
     assert_eq!(
-        page.arguments[2]
+        signed_chars(&page) + annotation_chars(&page),
+        MAX_DISPLAY_TOTAL_CHARS
+    );
+    assert_eq!(
+        page.arguments[0]
             .referenced_record_name
             .as_ref()
             .unwrap()
             .as_str(),
-        shorter
+        "r".repeat(record)
     );
-    assert_eq!(page.arguments[3].source_label.as_str(), "unattributed");
 
-    // One character more among them and the page is refused, with its own typed reason.
-    let over = DisplayInput {
-        argument_metadata: vec![
-            metadata("a", full.clone(), "crm".to_owned()),
-            metadata("b", full, "crm".to_owned()),
-            metadata("c", format!("{shorter}r"), "crm".to_owned()),
-        ],
-        preview_summary: Some(summary_at_bound),
-        ..DisplayInput::default()
-    };
+    // One character more among them and there is no ticket, with its own typed reason.
     assert_eq!(
-        render_views(&ticket, &over, None),
+        register_spec(spec_with_preview(
+            &summary_at_bound,
+            entries("r".repeat(record + 1))
+        )),
         Err(ApprovalError::Invalid(
             DisplayRefusal::AnnotationsTooLong.message()
         ))
@@ -667,16 +765,19 @@ fn more_than_sixty_four_arguments_are_still_refused() {
     };
 
     let at_limit = spec_with(&world, arguments_of(MAX_DISPLAY_ARGUMENTS));
-    assert_eq!(ensure_displayable(&at_limit.subject), Ok(()));
+    assert_eq!(
+        ensure_displayable(&at_limit.subject, &at_limit.display),
+        Ok(())
+    );
     let ticket = Ticket::register(at_limit, &world.registry, &ExclusionContext::default()).unwrap();
-    let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
     // Every argument has its row and its line: none is folded into a count.
     assert_eq!(page.arguments.len(), MAX_DISPLAY_ARGUMENTS);
     assert_eq!(notice.key_arguments.len(), MAX_DISPLAY_ARGUMENTS);
 
     let over = spec_with(&world, arguments_of(MAX_DISPLAY_ARGUMENTS + 1));
     assert_eq!(
-        ensure_displayable(&over.subject),
+        ensure_displayable(&over.subject, &over.display),
         Err(DisplayRefusal::TooManyArguments)
     );
     assert!(matches!(
@@ -687,7 +788,7 @@ fn more_than_sixty_four_arguments_are_still_refused() {
     // Arguments that are not an object have no rows to show.
     let not_an_object = spec_with(&world, json("[1,2,3]"));
     assert_eq!(
-        ensure_displayable(&not_an_object.subject),
+        ensure_displayable(&not_an_object.subject, &not_an_object.display),
         Err(DisplayRefusal::ArgumentsNotAnObject)
     );
     assert!(matches!(
@@ -700,7 +801,7 @@ fn more_than_sixty_four_arguments_are_still_refused() {
 fn the_backend_the_tool_and_the_target_are_shown_exactly_as_signed() {
     let world = TestWorld::new();
     let ticket = register(&world, json(r#"{"n":1}"#)).unwrap();
-    let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
     let subject = ticket.subject();
     assert_eq!(page.backend.as_str(), subject.backend.as_str());
     assert_eq!(page.tool.as_str(), subject.tool.as_str());
@@ -718,22 +819,26 @@ fn an_equals_sign_in_a_name_cannot_move_the_separator_of_a_notice_line() {
     let in_the_value = object(&[("amount", Value::from("1,note=x"))]);
     let line_of = |arguments: Value| {
         let ticket = register(&world, arguments).unwrap();
-        let (_page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+        let (_page, notice) = render_views(&ticket, None).unwrap();
         notice.key_arguments[0].as_str().to_owned()
     };
     let first = line_of(in_the_name);
     let second = line_of(in_the_value);
-    assert_eq!(first, "amount\\u003d1,note=\"x\"");
-    assert_eq!(second, "amount=\"1,note=x\"");
+    // EM-03a review (L3): a name is a JSON string, so an `=` in it needs no escape. The
+    // line is the member `"name":value`, and the separator is the `:` after the name's
+    // closing quotation mark, which no character inside the name can imitate.
+    assert_eq!(first, r#""amount=1,note":"x""#);
+    assert_eq!(second, r#""amount":"1,note=x""#);
 
-    // The first `=` of a line is the separator, and each side reads back as signed.
+    // Each line reads back as exactly the signed member.
     for (line, name, value) in [
         (first, "amount=1,note", "x"),
         (second, "amount", "1,note=x"),
     ] {
-        let (shown_name, shown) = line.split_once('=').unwrap();
-        assert_eq!(shown_label(shown_name), name);
-        assert_eq!(shown_value(shown), Value::from(value));
+        assert_eq!(
+            shown_value(&format!("{{{line}}}")),
+            object(&[(name, Value::from(value))])
+        );
     }
 }
 
@@ -748,7 +853,7 @@ fn hidden_characters_in_nested_names_and_values_are_shown() {
     let payload = Value::Array(vec![Value::Object(inner), Value::from("\u{FEFF}")]);
     let arguments = object(&[("payload", payload.clone())]);
     let ticket = register(&world, arguments).unwrap();
-    let (page, _notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+    let (page, _notice) = render_views(&ticket, None).unwrap();
 
     let shown = page.arguments[0].canonical_value.as_str();
     assert_eq!(
@@ -924,7 +1029,7 @@ fn each_kind_of_invisible_character_is_escaped_and_ordinary_text_is_not() {
             // The same character inside a signed value, on the page.
             let signed = Value::from(text.as_str());
             let ticket = register(&world, object(&[("memo", signed.clone())])).unwrap();
-            let (page, _notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+            let (page, _notice) = render_views(&ticket, None).unwrap();
             let value = &page.arguments[0].canonical_value;
             assert!(
                 value.as_str().is_ascii(),
@@ -935,21 +1040,32 @@ fn each_kind_of_invisible_character_is_escaped_and_ordinary_text_is_not() {
         }
     }
 
-    // Text a person can see is left as it is: letters of any script, digits,
-    // punctuation, a combining accent, an emoji, U+FFFD itself, and the neighbours of
-    // every escaped range. A quotation mark is not special in plain text.
+    // Printable ASCII is left as it is: letters, digits and punctuation, and the
+    // neighbours of every escaped range that are ASCII. A quotation mark is not special in
+    // plain text.
     let ordinary: &[char] = &[
-        '\u{0061}',
-        '\u{005A}',
-        '\u{0030}',
-        '\u{0022}',
-        '\u{0027}',
-        '\u{003D}',
-        '\u{002F}',
-        '\u{003C}',
-        '\u{003E}',
-        '\u{0026}',
-        '\u{007E}',
+        '\u{0061}', '\u{005A}', '\u{0030}', '\u{0022}', '\u{0027}', '\u{003D}', '\u{002F}',
+        '\u{003C}', '\u{003E}', '\u{0026}', '\u{007E}', '\u{007E}',
+    ];
+    for &c in ordinary {
+        let text = format!("a{c}b");
+        let shown = sanitize_display_text(&text, 64).unwrap();
+        assert_eq!(
+            shown.as_str(),
+            text,
+            "U+{:04X} is not shown as itself",
+            u32::from(c)
+        );
+        assert_eq!(shown.replaced_dangerous_chars(), 0);
+    }
+
+    // EM-03a review (H1, H2, M1, M2). These were listed above as shown as themselves:
+    // letters of other scripts, a combining accent, an emoji, U+FFFD, and the non-ASCII
+    // neighbours of the escaped ranges. Outside printable ASCII the display cannot show
+    // that two texts do not look alike (a right-to-left letter reorders its neighbours, an
+    // accent combines, a Cyrillic letter copies a Latin one), so each is now written as
+    // its escape, and still reads back exactly.
+    let now_escaped: &[char] = &[
         '\u{00A1}',
         '\u{00E9}',
         '\u{00DF}',
@@ -964,7 +1080,6 @@ fn each_kind_of_invisible_character_is_escaped_and_ordinary_text_is_not() {
         '\u{0301}',
         '\u{1F642}',
         '\u{FFFD}',
-        '\u{007E}',
         '\u{00A1}',
         '\u{00AC}',
         '\u{00AE}',
@@ -1015,16 +1130,16 @@ fn each_kind_of_invisible_character_is_escaped_and_ordinary_text_is_not() {
         '\u{E1000}',
         '\u{EFFFD}',
     ];
-    for &c in ordinary {
+    for &c in now_escaped {
         let text = format!("a{c}b");
         let shown = sanitize_display_text(&text, 64).unwrap();
-        assert_eq!(
-            shown.as_str(),
-            text,
-            "U+{:04X} is not shown as itself",
+        assert!(
+            shown.as_str().is_ascii() && shown.as_str() != text,
+            "U+{:04X} is shown as itself",
             u32::from(c)
         );
-        assert_eq!(shown.replaced_dangerous_chars(), 0);
+        assert_eq!(shown.replaced_dangerous_chars(), 1);
+        assert_eq!(shown_label(shown.as_str()), text);
     }
 }
 
@@ -1043,7 +1158,29 @@ fn awkward_char() -> impl Strategy<Value = char> {
 }
 
 fn awkward_text() -> impl Strategy<Value = String> {
-    prop::collection::vec(awkward_char(), 0..40).prop_map(|chars| chars.into_iter().collect())
+    awkward_text_of(0..40)
+}
+
+fn awkward_text_of(length: std::ops::Range<usize>) -> impl Strategy<Value = String> {
+    prop::collection::vec(awkward_char(), length).prop_map(|chars| chars.into_iter().collect())
+}
+
+/// An upper bound on the escapes a page of `members` writes: every character that is not
+/// printable ASCII other than the space, with the value text counted twice as it is
+/// signed twice.
+fn escapes_at_most(members: &std::collections::BTreeMap<String, (String, String)>) -> usize {
+    let outside = |text: &str| text.chars().filter(|c| !('!'..='~').contains(c)).count();
+    members
+        .iter()
+        .flat_map(|(name, (text, nested_name))| {
+            [
+                outside(name),
+                outside(text),
+                outside(text),
+                outside(nested_name),
+            ]
+        })
+        .sum()
 }
 
 proptest! {
@@ -1072,9 +1209,18 @@ proptest! {
 
     /// Whatever the arguments, the page shows each name and each value whole and in a
     /// spelling that reads back as exactly what was signed, and the notice says the same.
+    ///
+    /// EM-03a review: names are not empty (the empty name is refused, L3), and the texts
+    /// are shorter, so that most pages stay within the escape bounds (M3). A page over them
+    /// is refused whole, with a typed refusal, and only when it holds more escapes than a
+    /// field may.
     #[test]
     fn any_arguments_are_shown_whole_and_read_back(
-        members in prop::collection::btree_map(awkward_text(), (awkward_text(), awkward_text()), 0..6)
+        members in prop::collection::btree_map(
+            awkward_text_of(1..12),
+            (awkward_text_of(0..20), awkward_text_of(0..10)),
+            0..5,
+        )
     ) {
         let world = TestWorld::new();
         let mut signed = Object::new();
@@ -1085,20 +1231,35 @@ proptest! {
             signed.insert(name.as_str(), value).unwrap();
         }
         let signed = Value::Object(signed);
-        let ticket = register(&world, signed.clone()).unwrap();
-        let (page, notice) = render_views(&ticket, &DisplayInput::default(), None).unwrap();
+        let ticket = match register(&world, signed.clone()) {
+            Ok(ticket) => ticket,
+            Err(refused) => {
+                let mostly_escapes = [
+                    DisplayRefusal::FieldMostlyEscapes,
+                    DisplayRefusal::PageMostlyEscapes,
+                    DisplayRefusal::NoticeMostlyEscapes,
+                ]
+                .map(|refusal| ApprovalError::Invalid(refusal.message()));
+                prop_assert!(mostly_escapes.contains(&refused), "{refused:?}");
+                prop_assert!(escapes_at_most(&members) > MAX_DISPLAY_FIELD_ESCAPES);
+                return Ok(());
+            }
+        };
+        let (page, notice) = render_views(&ticket, None).unwrap();
 
         let mut shown = Object::new();
         for (row, line) in page.arguments.iter().zip(&notice.key_arguments) {
             prop_assert!(every_character_is_visible(row.name.as_str()));
             prop_assert!(every_character_is_visible(row.canonical_value.as_str()));
             prop_assert!(every_character_is_visible(line.as_str()));
-            let (line_name, line_value) = line.as_str().split_once('=').unwrap();
-            prop_assert_eq!(shown_label(line_name), shown_label(row.name.as_str()));
-            prop_assert_eq!(line_value, row.canonical_value.as_str());
+            // A notice line is the member `"name":value`, each side as on the page.
+            prop_assert_eq!(
+                line.as_str(),
+                format!("{}:{}", row.name.as_str(), row.canonical_value.as_str())
+            );
             shown
                 .insert(
-                    shown_label(row.name.as_str()),
+                    shown_name(row.name.as_str()),
                     shown_value(row.canonical_value.as_str()),
                 )
                 .unwrap();

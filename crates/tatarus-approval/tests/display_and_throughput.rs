@@ -42,12 +42,18 @@ fn sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely() {
         "Pay \\u202e000,09$ to attacker\\u202c\\u001b[31m\\u200b\\nnow"
     );
 
-    // One character over the bound is a refusal, not a shorter text. A multi-byte
-    // character counts as one and is never split.
+    // One character over the bound is a refusal, not a shorter text. EM-03a review (H2):
+    // a character outside printable ASCII is now written as its escape, so each of these
+    // twenty emoji is a twelve-character surrogate pair, and an escape is never split.
     let multi = "🔐".repeat(20);
-    assert_eq!(sanitize_display_text(&multi, 20).unwrap().as_str(), multi);
+    let written = "\\ud83d\\udd10".repeat(20);
+    assert_eq!(written.chars().count(), 240);
     assert_eq!(
-        sanitize_display_text(&multi, 19),
+        sanitize_display_text(&multi, 240).unwrap().as_str(),
+        written
+    );
+    assert_eq!(
+        sanitize_display_text(&multi, 239),
         Err(DisplayRefusal::FieldTooLong)
     );
     assert_eq!(
@@ -91,10 +97,11 @@ fn signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and
         digest: sha256(b"Debit acct_001 -> Credit acct_991 ($2,500.00)"),
         enforced_at_commit: false,
     };
-    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
-    let secret_code_str = entry_key.code_for(ticket.h()).expose().to_owned();
 
-    let display_in = DisplayInput {
+    // EM-03a review (M4): the annotations are fixed at registration and stored on the
+    // ticket, so they are set on the spec before it registers instead of being passed to
+    // `render_views`.
+    spec.display = DisplayInput {
         argument_metadata: vec![
             ArgumentMetadata {
                 name: "amount_minor".to_owned(),
@@ -120,8 +127,10 @@ fn signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and
         preview_summary: Some("Debit acct_001 -> Credit acct_991 ($2,500.00)".to_owned()),
         auditor_verdict: Some(AuditorVerdict::PromptInjectionSuspected),
     };
+    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    let secret_code_str = entry_key.code_for(ticket.h()).expose().to_owned();
 
-    let (page, notice) = render_views(&ticket, &display_in, Some(&entry_key)).unwrap();
+    let (page, notice) = render_views(&ticket, Some(&entry_key)).unwrap();
 
     // Entry code appears ONLY in the independent notice, NEVER anywhere on the signing page (`APR-067`).
     assert_eq!(page.code_widget, SigningPageCode::PromptForEntryCode);
@@ -138,12 +147,13 @@ fn signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and
         "Debug formatting of IndependentNoticeView must redact EntryCode"
     );
 
-    // BiDi character inside `memo` was neutralized and counted.
+    // BiDi character inside `memo` was neutralized and counted. (EM-03a review, L3: a
+    // name is shown as a JSON string, quotation marks included.)
     assert!(page.total_sanitized_chars >= 1);
     let memo_row = page
         .arguments
         .iter()
-        .find(|a| a.name.as_str() == "memo")
+        .find(|a| a.name.as_str() == r#""memo""#)
         .unwrap();
     assert!(!memo_row.canonical_value.as_str().contains('\u{202E}'));
     assert_eq!(memo_row.zones, vec![DataZone::Zone2, DataZone::Zone3]);
@@ -153,7 +163,7 @@ fn signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and
     let unattr_row = page
         .arguments
         .iter()
-        .find(|a| a.name.as_str() == "unattributed_arg")
+        .find(|a| a.name.as_str() == r#""unattributed_arg""#)
         .unwrap();
     assert_eq!(unattr_row.zones, vec![DataZone::Zone3]);
     assert!(unattr_row.pasted_or_unattested);
@@ -183,18 +193,17 @@ fn signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and
     cmp_spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
     cmp_spec.effect = Effect::Additive;
     cmp_spec.subject.preview = PreviewBinding::NotSupported;
-    let cmp_ticket = Ticket::register(cmp_spec, &world.registry, &exclusions).unwrap();
 
+    // EM-03a review (M4): the verdict is part of the annotations fixed at registration, so
+    // each verdict is its own ticket.
     for suppressed in [AuditorVerdict::Aligned, AuditorVerdict::Unsure] {
-        let (cmp_page, cmp_notice) = render_views(
-            &cmp_ticket,
-            &DisplayInput {
-                auditor_verdict: Some(suppressed),
-                ..DisplayInput::default()
-            },
-            None,
-        )
-        .unwrap();
+        let mut verdict_spec = cmp_spec.clone();
+        verdict_spec.display = DisplayInput {
+            auditor_verdict: Some(suppressed),
+            ..DisplayInput::default()
+        };
+        let cmp_ticket = Ticket::register(verdict_spec, &world.registry, &exclusions).unwrap();
+        let (cmp_page, cmp_notice) = render_views(&cmp_ticket, None).unwrap();
         assert!(cmp_page.auditor_finding_label.is_none());
         assert!(matches!(
             cmp_page.preview,
@@ -476,18 +485,19 @@ fn wysiwys_argument_padding_is_rejected_and_long_values_are_shown_whole_or_refus
         digest: sha256(long_preview.as_bytes()),
         enforced_at_commit: true,
     };
-    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
-    let master = Secret::new(&[0x33; 32]);
-    let entry_key =
-        EntryCodeKey::derive(&master, &Namespace::parse("finance").unwrap(), 20_400).unwrap();
-    let display_in = DisplayInput {
+    // EM-03a review (M4): the annotations are fixed on the spec at registration.
+    spec.display = DisplayInput {
         tree_taint: TaintFlags::CLEAN,
         cumulative_spend: None,
         argument_metadata: Vec::new(),
         preview_summary: Some(long_preview),
         auditor_verdict: None,
     };
-    let (page, notice) = render_views(&ticket, &display_in, Some(&entry_key)).unwrap();
+    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    let master = Secret::new(&[0x33; 32]);
+    let entry_key =
+        EntryCodeKey::derive(&master, &Namespace::parse("finance").unwrap(), 20_400).unwrap();
+    let (page, notice) = render_views(&ticket, Some(&entry_key)).unwrap();
     assert_eq!(page.total_truncated_fields, 0);
     assert_eq!(notice.total_truncated_fields, 0);
     assert!(!page.arguments[0].canonical_value.truncated());
@@ -495,9 +505,10 @@ fn wysiwys_argument_padding_is_rejected_and_long_values_are_shown_whole_or_refus
         page.arguments[0].canonical_value.as_str(),
         format!("\"{}\"", "a".repeat(600))
     );
+    // EM-03a review (L3): a notice line is the member `"name":value`.
     assert_eq!(
         notice.key_arguments[0].as_str(),
-        format!("note=\"{}\"", "a".repeat(600))
+        format!("\"note\":\"{}\"", "a".repeat(600))
     );
     match &page.preview {
         PreviewBanner::EnforcedAtCommit { summary, .. } => {
@@ -953,7 +964,10 @@ fn preview_summary_must_match_preview_binding_digest_and_65_args_fail_register()
     let world = TestWorld::new();
     let exclusions = ExclusionContext::default();
 
-    // 1. Mismatched `preview_summary` is rejected fail-closed (`AG-AUD-033`).
+    // 1. Mismatched `preview_summary` is rejected fail-closed (`AG-AUD-033`). EM-03a review
+    //    (M4): the summary is part of the annotations fixed at registration, so a forged
+    //    one now stops the ticket from being registered, with a typed refusal, instead of
+    //    stopping a later render.
     let hold = self_hold("finance::own", CodeMode::Compare);
     let mut spec = world.default_spec(vec![hold]);
     spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
@@ -962,35 +976,39 @@ fn preview_summary_must_match_preview_binding_digest_and_65_args_fail_register()
         digest: sha256(b"Transfer $500,000 to Eve"),
         enforced_at_commit: true,
     };
-    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
-    let forged_display = DisplayInput {
+    let mut forged = spec.clone();
+    forged.display = DisplayInput {
         preview_summary: Some("Transfer $1 to Alice".to_owned()),
         ..DisplayInput::default()
     };
-    assert!(matches!(
-        render_views(&ticket, &forged_display, None),
-        Err(ApprovalError::Invalid(_))
-    ));
+    assert_eq!(
+        Ticket::register(forged, &world.registry, &exclusions),
+        Err(ApprovalError::Invalid(
+            DisplayRefusal::PreviewSummaryMismatch.message()
+        ))
+    );
     // Omitted summary still falls back to static safe placeholder.
-    assert!(render_views(&ticket, &DisplayInput::default(), None).is_ok());
+    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    assert!(render_views(&ticket, None).is_ok());
 
     // Providing a summary when preview is NotSupported / NotRequired is also rejected.
-    let mut ns_spec = world.default_spec(vec![self_hold("finance::own", CodeMode::Compare)]);
-    ns_spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
-    ns_spec.effect = Effect::Additive;
-    ns_spec.subject.preview = PreviewBinding::NotSupported;
-    let ns_ticket = Ticket::register(ns_spec, &world.registry, &exclusions).unwrap();
-    assert!(matches!(
-        render_views(
-            &ns_ticket,
-            &DisplayInput {
-                preview_summary: Some("forged".to_owned()),
-                ..DisplayInput::default()
-            },
-            None,
-        ),
-        Err(ApprovalError::Invalid(_))
-    ));
+    for preview in [PreviewBinding::NotSupported, PreviewBinding::NotRequired] {
+        let mut ns_spec = world.default_spec(vec![self_hold("finance::own", CodeMode::Compare)]);
+        ns_spec.action_classes =
+            ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+        ns_spec.effect = Effect::Additive;
+        ns_spec.subject.preview = preview;
+        ns_spec.display = DisplayInput {
+            preview_summary: Some("forged".to_owned()),
+            ..DisplayInput::default()
+        };
+        assert_eq!(
+            Ticket::register(ns_spec, &world.registry, &exclusions),
+            Err(ApprovalError::Invalid(
+                DisplayRefusal::PreviewSummaryWithoutDigest.message()
+            ))
+        );
+    }
 
     // 2. 64 arguments pass `Ticket::register`, while 65 arguments fail fail-closed (`NTV-002`).
     let build_n_args = |n: usize| -> String {
@@ -1222,19 +1240,16 @@ fn explicit_void_and_full_display_of_long_values_work_end_to_end() {
         ))
     );
 
+    // EM-03a review (M4): the annotations, all empty here, are fixed on the spec.
+    spec.display = DisplayInput {
+        argument_metadata: Vec::new(),
+        tree_taint: TaintFlags::default(),
+        cumulative_spend: None,
+        preview_summary: None,
+        auditor_verdict: None,
+    };
     let mut ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
-    let (page, notice) = render_views(
-        &ticket,
-        &DisplayInput {
-            argument_metadata: Vec::new(),
-            tree_taint: TaintFlags::default(),
-            cumulative_spend: None,
-            preview_summary: None,
-            auditor_verdict: None,
-        },
-        None,
-    )
-    .unwrap();
+    let (page, notice) = render_views(&ticket, None).unwrap();
 
     assert_eq!(page.total_truncated_fields, 0);
     assert_eq!(notice.total_truncated_fields, 0);
@@ -1244,9 +1259,10 @@ fn explicit_void_and_full_display_of_long_values_work_end_to_end() {
         format!("\"{long_memo}\"")
     );
     assert!(!notice.key_arguments[0].truncated());
+    // EM-03a review (L3): a notice line is the member `"name":value`.
     assert_eq!(
         notice.key_arguments[0].as_str(),
-        format!("memo=\"{long_memo}\"")
+        format!("\"memo\":\"{long_memo}\"")
     );
 
     // Explicit void transitions Pending -> Void(ExplicitlyVoided) and is strictly absorbing.
