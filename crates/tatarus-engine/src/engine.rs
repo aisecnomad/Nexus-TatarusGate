@@ -1,8 +1,10 @@
-//! Phase 2 Local Decision Engine orchestrating Gate 4 (`tatarus-schema`),
-//! Gate 5 (`tatarus-policy` + restrict-only [`PolicyAdvisorPort`] +
-//! identity-keyed [`BudgetLedger`]), action-class receipt recording, and
-//! [`tatarus_pep::EngineReply`] bridging (`RMP-048`, `RMP-050`, `RMP-053`,
-//! `RMP-062`, `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`).
+//! Phase 2 Local Decision Engine orchestrating Gate 4 (`tatarus-schema`
+//! validation, typed projection, and argument-zone derivation from the
+//! tree's [`ArgZoneIndex`]), Gate 5 (`tatarus-policy` + restrict-only
+//! [`PolicyAdvisorPort`] + identity-keyed [`BudgetLedger`]), action-class
+//! receipt recording, and [`tatarus_pep::EngineReply`] bridging (`RMP-048`,
+//! `RMP-050`, `RMP-053`, `RMP-062`, `LIFE-147`, `LIFE-199`, `MED-166`,
+//! `MED-167`, `CR-08`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -22,13 +24,21 @@ use tatarus_policy::{
     Approvers, CallContext, Decision, DecisionInput, Denial, Holds, Permit, PolicyAction,
     PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
 };
-use tatarus_schema::{CompiledSchema, project};
+use tatarus_schema::{CompiledSchema, PolicyType, policy_type, project};
 
 use crate::advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, PolicyAdvisorPort};
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
 
-/// Derives a validated Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from
-/// canonical JSON tool arguments and a [`tatarus_inspection::ArgZoneIndex`] (`NTG-SWARM-033`, `L-151-2`).
+/// Derives a Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from canonical
+/// JSON tool arguments and a [`tatarus_inspection::ArgZoneIndex`] (`NTG-SWARM-033`,
+/// `L-151-2`).
+///
+/// Every top-level member of the arguments gets an entry, whether or not a schema
+/// declares it, so this is the view an adapter can put on a receipt or a signing page.
+/// It is not an input to [`DecisionEngine::evaluate_call`]: the Engine derives the zones
+/// itself, on every call, from [`EngineCallRequest::zone_index`] and
+/// [`EngineCallRequest::zone_key`], for the arguments the schema declares, and a caller
+/// can only narrow them through [`EngineCallRequest::narrowed_arg_zones`] (`CR-08`).
 ///
 /// # Errors
 /// Returns [`Reason::InvalidArguments`] if `raw_arguments_json` fails RFC 8785 strict JSON
@@ -44,20 +54,198 @@ pub fn derive_arg_zones(
         return Err(Reason::InvalidArguments);
     };
     let mut out = JsonMap::with_capacity(entries.len());
+    let mut stack = Vec::new();
     for (name, val) in &entries {
-        let zone = resolve_canon_value_zone(val, index, key);
-        out.insert((*name).to_owned(), JsonValue::from(zone.as_number()));
+        let zone = resolve_canon_value_zone(val, index, key, &mut stack);
+        out.insert(name.to_owned(), JsonValue::from(zone.as_number()));
     }
     Ok(JsonValue::Object(out))
 }
 
-fn resolve_canon_value_zone(
-    value: &tatarus_canon::Value,
+/// Why the Engine refused a call's argument zones at [`Stage::Validate`], before any
+/// policy ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgZoneRefusal {
+    /// A top-level argument that the tool's pinned schema does not declare. Policy
+    /// could never read it, so no rule could allow the least trusted zone for it, and
+    /// it would reach the tool server unjudged. Refused as
+    /// [`Reason::InvalidArguments`], which is what a closed schema says about it.
+    UndeclaredArgument,
+    /// The caller's [`EngineCallRequest::narrowed_arg_zones`] is not an object, names
+    /// an argument the projected input does not carry, holds a value that is not a
+    /// zone number, or is looser than the zone the Engine derived. The adapter and the
+    /// Engine disagree about provenance; refused as [`Reason::PolicyError`], the same
+    /// reason a malformed zone object has always had, because an error is a deny.
+    Narrowing,
+}
+
+impl ArgZoneRefusal {
+    const fn reason(self) -> Reason {
+        match self {
+            Self::UndeclaredArgument => Reason::InvalidArguments,
+            Self::Narrowing => Reason::PolicyError,
+        }
+    }
+}
+
+/// Derives `context.arg_zones` for one call from the tree's [`ArgZoneIndex`], checks
+/// that every top-level argument is one the schema declares, and applies the caller's
+/// narrowing (`CR-08`).
+///
+/// `arguments` is the canonical request object and `projected` its typed Gate 4
+/// projection, so a member of `arguments` that `projected` lacks is one policy never
+/// reads. Two such members are the Registry's declared choice when it pinned the
+/// schema and are let through: a declared property given as `null`, which the
+/// projection and Cedar both read as absent, and a declared property that policy
+/// cannot read ([`CompiledSchema::opaque_properties`]), which Registry lint shows to
+/// reviewers. Any other member is undeclared. It would take the least trusted zone,
+/// no policy can allow Zone 3 for an argument it has no name for, and the call is
+/// refused.
+///
+/// One zone object is built, keyed exactly by the projected arguments; the walk over a
+/// value reuses one stack across arguments, and the declared-name checks run only for
+/// a member the projection left out, which most calls do not have.
+fn derive_call_arg_zones(
+    arguments: &tatarus_canon::Object,
+    projected: &JsonMap<String, JsonValue>,
+    schema: &CompiledSchema,
     index: &ArgZoneIndex,
     key: &HmacKey,
+    narrowing: Option<&JsonValue>,
+) -> Result<JsonValue, ArgZoneRefusal> {
+    let mut zones = JsonMap::with_capacity(projected.len());
+    let mut stack = Vec::new();
+    let mut readable: Option<PolicyType> = None;
+    for (name, value) in arguments {
+        if projected.contains_key(name) {
+            let zone = resolve_canon_value_zone(value, index, key, &mut stack);
+            zones.insert(name.to_owned(), JsonValue::from(zone.as_number()));
+            continue;
+        }
+        if !is_declared_unread_property(schema, name, value, &mut readable) {
+            return Err(ArgZoneRefusal::UndeclaredArgument);
+        }
+    }
+    if let Some(narrowing) = narrowing {
+        apply_narrowing(&mut zones, narrowing)?;
+    }
+    Ok(JsonValue::Object(zones))
+}
+
+/// Whether `name`, a top-level member that the projection left out, is a property the
+/// schema declares but policy does not read: an opaque property with any value, or a
+/// readable property whose value is `null`. The readable record is derived once per
+/// call at most, and only on this path.
+fn is_declared_unread_property(
+    schema: &CompiledSchema,
+    name: &str,
+    value: &tatarus_canon::Value,
+    readable: &mut Option<PolicyType>,
+) -> bool {
+    if let Some(pointer) = top_level_pointer(name)
+        && schema
+            .opaque_properties()
+            .iter()
+            .any(|property| property.pointer == pointer)
+    {
+        return true;
+    }
+    if !value.is_null() {
+        return false;
+    }
+    let record = readable.get_or_insert_with(|| policy_type(schema));
+    if let PolicyType::Record(fields) = record {
+        fields.iter().any(|(field, _, _)| field == name)
+    } else {
+        false
+    }
+}
+
+/// The bounds `tatarus-schema` applies to the pointer of an opaque property: the RFC
+/// 6901 pointer is cut at this many bytes, and its message form at this many
+/// characters. A name whose pointer would be cut cannot be matched exactly, so it is
+/// never taken for a declared property.
+const OPAQUE_POINTER_MAX_BYTES: usize = 256;
+const OPAQUE_POINTER_MAX_CHARS: usize = 128;
+
+/// The pointer under which [`CompiledSchema::opaque_properties`] lists a top-level
+/// property named `name`: the RFC 6901 pointer `/name`, with `~` and `/` escaped, then
+/// rendered as `tatarus-schema` renders foreign text in a message, where a backslash
+/// is doubled and every character that is not printable ASCII is written as a
+/// `\u{..}` escape. `None` when either rendering would have cut the name.
+fn top_level_pointer(name: &str) -> Option<String> {
+    let mut pointer = String::from("/");
+    for c in name.chars() {
+        match c {
+            '~' => pointer.push_str("~0"),
+            '/' => pointer.push_str("~1"),
+            other => pointer.push(other),
+        }
+        if pointer.len() > OPAQUE_POINTER_MAX_BYTES {
+            return None;
+        }
+    }
+    let mut shown = String::with_capacity(pointer.len());
+    for (position, c) in pointer.chars().enumerate() {
+        if position >= OPAQUE_POINTER_MAX_CHARS {
+            return None;
+        }
+        if c == '\\' {
+            shown.push_str("\\\\");
+        } else if c == ' ' || c.is_ascii_graphic() {
+            shown.push(c);
+        } else {
+            shown.extend(c.escape_unicode());
+        }
+    }
+    Some(shown)
+}
+
+/// Applies the caller's narrowing to the derived zones. Each entry must name a
+/// projected argument and hold a zone number that is the derived zone or a less
+/// trusted one, and then replaces the derived zone. An argument the caller does not
+/// name keeps its derived zone. Anything else is refused; nothing is corrected.
+fn apply_narrowing(
+    zones: &mut JsonMap<String, JsonValue>,
+    narrowing: &JsonValue,
+) -> Result<(), ArgZoneRefusal> {
+    let Some(supplied) = narrowing.as_object() else {
+        return Err(ArgZoneRefusal::Narrowing);
+    };
+    for (name, value) in supplied {
+        let Some(slot) = zones.get_mut(name) else {
+            return Err(ArgZoneRefusal::Narrowing);
+        };
+        let supplied_zone = zone_from_json(value).ok_or(ArgZoneRefusal::Narrowing)?;
+        let derived_zone = zone_from_json(slot).ok_or(ArgZoneRefusal::Narrowing)?;
+        if supplied_zone < derived_zone {
+            return Err(ArgZoneRefusal::Narrowing);
+        }
+        *slot = JsonValue::from(supplied_zone.as_number());
+    }
+    Ok(())
+}
+
+/// Reads a zone number `1`, `2` or `3`; any other JSON value is `None`.
+fn zone_from_json(value: &JsonValue) -> Option<DataZone> {
+    value
+        .as_u64()
+        .and_then(|number| u8::try_from(number).ok())
+        .and_then(|number| DataZone::try_from(number).ok())
+}
+
+/// The least trusted zone of any string inside `value`, from the tree's index; a
+/// value with no string takes the index's zone for an unmatched value. `stack` is
+/// scratch space the caller keeps across values.
+fn resolve_canon_value_zone<'v>(
+    value: &'v tatarus_canon::Value,
+    index: &ArgZoneIndex,
+    key: &HmacKey,
+    stack: &mut Vec<&'v tatarus_canon::Value>,
 ) -> DataZone {
     let mut worst: Option<DataZone> = None;
-    let mut stack = vec![value];
+    stack.clear();
+    stack.push(value);
     while let Some(cur) = stack.pop() {
         let z = match cur {
             tatarus_canon::Value::String(s) => {
@@ -89,30 +277,6 @@ fn resolve_canon_value_zone(
         });
     }
     worst.unwrap_or_else(|| index.unmatched_zone())
-}
-
-fn validate_arg_zones(arg_zones: &JsonValue, projected_input: &JsonValue) -> bool {
-    let Some(zone_obj) = arg_zones.as_object() else {
-        return false;
-    };
-    let Some(in_map) = projected_input.as_object() else {
-        return false;
-    };
-    if !in_map.keys().all(|k| zone_obj.contains_key(k)) {
-        return false;
-    }
-    for (k, v) in zone_obj {
-        let Some(num) = v.as_u64() else {
-            return false;
-        };
-        if !(1..=3).contains(&num) {
-            return false;
-        }
-        if !in_map.contains_key(k) {
-            return false;
-        }
-    }
-    true
 }
 
 const fn target_kind_rank(kind: TargetKind) -> u8 {
@@ -163,7 +327,44 @@ fn hold_refusal_reason(cedar_holds: Option<&Holds>, advisor_hold: Option<&Adviso
     }
 }
 
+/// A refusal at [`Stage::Validate`]: no policy ran, so the record carries no input
+/// digest and no Cedar latency, and no budget was touched.
+fn deny_at_validate(
+    req: &EngineCallRequest<'_>,
+    action_classes: ActionClasses,
+    effect: Effect,
+    reason: Reason,
+) -> EvaluationOutput {
+    let refusal = Refusal::new(reason, Stage::Validate).with_trace(req.trace_id.clone());
+    EvaluationOutput {
+        decision: EngineDecision::Deny {
+            refusal,
+            policy_denial: None,
+        },
+        record: EngineDecisionRecord {
+            tenant_id: req.tenant_id.to_owned(),
+            action_classes,
+            effect,
+            outcome: RecordedOutcome::Deny,
+            input_digest: None,
+            policy_eval_micros: 0,
+        },
+    }
+}
+
 /// Request submitted to [`DecisionEngine::evaluate_call`].
+///
+/// # Trust boundary
+///
+/// The Engine derives what it can and refuses what it cannot check. The data zone of
+/// every argument is derived here from [`zone_index`](Self::zone_index) and never taken
+/// from the caller: [`narrowed_arg_zones`](Self::narrowed_arg_zones) may only make a
+/// derived zone less trusted (`CR-08`). The PEP [`target`](Self::target) is checked
+/// against the Registry [`tool`](Self::tool) and may only be stricter. Two inputs the
+/// Engine cannot derive and takes as given, so they must come from their authoritative
+/// stores and from nowhere else: [`tree_taint`](Self::tree_taint) from the tree's taint
+/// store and [`approved_rules`](Self::approved_rules) from the Approval store's
+/// verification of tickets against this exact request.
 pub struct EngineCallRequest<'a> {
     /// Tenant isolation key (`DEP-031`).
     pub tenant_id: &'a str,
@@ -177,12 +378,34 @@ pub struct EngineCallRequest<'a> {
     pub action: PolicyAction,
     /// Registry-authoritative tool metadata including [`ActionClasses`] (`RMP-050`).
     pub tool: Tool,
-    /// Compiled Gate 4 argument schema for `tool`.
+    /// Compiled Gate 4 argument schema for `tool`, pinned by the Registry. It decides
+    /// which arguments policy reads and, with that, which top-level members the Engine
+    /// accepts at all: a member it does not declare is refused with
+    /// [`Reason::InvalidArguments`] at [`Stage::Validate`], whether the schema is open
+    /// or closed (`CR-08`). A declared property that policy cannot read
+    /// ([`CompiledSchema::opaque_properties`]) is the Registry's reviewed choice and is
+    /// let through without a zone.
     pub schema: &'a CompiledSchema,
     /// Raw JSON request arguments bytes parsed via RFC 8785 strict canonical parser.
     pub raw_arguments_json: &'a [u8],
-    /// Per-argument data zones JSON object (`{"arg": 1|2|3}`).
-    pub arg_zones: JsonValue,
+    /// The delegation tree's argument-zone index: the zones in which every value the
+    /// tree has read was seen (`INS-078..095`). The Engine derives `context.arg_zones`
+    /// from it on every call, for the arguments the schema declares, and never takes a
+    /// zone label from the caller as truth (`CR-08`). It is a required reference and
+    /// not an option on purpose: a request cannot be built without one, so there is no
+    /// default zone to fall back to.
+    pub zone_index: &'a ArgZoneIndex,
+    /// The keyed-digest key under which `zone_index` was built.
+    pub zone_key: &'a HmacKey,
+    /// Zones the caller asserts on top of the derived ones, as a JSON object from
+    /// argument name to zone number (`{"arg": 1|2|3}`), or `None` to let the derived
+    /// zones stand. An entry may only narrow: it must name an argument the projected
+    /// input carries and give the derived zone or a less trusted one, and is then
+    /// taken. An argument that is not named keeps its derived zone. An entry that is
+    /// looser than the derived zone, names an argument the input does not carry, or is
+    /// not a zone number refuses the call with [`Reason::PolicyError`] at
+    /// [`Stage::Validate`]; nothing is silently corrected (`CR-08`).
+    pub narrowed_arg_zones: Option<JsonValue>,
     /// Authenticated user subject (`RMP-053`).
     pub sub: Subject,
     /// Optional pod UID for per-replica budget scoping (`IDN-039`).
@@ -190,6 +413,11 @@ pub struct EngineCallRequest<'a> {
     /// Verified token scopes.
     pub scope: BTreeSet<ScopeName>,
     /// Delegation tree taint state.
+    ///
+    /// A boundary note, not a derivation: the Engine cannot compute the tree's taint
+    /// from a single call and takes this value as given. It must be read from the
+    /// authoritative taint store for `txn` by the adapter, never from the request
+    /// body, a header the caller controls, or a hint found in content.
     pub tree_taint: TaintView,
     /// Relationship / ReBAC result (`record_in_task_scope`).
     pub record_in_task_scope: bool,
@@ -202,6 +430,11 @@ pub struct EngineCallRequest<'a> {
     /// Signing key custody class.
     pub key_custody: KeyCustody,
     /// Pre-verified human approvals bound to this exact request.
+    ///
+    /// A boundary note, not a derivation: like `tree_taint`, the Engine takes this
+    /// value as given and does not re-verify ticket signatures here. It must be the
+    /// Approval store's verification of tickets against this request's digest, never a
+    /// list of rule IDs the caller asserts.
     pub approved_rules: VerifiedApprovals,
     /// Estimated budget units to reserve before dispatch.
     pub estimated_budget_units: u64,
@@ -439,24 +672,31 @@ impl DecisionEngine {
         };
 
         let projected_json = projected.into_json();
-        if !validate_arg_zones(&req.arg_zones, &projected_json) {
-            let refusal =
-                Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(req.trace_id.clone());
-            return EvaluationOutput {
-                decision: EngineDecision::Deny {
-                    refusal,
-                    policy_denial: None,
-                },
-                record: EngineDecisionRecord {
-                    tenant_id: req.tenant_id.to_owned(),
-                    action_classes,
-                    effect,
-                    outcome: RecordedOutcome::Deny,
-                    input_digest: None,
-                    policy_eval_micros: 0,
-                },
+
+        // Gate 4, continued (`CR-08`): every top-level member must be one the schema
+        // declares, and `context.arg_zones` is derived here from the tree's zone index.
+        // The caller may narrow a derived zone and never loosen one. `project` has
+        // already shown both values to be objects; anything else is refused all the same.
+        let arg_zones = {
+            let (Some(projected_object), tatarus_canon::Value::Object(arguments)) =
+                (projected_json.as_object(), &canonical)
+            else {
+                return deny_at_validate(req, action_classes, effect, Reason::InvalidArguments);
             };
-        }
+            match derive_call_arg_zones(
+                arguments,
+                projected_object,
+                req.schema,
+                req.zone_index,
+                req.zone_key,
+                req.narrowed_arg_zones.as_ref(),
+            ) {
+                Ok(zones) => zones,
+                Err(refusal) => {
+                    return deny_at_validate(req, action_classes, effect, refusal.reason());
+                }
+            }
+        };
 
         let Some(verified_target) = validate_and_merge_target(&req.tool, &req.target) else {
             let refusal =
@@ -510,7 +750,7 @@ impl DecisionEngine {
                 scope: req.scope.clone(),
                 tree: req.tree_taint,
                 input: projected_json,
-                arg_zones: req.arg_zones.clone(),
+                arg_zones,
                 record_in_task_scope: req.record_in_task_scope,
                 mode: req.mode,
                 high_assurance: req.high_assurance,

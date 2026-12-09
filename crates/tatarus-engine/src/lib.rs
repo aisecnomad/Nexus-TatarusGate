@@ -1,7 +1,11 @@
 //! Phase 2 Local Decision Engine (`engine` component):
 //!
 //! - **Gate 4**: Strict RFC 8785 canonical JSON parsing, `tatarus-schema`
-//!   argument validation, and exact typed Cedar projection (`RMP-048`).
+//!   argument validation, exact typed Cedar projection (`RMP-048`), and
+//!   argument-zone derivation from the tree's `ArgZoneIndex`: the Engine
+//!   derives `context.arg_zones` itself on every call, a caller may only
+//!   narrow a zone, and a top-level argument the schema does not declare is
+//!   refused (`CR-08`).
 //! - **Gate 5**: Platform floor + team Cedar and JSON rules via
 //!   `tatarus-policy` ("One library evaluates"), restrict-only external OPA
 //!   advisor port ([`PolicyAdvisorPort`]), fail-closed errors-deny, and

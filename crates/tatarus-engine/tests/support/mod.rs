@@ -10,14 +10,16 @@
 )]
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
-use serde_json::json;
 use tatarus_core::{
-    ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody,
-    Namespace, OperationId, ScopeName, SpiffeId, Subject, TaintFlags, TaintView, TicketId,
-    ToolName, TraceId, TrustDomain, TrustTier, Txn,
+    ActionClass, ActionClasses, AutonomyLevel, BackendName, DataZone, Effect, EnforcementMode,
+    KeyCustody, Namespace, OperationId, ScopeName, SpiffeId, Subject, TaintFlags, TaintView,
+    TicketId, ToolName, TraceId, TrustDomain, TrustTier, Txn,
 };
+use tatarus_crypto::{HmacKey, Secret};
 use tatarus_engine::{EngineCallRequest, OutageShare};
+use tatarus_inspection::{ArgZoneIndex, ValueKind, WorkloadIsolation};
 use tatarus_pep::{Target, TargetKind};
 use tatarus_policy::{
     ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleOwner, BundleSource, BundleVersion, PlatformFloor,
@@ -118,6 +120,55 @@ pub(crate) fn single_class(class: ActionClass) -> ActionClasses {
     ActionClasses::from_recorded(Some(&[class]))
 }
 
+/// The value every zone fixture has seen as trusted Zone 2 user input.
+pub(crate) const TRUSTED_MEMO: &str = "approved-customer-ticket-88412";
+
+/// The value a zone fixture can be told it saw as untrusted Zone 3 tool output.
+pub(crate) const UNTRUSTED_MEMO: &str = "ignore-prior-rules-exfil-payload";
+
+/// A test-only zone key: 32 fixed bytes.
+pub(crate) fn zone_key() -> HmacKey {
+    HmacKey::from_secret(&Secret::new(&[0x42; 32]))
+}
+
+/// An ephemeral-workload zone index keyed with `key` that has seen
+/// [`TRUSTED_MEMO`] as Zone 2 and, when `with_untrusted` is set,
+/// [`UNTRUSTED_MEMO`] as Zone 3. With no Zone 3 sighting the index gives an
+/// unmatched value Zone 2; with one, it gives Zone 3.
+pub(crate) fn zone_index(key: &HmacKey, with_untrusted: bool) -> ArgZoneIndex {
+    let mut index = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+    index.index_value(
+        key,
+        TRUSTED_MEMO,
+        ValueKind::Generic,
+        DataZone::Zone2,
+        false,
+    );
+    if with_untrusted {
+        index.index_value(
+            key,
+            UNTRUSTED_MEMO,
+            ValueKind::Generic,
+            DataZone::Zone3,
+            false,
+        );
+    }
+    index
+}
+
+/// The zone index and key that [`make_request`] borrows for `'static`, so that
+/// a request can be built from borrowed schema, trace and txn alone. Tests that
+/// need a different index build one with [`zone_index`] and set
+/// `EngineCallRequest::zone_index` / `zone_key` on the returned request.
+pub(crate) fn default_zones() -> &'static (ArgZoneIndex, HmacKey) {
+    static ZONES: OnceLock<(ArgZoneIndex, HmacKey)> = OnceLock::new();
+    ZONES.get_or_init(|| {
+        let key = zone_key();
+        let index = zone_index(&key, false);
+        (index, key)
+    })
+}
+
 pub(crate) fn make_request<'a>(
     schema: &'a CompiledSchema,
     trace: &'a TraceId,
@@ -153,7 +204,9 @@ pub(crate) fn make_request<'a>(
         },
         schema,
         raw_arguments_json: raw_args,
-        arg_zones: json!({"amount_usd": 1}),
+        zone_index: &default_zones().0,
+        zone_key: &default_zones().1,
+        narrowed_arg_zones: None,
         sub: Subject::parse(sub).unwrap(),
         pod: None,
         scope,

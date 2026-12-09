@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use serde_json::json;
 use tatarus_core::{
@@ -13,13 +14,14 @@ use tatarus_core::{
     Namespace, OperationId, Reason, RuleId, ScopeName, SpiffeId, Subject, TaintFlags, TaintView,
     TicketId, ToolName, TraceId, TrustDomain, TrustTier, Txn, UnixMillis,
 };
-use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+use tatarus_crypto::{HmacKey, Secret, SignatureAlgorithm, SigningKey};
 use tatarus_engine::{
     AdvisorFailure, AdvisorVerdict, BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy,
     BudgetStateError, DEFAULT_TXN_CALL_CAP, DecisionEngine, EngineCallRequest, EngineDecision,
     NoOpAdvisor, OutageShare, PolicyAdvisorPort, RecordedOutcome, StreamBudgetVerdict,
     sign_consume_event, sign_window_reset_event,
 };
+use tatarus_inspection::{ArgZoneIndex, WorkloadIsolation};
 use tatarus_pep::{Target, TargetKind};
 use tatarus_policy::{
     ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleOwner, BundleSource, BundleVersion, DecisionInput,
@@ -122,6 +124,17 @@ fn single_class(class: ActionClass) -> ActionClasses {
     ActionClasses::from_recorded(Some(&[class]))
 }
 
+/// An empty ephemeral-workload zone index and its key, borrowed for `'static` by
+/// `make_request`. Nothing is indexed, so every argument derives Zone 2 (the
+/// unmatched zone of an ephemeral tree that has only read Zone 1 or Zone 2).
+fn default_zones() -> &'static (ArgZoneIndex, HmacKey) {
+    static ZONES: OnceLock<(ArgZoneIndex, HmacKey)> = OnceLock::new();
+    ZONES.get_or_init(|| {
+        let key = HmacKey::from_secret(&Secret::new(&[0x42; 32]));
+        (ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64), key)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_request<'a>(
     schema: &'a CompiledSchema,
@@ -158,7 +171,9 @@ fn make_request<'a>(
         },
         schema,
         raw_arguments_json: raw_args,
-        arg_zones: json!({"amount_usd": 1}),
+        zone_index: &default_zones().0,
+        zone_key: &default_zones().1,
+        narrowed_arg_zones: None,
         sub: Subject::parse(sub).unwrap(),
         pod: None,
         scope,
@@ -793,7 +808,10 @@ fn group_holds_advisor_escalation_ticketless_reply_and_arg_zones_validation_fail
             if r.reason == Reason::PolicyError && r.stage == tatarus_core::Stage::Authorize
     ));
 
-    // 4. Forged / out-of-range or unknown-key `arg_zones` are rejected at `Stage::Validate` (`NTG-SWARM-033`).
+    // 4. Forged / out-of-range or unknown-key caller `arg_zones` are rejected at
+    // `Stage::Validate` (`NTG-SWARM-033`, `CR-08`): the caller may only narrow the
+    // zones the Engine derives, and a zone that is not 1..=3 or an argument the
+    // input does not carry is refused, never corrected.
     let mut req_bad_zone = make_request(
         &schema,
         &trace,
@@ -805,14 +823,14 @@ fn group_holds_advisor_escalation_ticketless_reply_and_arg_zones_validation_fail
         Effect::Additive,
         false,
     );
-    req_bad_zone.arg_zones = json!({"amount_usd": 0});
+    req_bad_zone.narrowed_arg_zones = Some(json!({"amount_usd": 0}));
     let out_zone0 = engine.evaluate_call(&req_bad_zone, &mut noop, T0);
     assert!(matches!(
         out_zone0.decision,
         EngineDecision::Deny { ref refusal, .. }
             if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
     ));
-    req_bad_zone.arg_zones = json!({"undeclared_field": 1});
+    req_bad_zone.narrowed_arg_zones = Some(json!({"undeclared_field": 1}));
     let out_unknown_key = engine.evaluate_call(&req_bad_zone, &mut noop, T0);
     assert!(matches!(
         out_unknown_key.decision,
@@ -916,7 +934,7 @@ fn pod_replicas_share_identity_cap_settle_rejects_zero_and_per_node_consume_wate
 }
 
 #[test]
-fn engine_validates_target_against_registry_tool_and_requires_complete_arg_zones_cc_swarm_006() {
+fn engine_validates_target_against_registry_tool_and_refuses_loosened_arg_zones_cc_swarm_006() {
     use tatarus_pep::EngineAnswer;
 
     let schema = refund_schema();
@@ -992,8 +1010,10 @@ fn engine_validates_target_against_registry_tool_and_requires_complete_arg_zones
             if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
     ));
 
-    // 4. Omitted arg_zones entry for a projected input argument is rejected at Stage::Validate.
-    let mut req_missing_zone = make_request(
+    // 4. A caller zone looser than the one the Engine derives is rejected at
+    // `Stage::Validate` (`CR-08`): nothing was indexed, so `amount_usd` derives Zone 2,
+    // and a caller labelling it Zone 1 is refused rather than believed.
+    let mut req_loosened_zone = make_request(
         &schema,
         &trace,
         &txn,
@@ -1004,10 +1024,10 @@ fn engine_validates_target_against_registry_tool_and_requires_complete_arg_zones
         Effect::Additive,
         false,
     );
-    req_missing_zone.arg_zones = json!({});
-    let out_missing_zone = engine.evaluate_call(&req_missing_zone, &mut noop, T0);
+    req_loosened_zone.narrowed_arg_zones = Some(json!({"amount_usd": 1}));
+    let out_loosened_zone = engine.evaluate_call(&req_loosened_zone, &mut noop, T0);
     assert!(matches!(
-        out_missing_zone.decision,
+        out_loosened_zone.decision,
         EngineDecision::Deny { ref refusal, .. }
             if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
     ));

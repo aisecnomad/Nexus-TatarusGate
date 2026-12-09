@@ -18,7 +18,7 @@ use tatarus_core::{
 use tatarus_crypto::HmacKey;
 use tatarus_engine::{
     AdvisorFailure, DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, NoOpAdvisor,
-    OutageShare, PolicyAdvisorPort, RecordedOutcome, derive_arg_zones,
+    OutageShare, PolicyAdvisorPort, RecordedOutcome,
 };
 use tatarus_inspection::{ArgZoneIndex, ValueKind, WorkloadIsolation};
 use tatarus_pep::{
@@ -165,14 +165,14 @@ fn request<'a>(
     trace: &'a TraceId,
     txn: &'a Txn,
     arguments: &'a [u8],
-    zone_index: &ArgZoneIndex,
-    zone_key: &HmacKey,
+    zone_index: &'a ArgZoneIndex,
+    zone_key: &'a HmacKey,
     consult_advisor: bool,
 ) -> EngineCallRequest<'a> {
     let mut scope = BTreeSet::new();
     scope.insert(ScopeName::parse("payments:write").unwrap());
-    let arg_zones =
-        derive_arg_zones(arguments, zone_index, zone_key).unwrap_or_else(|_| serde_json::json!({}));
+    // The Engine derives `context.arg_zones` from `zone_index` itself (`CR-08`); the
+    // slice supplies no narrowing.
     EngineCallRequest {
         tenant_id: "tenant-a",
         trace_id: trace,
@@ -187,7 +187,9 @@ fn request<'a>(
         tool: tool(),
         schema,
         raw_arguments_json: arguments,
-        arg_zones,
+        zone_index,
+        zone_key,
+        narrowed_arg_zones: None,
         sub: Subject::parse("usr_0000000000000001").unwrap(),
         pod: None,
         scope,
