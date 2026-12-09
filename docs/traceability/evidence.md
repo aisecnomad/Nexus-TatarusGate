@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 634 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 644 named tests.
 
 ## By section
 
@@ -4098,9 +4098,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `tatarus-token` and `tatarus-token-service` compose to enforce ES256 certified `TokenSigning` keys under `RootKeyClass::Issuer`, `TxnRecord` `state_isolation` enforcement, hop spending strictly on `agentic = true` targets (`0` hops on deterministic MCP backends), lineage scope narrowing, atomic CAS mint transactions, cumulative running-total reservations, the 15-minute renewal window, separate forwarding-gateway egress keys (`ADR 0006`), and request-bound replay-protected SVID proofs via `TokenService::exchange_with_proof` over `tatarus-exchange-proof`.
+**Shows.** `tatarus-token` and `tatarus-token-service` compose to enforce ES256 certified `TokenSigning` keys under `RootKeyClass::Issuer`, `TxnRecord` `state_isolation` enforcement, hop spending strictly on `agentic = true` targets (`0` hops on deterministic MCP backends), lineage scope narrowing, atomic CAS mint transactions, cumulative running-total reservations, the 15-minute renewal window, separate forwarding-gateway egress keys (`ADR 0006`), and request-bound replay-protected SVID proofs via `TokenService::exchange_with_proof` over `tatarus-exchange-proof`. A forwarded high-assurance exchange is held to the request the agent signed (`T-015`): a signed MCP `tools/call` in the canonical form the gateway sends fixes the tool, every other method read as MCP is refused, any other request names no tool unless it names an operation (then its attested intent's tool), an exchange asks for one scope, an operation's digest must be the SHA-256 of the signed bytes, and every refusal leaves the proof's nonce spent.
 
-**Does not show.** The networked Token Service HTTP/mTLS listener, external HSM custody, live PostgreSQL/Valkey deployments, RS256 legacy signing, and approval-ticket mint binding remain separate.
+**Does not show.** The networked Token Service HTTP/mTLS listener, external HSM custody, live PostgreSQL/Valkey deployments, RS256 legacy signing, and approval-ticket mint binding remain separate. On the proof path the gateway still chooses which one of the agent's scopes at the signed target a token carries, and on a request that is not MCP the tool its own intent names; the proof names no gateway; and nothing mints for MCP methods that cannot call a tool (known limits TS6 to TS10).
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -4113,6 +4113,16 @@ Tests:
 - `tatarus-token-service::phase1_attack_matrix::hop_budget`
 - `tatarus-token-service::phase1_attack_matrix::prop_hop_spending_and_monotonic_attenuation`
 - `tatarus-token-service::phase1_attack_matrix::forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay`
+- `tatarus-token-service::high_assurance_binding::the_gateway_cannot_name_another_tool_than_the_agent_signed`
+- `tatarus-token-service::high_assurance_binding::every_mcp_method_but_tools_call_is_refused`
+- `tatarus-token-service::high_assurance_binding::a_request_read_as_mcp_is_held_to_the_mcp_rule`
+- `tatarus-token-service::high_assurance_binding::a_tools_call_spelled_otherwise_than_the_gateway_sends_it_is_refused`
+- `tatarus-token-service::high_assurance_binding::one_signed_tool_call_gets_one_scope`
+- `tatarus-token-service::high_assurance_binding::an_operation_digest_other_than_the_signed_requests_is_refused`
+- `tatarus-token-service::high_assurance_binding::an_operation_bound_call_that_is_not_mcp_is_minted_with_the_intents_tool`
+- `tatarus-token-service::high_assurance_binding::an_a2a_call_in_a_high_assurance_tree_is_minted_with_one_scope`
+- `tatarus-token-service::high_assurance_binding::every_refusal_on_the_signed_request_spends_the_proof`
+- `tatarus-token-service::high_assurance_binding::known_limit_the_one_scope_is_not_checked_against_the_signed_tool`
 
 ### RMP-032: Phase 1 tests two-legged and three-legged flows against Keycloak, Entra and Okta
 
