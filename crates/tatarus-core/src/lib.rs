@@ -26,6 +26,7 @@ mod action;
 mod custody;
 mod digest;
 mod ids;
+pub mod kill_switch;
 pub mod limits;
 mod mode;
 mod outcome;
@@ -51,6 +52,9 @@ pub use reason::{
 };
 pub use refusal::Refusal;
 pub use spiffe::{SpiffeId, SpiffeIdError, TrustDomain};
-pub use taint::{TaintFlags, TaintView};
+pub use taint::{
+    Declassification, DeclassificationRule, ScopedTaint, TaintCategory, TaintFlags, TaintLabel,
+    TaintView,
+};
 pub use time::{Clock, ManualClock, SystemClock, UnixMillis};
 pub use zone::DataZone;
