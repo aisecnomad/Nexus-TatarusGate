@@ -382,7 +382,7 @@ pub fn verify_compact_pinned<'a>(
 ///
 /// # Errors
 /// The same as [`verify_compact_pinned`], plus [`JwsError::Signature`] with
-/// [`SignatureError::HighS`](crate::sig::SignatureError::HighS) when the S
+/// [`SignatureError::HighS`] when the S
 /// component is too large.
 pub fn verify_compact_pinned_low_s<'a>(
     parts: &'a CompactParts,
