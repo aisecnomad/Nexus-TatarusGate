@@ -18,6 +18,9 @@ pub mod budget;
 pub mod circuit_breaker;
 pub mod degraded;
 pub mod engine;
+pub mod state_verification;
+pub mod metrics;
+pub mod route_exemptions;
 
 pub use advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
 pub use budget::{
@@ -29,4 +32,10 @@ pub use budget::{
 pub use engine::{
     DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,
     EvaluationOutput, RecordedOutcome, derive_arg_zones,
+};
+pub use metrics::DecisionMetrics;
+pub use route_exemptions::{ExemptionError, RouteExemption, RouteExemptionIndex};
+pub use state_verification::{
+    EngineStateInvariant, EngineStateVerifier, InvariantViolation, OperationPhase,
+    StateTransition, TransitionError,
 };
