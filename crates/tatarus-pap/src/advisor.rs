@@ -644,6 +644,12 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
         },
         AdvisorVerdict::RequireApproval(advisor_specs) => {
             let sub_is_user = input.context.sub.as_user().is_some();
+            // Open question C-5, mirrored from `tatarus_policy::evaluate`: while the
+            // tree's effective taint has `untrusted_content` set (an unknown record
+            // counts as set), the user in `sub` is the user the content would
+            // deceive, so an advisor hold that names the self user alone is refused
+            // rather than asked of that user.
+            let untrusted_content = input.context.tree.effective().untrusted_content;
             let mut union_map: BTreeMap<RuleId, HeldCall> = BTreeMap::new();
             let mut cedar_rules: BTreeSet<RuleId> = BTreeSet::new();
             for ch in cedar_holds {
@@ -661,7 +667,7 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
                         deciding_rule: None,
                     });
                 }
-                if spec.approvers == Approvers::SelfUser && !sub_is_user {
+                if spec.approvers == Approvers::SelfUser && (!sub_is_user || untrusted_content) {
                     return ComposedOutcome::Decision(ComposedDecision::Deny {
                         reason: Reason::PolicyError,
                         deciding_rule: Some(spec.rule),

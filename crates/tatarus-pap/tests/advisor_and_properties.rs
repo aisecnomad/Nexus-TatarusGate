@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 use common::{make_keyring, make_payments_backend, make_refund_input};
 use proptest::prelude::*;
 use serde_json::json;
-use tatarus_core::{Namespace, Reason, RuleId};
+use tatarus_core::{Namespace, Reason, RuleId, TaintFlags, TaintView};
 use tatarus_pap::advisor::AdvisorReply;
 use tatarus_pap::{
     ADVISOR_REQUEST_SCHEMA, ADVISOR_RESPONSE_SCHEMA, AdvisorConfig, AdvisorConfigError,
@@ -320,6 +320,87 @@ fn advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_dea
             deciding_rule: Some(RuleId::parse("rego::hard-block").unwrap()),
         })
     );
+
+    // 8. Open question C-5: on a tree whose taint has `untrusted_content` set, an advisor hold
+    //    that names the self user alone is a deny naming the rule, the same as a Cedar hold
+    //    (`DenialDetail::SelfApprovalUnderUntrustedContent` in `tatarus-policy`). A hold with a
+    //    group approver on the same tree is still held for the group, and the same self hold on
+    //    a clean tree is still held for the user.
+    let mut tainted_input = small_input.clone();
+    tainted_input.context.tree = TaintView::Known(TaintFlags {
+        untrusted_content: true,
+        sensitive_data: false,
+    });
+    let self_hold_advisor = StubAdvisor::new(|_| {
+        Ok(AdvisorReply {
+            raw_body: serde_json::to_vec(&json!({
+                "schema": ADVISOR_RESPONSE_SCHEMA,
+                "decision": "require_approval",
+                "holds": [{ "rule": "rego::self-check", "approvers": "self" }]
+            }))
+            .unwrap(),
+            elapsed_ms: 1,
+        })
+    });
+    assert_eq!(
+        evaluate_with_advisor(
+            &store,
+            &tainted_input,
+            Some((&same_host, &self_hold_advisor))
+        ),
+        ComposedOutcome::Decision(ComposedDecision::Deny {
+            reason: Reason::PolicyError,
+            deciding_rule: Some(RuleId::parse("rego::self-check").unwrap()),
+        })
+    );
+    let mut unknown_input = small_input.clone();
+    unknown_input.context.tree = TaintView::Unknown;
+    assert_eq!(
+        evaluate_with_advisor(
+            &store,
+            &unknown_input,
+            Some((&same_host, &self_hold_advisor))
+        ),
+        ComposedOutcome::Decision(ComposedDecision::Deny {
+            reason: Reason::PolicyError,
+            deciding_rule: Some(RuleId::parse("rego::self-check").unwrap()),
+        })
+    );
+    let out_clean_self =
+        evaluate_with_advisor(&store, &small_input, Some((&same_host, &self_hold_advisor)));
+    let ComposedOutcome::Decision(ComposedDecision::RequireApproval(holds)) = out_clean_self else {
+        panic!("expected the self hold to be held on a clean tree, got {out_clean_self:?}");
+    };
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds.first().unwrap().rule.as_str(), "rego::self-check");
+    let group_hold_advisor = StubAdvisor::new(|_| {
+        Ok(AdvisorReply {
+            raw_body: serde_json::to_vec(&json!({
+                "schema": ADVISOR_RESPONSE_SCHEMA,
+                "decision": "require_approval",
+                "holds": [{
+                    "rule": "rego::cfo-review",
+                    "approvers": "group:cfo-office",
+                    "rota": "cfo-oncall",
+                    "approver_count": 2,
+                    "code_mode": "entry"
+                }]
+            }))
+            .unwrap(),
+            elapsed_ms: 1,
+        })
+    });
+    let out_tainted_group = evaluate_with_advisor(
+        &store,
+        &tainted_input,
+        Some((&same_host, &group_hold_advisor)),
+    );
+    let ComposedOutcome::Decision(ComposedDecision::RequireApproval(holds)) = out_tainted_group
+    else {
+        panic!("expected the group hold to be held on a tainted tree, got {out_tainted_group:?}");
+    };
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds.first().unwrap().rule.as_str(), "rego::cfo-review");
 }
 
 proptest! {
