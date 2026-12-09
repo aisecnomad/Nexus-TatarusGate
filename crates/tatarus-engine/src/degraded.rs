@@ -19,8 +19,8 @@ use tatarus_core::UnixMillis;
 /// A single capability the engine can shed under degraded operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShedRule {
-    /// Skip the external policy advisor (OPA or similar). The platform floor
-    /// and team Cedar rules still apply.
+    /// Skip the external policy advisor. The platform floor and team Cedar
+    /// rules still apply.
     DropAdvisor,
     /// Skip per-identity budget checks. Hard per-node limits still apply, but
     /// fine-grained identity budgets that require the state store are skipped.
