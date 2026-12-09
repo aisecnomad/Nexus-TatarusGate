@@ -25,3 +25,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+criterion.workspace = true
+tatarus-canon = { path = "../tatarus-canon", version = "0.1.0" }
+
+[[bench]]
+name = "engine_bench"
+harness = false
