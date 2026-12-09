@@ -2,7 +2,7 @@
 
 ## Code of Conduct
 
-All contributors are expected to follow our Code of Conduct. Be respectful, constructive, and professional.
+All contributors are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md). Be respectful, constructive, and professional.
 
 ## Development Setup
 
