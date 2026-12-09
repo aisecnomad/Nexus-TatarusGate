@@ -212,3 +212,17 @@ exact. Each finding is pinned by a test.
   push signal then fails silently for those users; the poll and expiry
   signals still apply. A conformance test across both services belongs with
   the Token Service.
+
+## Amendment 2026-12-09: thirty seconds ahead, the outside-party rule (CR-18)
+
+Decision 1 allowed an `iat` up to a minute ahead of the receiver's clock.
+The federation adapters judge the same identity provider's tokens with
+thirty seconds, so one provider's clock was held to two rules. Both now use
+`tatarus_core::freshness::FreshnessPolicy::OUTSIDE_PARTY`: thirty seconds
+ahead, no leeway on expiry, configurable up to the policy's five-minute cap
+(`ReceiverConfig::with_future_skew`, whose cap is unchanged). No revocation
+is lost by the change: an `iat` between thirty seconds and five and a half
+minutes ahead is deferred with `503` and `Retry-After` (decision 2), and the
+transmitter's retry is accepted once the receiver's clock reaches it. The
+R2 test now drives a transmitter 61 s fast through a 31 s deferral to an
+acceptance.

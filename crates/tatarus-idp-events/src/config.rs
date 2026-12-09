@@ -10,6 +10,7 @@ use std::fmt;
 use std::time::Duration;
 
 use tatarus_core::Namespace;
+use tatarus_core::freshness::FreshnessPolicy;
 pub use tatarus_crypto::pinned::{IssuerKey, KeySelection, PinnedKey};
 
 /// The most issuers one receiver accepts.
@@ -45,10 +46,13 @@ pub const MAX_WRITES_PER_MINUTE: u32 = 100_000;
 /// The shortest window an issuer may set.
 pub const MIN_MAX_AGE: Duration = Duration::from_secs(60);
 /// How far in the future a token's `iat` may be, for clock skew, unless the
-/// receiver sets its own.
-pub const DEFAULT_FUTURE_SKEW: Duration = Duration::from_secs(60);
-/// The most clock skew a receiver may allow.
-pub const MAX_FUTURE_SKEW: Duration = Duration::from_secs(5 * 60);
+/// receiver sets its own: thirty seconds, the skew of
+/// [`FreshnessPolicy::OUTSIDE_PARTY`], which the federation adapters also
+/// apply to the same provider's tokens (CR-18). A token further ahead, up to
+/// [`crate::MAX_DEFERRABLE_AHEAD`] beyond this, is deferred, not refused.
+pub const DEFAULT_FUTURE_SKEW: Duration = FreshnessPolicy::OUTSIDE_PARTY_MAX_SKEW_AHEAD;
+/// The most clock skew a receiver may allow: [`FreshnessPolicy::MAX_SKEW_AHEAD`].
+pub const MAX_FUTURE_SKEW: Duration = FreshnessPolicy::MAX_SKEW_AHEAD;
 
 /// Why a configuration was refused. No variant quotes configuration text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -353,7 +357,7 @@ impl Issuer {
 pub struct ReceiverConfig {
     audience: String,
     issuers: BTreeMap<String, Issuer>,
-    future_skew: Duration,
+    freshness: FreshnessPolicy,
 }
 
 impl ReceiverConfig {
@@ -378,9 +382,10 @@ impl ReceiverConfig {
         if !printable(audience, MAX_URI_LEN) {
             return Err(ConfigError::Audience);
         }
-        if future_skew > MAX_FUTURE_SKEW {
-            return Err(ConfigError::FutureSkew);
-        }
+        // The skew is held in a `FreshnessPolicy`, whose cap is
+        // `MAX_FUTURE_SKEW`; a security event gets no leeway on any expiry.
+        let freshness = FreshnessPolicy::new(future_skew, Duration::ZERO)
+            .map_err(|_| ConfigError::FutureSkew)?;
         if issuers.is_empty() || issuers.len() > MAX_ISSUERS {
             return Err(ConfigError::IssuerCount);
         }
@@ -398,7 +403,7 @@ impl ReceiverConfig {
         Ok(Self {
             audience: audience.to_owned(),
             issuers: checked,
-            future_skew,
+            freshness,
         })
     }
 
@@ -411,7 +416,14 @@ impl ReceiverConfig {
     /// The clock skew allowed for `iat`.
     #[must_use]
     pub fn future_skew(&self) -> Duration {
-        self.future_skew
+        self.freshness.max_skew_ahead()
+    }
+
+    /// The clock rule `iat` is judged by: [`Self::future_skew`] ahead of the
+    /// receiver's clock, as a [`FreshnessPolicy`].
+    #[must_use]
+    pub fn freshness(&self) -> FreshnessPolicy {
+        self.freshness
     }
 
     /// The issuer whose tokens carry this exact `iss`.

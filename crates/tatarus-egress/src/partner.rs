@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tatarus_core::freshness::FreshnessPolicy;
 use tatarus_core::{KeyId, Sha256Digest, UnixMillis};
 use tatarus_crypto::{
     PublicKey, SignError, SignatureError, Signer, b64_decode_strict, b64_encode, sha256,
@@ -28,8 +29,11 @@ const COVERED: &str = r#"("@method" "@target-uri" "content-digest")"#;
 /// Maximum validity lifetime of a signed partner message (60 seconds).
 pub const DEFAULT_MAX_SIGNATURE_TTL: Duration = Duration::from_secs(60);
 
-/// Default maximum tolerated forward clock skew (30 seconds).
-pub const DEFAULT_MAX_CLOCK_SKEW: Duration = Duration::from_secs(30);
+/// Default maximum tolerated forward clock skew (30 seconds): the skew of
+/// [`FreshnessPolicy::OUTSIDE_PARTY`], the one rule for a clock outside the
+/// cluster (CR-18). A configured skew is capped at
+/// [`FreshnessPolicy::MAX_SKEW_AHEAD`].
+pub const DEFAULT_MAX_CLOCK_SKEW: Duration = FreshnessPolicy::OUTSIDE_PARTY_MAX_SKEW_AHEAD;
 
 /// Default bounded replay-cache capacity.
 pub const DEFAULT_REPLAY_CACHE_CAPACITY: usize = 16_384;
@@ -328,7 +332,7 @@ pub fn sign_partner_message(
 #[derive(Debug, Clone)]
 pub struct PartnerMessageVerifier {
     max_ttl: Duration,
-    max_clock_skew: Duration,
+    freshness: FreshnessPolicy,
     replay_capacity: usize,
     max_per_partner: usize,
     replay_expiry: BTreeSet<(UnixMillis, Sha256Digest)>,
@@ -349,6 +353,11 @@ impl Default for PartnerMessageVerifier {
 impl PartnerMessageVerifier {
     /// Creates a verifier with explicit TTL, clock-skew and replay-cache limits.
     ///
+    /// Like `max_ttl`, which is capped at [`DEFAULT_MAX_SIGNATURE_TTL`],
+    /// `max_clock_skew` is capped at [`FreshnessPolicy::MAX_SKEW_AHEAD`], so
+    /// no configuration can accept a message created hours in the future.
+    /// Expiry gets no leeway.
+    ///
     /// By default, when `replay_capacity >= 4`, any single partner is capped at
     /// `replay_capacity / 2` live replay entries so no single partner can
     /// saturate the shared cache and starve other partners (`F104-6`). Call
@@ -359,7 +368,14 @@ impl PartnerMessageVerifier {
         let default_per_partner = if cap >= 4 { cap / 2 } else { cap };
         Self {
             max_ttl: max_ttl.min(DEFAULT_MAX_SIGNATURE_TTL),
-            max_clock_skew,
+            // Within the cap the policy always builds; were the cap ever
+            // lowered below a clamped value, the one-second default is
+            // stricter and the verifier fails closed.
+            freshness: FreshnessPolicy::new(
+                max_clock_skew.min(FreshnessPolicy::MAX_SKEW_AHEAD),
+                Duration::ZERO,
+            )
+            .unwrap_or(FreshnessPolicy::DEFAULT),
             replay_capacity: cap,
             max_per_partner: default_per_partner,
             replay_expiry: BTreeSet::new(),
@@ -375,6 +391,12 @@ impl PartnerMessageVerifier {
     pub fn with_max_entries_per_partner(mut self, max_per_partner: usize) -> Self {
         self.max_per_partner = max_per_partner.max(1).min(self.replay_capacity);
         self
+    }
+
+    /// The clock rule a message's `created` and `expires` are judged by.
+    #[must_use]
+    pub fn freshness(&self) -> FreshnessPolicy {
+        self.freshness
     }
 
     fn decrement_partner_count(&mut self, partner_id: &str) {
@@ -435,10 +457,10 @@ impl PartnerMessageVerifier {
         if declared_ttl > self.max_ttl {
             return Err(PartnerSignatureError::ExpiredOrSkewed);
         }
-        if sig.created_at.0 > now.plus(self.max_clock_skew).0 {
+        if self.freshness.is_not_yet_valid(sig.created_at, now) {
             return Err(PartnerSignatureError::ExpiredOrSkewed);
         }
-        if now.0 >= sig.expires_at.0 {
+        if self.freshness.is_expired(sig.expires_at, now) {
             return Err(PartnerSignatureError::ExpiredOrSkewed);
         }
 

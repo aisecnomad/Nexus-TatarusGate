@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use tatarus_core::freshness::FreshnessPolicy;
 use tatarus_core::{PersonId, Sha256Digest, SpiffeId, Subject, UnixMillis};
 use thiserror::Error;
 
@@ -13,8 +14,19 @@ pub const VALKEY_DEADLINE: Duration = Duration::from_millis(10);
 /// Maximum lifetime allowed between replay-proof creation and expiration (`NTG-SWARM-025`).
 pub const MAX_REPLAY_PROOF_TTL: Duration = Duration::from_secs(300);
 
-/// Maximum positive clock skew tolerated on replay-proof creation timestamps (`NTG-SWARM-025`).
-pub const MAX_REPLAY_CLOCK_SKEW: Duration = Duration::from_secs(30);
+/// Maximum positive clock skew tolerated on replay-proof creation timestamps (`NTG-SWARM-025`):
+/// the skew of [`REPLAY_PROOF_FRESHNESS`].
+pub const MAX_REPLAY_CLOCK_SKEW: Duration = REPLAY_PROOF_FRESHNESS.max_skew_ahead();
+
+/// The clock rule the cache judges a proof's creation and expiry by (CR-18):
+/// thirty seconds ahead, no leeway on expiry.
+///
+/// The cache is the backstop behind the proof's verifier, which holds a
+/// workload's exchange proof to 500 ms (`tatarus_exchange_proof::PROOF_FRESHNESS`).
+/// It is looser on purpose: it must never refuse a proof the verifier took,
+/// and its skew only bounds how long an entry can be held
+/// (creation skew plus [`MAX_REPLAY_PROOF_TTL`]).
+pub const REPLAY_PROOF_FRESHNESS: FreshnessPolicy = FreshnessPolicy::OUTSIDE_PARTY;
 
 /// Hard upper bound on live entries tracked by [`VolatileReplayCache`] (`NTG-SWARM-025`).
 pub const MAX_REPLAY_CACHE_ENTRIES: usize = 65_536;
@@ -221,12 +233,12 @@ impl VolatileReplayCache {
             return Err(ReplayCacheError::PredatesFailoverRebuild);
         }
         if proof_expires_at.0 <= proof_created_at.0
-            || proof_created_at > now.plus(MAX_REPLAY_CLOCK_SKEW)
+            || REPLAY_PROOF_FRESHNESS.is_not_yet_valid(proof_created_at, now)
             || proof_expires_at.since(proof_created_at) > MAX_REPLAY_PROOF_TTL
         {
             return Err(ReplayCacheError::InvalidProofWindow);
         }
-        if proof_expires_at.0 <= now.0 {
+        if REPLAY_PROOF_FRESHNESS.is_expired(proof_expires_at, now) {
             return Err(ReplayCacheError::ExpiredProof);
         }
         // Evict what has expired, in expiry order, before deciding.

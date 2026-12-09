@@ -756,6 +756,74 @@ fn partner_replay_cache_evicts_earliest_expiring_entry_without_head_of_line_bloc
 }
 
 #[test]
+fn partner_clock_skew_is_the_outside_party_rule_and_is_capped_at_five_minutes() {
+    use tatarus_core::freshness::FreshnessPolicy;
+    use tatarus_egress::{DEFAULT_MAX_CLOCK_SKEW, sign_partner_message};
+
+    // CR-18: the default is the one rule for a clock outside the cluster.
+    assert_eq!(
+        PartnerMessageVerifier::default().freshness(),
+        FreshnessPolicy::OUTSIDE_PARTY
+    );
+    assert_eq!(DEFAULT_MAX_CLOCK_SKEW, Duration::from_secs(30));
+
+    let origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut keyring = PartnerKeyRing::new();
+    keyring.insert("partner-acme", signer.public_key().clone());
+    let msg = PartnerMessage {
+        method: "POST",
+        origin: &origin,
+        path_and_query: "/v1/events",
+        body: b"{}",
+    };
+    let created_ahead = |ahead: Duration| {
+        sign_partner_message(
+            &signer,
+            "partner-acme",
+            &msg,
+            &fresh_nonce(),
+            T0.plus(ahead),
+            Duration::from_secs(60),
+        )
+        .unwrap()
+    };
+
+    // A day of skew asked for is five minutes given: a message created five
+    // minutes ahead is taken, one created a second later is not (`created`
+    // is whole seconds, RFC 9421).
+    let mut verifier =
+        PartnerMessageVerifier::new(Duration::from_secs(60), Duration::from_secs(86_400), 8);
+    assert_eq!(
+        verifier.freshness().max_skew_ahead(),
+        FreshnessPolicy::MAX_SKEW_AHEAD
+    );
+    let at_cap = created_ahead(FreshnessPolicy::MAX_SKEW_AHEAD);
+    assert!(verifier.verify(&msg, Some(&at_cap), &keyring, T0).is_ok());
+    let past_cap = created_ahead(FreshnessPolicy::MAX_SKEW_AHEAD + Duration::from_secs(1));
+    assert!(matches!(
+        verifier.verify(&msg, Some(&past_cap), &keyring, T0),
+        Err(PartnerSignatureError::ExpiredOrSkewed)
+    ));
+
+    // The default verifier: thirty seconds ahead is taken, a second more
+    // is not, and a message is refused at the millisecond it expires.
+    let mut verifier = PartnerMessageVerifier::default();
+    let at_skew = created_ahead(DEFAULT_MAX_CLOCK_SKEW);
+    assert!(verifier.verify(&msg, Some(&at_skew), &keyring, T0).is_ok());
+    let past_skew = created_ahead(DEFAULT_MAX_CLOCK_SKEW + Duration::from_secs(1));
+    assert!(matches!(
+        verifier.verify(&msg, Some(&past_skew), &keyring, T0),
+        Err(PartnerSignatureError::ExpiredOrSkewed)
+    ));
+    let now = created_ahead(Duration::ZERO);
+    assert!(matches!(
+        verifier.verify(&msg, Some(&now), &keyring, T0.plus(Duration::from_secs(60))),
+        Err(PartnerSignatureError::ExpiredOrSkewed)
+    ));
+}
+
+#[test]
 fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
     let partner_origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
     let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();

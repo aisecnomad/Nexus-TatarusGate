@@ -207,7 +207,8 @@ fn claims_the_receiver_does_not_read_do_not_stop_an_event() {
 
 #[test]
 fn the_window_includes_both_of_its_ends() {
-    // Issuer B's window is ten minutes; the skew is one minute.
+    // Issuer B's window is ten minutes; the skew is thirty seconds, the
+    // outside-party rule (CR-18).
     let h = Harness::new();
     let at = |iat: i64, jti: &str| {
         let mut c = claims(ENTRA, CAEP_SESSION_REVOKED, iss_sub(ENTRA, jti), jti);
@@ -215,7 +216,11 @@ fn the_window_includes_both_of_its_ends() {
         sign(&keys().entra, &header(&keys().entra), &c)
     };
     accepted(h.receive(&at(NOW_SECS - 600, "edge-old")));
-    accepted(h.receive(&at(NOW_SECS + 60, "edge-new")));
+    accepted(h.receive(&at(NOW_SECS + 30, "edge-new")));
+    assert!(matches!(
+        h.receive(&at(NOW_SECS + 31, "past-edge-new")),
+        Delivery::Deferred(_)
+    ));
 }
 
 #[test]

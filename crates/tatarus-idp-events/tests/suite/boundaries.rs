@@ -34,7 +34,9 @@ fn the_limits_have_their_documented_values() {
         tatarus_idp_events::KEY_NOT_PINNED_RETRY,
         Duration::from_secs(300)
     );
-    assert_eq!(DEFAULT_FUTURE_SKEW, Duration::from_secs(60));
+    // Thirty seconds since CR-18: the outside-party rule the federation
+    // adapters apply to the same provider's tokens (ADR 0023, amended).
+    assert_eq!(DEFAULT_FUTURE_SKEW, Duration::from_secs(30));
     assert_eq!(MAX_FUTURE_SKEW, Duration::from_secs(300));
     assert_eq!(MAX_ISSUERS, 64);
     assert_eq!(MAX_KEYS_PER_ISSUER, 8);

@@ -266,7 +266,8 @@ fn a_kid_not_yet_pinned_is_deferred_and_accepted_once_it_is() {
 #[test]
 fn a_token_a_little_ahead_of_the_clock_is_deferred_then_accepted() {
     // Review finding R2: a transmitter whose clock is 61 s fast retries and
-    // succeeds instead of losing the revocation.
+    // succeeds instead of losing the revocation. With the thirty-second
+    // outside-party skew (CR-18) it is asked to wait the other 31 s.
     let h = Harness::new();
     let mut c = claims(
         OKTA,
@@ -280,12 +281,16 @@ fn a_token_a_little_ahead_of_the_clock_is_deferred_then_accepted() {
         h.receive(&token),
         Delivery::Deferred(tatarus_idp_events::Deferral {
             reason: tatarus_idp_events::DeferReason::IssuedAhead,
-            retry_after: std::time::Duration::from_secs(1),
+            retry_after: std::time::Duration::from_secs(31),
         })
     );
     h.assert_untouched();
+    assert!(!is_accepted(
+        &h.receive_at(&token, UnixMillis::from_secs(NOW_SECS + 30))
+    ));
+    h.assert_untouched();
     assert!(is_accepted(
-        &h.receive_at(&token, UnixMillis::from_secs(NOW_SECS + 2))
+        &h.receive_at(&token, UnixMillis::from_secs(NOW_SECS + 31))
     ));
 }
 

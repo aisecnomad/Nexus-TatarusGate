@@ -285,7 +285,7 @@ fn cases() -> Vec<Case> {
         ("issued before 1970", || with_claim("iat", json!(-1)), Stale),
         (
             "issued more than the skew and five minutes ahead",
-            || with_claim("iat", json!(NOW_SECS + 60 + 301)),
+            || with_claim("iat", json!(NOW_SECS + 30 + 301)),
             IssuedInFuture,
         ),
         // 9. The event.

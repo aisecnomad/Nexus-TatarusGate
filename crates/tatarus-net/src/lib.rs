@@ -62,7 +62,7 @@ pub use identity::{IdentityError, IdentityPart, IdentityPaths, IdentitySource, W
 pub use peer::{PeerIdentity, PeerIdentityError};
 pub use server::{BoxError, ResponseBody, ServerLimits, ShutdownReport, serve};
 pub use tls::{
-    ClientTls, ExpectedServer, HandshakeError, Protocol, ServerTls, ServerTlsPolicy,
-    TlsConfigError, client_config, server_config,
+    ClientTls, ExpectedServer, HandshakeError, Protocol, RevokedSerial, RevokedSerialError,
+    RevokedSerials, ServerTls, ServerTlsPolicy, TlsConfigError, client_config, server_config,
 };
 pub use uds::{PeerCredPolicy, SocketMode, UdsClient, UdsError, UdsListener, UdsPeer, serve_uds};

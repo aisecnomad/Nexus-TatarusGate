@@ -37,7 +37,8 @@ proptest! {
 
     /// The decision on `iat` and `aud` is the rule written plainly: accepted
     /// exactly when the token is addressed here and issued inside issuer B's
-    /// ten-minute window, at most one minute ahead.
+    /// ten-minute window, at most thirty seconds ahead (the outside-party
+    /// skew, CR-18).
     #[test]
     fn the_window_and_the_audience_decide_as_the_rule_says(
         offset in -1200_i64..1200,
@@ -57,14 +58,15 @@ proptest! {
         let delivery = h.receive(&sign(&keys().entra, &header(&keys().entra), &c));
 
         // Accepted inside the window; deferred when at most five minutes
-        // beyond the one-minute skew, so the transmitter retries; refused
+        // beyond the thirty-second skew, so the transmitter retries; refused
         // beyond that, before the window, or when not addressed here.
+        let skew = 30;
         let expected = if !addressed {
             Err(Err(Rejection::WrongAudience))
-        } else if offset > 60 + 300 {
+        } else if offset > skew + 300 {
             Err(Err(Rejection::IssuedInFuture))
-        } else if offset > 60 {
-            Err(Ok(std::time::Duration::from_secs(u64::try_from(offset - 60).unwrap())))
+        } else if offset > skew {
+            Err(Ok(std::time::Duration::from_secs(u64::try_from(offset - skew).unwrap())))
         } else if offset < -600 {
             Err(Err(Rejection::Stale))
         } else {

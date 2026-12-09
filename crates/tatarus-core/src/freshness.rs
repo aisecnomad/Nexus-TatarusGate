@@ -92,6 +92,22 @@ impl FreshnessPolicy {
         expiry_leeway: Self::DEFAULT_EXPIRY_LEEWAY,
     };
 
+    /// How far ahead of the clock a timestamp from an outside party may be:
+    /// thirty seconds.
+    pub const OUTSIDE_PARTY_MAX_SKEW_AHEAD: Duration = Duration::from_secs(30);
+
+    /// The policy for a timestamp an outside party wrote: an identity
+    /// provider's token or security event, or a partner's signed message.
+    /// The cluster's heartbeat holds only its own nodes to a second, so a
+    /// party outside it gets [`Self::OUTSIDE_PARTY_MAX_SKEW_AHEAD`]. Expiry
+    /// still gets no leeway. Every verifier of an outside party's clock
+    /// starts here, so one identity provider is judged by one rule whether
+    /// it sends a token or an event.
+    pub const OUTSIDE_PARTY: Self = Self {
+        max_skew_ahead: Self::OUTSIDE_PARTY_MAX_SKEW_AHEAD,
+        expiry_leeway: Self::DEFAULT_EXPIRY_LEEWAY,
+    };
+
     /// Builds a policy with both values set.
     ///
     /// # Errors
@@ -206,6 +222,19 @@ mod tests {
             FreshnessPolicy::new(Duration::from_secs(1), Duration::ZERO),
             Ok(FreshnessPolicy::DEFAULT)
         );
+    }
+
+    #[test]
+    fn the_outside_party_policy_is_within_the_caps_and_strict_on_expiry() {
+        let policy = FreshnessPolicy::OUTSIDE_PARTY;
+        assert_eq!(policy.max_skew_ahead(), Duration::from_secs(30));
+        assert_eq!(policy.expiry_leeway(), Duration::ZERO);
+        assert_eq!(
+            FreshnessPolicy::new(policy.max_skew_ahead(), policy.expiry_leeway()),
+            Ok(policy)
+        );
+        assert!(policy.max_skew_ahead() > FreshnessPolicy::DEFAULT.max_skew_ahead());
+        assert!(policy.is_expired(at(0), at(0)));
     }
 
     #[test]

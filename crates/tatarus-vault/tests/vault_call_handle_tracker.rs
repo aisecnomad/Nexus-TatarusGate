@@ -346,6 +346,10 @@ fn a_single_use_proof_cannot_claim_a_life_past_the_mint_bound() {
     let mut vault = vault_with_secret(&sref);
     let mut broker = VaultBroker::default();
     let bound = T0.plus(MAX_SINGLE_USE_PROOF_LIFETIME);
+    // CR-18: the mint bound plus the token verifier's one second of skew,
+    // not the heartbeat's 500 ms. A proof minted for the full 60 s by a node
+    // one second ahead of this one claims 61 s here and must be released.
+    assert_eq!(MAX_SINGLE_USE_PROOF_LIFETIME, Duration::from_secs(61));
 
     // A day-long handle would hold its tracker entry for a day.
     for (id, expires_at) in [
@@ -381,7 +385,8 @@ fn a_single_use_proof_cannot_claim_a_life_past_the_mint_bound() {
     }
     assert_eq!(vault.fetch_count, 0, "refusals must not reach the vault");
 
-    // A proof that lives exactly to the bound is released.
+    // A proof that lives exactly to the bound is released: the one minted for
+    // the full 60 s by a node a second ahead.
     let at_bound = handle("at-bound", bound);
     let out = release(
         &mut broker,

@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use tatarus_core::limits::{delegation::TOKEN_MAX_TTL, freshness::MAX_CLOCK_SKEW};
+use tatarus_core::freshness::FreshnessPolicy;
+use tatarus_core::limits::delegation::TOKEN_MAX_TTL;
 use tatarus_core::{BackendName, Reason, Sha256Digest, UnixMillis};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -54,10 +55,19 @@ pub const MAX_TRACKED_PER_TENANT: usize = MAX_TRACKED_CALL_HANDLES / 2;
 
 /// Longest remaining life a single-use proof may claim when it is redeemed: the
 /// mint bound of every token the Token Service issues ([`TOKEN_MAX_TTL`], 60 s)
-/// plus the cluster's clock-skew allowance. The tracker holds a redeemed proof
-/// until it expires, so a proof claiming a longer life would hold a tracker
-/// entry that long; it is refused instead (`CCA-015`).
-pub const MAX_SINGLE_USE_PROOF_LIFETIME: Duration = TOKEN_MAX_TTL.saturating_add(MAX_CLOCK_SKEW);
+/// plus how far ahead of this node's clock a token's `iat` may be
+/// ([`FreshnessPolicy::DEFAULT_MAX_SKEW_AHEAD`], one second). The tracker
+/// holds a redeemed proof until it expires, so a proof claiming a longer life
+/// would hold a tracker entry that long; it is refused instead (`CCA-015`).
+///
+/// The skew is the token verifier's, not the heartbeat's 500 ms
+/// (`limits::freshness::MAX_CLOCK_SKEW`). Each node that is not stale is
+/// within 500 ms of the heartbeat, so a minting node may be a second ahead of
+/// this one, and a proof it minted at its `now` for the full 60 s then
+/// claims 61 s here. With the heartbeat's figure such a proof, which every
+/// token verifier takes, was refused (CR-18).
+pub const MAX_SINGLE_USE_PROOF_LIFETIME: Duration =
+    TOKEN_MAX_TTL.saturating_add(FreshnessPolicy::DEFAULT_MAX_SKEW_AHEAD);
 
 /// Whether the governed egress route targets a tool backend or an LLM provider
 /// (`DEP-121`, `DEP-122`).

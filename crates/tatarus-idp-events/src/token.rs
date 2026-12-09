@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use tatarus_core::freshness::FreshnessPolicy;
 use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_crypto::jws::{CompactParts, JwsError, VerifiedCompact, split_compact};
 use tatarus_crypto::sha256;
@@ -206,7 +207,7 @@ fn verify_with<'c, S>(
         return Err(Rejection::MalformedClaims.into());
     }
     let iat = claims.iat.ok_or(Rejection::MalformedClaims)?;
-    let issued_at = issued_at(iat, now, issuer.max_age(), config.future_skew())?;
+    let issued_at = issued_at(iat, now, issuer.max_age(), config.freshness())?;
 
     // 6. Exactly one event, of a type the issuer may send, that does not name
     //    its subject a second time.
@@ -303,22 +304,22 @@ fn verify_signature<'p>(
     })
 }
 
-/// Checks `iat` (whole seconds) against the issuer's window and the allowed
-/// skew, and returns it as a time. A token up to [`MAX_DEFERRABLE_AHEAD`]
-/// beyond the skew is deferred until the receiver's clock reaches it.
+/// Checks `iat` (whole seconds) against the issuer's window and the
+/// receiver's [`FreshnessPolicy`], and returns it as a time. A token up to
+/// [`MAX_DEFERRABLE_AHEAD`] beyond the skew is deferred until the receiver's
+/// clock reaches it.
 fn issued_at(
     iat: i64,
     now: UnixMillis,
     max_age: Duration,
-    future_skew: Duration,
+    freshness: FreshnessPolicy,
 ) -> Result<UnixMillis, Refusal> {
     let issued = iat
         .checked_mul(1000)
         .map(UnixMillis)
         .ok_or(Rejection::MalformedClaims)?;
-    let latest = now.plus(future_skew);
-    if issued > latest {
-        let ahead = issued.since(latest);
+    if freshness.is_not_yet_valid(issued, now) {
+        let ahead = issued.since(now.plus(freshness.max_skew_ahead()));
         return Err(if ahead <= MAX_DEFERRABLE_AHEAD {
             Refusal::Deferred(Deferral {
                 reason: DeferReason::IssuedAhead,
@@ -341,6 +342,12 @@ mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
     const MINUTE: Duration = Duration::from_secs(60);
 
+    /// A receiver configured with a minute of skew, the most it may be
+    /// below [`FreshnessPolicy::MAX_SKEW_AHEAD`].
+    fn minute_ahead() -> FreshnessPolicy {
+        FreshnessPolicy::new(MINUTE, Duration::ZERO).unwrap()
+    }
+
     fn deferred(ahead_secs: u64) -> Result<UnixMillis, Refusal> {
         Err(Refusal::Deferred(Deferral {
             reason: DeferReason::IssuedAhead,
@@ -351,7 +358,7 @@ mod tests {
     #[test]
     fn the_window_is_closed_at_both_ends() {
         let now = UnixMillis::from_secs(1_800_000_000);
-        let at = |secs: i64| issued_at(secs, now, HOUR, MINUTE);
+        let at = |secs: i64| issued_at(secs, now, HOUR, minute_ahead());
         assert_eq!(at(1_800_000_000), Ok(now));
         assert!(at(1_800_000_000 + 60).is_ok());
         assert!(at(1_800_000_000 - 3600).is_ok());
@@ -364,11 +371,28 @@ mod tests {
     #[test]
     fn a_token_a_little_ahead_is_deferred_and_one_far_ahead_is_refused() {
         let now = UnixMillis::from_secs(1_800_000_000);
-        let at = |secs: i64| issued_at(secs, now, HOUR, MINUTE);
+        let at = |secs: i64| issued_at(secs, now, HOUR, minute_ahead());
         assert_eq!(at(1_800_000_000 + 61), deferred(1));
         assert_eq!(at(1_800_000_000 + 60 + 300), deferred(300));
         assert_eq!(
             at(1_800_000_000 + 60 + 301),
+            Err(Rejection::IssuedInFuture.into())
+        );
+    }
+
+    #[test]
+    fn the_default_skew_is_the_outside_party_rule() {
+        let now = UnixMillis::from_secs(1_800_000_000);
+        let at = |secs: i64| issued_at(secs, now, HOUR, FreshnessPolicy::OUTSIDE_PARTY);
+        assert_eq!(
+            crate::config::DEFAULT_FUTURE_SKEW,
+            FreshnessPolicy::OUTSIDE_PARTY.max_skew_ahead()
+        );
+        assert!(at(1_800_000_000 + 30).is_ok());
+        assert_eq!(at(1_800_000_000 + 31), deferred(1));
+        assert_eq!(at(1_800_000_000 + 30 + 300), deferred(300));
+        assert_eq!(
+            at(1_800_000_000 + 30 + 301),
             Err(Rejection::IssuedInFuture.into())
         );
     }

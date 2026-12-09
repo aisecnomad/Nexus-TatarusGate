@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -29,15 +28,11 @@ use crate::types::{
 /// for an outside identity provider whose clock the gateway does not
 /// discipline: wider than [`FreshnessPolicy::DEFAULT`]'s one second, which
 /// is for tokens minted inside the cluster, and well inside RFC 9068
-/// section 4's "no more than a few minutes".
-pub const DEFAULT_FEDERATED_FRESHNESS: FreshnessPolicy =
-    match FreshnessPolicy::new(Duration::from_secs(30), Duration::ZERO) {
-        Ok(policy) => policy,
-        // Thirty seconds is below both caps, so this arm is never taken;
-        // were the caps ever lowered below it, the default policy is stricter
-        // on both counts and the adapters fail closed.
-        Err(_) => FreshnessPolicy::DEFAULT,
-    };
+/// section 4's "no more than a few minutes". It is
+/// [`FreshnessPolicy::OUTSIDE_PARTY`], the one rule for every outside
+/// party's clock, so the receiver of the same provider's security events
+/// (`tatarus-idp-events`) judges its `iat` the same way.
+pub const DEFAULT_FEDERATED_FRESHNESS: FreshnessPolicy = FreshnessPolicy::OUTSIDE_PARTY;
 const MAX_IDENTIFIER_BYTES: usize = 512;
 const MAX_JTI_BYTES: usize = 256;
 /// How many members of an `aud` array are kept before the rest are read and
@@ -1550,6 +1545,8 @@ impl FederationRouter {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
