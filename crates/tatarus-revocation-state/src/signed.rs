@@ -148,6 +148,8 @@ impl Head {
     }
 }
 
+/// An exclusively locked, append-only journal of signed records, one
+/// canonical JSON record per line.
 pub(crate) struct Journal<T> {
     file: File,
     domain: &'static str,
@@ -156,10 +158,45 @@ pub(crate) struct Journal<T> {
     head: Head,
     failed: bool,
     limit: usize,
+    /// How many bytes of an unterminated final line [`Journal::open`] removed.
+    repaired_tail_bytes: u64,
     marker: std::marker::PhantomData<T>,
 }
 
 impl<T: Serialize + DeserializeOwned> Journal<T> {
+    /// Opens the journal at `path`, takes the writer's lock, verifies every
+    /// record in it and hands each to `visit` in order.
+    ///
+    /// # Recovery
+    ///
+    /// Every newline-terminated line must be a canonical, signed record that
+    /// continues the chain, or opening fails and the file is left as it is.
+    /// Bytes after the last newline are an unterminated final line. When
+    /// that line is shorter than [`MAX_RECORD_BYTES`], it is the one thing
+    /// an interrupted append can leave behind, and it is removed: the file
+    /// is truncated to the end of its last complete record and synchronised,
+    /// and so is its directory. [`Journal::repaired_tail_bytes`] says how
+    /// much was removed.
+    ///
+    /// Removing it loses nothing that was promised. [`Journal::append`]
+    /// writes a record and its newline with one write and returns `Ok` only
+    /// after `fdatasync` has returned, so a record whose newline is not on
+    /// disk was never acknowledged; a record that is on disk whole is
+    /// replayed like any other, whether or not its acknowledgement was
+    /// sent. Appends are sequential under the lock, so at most one record
+    /// is ever in flight, and every earlier record was synchronised before
+    /// it was written.
+    ///
+    /// Nothing else is repaired. An unterminated line of
+    /// [`MAX_RECORD_BYTES`] or more cannot come from one append and is
+    /// refused as oversized. Two malformed lines, a malformed line followed
+    /// by a valid record, a record with a bad hash or signature and a record
+    /// that breaks the chain each contain a newline-terminated line that
+    /// does not verify, and opening fails on it before anything is
+    /// truncated. Those are for a person to judge, with an independently
+    /// retained checkpoint and `tatarusctl repair-journal`
+    /// ([`repair_torn_tail`]), which removes an unterminated final line only
+    /// once the checkpoint is found in the verified history.
     pub(crate) fn open(
         path: &Path,
         domain: &'static str,
@@ -176,17 +213,35 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         // A durable record also needs a durable directory entry for a new file.
         file.sync_all()?;
         local_file::sync_parent(path)?;
-        let head = replay(&mut file, domain, stream, &key.public_key(), limit, visit)?;
+        let verified = scan(&mut file, domain, stream, &key.public_key(), limit, visit)?;
+        if verified.torn_bytes != 0 {
+            truncate_torn_tail(&file, path, verified.complete_bytes)?;
+        }
         Ok(Self {
             file,
             domain,
             stream: stream.into(),
             key,
-            head,
+            head: verified.head,
             failed: false,
             limit,
+            repaired_tail_bytes: verified.torn_bytes,
             marker: std::marker::PhantomData,
         })
+    }
+
+    /// How many bytes of an unterminated final line [`Journal::open`]
+    /// removed, or zero when the journal was complete. A caller that tells
+    /// its operator about repairs reads this once after opening.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by this module's tests; the journal's owners (the revocation authority and the receipt spool) do not report it to their operator yet"
+        )
+    )]
+    pub(crate) fn repaired_tail_bytes(&self) -> u64 {
+        self.repaired_tail_bytes
     }
 
     pub(crate) fn append(&mut self, payload: T) -> Result<Record<T>> {
@@ -263,6 +318,9 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     }
 }
 
+/// Verifies a journal without changing it, as a reader does. An unterminated
+/// final line is refused: only [`Journal::open`], which holds the writer's
+/// lock, or [`repair_torn_tail`] removes one.
 pub(crate) fn replay<T: Serialize + DeserializeOwned>(
     file: &mut File,
     domain: &str,
@@ -274,6 +332,15 @@ pub(crate) fn replay<T: Serialize + DeserializeOwned>(
     let verified = scan(file, domain, stream, key, limit, visit)?;
     ensure!(verified.torn_bytes == 0, "incomplete journal record");
     Ok(verified.head)
+}
+
+/// Truncates the journal to `complete_bytes`, the end of its last complete
+/// record, and makes the new length durable in the file and its directory.
+fn truncate_torn_tail(file: &File, path: &Path, complete_bytes: u64) -> Result<()> {
+    file.set_len(complete_bytes)
+        .context("truncate the journal's incomplete final line")?;
+    file.sync_all()?;
+    local_file::sync_parent(path)
 }
 
 pub(crate) fn repair_torn_tail<T: Serialize + DeserializeOwned>(
@@ -307,19 +374,26 @@ pub(crate) fn repair_torn_tail<T: Serialize + DeserializeOwned>(
     );
 
     if verified.torn_bytes != 0 {
-        file.set_len(verified.complete_bytes)
-            .context("truncate the verified journal's incomplete final line")?;
+        truncate_torn_tail(&file, path, verified.complete_bytes)?;
+    } else {
+        // Sync even on a clean retry after a previous truncation failed to sync.
+        file.sync_all()?;
+        local_file::sync_parent(path)?;
     }
-    // Sync even on a clean retry after a previous truncation failed to sync.
-    file.sync_all()?;
-    local_file::sync_parent(path)?;
     Ok((verified.head, verified.torn_bytes))
 }
 
+/// What a pass over a journal found. Every newline-terminated line verified
+/// and continued the chain, or the pass failed.
 #[derive(Default)]
 struct Scan {
+    /// The head after the last complete record.
     head: Head,
+    /// The length of the file up to and including the last complete record's
+    /// newline.
     complete_bytes: u64,
+    /// The bytes after the last newline: an unterminated final line, shorter
+    /// than [`MAX_RECORD_BYTES`], or zero when the file ends on a newline.
     torn_bytes: u64,
 }
 
@@ -363,5 +437,103 @@ fn scan<T: Serialize + DeserializeOwned>(
             .complete_bytes
             .checked_add(size as u64)
             .context("journal byte position overflow")?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    use super::*;
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Note {
+        text: String,
+    }
+
+    const DOMAIN: &str = "test/journal/v1";
+
+    fn key() -> SigningKey {
+        crate::signing_key_from_seed(&[7; 32]).unwrap()
+    }
+
+    fn open(path: &Path, create: bool, seen: &mut Vec<u64>) -> Result<Journal<Note>> {
+        Journal::open(path, DOMAIN, "stream-a", key(), 16, create, |record| {
+            seen.push(record.body.sequence);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn open_removes_one_unterminated_final_line_and_reports_how_much() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut seen = Vec::new();
+        let mut journal = open(&path, true, &mut seen).unwrap();
+        assert_eq!(journal.repaired_tail_bytes(), 0);
+        journal.append(Note { text: "one".into() }).unwrap();
+        let second = journal.append(Note { text: "two".into() }).unwrap();
+        drop(journal);
+        let complete = fs::read(&path).unwrap();
+        let torn = b"{\"body\":{\"dom";
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(torn)
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let journal = open(&path, false, &mut seen).unwrap();
+        assert_eq!(
+            journal.repaired_tail_bytes(),
+            u64::try_from(torn.len()).unwrap()
+        );
+        assert_eq!(seen, vec![1, 2]);
+        assert_eq!(journal.head().sequence, 2);
+        assert_eq!(journal.head().hash.as_deref(), Some(second.hash.as_str()));
+        assert_eq!(fs::read(&path).unwrap(), complete);
+        drop(journal);
+
+        let journal = open(&path, false, &mut Vec::new()).unwrap();
+        assert_eq!(journal.repaired_tail_bytes(), 0);
+        assert_eq!(fs::read(&path).unwrap(), complete);
+    }
+
+    #[test]
+    fn open_refuses_anything_but_one_unterminated_final_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut journal = open(&path, true, &mut Vec::new()).unwrap();
+        journal.append(Note { text: "one".into() }).unwrap();
+        let first = fs::read(&path).unwrap();
+        journal.append(Note { text: "two".into() }).unwrap();
+        drop(journal);
+        let complete = fs::read(&path).unwrap();
+        let second_line = complete[first.len()..].to_vec();
+        let damaged: Vec<Vec<u8>> = vec![
+            // Two unterminated lines: the first is a malformed complete line.
+            [complete.as_slice(), b"{\"body\":\n{\"body\":"].concat(),
+            // A malformed line before a record that verifies.
+            [first.as_slice(), b"{}\n", second_line.as_slice()].concat(),
+            // A torn line, a newline, then a record that verifies.
+            [
+                first.as_slice(),
+                &second_line[..10],
+                b"\n",
+                second_line.as_slice(),
+            ]
+            .concat(),
+            // An unterminated line as long as the largest record.
+            [complete.as_slice(), vec![b'x'; MAX_RECORD_BYTES].as_slice()].concat(),
+            // A record that breaks the chain: the first one again.
+            [complete.as_slice(), &first].concat(),
+        ];
+        for bytes in damaged {
+            fs::write(&path, &bytes).unwrap();
+            assert!(open(&path, false, &mut Vec::new()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes, "the file was changed");
+        }
     }
 }

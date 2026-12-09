@@ -705,16 +705,21 @@ fn repairs_only_a_torn_tail_and_preserves_complete_records_after_the_checkpoint(
         .append(true)
         .open(&path)?
         .write_all(torn)?;
-    assert!(
-        Authority::open(
-            &path,
-            "cluster-a",
-            signing_key_from_seed(&seed)?,
-            freshness_signer()?
-        )
-        .is_err()
-    );
+    // Opening removes the one unterminated line on its own; a reader with
+    // the retained checkpoint then finds the journal complete.
+    drop(Authority::open(
+        &path,
+        "cluster-a",
+        signing_key_from_seed(&seed)?,
+        freshness_signer()?,
+    )?);
+    assert_eq!(fs::read(&path)?, complete);
 
+    // The manual repair does the same, and checks the checkpoint first.
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(torn)?;
     let repaired = Authority::repair_torn_tail(&path, "cluster-a", &public, &retained)?;
     assert_eq!(repaired.head, latest);
     assert_eq!(repaired.removed_bytes, torn.len() as u64);
@@ -1005,14 +1010,18 @@ fn receipt_verifier_detects_mutation_suffix_loss_and_torn_write() -> Result<()> 
     let modified = fs::read_to_string(&path)?.replace("revoked", "different");
     fs::write(&path, modified)?;
     assert!(receipt::verify(&path, "node-a", &public, None).is_err());
-    fs::write(&path, prefix)?;
+    fs::write(&path, &prefix)?;
     assert_eq!(receipt::verify(&path, "node-a", &public, None)?.sequence, 1);
     assert!(receipt::verify(&path, "node-a", &public, Some(&expected)).is_err());
     OpenOptions::new()
         .append(true)
         .open(&path)?
         .write_all(b"{\"torn\":")?;
-    assert!(Spool::open(&path, "node-a", key).is_err());
+    // A reader refuses a torn tail; the writer, which holds the lock, removes it.
+    assert!(receipt::verify(&path, "node-a", &public, None).is_err());
+    drop(Spool::open(&path, "node-a", key)?);
+    assert_eq!(fs::read(&path)?, prefix);
+    assert_eq!(receipt::verify(&path, "node-a", &public, None)?.sequence, 1);
     Ok(())
 }
 

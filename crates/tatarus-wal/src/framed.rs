@@ -70,13 +70,48 @@
 //!
 //! # Recovery
 //!
-//! A crash can leave a partly written frame at the end of the last segment.
-//! [`FramedLog::open`] reads the last segment up to the first frame that is
-//! incomplete or fails its checksum, truncates the file there and reports how
-//! many bytes it dropped in [`OpenReport::dropped_bytes`]. Damage anywhere
-//! else, in an earlier segment or between segments, is not a crash artefact:
-//! the log refuses to open with [`LogError::Corrupt`] or [`LogError::Gap`]
-//! rather than silently lose acknowledged records.
+//! A crash can leave an incomplete frame at the end of the last segment.
+//! [`FramedLog::open`] reads every segment frame by frame and stops at the
+//! first frame that does not verify: one cut short before the end of its
+//! header, one whose header announces more bytes than the file holds, or one
+//! whose checksum does not match. What follows that point is inspected
+//! before anything is done to it.
+//!
+//! The rest of the last segment is a **torn tail** when both of these hold:
+//!
+//! - no frame verifies at any byte offset within it: at no offset does a
+//!   header announce a length within `max_record_bytes` such that the frame
+//!   ends within the file and its CRC-32 matches;
+//! - once its trailing zero bytes are set aside, it is no longer than one
+//!   frame of the largest size the log accepts, [`FRAME_HEADER_LEN`] plus
+//!   `max_record_bytes`.
+//!
+//! That is what one interrupted append leaves behind: the frame's header cut
+//! short, its body cut short, or the frame on disk to its announced end with
+//! blocks the file system never wrote, which read as zeros, possibly followed
+//! by zeros where the file was extended or preallocated. None of it was
+//! acknowledged: an append is acknowledged only after `fdatasync` has
+//! returned, and a frame that is on disk whole and verifies is kept whether
+//! or not its acknowledgement was sent. A torn tail is truncated at open,
+//! described in [`OpenReport::torn_tail`] and logged at `warn` level.
+//!
+//! Anything else is damage, and the log refuses to open with
+//! [`LogError::Corrupt`], which names the segment, the offset of the first
+//! bad byte, the sequence number of the first record the damage hides and
+//! what makes it damage ([`Damage`]): a frame that verifies after the bad
+//! one, so that the damage is inside the written log and truncating would
+//! cut a record that was written whole; a region of more than one frame; or
+//! a segment that is not the last, since the log goes on to another segment
+//! only once a segment is complete and synchronised. The file is left as it
+//! was for a person to inspect, with the other replicas at hand. A missing
+//! segment is [`LogError::Gap`].
+//!
+//! Two things follow from frames carrying nothing but a length and a
+//! checksum. A damaged frame that is the very last one, with nothing
+//! verifying after it, cannot be told from a torn write and is repaired:
+//! that is the one record the log can lose (`known-limits` W8). And a record
+//! whose bytes happen to contain what reads as a frame can make a true torn
+//! tail look like damage, which errs toward refusing.
 //!
 //! # Compaction
 //!
@@ -192,13 +227,26 @@ pub enum LogError {
         /// The limit, in bytes.
         max: usize,
     },
-    /// A segment other than the tail of the last one is damaged.
-    #[error("segment {first_seq} is damaged at byte {offset}")]
+    /// A segment is damaged inside the part of it that was written whole:
+    /// what follows the damage is not a torn tail (see the module
+    /// documentation, "Recovery"). The file is left as it was.
+    #[error(
+        "segment starting at record {first_seq} is damaged at byte {offset}, where record {damaged_seq} should begin: {why}"
+    )]
     Corrupt {
         /// The sequence number of the first record of the damaged segment.
         first_seq: u64,
-        /// The offset of the first bad frame.
+        /// The offset of the first byte that is not part of a frame that
+        /// verifies.
         offset: u64,
+        /// The sequence number of the record whose frame should begin at
+        /// `offset`: the first record the damage hides. Frames carry no
+        /// sequence number, so the first frame that verifies after the
+        /// damage has a number above this one, and `damaged_seq + 1`
+        /// exactly if the damage is one frame long.
+        damaged_seq: u64,
+        /// What makes the region damage rather than a torn tail.
+        why: Damage,
     },
     /// A segment is missing, or the segments do not follow one another.
     #[error("the log is missing a segment or its segments do not follow one another")]
@@ -228,6 +276,66 @@ pub enum LogError {
         #[source]
         source: io::Error,
     },
+}
+
+/// Why the bytes after the last frame that verifies are damage and not a
+/// torn tail, as [`LogError::Corrupt`] reports it. The module documentation,
+/// "Recovery", defines a torn tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Damage {
+    /// The damaged segment is not the last one. The log goes on to another
+    /// segment only once a segment is complete and synchronised, so every
+    /// frame in this one was acknowledged.
+    NotTheLastSegment {
+        /// The offset of the first frame after the damage that verifies, if
+        /// one was found.
+        resumes_at: Option<u64>,
+    },
+    /// A frame that verifies begins after the damage. A frame that is on disk
+    /// whole was written before the crash, so the damage is inside the
+    /// written log, and truncating at the damage would cut that frame too.
+    FrameFollows {
+        /// The offset of the first frame after the damage that verifies.
+        resumes_at: u64,
+    },
+    /// Trailing zeros aside, the bytes after the last good frame are more
+    /// than one frame of the largest size the log accepts, which one
+    /// interrupted append cannot leave.
+    LongerThanOneFrame {
+        /// How many bytes precede the trailing zeros.
+        bytes: u64,
+    },
+    /// A frame inside the durable range failed to read. Every frame there was
+    /// written and synchronised by this process, or verified when the log
+    /// was opened, so the file changed underneath the log.
+    InDurableRange,
+}
+
+impl std::fmt::Display for Damage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotTheLastSegment {
+                resumes_at: Some(at),
+            } => write!(
+                f,
+                "the segment is not the last one, and a frame that verifies follows at byte {at}"
+            ),
+            Self::NotTheLastSegment { resumes_at: None } => {
+                f.write_str("the segment is not the last one")
+            }
+            Self::FrameFollows { resumes_at } => write!(
+                f,
+                "a frame that verifies follows at byte {resumes_at}, so the damage is inside the written log"
+            ),
+            Self::LongerThanOneFrame { bytes } => write!(
+                f,
+                "{bytes} bytes before the trailing zeros is more than one frame, which one interrupted append cannot leave"
+            ),
+            Self::InDurableRange => f.write_str(
+                "the frame is inside the durable range, which was verified when the log was opened",
+            ),
+        }
+    }
 }
 
 fn io_error(during: &'static str) -> impl FnOnce(io::Error) -> LogError {
@@ -307,10 +415,45 @@ pub struct OpenReport {
     /// How many segment files it has.
     pub segments: usize,
     /// How many bytes were cut from the end of the last segment because they
-    /// were a partly written or damaged frame. Zero after a clean shutdown.
+    /// were a torn tail: the `bytes` of [`OpenReport::torn_tail`], or zero
+    /// after a clean shutdown.
     pub dropped_bytes: u64,
     /// The generation of the log: how many times it has been replaced.
     pub generation: u64,
+    /// The torn tail that was cut from the last segment, if there was one.
+    /// The module documentation, "Recovery", says what counts as one.
+    pub torn_tail: Option<TornTail>,
+}
+
+/// A torn tail that [`FramedLog::open`] cut from the last segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TornTail {
+    /// The sequence number of the first record of the segment.
+    pub first_seq: u64,
+    /// The offset at which the segment was truncated: the end of its last
+    /// frame that verifies, which is the file's length now.
+    pub offset: u64,
+    /// How many bytes were cut.
+    pub bytes: u64,
+    /// What the cut bytes were.
+    pub kind: TornTailKind,
+}
+
+/// What a torn tail was found to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TornTailKind {
+    /// Fewer bytes than a frame header: the header was cut short.
+    ShortHeader,
+    /// A header whose announced length reaches past the end of the file: the
+    /// body was cut short.
+    ShortBody,
+    /// A frame that is present to its announced end and does not verify:
+    /// its blocks were not all written, or it was the last frame and was
+    /// damaged, which the log cannot tell apart.
+    Unverified,
+    /// Nothing but zero bytes: space that was extended or preallocated and
+    /// never written.
+    Zeros,
 }
 
 /// One record read from the log.
@@ -460,8 +603,9 @@ impl FramedLog {
     ///
     /// # Errors
     /// Returns [`LogError`] when the directory or a file in it is accessible
-    /// to others, when a segment other than the tail is damaged or missing,
-    /// or when the operating system refuses.
+    /// to others, when a segment is damaged beyond a torn tail (see the
+    /// module documentation, "Recovery") or missing, or when the operating
+    /// system refuses.
     pub fn open(
         dir: &Path,
         options: FramedLogOptions,
@@ -489,8 +633,9 @@ impl FramedLog {
         let report = OpenReport {
             records: recovered.records,
             segments: recovered.segments.len(),
-            dropped_bytes: recovered.dropped_bytes,
+            dropped_bytes: recovered.torn_tail.map_or(0, |torn| torn.bytes),
             generation: recovered.generation,
+            torn_tail: recovered.torn_tail,
         };
         let active = recovered.segments.last().cloned().ok_or(LogError::Gap)?;
         let file = opener
@@ -660,7 +805,7 @@ struct Recovered {
     generation: u64,
     segments: Vec<SegmentInfo>,
     records: u64,
-    dropped_bytes: u64,
+    torn_tail: Option<TornTail>,
 }
 
 /// Checks that `path` is a plain file or directory of the expected kind that
@@ -775,7 +920,7 @@ fn recover(
 
     let mut segments: Vec<SegmentInfo> = Vec::with_capacity(found.len());
     let mut expected = 1u64;
-    let mut dropped_bytes = 0u64;
+    let mut torn_tail = None;
     let last_index = found.len().saturating_sub(1);
     for (index, (_, first_seq, path)) in found.into_iter().enumerate() {
         if first_seq != expected {
@@ -784,14 +929,7 @@ fn recover(
         let is_last = index == last_index;
         let scan = scan_segment(&path, first_seq, options.max_record_bytes, visit)?;
         if scan.valid_len != scan.file_len {
-            if !is_last {
-                return Err(LogError::Corrupt {
-                    first_seq,
-                    offset: scan.valid_len,
-                });
-            }
-            truncate(&path, scan.valid_len)?;
-            dropped_bytes = scan.file_len.saturating_sub(scan.valid_len);
+            torn_tail = Some(judge_tail(&path, first_seq, &scan, options, is_last)?);
         }
         expected = first_seq
             .checked_add(scan.count)
@@ -808,8 +946,215 @@ fn recover(
         generation,
         segments,
         records: expected.saturating_sub(1),
-        dropped_bytes,
+        torn_tail,
     })
+}
+
+/// Decides what the bytes after the last frame that verifies are. A torn
+/// tail, as the module documentation defines it, is truncated and described;
+/// anything else is damage, and the file is left as it is.
+fn judge_tail(
+    path: &Path,
+    first_seq: u64,
+    scan: &Scan,
+    options: &FramedLogOptions,
+    is_last: bool,
+) -> Result<TornTail, LogError> {
+    let offset = scan.valid_len;
+    let damaged_seq = first_seq
+        .checked_add(scan.count)
+        .ok_or(LogError::Exhausted)?;
+    let tail = inspect_tail(path, offset, scan.file_len, options.max_record_bytes)?;
+    let corrupt = |why: Damage| LogError::Corrupt {
+        first_seq,
+        offset,
+        damaged_seq,
+        why,
+    };
+    if !is_last {
+        return Err(corrupt(Damage::NotTheLastSegment {
+            resumes_at: tail.resumes_at,
+        }));
+    }
+    if let Some(resumes_at) = tail.resumes_at {
+        return Err(corrupt(Damage::FrameFollows { resumes_at }));
+    }
+    let one_frame =
+        FramedLogOptions::frame_len(options.max_record_bytes).ok_or(LogError::InvalidOptions)?;
+    if tail.written_len > one_frame {
+        return Err(corrupt(Damage::LongerThanOneFrame {
+            bytes: tail.written_len,
+        }));
+    }
+    let bytes = scan.file_len.saturating_sub(offset);
+    let kind = tail.kind(bytes);
+    truncate(path, offset)?;
+    tracing::warn!(
+        segment = first_seq,
+        offset,
+        bytes,
+        ?kind,
+        "cut a torn tail from the last segment of the log"
+    );
+    Ok(TornTail {
+        first_seq,
+        offset,
+        bytes,
+        kind,
+    })
+}
+
+/// What the bytes after the last frame that verifies were found to hold.
+struct Tail {
+    /// The first bytes of the region, up to a frame header's worth.
+    header: [u8; FRAME_HEADER_LEN],
+    /// How many of `header` were read: fewer than [`FRAME_HEADER_LEN`] when
+    /// the region is shorter than a header.
+    header_len: usize,
+    /// How many bytes of the region precede its trailing zeros. Zero when the
+    /// region is all zeros.
+    written_len: u64,
+    /// The offset of the first frame that verifies after the first byte of
+    /// the region, if there is one.
+    resumes_at: Option<u64>,
+}
+
+impl Tail {
+    /// What a region of `len` bytes that was judged a torn tail holds.
+    fn kind(&self, len: u64) -> TornTailKind {
+        if self.written_len == 0 {
+            return TornTailKind::Zeros;
+        }
+        if self.header_len < FRAME_HEADER_LEN {
+            return TornTailKind::ShortHeader;
+        }
+        let announced = split_header(&self.header).map_or(u64::MAX, |(length_bytes, _)| {
+            u64::from(u32::from_le_bytes(length_bytes)).saturating_add(header_len_u64())
+        });
+        if announced > len {
+            TornTailKind::ShortBody
+        } else {
+            TornTailKind::Unverified
+        }
+    }
+}
+
+fn header_len_u64() -> u64 {
+    u64::try_from(FRAME_HEADER_LEN).unwrap_or(8)
+}
+
+/// Reads the bytes of `path` from `start`, where no frame verifies, to
+/// `file_len`, and finds out whether a frame verifies at any later offset
+/// and how far the non-zero bytes reach.
+///
+/// Every offset is tried: the frame at `start` may have a damaged length
+/// field, so the next frame can begin anywhere. A candidate costs a checksum
+/// of at most `max_record` bytes, and only a header that announces a length
+/// within the limit and a frame that ends within the file is a candidate.
+fn inspect_tail(
+    path: &Path,
+    start: u64,
+    file_len: u64,
+    max_record: usize,
+) -> Result<Tail, LogError> {
+    let mut file = File::open(path).map_err(io_error("opening a segment to inspect its tail"))?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(io_error("seeking in a segment"))?;
+    // Candidates are checked through a second handle, so that the sweep
+    // below keeps its place.
+    let mut verifier =
+        File::open(path).map_err(io_error("opening a segment to inspect its tail"))?;
+    let mut reader =
+        BufReader::with_capacity(SCAN_BUFFER, file.take(file_len.saturating_sub(start)));
+    let mut tail = Tail {
+        header: [0; FRAME_HEADER_LEN],
+        header_len: 0,
+        written_len: 0,
+        resumes_at: None,
+    };
+    // The last `FRAME_HEADER_LEN` bytes read, and the offset of the first.
+    let mut window = [0u8; FRAME_HEADER_LEN];
+    let mut in_window = 0usize;
+    let mut window_start = start;
+    let mut position = start;
+    let mut chunk = vec![0u8; SCAN_BUFFER];
+    loop {
+        let read = read_fully(&mut reader, &mut chunk).map_err(io_error("reading a segment"))?;
+        if read == 0 {
+            return Ok(tail);
+        }
+        for &byte in chunk.get(..read).unwrap_or_default() {
+            if byte != 0 {
+                tail.written_len = position.saturating_sub(start).saturating_add(1);
+            }
+            if let Some(slot) = tail.header.get_mut(tail.header_len) {
+                *slot = byte;
+                tail.header_len = tail.header_len.saturating_add(1);
+            }
+            if in_window < FRAME_HEADER_LEN {
+                if let Some(slot) = window.get_mut(in_window) {
+                    *slot = byte;
+                }
+                in_window = in_window.saturating_add(1);
+            } else {
+                window.rotate_left(1);
+                if let Some(last) = window.last_mut() {
+                    *last = byte;
+                }
+                window_start = window_start.saturating_add(1);
+            }
+            position = position.saturating_add(1);
+            if in_window == FRAME_HEADER_LEN
+                && window_start > start
+                && frame_verifies_at(&mut verifier, &window, window_start, file_len, max_record)?
+            {
+                tail.resumes_at = Some(window_start);
+                return Ok(tail);
+            }
+        }
+    }
+}
+
+/// Whether a frame that verifies begins at `offset`, whose header is
+/// `header`: the announced length is within `max_record`, the frame ends
+/// within the file and the checksum matches.
+fn frame_verifies_at(
+    file: &mut File,
+    header: &[u8; FRAME_HEADER_LEN],
+    offset: u64,
+    file_len: u64,
+    max_record: usize,
+) -> Result<bool, LogError> {
+    let Some((length_bytes, crc_bytes)) = split_header(header) else {
+        return Ok(false);
+    };
+    let raw_len = u32::from_le_bytes(length_bytes);
+    let Ok(length) = usize::try_from(raw_len) else {
+        return Ok(false);
+    };
+    if length > max_record {
+        return Ok(false);
+    }
+    let body_start = offset.saturating_add(header_len_u64());
+    let fits = body_start
+        .checked_add(u64::from(raw_len))
+        .is_some_and(|end| end <= file_len);
+    if !fits {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(body_start))
+        .map_err(io_error("seeking in a segment"))?;
+    stream_crc_matches(file, &length_bytes, u32::from_le_bytes(crc_bytes), length)
+        .map_err(io_error("reading a segment"))
+}
+
+/// Splits a frame header into its length and checksum fields.
+fn split_header(header: &[u8; FRAME_HEADER_LEN]) -> Option<([u8; 4], [u8; 4])> {
+    let (length_bytes, crc_bytes) = header.split_at(4);
+    Some((
+        <[u8; 4]>::try_from(length_bytes).ok()?,
+        <[u8; 4]>::try_from(crc_bytes).ok()?,
+    ))
 }
 
 fn truncate(path: &Path, len: u64) -> Result<(), LogError> {
@@ -862,27 +1207,39 @@ fn stream_verify_oversized_crc(
     reader: &mut impl Read,
     length_bytes: &[u8; 4],
     expected_crc: u32,
-    mut remaining: usize,
+    remaining: usize,
 ) -> io::Result<Frame> {
+    if stream_crc_matches(reader, length_bytes, expected_crc, remaining)? {
+        Ok(Frame::ValidOverLimit)
+    } else {
+        Ok(Frame::Bad)
+    }
+}
+
+/// Whether the checksum over `length_bytes` and the next `remaining` bytes of
+/// `reader` is `expected_crc`, without holding the body in memory. A body
+/// the reader cannot supply in full does not match.
+fn stream_crc_matches(
+    reader: &mut impl Read,
+    length_bytes: &[u8; 4],
+    expected_crc: u32,
+    mut remaining: usize,
+) -> io::Result<bool> {
     let mut hasher = Crc32Hasher::new();
     hasher.update(length_bytes);
     let mut chunk = [0u8; 8 * 1024];
     while remaining > 0 {
         let want = remaining.min(chunk.len());
         let Some(slice) = chunk.get_mut(..want) else {
-            return Ok(Frame::Bad);
+            return Ok(false);
         };
         if read_fully(reader, slice)? < want {
-            return Ok(Frame::Bad);
+            return Ok(false);
         }
         hasher.update(slice);
         remaining = remaining.saturating_sub(want);
     }
-    if hasher.finalize() == expected_crc {
-        Ok(Frame::ValidOverLimit)
-    } else {
-        Ok(Frame::Bad)
-    }
+    Ok(hasher.finalize() == expected_crc)
 }
 
 fn read_frame(
@@ -897,11 +1254,7 @@ fn read_frame(
         n if n < FRAME_HEADER_LEN => return Ok(Frame::Bad),
         _ => {}
     }
-    let (length_bytes, crc_bytes) = header.split_at(4);
-    let (Ok(length_bytes), Ok(crc_bytes)) = (
-        <[u8; 4]>::try_from(length_bytes),
-        <[u8; 4]>::try_from(crc_bytes),
-    ) else {
+    let Some((length_bytes, crc_bytes)) = split_header(&header) else {
         return Ok(Frame::Bad);
     };
     let raw_len = u32::from_le_bytes(length_bytes);
@@ -942,11 +1295,10 @@ fn scan_segment(
     let mut reader = BufReader::with_capacity(SCAN_BUFFER, file);
     let mut buffer = Vec::new();
     let mut info = SegmentInfo::empty(path.to_path_buf(), first_seq);
-    let header_len_u64 = u64::try_from(FRAME_HEADER_LEN).unwrap_or(8);
     loop {
         let remaining_after_header = file_len
             .checked_sub(info.len)
-            .and_then(|rem| rem.checked_sub(header_len_u64));
+            .and_then(|rem| rem.checked_sub(header_len_u64()));
         match read_frame(&mut reader, max_record, remaining_after_header, &mut buffer)
             .map_err(io_error("reading a segment"))?
         {
@@ -1040,6 +1392,8 @@ fn read_entries(
                     return Err(LogError::Corrupt {
                         first_seq: segment.first_seq,
                         offset: start_offset,
+                        damaged_seq: seq,
+                        why: Damage::InDurableRange,
                     });
                 }
             }

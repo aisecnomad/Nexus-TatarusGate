@@ -11,7 +11,7 @@ use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{KeyCustody, Outcome, Reason};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_trust::{NodeChain, verify_node_chain};
-use tatarus_wal::framed::{FRAME_HEADER_LEN, FramedLog, LogError};
+use tatarus_wal::framed::{Damage, FRAME_HEADER_LEN, FramedLog, LogError, TornTailKind};
 use tatarus_wal::statement::{
     DispatchOutcome, MintRecord, Resolution, RevocationAccepted, Statement,
 };
@@ -286,13 +286,17 @@ async fn a_torn_final_frame_is_cut_and_reported() {
     let (store, report) = open(&path);
     assert_eq!(report.log.records, 2);
     assert_eq!(report.log.dropped_bytes, 11);
+    assert_eq!(
+        report.log.torn_tail.map(|torn| torn.kind),
+        Some(TornTailKind::ShortBody)
+    );
     assert_eq!(store.last_position(), 2);
     // The store carries on after the cut.
     assert_eq!(store.append(&w.intent(3)).await.unwrap().position, 3);
 }
 
 #[tokio::test]
-async fn a_flipped_byte_stops_the_scan_and_the_indexes_follow() {
+async fn a_flipped_byte_before_a_good_entry_refuses_to_open_until_a_person_truncates() {
     let w = world();
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("wal");
@@ -317,9 +321,35 @@ async fn a_flipped_byte_stops_the_scan_and_the_indexes_follow() {
     bytes[second_body] ^= 0x01;
     fs::write(&file, &bytes).unwrap();
 
+    // The third entry verifies after the damage, so the store does not open:
+    // truncating would cut an entry that was written whole.
+    let error = WalStore::open(&path, default_log_options()).unwrap_err();
+    let StoreError::Log(LogError::Corrupt {
+        first_seq: 1,
+        offset,
+        damaged_seq: 2,
+        why: Damage::FrameFollows { .. },
+    }) = error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        bytes,
+        "the store left the file as it was"
+    );
+
+    // A person, having read the other replicas, truncates at the offset the
+    // error names. The indexes follow the log.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(offset)
+        .unwrap();
     let (store, report) = open(&path);
     assert_eq!(report.log.records, 1);
-    assert!(report.log.dropped_bytes > 0);
+    assert_eq!(report.log.dropped_bytes, 0);
     assert_eq!(store.position_of(&kept.digest()), Some(1));
     // What was cut is not indexed, so writing it again writes it.
     assert_eq!(store.position_of(&damaged.digest()), None);

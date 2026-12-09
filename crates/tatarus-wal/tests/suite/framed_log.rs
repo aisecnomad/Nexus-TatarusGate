@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use tatarus_wal::framed::{
-    FRAME_HEADER_LEN, FramedLog, FramedLogOptions, LogError, OpenReport, OsSegments, SegmentOpener,
-    SegmentWriter,
+    Damage, FRAME_HEADER_LEN, FramedLog, FramedLogOptions, LogError, OpenReport, OsSegments,
+    SegmentOpener, SegmentWriter, TornTail, TornTailKind,
 };
 use tempfile::TempDir;
 
@@ -24,6 +24,8 @@ fn small() -> FramedLogOptions {
 }
 
 type Records = Vec<(u64, Vec<u8>)>;
+/// A way of damaging the bytes of a segment.
+type Mutation<'a> = &'a dyn Fn(&mut Vec<u8>);
 
 fn open(dir: &Path, options: FramedLogOptions) -> (FramedLog, OpenReport, Records) {
     let mut seen = Vec::new();
@@ -541,6 +543,22 @@ fn append_bytes(file: &Path, bytes: &[u8]) {
 }
 
 #[tokio::test]
+async fn a_log_closed_cleanly_reopens_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let file = log_of_four(&path).await;
+    let bytes = fs::read(&file).unwrap();
+
+    let (log, report, seen) = open(&path, small());
+    assert_eq!(report.records, 4);
+    assert_eq!(report.dropped_bytes, 0);
+    assert_eq!(report.torn_tail, None);
+    assert_eq!(seen.len(), 4);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "the file was not touched");
+    assert_eq!(log.append(record(5, 50)).await.unwrap(), 5);
+}
+
+#[tokio::test]
 async fn a_torn_final_frame_is_truncated_and_reported() {
     for torn in [3_usize, FRAME_HEADER_LEN, FRAME_HEADER_LEN + 20] {
         let dir = TempDir::new().unwrap();
@@ -555,6 +573,20 @@ async fn a_torn_final_frame_is_truncated_and_reported() {
         let (log, report, seen) = open(&path, small());
         assert_eq!(report.records, 4, "torn at {torn}");
         assert_eq!(report.dropped_bytes, u64::try_from(torn).unwrap());
+        let kind = if torn < FRAME_HEADER_LEN {
+            TornTailKind::ShortHeader
+        } else {
+            TornTailKind::ShortBody
+        };
+        assert_eq!(
+            report.torn_tail,
+            Some(TornTail {
+                first_seq: 1,
+                offset: intact,
+                bytes: u64::try_from(torn).unwrap(),
+                kind,
+            })
+        );
         assert_eq!(seen.len(), 4);
         assert_eq!(len_of(&file), intact, "the file was truncated");
         // The log is usable and continues after the last intact record.
@@ -563,12 +595,96 @@ async fn a_torn_final_frame_is_truncated_and_reported() {
 }
 
 #[tokio::test]
-async fn a_flipped_byte_in_a_frame_stops_the_scan_there() {
+async fn every_cut_within_the_last_frame_is_a_torn_tail_that_is_repaired() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let (log, _, _) = open(&path, small());
+    for n in 1..=5_u8 {
+        log.append(record(n, 50)).await.unwrap();
+    }
+    drop(log);
+    let file = last_segment(&path);
+    let whole = fs::read(&file).unwrap();
+    let frame = usize::try_from(frame_len(50)).unwrap();
+    let intact = whole.len().checked_sub(frame).unwrap();
+    let intact_len = u64::try_from(intact).unwrap();
+
+    // `kept` bytes of the fifth frame survive the crash; none of them, or
+    // all but the last, or anything in between.
+    for kept in 0..frame {
+        fs::write(&file, &whole[..intact.checked_add(kept).unwrap()]).unwrap();
+        let (log, report, seen) = open(&path, small());
+        assert_eq!(report.records, 4, "{kept} bytes kept");
+        assert_eq!(seen.len(), 4);
+        assert_eq!(report.dropped_bytes, u64::try_from(kept).unwrap());
+        assert_eq!(
+            len_of(&file),
+            intact_len,
+            "the file ends at the last good frame"
+        );
+        let expected = match kept {
+            0 => None,
+            k if k < FRAME_HEADER_LEN => Some(TornTailKind::ShortHeader),
+            _ => Some(TornTailKind::ShortBody),
+        };
+        assert_eq!(
+            report.torn_tail.map(|torn| torn.kind),
+            expected,
+            "{kept} bytes kept"
+        );
+        if let Some(torn) = report.torn_tail {
+            assert_eq!(torn.first_seq, 1);
+            assert_eq!(torn.offset, intact_len);
+            assert_eq!(torn.bytes, u64::try_from(kept).unwrap());
+        }
+        // The next append takes the number the cut frame would have had.
+        assert_eq!(log.append(record(5, 50)).await.unwrap(), 5);
+        drop(log);
+        let (_, report, seen) = open(&path, small());
+        assert_eq!(report.records, 5);
+        assert_eq!(report.torn_tail, None);
+        assert_eq!(seen[4], (5, record(5, 50)));
+    }
+}
+
+#[tokio::test]
+async fn a_last_frame_that_fails_its_checksum_with_nothing_after_it_is_a_torn_tail() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("log");
     let file = log_of_four(&path).await;
     let frame = frame_len(50);
-    // A byte in the body of the second record.
+    let mut bytes = fs::read(&file).unwrap();
+    // A byte in the body of the fourth and last record.
+    let at = usize::try_from(frame.saturating_mul(3))
+        .unwrap()
+        .saturating_add(FRAME_HEADER_LEN)
+        .saturating_add(5);
+    bytes[at] ^= 0x01;
+    fs::write(&file, &bytes).unwrap();
+
+    let (log, report, seen) = open(&path, small());
+    assert_eq!(report.records, 3);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        report.torn_tail,
+        Some(TornTail {
+            first_seq: 1,
+            offset: frame.saturating_mul(3),
+            bytes: frame,
+            kind: TornTailKind::Unverified,
+        })
+    );
+    assert_eq!(len_of(&file), frame.saturating_mul(3));
+    assert_eq!(log.append(record(4, 50)).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn a_flipped_byte_before_a_good_frame_refuses_to_open_and_leaves_the_file() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let file = log_of_four(&path).await;
+    let frame = frame_len(50);
+    // A byte in the body of the second record. The third and fourth verify.
     let mut bytes = fs::read(&file).unwrap();
     let at = usize::try_from(frame)
         .unwrap()
@@ -577,31 +693,71 @@ async fn a_flipped_byte_in_a_frame_stops_the_scan_there() {
     bytes[at] ^= 0x01;
     fs::write(&file, &bytes).unwrap();
 
-    let (_, report, seen) = open(&path, small());
-    assert_eq!(report.records, 1, "the scan stops at the damaged frame");
-    assert_eq!(seen, vec![(1, record(1, 50))]);
-    assert_eq!(report.dropped_bytes, frame.saturating_mul(3));
-    assert_eq!(len_of(&file), frame);
+    let error = open_err(&path, small());
+    assert!(
+        matches!(
+            error,
+            LogError::Corrupt {
+                first_seq: 1,
+                offset,
+                damaged_seq: 2,
+                why: Damage::FrameFollows { resumes_at },
+            } if offset == frame && resumes_at == frame.saturating_mul(2)
+        ),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains(&format!("byte {frame}")) && text.contains("record 2"),
+        "{text}"
+    );
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        bytes,
+        "the file was left as it was"
+    );
 }
 
 #[tokio::test]
-async fn a_flipped_byte_in_a_length_field_is_detected_too() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("log");
-    let file = log_of_four(&path).await;
+async fn a_damaged_length_field_before_a_good_frame_refuses_to_open() {
     let frame = usize::try_from(frame_len(50)).unwrap();
-    let mut bytes = fs::read(&file).unwrap();
-    // The length of the third record, made shorter: the checksum covers the
-    // length, so a shorter record cannot pass.
-    bytes[frame.saturating_mul(2)] = 49;
-    fs::write(&file, &bytes).unwrap();
-    let (_, report, seen) = open(&path, small());
-    assert_eq!(report.records, 2);
-    assert_eq!(seen.len(), 2);
+    let third = frame.saturating_mul(2);
+    // The length of the third record made shorter, which the checksum covers,
+    // and made nonsense, so that the fourth frame has to be searched for.
+    let damage: [(&str, Mutation); 2] = [
+        ("a shorter length", &|bytes: &mut Vec<u8>| bytes[third] = 49),
+        ("a nonsense length", &|bytes: &mut Vec<u8>| {
+            bytes[third..third + 4].copy_from_slice(&[0xff; 4]);
+        }),
+    ];
+    for (name, damage) in damage {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log");
+        let file = log_of_four(&path).await;
+        let mut bytes = fs::read(&file).unwrap();
+        damage(&mut bytes);
+        fs::write(&file, &bytes).unwrap();
+
+        let error = open_err(&path, small());
+        assert!(
+            matches!(
+                error,
+                LogError::Corrupt {
+                    first_seq: 1,
+                    offset,
+                    damaged_seq: 3,
+                    why: Damage::FrameFollows { resumes_at },
+                } if offset == frame_len(50).saturating_mul(2)
+                    && resumes_at == frame_len(50).saturating_mul(3)
+            ),
+            "{name}: {error}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes, "{name}: the file changed");
+    }
 }
 
 #[tokio::test]
-async fn a_frame_that_announces_more_than_the_limit_is_damage_and_is_not_allocated() {
+async fn a_torn_header_that_announces_more_than_the_limit_is_a_torn_tail_and_is_not_allocated() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("log");
     let file = log_of_four(&path).await;
@@ -610,7 +766,155 @@ async fn a_frame_that_announces_more_than_the_limit_is_damage_and_is_not_allocat
     let (_, report, seen) = open(&path, small());
     assert_eq!(report.records, 4);
     assert_eq!(report.dropped_bytes, 10);
+    assert_eq!(
+        report.torn_tail.map(|torn| torn.kind),
+        Some(TornTailKind::ShortBody)
+    );
     assert_eq!(seen.len(), 4);
+}
+
+#[tokio::test]
+async fn a_zero_filled_tail_is_a_torn_tail_whatever_its_length() {
+    let options = small();
+    let one_frame = frame_len(options.max_record_bytes);
+    for zeros in [1_u64, 7, 8, 100, 4096, one_frame.saturating_mul(3)] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log");
+        let file = log_of_four(&path).await;
+        let intact = len_of(&file);
+        append_bytes(&file, &vec![0; usize::try_from(zeros).unwrap()]);
+
+        let (log, report, seen) = open(&path, options);
+        assert_eq!(report.records, 4, "{zeros} zeros");
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            report.torn_tail,
+            Some(TornTail {
+                first_seq: 1,
+                offset: intact,
+                bytes: zeros,
+                kind: TornTailKind::Zeros,
+            }),
+            "{zeros} zeros"
+        );
+        assert_eq!(len_of(&file), intact);
+        assert_eq!(log.append(record(5, 50)).await.unwrap(), 5);
+    }
+}
+
+#[tokio::test]
+async fn a_torn_frame_followed_by_zeros_is_a_torn_tail() {
+    // A frame cut after its header and part of its body, then the zeros of
+    // the rest of a block the file system extended but never wrote.
+    for (kept, zeros) in [
+        (3_usize, 4093_usize),
+        (FRAME_HEADER_LEN + 20, 3000),
+        (57, 1),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log");
+        let file = log_of_four(&path).await;
+        let intact = len_of(&file);
+        let mut frame = vec![50, 0, 0, 0, 1, 2, 3, 4];
+        frame.extend_from_slice(&[7; 50]);
+        let mut tail = frame[..kept].to_vec();
+        tail.extend(std::iter::repeat_n(0, zeros));
+        append_bytes(&file, &tail);
+
+        let (log, report, seen) = open(&path, small());
+        assert_eq!(report.records, 4, "{kept} kept, {zeros} zeros");
+        assert_eq!(seen.len(), 4);
+        let torn = report.torn_tail.unwrap();
+        assert_eq!(torn.offset, intact);
+        assert_eq!(torn.bytes, u64::try_from(tail.len()).unwrap());
+        assert_ne!(torn.kind, TornTailKind::Zeros);
+        assert_eq!(len_of(&file), intact);
+        assert_eq!(log.append(record(5, 50)).await.unwrap(), 5);
+    }
+}
+
+#[tokio::test]
+async fn garbage_longer_than_one_frame_after_the_last_good_frame_refuses_to_open() {
+    let options = small();
+    let one_frame = usize::try_from(frame_len(options.max_record_bytes)).unwrap();
+    // Bytes in which no frame verifies: every length they spell is over the
+    // limit.
+    let garbage = |len: usize| vec![0x41_u8; len];
+
+    // Exactly one frame's worth is what a torn write of the largest record
+    // can leave, and is repaired.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let file = log_of_four(&path).await;
+    let intact = len_of(&file);
+    append_bytes(&file, &garbage(one_frame));
+    let (_, report, _) = open(&path, options);
+    assert_eq!(report.records, 4);
+    assert_eq!(report.dropped_bytes, u64::try_from(one_frame).unwrap());
+    assert_eq!(len_of(&file), intact);
+
+    // One byte more is not, and the file is left for a person.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let file = log_of_four(&path).await;
+    let intact = len_of(&file);
+    append_bytes(&file, &garbage(one_frame.saturating_add(1)));
+    let before = fs::read(&file).unwrap();
+    let error = open_err(&path, options);
+    assert!(
+        matches!(
+            error,
+            LogError::Corrupt {
+                first_seq: 1,
+                offset,
+                damaged_seq: 5,
+                why: Damage::LongerThanOneFrame { bytes },
+            } if offset == intact && bytes == u64::try_from(one_frame).unwrap().saturating_add(1)
+        ),
+        "{error}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    // Zeros after the garbage do not count toward its length.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let file = log_of_four(&path).await;
+    let mut tail = garbage(one_frame);
+    tail.extend(std::iter::repeat_n(0, one_frame));
+    append_bytes(&file, &tail);
+    let (_, report, _) = open(&path, options);
+    assert_eq!(report.records, 4);
+    assert_eq!(
+        report.dropped_bytes,
+        u64::try_from(one_frame).unwrap().saturating_mul(2)
+    );
+}
+
+#[tokio::test]
+async fn a_read_of_a_frame_damaged_underneath_an_open_log_names_the_durable_range() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let (log, _, _) = open(&path, small());
+    log.append(record(1, 50)).await.unwrap();
+    log.append(record(2, 50)).await.unwrap();
+    let file = last_segment(&path);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[FRAME_HEADER_LEN + 3] ^= 0xff;
+    fs::write(&file, &bytes).unwrap();
+
+    let error = log.read(1, 10, usize::MAX).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            LogError::Corrupt {
+                first_seq: 1,
+                offset: 0,
+                damaged_seq: 1,
+                why: Damage::InDurableRange,
+            }
+        ),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -672,9 +976,46 @@ async fn damage_before_the_last_segment_refuses_to_open() {
     let files = segment_files(&path);
     assert!(files.len() >= 3);
     let mut bytes = fs::read(&files[1]).unwrap();
+    // In the body of the segment's first record; its second record verifies.
     bytes[20] ^= 0xff;
     fs::write(&files[1], &bytes).unwrap();
-    assert!(matches!(open_err(&path, small()), LogError::Corrupt { .. }));
+    let error = open_err(&path, small());
+    assert!(
+        matches!(
+            error,
+            LogError::Corrupt {
+                first_seq,
+                offset: 0,
+                damaged_seq,
+                why: Damage::NotTheLastSegment {
+                    resumes_at: Some(resumes_at),
+                },
+            } if first_seq == damaged_seq && first_seq > 1 && resumes_at == frame_len(300)
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(&files[1]).unwrap(),
+        bytes,
+        "the file was left as it was"
+    );
+
+    // The same damage with nothing good after it is still refused in a
+    // segment that is not the last.
+    fs::write(
+        &files[1],
+        &bytes[..usize::try_from(frame_len(300)).unwrap()],
+    )
+    .unwrap();
+    bytes.truncate(usize::try_from(frame_len(300)).unwrap());
+    assert!(matches!(
+        open_err(&path, small()),
+        LogError::Corrupt {
+            why: Damage::NotTheLastSegment { resumes_at: None },
+            ..
+        }
+    ));
+    assert_eq!(fs::read(&files[1]).unwrap(), bytes);
 }
 
 #[tokio::test]
@@ -791,5 +1132,47 @@ proptest! {
         prop_assert_eq!(report.records, u64::try_from(records.len()).unwrap());
         prop_assert_eq!(seen, expected);
         prop_assert_eq!(shared.lock().unwrap().len(), records.len());
+    }
+
+    #[test]
+    fn a_cut_anywhere_in_the_last_frame_of_any_records_is_repaired(
+        records in proptest::collection::vec(
+            proptest::collection::vec(any::<u8>(), 0..400),
+            1..20,
+        ),
+        cut_seed in any::<u64>(),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log");
+        runtime.block_on(async {
+            let (log, _, _) = open(&path, small());
+            for record in &records {
+                log.append(record.clone()).await.unwrap();
+            }
+        });
+        let file = last_segment(&path);
+        let whole = fs::read(&file).unwrap();
+        let last = records.last().unwrap();
+        let frame = usize::try_from(frame_len(last.len())).unwrap();
+        let intact = whole.len().checked_sub(frame).unwrap();
+        // Keep between one byte and all but one byte of the last frame.
+        let within = u64::try_from(frame.checked_sub(1).unwrap()).unwrap();
+        let kept = usize::try_from(cut_seed.checked_rem(within).unwrap())
+            .unwrap()
+            .checked_add(1)
+            .unwrap();
+        fs::write(&file, &whole[..intact.checked_add(kept).unwrap()]).unwrap();
+
+        let (_, report, seen) = open(&path, small());
+        let complete = records.len().checked_sub(1).unwrap();
+        prop_assert_eq!(report.records, u64::try_from(complete).unwrap());
+        prop_assert_eq!(seen.len(), complete);
+        prop_assert_eq!(report.dropped_bytes, u64::try_from(kept).unwrap());
+        prop_assert!(report.torn_tail.is_some());
+        prop_assert_eq!(len_of(&file), u64::try_from(intact).unwrap());
     }
 }
