@@ -2309,28 +2309,63 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         .unwrap();
 
     let target_uri = ResourceUri::parse("https://payments.internal/mcp").unwrap();
-    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#.to_vec();
-    let proof_req =
-        ProofExchangeRequest::new(&target_uri, &Method::POST, &body, &ha_root.compact_jws).unwrap();
-    let compact_proof = sign_exchange_proof(&actor_signer, &actor_leaf, &proof_req, T0).unwrap();
-
-    let req = ExchangeRequest {
-        subject_token: ha_root.compact_jws.clone(),
-        caller: ExchangeCaller::GatewayWithProof {
-            peer: gateway_peer.clone(),
-            actor: actor_peer.clone(),
-            proof: ForwardedProof {
-                chain: vec![actor_leaf],
-                compact_proof,
-                method: Method::POST,
-                body,
+    // The gateway forwards a body the agent signed for `payments-mcp`, and names the tool and
+    // the scope it asks for on the agent's behalf.
+    let forwarded = |body: &[u8], tool: Option<&str>| {
+        let proof_req =
+            ProofExchangeRequest::new(&target_uri, &Method::POST, body, &ha_root.compact_jws)
+                .unwrap();
+        let compact_proof =
+            sign_exchange_proof(&actor_signer, &actor_leaf, &proof_req, T0).unwrap();
+        ExchangeRequest {
+            subject_token: ha_root.compact_jws.clone(),
+            caller: ExchangeCaller::GatewayWithProof {
+                peer: gateway_peer.clone(),
+                actor: actor_peer.clone(),
+                proof: ForwardedProof {
+                    chain: vec![actor_leaf.clone()],
+                    compact_proof,
+                    method: Method::POST,
+                    body: body.to_vec(),
+                },
             },
-        },
-        target_backend: BackendName::parse("payments-mcp").unwrap(),
-        target_tool: None,
-        requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
-        operation_binding: None,
+            target_backend: BackendName::parse("payments-mcp").unwrap(),
+            target_tool: tool.map(|tool| ToolName::parse(tool).unwrap()),
+            requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+            operation_binding: None,
+        }
     };
+
+    // T-015: the agent signed a `tools/call` that names no tool, which is not a call as the
+    // gateway sends it. A token names no method or tool, so one minted on it would serve every
+    // call its scope covers. The gateway's request for the refund scope on it is refused, as
+    // ADR 0006 promises: the gateway cannot mint high-impact authority the agent did not ask
+    // for.
+    let bare = forwarded(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#, None);
+    assert_eq!(
+        svc.exchange(bare.clone(), &world.roots, &rev, T0)
+            .unwrap_err(),
+        MintError::HighAssuranceRequiresFreshPop
+    );
+    assert_eq!(
+        svc.exchange_with_proof(
+            bare,
+            &world.roots,
+            &rev,
+            &identity_source,
+            &replay_store,
+            T0
+        )
+        .unwrap_err(),
+        MintError::SignedRequestNotToolCall
+    );
+
+    // The agent signs a `tools/call` that names the tool, in the canonical form the gateway
+    // sends, and the gateway asks for that tool and its scope.
+    let req = forwarded(
+        br#"{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"refund.create"}}"#,
+        Some("refund.create"),
+    );
 
     // Calling `exchange` without a replay store fails closed:
     assert_eq!(

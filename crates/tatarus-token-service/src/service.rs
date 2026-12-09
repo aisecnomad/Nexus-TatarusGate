@@ -25,6 +25,7 @@ use tatarus_core::limits::delegation::{
     TREE_MAX_TTL,
 };
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
+use tatarus_core::limits::size::LLM_MEDIA_REQUEST_MAX;
 use tatarus_core::{
     BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
     SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
@@ -33,7 +34,7 @@ use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
 use tatarus_crypto::{
     DerivationMaster, KeyManager, KeyManagerError, RandomError, RootKeyClass, SignatureAlgorithm,
-    SigningKey,
+    SigningKey, sha256,
 };
 use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ProofError, ReplayStore, verify_and_consume,
@@ -435,7 +436,12 @@ pub struct ForwardedProof {
     pub compact_proof: String,
     /// Outbound HTTP method bound in the proof (`htm`).
     pub method: Method,
-    /// Outbound canonical body bytes hashed in the proof (`body_hash`).
+    /// The body the gateway sends, hashed in the proof (`body_hash`). The acting agent signs
+    /// these bytes, so it must know them before the gateway sends them. For an MCP target
+    /// they are the canonical bytes of the request as the gateway rebuilds it (`tatarus-mcp`
+    /// `forward_tools_call`), and the agent must sign one `tools/call`. The tool it calls, not
+    /// the gateway, is the exchange's tool. An operation's request digest is the SHA-256 of
+    /// these bytes (`T-015`).
     pub body: Vec<u8>,
 }
 
@@ -454,6 +460,10 @@ pub enum ExchangeCaller {
     },
     /// A registered forwarding gateway presents a request-bound, replay-protected actor SVID proof
     /// while binding the child `cnf` to its own egress certificate (`ActorProof::AgentProven`, `ADR 0006`).
+    /// The exchange is held to the request the actor signed (`T-015`). It names the tool of a
+    /// signed MCP `tools/call`. For any other request it names no tool, or, for an operation,
+    /// the tool of the operation's attested intent. It asks for one scope, and an operation's
+    /// digest is the digest of the signed bytes. See [`TokenService::exchange_with_proof`].
     GatewayWithProof {
         /// Current mTLS peer of the forwarding gateway whose egress certificate binds the child.
         peer: PeerIdentity,
@@ -486,12 +496,19 @@ pub struct ExchangeRequest {
     pub target_backend: BackendName,
     /// Optional target tool name (preserved across renewals for tool-level revocation checks).
     /// An exchange that names an operation names the tool of the operation's dispatch intent.
+    /// A forwarded high-assurance exchange ([`ExchangeCaller::GatewayWithProof`]) names the
+    /// tool of the MCP `tools/call` the actor signed. When the actor signed any other request,
+    /// it names a tool only together with an operation, and then the tool of the operation's
+    /// intent: the enforcement point's word, recorded in its attested intent, and not
+    /// something the agent signed (`T-015`).
     pub target_tool: Option<ToolName>,
-    /// Requested attenuated scopes (`<=` approved agent grant for `target_backend`).
+    /// Requested attenuated scopes (`<=` approved agent grant for `target_backend`). A
+    /// forwarded high-assurance exchange asks for exactly one (`T-015`).
     pub requested_scopes: BTreeSet<ScopeName>,
     /// Optional `(OperationId, request_digest)` for high-impact calls. The exchange is then
     /// held to the dispatch intent on record for the operation, and mints its one token
-    /// ([`TokenService::register_durable_intent`]).
+    /// ([`TokenService::register_durable_intent`]). On a forwarded high-assurance exchange
+    /// the digest must be the SHA-256 of the signed body, [`ForwardedProof::body`] (`T-015`).
     pub operation_binding: Option<(OperationId, Sha256Digest)>,
 }
 
@@ -576,6 +593,40 @@ pub enum MintError {
     /// Forwarded SVID exchange proof failed verification or replay check (`ADR 0006`).
     #[error("forwarded actor SVID exchange proof failed: {0}")]
     InvalidActorProof(String),
+    /// The acting agent signed an MCP request for a forwarded high-assurance exchange, but not
+    /// one `tools/call` in the canonical form the gateway sends (`ADR 0006`, `T-015`). A token
+    /// names no method, so a token minted on another MCP method, such as `tools/list`, would
+    /// serve every `tools/call` its scope covers. Nothing is minted on one.
+    #[error(
+        "the MCP request the acting agent signed is not one tools/call in the form the gateway sends"
+    )]
+    SignedRequestNotToolCall,
+    /// A forwarded high-assurance exchange names no tool, or another tool than the one in the
+    /// `tools/call` the acting agent signed (`ADR 0006`, `T-015`). The gateway does not choose it.
+    #[error("the exchange must name `{signed}`, the tool the acting agent signed")]
+    ToolNotSigned {
+        /// The tool the agent signed.
+        signed: ToolName,
+    },
+    /// A forwarded high-assurance exchange names a tool but no operation, and the request the
+    /// acting agent signed is not an MCP request, so it names none (`ADR 0006`, `T-015`). The
+    /// gateway does not choose one. With an operation, the tool is the one the operation's
+    /// attested dispatch intent names.
+    #[error(
+        "the exchange names a tool but no operation, and the request the acting agent signed names none"
+    )]
+    SignedRequestNamesNoTool,
+    /// A forwarded high-assurance exchange asks for more than one scope. The agent signed one
+    /// request, and one request is granted at most one scope (`T-015`). An MCP tool is in
+    /// exactly one scope of its backend.
+    #[error("the exchange asks for more than the one scope a signed request needs")]
+    ScopesBeyondSignedCall,
+    /// A forwarded high-assurance exchange names an operation with a request digest that is not
+    /// the SHA-256 of the request the acting agent signed (`ADR 0006`, `T-015`).
+    #[error(
+        "the request digest for operation `{0}` is not the digest of the request the acting agent signed"
+    )]
+    RequestDigestNotSigned(OperationId),
     /// State isolation violation (`PerTxnPod` pod reused across `txn`s, or `SingleUser` pod reused across `sub`s — `RMP-031`, `RMP-045`).
     #[error("state isolation `{isolation:?}` violated on pod `{pod_uid}`")]
     StateIsolationViolation {
@@ -1839,8 +1890,54 @@ impl TokenService {
     /// Performs an RFC 8693 Token Exchange with [`tatarus_exchange_proof`] verification & single-use
     /// nonce consumption for forwarded high-assurance or multi-hop gateway calls (`ADR 0006`, `RMP-031`).
     ///
+    /// For [`ExchangeCaller::GatewayWithProof`], the agent-signed body decides what is minted
+    /// (`T-015`). Once the proof verifies and its nonce is spent, the body chooses the rule:
+    /// - A request the service reads as MCP must be one `tools/call` in the canonical form the
+    ///   gateway sends, and the exchange must name the tool it calls. Every other method read
+    ///   as MCP is refused: `initialize`, `ping`, and every method in an MCP namespace, of
+    ///   which `tasks/` is not one (known limit TS9). A token names no method, so a token
+    ///   minted on a signed `tools/list` would serve every `tools/call` its scope covers.
+    ///   `tatarus-mcp` mediates only the session methods, `tools/list` and `tools/call`. It
+    ///   rebuilds `initialize` with the gateway's own client info and no capabilities, and
+    ///   leaves the credential a request is sent with to the broker (`tatarus-mcp`
+    ///   `src/forward.rs` module doc).
+    /// - Any other request, such as an A2A `message/send` or a body that is not JSON-RPC,
+    ///   names no tool. The exchange names none either, unless it names an operation: it then
+    ///   names the tool of the operation's dispatch intent, as the intent check requires. That
+    ///   tool is the enforcement point's word, recorded in its attested intent, and not
+    ///   something the agent signed.
+    ///
+    /// Either way the exchange asks for one scope, and an operation's request digest must be
+    /// the SHA-256 of the signed bytes, so the operation's dispatch intent is held to the
+    /// signed request and its target. This assumes that an agent signs only a body that
+    /// conforms to the protocol of its target. The gateway still chooses which of the agent's
+    /// scopes at the signed target the token carries (known limit TS6).
+    ///
+    /// Where a gateway may not vouch for the actor ([`ExchangeCaller::Gateway`]), that is in a
+    /// high-assurance tree, for a delegated token, or past the 15-minute window, this path
+    /// mints nothing for `tools/list`, `initialize`, `ping` or a notification. That is
+    /// deliberate, for the reason above. Nothing says how a gateway forwards those methods
+    /// there, and no crate outside this one calls this exchange yet (known limit TS10).
+    ///
     /// # Errors
-    /// Returns [`MintError`] on proof failure, replay, or any exchange/revocation refusal.
+    /// Returns [`MintError`] on proof failure, replay, or any exchange/revocation refusal. On
+    /// the forwarded path, the signed request can also refuse the exchange once the proof's
+    /// nonce is spent, and the nonce stays spent. It is checked in this order, so that the
+    /// checks that need no reading of the body come first:
+    /// - [`MintError::ScopesBeyondSignedCall`] when the exchange asks for more than one scope;
+    /// - [`MintError::RequestDigestNotSigned`] when an operation's digest is not that of the
+    ///   signed bytes;
+    /// - [`MintError::SignedRequestNotToolCall`] when the signed body is read as an MCP
+    ///   request but is not one `tools/call` in the form the gateway sends, whatever the
+    ///   exchange names;
+    /// - [`MintError::ToolNotSigned`] when the exchange names no tool or another tool than the
+    ///   signed `tools/call`;
+    /// - [`MintError::SignedRequestNamesNoTool`] when the exchange names a tool but no
+    ///   operation, and the signed body is not read as an MCP request.
+    ///
+    /// For an operation, [`MintError::CoreMint`] with an intent mismatch follows when the
+    /// operation's intent is not for the signed request, its target, or the tool the exchange
+    /// names.
     pub fn exchange_with_proof(
         &mut self,
         req: ExchangeRequest,
@@ -1933,6 +2030,9 @@ impl TokenService {
                         &proof_req,
                     )
                     .map_err(|e| MintError::InvalidActorProof(e.to_string()))?;
+                // The body is now known to be the agent's. It, not the gateway, decides the rule
+                // that holds the tool, the scope count and an operation's digest (`T-015`).
+                hold_to_signed_request(&req, &proof.body)?;
                 (
                     peer,
                     actor,
@@ -2112,7 +2212,12 @@ impl TokenService {
                     .ok_or(MintError::CoreMint(CoreMintError::NoIntent))?;
                 let intent = &held.intent;
                 let time_left = intent.call_deadline.since(now);
-                // The tool is the one the revocation check above was asked about.
+                // The tool is the one the revocation check above was asked about. On a forwarded
+                // high-assurance exchange, the target URI and the request digest are the ones
+                // the agent signed, and so is the tool of a signed MCP `tools/call`
+                // (`hold_to_signed_request`, `T-015`). So the intent must be for the agent's own
+                // request. On a signed request that is not MCP, the tool is the one this intent
+                // names: the enforcement point's word, not the agent's.
                 let same_target = intent.target == target_uri
                     && held.backend == req.target_backend
                     && req.target_tool.as_ref() == Some(&held.tool);
@@ -2507,6 +2612,312 @@ impl<S: ReplayStore> ReplayStoreAdapter for &S {
     ) -> Result<(), ProofError> {
         verify_and_consume(source, actor, pod, chain, compact, request, *self)
     }
+}
+
+/// The limits under which the service reads the request the acting agent signed, to choose
+/// the rule that holds a forwarded exchange to it (`T-015`).
+///
+/// The size is [`LLM_MEDIA_REQUEST_MAX`], the largest body an exchange proof binds:
+/// `tatarus-exchange-proof` refuses a larger one (`ExchangeRequest::new`, `src/lib.rs:54`).
+/// So no signed request is too large to read, and a `tools/call` whose canonical form grew
+/// past the 1 MiB of an MCP request is still held to its signed tool. RFC 8785 can make a
+/// number longer: it writes `1E21` as `1e+21`, and `1e15` in 16 digits.
+///
+/// The size, not the depth or the count of values, bounds the work that reading one body can
+/// cause: a body within those can still take the whole size. A body is read only once its
+/// proof has verified and its nonce is spent, and after the checks that need no reading
+/// ([`hold_to_signed_request`]).
+///
+/// The depth and the count of values stay those of an MCP request
+/// ([`tatarus_canon::Limits::DEFAULT`]: 64 levels, 200,000 values). The gateway reads the
+/// inbound request under them (`tatarus-mcp` `src/jsonrpc.rs:123-129`), and canonical form
+/// changes neither. The request it rebuilds can hold a few values more than the inbound one:
+/// an empty `arguments`, and its own `_meta`. A body past either limit is not read as MCP.
+const SIGNED_REQUEST_LIMITS: tatarus_canon::Limits = tatarus_canon::Limits {
+    max_bytes: LLM_MEDIA_REQUEST_MAX,
+    ..tatarus_canon::Limits::DEFAULT
+};
+
+/// The longest string `id` a signed MCP request may carry: `MAX_REQUEST_ID_BYTES` of
+/// `tatarus-mcp` (`src/limits.rs:12`), which `RequestId::text` holds (`src/jsonrpc.rs:79-86`).
+const MAX_SIGNED_REQUEST_ID_BYTES: usize = 256;
+
+/// The MCP methods that are in no namespace: `initialize` and `ping`, the legacy session
+/// methods `tatarus-mcp` mediates (`src/method.rs:20-63`).
+const MCP_METHODS: [&str; 2] = ["initialize", "ping"];
+
+/// The namespaces of MCP methods (`T-015`). They are the namespaces of the methods
+/// `tatarus-mcp` mediates (`notifications/`, `server/`, `tools/`; `src/method.rs:20-63`), and
+/// those of the MCP methods it names in order to refuse them (`src/method.rs:109-132`,
+/// `tests/conformance.rs:996`).
+///
+/// `tasks/` is left out, though MCP names methods there (`tasks/get`, `tasks/list`,
+/// `tasks/cancel`, `tasks/result`). `tatarus-mcp` refuses every one of them (`src/method.rs`,
+/// test `nothing_outside_the_tools_surface_is_listed`; `tests/conformance.rs:996`), so no MCP
+/// server receives one through the gateway. A2A 0.3 names its task methods there too
+/// (`tasks/get`, `tasks/cancel`), and such a request is held to the rule for other requests.
+const MCP_NAMESPACES: [&str; 12] = [
+    "completion/",
+    "elicitation/",
+    "events/",
+    "logging/",
+    "notifications/",
+    "prompts/",
+    "resources/",
+    "roots/",
+    "sampling/",
+    "server/",
+    "subscriptions/",
+    "tools/",
+];
+
+/// What the request the acting agent signed for a forwarded high-assurance exchange asks
+/// for (`T-015`).
+enum SignedRequest {
+    /// One MCP `tools/call` of the tool, in the form the gateway sends it.
+    ToolCall(ToolName),
+    /// An MCP request that is not such a call: another method, or a `tools/call` in another
+    /// form.
+    OtherMcp,
+    /// A request that is not MCP, so it names no tool. This covers an A2A or other JSON-RPC
+    /// request, a body in another protocol, and a body the service does not read as MCP.
+    NotMcp,
+}
+
+/// Holds a forwarded high-assurance exchange to the request the acting agent signed
+/// (`T-015`, `ADR 0006`: a compromised gateway cannot change the target or the signed request,
+/// nor the tool of a signed MCP call, nor ask for more than one scope; known limits TS6 and TS9
+/// say what it still chooses).
+///
+/// Invariant: on the [`ExchangeCaller::GatewayWithProof`] path, the gateway chooses nothing
+/// that the agent's signed request decides. The proof, verified before this is called, binds
+/// the method, the target URI and the SHA-256 of `signed`, the outbound body. A resource URI
+/// names one catalog entry, so the URI fixes the backend. The rest is checked in this order,
+/// the two checks that need no reading of the body first, so that a body they refuse is not
+/// read:
+///
+/// - The exchange asks for at most one scope, otherwise [`MintError::ScopesBeyondSignedCall`].
+///   The agent signed one request, and an MCP tool is in exactly one scope of its backend
+///   (`ToolEntry::scope` in `tatarus-registry`).
+/// - An operation's request digest must be [`sha256`] of `signed`, otherwise
+///   [`MintError::RequestDigestNotSigned`]. `tatarus-exchange-proof` hashes the body as well
+///   but does not expose the hash, so the service hashes it once more, for an operation only.
+/// - The catalog records no protocol, so the signed body decides which rule holds the rest of
+///   the exchange ([`read_signed_request`]). A request read as MCP must be one `tools/call` as
+///   the gateway sends it, otherwise [`MintError::SignedRequestNotToolCall`], whatever the
+///   exchange names. A token names no method, so no other MCP request justifies one: a token
+///   minted on a signed `tools/list` would serve every `tools/call` its scope covers.
+/// - The exchange must name that call's tool, otherwise [`MintError::ToolNotSigned`]. Tool
+///   revocation (`REV-019`), renewal and an operation's intent are then checked against the
+///   tool the agent signed. Against a compromised gateway, a tool revocation binds only that
+///   tool. The gateway can still mint the scope that covers a revoked tool on a signed call to
+///   another tool of the same backend (known limit TS6).
+/// - Any other request names no tool. The exchange names none either, otherwise
+///   [`MintError::SignedRequestNamesNoTool`], unless it names an operation. Every dispatch
+///   intent names a tool, and the intent check after this requires the exchange to name the
+///   intent's. So on this rule the tool is the enforcement point's word, recorded in its
+///   attested intent, and not something the agent signed. Tool revocation is checked against
+///   it, which binds only an honest gateway: a compromised one can attest its intent for
+///   another tool, or name no operation and so no tool. A token minted without a tool is
+///   checked against no tool revocation.
+///
+/// The dispatch recorder takes the intent's digest the same way, of the payload it forwards
+/// (`tatarus-dispatch-record`, `recorder.rs:180`). The two agree only when the agent signed
+/// the bytes that are sent. Nothing in this crate can check that it did. If it did not, the
+/// intent is for other bytes and the exchange is refused. The intent check after this then
+/// holds the intent's request and target to the signed request, and its tool to the one the
+/// exchange names, which on MCP is the signed tool.
+///
+/// Assumption: an agent signs only a body that conforms to the target's protocol. For an MCP
+/// target that is the request as the gateway sends it. A body that names an MCP method but is
+/// not strict JSON, or is past the depth or the count of values of an MCP request
+/// ([`SIGNED_REQUEST_LIMITS`]), is not read as MCP. It is held to the rule for other
+/// requests, so it gets no tool, or for an operation the intent's, which can name another
+/// tool than a lenient reader takes from the body. Its size alone never does this: every size
+/// a proof binds is read.
+///
+/// Known limit: the catalog maps no tool to its scope, so the one scope asked for is not
+/// checked against the request. It is one the agent is granted at the signed backend
+/// ([`MintError::UnauthorizedScopes`] otherwise). The token names no method or tool, so it
+/// serves any request in that scope at that backend until it expires.
+fn hold_to_signed_request(req: &ExchangeRequest, signed: &[u8]) -> Result<(), MintError> {
+    // First the checks that need no reading of the body. An empty set of scopes was refused
+    // before the proof was verified.
+    if req.requested_scopes.len() > 1 {
+        return Err(MintError::ScopesBeyondSignedCall);
+    }
+    if let Some((operation, digest)) = &req.operation_binding
+        && *digest != sha256(signed)
+    {
+        return Err(MintError::RequestDigestNotSigned(operation.clone()));
+    }
+    match read_signed_request(signed) {
+        SignedRequest::ToolCall(tool) => {
+            if req.target_tool.as_ref() != Some(&tool) {
+                return Err(MintError::ToolNotSigned { signed: tool });
+            }
+        }
+        SignedRequest::OtherMcp => return Err(MintError::SignedRequestNotToolCall),
+        SignedRequest::NotMcp => {
+            // With an operation, the intent check requires the tool to be the intent's.
+            if req.target_tool.is_some() && req.operation_binding.is_none() {
+                return Err(MintError::SignedRequestNamesNoTool);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads the request the acting agent signed, to choose the rule that holds a forwarded
+/// high-assurance exchange to it (`T-015`).
+///
+/// [`tatarus_canon::parse`] reads the body as strict JSON (`ADR 0013`) under
+/// [`SIGNED_REQUEST_LIMITS`]: any size a proof binds, and the depth and count of values of an
+/// MCP request. The outcomes are:
+/// - A body that does not parse under those limits is not an MCP request the gateway would
+///   send: [`SignedRequest::NotMcp`].
+/// - A body that parses is read as MCP when a member read as `method` names an MCP method,
+///   as [`names_mcp_method`] reads them.
+/// - A body read as MCP is [`SignedRequest::ToolCall`] only when it is one `tools/call`
+///   exactly as the gateway sends it ([`tool_call_as_sent`]).
+fn read_signed_request(body: &[u8]) -> SignedRequest {
+    let Ok(value) = tatarus_canon::parse(body, &SIGNED_REQUEST_LIMITS) else {
+        return SignedRequest::NotMcp;
+    };
+    if !names_mcp_method(&value) {
+        return SignedRequest::NotMcp;
+    }
+    tool_call_as_sent(body, &value).map_or(SignedRequest::OtherMcp, SignedRequest::ToolCall)
+}
+
+/// Whether the service reads `value` as an MCP request, or as a batch that holds one
+/// (`T-015`): an object with a member read as `method` whose value reads as an MCP method.
+///
+/// The reading is wider than the gateway's, which matches methods exactly. It covers exactly
+/// this:
+/// - a member name read up to its first NUL, as a reader of C strings reads it, and compared
+///   without regard to ASCII case;
+/// - a value read up to its first NUL, trimmed of Unicode `White_Space`, which takes in ASCII
+///   white space, and compared without regard to ASCII case ([`in_mcp_namespace`]);
+/// - the request itself, or each item of a batch at the top level;
+/// - with or without `jsonrpc` and `id`.
+///
+/// A body read as MCP is held to the MCP rule, which refuses everything but the exact form.
+/// A reader that folds Unicode case, as Go's `strings.EqualFold` and Python's `casefold` take
+/// `toolſ/call` (U+017F) for `tools/call`, that strips other characters, as JavaScript's
+/// `trim` strips U+FEFF, or that looks into a batch within a batch, can take more bodies for
+/// MCP than the service does. Those are held to the rule for other requests (known limit
+/// TS9): `tatarus-mcp` and the MCP SDKs match methods exactly, and an agent is assumed to sign
+/// only a body that conforms to its target's protocol.
+fn names_mcp_method(value: &tatarus_canon::Value) -> bool {
+    use tatarus_canon::Value;
+
+    let request_names_mcp_method = |request: &tatarus_canon::Object| {
+        request.iter().any(|(member, method)| {
+            before_nul(member).eq_ignore_ascii_case("method")
+                && method.as_str().is_some_and(in_mcp_namespace)
+        })
+    };
+    match value {
+        Value::Object(request) => request_names_mcp_method(request),
+        Value::Array(batch) => batch
+            .iter()
+            .filter_map(Value::as_object)
+            .any(request_names_mcp_method),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
+
+/// Whether `method` reads as an MCP method (`T-015`): `initialize` or `ping`
+/// ([`MCP_METHODS`]), or a method in an MCP namespace ([`MCP_NAMESPACES`]). The method is
+/// read up to its first NUL and trimmed of Unicode `White_Space` ([`str::trim`]), and is
+/// compared without regard to ASCII case.
+fn in_mcp_namespace(method: &str) -> bool {
+    let method = before_nul(method).trim();
+    MCP_METHODS
+        .iter()
+        .any(|name| method.eq_ignore_ascii_case(name))
+        || MCP_NAMESPACES.iter().any(|namespace| {
+            method
+                .get(..namespace.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(namespace))
+        })
+}
+
+/// `text` up to its first NUL, as a reader of C strings reads it.
+fn before_nul(text: &str) -> &str {
+    text.split_once('\0').map_or(text, |(head, _)| head)
+}
+
+/// Returns the tool that `body` calls when `body` is one MCP `tools/call` in the form the
+/// gateway sends it. `value` is `body` as [`tatarus_canon::parse`] read it (`T-015`).
+///
+/// Invariant: `Some(tool)` only for a canonical `tools/call` to `tool` in the shape the
+/// gateway writes: its envelope, and in `params` only `name`, an object `arguments` and, if
+/// there, an object `_meta`. What `arguments` and `_meta` hold is not checked, and `_meta` is
+/// accepted in either era, though the gateway writes it in the modern era only and with its
+/// own members. Neither names a tool. The members that do decide the call are held as
+/// `tatarus-mcp` holds them, so no reader can take the bytes for a call to another tool:
+///
+/// - The envelope has exactly the members the gateway writes (`src/forward.rs:202-208`):
+///   - `jsonrpc`, which is `"2.0"`;
+///   - an `id` that is a safe integer or a string of at most 256 bytes (`RequestId`,
+///     `src/jsonrpc.rs:79-104`);
+///   - `method`, which is `tools/call`;
+///   - an object `params`.
+/// - `params` has only the members the gateway writes (`forward_tools_call`,
+///   `src/forward.rs:348-379`), which `parse_tools_call` reads as well
+///   (`src/request.rs:898-951`):
+///   - `name`, which is a [`ToolName`];
+///   - `arguments`, which is an object and is always there: the gateway writes it with the
+///     name (`src/forward.rs:354-357`), empty when the client sent none;
+///   - `_meta`, which is an object if it is there.
+///
+///   Every other member is refused, so no member that a case-blind or C-string reader could
+///   take for `name` is passed over. So is `inputResponses`, which `parse_tools_call` reads
+///   (`src/request.rs:874-896`): it is the client's answer to the gateway's own approval
+///   prompt, and the gateway never sends it (`src/forward.rs:15`).
+/// - The body is canonical: [`tatarus_canon::to_canonical_bytes`] of its value gives the body
+///   back. The gateway sends the canonical bytes of the request it rebuilt (`tatarus-mcp`
+///   `src/forward.rs:183-187`), and the agent signs those. Every other spelling is refused, so
+///   one request has one digest, and no spelling on which readers could differ is accepted.
+///   Such spellings include escapes, member order, number forms and white space. This is
+///   checked last, because it writes the whole body again.
+fn tool_call_as_sent(body: &[u8], value: &tatarus_canon::Value) -> Option<ToolName> {
+    use tatarus_canon::Value;
+
+    let Value::Object(request) = value else {
+        return None;
+    };
+    let envelope_only = request
+        .iter()
+        .all(|(member, _)| matches!(member, "jsonrpc" | "id" | "method" | "params"));
+    if !envelope_only
+        || !request.get("id").is_some_and(is_request_id)
+        || request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || request.get("method").and_then(Value::as_str) != Some("tools/call")
+    {
+        return None;
+    }
+    let params = request.get("params").and_then(Value::as_object)?;
+    let call_members_only = params.iter().all(|(member, content)| match member {
+        "name" => true,
+        "arguments" | "_meta" => content.as_object().is_some(),
+        _ => false,
+    });
+    if !call_members_only || params.get("arguments").is_none() {
+        return None;
+    }
+    let tool = ToolName::parse(params.get("name").and_then(Value::as_str)?).ok()?;
+    (tatarus_canon::to_canonical_bytes(value) == body).then_some(tool)
+}
+
+/// Whether `id` is an identifier `RequestId::from_value` of `tatarus-mcp` accepts
+/// (`src/jsonrpc.rs:79-104`): a safe integer, or a string of at most 256 bytes.
+fn is_request_id(id: &tatarus_canon::Value) -> bool {
+    id.as_str()
+        .is_some_and(|text| text.len() <= MAX_SIGNED_REQUEST_ID_BYTES)
+        || id.as_i64().is_some()
 }
 
 fn scope_from_set(scopes: &BTreeSet<ScopeName>) -> Result<Scope, MintError> {
