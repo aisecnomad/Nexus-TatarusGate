@@ -672,6 +672,54 @@ impl PlatformFloor {
         load(BundleOwner::Platform, source).map(Self)
     }
 
+    /// Loads the platform floor, tolerating dead rules that can never match.
+    ///
+    /// Used by the proof path: when re-publishing a floor that already
+    /// contained a dead rule, the proof must still load the candidate so it
+    /// can check monotonicity.
+    pub fn load_tolerating_dead_rules(
+        source: &BundleSource<'_>,
+    ) -> Result<(Self, Vec<Finding>), LoadError> {
+        let analysis = analyze(&BundleOwner::Platform, source);
+        let mut tolerated = Vec::new();
+        let errors: Vec<Finding> = analysis
+            .findings
+            .into_iter()
+            .filter(|f| {
+                if f.severity() == Severity::Error {
+                    if matches!(&f.kind, FindingKind::FloorRuleNeverApplies(_)) {
+                        tolerated.push(f.clone());
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            })
+            .collect();
+        if !errors.is_empty() {
+            return Err(LoadError { findings: errors });
+        }
+        let Some(rules) = analysis.rules else {
+            return Err(LoadError {
+                findings: vec![Finding::bundle(FindingKind::Internal(
+                    "analysis ended without rules and without an error",
+                ))],
+            });
+        };
+        Bundle::assemble(
+            BundleOwner::Platform,
+            source.version,
+            source.schema.clone(),
+            rules,
+        )
+        .map(|b| (Self(b), tolerated))
+        .map_err(|kind| LoadError {
+            findings: vec![Finding::bundle(kind)],
+        })
+    }
+
     /// The bundle's version number.
     #[must_use]
     pub fn version(&self) -> BundleVersion {

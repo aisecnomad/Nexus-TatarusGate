@@ -74,18 +74,42 @@ impl TaintFlags {
 pub enum TaintView {
     /// An authentic, current record was read.
     Known(TaintFlags),
+    /// The state store was unreachable but the tree existed in a recent
+    /// snapshot.  Treated as fully tainted for decisions, but distinguished
+    /// from [`Unknown`](Self::Unknown) so the Engine can route to approval
+    /// instead of hard-denying.
+    Assumed,
     /// No record, an unsigned record, a record that failed verification or
     /// one older than the tree's watermark.
     Unknown,
 }
 
 impl TaintView {
-    /// The flags a decision must use. An unknown view is fully tainted.
+    /// The flags a decision must use.  Both `Assumed` and `Unknown` are
+    /// fully tainted; policy can read `context.tree.assumed` to tell them
+    /// apart.
     #[must_use]
     pub const fn effective(self) -> TaintFlags {
         match self {
             Self::Known(flags) => flags,
-            Self::Unknown => TaintFlags::ALL,
+            Self::Assumed | Self::Unknown => TaintFlags::ALL,
+        }
+    }
+
+    /// Whether the view comes from a failover snapshot rather than a live
+    /// read.
+    #[must_use]
+    pub const fn is_assumed(self) -> bool {
+        matches!(self, Self::Assumed)
+    }
+
+    /// Lattice join over views: `Known < Assumed < Unknown`.
+    #[must_use]
+    pub const fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Assumed, _) | (_, Self::Assumed) => Self::Assumed,
+            (Self::Known(a), Self::Known(b)) => Self::Known(a.join(b)),
         }
     }
 }
@@ -133,6 +157,29 @@ mod tests {
             TaintView::Known(TaintFlags::CLEAN).effective(),
             TaintFlags::CLEAN
         );
+    }
+
+    #[test]
+    fn assumed_is_fully_tainted_but_distinguishable() {
+        assert_eq!(TaintView::Assumed.effective(), TaintFlags::ALL);
+        assert!(TaintView::Assumed.is_assumed());
+        assert!(!TaintView::Unknown.is_assumed());
+        assert!(!TaintView::Known(TaintFlags::ALL).is_assumed());
+    }
+
+    #[test]
+    fn combine_lattice_ordering() {
+        let clean = TaintView::Known(TaintFlags::CLEAN);
+        let dirty = TaintView::Known(TaintFlags::ALL);
+
+        assert_eq!(clean.combine(clean), clean);
+        assert_eq!(clean.combine(dirty), dirty);
+        assert_eq!(clean.combine(TaintView::Assumed), TaintView::Assumed);
+        assert_eq!(clean.combine(TaintView::Unknown), TaintView::Unknown);
+        assert_eq!(TaintView::Assumed.combine(TaintView::Assumed), TaintView::Assumed);
+        assert_eq!(TaintView::Assumed.combine(TaintView::Unknown), TaintView::Unknown);
+        assert_eq!(TaintView::Unknown.combine(TaintView::Assumed), TaintView::Unknown);
+        assert_eq!(TaintView::Assumed.combine(clean), TaintView::Assumed);
     }
 
     #[test]

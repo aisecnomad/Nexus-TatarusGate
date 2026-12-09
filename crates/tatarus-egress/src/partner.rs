@@ -461,7 +461,8 @@ impl PartnerMessageVerifier {
             |e: SignatureError| match e {
                 SignatureError::InvalidLength
                 | SignatureError::WrongAlgorithm
-                | SignatureError::Invalid => PartnerSignatureError::InvalidSignature,
+                | SignatureError::Invalid
+                | SignatureError::HighS => PartnerSignatureError::InvalidSignature,
             },
         )?;
 

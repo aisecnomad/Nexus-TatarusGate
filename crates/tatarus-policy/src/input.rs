@@ -248,6 +248,7 @@ impl DecisionInput {
                 "tree": {
                     "untrusted_content": tree.untrusted_content,
                     "sensitive_data": tree.sensitive_data,
+                    "assumed": context.tree.is_assumed(),
                 },
                 "input": context.input,
                 "arg_zones": context.arg_zones,
@@ -402,6 +403,7 @@ impl<'a> Prepared<'a> {
         let tree = RestrictedExpression::new_record([
             flag("untrusted_content", tree.untrusted_content),
             flag("sensitive_data", tree.sensitive_data),
+            flag("assumed", facts.tree.is_assumed()),
         ])
         .map_err(|_| invalid())?;
         let scope = RestrictedExpression::new_set(
@@ -635,7 +637,7 @@ mod tests {
                 json!({
                     "sub": "usr_3f9a1c2b7d4e5f60", "sub_is_user": true,
                     "scope": ["read"],
-                    "tree": {"untrusted_content": true, "sensitive_data": true},
+                    "tree": {"untrusted_content": true, "sensitive_data": true, "assumed": false},
                     "input": {"amount": amount, "meta": {"numbers": [1, i64::MIN]}, "note": "value"},
                     "arg_zones": {"note": 2},
                     "record_in_task_scope": true, "mode": EnforcementMode::Gateway.as_str(),
@@ -671,7 +673,7 @@ mod tests {
                 r#""key_custody":"{custody}","mode":"{mode}","#,
                 r#""record_in_task_scope":true,"scope":[],"#,
                 r#""sub":"usr_3f9a1c2b7d4e5f60","#,
-                r#""tree":{{"sensitive_data":true,"untrusted_content":true}}}},"#,
+                r#""tree":{{"assumed":false,"sensitive_data":true,"untrusted_content":true}}}},"#,
                 r#""format":"tatarus-policy/decision-input/1","#,
                 r#""principal":{{"autonomy_level":3,"entry":"refund-bot","#,
                 r#""id":"spiffe://prod.example/ns/finance/sa/refund-bot","trust_tier":1}},"#,
