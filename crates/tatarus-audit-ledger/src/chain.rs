@@ -143,7 +143,16 @@ pub struct ReceiptBody {
     pub pod_uid: Option<PodUid>,
     /// Strictly increasing 1-based sequence number within `(node_id, pod_uid)`'s chain (`OBS-037`).
     pub seq: u64,
-    /// Decision timestamp (`OBS-012`).
+    /// Time of the decision, as the receipt producer contract stamps it (`OBS-012`, `T-017`):
+    /// `max(decision time, timestamp of the receipt before it in the same (node_id, pod_uid)
+    /// stream)`, taken when the receipt is sequenced. It is the decision time unless that would
+    /// go back in time.
+    ///
+    /// The ledger refuses a receipt stamped earlier than the receipt before it
+    /// ([`LedgerError::ReceiptTimestampRegression`]) and accepts equal timestamps, so a producer
+    /// whose clock reads earlier than its last receipt (a wall-clock step back, a restart), or
+    /// that sequences a decision after a later one, stamps that last receipt's timestamp instead.
+    /// See the receipt producer contract in the [crate] documentation.
     pub timestamp: UnixMillis,
     /// W3C trace identifier (`OBS-013`).
     pub trace_id: TraceId,
@@ -241,6 +250,14 @@ pub struct SignedReceipt {
 
 impl SignedReceipt {
     /// Signs `body` as the next receipt in a node replica's chain (`prev_receipt_hash` is `None` iff `body.seq == 1`).
+    ///
+    /// The caller chooses `body.timestamp` and the signing key, and the ledger holds both to the
+    /// stream (`T-017`): the timestamp may not be earlier than the previous receipt's, and once a
+    /// key brought in by a rotation has signed a receipt, no key enrolled before it may sign a
+    /// later one. The caller must therefore follow the receipt producer contract in the [crate]
+    /// documentation: stamp `max(now, last)` when it sequences the receipt, switch keys at one
+    /// position of the stream and never sign with an older key afterwards, and sign with the
+    /// successor once that stamp reaches the successor's `issued_at`.
     ///
     /// Returns `(SignedReceipt, chain_link_hash)` where `chain_link_hash` is `SHA-256(envelope.payload)`
     /// (the value the next receipt records in `prev_receipt_hash`, and the leaf bytes hashed with
@@ -1086,6 +1103,35 @@ pub enum LedgerError {
         /// Sequence number whose `prev_receipt_hash` failed.
         seq: u64,
     },
+    /// A receipt's `timestamp` is earlier than that of the receipt before it in the same
+    /// `(node_id, pod_uid)` stream (`T-017`, `AG-AUD-016`). Equal timestamps are accepted.
+    #[error(
+        "receipt at `{node_id}` seq {seq} is stamped {}, earlier than the receipt before it ({})",
+        .got.to_rfc3339(),
+        .previous.to_rfc3339()
+    )]
+    ReceiptTimestampRegression {
+        /// Node identity.
+        node_id: SpiffeId,
+        /// Sequence number of the refused receipt.
+        seq: u64,
+        /// Timestamp of the receipt before it in the stream.
+        previous: UnixMillis,
+        /// Timestamp the refused receipt claims.
+        got: UnixMillis,
+    },
+    /// A receipt is signed by an audit key the replica enrolled before the key that signed the
+    /// receipt before it (`T-017`, `AG-AUD-016`): once a key brought in by a rotation has signed a
+    /// position, no retired key signs a later one, whatever timestamp it claims.
+    #[error(
+        "receipt at `{node_id}` seq {seq} is signed by an audit key enrolled before the key that signed the receipt before it"
+    )]
+    RetiredKeyAfterSuccessor {
+        /// Node identity.
+        node_id: SpiffeId,
+        /// Sequence number of the refused receipt.
+        seq: u64,
+    },
     /// Replica has an open unflushed gap (`OBS-065`) that must be resolved via `recover_spool_gap` before appending further live receipts.
     #[error("node `{0}` has an open chain gap awaiting spool recovery")]
     OpenGapBlocksLiveAppend(SpiffeId),
@@ -1195,6 +1241,10 @@ pub enum LedgerError {
 #[derive(Debug, Clone)]
 struct EnrolledKeyEntry {
     chain: NodeChain,
+    /// Place of the key in the replica's rotation order: `0` for the key the replica was
+    /// registered with, one more for each rotation after it. A key is enrolled once and never
+    /// again, so a larger index is a later key (`T-017`).
+    rotation_index: u64,
     activated_at: UnixMillis,
     retired_at: Option<UnixMillis>,
 }
@@ -1210,6 +1260,8 @@ struct VerifiedStoredReceipt {
     payload: ReceiptEnvelopePayload,
     canonical_payload_bytes: Vec<u8>,
     link_hash: Sha256Digest,
+    /// `rotation_index` of the enrolled key that signed the receipt (`T-017`).
+    signer_rotation_index: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1217,9 +1269,25 @@ struct NodeLedgerState {
     enrolled_at: UnixMillis,
     active_key_id: KeyId,
     active_issued_at: UnixMillis,
-    /// Preserves both the active `NodeChain` and every historical rotated `NodeChain` for this
-    /// exact `(node_id, pod_uid)` instance together with its active/retired window so retired keys
-    /// cannot backdate live or post-rotation spooled records (`AG-AUD-016`).
+    /// The active `NodeChain` and every `NodeChain` this exact `(node_id, pod_uid)` instance
+    /// rotated away from, each with its rotation index and active/retired window (`AG-AUD-016`).
+    ///
+    /// What that holds against a retired key (`T-017`):
+    /// - it never signs live: a live receipt or checkpoint must be signed by the active key;
+    /// - in spool recovery it verifies at the timestamp its own receipt claims, which must lie
+    ///   inside its window, so before its retirement;
+    /// - `check_stream_order` holds that claim to no earlier than the receipt before it, and
+    ///   refuses the key at any position after one a later key signed, whatever it claims.
+    ///
+    /// So it cannot backdate a record into the stream behind its successor. A rotation names no
+    /// final stream position for the key it retires, though (known limit): while the replica has
+    /// an open gap and no receipt signed by a later key is stored, the retired key can still
+    /// append through spool recovery, stamped from the timestamp of the last stored receipt (from
+    /// its own activation when none is stored) up to its retirement. A checkpoint the successor
+    /// signed over its own first receipt pins those positions, but only from the moment the
+    /// ledger stores it and only while it stays stored and is not set aside
+    /// ([`AuditLedger::quarantine_checkpoints`]). It cannot help while the node is disconnected,
+    /// which is when the open gap that spool recovery needs exists.
     chains_by_kid: BTreeMap<KeyId, EnrolledKeyEntry>,
     stream_state: NodeStreamState,
     receipts: Vec<VerifiedStoredReceipt>,
@@ -1262,7 +1330,9 @@ enum KeyUsageMode {
     LiveActiveOnly,
     /// Spool recovery or historical verification: may be signed by either the active key or a
     /// previously enrolled historical key of this exact `(node_id, pod_uid)` replica, verified at
-    /// the record's signed timestamp (bounded by `<= as_of`).
+    /// the record's signed timestamp (bounded by `<= as_of`). That timestamp is the signer's own
+    /// claim: `check_stream_order` bounds it by the receipt before it and keeps a historical key
+    /// out of every position after one a later key signed (`T-017`).
     AllowHistoricalRotation,
 }
 
@@ -1338,6 +1408,10 @@ impl AuditLedger {
                 }
                 let rotation_at = certified.issued_at();
                 let activated_at = rotation_at.max(certified.not_before());
+                // Keys are only ever added, one per rotation, so the number enrolled so far is
+                // the new key's place in the rotation order (`T-017`).
+                let rotation_index =
+                    u64::try_from(existing.chains_by_kid.len()).unwrap_or(u64::MAX);
                 if let Some(prev_entry) = existing.chains_by_kid.get_mut(&existing.active_key_id) {
                     prev_entry.retired_at = Some(rotation_at);
                 }
@@ -1347,6 +1421,7 @@ impl AuditLedger {
                     kid,
                     EnrolledKeyEntry {
                         chain,
+                        rotation_index,
                         activated_at,
                         retired_at: None,
                     },
@@ -1361,6 +1436,7 @@ impl AuditLedger {
                     kid.clone(),
                     EnrolledKeyEntry {
                         chain,
+                        rotation_index: 0,
                         activated_at: certified.not_before().min(certified.issued_at()),
                         retired_at: None,
                     },
@@ -1406,8 +1482,9 @@ impl AuditLedger {
     ///
     /// # Errors
     /// Returns [`LedgerError`] and mutates nothing if the replica is unenrolled, has an open gap,
-    /// uses another replica's or node's key, breaks `seq` or `prev_receipt_hash`, or fails
-    /// canonical/hash checks.
+    /// uses another replica's or node's key, breaks `seq` or `prev_receipt_hash`, is stamped
+    /// earlier than the receipt before it ([`LedgerError::ReceiptTimestampRegression`],
+    /// `T-017`), or fails canonical/hash checks.
     pub fn append_receipt(
         &mut self,
         signed: &SignedReceipt,
@@ -1458,6 +1535,7 @@ impl AuditLedger {
                 seq: expected_seq,
             });
         }
+        check_stream_order(&node_id, state.receipts.last(), &parsed)?;
 
         // Checkpoints have nondecreasing sizes. Equal sizes commit to the same
         // root and link hash, so a delayed receipt needs only one matching record.
@@ -1594,6 +1672,7 @@ impl AuditLedger {
             payload: untrusted_payload,
             canonical_payload_bytes: reencoded,
             link_hash,
+            signer_rotation_index: entry.rotation_index,
         })
     }
 
@@ -2032,15 +2111,19 @@ impl AuditLedger {
 
     /// Closes open [`ChainGap`]s on `instance` using receipts recovered from the replica's local
     /// spool **only** if every receipt verifies against `instance`'s enrolled active or historical
-    /// rotated keys, continues `seq` and `prev_receipt_hash` without holes, AND matches every
-    /// stored checkpoint on `instance` (`OBS-067`).
+    /// rotated keys, continues `seq` and `prev_receipt_hash` without holes, keeps the stream's
+    /// timestamps non-decreasing and its signing keys in rotation order (`T-017`), AND matches
+    /// every stored checkpoint on `instance` (`OBS-067`). A historical key's receipt is therefore
+    /// taken only at a position no later key has signed before.
     ///
     /// Atomic: if any receipt or checkpoint root check fails, the replica's chain and open gaps
     /// remain completely unchanged.
     ///
     /// # Errors
-    /// Returns [`LedgerError`] on missing open gap, signature/hash/sequence failure, or checkpoint
-    /// root mismatch.
+    /// Returns [`LedgerError`] on missing open gap, signature/hash/sequence failure, a receipt
+    /// stamped earlier than the one before it ([`LedgerError::ReceiptTimestampRegression`]), a
+    /// retired key signing after its successor ([`LedgerError::RetiredKeyAfterSuccessor`]), or
+    /// checkpoint root mismatch.
     pub fn recover_spool_gap_instance(
         &mut self,
         instance: &NodeInstanceId,
@@ -2094,7 +2177,7 @@ impl AuditLedger {
         }
 
         let mut next_seq = state.chain_len().saturating_add(1);
-        let mut prev_link = state.receipts.last().map(|r| r.link_hash);
+        let mut prev_receipt = state.receipts.last();
         let mut candidate_tree = state.merkle.clone();
 
         for item in &verified_batch {
@@ -2104,14 +2187,15 @@ impl AuditLedger {
                     got: item.payload.body.seq,
                 });
             }
-            if item.payload.prev_receipt_hash != prev_link {
+            if item.payload.prev_receipt_hash != prev_receipt.map(|r| r.link_hash) {
                 return Err(LedgerError::BrokenHashChain {
                     node_id: instance.node_id.clone(),
                     seq: next_seq,
                 });
             }
+            check_stream_order(&instance.node_id, prev_receipt, item)?;
             candidate_tree.push_leaf(&item.canonical_payload_bytes);
-            prev_link = Some(item.link_hash);
+            prev_receipt = Some(item);
             next_seq = next_seq.saturating_add(1);
         }
 
@@ -2611,6 +2695,51 @@ impl AuditLedger {
             Err(_) => &[],
         }
     }
+}
+
+/// Refuses `next` unless it may follow `previous`, the receipt before it in the same
+/// `(node_id, pod_uid)` stream (`T-017`, `AG-AUD-016`). The first receipt of a stream has nothing
+/// before it and passes.
+///
+/// A receipt's timestamp is whatever its signer wrote, and a retired key is verified at the
+/// timestamp its own receipt claims. Two rules keep such a key from writing into the stream behind
+/// its successor, live or through spool recovery:
+///
+/// - **Rotation order.** The keys that sign a stream follow the replica's rotation order: once a
+///   key has signed a position, no key enrolled before it signs a later one, whatever timestamp
+///   the receipt claims ([`LedgerError::RetiredKeyAfterSuccessor`]).
+/// - **Time.** Timestamps never decrease along the stream, whichever keys signed the two receipts
+///   ([`LedgerError::ReceiptTimestampRegression`]). Equal timestamps are accepted: a millisecond
+///   clock gives many receipts one reading, and a producer whose clock reads earlier than its last
+///   receipt stamps that receipt's timestamp instead (the receipt producer contract in the
+///   [crate] documentation).
+///
+/// With today's windows (a key retires at the instant its successor is certified, and the
+/// successor activates no earlier), the time rule already implies the rotation-order rule. The
+/// rotation order is checked anyway, so that it holds whatever the windows become.
+fn check_stream_order(
+    node_id: &SpiffeId,
+    previous: Option<&VerifiedStoredReceipt>,
+    next: &VerifiedStoredReceipt,
+) -> Result<(), LedgerError> {
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    if next.signer_rotation_index < previous.signer_rotation_index {
+        return Err(LedgerError::RetiredKeyAfterSuccessor {
+            node_id: node_id.clone(),
+            seq: next.payload.body.seq,
+        });
+    }
+    if next.payload.body.timestamp < previous.payload.body.timestamp {
+        return Err(LedgerError::ReceiptTimestampRegression {
+            node_id: node_id.clone(),
+            seq: next.payload.body.seq,
+            previous: previous.payload.body.timestamp,
+            got: next.payload.body.timestamp,
+        });
+    }
+    Ok(())
 }
 
 fn receipt_link_at(
