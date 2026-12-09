@@ -10,25 +10,33 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use support::tree_state::{ManualMonotonic, ScriptedTreeState, clean_tree};
 use support::wal::{attested_intent, engine, intent};
 use support::{
     Phase1World, T0, catalog_with_self_grant, cnf_for, edge_peer, name, pod, scopes, service_root,
     spiffe, tls_peer,
 };
 use tatarus_canon::canonical_bytes_of;
-use tatarus_core::{ResourceUri, Subject, ToolName, UnixMillis};
+use tatarus_core::limits::delegation::TOKENS_PER_SECOND_PER_CALLER;
+use tatarus_core::limits::keys::WORKING_KEY_TTL;
+use tatarus_core::{KeyId, ResourceUri, Subject, TaintFlags, TaintView, ToolName, UnixMillis};
+use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{SignatureAlgorithm, Signer, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_registry::StateIsolation;
-use tatarus_token::{MAX_PINNED_KEYS, MAX_TARGETS};
+use tatarus_token::{
+    ExchangeError, MAX_PINNED_KEYS, MAX_TARGETS, MintError as CoreMintError, Step,
+};
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
-    CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, MinimalBackendEntry,
-    MinimalEntryCatalogDoc, MintError, RenewalRequest, ResourceVerifyError, RevocationSelector,
-    RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE, SignedEntryCatalog, TokenService,
-    sign_minimal_entry_catalog,
+    CatalogError, Confirmation, DEFAULT_SUPERSEDED_KEY_GRACE, ExchangeCaller, ExchangeRequest,
+    MinimalBackendEntry, MinimalEntryCatalogDoc, MintError, MintedToken, RateLimits,
+    RenewalRequest, ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest,
+    SUPERSEDED_KEY_GRACE, SignedEntryCatalog, TokenService, TreeState, TreeStateUnavailable,
+    sign_minimal_entry_catalog, verify_token_cryptography_and_profile,
 };
 use tatarus_trust::{payload_type, sign_statement};
 use tatarus_wal::statement::DispatchIntent;
@@ -692,7 +700,8 @@ fn a_superseded_working_key_is_retired() {
     svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, rotated_at)
         .unwrap();
     assert_eq!(svc.published_working_certificates().len(), 2);
-    svc.prune_working_certificates(rotated_at.plus(SUPERSEDED_KEY_GRACE));
+    let grace = svc.superseded_key_grace();
+    svc.prune_working_certificates(rotated_at.plus(grace));
     assert_eq!(svc.published_working_certificates().len(), 1);
 }
 
@@ -731,12 +740,9 @@ fn rapid_rotation_is_refused_before_it_stops_verification() {
     .unwrap();
 
     // Once the grace has passed, rotation is possible again.
-    svc.rotate_working_key(
-        SignatureAlgorithm::Es256,
-        &world.km,
-        T0.plus(SUPERSEDED_KEY_GRACE),
-    )
-    .unwrap();
+    let grace = svc.superseded_key_grace();
+    svc.rotate_working_key(SignatureAlgorithm::Es256, &world.km, T0.plus(grace))
+        .unwrap();
     assert_eq!(svc.published_working_certificates().len(), 2);
 }
 
@@ -1073,4 +1079,815 @@ fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
     // A pod's binding is not dropped with its tree: a pod that held one tree's state does not
     // serve another.
     assert_eq!(held.pod_bindings, 3);
+}
+
+// ============================================================================
+// CR-02: the tree's state is read at every mint, and nothing is minted on a state unknown.
+// ============================================================================
+
+/// A tree in which `specialist-agent` holds a root token addressed to it, over a service that
+/// reads the tree through a lookup the test scripts.
+struct TreeUnderLookup {
+    world: Phase1World,
+    svc: TokenService,
+    lookup: Arc<ScriptedTreeState>,
+    root: MintedToken,
+    specialist: PeerIdentity,
+}
+
+impl TreeUnderLookup {
+    fn new() -> Self {
+        let world = Phase1World::new();
+        let mut svc = world.new_service();
+        let lookup = ScriptedTreeState::clean();
+        svc.set_tree_state_lookup(lookup.clone());
+        let specialist = tls_peer(
+            &world.transport_ca,
+            &spiffe("finance", "specialist-agent"),
+            &pod(42),
+        );
+        let root = support::mint_root(
+            &mut svc,
+            &world,
+            service_root(
+                &world,
+                "planner-agent",
+                &pod(41),
+                cnf_for(b"pod-41"),
+                "specialist-agent",
+                &["a2a:invoke"],
+            ),
+            &RevocationSet::new(),
+            T0,
+        )
+        .unwrap();
+        Self {
+            world,
+            svc,
+            lookup,
+            root,
+            specialist,
+        }
+    }
+
+    /// The specialist exchanges the root for a token toward `payments-mcp`.
+    fn exchange(&mut self) -> Result<MintedToken, MintError> {
+        self.svc.exchange(
+            exchange_to(
+                &self.root.compact_jws,
+                ExchangeCaller::Direct(self.specialist.clone()),
+                "payments-mcp",
+                &["payments:refund"],
+            ),
+            &self.world.roots,
+            &RevocationSet::new(),
+            T0,
+        )
+    }
+
+    /// The specialist renews `token`, a child it was minted.
+    fn renew(&mut self, token: &str) -> Result<MintedToken, MintError> {
+        self.svc.renew(
+            renewal(token, "payments-mcp", &self.specialist),
+            &self.world.roots,
+            &RevocationSet::new(),
+            T0,
+        )
+    }
+}
+
+fn approval_required() -> MintError {
+    MintError::CoreMint(CoreMintError::Refused(ExchangeError::ApprovalRequired))
+}
+
+fn lookup_outage() -> MintError {
+    MintError::CoreMint(CoreMintError::Unavailable(Step::Read))
+}
+
+/// `CR-02`: the service reads the tree's state on every exchange and every renewal, naming the
+/// tree and the callee, and a tree found clean mints as it did before the lookup existed. A root
+/// mint reads none: the tree does not exist before it, and is opened clean.
+#[test]
+fn a_tree_the_lookup_finds_clean_mints_as_before() {
+    let mut tree = TreeUnderLookup::new();
+    assert!(
+        tree.lookup.asked().is_empty(),
+        "a root mint reads no tree state"
+    );
+
+    let child = tree.exchange().unwrap();
+    assert_eq!(
+        tree.lookup.asked(),
+        vec![(tree.root.claims.txn.clone(), name("payments-mcp"))]
+    );
+    assert_eq!(
+        child.claims.scope,
+        tatarus_token::Scope::parse("payments:refund").unwrap()
+    );
+
+    let renewed = tree.renew(&child.compact_jws).unwrap();
+    assert_eq!(tree.lookup.asked().len(), 2);
+    assert_eq!(renewed.claims.scope, child.claims.scope);
+    assert_eq!(renewed.claims.aud, child.claims.aud);
+}
+
+/// `CR-02`: a tree the lookup reports revoked mints nothing, at exchange, where the exchange
+/// rules refuse it ([`ExchangeError::Revoked`]), and at renewal. The in-memory revocation set
+/// is a second gate, not the only one.
+#[test]
+fn a_tree_the_lookup_reports_revoked_is_refused_at_exchange_and_renewal() {
+    let mut tree = TreeUnderLookup::new();
+    let child = tree.exchange().unwrap();
+    tree.lookup.set(Ok(TreeState {
+        revoked: true,
+        ..clean_tree()
+    }));
+    let revoked = MintError::Revoked {
+        kind: "tree_state",
+        advisory: false,
+    };
+    assert_eq!(tree.exchange().unwrap_err(), revoked);
+    assert_eq!(tree.renew(&child.compact_jws).unwrap_err(), revoked);
+    // Neither refusal was charged to the tree.
+    assert_eq!(
+        tree.svc
+            .txn_record(&tree.root.claims.txn)
+            .unwrap()
+            .calls_minted,
+        2
+    );
+    // Found clean again, the tree mints again.
+    tree.lookup.set(Ok(clean_tree()));
+    tree.renew(&child.compact_jws).unwrap();
+}
+
+/// `CR-02`: exchange rule 11 as `tatarus_token::exchange` states it. A callee that is an external
+/// sink mints nothing for a tree that holds both untrusted content and sensitive data, nor for
+/// one whose record is unknown, which counts as fully tainted. Untrusted content alone is not
+/// the exfiltration case the rule names, and the same taint toward a callee that is no sink
+/// mints. A renewal is held to the rule as an exchange is.
+#[test]
+fn an_external_sink_is_refused_for_a_tree_with_exfiltration_risk_taint() {
+    let mut tree = TreeUnderLookup::new();
+    let sink = |taint: TaintView| TreeState {
+        taint,
+        external_sink: true,
+        ..clean_tree()
+    };
+    let both = TaintFlags {
+        untrusted_content: true,
+        sensitive_data: true,
+    };
+    let untrusted_only = TaintFlags {
+        untrusted_content: true,
+        sensitive_data: false,
+    };
+
+    tree.lookup.set(Ok(sink(TaintView::Known(both))));
+    assert_eq!(tree.exchange().unwrap_err(), approval_required());
+    tree.lookup.set(Ok(sink(TaintView::Unknown)));
+    assert_eq!(tree.exchange().unwrap_err(), approval_required());
+
+    tree.lookup.set(Ok(sink(TaintView::Known(untrusted_only))));
+    let child = tree.exchange().unwrap();
+    tree.lookup.set(Ok(TreeState {
+        taint: TaintView::Known(both),
+        ..clean_tree()
+    }));
+    tree.exchange().unwrap();
+
+    // The tree has since taken in sensitive data too: the child toward the sink is not renewed.
+    tree.lookup.set(Ok(sink(TaintView::Known(both))));
+    assert_eq!(
+        tree.renew(&child.compact_jws).unwrap_err(),
+        approval_required()
+    );
+    tree.lookup.set(Ok(sink(TaintView::Known(untrusted_only))));
+    tree.renew(&child.compact_jws).unwrap();
+}
+
+/// `CR-02`: a scope the lookup reports destructive at the callee needs an approval, and none is
+/// minted here, so the exchange and the renewal are refused; another scope marked destructive
+/// leaves this mint alone.
+#[test]
+fn a_destructive_scope_is_refused_without_an_approval() {
+    let mut tree = TreeUnderLookup::new();
+    let child = tree.exchange().unwrap();
+    tree.lookup.set(Ok(TreeState {
+        destructive: scopes(&["payments:refund"]),
+        ..clean_tree()
+    }));
+    assert_eq!(tree.exchange().unwrap_err(), approval_required());
+    assert_eq!(
+        tree.renew(&child.compact_jws).unwrap_err(),
+        approval_required()
+    );
+    tree.lookup.set(Ok(TreeState {
+        destructive: scopes(&["payments:void"]),
+        ..clean_tree()
+    }));
+    tree.exchange().unwrap();
+    tree.renew(&child.compact_jws).unwrap();
+}
+
+/// `CR-02`: a lookup that does not answer, or no lookup at all, mints nothing by exchange or
+/// renewal: an outage at the read, never a tree taken as clean. Roots are still minted, since a
+/// root opens its tree and reads no state, and a refused exchange binds no pod.
+#[test]
+fn a_lookup_that_does_not_answer_refuses_every_exchange_and_renewal() {
+    let mut tree = TreeUnderLookup::new();
+    let child = tree.exchange().unwrap();
+    tree.lookup.set(Err(TreeStateUnavailable));
+    assert_eq!(tree.exchange().unwrap_err(), lookup_outage());
+    assert_eq!(tree.renew(&child.compact_jws).unwrap_err(), lookup_outage());
+    assert_eq!(
+        tree.svc
+            .txn_record(&tree.root.claims.txn)
+            .unwrap()
+            .calls_minted,
+        2
+    );
+
+    // A service that was given no lookup is in the same state.
+    let world = Phase1World::new();
+    let (_, catalog) = world.sign_and_load_catalog(&world.default_catalog_doc());
+    let mut bare = TokenService::new(
+        world.token_svc_spiffe.clone(),
+        world.issuer_uri.clone(),
+        SignatureAlgorithm::Es256,
+        &world.km,
+        catalog,
+        T0,
+    )
+    .unwrap();
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(43),
+    );
+    let none = RevocationSet::new();
+    let root = support::mint_root(
+        &mut bare,
+        &world,
+        service_root(
+            &world,
+            "planner-agent",
+            &pod(44),
+            cnf_for(b"pod-44"),
+            "specialist-agent",
+            &["a2a:invoke"],
+        ),
+        &none,
+        T0,
+    )
+    .unwrap();
+    assert_eq!(
+        bare.exchange(
+            exchange_to(
+                &root.compact_jws,
+                ExchangeCaller::Direct(specialist),
+                "payments-mcp",
+                &["payments:refund"],
+            ),
+            &world.roots,
+            &none,
+            T0,
+        )
+        .unwrap_err(),
+        lookup_outage()
+    );
+    assert_eq!(
+        bare.renew(
+            renewal(&root.compact_jws, "specialist-agent", &edge_peer(&world)),
+            &world.roots,
+            &none,
+            T0,
+        )
+        .unwrap_err(),
+        lookup_outage()
+    );
+    assert_eq!(bare.txn_record(&root.claims.txn).unwrap().calls_minted, 1);
+    // The planner's pod is bound by the root; the specialist's was not bound by the refusal.
+    assert_eq!(bare.store_size().pod_bindings, 1);
+}
+
+// ============================================================================
+// CR-03: the service protects itself, on its own monotonic clock.
+// ============================================================================
+
+/// `CR-03`: one caller asks for at most so many tokens a second: at the limit the request is
+/// admitted, over it refused, and once the second has passed admitted again. The count runs on
+/// the service's monotonic clock, not on the time the caller passes, so a caller cannot open a
+/// new window by naming a later time.
+#[test]
+fn a_caller_at_its_rate_limit_is_admitted_and_over_it_refused_until_the_second_passes() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let clock = ManualMonotonic::drive(&mut svc);
+    let rev = RevocationSet::new();
+    let two_a_second = RateLimits {
+        tokens_per_second_per_caller: 2,
+        ..RateLimits::PLATFORM
+    };
+    assert_eq!(svc.set_rate_limits(two_a_second), two_a_second);
+    let root = |n: u32| {
+        service_root(
+            &world,
+            "planner-agent",
+            &pod(n),
+            cnf_for(&n.to_be_bytes()),
+            "ledger-mcp",
+            &["ledger:read"],
+        )
+    };
+
+    support::mint_root(&mut svc, &world, root(80), &rev, T0).unwrap();
+    support::mint_root(&mut svc, &world, root(81), &rev, T0).unwrap();
+    // The third is refused however far ahead the caller's clock is.
+    let far_ahead = T0.plus(Duration::from_secs(10));
+    assert_eq!(
+        support::mint_root(&mut svc, &world, root(82), &rev, far_ahead).unwrap_err(),
+        MintError::RateLimited
+    );
+    assert_eq!(svc.store_size().rate_limit_entries, (1, 0));
+    clock.advance(Duration::from_millis(999));
+    assert_eq!(
+        support::mint_root(&mut svc, &world, root(82), &rev, T0).unwrap_err(),
+        MintError::RateLimited
+    );
+    clock.advance(Duration::from_millis(1));
+    support::mint_root(&mut svc, &world, root(82), &rev, T0).unwrap();
+
+    // The limits are held to the platform's: no deployment raises them.
+    assert_eq!(
+        svc.set_rate_limits(RateLimits {
+            tokens_per_second_per_caller: u32::MAX,
+            delegations_per_hour_per_root: u32::MAX,
+            tracked_entries: usize::MAX,
+        }),
+        RateLimits::PLATFORM
+    );
+    assert_eq!(
+        RateLimits::PLATFORM.tokens_per_second_per_caller,
+        TOKENS_PER_SECOND_PER_CALLER
+    );
+}
+
+/// The specialist exchanges `root` for a token toward `payments-mcp`.
+fn downstream(
+    svc: &mut TokenService,
+    world: &Phase1World,
+    root: &MintedToken,
+    specialist: &PeerIdentity,
+) -> Result<MintedToken, MintError> {
+    svc.exchange(
+        exchange_to(
+            &root.compact_jws,
+            ExchangeCaller::Direct(specialist.clone()),
+            "payments-mcp",
+            &["payments:refund"],
+        ),
+        &world.roots,
+        &RevocationSet::new(),
+        T0,
+    )
+}
+
+/// A root addressed to `specialist-agent`, entered by the planner on pod `n`.
+fn root_for_specialist(svc: &mut TokenService, world: &Phase1World, n: u32) -> MintedToken {
+    support::mint_root(
+        svc,
+        world,
+        service_root(
+            world,
+            "planner-agent",
+            &pod(n),
+            cnf_for(&n.to_be_bytes()),
+            "specialist-agent",
+            &["a2a:invoke"],
+        ),
+        &RevocationSet::new(),
+        T0,
+    )
+    .unwrap()
+}
+
+/// `CR-03`: so many tokens an hour are minted under one root after the root itself, by exchange
+/// or renewal. At the limit the mint is admitted, over it refused and not charged to the tree,
+/// another root has its own count, and once the hour has passed the root is admitted again.
+#[test]
+fn a_root_at_its_hourly_limit_is_admitted_and_over_it_refused_until_the_hour_passes() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let clock = ManualMonotonic::drive(&mut svc);
+    svc.set_rate_limits(RateLimits {
+        delegations_per_hour_per_root: 2,
+        ..RateLimits::PLATFORM
+    });
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(42),
+    );
+    let tree_a = root_for_specialist(&mut svc, &world, 90);
+    let tree_b = root_for_specialist(&mut svc, &world, 91);
+
+    let child = downstream(&mut svc, &world, &tree_a, &specialist).unwrap();
+    svc.renew(
+        renewal(&child.compact_jws, "payments-mcp", &specialist),
+        &world.roots,
+        &RevocationSet::new(),
+        T0,
+    )
+    .unwrap();
+    assert_eq!(
+        downstream(&mut svc, &world, &tree_a, &specialist).unwrap_err(),
+        MintError::RateLimited
+    );
+    assert_eq!(
+        svc.txn_record(&tree_a.claims.txn).unwrap().calls_minted,
+        3,
+        "the refused mint was not charged"
+    );
+    downstream(&mut svc, &world, &tree_b, &specialist).unwrap();
+    assert_eq!(svc.store_size().rate_limit_entries, (2, 2));
+
+    clock.advance(Duration::from_secs(60 * 60));
+    downstream(&mut svc, &world, &tree_a, &specialist).unwrap();
+}
+
+/// `CR-03`: the service keeps a count for so many callers and so many roots at once. One it
+/// cannot count is refused with its own reason rather than minted for uncounted, the counted
+/// ones are served meanwhile, and idle counts go with their windows: a second for callers, an
+/// hour for roots.
+#[test]
+fn a_full_rate_limit_table_refuses_what_it_cannot_count() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let clock = ManualMonotonic::drive(&mut svc);
+    let rev = RevocationSet::new();
+    svc.set_rate_limits(RateLimits {
+        tracked_entries: 2,
+        ..RateLimits::PLATFORM
+    });
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(42),
+    );
+    let sub_specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "sub-specialist"),
+        &pod(45),
+    );
+    let tree_a = root_for_specialist(&mut svc, &world, 92);
+    let tree_b = root_for_specialist(&mut svc, &world, 93);
+    let tree_c = root_for_specialist(&mut svc, &world, 94);
+    assert_eq!(svc.store_size().rate_limit_entries, (1, 0));
+
+    downstream(&mut svc, &world, &tree_a, &specialist).unwrap();
+    downstream(&mut svc, &world, &tree_b, &specialist).unwrap();
+    // Callers: the edge and the specialist. Roots: two trees. A third of either is refused.
+    assert_eq!(
+        downstream(&mut svc, &world, &tree_c, &specialist).unwrap_err(),
+        MintError::RateLimiterFull
+    );
+    assert_eq!(
+        svc.renew(
+            renewal(&tree_a.compact_jws, "specialist-agent", &sub_specialist),
+            &world.roots,
+            &rev,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::RateLimiterFull
+    );
+    assert_eq!(svc.store_size().rate_limit_entries, (2, 2));
+    // Those counted are still served.
+    downstream(&mut svc, &world, &tree_a, &specialist).unwrap();
+
+    // A second on, the callers' windows have passed: the sub-specialist is counted and gets the
+    // answer its request earns, while the roots' hour has not passed.
+    clock.advance(Duration::from_secs(1));
+    assert!(matches!(
+        svc.renew(
+            renewal(&tree_a.compact_jws, "specialist-agent", &sub_specialist),
+            &world.roots,
+            &rev,
+            T0,
+        ),
+        Err(MintError::ConfusedDeputy { .. })
+    ));
+    assert_eq!(svc.store_size().rate_limit_entries, (1, 2));
+    assert_eq!(
+        downstream(&mut svc, &world, &tree_c, &specialist).unwrap_err(),
+        MintError::RateLimiterFull
+    );
+
+    clock.advance(Duration::from_secs(60 * 60));
+    downstream(&mut svc, &world, &tree_c, &specialist).unwrap();
+    assert_eq!(svc.store_size().rate_limit_entries, (1, 1));
+}
+
+// ============================================================================
+// CR-04: the next working key is published before it signs, and rotation is due in time.
+// ============================================================================
+
+/// The key that signed `token`, as a verifier holding `certs` names it.
+fn signer_of(world: &Phase1World, token: &str, certs: &[Envelope], now: UnixMillis) -> KeyId {
+    verify_token_cryptography_and_profile(
+        Some(token),
+        &world.issuer_uri,
+        &world.token_svc_spiffe,
+        certs,
+        &world.roots,
+        now,
+    )
+    .unwrap()
+    .key_id()
+    .clone()
+}
+
+/// A root entered by the sub-specialist on pod `n` toward the ledger, minted at `now`.
+fn ledger_root(
+    svc: &mut TokenService,
+    world: &Phase1World,
+    n: u32,
+    now: UnixMillis,
+) -> Result<MintedToken, MintError> {
+    support::mint_root(
+        svc,
+        world,
+        service_root(
+            world,
+            "sub-specialist",
+            &pod(n),
+            cnf_for(&n.to_be_bytes()),
+            "ledger-mcp",
+            &["ledger:read"],
+        ),
+        &RevocationSet::new(),
+        now,
+    )
+}
+
+/// `CR-04`: the next working key is certified and published before it signs anything. The active
+/// key signs on meanwhile; a verifier that refreshed between the preparation and the activation
+/// holds the new certificate already, so the first token under the new key verifies for it;
+/// activation publishes nothing new; and the superseded key's tokens verify for the grace and
+/// its certificate goes at the grace's end.
+#[test]
+fn a_prepared_working_key_is_published_before_it_signs() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let verify = |token: &str, certs: &[Envelope], now| {
+        verify_token_cryptography_and_profile(
+            Some(token),
+            &world.issuer_uri,
+            &world.token_svc_spiffe,
+            certs,
+            &world.roots,
+            now,
+        )
+    };
+
+    let before = ledger_root(&mut svc, &world, 100, T0).unwrap();
+    let first_cert = svc.active_working_certificate().clone();
+    let prepared_at = T0.plus(Duration::from_secs(1));
+    let next_cert = svc
+        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, prepared_at)
+        .unwrap();
+    assert_ne!(next_cert, first_cert);
+    assert_eq!(svc.prepared_working_certificate(), Some(&next_cert));
+    assert_eq!(svc.active_working_certificate(), &first_cert);
+    assert_eq!(
+        svc.published_working_certificates(),
+        [first_cert.clone(), next_cert.clone()]
+    );
+
+    // The active key signs on, and a verifier that refreshes now holds both certificates.
+    let during = ledger_root(&mut svc, &world, 101, prepared_at).unwrap();
+    let refreshed_before_activation = svc.published_working_certificates().to_vec();
+    let first_kid = signer_of(
+        &world,
+        &before.compact_jws,
+        &refreshed_before_activation,
+        T0,
+    );
+    assert_eq!(
+        signer_of(
+            &world,
+            &during.compact_jws,
+            &refreshed_before_activation,
+            prepared_at
+        ),
+        first_kid
+    );
+
+    let activated_at = prepared_at.plus(Duration::from_secs(1));
+    assert_eq!(
+        svc.activate_prepared_working_key(activated_at).unwrap(),
+        next_cert
+    );
+    assert_eq!(svc.active_working_certificate(), &next_cert);
+    assert!(svc.prepared_working_certificate().is_none());
+    assert_eq!(
+        svc.published_working_certificates(),
+        refreshed_before_activation.as_slice()
+    );
+    let after = ledger_root(&mut svc, &world, 102, activated_at).unwrap();
+    let next_kid = signer_of(
+        &world,
+        &after.compact_jws,
+        &refreshed_before_activation,
+        activated_at,
+    );
+    assert_ne!(next_kid, first_kid);
+
+    // The superseded key's tokens verify through the grace, and its certificate goes at its end.
+    let grace = svc.superseded_key_grace();
+    assert_eq!(grace, DEFAULT_SUPERSEDED_KEY_GRACE);
+    let mid_grace = activated_at.plus(Duration::from_secs(30));
+    svc.prune_working_certificates(mid_grace);
+    assert_eq!(svc.published_working_certificates().len(), 2);
+    verify(
+        &during.compact_jws,
+        svc.published_working_certificates(),
+        mid_grace,
+    )
+    .unwrap();
+    svc.prune_working_certificates(activated_at.plus(grace).minus(Duration::from_millis(1)));
+    assert_eq!(svc.published_working_certificates().len(), 2);
+    svc.prune_working_certificates(activated_at.plus(grace));
+    assert_eq!(
+        svc.published_working_certificates(),
+        std::slice::from_ref(&next_cert)
+    );
+    // A catalog without the superseded certificate verifies nothing it signed, at any time.
+    assert!(matches!(
+        verify(
+            &during.compact_jws,
+            svc.published_working_certificates(),
+            mid_grace
+        ),
+        Err(ResourceVerifyError::InvalidToken(_))
+    ));
+    verify(
+        &after.compact_jws,
+        svc.published_working_certificates(),
+        activated_at,
+    )
+    .unwrap();
+}
+
+/// `CR-04`: rotation is due at two thirds of the working key's certificate window, stays due
+/// while a key is prepared and not activated, and is cleared by the activation, which opens a
+/// new window. A service rotated when due mints through the hour in which the first key's
+/// window ends, where one left on its first key could not.
+#[test]
+fn rotation_is_due_at_two_thirds_of_the_working_keys_window() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let two_thirds = WORKING_KEY_TTL.saturating_mul(2).checked_div(3).unwrap();
+    assert_eq!(two_thirds, Duration::from_secs(8 * 60 * 60));
+    let due_at = T0.plus(two_thirds);
+
+    assert!(!svc.rotation_due(T0));
+    assert!(!svc.rotation_due(due_at.minus(Duration::from_millis(1))));
+    assert!(svc.rotation_due(due_at));
+    assert!(svc.rotation_due(T0.plus(WORKING_KEY_TTL)));
+
+    svc.prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, due_at)
+        .unwrap();
+    assert!(
+        svc.rotation_due(due_at),
+        "preparing alone does not clear it"
+    );
+    let activated_at = due_at.plus(Duration::from_secs(60));
+    svc.activate_prepared_working_key(activated_at).unwrap();
+    assert!(!svc.rotation_due(activated_at));
+    // The new window opened when the key was certified, at the preparation.
+    assert!(!svc.rotation_due(due_at.plus(two_thirds).minus(Duration::from_millis(1))));
+    assert!(svc.rotation_due(due_at.plus(two_thirds)));
+
+    // Thirty seconds before the first key's window ends, a token of sixty seconds would outlive
+    // that key's certificate: a service left on it mints nothing, the rotated one mints.
+    let last_half_minute = T0.plus(WORKING_KEY_TTL).minus(Duration::from_secs(30));
+    let mut unrotated = world.new_service();
+    assert!(matches!(
+        ledger_root(&mut unrotated, &world, 103, last_half_minute),
+        Err(MintError::KeyManagement(_))
+    ));
+    ledger_root(&mut svc, &world, 104, last_half_minute).unwrap();
+}
+
+/// `CR-04`: activating needs a prepared key whose certificate is in force, and changes nothing
+/// otherwise; preparing again replaces a prepared key and withdraws its certificate; a one-step
+/// rotation replaces a prepared key too; retiring the superseded keys leaves the active and the
+/// prepared ones.
+#[test]
+fn activation_needs_a_prepared_key_whose_certificate_is_in_force() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let active = svc.active_working_certificate().clone();
+    let second = |n: u64| T0.plus(Duration::from_secs(n));
+    assert_eq!(
+        svc.activate_prepared_working_key(T0).unwrap_err(),
+        MintError::InvalidParameter("no working key is prepared")
+    );
+
+    let first = svc
+        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, second(1))
+        .unwrap();
+    // A clock that ran back since the preparation, or a key prepared a whole window ago.
+    assert_eq!(
+        svc.activate_prepared_working_key(T0).unwrap_err(),
+        MintError::InvalidParameter("the prepared working key's certificate is not in force")
+    );
+    assert!(matches!(
+        svc.activate_prepared_working_key(second(1).plus(WORKING_KEY_TTL)),
+        Err(MintError::InvalidParameter(_))
+    ));
+    assert_eq!(svc.prepared_working_certificate(), Some(&first));
+    assert_eq!(svc.active_working_certificate(), &active);
+
+    let replacement = svc
+        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, second(2))
+        .unwrap();
+    assert_eq!(
+        svc.published_working_certificates(),
+        [active.clone(), replacement.clone()]
+    );
+    assert_eq!(svc.active_working_certificate(), &active);
+
+    let rotated = svc
+        .rotate_working_key(SignatureAlgorithm::Es256, &world.km, second(3))
+        .unwrap();
+    assert_eq!(
+        svc.published_working_certificates(),
+        [active.clone(), rotated.clone()]
+    );
+    assert_eq!(svc.active_working_certificate(), &rotated);
+    assert!(svc.prepared_working_certificate().is_none());
+
+    let prepared = svc
+        .prepare_next_working_key(SignatureAlgorithm::Es256, &world.km, second(4))
+        .unwrap();
+    svc.retire_superseded_working_keys();
+    assert_eq!(
+        svc.published_working_certificates(),
+        [rotated.clone(), prepared.clone()]
+    );
+    assert_eq!(svc.prepared_working_certificate(), Some(&prepared));
+}
+
+/// `CR-04`: a superseded key's certificate stays published for fifteen minutes unless the
+/// service is built with another grace, which is at least sixty-one seconds, the longest a token
+/// it signed can live plus the skew verifiers allow, and at most a certificate's lifetime. The
+/// shortest grace is what it says: the certificate goes at sixty-one seconds.
+#[test]
+fn the_superseded_key_grace_is_fifteen_minutes_unless_built_otherwise() {
+    let world = Phase1World::new();
+    assert_eq!(
+        world.new_service().superseded_key_grace(),
+        DEFAULT_SUPERSEDED_KEY_GRACE
+    );
+    assert_eq!(DEFAULT_SUPERSEDED_KEY_GRACE, Duration::from_secs(15 * 60));
+    assert_eq!(SUPERSEDED_KEY_GRACE, Duration::from_secs(61));
+
+    let build = |grace: Duration| {
+        let (_, catalog) = world.sign_and_load_catalog(&world.default_catalog_doc());
+        TokenService::with_superseded_key_grace(
+            world.token_svc_spiffe.clone(),
+            world.issuer_uri.clone(),
+            SignatureAlgorithm::Es256,
+            &world.km,
+            catalog,
+            grace,
+            T0,
+        )
+    };
+    let millisecond = Duration::from_millis(1);
+    assert!(matches!(
+        build(SUPERSEDED_KEY_GRACE.checked_sub(millisecond).unwrap()),
+        Err(MintError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        build(WORKING_KEY_TTL.checked_add(millisecond).unwrap()),
+        Err(MintError::InvalidParameter(_))
+    ));
+    assert_eq!(
+        build(WORKING_KEY_TTL).unwrap().superseded_key_grace(),
+        WORKING_KEY_TTL
+    );
+
+    let mut short = build(SUPERSEDED_KEY_GRACE).unwrap();
+    assert_eq!(short.superseded_key_grace(), SUPERSEDED_KEY_GRACE);
+    short
+        .rotate_working_key(SignatureAlgorithm::Es256, &world.km, T0)
+        .unwrap();
+    short.prune_working_certificates(T0.plus(SUPERSEDED_KEY_GRACE).minus(millisecond));
+    assert_eq!(short.published_working_certificates().len(), 2);
+    short.prune_working_certificates(T0.plus(SUPERSEDED_KEY_GRACE));
+    assert_eq!(short.published_working_certificates().len(), 1);
 }

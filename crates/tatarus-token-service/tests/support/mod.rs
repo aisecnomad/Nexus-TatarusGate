@@ -8,6 +8,7 @@
     dead_code
 )]
 
+pub(crate) mod tree_state;
 pub(crate) mod wal;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -297,9 +298,12 @@ impl Phase1World {
         SignedEntryCatalog::load_from_bytes(&bytes, &self.roots, 2, T0)
     }
 
+    /// A service over the default catalog that reads every tree through a lookup finding it
+    /// clean. A test of the lookup gives the service its own
+    /// (`TokenService::set_tree_state_lookup`); without one, nothing is exchanged or renewed.
     pub(crate) fn new_service(&self) -> TokenService {
         let (_, catalog) = self.sign_and_load_catalog(&self.default_catalog_doc());
-        TokenService::new(
+        let mut svc = TokenService::new(
             self.token_svc_spiffe.clone(),
             self.issuer_uri.clone(),
             SignatureAlgorithm::Es256,
@@ -307,7 +311,9 @@ impl Phase1World {
             catalog,
             T0,
         )
-        .unwrap()
+        .unwrap();
+        svc.set_tree_state_lookup(tree_state::ScriptedTreeState::clean());
+        svc
     }
 }
 

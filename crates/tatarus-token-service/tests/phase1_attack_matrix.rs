@@ -16,6 +16,7 @@ use proptest::prelude::*;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tatarus_canon::canonical_bytes_of;
+use tatarus_core::limits::delegation::TOKENS_PER_SECOND_PER_CALLER;
 use tatarus_core::{
     BackendName, Jti, KeyCustody, ManualClock, Namespace, PersonId, PodUid, ResourceUri, ScopeName,
     SpiffeId, Subject, ToolName, TrustDomain, UnixMillis,
@@ -47,6 +48,10 @@ use tempfile::TempDir;
 /// `support`.
 #[path = "support/wal.rs"]
 mod wal;
+
+/// The tree-state lookup every service in this file reads its trees through.
+#[path = "support/tree_state.rs"]
+mod tree_state;
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const DOMAIN: &str = "prod.tatarus.internal";
@@ -322,7 +327,7 @@ impl Phase1World {
 
     fn new_service(&self) -> TokenService {
         let (_, catalog) = self.sign_and_load_catalog(&self.default_catalog_doc());
-        TokenService::new(
+        let mut svc = TokenService::new(
             self.token_svc_spiffe.clone(),
             self.issuer_uri.clone(),
             SignatureAlgorithm::Es256,
@@ -330,7 +335,9 @@ impl Phase1World {
             catalog,
             T0,
         )
-        .unwrap()
+        .unwrap();
+        svc.set_tree_state_lookup(tree_state::ScriptedTreeState::clean());
+        svc
     }
 }
 
@@ -803,6 +810,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         T0,
     )
     .unwrap();
+    svc.set_tree_state_lookup(tree_state::ScriptedTreeState::clean());
 
     let alice = Subject::parse("usr_0000000000000001").unwrap();
     let carol = Subject::parse("usr_0000000000000002").unwrap();
@@ -1436,6 +1444,9 @@ fn state_isolation() {
 fn hop_budget() {
     let world = Phase1World::new();
     let mut svc = world.new_service();
+    // The rate limits count by this clock, which the benchmark below moves past the mints made
+    // here first (`CR-03`).
+    let clock = tree_state::ManualMonotonic::drive(&mut svc);
     let rev = RevocationSet::new();
 
     // Verify working key certificate against `TrustRoots` (`RMP-031`):
@@ -1588,6 +1599,9 @@ fn hop_budget() {
 
     // Compare renewal through the standard edge and the authenticated actor on a high-assurance tree.
     let bench_actor_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000049").unwrap();
+    // The edge and the specialist have each asked for tokens this second; the benchmark's
+    // callers are held to the same limits, so it starts in a new one.
+    clock.advance(Duration::from_secs(1));
     let bench_actor = tls_peer(
         &world.transport_ca,
         &spiffe("finance", "specialist-agent"),
@@ -1621,7 +1635,13 @@ fn hop_budget() {
         50,
     )
     .unwrap();
-    assert_eq!(sample.iterations, 50);
+    // The benchmark's callers are held to the per-caller rate limit like any other: the edge
+    // mints two roots and renews in Standard Mode within one second, so the iterations asked
+    // for are held to the limit less two (`CR-03`).
+    assert_eq!(
+        sample.iterations,
+        TOKENS_PER_SECOND_PER_CALLER.saturating_sub(2)
+    );
     assert_eq!(sample.standard_crypto_ops_per_hop, 2);
     assert_eq!(sample.high_assurance_crypto_ops_per_hop, 4);
 }

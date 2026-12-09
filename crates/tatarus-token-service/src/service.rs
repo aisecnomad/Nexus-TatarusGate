@@ -13,21 +13,38 @@
 //!   [`tatarus_exchange_proof::verify_and_consume`].
 //! - Renewal verifies the compact token via [`tatarus_token::verify`], preserves the bound tool
 //!   selector (`target_tool`) and forwarder binding, and enforces the 15-minute [`RENEWAL_WINDOW`].
+//! - Every exchange and renewal reads the tree's state through the [`TreeStateLookup`] port the
+//!   host configures: the tree's authoritative taint record, whether the tree or the token is
+//!   revoked where the lookup reads, and the destructive scopes and external-sink standing of
+//!   the callee. The values go into [`MintInputs`] as read, so the revocation and approval
+//!   rules of [`tatarus_token::exchange`] decide on them. No lookup, or one that does not
+//!   answer, is an outage: nothing is minted in a tree whose state is unknown.
+//! - The service protects itself ([`RateLimits`]): one caller asks for at most
+//!   [`TOKENS_PER_SECOND_PER_CALLER`] tokens a second, and at most
+//!   [`DELEGATIONS_PER_HOUR_PER_ROOT`] tokens an hour are minted under one root. The counts run
+//!   on the process's monotonic clock, not on the time a caller passes, and are bounded in
+//!   number: a caller or root the service cannot count is refused.
+//! - The working key is rotated in two steps ([`TokenService::prepare_next_working_key`], then
+//!   [`TokenService::activate_prepared_working_key`]) so that verifiers hold the next
+//!   certificate before any token is signed under it, and
+//!   [`TokenService::rotation_due`] says when the active key has reached two thirds of its
+//!   certificate's window.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use http::Method;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tatarus_core::limits::delegation::{
-    CALLS_PER_TREE, HOPS_CEILING, HOPS_DEFAULT, RENEWAL_WINDOW, TOKEN_MAX_TTL, TREE_DEFAULT_TTL,
-    TREE_MAX_TTL,
+    CALLS_PER_TREE, DELEGATIONS_PER_HOUR_PER_ROOT, HOPS_CEILING, HOPS_DEFAULT, RENEWAL_WINDOW,
+    TOKEN_MAX_TTL, TOKENS_PER_SECOND_PER_CALLER, TREE_DEFAULT_TTL, TREE_MAX_TTL,
 };
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
 use tatarus_core::{
     BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
-    SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
+    SpiffeId, Subject, TaintView, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
@@ -45,8 +62,8 @@ use tatarus_token::{
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, IntentField,
     Limit, Lineage, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TARGETS, MintEntry,
     MintError as CoreMintError, MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend,
-    Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError, TreeRecord,
-    TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
+    Standing, Step, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError,
+    TreeRecord, TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
 };
 use tatarus_trust::{
     CertificateError, CertificateRequest, TrustRoots, WorkingKeyClass, issue_key_certificate,
@@ -67,13 +84,43 @@ const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 /// the least that always leaves one (`MIN_REQUESTED_LIFETIME` in `tatarus-token`).
 const MIN_TIME_BEFORE_CALL_DEADLINE: Duration = Duration::from_secs(2);
 
-/// How long a superseded working key's certificate stays published: the longest life of a token
-/// it signed, and the clock skew verifiers allow.
+/// The shortest time a superseded working key's certificate may stay published: the longest
+/// life of a token it signed, and the clock skew verifiers allow (61 seconds).
+///
+/// A service built with [`TokenService::with_superseded_key_grace`] may be given this grace and
+/// no shorter one. It is for a deployment whose verifiers fetch the catalog within seconds; one
+/// built with [`TokenService::new`] keeps [`DEFAULT_SUPERSEDED_KEY_GRACE`].
 pub const SUPERSEDED_KEY_GRACE: Duration = Duration::from_secs(
     TOKEN_MAX_TTL
         .as_secs()
         .saturating_add(MAX_CLOCK_SKEW.as_secs()),
 );
+
+/// How long a superseded working key's certificate stays published unless the service is built
+/// with another grace: fifteen minutes.
+///
+/// A verifier that pins the catalog refreshes it on a timer. Sixty-one seconds is long enough
+/// for the tokens a superseded key signed to expire, and no longer; a verifier that refreshed
+/// just before a rotation, and refreshes less often than once a minute, would then be handed
+/// tokens under a key it has yet to see. Fifteen minutes is the renewal window
+/// ([`RENEWAL_WINDOW`]): a verifier that refreshes within it is never behind by a key.
+/// [`TokenService::retire_superseded_working_keys`] ends the grace at once when a key is
+/// suspect.
+pub const DEFAULT_SUPERSEDED_KEY_GRACE: Duration = Duration::from_secs(15 * 60);
+
+/// The most callers, and separately the most roots, the service keeps a rate-limit count for at
+/// once (proposed). A deployment may keep fewer ([`RateLimits::tracked_entries`]), never more.
+///
+/// A count is kept from a caller's or root's first request until its window has passed with no
+/// other: one second for a caller, one hour for a root. At this count a caller or root with no
+/// count is refused ([`MintError::RateLimiterFull`]) rather than let through uncounted.
+pub const MAX_RATE_LIMIT_ENTRIES: usize = 262_144;
+
+/// The share of a working key's certificate window after which its rotation is due: two
+/// thirds, so that the next key is prepared, published and activated with a third of the window
+/// to spare, and nothing is minted in the last minute of a window, where [`core_sign`] refuses
+/// a token the certificate cannot cover.
+const ROTATION_DUE_SHARE: (u32, u32) = (2, 3);
 
 /// The longest an intent's call deadline may be after the time the intent was written.
 ///
@@ -620,6 +667,18 @@ pub enum MintError {
     /// with a dispatch intent of its own.
     #[error("a token was already minted for operation `{0}`")]
     OperationAlreadyMinted(OperationId),
+    /// The caller has asked for as many tokens this second as one caller may
+    /// ([`TOKENS_PER_SECOND_PER_CALLER`]), or as many tokens have been minted under the
+    /// token's root this hour as may be ([`DELEGATIONS_PER_HOUR_PER_ROOT`]). The request was
+    /// counted and nothing was read for it. The variant carries nothing: which limit, and how
+    /// far over, would tell a caller about the others.
+    #[error("the caller or its delegation tree is over its rate limit")]
+    RateLimited,
+    /// The service keeps a count for as many callers, or for as many roots, as it tracks at once
+    /// ([`RateLimits::tracked_entries`]), and this one is not among them. It is refused rather
+    /// than minted for uncounted; the counts of idle callers and roots go as their windows pass.
+    #[error("the rate limiter tracks as many callers or delegation trees as it keeps")]
+    RateLimiterFull,
     /// Invalid `client_id` or tree TTL parameter.
     #[error("invalid mint request parameter: {0}")]
     InvalidParameter(&'static str),
@@ -1080,6 +1139,235 @@ pub struct StoreSize {
     /// Pods bound to a tree or to a user. A binding is kept for the life of the process:
     /// dropping one would let a pod that held one tree's state serve another.
     pub pod_bindings: usize,
+    /// Callers with a rate-limit count in the current second, and roots with one in the current
+    /// hour. Each is at most [`RateLimits::tracked_entries`].
+    pub rate_limit_entries: (usize, usize),
+}
+
+/// What the service asks about a tree before it mints in it: the question put to a
+/// [`TreeStateLookup`].
+#[derive(Debug, Clone, Copy)]
+pub struct TreeStateQuery<'a> {
+    /// The delegation tree the mint is in.
+    pub txn: &'a Txn,
+    /// The token presented: the parent of an exchange, or the token a renewal replaces.
+    pub token: &'a Jti,
+    /// The tree's subject.
+    pub sub: &'a Subject,
+    /// The workload the token is minted for: the actor of an exchange, as mutual TLS or its own
+    /// proof identified it, or the actor the renewed token was minted for.
+    pub caller: &'a SpiffeId,
+    /// The Registry entry the mint is toward.
+    pub callee: &'a BackendName,
+    /// The callee's canonical resource URI, the `aud` of the token minted.
+    pub callee_uri: &'a ResourceUri,
+    /// The tool the call is for, where the request names one.
+    pub tool: Option<&'a ToolName>,
+    /// The service's clock at the mint.
+    pub now: UnixMillis,
+}
+
+/// What a [`TreeStateLookup`] read: the facts [`tatarus_token::exchange`] decides on that the
+/// service does not hold itself.
+///
+/// There is no value that stands for "nothing read". A lookup that could not read answers
+/// [`TreeStateUnavailable`], and the service mints nothing on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeState {
+    /// The tree's authoritative taint record. A record that is missing, unsigned or older than
+    /// the tree's watermark is [`TaintView::Unknown`], which counts as fully tainted.
+    pub taint: TaintView,
+    /// Whether the tree, or the token presented, is revoked where the lookup reads: the tree's
+    /// durable record, as distinct from the in-memory [`RevocationSet`] every mint also checks.
+    pub revoked: bool,
+    /// The scopes the Registry marks destructive at the callee. A token holding one needs an
+    /// approval, and no approval is minted here, so such a mint is refused.
+    pub destructive: BTreeSet<ScopeName>,
+    /// Whether the callee sends data outside the trust domain. A mint toward one for a tree
+    /// that holds both untrusted content and sensitive data needs an approval, and is refused.
+    pub external_sink: bool,
+}
+
+/// The lookup could not answer: its source could not be reached, missed its deadline, or gave an
+/// answer that could not be read. An outage, never a value in place of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the tree state lookup did not answer")]
+pub struct TreeStateUnavailable;
+
+/// The port through which the service reads what it decides on but does not hold: the tree's
+/// taint record, its durable revocation standing, and the Registry's destructive and
+/// external-sink facts about the callee.
+///
+/// A host configures one with [`TokenService::set_tree_state_lookup`]. The service calls it on
+/// every exchange and every renewal, once the parent token has verified and the cheaper
+/// in-memory checks have passed, and before anything is signed. A root mint reads none: a tree
+/// is opened clean, by the service alone, and its root is checked against the [`RevocationSet`].
+///
+/// **Fail closed.** With no lookup configured, or one that answers [`TreeStateUnavailable`],
+/// the mint is refused with [`MintError::CoreMint`] of
+/// [`CoreMintError::Unavailable`]`(`[`Step::Read`]`)`, the reason a store that did not answer
+/// gets: nothing is known about the tree, so nothing is minted in it. The service has no lookup
+/// that reports a tree clean; a host that wants one writes it, and owns what it says.
+pub trait TreeStateLookup: Send + Sync {
+    /// Reads the state of the tree `query` names, for the mint it describes.
+    ///
+    /// # Errors
+    /// [`TreeStateUnavailable`] when the lookup cannot answer. It never answers with a value in
+    /// place of one it could not read.
+    fn read(&self, query: &TreeStateQuery<'_>) -> Result<TreeState, TreeStateUnavailable>;
+}
+
+/// The rate limits the service holds its callers to (specification, *Overload*: the trust
+/// services protect themselves).
+///
+/// Each is at most the platform's value and may be moved down, never up:
+/// [`TokenService::set_rate_limits`] clamps what it is given. A request is counted when it is
+/// made, refused or not, so a caller that is refused for another reason still spends its share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimits {
+    /// How many times a second one caller may ask for a token, by any of `mint_root`,
+    /// `exchange` and `renew`: at most [`TOKENS_PER_SECOND_PER_CALLER`], at least one. The
+    /// caller is the workload the token is minted for: the edge initiator of a root, the actor
+    /// of an exchange (the one a gateway vouches for or proves, not the gateway), and the peer
+    /// that asks for a renewal.
+    pub tokens_per_second_per_caller: u32,
+    /// How many tokens an hour may be minted under one root after the root itself, by exchange
+    /// or renewal: at most [`DELEGATIONS_PER_HOUR_PER_ROOT`], at least one. The root is the
+    /// delegation tree (`txn`).
+    pub delegations_per_hour_per_root: u32,
+    /// How many callers, and separately how many roots, the service keeps a count for at once:
+    /// at most [`MAX_RATE_LIMIT_ENTRIES`], at least one.
+    pub tracked_entries: usize,
+}
+
+impl RateLimits {
+    /// The platform's limits.
+    pub const PLATFORM: Self = Self {
+        tokens_per_second_per_caller: TOKENS_PER_SECOND_PER_CALLER,
+        delegations_per_hour_per_root: DELEGATIONS_PER_HOUR_PER_ROOT,
+        tracked_entries: MAX_RATE_LIMIT_ENTRIES,
+    };
+
+    /// These limits held to the platform's: no higher, and at least one.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            tokens_per_second_per_caller: self
+                .tokens_per_second_per_caller
+                .clamp(1, TOKENS_PER_SECOND_PER_CALLER),
+            delegations_per_hour_per_root: self
+                .delegations_per_hour_per_root
+                .clamp(1, DELEGATIONS_PER_HOUR_PER_ROOT),
+            tracked_entries: self.tracked_entries.clamp(1, MAX_RATE_LIMIT_ENTRIES),
+        }
+    }
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self::PLATFORM
+    }
+}
+
+/// Why a rate table did not admit a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateRefused {
+    /// The key has asked as often in its window as the limit allows.
+    OverLimit,
+    /// The table keeps as many keys as it may, and this key is not among them.
+    Full,
+}
+
+/// Fixed-window counts, one for each key, on the monotonic clock.
+///
+/// A key's window opens with its first request and lasts `window`; its count goes when the
+/// window has passed, so the table holds only the keys active within one window. At `capacity`
+/// keys a new one is refused ([`RateRefused::Full`]): the table never grows past what it was
+/// given, and never lets a request through uncounted.
+///
+/// The clock is an [`Instant`], which never runs back: a wall clock set backwards neither frees
+/// a key early nor holds one for ever, and one set forwards does not open a new window.
+struct RateTable<K> {
+    window: Duration,
+    /// How many requests each key has made since its window opened.
+    counts: BTreeMap<K, u32>,
+    /// The keys by the time their window ends, so that the passed ones are found without
+    /// reading every key.
+    ends: BTreeSet<(Instant, K)>,
+}
+
+impl<K: Ord + Clone> RateTable<K> {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            counts: BTreeMap::new(),
+            ends: BTreeSet::new(),
+        }
+    }
+
+    /// Drops every key whose window has passed by `now`.
+    fn evict(&mut self, now: Instant) {
+        while self
+            .ends
+            .first()
+            .is_some_and(|(ends_at, _)| *ends_at <= now)
+        {
+            if let Some((_, key)) = self.ends.pop_first() {
+                self.counts.remove(&key);
+            }
+        }
+    }
+
+    /// Counts one request by `key` at `now`, and says whether it is within `limit` for the
+    /// window. A refused request is counted too, where there is a count to add it to.
+    fn ask(
+        &mut self,
+        key: &K,
+        limit: u32,
+        capacity: usize,
+        now: Instant,
+    ) -> Result<(), RateRefused> {
+        self.evict(now);
+        if let Some(asked) = self.counts.get_mut(key) {
+            *asked = asked.saturating_add(1);
+            return if *asked > limit {
+                Err(RateRefused::OverLimit)
+            } else {
+                Ok(())
+            };
+        }
+        if self.counts.len() >= capacity {
+            return Err(RateRefused::Full);
+        }
+        // A clock at the end of its range cannot say when the window ends. No process runs
+        // that long; if one did, it would be refused rather than counted in a window that
+        // cannot close.
+        let Some(ends_at) = now.checked_add(self.window) else {
+            return Err(RateRefused::Full);
+        };
+        self.ends.insert((ends_at, key.clone()));
+        self.counts.insert(key.clone(), 1);
+        if limit == 0 {
+            Err(RateRefused::OverLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.counts.len()
+    }
+}
+
+/// The monotonic clock the rate limits count by.
+type MonotonicClock = Box<dyn Fn() -> Instant + Send + Sync>;
+
+/// A working key certified and published ahead of its activation.
+struct PreparedKey {
+    key: SigningKey,
+    cert: Envelope,
+    /// The certificate's validity window.
+    window: (UnixMillis, UnixMillis),
 }
 
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
@@ -1088,20 +1376,43 @@ pub struct TokenService {
     issuer_uri: ResourceUri,
     working_key: SigningKey,
     working_cert: Envelope,
-    /// Certificates verifiers accept: the superseded ones still in their grace, then the active.
+    /// The validity window of the active certificate, for [`TokenService::rotation_due`].
+    working_window: (UnixMillis, UnixMillis),
+    /// The next working key: certified and published, signing nothing until it is activated.
+    prepared: Option<PreparedKey>,
+    /// Certificates verifiers accept: the superseded ones still in their grace, then the active,
+    /// then the prepared one where there is one.
     published_certs: Vec<Envelope>,
     /// When each superseded certificate in `published_certs` stops being published, in order.
     superseded_until: Vec<UnixMillis>,
+    /// How long a superseded certificate stays published.
+    superseded_key_grace: Duration,
     catalog: SignedEntryCatalog,
     store: TransactionalStore,
     /// How many dispatch intents are kept on record at once.
     intent_capacity: usize,
     pod_isolation: BTreeMap<(SpiffeId, PodUid), PodBindingState>,
+    /// What the service reads about a tree before it mints in it, once the host gives it a
+    /// lookup. None until then, and nothing is minted in any tree until then.
+    tree_state: Option<Arc<dyn TreeStateLookup>>,
+    rate_limits: RateLimits,
+    /// Requests this second, by caller.
+    callers: RateTable<SpiffeId>,
+    /// Tokens this hour, by root.
+    roots: RateTable<Txn>,
+    /// The clock the two tables count by.
+    monotonic: MonotonicClock,
 }
 
 impl TokenService {
     /// Bootstraps a [`TokenService`] with a fresh ES256 `WorkingKeyClass::TokenSigning` key certified
     /// by `key_manager` (`RootKeyClass::Issuer`, `RMP-031`) and a verified [`SignedEntryCatalog`] (`RMP-043`).
+    ///
+    /// A superseded working key's certificate stays published for
+    /// [`DEFAULT_SUPERSEDED_KEY_GRACE`]; [`TokenService::with_superseded_key_grace`] takes
+    /// another grace. The service holds its callers to [`RateLimits::PLATFORM`] and reads no
+    /// tree's state until [`TokenService::set_tree_state_lookup`] gives it a lookup: until then
+    /// it mints roots and refuses every exchange and renewal.
     ///
     /// Note: [`tatarus_token`] pins `SignatureAlgorithm::Es256` for all `at+jwt` delegation tokens;
     /// passing `SignatureAlgorithm::Ed25519` returns [`MintError::KeyManagement`].
@@ -1116,49 +1427,113 @@ impl TokenService {
         catalog: SignedEntryCatalog,
         now: UnixMillis,
     ) -> Result<Self, MintError> {
-        if alg != SignatureAlgorithm::Es256 {
-            return Err(MintError::KeyManagement(
-                "tatarus-token pins ES256 for WorkingKeyClass::TokenSigning".to_owned(),
+        Self::with_superseded_key_grace(
+            service_spiffe,
+            issuer_uri,
+            alg,
+            key_manager,
+            catalog,
+            DEFAULT_SUPERSEDED_KEY_GRACE,
+            now,
+        )
+    }
+
+    /// [`TokenService::new`] with the time a superseded working key's certificate stays
+    /// published: at least [`SUPERSEDED_KEY_GRACE`], the longest life of a token it signed plus
+    /// the skew verifiers allow, and at most [`WORKING_KEY_TTL`], past which no certificate is
+    /// valid anyway.
+    ///
+    /// # Errors
+    /// Returns [`MintError::InvalidParameter`] for a grace outside that range, and
+    /// [`MintError`] if key generation or Key-Manager certification fails.
+    pub fn with_superseded_key_grace(
+        service_spiffe: SpiffeId,
+        issuer_uri: ResourceUri,
+        alg: SignatureAlgorithm,
+        key_manager: &dyn KeyManager,
+        catalog: SignedEntryCatalog,
+        superseded_key_grace: Duration,
+        now: UnixMillis,
+    ) -> Result<Self, MintError> {
+        if superseded_key_grace < SUPERSEDED_KEY_GRACE || superseded_key_grace > WORKING_KEY_TTL {
+            return Err(MintError::InvalidParameter(
+                "superseded key grace must be between SUPERSEDED_KEY_GRACE and WORKING_KEY_TTL",
             ));
         }
-        let working_key =
-            SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
-        let working_cert = issue_key_certificate(
-            key_manager,
-            RootKeyClass::Issuer,
-            &service_spiffe,
-            CertificateRequest {
-                class: WorkingKeyClass::TokenSigning,
-                key: working_key.public_key(),
-                subject: service_spiffe.clone(),
-                pod_uid: None,
-                issued_at: now,
-                not_before: now,
-                not_after: now.plus(WORKING_KEY_TTL),
-            },
-        )
-        .map_err(|e: CertificateError| MintError::KeyManagement(e.to_string()))?;
+        let (working_key, working_cert, working_window) =
+            Self::certify_working_key(key_manager, &service_spiffe, alg, now)?;
 
         Ok(Self {
             service_spiffe,
             issuer_uri,
             working_key,
             published_certs: vec![working_cert.clone()],
-            superseded_until: Vec::new(),
             working_cert,
+            working_window,
+            prepared: None,
+            superseded_until: Vec::new(),
+            superseded_key_grace,
             catalog,
             store: TransactionalStore::default(),
             intent_capacity: MAX_INTENTS_ON_RECORD,
             pod_isolation: BTreeMap::new(),
+            tree_state: None,
+            rate_limits: RateLimits::PLATFORM,
+            callers: RateTable::new(Duration::from_secs(1)),
+            roots: RateTable::new(Duration::from_secs(60 * 60)),
+            monotonic: Box::new(Instant::now),
         })
     }
 
-    /// Rotates the active ES256 `TokenSigning` working key via `key_manager`.
+    /// Generates an ES256 `TokenSigning` key and has `key_manager` certify it for
+    /// [`WORKING_KEY_TTL`] from `now`.
+    fn certify_working_key(
+        key_manager: &dyn KeyManager,
+        service_spiffe: &SpiffeId,
+        alg: SignatureAlgorithm,
+        now: UnixMillis,
+    ) -> Result<(SigningKey, Envelope, (UnixMillis, UnixMillis)), MintError> {
+        if alg != SignatureAlgorithm::Es256 {
+            return Err(MintError::KeyManagement(
+                "tatarus-token pins ES256 for WorkingKeyClass::TokenSigning".to_owned(),
+            ));
+        }
+        let key = SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        let window = (now, now.plus(WORKING_KEY_TTL));
+        let cert = issue_key_certificate(
+            key_manager,
+            RootKeyClass::Issuer,
+            service_spiffe,
+            CertificateRequest {
+                class: WorkingKeyClass::TokenSigning,
+                key: key.public_key(),
+                subject: service_spiffe.clone(),
+                pod_uid: None,
+                issued_at: now,
+                not_before: window.0,
+                not_after: window.1,
+            },
+        )
+        .map_err(|e: CertificateError| MintError::KeyManagement(e.to_string()))?;
+        Ok((key, cert, window))
+    }
+
+    /// Rotates the active ES256 `TokenSigning` working key in one step:
+    /// [`prepare_next_working_key`](Self::prepare_next_working_key), then
+    /// [`activate_prepared_working_key`](Self::activate_prepared_working_key) at once.
     ///
-    /// The superseded certificate stays published for [`SUPERSEDED_KEY_GRACE`], long enough for
-    /// the tokens it signed to expire, and no longer: a rotation is also how a suspect key is
-    /// replaced, and a key that verifies for the rest of its certificate's lifetime has not been
-    /// replaced. [`TokenService::retire_superseded_working_keys`] ends the grace at once.
+    /// For replacing a suspect key, and for a service whose verifiers fetch the catalog from it
+    /// on every verification. Elsewhere, prepare first, let verifiers refresh, then activate: a
+    /// verifier that refreshed before a one-step rotation refuses the tokens the new key signs
+    /// until it refreshes again. A key prepared earlier and not yet activated is replaced by the
+    /// one rotated to; it signed nothing.
+    ///
+    /// The superseded certificate stays published for the service's grace
+    /// ([`superseded_key_grace`](Self::superseded_key_grace)), long enough for the tokens it
+    /// signed to expire and for verifiers to refresh, and no longer: a rotation is also how a
+    /// suspect key is replaced, and a key that verifies for the rest of its certificate's
+    /// lifetime has not been replaced. [`TokenService::retire_superseded_working_keys`] ends the
+    /// grace at once.
     ///
     /// # Errors
     /// Returns [`MintError`] if `alg != Es256`, if key generation or Key-Manager certification
@@ -1170,39 +1545,130 @@ impl TokenService {
         key_manager: &dyn KeyManager,
         now: UnixMillis,
     ) -> Result<Envelope, MintError> {
-        if alg != SignatureAlgorithm::Es256 {
-            return Err(MintError::KeyManagement(
-                "tatarus-token pins ES256 for WorkingKeyClass::TokenSigning".to_owned(),
-            ));
-        }
+        let next_cert = self.prepare_next_working_key(alg, key_manager, now)?;
+        self.activate_prepared_working_key(now)?;
+        Ok(next_cert)
+    }
+
+    /// Prepares the next ES256 `TokenSigning` working key: generates it, has `key_manager`
+    /// certify it for [`WORKING_KEY_TTL`] from `now`, and publishes the certificate
+    /// ([`published_working_certificates`](Self::published_working_certificates)). The active
+    /// key keeps signing; the prepared one signs nothing until
+    /// [`activate_prepared_working_key`](Self::activate_prepared_working_key).
+    ///
+    /// A verifier that pins the catalog holds the next certificate as soon as it refreshes, so
+    /// the host activates once every verifier has: within a third of the certificate window of
+    /// [`rotation_due`](Self::rotation_due) first saying so. A key prepared earlier and not yet
+    /// activated is replaced and its certificate withdrawn; it signed nothing, so nothing
+    /// depends on it.
+    ///
+    /// # Errors
+    /// Returns [`MintError`] if `alg != Es256`, if key generation or Key-Manager certification
+    /// fails, or if verifiers would be handed more certificates than they pin
+    /// ([`MAX_PINNED_KEYS`]). A refused preparation changes nothing.
+    pub fn prepare_next_working_key(
+        &mut self,
+        alg: SignatureAlgorithm,
+        key_manager: &dyn KeyManager,
+        now: UnixMillis,
+    ) -> Result<Envelope, MintError> {
         self.prune_working_certificates(now);
-        if self.published_certs.len() >= MAX_PINNED_KEYS {
+        // The prepared certificate, if any, is replaced below, so it is not counted.
+        let kept = self
+            .published_certs
+            .len()
+            .saturating_sub(usize::from(self.prepared.is_some()));
+        if kept >= MAX_PINNED_KEYS {
             return Err(MintError::KeyManagement(
                 "too many superseded working keys are still in their grace".to_owned(),
             ));
         }
-        let next_key =
-            SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
-        let next_cert = issue_key_certificate(
-            key_manager,
-            RootKeyClass::Issuer,
-            &self.service_spiffe,
-            CertificateRequest {
-                class: WorkingKeyClass::TokenSigning,
-                key: next_key.public_key(),
-                subject: self.service_spiffe.clone(),
-                pod_uid: None,
-                issued_at: now,
-                not_before: now,
-                not_after: now.plus(WORKING_KEY_TTL),
-            },
-        )
-        .map_err(|e| MintError::KeyManagement(e.to_string()))?;
-        self.working_key = next_key;
-        self.working_cert = next_cert.clone();
-        self.superseded_until.push(now.plus(SUPERSEDED_KEY_GRACE));
-        self.published_certs.push(next_cert.clone());
-        Ok(next_cert)
+        let (key, cert, window) =
+            Self::certify_working_key(key_manager, &self.service_spiffe, alg, now)?;
+        // Every refusal is above this line. The prepared certificate is the last published.
+        if self.prepared.take().is_some() {
+            self.published_certs.pop();
+        }
+        self.published_certs.push(cert.clone());
+        self.prepared = Some(PreparedKey {
+            key,
+            cert: cert.clone(),
+            window,
+        });
+        Ok(cert)
+    }
+
+    /// Activates the prepared working key: from now on tokens are signed under it, and the key
+    /// it replaces is superseded, its certificate published for the service's grace and no
+    /// longer. The published certificates do not change: the prepared one was already among
+    /// them, which is the point of preparing.
+    ///
+    /// # Errors
+    /// Returns [`MintError::InvalidParameter`] when no key is prepared, or when the prepared
+    /// certificate is not in force at `now`: not yet, for a clock that ran back since the
+    /// preparation, or no longer, for a key prepared a whole certificate window ago. The
+    /// prepared key is kept in that case; preparing again replaces it.
+    pub fn activate_prepared_working_key(
+        &mut self,
+        now: UnixMillis,
+    ) -> Result<Envelope, MintError> {
+        let in_force = self
+            .prepared
+            .as_ref()
+            .map(|prepared| prepared.window.0 <= now && now < prepared.window.1);
+        match in_force {
+            None => return Err(MintError::InvalidParameter("no working key is prepared")),
+            Some(false) => {
+                return Err(MintError::InvalidParameter(
+                    "the prepared working key's certificate is not in force",
+                ));
+            }
+            Some(true) => {}
+        }
+        let Some(PreparedKey { key, cert, window }) = self.prepared.take() else {
+            return Err(MintError::InvalidParameter("no working key is prepared"));
+        };
+        self.working_key = key;
+        self.working_cert = cert.clone();
+        self.working_window = window;
+        self.superseded_until
+            .push(now.plus(self.superseded_key_grace));
+        Ok(cert)
+    }
+
+    /// Whether the active working key has reached two thirds of its certificate's window, so
+    /// that its successor is to be prepared and activated with a third of the window to spare.
+    ///
+    /// True from that moment until a prepared key is activated, which opens a new window;
+    /// preparing alone does not clear it, so a host that prepared and has yet to activate is
+    /// still told. A host polls this on a timer and rotates when it says so. A working key
+    /// whose rotation is left to a person darkens the service when its certificate ends:
+    /// [`core_sign`] refuses a token the certificate cannot cover, so nothing is minted in the
+    /// window's last minute, and nothing at all after it.
+    #[must_use]
+    pub fn rotation_due(&self, now: UnixMillis) -> bool {
+        let (not_before, not_after) = self.working_window;
+        let (share, of) = ROTATION_DUE_SHARE;
+        // A share that cannot be computed is due at once: early is the safe direction.
+        let due_after = not_after
+            .since(not_before)
+            .saturating_mul(share)
+            .checked_div(of)
+            .unwrap_or(Duration::ZERO);
+        now >= not_before.plus(due_after)
+    }
+
+    /// The certificate of the prepared working key, where one is prepared and not yet
+    /// activated.
+    #[must_use]
+    pub fn prepared_working_certificate(&self) -> Option<&Envelope> {
+        self.prepared.as_ref().map(|prepared| &prepared.cert)
+    }
+
+    /// How long a superseded working key's certificate stays published.
+    #[must_use]
+    pub const fn superseded_key_grace(&self) -> Duration {
+        self.superseded_key_grace
     }
 
     /// Stops publishing superseded certificates whose grace has ended at `now`. Every exchange
@@ -1217,7 +1683,8 @@ impl TokenService {
         self.published_certs.drain(..ended);
     }
 
-    /// Stops publishing every superseded certificate at once, leaving only the active one.
+    /// Stops publishing every superseded certificate at once, leaving the active one and the
+    /// prepared one where there is one.
     ///
     /// For a working key that is known or suspected to have leaked: rotate, then call this.
     /// Tokens the superseded keys signed stop verifying immediately; their holders exchange or
@@ -1235,10 +1702,78 @@ impl TokenService {
     }
 
     /// Returns the working-key certificates verifiers accept: superseded ones still in their
-    /// grace as of the last [`TokenService::prune_working_certificates`], then the active one.
+    /// grace as of the last [`TokenService::prune_working_certificates`], then the active one,
+    /// then the prepared one where [`TokenService::prepare_next_working_key`] left one.
     #[must_use]
     pub fn published_working_certificates(&self) -> &[Envelope] {
         &self.published_certs
+    }
+
+    /// Gives the service the lookup it reads a tree's state through before every exchange and
+    /// renewal ([`TreeStateLookup`]). Until one is given, every exchange and renewal is refused
+    /// as an outage: nothing is known about any tree.
+    pub fn set_tree_state_lookup(&mut self, lookup: Arc<dyn TreeStateLookup>) {
+        self.tree_state = Some(lookup);
+    }
+
+    /// Sets the rate limits the service holds its callers to, and says the limits now in force:
+    /// `limits` held to the platform's ([`RateLimits::clamped`]). The counts already kept are
+    /// kept, so a caller over a lowered limit is refused until its window passes.
+    pub fn set_rate_limits(&mut self, limits: RateLimits) -> RateLimits {
+        self.rate_limits = limits.clamped();
+        self.rate_limits
+    }
+
+    /// The rate limits in force.
+    #[must_use]
+    pub const fn rate_limits(&self) -> RateLimits {
+        self.rate_limits
+    }
+
+    /// Replaces the monotonic clock the rate limits count by. The service is built with the
+    /// process's own ([`Instant::now`]), which never runs back; a host that drives time itself,
+    /// a simulation or a test, gives one that reads its clock, and owes it the same property.
+    /// The clock the mints are given (`now`) is not used for limiting: a wall clock set back
+    /// would hold every caller to one window for ever, and one set forward would open a new
+    /// window for every caller at once.
+    pub fn set_monotonic_clock(&mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) {
+        self.monotonic = Box::new(clock);
+    }
+
+    /// Counts one request by `caller` this second and says whether it is admitted.
+    fn admit_caller(&mut self, caller: &SpiffeId) -> Result<(), MintError> {
+        let now = (self.monotonic)();
+        self.callers
+            .ask(
+                caller,
+                self.rate_limits.tokens_per_second_per_caller,
+                self.rate_limits.tracked_entries,
+                now,
+            )
+            .map_err(map_rate_refused)
+    }
+
+    /// Counts one token under `root` this hour and says whether it is admitted.
+    fn admit_root(&mut self, root: &Txn) -> Result<(), MintError> {
+        let now = (self.monotonic)();
+        self.roots
+            .ask(
+                root,
+                self.rate_limits.delegations_per_hour_per_root,
+                self.rate_limits.tracked_entries,
+                now,
+            )
+            .map_err(map_rate_refused)
+    }
+
+    /// Reads the state of the tree a mint is in through the configured lookup, or says why the
+    /// mint is refused: no lookup, or one that did not answer, is an outage at the read.
+    fn read_tree_state(&self, query: &TreeStateQuery<'_>) -> Result<TreeState, MintError> {
+        let unavailable = || MintError::CoreMint(CoreMintError::Unavailable(Step::Read));
+        let lookup = self.tree_state.as_ref().ok_or_else(unavailable)?;
+        lookup
+            .read(query)
+            .map_err(|TreeStateUnavailable| unavailable())
     }
 
     /// Returns the verified [`SignedEntryCatalog`] currently loaded.
@@ -1298,6 +1833,7 @@ impl TokenService {
             lineages: self.store.lineages.len(),
             intents: self.store.intents.len(),
             pod_bindings: self.pod_isolation.len(),
+            rate_limit_entries: (self.callers.len(), self.roots.len()),
         }
     }
 
@@ -1565,7 +2101,9 @@ impl TokenService {
     /// ungranted scopes, invalid `client_id`/TTL/hops, a missing or ended session, a working
     /// certificate the roots do not vouch for, active revocation, or state-isolation conflict.
     /// A request that names an operation is refused with [`CoreMintError::NoIntent`]: see
-    /// [`RootMintRequest::operation_binding`].
+    /// [`RootMintRequest::operation_binding`]. An edge initiator that has asked for as many
+    /// tokens this second as one caller may is refused with [`MintError::RateLimited`], and one
+    /// the service cannot keep a count for with [`MintError::RateLimiterFull`].
     pub fn mint_root(
         &mut self,
         req: RootMintRequest,
@@ -1576,6 +2114,9 @@ impl TokenService {
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
+        // One caller asks for so many tokens a second, by whichever path. The request is
+        // counted here, whether or not it is admitted below.
+        self.admit_caller(&req.edge_caller)?;
         // Every tree that is opened makes room first, so the store holds the live trees and not
         // every tree there has been. An ended tree mints nothing, so this refuses nobody.
         self.store.drop_ended_trees(now);
@@ -1868,6 +2409,16 @@ impl TokenService {
                 "requested_scopes must be non-empty",
             ));
         }
+        // The caller is the actor the token is minted for, as the connection or the gateway
+        // names it. It is counted before the parent is verified, so that a caller over its limit
+        // costs the service no signature check; whether the gateway may speak for the actor is
+        // asked below, as before.
+        let stated_actor = match &req.caller {
+            ExchangeCaller::Direct(peer) => peer.spiffe_id(),
+            ExchangeCaller::Gateway { actor, .. }
+            | ExchangeCaller::GatewayWithProof { actor, .. } => actor.spiffe_id(),
+        };
+        self.admit_caller(stated_actor)?;
         self.prune_working_certificates(now);
         let requested_scope = scope_from_set(&req.requested_scopes)?;
 
@@ -1880,6 +2431,9 @@ impl TokenService {
             now,
         )?;
         let parent = verified_parent.claims();
+        // So many tokens an hour descend from one root. The parent names the root, and the
+        // parent has verified, so the count is one a caller with a token of the tree can run up.
+        self.admit_root(&parent.txn)?;
 
         let (egress_peer, actor_peer, forwarder, mut actor_proof) = match &req.caller {
             ExchangeCaller::Direct(peer) => (peer, peer, None, ActorProof::AgentProven),
@@ -2057,6 +2611,22 @@ impl TokenService {
         })?;
         revocations.check_actor_chain(parent.act.as_ref())?;
 
+        // The tree's own state, read where the host keeps it: its taint record, its durable
+        // revocation standing, and what the Registry says of the callee. Read before the pod is
+        // bound below, so that a lookup that does not answer binds nothing, and given to the
+        // exchange rules as read: they refuse a revoked tree, a destructive scope, and an
+        // external sink for a tree that holds both untrusted content and sensitive data.
+        let tree_state = self.read_tree_state(&TreeStateQuery {
+            txn: &parent.txn,
+            token: &parent.jti,
+            sub: &parent.sub,
+            caller: actor_spiffe,
+            callee: &req.target_backend,
+            callee_uri: &target_uri,
+            tool: req.target_tool.as_ref(),
+            now,
+        })?;
+
         let caller_isolation = caller_agent.effective_isolation();
         self.enforce_pod_state_isolation(
             actor_spiffe,
@@ -2091,9 +2661,9 @@ impl TokenService {
             resource: target_uri.clone(),
             kind: callee_kind,
             policy_max,
-            destructive: BTreeSet::new(),
+            destructive: tree_state.destructive,
             high_assurance: effective_high_assurance,
-            external_sink: false,
+            external_sink: tree_state.external_sink,
         };
         // F118-1: an exchange that names an operation is for a high-impact call, so it is
         // held to the dispatch intent on record for that operation: field by field as
@@ -2152,8 +2722,8 @@ impl TokenService {
             caller: &core_caller,
             audience_identity: audience_spiffe.as_ref(),
             target: Some(&core_target),
-            taint: TaintView::Known(TaintFlags::default()),
-            revoked: false,
+            taint: tree_state.taint,
+            revoked: tree_state.revoked,
             limits: &limits,
             spend: None::<Spend<'_>>,
         };
@@ -2238,6 +2808,9 @@ impl TokenService {
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
+        // The caller is the peer that asks: the actor, the edge or the forwarder. Counted before
+        // the token is verified, as for an exchange.
+        self.admit_caller(req.caller.spiffe_id())?;
         self.prune_working_certificates(now);
         let verified = verify_token_cryptography_and_profile(
             Some(&req.current_token),
@@ -2248,6 +2821,8 @@ impl TokenService {
             now,
         )?;
         let prev = verified.claims().clone();
+        // A renewal mints a token under the root as an exchange does, and is counted with them.
+        self.admit_root(&prev.txn)?;
 
         let (prev_lineage, prev_meta) = self
             .store
@@ -2379,6 +2954,35 @@ impl TokenService {
             advisory_label: txn_rec.advisory_label.as_deref(),
         })?;
         revocations.check_actor_chain(prev.act.as_ref())?;
+
+        // The tree's own state, as every exchange reads it. A renewal re-issues the token's scope
+        // toward the same callee, so it is held to what an exchange is: a revoked tree renews
+        // nothing, and a scope the Registry has since marked destructive, or an external sink for
+        // a tree that has since taken in both untrusted content and sensitive data, needs an
+        // approval no renewal carries (exchange rule 11).
+        let tree_state = self.read_tree_state(&TreeStateQuery {
+            txn: &prev.txn,
+            token: &prev.jti,
+            sub: &prev.sub,
+            caller: &prev_meta.actor_spiffe,
+            callee: &req.target_backend,
+            callee_uri: &target_uri,
+            tool: prev_meta.target_tool.as_ref(),
+            now,
+        })?;
+        if tree_state.revoked {
+            return Err(MintError::Revoked {
+                kind: "tree_state",
+                advisory: false,
+            });
+        }
+        if prev.scope.contains_any(&tree_state.destructive)
+            || (tree_state.external_sink && tree_state.taint.effective().is_exfiltration_risk())
+        {
+            return Err(MintError::CoreMint(CoreMintError::Refused(
+                ExchangeError::ApprovalRequired,
+            )));
+        }
 
         // A token minted for one operation, or carrying an approval, stands for that one call.
         // Renewing it would put a second token behind the same operation and approval.
@@ -2529,8 +3133,21 @@ fn map_tree_error(err: TreeError) -> MintError {
     }
 }
 
+fn map_rate_refused(refused: RateRefused) -> MintError {
+    match refused {
+        RateRefused::OverLimit => MintError::RateLimited,
+        RateRefused::Full => MintError::RateLimiterFull,
+    }
+}
+
 fn map_core_mint_error(err: CoreMintError) -> MintError {
     match err {
+        // The tree's durable record says it is revoked ([`TreeState::revoked`]): the same
+        // answer the in-memory revocation set gives, under its own selector name.
+        CoreMintError::Refused(ExchangeError::Revoked) => MintError::Revoked {
+            kind: "tree_state",
+            advisory: false,
+        },
         CoreMintError::Refused(ExchangeError::HopBudgetExhausted) => MintError::HopBudgetExhausted,
         CoreMintError::Refused(ExchangeError::AgentProofRequired) => {
             MintError::HighAssuranceRequiresFreshPop
@@ -2579,6 +3196,13 @@ pub struct HighAssuranceCostSample {
 /// Executes an in-process cryptographic microbenchmark comparing `iterations` renewals in
 /// Standard Mode vs High-Assurance Mode (`RMP-047`).
 ///
+/// The benchmark's callers are held to the service's rate limits like any other, and its
+/// renewals all fall in one second. The edge mints the two roots and renews in Standard Mode,
+/// so `iterations` is held to the per-caller limit less two
+/// ([`RateLimits::tokens_per_second_per_caller`]), as well as to the tree's call budget; the
+/// count measured is [`HighAssuranceCostSample::iterations`]. A second run within the same
+/// second is refused with [`MintError::RateLimited`].
+///
 /// # Errors
 /// Returns [`MintError`] if benchmark fixture setup or renewal fails.
 pub fn measure_assurance_cost(
@@ -2591,7 +3215,12 @@ pub fn measure_assurance_cost(
     iterations: u32,
 ) -> Result<HighAssuranceCostSample, MintError> {
     let (edge_peer, actor_peer) = peers;
-    let count = iterations.clamp(1, CALLS_PER_TREE.saturating_sub(2));
+    let per_caller = svc
+        .rate_limits()
+        .tokens_per_second_per_caller
+        .saturating_sub(2)
+        .max(1);
+    let count = iterations.clamp(1, CALLS_PER_TREE.saturating_sub(2).min(per_caller));
     let target_backend = base_request.target_backend.clone();
 
     let mut std_req = base_request.clone();
@@ -2900,5 +3529,86 @@ mod intent_store_tests {
             on_record.map(|held| held.intent.call_deadline),
             Some(deadline)
         );
+    }
+}
+
+#[cfg(test)]
+mod rate_table_tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn at(start: Instant, after: Duration) -> Instant {
+        start.checked_add(after).unwrap()
+    }
+
+    #[test]
+    fn a_key_is_admitted_up_to_its_limit_in_a_window_and_again_once_the_window_has_passed() {
+        let mut table = RateTable::new(SECOND);
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(table.ask(&"a", 3, 8, start), Ok(()));
+        }
+        assert_eq!(table.ask(&"a", 3, 8, start), Err(RateRefused::OverLimit));
+        // Another key has its own count.
+        assert_eq!(table.ask(&"b", 3, 8, start), Ok(()));
+        // Just before the window ends the key is still refused; at its end it is admitted, and
+        // the count starts again.
+        let almost = at(start, Duration::from_millis(999));
+        assert_eq!(table.ask(&"a", 3, 8, almost), Err(RateRefused::OverLimit));
+        let rolled = at(start, SECOND);
+        for _ in 0..3 {
+            assert_eq!(table.ask(&"a", 3, 8, rolled), Ok(()));
+        }
+        assert_eq!(table.ask(&"a", 3, 8, rolled), Err(RateRefused::OverLimit));
+    }
+
+    /// A refused request is counted: a caller that keeps asking while over its limit is not
+    /// admitted sooner than one that waits.
+    #[test]
+    fn a_refused_request_is_counted_too() {
+        let mut table = RateTable::new(SECOND);
+        let start = Instant::now();
+        assert_eq!(table.ask(&"a", 1, 8, start), Ok(()));
+        assert_eq!(table.ask(&"a", 1, 8, start), Err(RateRefused::OverLimit));
+        assert_eq!(table.counts.get(&"a"), Some(&2));
+        assert_eq!(table.ask(&"a", 1, 8, at(start, SECOND)), Ok(()));
+    }
+
+    #[test]
+    fn a_full_table_refuses_a_new_key_and_takes_it_once_a_window_has_passed() {
+        let mut table = RateTable::new(SECOND);
+        let start = Instant::now();
+        assert_eq!(table.ask(&"a", 5, 2, start), Ok(()));
+        assert_eq!(table.ask(&"b", 5, 2, start), Ok(()));
+        assert_eq!(table.ask(&"c", 5, 2, start), Err(RateRefused::Full));
+        // The keys counted are still served while the table is full, and the refused one left
+        // no count behind.
+        assert_eq!(table.ask(&"a", 5, 2, start), Ok(()));
+        assert_eq!(table.len(), 2);
+        // Once their windows have passed the idle keys go, and there is room.
+        let later = at(start, SECOND);
+        assert_eq!(table.ask(&"c", 5, 2, later), Ok(()));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.ends.len(), 1);
+    }
+
+    #[test]
+    fn limits_are_held_to_the_platforms_and_to_at_least_one() {
+        let wide = RateLimits {
+            tokens_per_second_per_caller: u32::MAX,
+            delegations_per_hour_per_root: 0,
+            tracked_entries: usize::MAX,
+        };
+        assert_eq!(
+            wide.clamped(),
+            RateLimits {
+                tokens_per_second_per_caller: TOKENS_PER_SECOND_PER_CALLER,
+                delegations_per_hour_per_root: 1,
+                tracked_entries: MAX_RATE_LIMIT_ENTRIES,
+            }
+        );
+        assert_eq!(RateLimits::default(), RateLimits::PLATFORM);
+        assert_eq!(RateLimits::PLATFORM.clamped(), RateLimits::PLATFORM);
     }
 }
