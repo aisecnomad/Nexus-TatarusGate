@@ -47,6 +47,18 @@ The `deny` job replaces `EmbarkStudios/cargo-deny-action`. That action was pinne
 A lane belongs to the workstream that owns its directory. Edit only your own
 lane's steps. Keep every action pinned by a full commit SHA with the release
 tag in a trailing comment; `check_action_pins.py` fails the build otherwise.
+
+`check_action_pins.py` accepts a workflow only if it is written in a strict
+YAML subset that it parses exactly. Every refusal names the construct and what
+to write instead. Its rules are checked on the parsed tree, and, when PyYAML
+is installed, every accepted file is also read by PyYAML and LibYAML, and must
+come out the same. A local action (`uses: ./path`) is followed into its
+`action.yml` or `action.yaml`, which is held to the same rules. A file of
+another spelling, a path that leaves the repository or a symlink is refused.
+A workflow or action file over 128 KiB is refused unread. A repository with
+no workflow files fails, unless the run passes `--allow-no-workflows`. Job
+`container:` and `services:` images are not checked yet.
+
 A path-filtered workflow cannot be a required check, because it reports
 nothing when skipped; add a job here instead. The former `reference.yml` and
 `jcs.yml` were such duplicates and were removed once their steps ran here.

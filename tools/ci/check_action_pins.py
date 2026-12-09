@@ -27,14 +27,22 @@ Checks enforced across every ``.github/workflows/*.yml`` / ``.yaml`` file:
    other than LF, a BOM, bytes that are not UTF-8, a duplicate key, an escaped
    or otherwise irregular quoted key. Rules 1 to 3 are then evaluated on the
    parsed tree (``check_tree``), with keys matched ignoring case.
+5. A ``uses: ./path`` must name a directory of the repository that holds
+   ``action.yml`` or ``action.yaml``; that file, every action file it names
+   in turn and every action file under ``.github/`` is parsed the same way
+   and held to rules 1 and 3 (``resolve_local_ref``, ``check_repository``).
+6. A file larger than ``MAX_FILE_BYTES`` is refused unread, and a tree with
+   no workflow file at all fails unless ``--allow-no-workflows`` is given.
 
-How the file is read, and why. Two readers run on every workflow and the
-errors of both are reported:
+How the file is read, and why. Two readers run on every workflow the strict
+subset parser accepts, and the errors of both are reported:
 
 - The line scanner (``scan_lines`` and everything above it) is the original
   checker. It is kept whole so that nothing it enforced is lost. It has no
   model of a scalar that spans lines, which is how a crafted workflow once
-  showed it one document and a YAML parser another.
+  showed it one document and a YAML parser another. It is not run on a file
+  the strict parser refuses: that file has failed already, and the scanner,
+  quadratic on some of those files, could only add errors to it.
 - The strict subset parser (``parse_strict``, ``check_tree``) is what a pass
   now rests on. The comment above ``class UnsupportedYaml`` gives the subset,
   the argument that it is sound, and what is assumed about GitHub's parser.
@@ -49,16 +57,42 @@ which release the SHA came from; its absence is reported as a warning only,
 because the comment is documentation and the SHA is the control.
 """
 
-from __future__ import annotations
+# No `from __future__ import annotations`: that statement is an import of the
+# module `__future__`, it runs before anything below, and run as a script the
+# first place it is looked for is the script's own directory. The annotations
+# are therefore evaluated, and need Python 3.10 or later.
+import os  # frozen into the interpreter (3.11 and later): never looked up on `sys.path`
+import sys  # built in
 
-import codecs
-import os
-import re
-import sys
-import unicodedata
-import warnings
-from pathlib import Path
-from typing import Any
+if __name__ == "__main__":
+    # Run as a script, Python puts the script's directory first on `sys.path`,
+    # so a file committed beside this one (`re.py`, `yaml.py`) would be imported
+    # in place of the module it is named after; `PYTHONPATH` can put the
+    # repository there too. This file needs the standard library only, so every
+    # entry inside the script's directory or the repository that holds it is
+    # taken off the path before anything else is imported.
+    _HERE = os.path.dirname(os.path.realpath(__file__))
+    _OWN_TREES = [_HERE]
+    if os.path.basename(_HERE) == "ci" and os.path.basename(os.path.dirname(_HERE)) == "tools":
+        _OWN_TREES.append(os.path.dirname(os.path.dirname(_HERE)))
+    sys.path[:] = [
+        entry
+        for entry in sys.path
+        if not any(
+            os.path.realpath(entry or os.getcwd()) == tree
+            or os.path.realpath(entry or os.getcwd()).startswith(tree.rstrip(os.sep) + os.sep)
+            for tree in _OWN_TREES
+        )
+    ]
+
+import codecs  # noqa: E402
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+import re  # noqa: E402
+import unicodedata  # noqa: E402
+import warnings  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any  # noqa: E402
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DOCKER_PIN_RE = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
@@ -1058,9 +1092,10 @@ def validate_uses_ref(
 def scan_lines(path: Path, text: str, errors: list[str], warnings: list[str]) -> None:
     """The line scanner: every check this file made before the strict subset parser existed.
 
-    It is kept whole, and whatever it reports is still reported, so nothing it
-    enforced is lost. It is NOT what makes a pass trustworthy: see the comment
-    above `parse_strict`.
+    It is kept whole, and on every file the strict subset parser accepts (the
+    only files that can pass) whatever it reports is still reported, so
+    nothing it enforced is lost. It is NOT what makes a pass trustworthy: see
+    the comment above `parse_strict`.
     """
     lines = text.splitlines()
     is_yaml = yaml_code_mask(lines)
@@ -1264,9 +1299,11 @@ def scan_lines(path: Path, text: str, errors: list[str], warnings: list[str]) ->
 # more differential. `parse_strict` instead accepts only a small subset in
 # which every line has one reading, builds the document tree itself, and
 # refuses everything else with an error. `check_tree` then evaluates the rules
-# on that tree. The line scanner still runs on every file and every error it
-# finds is still reported, so nothing it enforced is lost; but it can only add
-# errors, and the pass/fail guarantee no longer rests on it.
+# on that tree. The line scanner still runs on every file `parse_strict`
+# accepts and every error it finds is still reported, so nothing it enforced
+# is lost; but it can only add errors, and the pass/fail guarantee no longer
+# rests on it. (A file `parse_strict` refuses has failed already; the scanner
+# is not run on it.)
 #
 # Why not a YAML library. The gate runs in the `workflows` job of
 # verified-ci.yml as `python3 tools/ci/check_action_pins.py`, with the
@@ -1345,16 +1382,26 @@ def scan_lines(path: Path, text: str, errors: list[str], warnings: list[str]) ->
 # that is lenient outside the specification on the subset itself, or that
 # reads keys from somewhere other than the document tree, is not covered.
 # Two cheap hedges against a parser that types plain scalars the YAML 1.1
-# way: only the spelling `false` satisfies `persist-credentials`, and a root
+# way: only the lower-case spelling `false`, bare or quoted, satisfies
+# `persist-credentials` (`False`, `FALSE`, `no` and `off` do not), and a root
 # key that YAML 1.1 reads as boolean true (`yes:`, `true:`, `y:`) is searched
-# for forbidden triggers exactly as `on:` is. Composite actions and reusable
-# workflows under `./` are exempt by rule 1 and are not read here.
+# for forbidden triggers exactly as `on:` is.
+#
+# Local references. `uses: ./path` is exempt from the SHA pin and from nothing
+# else: the action file it names is read by `parse_strict` and its `uses:`
+# held to rules 1 and 3 (see `resolve_local_ref` and `check_repository`).
+# What stays out of reach is stated there.
 
 
 class UnsupportedYaml(ValueError):
-    """The file uses a construct outside the strict subset."""
+    """The file uses a construct outside the strict subset.
 
-    def __init__(self, line_no: int, message: str) -> None:
+    Every refusal says what was found and what to write instead; the message
+    is `<what>; <instead>`, and `instead` is required.
+    """
+
+    def __init__(self, line_no: int, what: str, instead: str) -> None:
+        message = f"{what}; {instead}"
         super().__init__(message)
         self.line_no = line_no
         self.message = message
@@ -1406,13 +1453,26 @@ STRICT_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
 STRICT_MAX_DEPTH = 40
 STRICT_INLINE_STYLES = ("plain", "single", "double")
 STRICT_REFUSED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Zs"})
+# Each refused character: what it is, and what to write instead.
 STRICT_NAMED_CHARACTERS = {
-    "\r": "a carriage return (U+000D); only LF line endings are accepted",
-    "\x85": "NEL (U+0085), which YAML 1.1 parsers read as a line break",
-    " ": "LINE SEPARATOR (U+2028), which YAML 1.1 parsers read as a line break",
-    " ": "PARAGRAPH SEPARATOR (U+2029), which YAML 1.1 parsers read as a line break",
-    "﻿": "a byte order mark (U+FEFF)",
-    "\x00": "a NUL character (U+0000); the file may not be UTF-8",
+    "\r": (
+        "a carriage return (U+000D), where only LF line endings are accepted",
+        "convert the file to LF line endings",
+    ),
+    "\x85": (
+        "NEL (U+0085), which YAML 1.1 parsers read as a line break",
+        "delete it, or end the line with a line feed",
+    ),
+    "\u2028": (
+        "LINE SEPARATOR (U+2028), which YAML 1.1 parsers read as a line break",
+        "delete it, or end the line with a line feed",
+    ),
+    "\u2029": (
+        "PARAGRAPH SEPARATOR (U+2029), which YAML 1.1 parsers read as a line break",
+        "delete it, or end the line with a line feed",
+    ),
+    "\ufeff": ("a byte order mark (U+FEFF)", "save the file without one"),
+    "\x00": ("a NUL character (U+0000), so the file may not be UTF-8", "save the file as UTF-8"),
 }
 # Escapes of a YAML 1.2 double-quoted scalar. Those that yield a character
 # this checker refuses in the file itself are refused as escapes too.
@@ -1422,38 +1482,50 @@ STRICT_ESCAPES = {
     "\\": "\\", "N": "\x85", "_": "\xa0", "L": " ", "P": " ",
 }
 STRICT_HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
-# What an unsupported token at the start of a key or a plain scalar is called.
+STRICT_FLATTEN = "flatten the structure, or write the deepest part as a quoted string"
+# What an unsupported token at the start of a key or a plain scalar is called,
+# and what to write instead.
 STRICT_INDICATOR_NAMES = {
-    "&": "an anchor (`&name`)",
-    "*": "an alias (`*name`)",
-    "!": "a tag (`!tag`, `!!type`)",
-    "?": "an explicit mapping key (`? key`)",
-    "%": "a directive or a scalar that starts with `%`",
-    "@": "a scalar that starts with the reserved indicator `@`",
-    "`": "a scalar that starts with the reserved indicator `` ` ``",
-    "|": "a block scalar here",
-    ">": "a block scalar here",
-    ",": "a scalar that starts with `,`",
-    "]": "an unbalanced `]`",
-    "}": "an unbalanced `}`",
-    ":": "a scalar or key that starts with `:`",
-    "<": "a merge key (`<<`) or a key that starts with `<`",
+    "&": ("an anchor (`&name`)", "write the value out where it is used"),
+    "*": ("an alias (`*name`)", "write the value out where it is used"),
+    "!": ("a tag (`!tag`, `!!type`)", "remove the tag, and quote the value if it must be a string"),
+    "?": ("an explicit mapping key (`? key`)", "write `key: value`"),
+    "%": ("a directive or a scalar that starts with `%`", "delete the directive, or quote the scalar"),
+    "@": ("a scalar that starts with the reserved indicator `@`", "quote it"),
+    "`": ("a scalar that starts with the reserved indicator `` ` ``", "quote it"),
+    "|": (
+        "a block scalar here (a block scalar is accepted only as the value of a `key:`)",
+        "write it as the value of a key, `key: |`, or quote it",
+    ),
+    ">": (
+        "a block scalar here (a block scalar is accepted only as the value of a `key:`)",
+        "write it as the value of a key, `key: >`, or quote it",
+    ),
+    ",": ("a scalar that starts with `,`", "quote it"),
+    "]": ("an unbalanced `]`", "delete it, or quote the value that holds it"),
+    "}": ("an unbalanced `}`", "delete it, or quote the value that holds it"),
+    ":": ("a scalar or key that starts with `:`", "quote it"),
+    "<": ("a merge key (`<<`) or a key that starts with `<`", "write the merged keys out"),
 }
 
 
-def _refused_character(ch: str) -> str | None:
-    """Say why `ch` may not appear in a workflow, or None. LF, tab and printable ASCII are the caller's."""
+def _refused_character(ch: str) -> tuple[str, str] | None:
+    """`(what ch is, what to write instead)` if `ch` may not appear in a workflow, or None.
+
+    LF, tab and printable ASCII are the caller's.
+    """
     named = STRICT_NAMED_CHARACTERS.get(ch)
     if named is not None:
         return named
     code = ord(ch)
     if code < 0x20 or code == 0x7F:
-        return f"the control character U+{code:04X}"
+        return f"the control character U+{code:04X}", "delete it"
     category = unicodedata.category(ch)
     if category in STRICT_REFUSED_CATEGORIES:
         return (
             f"the character U+{code:04X} (Unicode category {category}: a control, format, "
-            "separator, private-use or unassigned character)"
+            "separator, private-use or unassigned character)",
+            "delete it, or replace it with a printable character",
         )
     return None
 
@@ -1468,7 +1540,7 @@ def _check_characters(text: str) -> None:
         elif ch != "\t" and not " " <= ch <= "~":
             reason = _refused_character(ch)
             if reason is not None:
-                raise UnsupportedYaml(line_no, reason)
+                raise UnsupportedYaml(line_no, *reason)
 
 
 class _StrictParser:
@@ -1482,8 +1554,8 @@ class _StrictParser:
 
     # -- helpers -----------------------------------------------------------
 
-    def _fail(self, idx: int, message: str) -> "UnsupportedYaml":
-        return UnsupportedYaml(min(idx, self.n - 1) + 1, message)
+    def _fail(self, idx: int, what: str, instead: str) -> "UnsupportedYaml":
+        return UnsupportedYaml(min(idx, self.n - 1) + 1, what, instead)
 
     def _no_tab(self, idx: int) -> None:
         if "\t" in self.lines[idx]:
@@ -1491,6 +1563,7 @@ class _StrictParser:
                 idx,
                 "a tab character outside block scalar text (tabs in indentation or between "
                 "tokens are read differently by different parsers)",
+                "indent with spaces, and separate tokens with spaces",
             )
 
     def _indent(self, idx: int) -> int:
@@ -1515,7 +1588,9 @@ class _StrictParser:
         text = self.lines[idx][col:]
         if col == 0 and (text[:3] in ("---", "...")) and text[3:4] in ("", " "):
             return self._fail(
-                idx, f"a document marker `{text[:3]}` (one implicit document per file is accepted)"
+                idx,
+                f"a document marker `{text[:3]}` (one implicit document per file is accepted)",
+                "delete the marker line",
             )
         first = text[:1]
         if first in ('"', "'"):
@@ -1523,17 +1598,24 @@ class _StrictParser:
                 idx,
                 "a quoted mapping key with an escape, a space or another character outside "
                 "`[A-Za-z0-9_.-]`, or a quoted scalar where a key is expected",
+                "write the key as plain `[A-Za-z0-9_.-]` characters, quoted or not, then `: `",
             )
         if first in ("{", "["):
-            return self._fail(idx, "a flow collection where a mapping key is expected")
+            return self._fail(
+                idx,
+                "a flow collection where a mapping key is expected",
+                "write a plain key, then `: ` and the collection as its value",
+            )
         named = STRICT_INDICATOR_NAMES.get(first)
         if named is not None:
-            return self._fail(idx, named)
+            return self._fail(idx, *named)
         return self._fail(
             idx,
             f"expected {expected}, found `{text.strip()[:60]}` (a plain scalar continued on a "
             "second line, a key with a space or another character outside `[A-Za-z0-9_.-]`, or "
             "a key not followed by `: `)",
+            "write `key: value` with a key of `[A-Za-z0-9_.-]`, and each value on one line or "
+            "as a block scalar",
         )
 
     # -- document ----------------------------------------------------------
@@ -1541,7 +1623,9 @@ class _StrictParser:
     def parse(self) -> YMap:
         start = self._skip(0)
         if start >= self.n:
-            raise UnsupportedYaml(1, "an empty document (a workflow is a mapping)")
+            raise UnsupportedYaml(
+                1, "an empty document (a workflow is a mapping)", "write the workflow's keys"
+            )
         root, _ = self._block_mapping(start, 0, 0, first_inline=False)
         return root
 
@@ -1550,7 +1634,7 @@ class _StrictParser:
     def _block_mapping(self, idx: int, col: int, depth: int, first_inline: bool) -> tuple[YMap, int]:
         """Mapping whose keys start at column `col`. With `first_inline` the first key follows `- `."""
         if depth > STRICT_MAX_DEPTH:
-            raise self._fail(idx, f"nesting deeper than {STRICT_MAX_DEPTH} levels")
+            raise self._fail(idx, f"nesting deeper than {STRICT_MAX_DEPTH} levels", STRICT_FLATTEN)
         node = YMap(idx + 1, False)
         seen: set[str] = set()
         first = True
@@ -1568,12 +1652,18 @@ class _StrictParser:
                         f"a line indented to column {indent} where column {col} is the deepest "
                         "open block (a plain scalar continued on a second line, or irregular "
                         "indentation)",
+                        "write the value on one line, or as a `>-` block scalar, and indent the "
+                        "keys of one mapping alike",
                     )
             first = False
             self._no_tab(idx)
             line = self.lines[idx].rstrip(" ")
             if line[col:col + 2] == "- " or line[col:] == "-":
-                raise self._fail(idx, "a sequence entry where a mapping key is expected")
+                raise self._fail(
+                    idx,
+                    "a sequence entry where a mapping key is expected",
+                    "indent the list deeper than the key that holds it, or start it under a key",
+                )
             match = STRICT_KEY_RE.match(line, col)
             if match is None:
                 raise self._unsupported_token(idx, col, "`key:`")
@@ -1581,7 +1671,9 @@ class _StrictParser:
             folded = key.lower()
             if folded in seen:
                 raise self._fail(
-                    idx, f"a duplicate mapping key `{key}` (keys are compared ignoring case)"
+                    idx,
+                    f"a duplicate mapping key `{key}` (keys are compared ignoring case)",
+                    "delete one of the two, or merge them into one",
                 )
             seen.add(folded)
             key_line = idx + 1
@@ -1630,7 +1722,7 @@ class _StrictParser:
     def _block_sequence(self, idx: int, col: int, depth: int) -> tuple[YSeq, int]:
         """Sequence whose `-` entries are at column `col`."""
         if depth > STRICT_MAX_DEPTH:
-            raise self._fail(idx, f"nesting deeper than {STRICT_MAX_DEPTH} levels")
+            raise self._fail(idx, f"nesting deeper than {STRICT_MAX_DEPTH} levels", STRICT_FLATTEN)
         node = YSeq(idx + 1, False)
         while True:
             idx = self._skip(idx)
@@ -1644,13 +1736,17 @@ class _StrictParser:
                     idx,
                     f"a line indented to column {indent} after a sequence entry at column {col} "
                     "(a plain scalar continued on a second line, or irregular indentation)",
+                    "write the value on one line, or as a `>-` block scalar, and indent the "
+                    "keys of one entry alike",
                 )
             self._no_tab(idx)
             line = self.lines[idx].rstrip(" ")
             body = line[col:]
             if body == "-":
                 raise self._fail(
-                    idx, "a `-` with nothing after it (an empty entry, or one that starts on the next line)"
+                    idx,
+                    "a `-` with nothing after it (an empty entry, or one that starts on the next line)",
+                    "write the entry's first key or value on the line of its `-`",
                 )
             if not body.startswith("- "):
                 # The next key of the mapping that owns this sequence, or an error the caller reports.
@@ -1658,13 +1754,25 @@ class _StrictParser:
             item = col + 2
             first = line[item]
             if first == " ":
-                raise self._fail(idx, "more than one space after `-`")
+                raise self._fail(idx, "more than one space after `-`", "write one space after `-`")
             if first == "#":
-                raise self._fail(idx, "a `-` with only a comment after it (an empty sequence entry)")
+                raise self._fail(
+                    idx,
+                    "a `-` with only a comment after it (an empty sequence entry)",
+                    "write the entry's first key or value on the line of its `-`, before the comment",
+                )
             if first in "|>":
-                raise self._fail(idx, "a block scalar as a sequence entry")
+                raise self._fail(
+                    idx,
+                    "a block scalar as a sequence entry",
+                    "write it as the value of a key in the entry (`- run: |`)",
+                )
             if first == "-" and line[item + 1:item + 2] in ("", " "):
-                raise self._fail(idx, "a sequence nested on the line of its parent entry (`- - x`)")
+                raise self._fail(
+                    idx,
+                    "a sequence nested on the line of its parent entry (`- - x`)",
+                    "write the inner list as a flow sequence (`- [a, b]`), or under a key",
+                )
             if first in "[{":
                 value, end_idx, end_col = self._flow(idx, item, col, depth + 1)
                 self._end_of_line(end_idx, end_col)
@@ -1699,11 +1807,13 @@ class _StrictParser:
                 idx,
                 "a quoted mapping key with an escape, a space or another character outside "
                 "`[A-Za-z0-9_.-]`, or a `:` after a complete value",
+                "write the key as plain `[A-Za-z0-9_.-]` characters, or quote the whole value",
             )
         raise self._fail(
             idx,
             f"`{stripped[:40]}` after a complete value on the same line (a second scalar, or a "
             "`#` that is not preceded by a space)",
+            "put a space before a comment's `#`, or quote the whole value",
         )
 
     def _plain(self, idx: int, col: int) -> str:
@@ -1715,14 +1825,19 @@ class _StrictParser:
             text = text[:hash_at].rstrip(" ")
         first = text[0]
         if first in "&*!?%@`|>,]}:":
-            raise self._fail(idx, STRICT_INDICATOR_NAMES[first])
+            raise self._fail(idx, *STRICT_INDICATOR_NAMES[first])
         if first == "-" and (len(text) == 1 or text[1] == " "):
-            raise self._fail(idx, "a sequence entry (`- `) on the line of a mapping key or of another entry")
+            raise self._fail(
+                idx,
+                "a sequence entry (`- `) on the line of a mapping key or of another entry",
+                "start the list on the next line, indented under its key",
+            )
         if ": " in text or text.endswith(":"):
             raise self._fail(
                 idx,
                 "`: ` inside a plain scalar, or a key with a space or another character outside "
-                "`[A-Za-z0-9_.-]` (quote the value if it is one)",
+                "`[A-Za-z0-9_.-]`",
+                "quote the value if it is one, and write a key as `[A-Za-z0-9_.-]` characters",
             )
         return text
 
@@ -1740,6 +1855,8 @@ class _StrictParser:
                         idx,
                         "a single-quoted scalar that is not closed on its own line (quoted "
                         "scalars that span lines are not supported)",
+                        "close the quote on the line that opens it, or use a `|` block scalar "
+                        "for text of several lines",
                     )
                 ch = line[pos]
                 if ch == "'":
@@ -1756,6 +1873,8 @@ class _StrictParser:
                     idx,
                     "a double-quoted scalar that is not closed on its own line (quoted scalars "
                     "that span lines are not supported)",
+                    "close the quote on the line that opens it, or use a `|` block scalar for "
+                    "text of several lines",
                 )
             ch = line[pos]
             if ch == '"':
@@ -1767,7 +1886,10 @@ class _StrictParser:
             esc = line[pos + 1:pos + 2]
             if esc == "":
                 raise self._fail(
-                    idx, "a `\\` at the end of a line inside a double-quoted scalar (a scalar that spans lines)"
+                    idx,
+                    "a `\\` at the end of a line inside a double-quoted scalar (a scalar that "
+                    "spans lines)",
+                    "close the quote on the line that opens it",
                 )
             if esc in STRICT_ESCAPES:
                 decoded = STRICT_ESCAPES[esc]
@@ -1776,18 +1898,34 @@ class _StrictParser:
                 width = STRICT_HEX_ESCAPES[esc]
                 digits = line[pos + 2:pos + 2 + width]
                 if len(digits) != width or STRICT_HEX_RE.fullmatch(digits) is None:
-                    raise self._fail(idx, f"a malformed `\\{esc}` escape in a double-quoted scalar")
+                    raise self._fail(
+                        idx,
+                        f"a malformed `\\{esc}` escape in a double-quoted scalar",
+                        f"write `\\{esc}` followed by exactly {width} hex digits",
+                    )
                 code = int(digits, 16)
                 if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
-                    raise self._fail(idx, f"a `\\{esc}{digits}` escape that is not a Unicode scalar value")
+                    raise self._fail(
+                        idx,
+                        f"a `\\{esc}{digits}` escape that is not a Unicode scalar value",
+                        "write the character itself, or the escape of one Unicode scalar value",
+                    )
                 decoded = chr(code)
                 pos += 2 + width
             else:
-                raise self._fail(idx, f"an unknown escape `\\{esc}` in a double-quoted scalar")
+                raise self._fail(
+                    idx,
+                    f"an unknown escape `\\{esc}` in a double-quoted scalar",
+                    "write `\\\\` for a backslash, or use a single-quoted scalar",
+                )
             if decoded not in "\t\n" and not " " <= decoded <= "~":
                 reason = _refused_character(decoded)
                 if reason is not None:
-                    raise self._fail(idx, f"an escape in a double-quoted scalar that yields {reason}")
+                    raise self._fail(
+                        idx,
+                        f"an escape in a double-quoted scalar that yields {reason[0]}",
+                        "remove the escape",
+                    )
             out.append(decoded)
 
     def _block_scalar(self, idx: int, col: int, pos: int) -> tuple[YScalar, int]:
@@ -1797,9 +1935,15 @@ class _StrictParser:
         if header is None:
             if any(ch.isdigit() for ch in line[pos + 1:pos + 3]):
                 raise self._fail(
-                    idx, "a block scalar with an explicit indentation indicator (`|2`, `>1-`)"
+                    idx,
+                    "a block scalar with an explicit indentation indicator (`|2`, `>1-`)",
+                    "remove the digit and let the first text line set the indentation",
                 )
-            raise self._fail(idx, f"an unsupported block scalar header `{line[pos:][:20]}`")
+            raise self._fail(
+                idx,
+                f"an unsupported block scalar header `{line[pos:][:20]}`",
+                "write `|`, `|-`, `|+`, `>`, `>-` or `>+`, then nothing but a comment after a space",
+            )
         if header.group("comment"):
             self.comments[idx + 1] = header.group("comment").lstrip(" ")
         text_indent: int | None = None
@@ -1816,21 +1960,25 @@ class _StrictParser:
                 nxt += 1
                 continue
             indent = len(cur) - len(body)
-            if body[0] == "\t":
-                raise self._fail(
-                    nxt,
-                    "a tab before the first non-space character of a line (indentation with "
-                    "tabs is read differently by different parsers)",
-                )
             if text_indent is None:
                 if indent <= col:
                     break
+                if body[0] == "\t":
+                    # The first text line fixes the indentation of the scalar, and a tab
+                    # there is where readers part. Later lines are plain text.
+                    raise self._fail(
+                        nxt,
+                        "a tab that starts the first text line of a block scalar (that line "
+                        "sets the scalar's indentation)",
+                        "begin that line with another character, or indent it with spaces",
+                    )
                 text_indent = indent
                 if longest_leading_blank > text_indent:
                     raise self._fail(
                         nxt,
                         "a block scalar whose leading blank line holds more spaces than its "
                         "first text line (parsers disagree on its indentation)",
+                        "delete the spaces on the blank line",
                     )
             elif indent < text_indent:
                 if indent > col:
@@ -1838,6 +1986,7 @@ class _StrictParser:
                         nxt,
                         "a line inside a block scalar indented less than the scalar's first "
                         "line and more than its key",
+                        "indent every line of the text at least as far as its first line",
                     )
                 break
             text.append(cur[text_indent:])
@@ -1861,13 +2010,21 @@ class _StrictParser:
                 return idx, col, crossed
             if col < len(line):
                 if col > 0 and line[col - 1] != " ":
-                    raise self._fail(idx, "a `#` inside a flow collection that is not preceded by a space")
+                    raise self._fail(
+                        idx,
+                        "a `#` inside a flow collection that is not preceded by a space",
+                        "put a space before the `#`, or quote the value that holds it",
+                    )
                 self.comments[idx + 1] = line[col:]
             idx += 1
             col = 0
             crossed = True
             if idx >= self.n:
-                raise self._fail(opened, "a flow collection (`[` or `{`) that is never closed")
+                raise self._fail(
+                    opened,
+                    "a flow collection (`[` or `{`) that is never closed",
+                    "close it with `]` or `}`",
+                )
             self._no_tab(idx)
             body = self.lines[idx].lstrip(" ")
             if body == "" or body[0] == "#":
@@ -1878,12 +2035,13 @@ class _StrictParser:
                     idx,
                     "a line of a flow collection that is not indented deeper than the key or "
                     "`-` that owns it",
+                    "indent it deeper than that key or `-`",
                 )
 
     def _flow(self, idx: int, col: int, parent: int, depth: int) -> tuple[Any, int, int]:
         """Flow collection opening at `(idx, col)`. Returns node, end line index, end column."""
         if depth > STRICT_MAX_DEPTH:
-            raise self._fail(idx, f"nesting deeper than {STRICT_MAX_DEPTH} levels")
+            raise self._fail(idx, f"nesting deeper than {STRICT_MAX_DEPTH} levels", STRICT_FLATTEN)
         opened = idx
         is_map = self.lines[idx][col] == "{"
         closer = "}" if is_map else "]"
@@ -1902,18 +2060,25 @@ class _StrictParser:
                         f"`{line[col:].strip()[:40]}` where a flow mapping needs `key: value` "
                         "(a key outside `[A-Za-z0-9_.-]`, an escaped key, a key with no value, "
                         "an anchor, an alias, a tag, `?`, or an empty entry)",
+                        "write each entry as `key: value` with a key of `[A-Za-z0-9_.-]`",
                     )
                 key = match.group("plain") or match.group("dq") or match.group("sq")
                 folded = key.lower()
                 if folded in seen:
                     raise self._fail(
-                        idx, f"a duplicate mapping key `{key}` (keys are compared ignoring case)"
+                        idx,
+                        f"a duplicate mapping key `{key}` (keys are compared ignoring case)",
+                        "delete one of the two, or merge them into one",
                     )
                 seen.add(folded)
                 key_line = idx + 1
                 col = match.end()
                 if col >= len(line) or line[col] in "#,}]":
-                    raise self._fail(idx, f"flow mapping key `{key}` with no value on its line")
+                    raise self._fail(
+                        idx,
+                        f"flow mapping key `{key}` with no value on its line",
+                        "write its value after `: ` on the same line, or `''` for an empty one",
+                    )
                 value, idx, col = self._flow_value(idx, col, parent, depth)
                 node.entries.append((key, key_line, value))
             else:
@@ -1926,13 +2091,19 @@ class _StrictParser:
             if token == "," and not crossed:
                 idx, col, _ = self._flow_space(idx, col + 1, parent, opened)
                 if self.lines[idx][col] in "]},":
-                    raise self._fail(idx, "a trailing comma or an empty entry in a flow collection")
+                    raise self._fail(
+                        idx,
+                        "a trailing comma or an empty entry in a flow collection",
+                        "delete the extra comma",
+                    )
                 continue
             raise self._fail(
                 idx,
                 f"`{self.lines[idx][col:].strip()[:40]}` where a flow collection needs `,` or "
                 f"`{closer}` (a scalar continued on a second line, a `:` after a value, a line "
                 "break before a comma, or a missing comma)",
+                f"write `,` right after each entry and `{closer}` after the last, and quote a "
+                "value that holds `:` or spans lines",
             )
 
     def _flow_value(self, idx: int, col: int, parent: int, depth: int) -> tuple[Any, int, int]:
@@ -1946,12 +2117,14 @@ class _StrictParser:
         match = STRICT_FLOW_PLAIN_RE.match(line, col)
         if match is None:
             named = STRICT_INDICATOR_NAMES.get(first)
+            if named is not None:
+                raise self._fail(idx, *named)
             raise self._fail(
                 idx,
-                named
-                or f"`{line[col:].strip()[:40]}` where a flow collection needs a value (an empty "
+                f"`{line[col:].strip()[:40]}` where a flow collection needs a value (an empty "
                 "entry, or a plain scalar that starts with a character outside "
-                "`[A-Za-z0-9_./$~+=^-]`; quote it)",
+                "`[A-Za-z0-9_./$~+=^-]`)",
+                "quote the value, or delete the empty entry",
             )
         text = match.group(0).rstrip(" ")
         return YScalar(text, idx + 1, "plain"), idx, col + len(text)
@@ -2050,14 +2223,22 @@ def _tree_persist_credentials_false(step: YMap) -> bool:
     return (
         isinstance(value, YScalar)
         and value.style in STRICT_INLINE_STYLES
-        and value.value.lower() == "false"
+        and value.value == "false"
     )
 
 
 def _tree_uses(
-    path: Path, node: Any, comments: dict[int, str], errors: list[str], warnings: list[str]
+    path: Path,
+    node: Any,
+    comments: dict[int, str],
+    errors: list[str],
+    warnings: list[str],
+    local: list[tuple[int, str]],
 ) -> None:
-    """Every key named `uses`, wherever it is in the document, is held to rule 1 and rule 3."""
+    """Every key named `uses`, wherever it is in the document, is held to rule 1 and rule 3.
+
+    A `./` reference is appended to `local` as `(line, reference)` for `resolve_local_ref`.
+    """
     if isinstance(node, YMap):
         for key, line, value in node.entries:
             if key.lower() == "uses":
@@ -2074,31 +2255,171 @@ def _tree_uses(
                         f"{path}:{line}: malformed `uses:` value: only `[A-Za-z0-9_.:/@-]` may "
                         "appear in an action reference"
                     )
-                elif value.value.count("@") > 1 and not value.value.startswith(("./", "docker://")):
+                elif value.value.startswith("./"):
+                    local.append((line, value.value))
+                elif value.value.lower().startswith("docker://") and not value.value.startswith("docker://"):
+                    # The scheme is recognised ignoring case, so `Docker://` is never taken
+                    # for an `owner/repo` reference; only the lower-case spelling is accepted.
+                    errors.append(
+                        f"{path}:{line}: docker image `{value.value}` must spell its scheme "
+                        "`docker://` in lower case and be pinned by a full @sha256:<64-hex> digest"
+                    )
+                elif value.value.count("@") > 1 and not value.value.startswith("docker://"):
                     errors.append(
                         f"{path}:{line}: `{value.value}` holds more than one `@`, so which part "
                         "is the pinned ref depends on who splits it"
                     )
                 else:
-                    action = validate_uses_ref(
-                        path, line, value.value, comments.get(line, ""), errors, warnings
-                    )
-                    # GitHub resolves `Actions/Checkout` and `actions//checkout` to the same repository.
-                    segments = [part for part in (action or "").lower().split("/") if part]
-                    if segments[:2] == ["actions", "checkout"] and not _tree_persist_credentials_false(node):
+                    # GitHub resolves `Actions/Checkout` and `actions//checkout` to the same
+                    # repository, and a git host serves `checkout.git` as `checkout`.
+                    segments = [
+                        part for part in value.value.partition("@")[0].lower().split("/") if part
+                    ]
+                    if len(segments) > 1 and segments[1].endswith(".git"):
                         errors.append(
-                            f"{path}:{line}: actions/checkout without `persist-credentials: false`"
+                            f"{path}:{line}: the repository in `{value.value}` ends in `.git`; "
+                            "name it as `owner/repo`, without the suffix"
                         )
-            _tree_uses(path, value, comments, errors, warnings)
+                    else:
+                        validate_uses_ref(
+                            path, line, value.value, comments.get(line, ""), errors, warnings
+                        )
+                        if segments[:2] == ["actions", "checkout"] and not _tree_persist_credentials_false(node):
+                            errors.append(
+                                f"{path}:{line}: actions/checkout without `persist-credentials: false`"
+                            )
+            _tree_uses(path, value, comments, errors, warnings, local)
     elif isinstance(node, YSeq):
         for item in node.items:
-            _tree_uses(path, item, comments, errors, warnings)
+            _tree_uses(path, item, comments, errors, warnings, local)
+
+
+# -- local references: `uses: ./path` ----------------------------------------
+#
+# A `./` reference is not pinned, because it names this repository at the
+# commit being run. That makes what it names part of the workflow, so it is
+# read: `./dir` must be a directory of the repository holding `action.yml` or
+# `action.yaml`, and each such file is parsed by `parse_strict` and its
+# `uses:` held to rules 1 and 3, as are the action files those name in turn.
+# `./.github/workflows/x.yml` must be a workflow file, which is checked as one.
+# Every action file under `.github/` is read whether or not anything names it.
+#
+# Refused, because the target cannot be established from the tree: a `..`
+# segment, an `@ref`, a path through a symbolic link, a directory with no
+# action file (which includes an action that is only a `Dockerfile`), an
+# action file spelled other than `action.yml` or `action.yaml` (the runner on
+# Linux does not open `Action.yml`, and runs a `Dockerfile` instead), and a
+# reference in a file that is not under `<root>/.github/workflows` and is not
+# an action file being read from a known root.
+#
+# Not covered. The path is resolved against the checked tree, as the runner
+# resolves it against its workspace. A job that checks out another repository
+# or ref over the workspace and then runs `./` executes that other tree, which
+# no static check of this one can see. What an action file runs other than
+# `uses:` (a `runs.image`, a script, a `run:` step) is not judged here, as a
+# `run:` step of a workflow is not.
+
+ACTION_FILE_NAMES = ("action.yml", "action.yaml")
+
+
+def is_workflow_name(name: str) -> bool:
+    """`x.yml`, `x.YAML` and a file named just `.yml`: the ending decides, whatever its case."""
+    return name.lower().endswith((".yml", ".yaml"))
+
+
+def action_files_in(directory: Path) -> list[Path]:
+    """The action files directly in `directory`, whatever the case of their names."""
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return []
+    return [directory / name for name in names if name.lower() in ACTION_FILE_NAMES]
+
+
+def repository_of(path: Path) -> Path | None:
+    """The root of the tree a workflow file belongs to, or None if it is not laid out as one."""
+    if path.parent.name == "workflows" and path.parent.parent.name == ".github":
+        return path.parent.parent.parent
+    return None
+
+
+def resolve_local_ref(
+    path: Path, line: int, ref: str, root: Path | None, errors: list[str]
+) -> list[Path]:
+    """Check one `./` reference. Returns the action files it names, which the caller reads."""
+    where = f"{path}:{line}"
+    if root is None:
+        errors.append(
+            f"{where}: local reference `{ref}` cannot be resolved: this file is not under "
+            "`.github/workflows` of a repository; move it there and check that repository's root"
+        )
+        return []
+    if "@" in ref:
+        errors.append(f"{where}: local reference `{ref}` takes no `@ref`; remove it")
+        return []
+    segments = ref.split("/")[1:]
+    if ".." in segments:
+        errors.append(
+            f"{where}: local reference `{ref}` holds a `..` segment; name the directory by "
+            "its path from the repository root"
+        )
+        return []
+    parts = [segment for segment in segments if segment not in ("", ".")]
+    target = root
+    for part in parts:
+        target = target / part
+        if target.is_symlink():
+            errors.append(
+                f"{where}: local reference `{ref}` passes through a symbolic link "
+                f"(`{target.relative_to(root)}`); name the real directory"
+            )
+            return []
+    if target.is_file():
+        if len(parts) == 3 and parts[:2] == [".github", "workflows"] and is_workflow_name(parts[2]):
+            return []  # A reusable workflow of this repository: it is checked as a workflow.
+        errors.append(
+            f"{where}: local reference `{ref}` names a file that is not a workflow under "
+            "`.github/workflows`; name a local action by its directory"
+        )
+        return []
+    if not target.is_dir():
+        errors.append(
+            f"{where}: local reference `{ref}` names no directory of this repository; name the "
+            "directory that holds the action's `action.yml`, by its path from the repository root"
+        )
+        return []
+    found = action_files_in(target)
+    if not found:
+        errors.append(
+            f"{where}: local reference `{ref}` names a directory that holds no `action.yml` "
+            "or `action.yaml`, so what it runs cannot be read; add the action file (a "
+            "`Dockerfile` alone is not read)"
+        )
+    for action in found:
+        if action.is_symlink():
+            errors.append(
+                f"{where}: `{action.relative_to(root)}`, named by local reference `{ref}`, is a "
+                "symbolic link; commit the file itself"
+            )
+        elif action.name not in ACTION_FILE_NAMES:
+            # The runner opens these two names exactly. On a case-sensitive file
+            # system `Action.yml` is never read, and a `Dockerfile` beside it runs instead.
+            errors.append(
+                f"{where}: `{action.relative_to(root)}`, named by local reference `{ref}`, is "
+                "not a name the runner reads; rename it to `action.yml` or `action.yaml`"
+            )
+    return [action for action in found if not action.is_symlink()]
 
 
 def check_tree(
-    path: Path, root: YMap, comments: dict[int, str], errors: list[str], warnings: list[str]
+    path: Path,
+    root: YMap,
+    comments: dict[int, str],
+    errors: list[str],
+    warnings: list[str],
+    local: list[tuple[int, str]] | None = None,
 ) -> None:
-    """Evaluate every rule on the tree `parse_strict` built."""
+    """Evaluate every rule on the tree `parse_strict` built. `local` collects `./` references."""
     top = _entry(root, "permissions")
     if top is None:
         errors.append(
@@ -2126,7 +2447,7 @@ def check_tree(
         if key.lower() in YAML11_TRUE_KEYS:
             _tree_triggers(path, value, errors)
 
-    _tree_uses(path, root, comments, errors, warnings)
+    _tree_uses(path, root, comments, errors, warnings, [] if local is None else local)
 
 
 # -- second opinion: PyYAML, when the interpreter happens to have it --------
@@ -2139,15 +2460,161 @@ def check_tree(
 # only add an error. Where PyYAML is absent the check does not run and `main`
 # says so; CHECK_ACTION_PINS_REQUIRE_PYYAML=1 turns its absence into a
 # failure, for a job that installs a hash-locked PyYAML first.
+#
+# Where the module may come from. A plain `import yaml` takes the first
+# `yaml` on `sys.path`, and the first entry is the script's own directory, so
+# a `tools/ci/yaml.py` in a pull request would run as the reference parser
+# inside the gate. `locate_reference` therefore never imports by name. It
+# searches only the `sys.path` entries that lie outside the untrusted trees:
+# the script's directory, the repository the script is in, and the tree being
+# checked. And it fails closed: a `yaml` found on an entry inside one of them
+# is an error, not a fallback, and so is a `yaml` on a trusted entry whose
+# files resolve (through a symbolic link, say) into one of them. While PyYAML
+# loads, `sys.path` holds the trusted entries only, so what it imports comes
+# from there too. The one exception is the interpreter's own site-packages
+# when a virtual environment was created inside the tree (a developer's
+# `.venv`): PyYAML there is not used and not an error. Run as a script, the
+# entries inside the script's directory and its repository are also taken off
+# `sys.path` before the first import (see the top of this file).
 
 REQUIRE_PYYAML_ENV = "CHECK_ACTION_PINS_REQUIRE_PYYAML"
+_REFERENCE_CACHE: dict[tuple[Any, ...], tuple[Any, str | None]] = {}
 
 
-def reference_parsers() -> list[tuple[str, Any, Any]]:
-    """`(name, yaml module, loader)` for each reference parser available, or `[]`."""
+def _resolved(entry: str | Path) -> Path | None:
     try:
-        import yaml  # type: ignore[import-not-found]
-    except ImportError:
+        return Path(entry or os.getcwd()).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _untrusted_trees(roots: tuple[Path, ...]) -> list[Path]:
+    here = Path(__file__).resolve().parent
+    trees = [here]
+    if here.name == "ci" and here.parent.name == "tools":
+        trees.append(here.parent.parent)
+    for root in roots:
+        resolved = _resolved(root)
+        if resolved is not None:
+            trees.append(resolved)
+    return trees
+
+
+def _site_directories() -> set[Path]:
+    found: set[Path] = set()
+    try:
+        import site
+
+        candidates = list(site.getsitepackages()) + [site.getusersitepackages()]
+    except Exception:  # noqa: BLE001 - an interpreter without `site` has no such directories
+        candidates = []
+    for candidate in candidates:
+        resolved = _resolved(candidate)
+        if resolved is not None:
+            found.add(resolved)
+    return found
+
+
+def locate_reference(*roots: Path) -> tuple[Any, str | None]:
+    """`(the PyYAML module or None, the reason the gate must fail or None)`.
+
+    The module is loaded only from a `sys.path` entry outside the untrusted
+    trees (see above). `roots` are the trees being checked.
+    """
+    trees = _untrusted_trees(roots)
+    key = (tuple(sys.path), tuple(trees), id(sys.modules.get("yaml")), _resolved(""))
+    if key not in _REFERENCE_CACHE:
+        _REFERENCE_CACHE[key] = _locate_reference(trees)
+    return _REFERENCE_CACHE[key]
+
+
+def _locate_reference(trees: list[Path]) -> tuple[Any, str | None]:
+    def untrusted(location: Path | None) -> bool:
+        return location is None or any(location == tree or tree in location.parents for tree in trees)
+
+    site_directories = _site_directories()
+    trusted: list[str] = []
+    # The script's own directory is looked at even when it is not on `sys.path`.
+    for entry in [str(trees[0])] + list(sys.path):
+        location = _resolved(entry)
+        if not untrusted(location):
+            trusted.append(str(location))
+        elif location is not None and location not in site_directories:
+            try:
+                planted = importlib.machinery.PathFinder.find_spec("yaml", [str(location)])
+            except Exception:  # noqa: BLE001 - a finder that fails on this entry found something odd
+                planted = None
+                return None, (
+                    f"looking for a module named `yaml` in {location} failed; refusing to "
+                    "choose a reference parser"
+                )
+            if planted is not None:
+                origin = planted.origin or str(location / "yaml")
+                return None, (
+                    f"a module named `yaml` at {origin} is inside the repository or beside this "
+                    "script; refusing to use it as the reference parser (remove it: PyYAML "
+                    "belongs in the interpreter's site-packages, outside the checked tree)"
+                )
+
+    loaded = sys.modules.get("yaml")
+    if loaded is not None:
+        origin = getattr(loaded, "__file__", None)
+        location = _resolved(os.path.dirname(origin)) if origin else None
+        if untrusted(location):
+            if location is not None and location.parent in site_directories:
+                return None, None
+            return None, (
+                f"a module named `yaml` from {origin or 'an unknown place'} is already loaded "
+                "and is inside the repository or beside this script; refusing to use it as the "
+                "reference parser"
+            )
+        return loaded, None
+
+    try:
+        spec = importlib.machinery.PathFinder.find_spec("yaml", trusted)
+    except Exception:  # noqa: BLE001
+        spec = None
+    if spec is None or spec.loader is None or not spec.origin:
+        return None, None
+    # A trusted entry can still hold a symbolic link into an untrusted tree, or be
+    # a parent of one (a checkout in a directory named `yaml`). Where the code
+    # actually lives decides.
+    for place in [spec.origin] + list(spec.submodule_search_locations or []):
+        if untrusted(_resolved(place)):
+            return None, (
+                f"the module named `yaml` found at {spec.origin} resolves to {_resolved(place)}, "
+                "inside the repository or beside this script; refusing to use it as the "
+                "reference parser (install PyYAML as a regular package outside the checked tree)"
+            )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["yaml"] = module
+    # What PyYAML imports as it loads (`datetime`, `base64`, ...) is looked up on
+    # the trusted entries only, so a module in the tree cannot stand in for one.
+    saved_path = list(sys.path)
+    sys.path[:] = trusted
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001 - a broken install is an absent reference
+        sys.modules.pop("yaml", None)
+        for name in [name for name in sys.modules if name.startswith("yaml.")]:
+            sys.modules.pop(name, None)
+        if isinstance(exc, ImportError):
+            return None, None
+        return None, f"PyYAML at {spec.origin} failed to load ({type(exc).__name__})"
+    finally:
+        sys.path[:] = saved_path
+    return module, None
+
+
+def reference_problem(*roots: Path) -> str | None:
+    """Why no reference parser may be chosen at all (a planted module), or None."""
+    return locate_reference(*roots)[1]
+
+
+def reference_parsers(*roots: Path) -> list[tuple[str, Any, Any]]:
+    """`(name, yaml module, loader)` for each reference parser available, or `[]`."""
+    yaml = locate_reference(*roots)[0]
+    if yaml is None:
         return []
     version = getattr(yaml, "__version__", "?")
     found = [(f"PyYAML {version}", yaml, yaml.SafeLoader)]
@@ -2185,10 +2652,16 @@ def canonical_reference(yaml: Any, node: Any, depth: int = 0) -> Any:
     return ("scalar", node.value)
 
 
-def cross_check(path: Path, text: str, root: YMap, errors: list[str]) -> None:
+def cross_check(
+    path: Path, text: str, root: YMap, errors: list[str], *trees: Path
+) -> None:
     """Compare the strict tree with each available reference parser's tree."""
+    problem = reference_problem(*trees)
+    if problem is not None:
+        errors.append(f"{path}:1: {problem}")
+        return
     expected = canonical_strict(root)
-    for name, yaml, loader in reference_parsers():
+    for name, yaml, loader in reference_parsers(*trees):
         try:
             documents = list(yaml.compose_all(text, Loader=loader))
             if len(documents) != 1:
@@ -2207,34 +2680,73 @@ def cross_check(path: Path, text: str, root: YMap, errors: list[str]) -> None:
 
 
 def _merge(target: list[str], extra: list[str]) -> None:
+    present = set(target)
     for message in extra:
-        if message not in target:
+        if message not in present:
             target.append(message)
+            present.add(message)
 
 
-def check_file(path: Path) -> tuple[list[str], list[str]]:
-    """Errors and warnings for one workflow file. Anything that cannot be modelled is an error."""
-    data = path.read_bytes()
+# A workflow is a few tens of kilobytes (the largest here, verified-ci.yml, is
+# 32). The line scanner kept above is quadratic in the worst case: on a file
+# the strict parser accepts, many checkout `uses:` keys nested in one step
+# took 1.8 seconds at this size and 6.8 at 250 KiB (on a file it refuses,
+# where the scanner is no longer run, 45 seconds). A file a reviewer cannot
+# read is not one to wave through either, so a larger file is an error and is
+# not read at all.
+MAX_FILE_BYTES = 128 * 1024
+
+
+def examine(path: Path, root: Path | None, is_action: bool) -> tuple[list[str], list[str], list[Path]]:
+    """Errors, warnings, and the local action files named by one workflow or action file.
+
+    Anything that cannot be modelled is an error. `root` is the tree `./`
+    references are resolved in. An action file is held to the `uses:` rules
+    only: it has no `permissions:` and no `on:`, so the workflow rules and the
+    line scanner, which looks for them, do not apply to it.
+    """
+    if path.is_symlink() and is_action:
+        return [f"{path}:1: this action file is a symbolic link, refused; commit the file itself"], [], []
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+    except OSError as exc:
+        return [
+            f"{path}:1: cannot be read ({type(exc).__name__}), refused; commit it as a regular, "
+            "readable file"
+        ], [], []
+    if len(data) > MAX_FILE_BYTES:
+        return [
+            f"{path}:1: the file is larger than {MAX_FILE_BYTES} bytes, refused without reading "
+            "it; split it into smaller workflows or actions"
+        ], [], []
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         line_no = data.count(b"\n", 0, exc.start) + 1
         return [
             f"{path}:{line_no}: unsupported YAML construct: byte 0x{data[exc.start]:02x} is not "
-            "valid UTF-8 (the checker does not guess an encoding)"
-        ], []
+            "valid UTF-8 (the checker does not guess an encoding); save the file as UTF-8"
+        ], [], []
 
     errors: list[str] = []
     warnings: list[str] = []
+    actions: list[Path] = []
 
     # 1. The strict subset parser and the rules on its tree. A file it refuses has no
     #    tree, so the refusal is the error; a failure of this code itself is one too.
     tree_errors: list[str] = []
     tree_warnings: list[str] = []
     try:
-        root, comments = parse_strict(text)
-        check_tree(path, root, comments, tree_errors, tree_warnings)
-        cross_check(path, text, root, tree_errors)
+        tree, comments = parse_strict(text)
+        local: list[tuple[int, str]] = []
+        if is_action:
+            _tree_uses(path, tree, comments, tree_errors, tree_warnings, local)
+        else:
+            check_tree(path, tree, comments, tree_errors, tree_warnings, local)
+        for line, ref in local:
+            actions.extend(resolve_local_ref(path, line, ref, root, tree_errors))
+        cross_check(path, text, tree, tree_errors, *([] if root is None else [root]))
     except UnsupportedYaml as exc:
         errors.append(f"{path}:{exc.line_no}: unsupported YAML construct: {exc.message}")
     except Exception as exc:  # noqa: BLE001 - a crash must be a refusal, not a traceback or a pass
@@ -2244,47 +2756,107 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
 
     # 2. The line scanner, as before, and everything it reports. Universal newlines are
     #    applied by hand because the file is now read as bytes; the scanner sees what
-    #    `read_text` used to give it.
-    try:
-        scan_lines(path, text.replace("\r\n", "\n").replace("\r", "\n"), errors, warnings)
-    except Exception as exc:  # noqa: BLE001
-        errors.append(
-            f"{path}:1: the line scanner failed on this file ({type(exc).__name__}); refusing it"
-        )
+    #    `read_text` used to give it. Not on a file step 1 refused or failed on: that
+    #    file has failed already, the scanner can only add errors, and it is quadratic
+    #    on exactly the shapes the strict parser refuses (many `uses:` keys in one step:
+    #    45 seconds at 250 KiB, against a few milliseconds for the strict parser).
+    if not is_action and not errors:
+        try:
+            scan_lines(path, text.replace("\r\n", "\n").replace("\r", "\n"), errors, warnings)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(
+                f"{path}:1: the line scanner failed on this file ({type(exc).__name__}); refusing it"
+            )
 
     # 3. What the tree shows that the scanner has not already said in the same words.
     _merge(errors, tree_errors)
     _merge(warnings, tree_warnings)
+    return errors, warnings, actions
+
+
+def check_file(path: Path, root: Path | None = None) -> tuple[list[str], list[str]]:
+    """Errors and warnings for one workflow file. Anything that cannot be modelled is an error.
+
+    `./` references are resolved in `root`, by default the tree that holds
+    `path` as `.github/workflows/<name>`. The action files they name are read
+    by `check_repository`, not here.
+    """
+    errors, warnings, _ = examine(path, repository_of(path) if root is None else root, False)
     return errors, warnings
 
 
 def workflow_files(root: Path) -> list[Path]:
-    """Every `.yml` / `.yaml` file in `.github/workflows`, whatever the case of its suffix."""
+    """Every file in `.github/workflows` whose name ends in `.yml` or `.yaml`, whatever its case."""
     directory = root / ".github" / "workflows"
     if not directory.is_dir():
         return []
-    return sorted(
-        p for p in directory.iterdir() if p.suffix.lower() in {".yml", ".yaml"} and p.is_file()
-    )
+    return sorted(p for p in directory.iterdir() if is_workflow_name(p.name) and p.is_file())
+
+
+def action_files_under(directory: Path) -> list[Path]:
+    """Every action file below `directory`. Symbolic links to directories are not followed."""
+    found: list[Path] = []
+    for current, directories, names in os.walk(directory, followlinks=False):
+        directories.sort()
+        found.extend(Path(current) / name for name in sorted(names) if name.lower() in ACTION_FILE_NAMES)
+    return found
+
+
+def check_repository(root: Path) -> tuple[int, int, list[str], list[str]]:
+    """Check every workflow of `root` and every local action file a workflow can reach.
+
+    Returns `(workflow files, action files, errors, warnings)`.
+    """
+    all_errors: list[str] = []
+    all_warnings: list[str] = []
+    workflows = workflow_files(root)
+    pending = action_files_under(root / ".github")
+    for path in workflows:
+        errors, warnings, named = examine(path, root, False)
+        all_errors.extend(errors)
+        all_warnings.extend(warnings)
+        pending.extend(named)
+    seen: set[Path] = set()
+    while pending:
+        path = pending.pop(0)
+        if path in seen:
+            continue
+        seen.add(path)
+        errors, warnings, named = examine(path, root, True)
+        all_errors.extend(errors)
+        all_warnings.extend(warnings)
+        pending.extend(named)
+    return len(workflows), len(seen), all_errors, all_warnings
+
+
+ALLOW_NO_WORKFLOWS_FLAG = "--allow-no-workflows"
+USAGE = f"usage: check_action_pins.py [{ALLOW_NO_WORKFLOWS_FLAG}] [repository root]"
 
 
 def main(argv: list[str]) -> int:
-    root = Path(argv[1]) if len(argv) > 1 else Path.cwd()
-    files = workflow_files(root)
-    if not files:
-        print(f"no workflows under {root / '.github' / 'workflows'}")
-        return 0
-    all_errors: list[str] = []
-    all_warnings: list[str] = []
-    references = [name for name, _, _ in reference_parsers()]
-    if not references and os.environ.get(REQUIRE_PYYAML_ENV, "") not in ("", "0"):
+    arguments = [argument for argument in argv[1:] if argument != ALLOW_NO_WORKFLOWS_FLAG]
+    allow_no_workflows = len(arguments) != len(argv[1:])
+    if len(arguments) > 1 or any(argument.startswith("-") for argument in arguments):
+        print(USAGE)
+        return 2
+    root = Path(arguments[0]) if arguments else Path.cwd()
+
+    workflows, actions, all_errors, all_warnings = check_repository(root)
+    if not workflows and not allow_no_workflows:
+        # A gate that found nothing to check has not passed: a wrong working
+        # directory or a renamed folder would otherwise look like success.
+        all_errors.append(
+            f"no workflow files under {root / '.github' / 'workflows'}: nothing was checked "
+            f"(pass {ALLOW_NO_WORKFLOWS_FLAG} if this tree is meant to have none)"
+        )
+    problem = reference_problem(root)
+    references = [] if problem is not None else [name for name, _, _ in reference_parsers(root)]
+    if problem is not None:
+        all_errors.append(problem)
+    elif not references and os.environ.get(REQUIRE_PYYAML_ENV, "") not in ("", "0"):
         all_errors.append(
             f"{REQUIRE_PYYAML_ENV} is set and PyYAML cannot be imported: the cross-check cannot run"
         )
-    for path in files:
-        errors, warnings = check_file(path)
-        all_errors.extend(errors)
-        all_warnings.extend(warnings)
     for warning in all_warnings:
         print(f"warning: {warning}")
     for error in all_errors:
@@ -2293,9 +2865,10 @@ def main(argv: list[str]) -> int:
         print(f"cross-check: each file the strict parser accepts is also read by {', '.join(references)}")
     else:
         print("cross-check: PyYAML is not importable here; strict subset parser only")
-    print(
-        f"checked {len(files)} workflow file(s): {len(all_errors)} error(s), {len(all_warnings)} warning(s)"
-    )
+    checked = f"checked {workflows} workflow file(s)"
+    if actions:
+        checked += f" and {actions} local action file(s)"
+    print(f"{checked}: {len(all_errors)} error(s), {len(all_warnings)} warning(s)")
     return 1 if all_errors else 0
 
 

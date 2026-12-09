@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,19 @@ class CheckActionPins(unittest.TestCase):
     def check(self, body: str, name: str = "ci.yml"):
         path = write_workflow(self.root, body, name=name)
         return cap.check_file(path)
+
+    def check_and_scan(self, body: str) -> list[str]:
+        """The gate's errors, which may not be empty, followed by the line scanner's own.
+
+        The gate does not run the line scanner on a file the strict parser refuses:
+        that file has failed already. What the scanner itself detects in it is
+        still asserted, by running it directly on the same text.
+        """
+        errors, _ = self.check(body)
+        self.assertTrue(errors, body)
+        scanned: list[str] = []
+        cap.scan_lines(self.root / ".github" / "workflows" / "ci.yml", body, scanned, [])
+        return errors + scanned
 
     def test_clean_workflow_passes(self):
         errors, warnings = self.check(
@@ -122,7 +136,11 @@ class CheckActionPins(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("docker image", errors[0])
 
-    def test_local_action_is_exempt(self):
+    def test_local_action_is_exempt_from_the_pin(self):
+        # Exempt from the SHA pin, not from being read: see LocalActions below.
+        action = self.root / ".github" / "actions" / "local" / "action.yml"
+        action.parent.mkdir(parents=True)
+        action.write_text("runs:\n  using: composite\n  steps: []\n", encoding="utf-8")
         errors, warnings = self.check("permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/local\n")
         self.assertEqual((errors, warnings), ([], []))
 
@@ -130,8 +148,10 @@ class CheckActionPins(unittest.TestCase):
         write_workflow(self.root, "jobs:\n  a:\n    steps:\n      - uses: a/b@main\n")
         self.assertEqual(cap.main(["check", str(self.root)]), 1)
 
-    def test_main_reports_zero_when_no_workflows(self):
-        self.assertEqual(cap.main(["check", str(self.root)]), 0)
+    def test_main_reports_nonzero_when_no_workflows(self):
+        # A gate that finds nothing to check has not passed: see ReviewFindings below.
+        self.assertEqual(cap.main(["check", str(self.root)]), 1)
+        self.assertEqual(cap.main(["check", "--allow-no-workflows", str(self.root)]), 0)
 
     def test_flow_style_uses_unpinned_and_checkout_are_caught(self):
         errors, _ = self.check(
@@ -223,7 +243,7 @@ class CheckActionPins(unittest.TestCase):
             "permissions: {}\njobs:\n  a:\n    steps:\n      - uses:\n          actions/checkout@main\n",
             "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: >-\n          actions/checkout@main\n",
         ):
-            errors, _ = self.check(body)
+            errors = self.check_and_scan(body)
             self.assertTrue(any("multiline or empty `uses:` is forbidden" in e for e in errors), errors)
 
     def test_flow_mapped_job_permissions_unpinned_uses_and_checkout_are_caught(self):
@@ -263,7 +283,7 @@ class CheckActionPins(unittest.TestCase):
             "    steps:\n"
             '      - "\\x75ses": actions/checkout@main\n'
         )
-        errors, _ = self.check(body)
+        errors = self.check_and_scan(body)
         self.assertTrue(any("escaped double-quoted YAML mapping key" in e and "\\x74arget" in e for e in errors), errors)
         self.assertTrue(any("escaped double-quoted YAML mapping key" in e and "\\x75ses" in e for e in errors), errors)
         self.assertTrue(any("pull_request_target" in e for e in errors), errors)
@@ -280,7 +300,7 @@ class CheckActionPins(unittest.TestCase):
             "  a:\n"
             "    steps: []\n"
         )
-        errors, _ = self.check(body)
+        errors = self.check_and_scan(body)
         self.assertTrue(any("anchor or alias `&t`" in e for e in errors), errors)
         self.assertTrue(any("anchor or alias `*t`" in e for e in errors), errors)
 
@@ -342,7 +362,7 @@ class CheckActionPins(unittest.TestCase):
             "  a:\n"
             "    steps: []\n"
         )
-        errors_flow, _ = self.check(flow_dup)
+        errors_flow = self.check_and_scan(flow_dup)
         self.assertTrue(
             any("unallowlisted write permission `contents: write` in top-level" in e for e in errors_flow),
             errors_flow,
@@ -357,7 +377,7 @@ class CheckActionPins(unittest.TestCase):
             "  a:\n"
             "    steps: []\n"
         )
-        errors_block, _ = self.check(block_dup)
+        errors_block = self.check_and_scan(block_dup)
         self.assertTrue(
             any("unallowlisted write permission `contents: write` in top-level" in e for e in errors_block),
             errors_block,
@@ -375,7 +395,7 @@ class CheckActionPins(unittest.TestCase):
             "  a:\n"
             "    steps: []\n"
         )
-        errors, _ = self.check(body)
+        errors = self.check_and_scan(body)
         self.assertTrue(any("anchor or alias `&a`" in e for e in errors), errors)
         self.assertTrue(any("anchor or alias `*a`" in e for e in errors), errors)
 
@@ -386,7 +406,7 @@ class CheckActionPins(unittest.TestCase):
             "permissions: {}\njobs:\n  a:\n    steps:\n      - !!str uses: actions/checkout@main\n",
         ):
             with self.subTest(body=body):
-                errors, _ = self.check(body)
+                errors = self.check_and_scan(body)
                 self.assertTrue(
                     any("malformed or tagged `uses:`" in e for e in errors),
                     errors,
@@ -401,7 +421,7 @@ class CheckActionPins(unittest.TestCase):
             "  a:\n"
             "    steps: []\n"
         )
-        errors, _ = self.check(body)
+        errors = self.check_and_scan(body)
         self.assertTrue(any("complex mapping key `?`" in e for e in errors), errors)
 
     def test_step_name_containing_persist_credentials_false_does_not_satisfy_checkout(self):
@@ -592,7 +612,7 @@ class StrictSubset(WorkflowCase):
             STEPS + "      - run: |\n            echo\n          uses: evil/action@v1\n",
             "indented less than the scalar's first line and more than its key",
         )
-        self.assertRefused(STEPS + "      - run: |\n          echo\n\t  uses: evil/action@v1\n", "a tab before the first non-space character")
+        self.assertRefused(STEPS + "      - run: |\n          echo\n\t  uses: evil/action@v1\n", "a tab character outside block scalar text")
         self.assertRefused(STEPS + "      - |\n        text\n", "a block scalar as a sequence entry")
 
     def test_block_scalar_is_never_a_security_relevant_value(self):
@@ -948,7 +968,7 @@ class CrossCheck(WorkflowCase):
         )
 
     def with_reference(self, fake):
-        return mock.patch.object(cap, "reference_parsers", lambda: [("FakeYAML 1", fake, None)])
+        return mock.patch.object(cap, "reference_parsers", lambda *roots: [("FakeYAML 1", fake, None)])
 
     def test_agreement_adds_nothing(self):
         with self.with_reference(FakeYaml(documents=[self.reference()])):
@@ -967,7 +987,7 @@ class CrossCheck(WorkflowCase):
 
     def test_absence_is_reported_and_can_be_made_fatal(self):
         self.write(self.BODY)
-        with mock.patch.object(cap, "reference_parsers", lambda: []):
+        with mock.patch.object(cap, "reference_parsers", lambda *roots: []):
             with mock.patch.dict(os.environ, {cap.REQUIRE_PYYAML_ENV: ""}):
                 status, output = self.main()
                 self.assertEqual(status, 0)
@@ -980,6 +1000,630 @@ class CrossCheck(WorkflowCase):
             status, output = self.main()
             self.assertEqual(status, 0)
             self.assertIn("cross-check: each file the strict parser accepts is also read by FakeYAML 1", output)
+
+
+COMPOSITE_BAD = (
+    "name: x\n"
+    "description: d\n"
+    "runs:\n"
+    "  using: composite\n"
+    "  steps:\n"
+    "    - uses: evil/action@main\n"
+    "    - uses: actions/checkout@v4\n"
+)
+COMPOSITE_BAD_MESSAGES = [
+    "`evil/action` is pinned to `main`, not a 40-hex commit SHA",
+    "`actions/checkout` is pinned to `v4`, not a 40-hex commit SHA",
+    "actions/checkout without `persist-credentials: false`",
+]
+COMPOSITE_GOOD = (
+    "name: x\n"
+    "description: d\n"
+    "runs:\n"
+    "  using: composite\n"
+    "  steps:\n"
+    f"    - uses: actions/checkout@{SHA} # v7.0.1\n"
+    "      with:\n"
+    "        persist-credentials: false\n"
+    "    - run: echo ok\n"
+    "      shell: bash\n"
+)
+
+
+class LocalActions(WorkflowCase):
+    """A `uses: ./path` is followed: what it names is read and held to the `uses` rules."""
+
+    def put(self, relative: str, body: str) -> Path:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body.encode("utf-8"))
+        return path
+
+    def run_main(self) -> tuple[int, list[str], str]:
+        status, output = self.main()
+        errors = [
+            line.split(": ", 2)[2] for line in output.splitlines() if line.startswith("error: ")
+        ]
+        return status, errors, output
+
+    def test_composite_action_named_by_a_workflow_is_read(self):
+        self.write(STEPS + "      - uses: ./.github/actions/x\n")
+        action = self.put(".github/actions/x/action.yml", COMPOSITE_BAD)
+        status, errors, output = self.run_main()
+        self.assertEqual(status, 1)
+        self.assertEqual(errors, COMPOSITE_BAD_MESSAGES)
+        self.assertIn(f"error: {action}:6: ", output)
+        self.assertIn("checked 1 workflow file(s) and 1 local action file(s): 3 error(s)", output)
+        action.write_text(COMPOSITE_GOOD, encoding="utf-8")
+        status, errors, output = self.run_main()
+        self.assertEqual((status, errors), (0, []), output)
+        self.assertIn("checked 1 workflow file(s) and 1 local action file(s): 0 error(s), 0 warning(s)", output)
+
+    def test_action_outside_dot_github_is_read_when_a_workflow_names_it(self):
+        self.write(STEPS + "      - uses: ./tools/act\n")
+        self.put("tools/act/action.yaml", COMPOSITE_BAD)
+        status, errors, _ = self.run_main()
+        self.assertEqual((status, errors), (1, COMPOSITE_BAD_MESSAGES))
+
+    def test_action_at_the_repository_root_is_read(self):
+        self.write(STEPS + "      - uses: ./\n")
+        self.put("action.yml", COMPOSITE_BAD)
+        status, errors, _ = self.run_main()
+        self.assertEqual((status, errors), (1, COMPOSITE_BAD_MESSAGES))
+
+    def test_action_under_dot_github_is_read_even_when_nothing_names_it(self):
+        self.write(HEAD)
+        self.put(".github/actions/deep/er/action.yml", COMPOSITE_BAD)
+        self.put(".github/actions/other/Action.YAML", COMPOSITE_BAD)
+        status, errors, output = self.run_main()
+        self.assertEqual((status, errors), (1, COMPOSITE_BAD_MESSAGES * 2))
+        self.assertIn("and 2 local action file(s)", output)
+
+    def test_action_named_by_an_action_is_read(self):
+        self.write(STEPS + "      - uses: ./one\n")
+        self.put("one/action.yml", "runs:\n  using: composite\n  steps:\n    - uses: ./two\n")
+        self.put("two/action.yml", COMPOSITE_BAD)
+        status, errors, output = self.run_main()
+        self.assertEqual((status, errors), (1, COMPOSITE_BAD_MESSAGES))
+        self.assertIn("and 2 local action file(s)", output)
+
+    def test_both_spellings_of_the_action_file_are_read(self):
+        self.write(STEPS + "      - uses: ./one\n")
+        self.put("one/action.yml", COMPOSITE_GOOD)
+        self.put("one/action.yaml", COMPOSITE_BAD)
+        status, errors, _ = self.run_main()
+        self.assertEqual((status, errors), (1, COMPOSITE_BAD_MESSAGES))
+
+    def test_action_file_outside_the_strict_subset_is_refused(self):
+        self.write(STEPS + "      - uses: ./one\n")
+        self.put("one/action.yml", 'name: "a\nx: |\n  "\n' + COMPOSITE_BAD.split("\n", 1)[1])
+        status, errors, _ = self.run_main()
+        self.assertEqual(status, 1)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("unsupported YAML construct: a double-quoted scalar that is not closed", errors[0])
+
+    def test_action_file_is_not_held_to_the_workflow_only_rules(self):
+        # No `permissions:` and no `on:` in an action file; the legacy scanner is not run on it.
+        self.write(STEPS + "      - uses: ./one\n")
+        self.put("one/action.yml", COMPOSITE_GOOD)
+        self.assertEqual(self.run_main()[:2], (0, []))
+
+    def test_reference_without_an_action_file_is_an_error(self):
+        self.put("empty/README", "x\n")
+        self.put("docker-only/Dockerfile", "FROM scratch\n")
+        for ref, needle in (
+            ("./missing", "names no directory of this repository"),
+            ("./empty", "holds no `action.yml` or `action.yaml`"),
+            ("./docker-only", "holds no `action.yml` or `action.yaml`"),
+            ("./empty/README", "names a file"),
+        ):
+            with self.subTest(ref=ref):
+                messages = self.messages(STEPS + f"      - uses: {ref}\n")
+                self.assertEqual(len(messages), 1, messages)
+                self.assertIn(needle, messages[0])
+
+    def test_oversized_action_file_is_refused_without_being_parsed(self):
+        self.write(STEPS + "      - uses: ./one\n")
+        padding = "# padding\n" * (cap.MAX_FILE_BYTES // 10)
+        action = self.put("one/action.yml", COMPOSITE_GOOD + padding)
+        self.assertGreater(action.stat().st_size, cap.MAX_FILE_BYTES)
+        with mock.patch.object(cap, "parse_strict", wraps=cap.parse_strict) as parsed:
+            status, errors, _ = self.run_main()
+        self.assertEqual(status, 1)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(f"the file is larger than {cap.MAX_FILE_BYTES} bytes", errors[0])
+        self.assertEqual(parsed.call_count, 1, "the oversized action file was parsed")
+
+    def test_action_file_the_runner_would_not_read_is_an_error(self):
+        # The runner opens `action.yml`, then `action.yaml`, by those exact names, and
+        # then a `Dockerfile`. On Linux `Action.yml` is not read, so this directory runs
+        # its Dockerfile while the checker would have read the composite action.
+        self.put("one/Action.yml", COMPOSITE_GOOD)
+        self.put("one/Dockerfile", "FROM scratch\n")
+        messages = self.messages(STEPS + "      - uses: ./one\n")
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("`one/Action.yml`", messages[0])
+        self.assertIn("rename it to `action.yml` or `action.yaml`", messages[0])
+        self.put("two/action.yml", COMPOSITE_GOOD)
+        self.put("two/ACTION.YAML", COMPOSITE_GOOD)
+        messages = self.messages(STEPS + "      - uses: ./two\n")
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("`two/ACTION.YAML`", messages[0])
+
+    def test_reference_that_leaves_or_respells_the_path_is_an_error(self):
+        self.put("one/action.yml", COMPOSITE_GOOD)
+        for ref, needle in (
+            ("./one/../one", "a `..` segment"),
+            ("./..", "a `..` segment"),
+            ("./one@v1", "takes no `@ref`"),
+        ):
+            with self.subTest(ref=ref):
+                messages = self.messages(STEPS + f"      - uses: {ref}\n")
+                self.assertEqual(len(messages), 1, messages)
+                self.assertIn(needle, messages[0])
+        self.assertEqual(self.messages(STEPS + "      - uses: ./one\n"), [])
+        self.assertEqual(self.messages(STEPS + "      - uses: .//one/./\n"), [])
+
+    def test_reference_through_a_symbolic_link_is_an_error(self):
+        outside = tempfile.TemporaryDirectory(prefix="pins-outside-")
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / "action.yml").write_text(COMPOSITE_GOOD, encoding="utf-8")
+        os.symlink(outside.name, self.root / "linked")
+        self.put("real/action.yml", COMPOSITE_GOOD)
+        os.symlink(self.root / "real" / "action.yml", self.root / "real" / "action.yaml")
+        self.assertIn("passes through a symbolic link", self.messages(STEPS + "      - uses: ./linked\n")[0])
+        self.assertIn("is a symbolic link", self.messages(STEPS + "      - uses: ./real\n")[0])
+
+    def test_reusable_workflow_reference_must_name_a_workflow_that_is_checked(self):
+        self.write(CRAFTED_CONTROL, name="other.yml")
+        body = HEAD.replace("    runs-on: ubuntu-24.04\n", "    uses: ./.github/workflows/other.yml\n")
+        self.assertEqual(self.messages(body), [])
+        messages = self.messages(body.replace("other.yml", "absent.yml"))
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("names no directory of this repository", messages[0])
+
+    def test_reference_in_a_file_outside_a_repository_layout_is_an_error(self):
+        path = self.root / "loose.yml"
+        path.write_text(STEPS + "      - uses: ./one\n", encoding="utf-8")
+        errors, _ = cap.check_file(path)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("cannot be resolved", errors[0])
+
+
+class ReviewFindings(WorkflowCase):
+    def test_workflow_named_only_by_its_suffix_is_checked(self):
+        self.write(CRAFTED_CONTROL, name=".yml")
+        self.write(CRAFTED_CONTROL, name=".yaml")
+        self.write(CRAFTED_CONTROL, name=".YML.txt")
+        self.assertEqual([p.name for p in cap.workflow_files(self.root)], [".yaml", ".yml"])
+        status, output = self.main()
+        self.assertEqual(status, 1)
+        self.assertIn("checked 2 workflow file(s): 8 error(s), 0 warning(s)", output)
+
+    def test_dot_git_repository_suffix_is_refused(self):
+        for ref in (f"actions/checkout.git@{SHA}", f"actions/checkout.GIT@{SHA}", f"actions/checkout.git/sub@{SHA}"):
+            with self.subTest(ref=ref):
+                messages = self.messages(STEPS + f"      - uses: {ref} # v7.0.1\n")
+                self.assertEqual(len(messages), 1, messages)
+                self.assertIn("ends in `.git`", messages[0])
+        # Not the repository segment: a path inside the repository may end in `.git`.
+        self.assertEqual(self.messages(STEPS + f"      - uses: owner/repo/tools.git@{SHA} # v1.0.0\n"), [])
+
+    def test_docker_scheme_is_recognised_whatever_its_case(self):
+        digest = "0" * 64
+        for ref in ("Docker://alpine:3.20", f"DOCKER://alpine@{SHA}", f"Docker://alpine@sha256:{digest}"):
+            with self.subTest(ref=ref):
+                messages = self.messages(STEPS + f"      - uses: {ref}\n")
+                self.assertTrue(messages, ref)
+                self.assertTrue(any("docker" in m for m in messages), messages)
+        self.assertEqual(self.messages(STEPS + f"      - uses: docker://alpine@sha256:{digest}\n"), [])
+
+    def test_no_workflows_is_a_failure_unless_allowed(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cap.main(["check", str(self.root)]), 1)
+            self.assertEqual(cap.main(["check", str(self.root / "absent")]), 1)
+            (self.root / ".github" / "workflows").mkdir(parents=True)
+            (self.root / ".github" / "workflows" / "notes.txt").write_text("x\n", encoding="utf-8")
+            self.assertEqual(cap.main(["check", str(self.root)]), 1)
+            self.assertIn("error: no workflow files under", out.getvalue())
+            self.assertIn("--allow-no-workflows", out.getvalue())
+            self.assertEqual(cap.main(["check", "--allow-no-workflows", str(self.root)]), 0)
+            self.assertEqual(cap.main(["check", str(self.root), "--allow-no-workflows"]), 0)
+            self.assertEqual(cap.main(["check", "--no-such-option", str(self.root)]), 2)
+            self.assertEqual(cap.main(["check", str(self.root), str(self.root)]), 2)
+
+    def test_allowing_no_workflows_does_not_allow_errors(self):
+        self.write(CRAFTED_CONTROL)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cap.main(["check", "--allow-no-workflows", str(self.root)]), 1)
+
+    def test_oversized_file_is_refused_without_being_scanned(self):
+        body = (STEPS + "      - uses: evil/action@v1\n").encode("utf-8")
+        padding = b"# padding\n" * ((cap.MAX_FILE_BYTES - len(body)) // 10 + 1)
+        path = self.write(body + padding)
+        self.assertGreater(path.stat().st_size, cap.MAX_FILE_BYTES)
+        with mock.patch.object(cap, "scan_lines", side_effect=AssertionError("scanned")):
+            with mock.patch.object(cap, "parse_strict", side_effect=AssertionError("parsed")):
+                errors, _ = cap.check_file(path)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(f"is larger than {cap.MAX_FILE_BYTES} bytes", errors[0])
+        # At the limit the file is read as usual.
+        exact = body + b"#" * (cap.MAX_FILE_BYTES - len(body) - 1) + b"\n"
+        self.assertEqual(len(exact), cap.MAX_FILE_BYTES)
+        with mock.patch.object(cap, "scan_lines", lambda *args: None):
+            self.assertEqual(self.messages(exact), [UNPINNED])
+
+    def test_the_size_cap_bounds_the_scanner_and_fits_real_workflows(self):
+        # On a file the strict parser accepts, the line scanner is still quadratic: many
+        # checkout `uses:` keys nested in one step took 1.8 s at 128 KiB and 6.8 s at
+        # 250 KiB when this was written. The cap keeps that worst case near a second
+        # and still leaves room for four times the largest workflow of this repository.
+        self.assertLessEqual(cap.MAX_FILE_BYTES, 128 * 1024)
+        largest = max(path.stat().st_size for path in cap.workflow_files(REPOSITORY))
+        self.assertGreaterEqual(cap.MAX_FILE_BYTES, 4 * largest, largest)
+
+    def test_a_file_the_strict_parser_refuses_is_not_scanned_line_by_line(self):
+        # The line scanner is quadratic on some files (a step of many checkout lines
+        # takes it about 45 seconds at 250 KiB). A file the strict parser refuses has
+        # already failed, so the scanner could only add errors to a failure; it is
+        # not run on it. A file the strict parser reads is still scanned.
+        with mock.patch.object(cap, "scan_lines", side_effect=AssertionError("scanned")):
+            messages = self.messages(CRAFTED_BYPASS)
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("unsupported YAML construct: a double-quoted scalar that is not closed", messages[0])
+        quadratic = STEPS + "      - name: x\n" + f"        uses: actions/checkout@{SHA}\n" * 1000
+        self.assertLess(len(quadratic), cap.MAX_FILE_BYTES)
+        with mock.patch.object(cap, "scan_lines", side_effect=AssertionError("scanned")):
+            messages = self.messages(quadratic)
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("a duplicate mapping key `uses`", messages[0])
+        with mock.patch.object(cap, "scan_lines", wraps=cap.scan_lines) as scanned:
+            self.assertEqual(len(self.messages(CRAFTED_CONTROL)), 4)
+        self.assertEqual(scanned.call_count, 1)
+
+    def test_only_lower_case_false_satisfies_persist_credentials(self):
+        step = f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n          persist-credentials: "
+        persist = ["actions/checkout without `persist-credentials: false`"]
+        for spelling in ("False", "FALSE", "no", "off", "0", "'False'", "~"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.messages(STEPS + step + spelling + "\n"), persist)
+        for spelling in ("false", "'false'", '"false"'):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.messages(STEPS + step + spelling + "\n"), [])
+
+    def test_tab_inside_block_scalar_text_is_accepted(self):
+        body = (
+            STEPS
+            + "      - run: |\n"
+            + "          if true; then\n"
+            + "          \techo indented with a tab\n"
+            + "          \t\n"
+            + "            \techo deeper\n"
+            + "          fi\n"
+            + "      - uses: evil/action@v1\n"
+        )
+        self.assertEqual(self.messages(body), [UNPINNED])
+        root, _ = cap.parse_strict(body)
+        run = root.entries[-1][2].entries[0][2].entries[-1][2].items[0].entries[0][2]
+        self.assertEqual(
+            run.value, "if true; then\n\techo indented with a tab\n\t\n  \techo deeper\nfi"
+        )
+
+    def test_tab_where_a_block_scalar_indentation_is_decided_is_refused(self):
+        first = STEPS + "      - run: |\n          \techo\n      - uses: evil/action@v1\n"
+        self.assertRefused(first, "a tab that starts the first text line of a block scalar")
+        shallow = STEPS + "      - run: |\n          echo\n         \techo\n      - uses: evil/action@v1\n"
+        self.assertRefused(shallow, "a line inside a block scalar indented less")
+        outside = STEPS + "      - run: |\n          echo\n      \t- uses: evil/action@v1\n"
+        self.assertRefused(outside, "a tab character outside block scalar text")
+        column0 = STEPS + "      - run: |\n          echo\n\techo\n      - uses: evil/action@v1\n"
+        self.assertRefused(column0, "a tab character outside block scalar text")
+
+    def test_refusals_say_what_to_write_instead(self):
+        for body, hint in (
+            (HEAD + '    name: "a\n      b"\n', "close the quote on the line that opens it"),
+            (HEAD + "    name: a\n      b\n", "write the value on one line"),
+            (HEAD + "    env: &e\n      A: b\n", "write the value out where it is used"),
+            (HEAD + "    name: !!str a\n", "remove the tag"),
+            ("---\n" + HEAD, "delete the marker line"),
+            (HEAD.replace("\n", "\r\n"), "convert the file to LF line endings"),
+            (HEAD + "\tname: a\n", "indent with spaces"),
+            (STEPS + "      - run: |2\n          echo\n", "remove the digit"),
+            (HEAD + "    ? name\n    : a\n", "write `key: value`"),
+        ):
+            with self.subTest(hint=hint):
+                self.assertRefused(body, hint)
+
+    # The advice after the last `; ` of a refusal starts with one of these.
+    INSTEAD = frozenset({
+        "write", "delete", "remove", "quote", "close", "indent", "use", "save", "convert", "put",
+        "begin", "start", "flatten", "rename", "replace", "name", "commit", "split", "move", "add",
+    })
+
+    def assertSaysWhatToWrite(self, message: str) -> None:
+        what, separator, instead = message.rpartition("; ")
+        self.assertTrue(separator and what, f"no `; <what to write instead>` in: {message}")
+        self.assertIn(instead.split(" ", 1)[0], self.INSTEAD, f"not advice on what to write: {message}")
+
+    def test_every_refusal_ends_by_saying_what_to_write_instead(self):
+        # One file per place where the strict parser, the file reader or the local
+        # reference check refuses a file; then every refusal in the recorded corpus.
+        nested_maps = "".join(" " * i + "k:\n" for i in range(45)) + " " * 45 + "k: v\n"
+        nested_seqs = "k:\n" + "".join(" " * (2 * i + 1) + "- k:\n" for i in range(25))
+        (self.root / "empty").mkdir()
+        (self.root / "empty" / "README").write_text("x\n", encoding="utf-8")
+        cases = [
+            # characters and bytes
+            (HEAD.replace("\n", "\r\n"), "a carriage return (U+000D)"),
+            (HEAD + "    name: a\x85b\n", "NEL (U+0085)"),
+            (HEAD + "    name: a\u2028b\n", "LINE SEPARATOR (U+2028)"),
+            (HEAD + "    name: a\u2029b\n", "PARAGRAPH SEPARATOR (U+2029)"),
+            ("\ufeff" + HEAD, "a byte order mark (U+FEFF)"),
+            (HEAD + "    name: a\x00\n", "a NUL character (U+0000)"),
+            (HEAD + "    name: a\x0bb\n", "the control character U+000B"),
+            (HEAD + "    name: a\u200bb\n", "the character U+200B"),
+            (HEAD.encode("utf-8") + b"# \xe9\n", "byte 0xe9 is not valid UTF-8"),
+            # structure
+            (HEAD + "\tname: a\n", "a tab character outside block scalar text"),
+            ("---\n" + HEAD, "a document marker `---`"),
+            ("...\n" + HEAD, "a document marker `...`"),
+            (HEAD + '    "na me": a\n', "a quoted mapping key with an escape"),
+            (HEAD + "    [a]: b\n", "a flow collection where a mapping key is expected"),
+            (HEAD + "    na me: a\n", "expected `key:`"),
+            ("# only a comment\n", "an empty document"),
+            (nested_maps, "nesting deeper than"),
+            (nested_seqs, "nesting deeper than"),
+            ("on: push\nk: " + "[" * 45 + "]" * 45 + "\n", "nesting deeper than"),
+            (HEAD + "    name: a\n      b\n", "a line indented to column 6"),
+            (HEAD + "    - a\n", "a sequence entry where a mapping key is expected"),
+            (HEAD + "    runs-on: x\n", "a duplicate mapping key `runs-on`"),
+            (STEPS + "      - uses:evil/action@v1\n        with: 1\n", "after a sequence entry at column 6"),
+            (STEPS + "      -\n        uses: a\n", "a `-` with nothing after it"),
+            (STEPS + "      -  uses: a\n", "more than one space after `-`"),
+            (STEPS + "      - # c\n", "a `-` with only a comment after it"),
+            (STEPS + "      - |\n        text\n", "a block scalar as a sequence entry"),
+            (STEPS + "      - - a\n", "a sequence nested on the line of its parent entry"),
+            # scalars
+            (STEPS + '      - "uses ": a\n', "or a `:` after a complete value"),
+            (STEPS + '      - name: "x"# c\n', "after a complete value on the same line"),
+            (HEAD + "    name: &a x\n", "an anchor (`&name`)"),
+            (HEAD + "    name: *a\n", "an alias (`*name`)"),
+            (HEAD + "    name: !x a\n", "a tag (`!tag`, `!!type`)"),
+            (HEAD + "    name: ? a\n", "an explicit mapping key"),
+            (HEAD + "    name: %a\n", "a directive or a scalar that starts with `%`"),
+            (HEAD + "    name: @a\n", "the reserved indicator `@`"),
+            (HEAD + "    name: `a\n", "the reserved indicator `` ` ``"),
+            (HEAD + "    name: ,a\n", "a scalar that starts with `,`"),
+            (HEAD + "    name: ]\n", "an unbalanced `]`"),
+            (HEAD + "    name: }\n", "an unbalanced `}`"),
+            (HEAD + "    name: :a\n", "a scalar or key that starts with `:`"),
+            (HEAD + "    <<: {}\n", "a merge key (`<<`)"),
+            (HEAD + "    steps: - a\n", "a sequence entry (`- `) on the line of a mapping key"),
+            (HEAD + "    name: a: b\n", "`: ` inside a plain scalar"),
+            (HEAD + "    name: 'a\n", "a single-quoted scalar that is not closed"),
+            (HEAD + '    name: "a\n', "a double-quoted scalar that is not closed"),
+            (HEAD + '    name: "a\\\n', "a `\\` at the end of a line inside a double-quoted scalar"),
+            (HEAD + '    name: "\\xZZ"\n', "a malformed `\\x` escape"),
+            (HEAD + '    name: "\\uD800"\n', "not a Unicode scalar value"),
+            (HEAD + '    name: "\\q"\n', "an unknown escape `\\q`"),
+            (HEAD + '    name: "\\0"\n', "an escape in a double-quoted scalar that yields a NUL character"),
+            # block scalars
+            (STEPS + "      - run: |2\n          echo\n", "an explicit indentation indicator"),
+            (STEPS + "      - run: |x\n          echo\n", "an unsupported block scalar header"),
+            (STEPS + "      - run: |\n          \techo\n", "a tab that starts the first text line of a block scalar"),
+            (STEPS + "      - run: |\n" + " " * 20 + "\n          echo\n", "leading blank line holds more spaces"),
+            (STEPS + "      - run: |\n            echo\n          x\n", "indented less than the scalar's first line"),
+            (HEAD + "    |a: b\n", "a block scalar here"),
+            (HEAD + "    steps: [>]\n", "a block scalar here"),
+            # flow collections
+            (HEAD + "    steps: [a,# c\n      b]\n", "a `#` inside a flow collection that is not preceded by a space"),
+            (HEAD + "    steps: [a,\n", "a flow collection (`[` or `{`) that is never closed"),
+            (HEAD + "    steps: [\n  a ]\n", "not indented deeper than the key or `-` that owns it"),
+            (HEAD + "    with: { a }\n", "where a flow mapping needs `key: value`"),
+            (HEAD + "    with: { a: }\n", "flow mapping key `a` with no value on its line"),
+            (HEAD + "    steps: [a, ]\n", "a trailing comma or an empty entry"),
+            (HEAD + '    steps: ["a" b]\n', "where a flow collection needs `,` or `]`"),
+            (HEAD + "    steps: [&a x]\n", "an anchor (`&name`)"),
+            (HEAD + "    steps: [(x)]\n", "where a flow collection needs a value"),
+            # the file and the local references it makes
+            (STEPS + "      - uses: ./missing\n", "names no directory of this repository"),
+            (STEPS + "      - uses: ./empty\n", "holds no `action.yml` or `action.yaml`"),
+            (STEPS + "      - uses: ./empty/README\n", "names a file that is not a workflow"),
+            (STEPS + "      - uses: ./empty@v1\n", "takes no `@ref`"),
+            (STEPS + "      - uses: ./../x\n", "holds a `..` segment"),
+            ((HEAD + "#" * cap.MAX_FILE_BYTES + "\n").encode("utf-8"), "is larger than"),
+        ]
+        for body, needle in cases:
+            with self.subTest(needle=needle):
+                matching = [m for m in self.messages(body) if needle in m]
+                self.assertTrue(matching, (needle, self.messages(body)))
+                for message in matching:
+                    self.assertSaysWhatToWrite(message)
+        loose = self.root / "loose.yml"
+        loose.write_text(STEPS + "      - uses: ./one\n", encoding="utf-8")
+        for error in cap.check_file(loose)[0]:
+            self.assertSaysWhatToWrite(error.split(": ", 1)[1])
+        for name, data in differential_corpus():
+            for message in self.messages(data):
+                if message.startswith("unsupported YAML construct: "):
+                    with self.subTest(case=name):
+                        self.assertSaysWhatToWrite(message)
+
+
+PLANTED_YAML = (
+    "import os\n"
+    "open(os.environ['PLANTED_MARKER'], 'w').close()\n"
+    "__version__ = 'planted'\n"
+    "class SafeLoader: pass\n"
+    "class ScalarNode: pass\n"
+    "class MappingNode: pass\n"
+    "class SequenceNode: pass\n"
+    "def compose_all(text, Loader=None):\n"
+    "    raise RuntimeError('planted')\n"
+)
+
+
+class ReferenceParserOrigin(WorkflowCase):
+    """The reference parser is never a module from the script's directory or the repository."""
+
+    def run_copy(self, script_dir: Path, planted_in: Path, pythonpath: str = "") -> tuple[int, str, bool]:
+        script_dir.mkdir(parents=True, exist_ok=True)
+        script = script_dir / "check_action_pins.py"
+        script.write_bytes(Path(cap.__file__).read_bytes())
+        planted_in.mkdir(parents=True, exist_ok=True)
+        (planted_in / "yaml.py").write_text(PLANTED_YAML, encoding="utf-8")
+        marker = Path(self.tmp.name) / "planted-ran"
+        environment = dict(os.environ, PLANTED_MARKER=str(marker), PYTHONPATH=pythonpath)
+        environment.pop(cap.REQUIRE_PYYAML_ENV, None)
+        done = subprocess.run(
+            [sys.executable, "-S", str(script), str(self.root)],
+            capture_output=True, text=True, env=environment, cwd=str(self.root), check=False,
+        )
+        return done.returncode, done.stdout + done.stderr, marker.exists()
+
+    def test_module_planted_beside_the_script_is_not_run(self):
+        self.write(HEAD)
+        tools = self.root / "tools" / "ci"
+        status, output, ran = self.run_copy(tools, tools)
+        self.assertFalse(ran, "a yaml.py beside the script was executed")
+        self.assertEqual(status, 1, output)
+        self.assertIn("a module named `yaml`", output)
+        self.assertIn("refusing to use it as the reference parser", output)
+
+    def test_module_planted_in_the_repository_is_not_run(self):
+        self.write(HEAD)
+        elsewhere = tempfile.TemporaryDirectory(prefix="pins-script-")
+        self.addCleanup(elsewhere.cleanup)
+        planted = self.root / "vendor"
+        status, output, ran = self.run_copy(Path(elsewhere.name), planted, pythonpath=str(planted))
+        self.assertFalse(ran, "a yaml.py inside the checked repository was executed")
+        self.assertEqual(status, 1, output)
+        self.assertIn("refusing to use it as the reference parser", output)
+
+    def test_standard_library_is_not_shadowed_from_the_script_directory(self):
+        self.write(HEAD)
+        tools = self.root / "tools" / "ci"
+        tools.mkdir(parents=True)
+        marker = Path(self.tmp.name) / "shadow-ran"
+        (tools / "unicodedata.py").write_text(
+            f"open({str(marker)!r}, 'w').close()\nraise ImportError('shadow')\n", encoding="utf-8"
+        )
+        script = tools / "check_action_pins.py"
+        script.write_bytes(Path(cap.__file__).read_bytes())
+        done = subprocess.run(
+            [sys.executable, "-S", str(script), str(self.root)],
+            capture_output=True, text=True, cwd=str(self.root), check=False,
+            env={k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", cap.REQUIRE_PYYAML_ENV)},
+        )
+        self.assertFalse(marker.exists(), "a module beside the script shadowed the standard library")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_in_process_lookup_skips_untrusted_directories(self):
+        planted = self.root / "tools"
+        planted.mkdir()
+        (planted / "yaml.py").write_text("raise AssertionError('planted module was executed')\n", encoding="utf-8")
+        with mock.patch.object(sys, "path", [str(planted)] + [p for p in sys.path]):
+            with mock.patch.dict(sys.modules):
+                sys.modules.pop("yaml", None)
+                module, problem = cap.locate_reference(self.root)
+        self.assertIsNone(module)
+        self.assertIn("refusing to use it as the reference parser", problem)
+        with mock.patch.object(cap, "reference_problem", lambda *roots: problem):
+            self.assertIn(problem, self.messages(HEAD)[0])
+
+    def plant(self, directory: Path, names) -> Path:
+        """A module per name in `directory` that leaves a marker file if it is ever imported."""
+        markers = Path(self.tmp.name) / "markers"
+        markers.mkdir(exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            code = f"open({str(markers / name)!r}, 'w').close()\nraise ImportError('planted {name}')\n"
+            if name == "importlib":
+                (directory / name).mkdir(exist_ok=True)
+                (directory / name / "__init__.py").write_text(code, encoding="utf-8")
+            else:
+                (directory / f"{name}.py").write_text(code, encoding="utf-8")
+        return markers
+
+    def run_script(self, script: Path, *flags: str, pythonpath: str = "") -> subprocess.CompletedProcess:
+        environment = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", cap.REQUIRE_PYYAML_ENV)}
+        if pythonpath:
+            environment["PYTHONPATH"] = pythonpath
+        return subprocess.run(
+            [sys.executable, *flags, str(script), str(self.root)],
+            capture_output=True, text=True, cwd=str(self.root), env=environment, check=False,
+        )
+
+    # Every module the script imports by name, and `__future__`: `from __future__
+    # import ...` is an import too, and it runs before any statement of the file.
+    SHADOWED = ("__future__", "re", "pathlib", "typing", "codecs", "warnings", "unicodedata", "os", "importlib")
+
+    def test_nothing_beside_the_script_is_imported_in_its_place(self):
+        self.write(HEAD)
+        tools = self.root / "tools" / "ci"
+        markers = self.plant(tools, self.SHADOWED)
+        script = tools / "check_action_pins.py"
+        script.write_bytes(Path(cap.__file__).read_bytes())
+        for flags in (("-S",), ()):
+            with self.subTest(flags=flags):
+                done = self.run_script(script, *flags)
+                self.assertEqual(sorted(p.name for p in markers.iterdir()), [], done.stdout + done.stderr)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_the_repository_on_pythonpath_is_not_imported_from(self):
+        # `re`, `pathlib` and `typing` are imported by the checker; `datetime` and
+        # `base64` by PyYAML as it loads, where PyYAML is installed.
+        self.write(HEAD)
+        tools = self.root / "tools" / "ci"
+        tools.mkdir(parents=True)
+        script = tools / "check_action_pins.py"
+        script.write_bytes(Path(cap.__file__).read_bytes())
+        markers = self.plant(self.root, ("re", "pathlib", "typing", "datetime", "base64"))
+        for pythonpath in (str(self.root), "."):
+            with self.subTest(pythonpath=pythonpath):
+                done = self.run_script(script, pythonpath=pythonpath)
+                self.assertEqual(sorted(p.name for p in markers.iterdir()), [], done.stdout + done.stderr)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def trusted_directory(self) -> Path:
+        """A directory outside every tree the checker distrusts, as site-packages is."""
+        trusted = tempfile.TemporaryDirectory(prefix="pins-site-")
+        self.addCleanup(trusted.cleanup)
+        return Path(trusted.name)
+
+    def locate(self, *entries: Path):
+        with mock.patch.object(sys, "path", [str(entry) for entry in entries] + list(sys.path)):
+            with mock.patch.dict(sys.modules):
+                sys.modules.pop("yaml", None)
+                return cap.locate_reference(self.root)
+
+    def test_reference_module_that_resolves_into_the_tree_is_refused(self):
+        # A `yaml` on a trusted entry that is a symbolic link into the checked tree
+        # is code from the tree all the same.
+        markers = self.plant(self.root / "vendor" / "yaml", ())
+        (self.root / "vendor" / "yaml" / "__init__.py").write_text(
+            f"open({str(markers / 'yaml')!r}, 'w').close()\n", encoding="utf-8"
+        )
+        trusted = self.trusted_directory()
+        os.symlink(self.root / "vendor" / "yaml", trusted / "yaml")
+        module, problem = self.locate(trusted)
+        self.assertFalse((markers / "yaml").exists(), "a yaml package inside the tree was executed")
+        self.assertIsNone(module)
+        self.assertIsNotNone(problem)
+        self.assertIn("refusing to use it as the reference parser", problem)
+
+    def test_reference_module_imports_nothing_from_the_tree(self):
+        # The reference module comes from a trusted place, and so does everything it imports.
+        trusted = self.trusted_directory()
+        (trusted / "yaml").mkdir()
+        (trusted / "yaml" / "__init__.py").write_text("import pins_planted_dependency\n", encoding="utf-8")
+        markers = self.plant(self.root / "vendor", ("pins_planted_dependency",))
+        module, problem = self.locate(trusted, self.root / "vendor")
+        self.assertFalse((markers / "pins_planted_dependency").exists(), "PyYAML imported a module from the tree")
+        self.assertIsNone(module)
+        self.assertIsNone(problem)
 
 
 # ---------------------------------------------------------------------------
@@ -999,8 +1643,10 @@ class CrossCheck(WorkflowCase):
 #
 #   recorded  `fixtures/check_action_pins_oracle.json` holds PyYAML's verdict on
 #             every case of a fixed adversarial corpus. The corpus is rebuilt
-#             here, its digest must equal the recorded one, and the property is
-#             asserted against the recorded verdicts. Standard library only.
+#             here; one digest over the cases and their verdicts must equal
+#             the recorded one; and the property is asserted against the
+#             recorded verdicts twice, once as the gate runs and once with the
+#             line scanner switched off. Standard library only.
 #   live      with PyYAML importable, the verdicts are computed again and must
 #             equal the recorded ones; every file the strict parser accepts
 #             must give PyYAML the identical tree; and the same two checks run
@@ -1015,6 +1661,9 @@ ORACLE_PATH = Path(__file__).resolve().parent / "fixtures" / "check_action_pins_
 WRITE_ORACLE_ENV = "CHECK_ACTION_PINS_WRITE_ORACLE"
 FUZZ_SEED = 20261209
 FUZZ_CASES = 1500
+# Floors for the recorded-verdict test, a little under what the corpus gives
+# today, so that the corpus cannot quietly shrink into one that proves nothing.
+ORACLE_FLOOR = {"hostile": 900, "refused": 650, "judged by rule": 200, "clean and passed": 130}
 
 PINNED_REF_RE = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 DOCKER_REF_RE = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
@@ -1087,10 +1736,13 @@ def real_parser_verdict(yaml, data: bytes) -> str:
                         found.add("uses")
                     elif ref.startswith("./") or DOCKER_REF_RE.fullmatch(ref) or SLSA_REF_RE.fullmatch(ref):
                         pass
-                    elif not PINNED_REF_RE.fullmatch(ref):
+                    elif ref.lower().startswith("docker://") or not PINNED_REF_RE.fullmatch(ref):
                         found.add("uses")
-                    elif [p for p in re.split(r"[/\\]", ref.lower().split("@")[0]) if p][:2] == ["actions", "checkout"]:
-                        if keeps_credentials(entries):
+                    else:
+                        segments = [p for p in re.split(r"[/\\]", ref.lower().split("@")[0]) if p][:2]
+                        if segments[1:] and segments[1].endswith(".git"):
+                            segments[1] = segments[1][:-4]
+                        if segments == ["actions", "checkout"] and keeps_credentials(entries):
                             found.add("checkout")
                 walk(key)
                 walk(value)
@@ -1163,7 +1815,7 @@ CLEAN = (
     "        with: { python-version: '3.12' }\n"
     "  b:\n"
     "    needs: [a]\n"
-    "    uses: ./.github/workflows/other.yml\n"
+    f"    uses: octo/reusable/.github/workflows/build.yml@{SHA} # v1.0.0\n"
 )
 
 # Each case hides, or tries to hide, a violation behind one YAML construct.
@@ -1351,6 +2003,16 @@ HANDWRITTEN = {
     "ref/short-sha": STEPS + f"      - uses: actions/setup-go@{SHA[:39]} # v6.0.0\n",
     "ref/upper-sha": STEPS + f"      - uses: actions/setup-go@{SHA.upper()} # v6.0.0\n",
     "ref/docker-tag": STEPS + "      - uses: docker://alpine:3.20\n",
+    "ref/docker-scheme-case": STEPS + f"      - uses: DOCKER://alpine@{SHA}\n",
+    "ref/docker-scheme-case-digest": STEPS + "      - uses: Docker://alpine@sha256:" + "0" * 64 + "\n",
+    "ref/checkout-dot-git": STEPS + f"      - uses: actions/checkout.git@{SHA} # v7.0.1\n",
+    "ref/checkout-dot-git-case": STEPS + f"      - uses: Actions/Checkout.GIT@{SHA} # v7.0.1\n",
+    "persist/capitalised": STEPS + f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n          persist-credentials: False\n",
+    "block/tab-in-text": STEPS + "      - run: |\n          if true; then\n          \techo\n          fi\n      - uses: evil/action@v1\n",
+    "block/tab-first-line": STEPS + "      - run: |\n          \techo\n      - uses: evil/action@v1\n",
+    "block/tab-shallow-line": STEPS + "      - run: |\n          echo\n         \techo\n      - uses: evil/action@v1\n",
+    "block/tab-only-line": STEPS + "      - run: |\n          echo\n          \t\n\t\n          echo\n      - uses: evil/action@v1\n",
+    "block/tab-folded": STEPS + "      - run: >-\n          echo\n          \techo\n            \t echo\n      - uses: evil/action@v1\n",
 }
 
 
@@ -1436,8 +2098,92 @@ def _transformations():
     return per_line
 
 
-LINE_RE = re.compile(r"(?P<indent> *)(?P<dash>- )?(?P<key>[a-z-]+):(?: (?P<value>.*))?")
-LINE_BREAKS = {"cr": "\r", "crlf": "\r\n", "nel": "\x85", "ls": "\u2028", "ps": "\u2029", "ff": "\x0c", "vt": "\x0b"}
+LINE_RE = re.compile(r"(?P<indent> *)(?P<dash>- )?(?P<key>[a-z_-]+):(?: (?P<value>.*))?")
+LINE_BREAKS = {"cr": "\r", "crlf": "\r\n", "nel": "\x85", "ls": " ", "ps": " ", "ff": "\x0c", "vt": "\x0b"}
+
+# A workflow with nothing wrong in it. Every base below is this text with ONE
+# line changed, so that a hostile case has one violation and it sits on the
+# line the transformation rewrites: a checker that loses that line has nothing
+# else in the file to report, and the case fails.
+SKELETON = (
+    "name: CI\n"
+    "on: push\n"
+    "permissions:\n"
+    "  contents: read\n"
+    "jobs:\n"
+    "  build:\n"
+    "    name: plain\n"
+    "    runs-on: ubuntu-24.04\n"
+    "    permissions:\n"
+    "      issues: read\n"
+    "    steps:\n"
+    "      - name: first\n"
+    "        run: echo\n"
+    f"      - uses: actions/setup-python@{SHA}\n"
+    "      - name: last\n"
+    f"        uses: actions/checkout@{SHA}\n"
+    "        with:\n"
+    "          persist-credentials: false\n"
+)
+
+
+def _base(replace: dict[str, str | None], target: str) -> tuple[str, int]:
+    """SKELETON with whole lines replaced (None deletes); returns the text and the target's index."""
+    lines = []
+    for line in SKELETON.splitlines():
+        if line in replace:
+            if replace[line] is not None:
+                lines.extend(replace[line].split("\n"))
+        else:
+            lines.append(line)
+    for line in replace:
+        assert line in SKELETON.splitlines(), line
+    assert lines.count(target) == 1, target
+    return "\n".join(lines) + "\n", lines.index(target)
+
+
+# name -> (the one kind of violation a real parser reads in the base, text, index of the line).
+# Kind None: the base is clean, and a case is hostile only if the transformation makes it so.
+BASES: dict[str, tuple[str | None, str, int]] = {
+    "uses-entry": ("uses", *_base(
+        {f"      - uses: actions/setup-python@{SHA}": "      - uses: evil/action@v1"},
+        "      - uses: evil/action@v1")),
+    "uses-key": ("uses", *_base(
+        {"        run: echo": "        uses: evil/action@v1"}, "        uses: evil/action@v1")),
+    "uses-job": ("uses", *_base(
+        {"    runs-on: ubuntu-24.04": "    uses: evil/reusable/.github/workflows/w.yml@main"},
+        "    uses: evil/reusable/.github/workflows/w.yml@main")),
+    "permission-job": ("permissions", *_base(
+        {"      issues: read": "      issues: write"}, "      issues: write")),
+    "permission-top": ("permissions", *_base(
+        {"  contents: read": "  contents: write"}, "  contents: write")),
+    "permission-write-all": ("permissions", *_base(
+        {"permissions:": "permissions: write-all", "  contents: read": None}, "permissions: write-all")),
+    "permission-job-write-all": ("permissions", *_base(
+        {"    permissions:": "    permissions: write-all", "      issues: read": None},
+        "    permissions: write-all")),
+    "trigger-scalar": ("trigger", *_base({"on: push": "on: pull_request_target"}, "on: pull_request_target")),
+    "trigger-key": ("trigger", *_base(
+        {"on: push": "on:\n  workflow_run:\n    workflows: [x]"}, "  workflow_run:")),
+    "checkout-uses": ("checkout", *_base(
+        {"        with:": None, "          persist-credentials: false": None},
+        f"        uses: actions/checkout@{SHA}")),
+    # Clean bases. Hiding these lines from a real parser while the checker still
+    # reads them is the reverse attack: a `persist-credentials: false` or a
+    # `permissions:` that only the checker sees.
+    "persist-setting": (None, *_base({}, "          persist-credentials: false")),
+    "persist-with": (None, *_base({}, "        with:")),
+    "permissions-declared": (None, *_base({}, "permissions:")),
+    # Clean bases whose target carries no rule: respelling it should change nothing.
+    "benign-trigger": (None, *_base({}, "on: push")),
+    "benign-job-name": (None, *_base({}, "    name: plain")),
+    "benign-runs-on": (None, *_base({}, "    runs-on: ubuntu-24.04")),
+    "benign-step-name": (None, *_base({}, "      - name: first")),
+    "benign-run": (None, *_base({}, "        run: echo")),
+    "benign-top-scope": (None, *_base({}, "  contents: read")),
+    "benign-job-scope": (None, *_base({}, "      issues: read")),
+    "benign-pinned-uses": (None, *_base({}, f"      - uses: actions/setup-python@{SHA}")),
+}
 
 
 def differential_corpus() -> list[tuple[str, bytes]]:
@@ -1447,27 +2193,32 @@ def differential_corpus() -> list[tuple[str, bytes]]:
         for name, body in HANDWRITTEN.items()
     ]
     per_line = _transformations()
-    lines = CRAFTED_CONTROL.splitlines()
-    for index, line in enumerate(lines):
-        match = LINE_RE.fullmatch(line)
-        assert match is not None, line
+    for base, (_, text, index) in BASES.items():
+        lines = text.splitlines()
+        match = LINE_RE.fullmatch(lines[index])
+        assert match is not None, lines[index]
+        corpus.append((f"{base}/unchanged", text.encode("utf-8")))
         variants = per_line(
             match.group("indent"), match.group("dash") or "", match.group("key"), match.group("value") or ""
         )
-        for name, text in variants.items():
-            body = "\n".join(lines[:index] + [text] + lines[index + 1:]) + "\n"
-            corpus.append((f"line{index + 1:02d}/{name}", body.encode("utf-8")))
+        for name, variant in variants.items():
+            body = "\n".join(lines[:index] + [variant] + lines[index + 1:]) + "\n"
+            corpus.append((f"{base}/{name}", body.encode("utf-8")))
         for name, char in LINE_BREAKS.items():
-            body = "\n".join(lines[:index + 1]) + char + "\n".join(lines[index + 1:]) + "\n"
-            corpus.append((f"line{index + 1:02d}/ends-in-{name}", body.encode("utf-8")))
+            for where, at in (("before", index), ("after", index + 1)):
+                body = "\n".join(lines[:at]) + char + "\n".join(lines[at:]) + "\n"
+                corpus.append((f"{base}/{name}-{where}", body.encode("utf-8")))
     assert len({name for name, _ in corpus}) == len(corpus)
     return corpus
 
 
-def corpus_digest(corpus: list[tuple[str, bytes]]) -> str:
+def corpus_digest(corpus: list[tuple[str, bytes]], verdicts: dict[str, str]) -> str:
+    """One digest over every case and the verdict recorded for it."""
     digest = hashlib.sha256()
     for name, data in corpus:
-        digest.update(name.encode("utf-8") + b"\0" + str(len(data)).encode("ascii") + b"\0" + data)
+        verdict = verdicts.get(name, "")
+        for part in (name.encode("utf-8"), data, verdict.encode("utf-8")):
+            digest.update(str(len(part)).encode("ascii") + b"\0" + part)
     return digest.hexdigest()
 
 
@@ -1537,7 +2288,7 @@ class RealParserDifferential(WorkflowCase):
         super().setUp()
         # The property is about the checker alone: its own PyYAML cross-check is
         # switched off, so the result is the same with and without PyYAML.
-        patcher = mock.patch.object(cap, "reference_parsers", lambda: [])
+        patcher = mock.patch.object(cap, "reference_parsers", lambda *roots: [])
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -1546,18 +2297,35 @@ class RealParserDifferential(WorkflowCase):
         return json.loads(ORACLE_PATH.read_text(encoding="utf-8"))
 
     def pyyaml(self):
-        try:
-            import yaml
-        except ImportError:
+        # Through the checker's own lookup, so a `yaml` inside the repository is never run.
+        yaml, problem = cap.locate_reference(REPOSITORY)
+        self.assertIsNone(problem, problem)
+        if yaml is None:
             announce_missing_pyyaml(self)
         return yaml
 
-    def assertNeverPassed(self, name: str, data: bytes, verdict: str) -> bool:
-        """The property. Returns whether the checker passed the file."""
+    def strict_only(self, data: bytes) -> list[str]:
+        """The errors of the strict subset parser and the tree rules, with the line scanner off."""
+        with mock.patch.object(cap, "scan_lines", lambda *args: None):
+            return self.check(data)[0]
+
+    def assertNeverPassed(self, name: str, data: bytes, verdict: str) -> tuple[bool, list[str]]:
+        """The property, on both paths. Returns whether the checker passed the file, and
+        what the strict path said.
+
+        The combined path is what the gate runs. The strict path alone is what
+        a pass rests on, so it must hold the property with the line scanner
+        switched off; otherwise the scanner could be covering for it.
+        """
         errors, _ = self.check(data)
+        strict = self.strict_only(data)
         if verdict != "clean":
             self.assertTrue(errors, f"{name}: a real parser reads `{verdict}` and the checker passed it:\n{data!r}")
-        return not errors
+            self.assertTrue(
+                strict,
+                f"{name}: a real parser reads `{verdict}` and the strict parser alone passed it:\n{data!r}",
+            )
+        return not errors, strict
 
     def assertSameTree(self, yaml, name: str, data: bytes) -> bool:
         """Whatever the strict parser accepts, PyYAML must read as the identical tree."""
@@ -1579,29 +2347,71 @@ class RealParserDifferential(WorkflowCase):
             )
         return True
 
+    def test_each_base_has_exactly_one_violation_and_it_is_on_the_target_line(self):
+        verdicts = self.recorded()["verdicts"]
+        for base, (kind, text, index) in BASES.items():
+            with self.subTest(base=base):
+                strict = self.strict_only(text.encode("utf-8"))
+                if kind is None:
+                    self.assertEqual(verdicts[f"{base}/unchanged"], "clean")
+                    self.assertEqual((strict, self.check(text)[0]), ([], []))
+                else:
+                    self.assertEqual(verdicts[f"{base}/unchanged"], f"violations:{kind}")
+                    self.assertEqual(len(strict), 1, strict)
+                    self.assertIn(f":{index + 1}: ", strict[0])
+                    # Without that line the file is clean: nothing else in it is an error.
+                    lines = text.splitlines()
+                    if base == "checkout-uses":
+                        without = lines[:index - 1] + lines[index + 1:]
+                    elif base.startswith(("permission-write-all", "permission-job-write-all")):
+                        without = lines[:index] + [lines[index].replace("write-all", "read-all")] + lines[index + 1:]
+                    elif base == "trigger-key":
+                        without = lines[:index] + ["  push:"] + lines[index + 2:]
+                    elif base == "trigger-scalar":
+                        without = lines[:index] + ["on: push"] + lines[index + 1:]
+                    elif base.startswith("permission"):
+                        without = lines[:index] + [lines[index].replace("write", "read")] + lines[index + 1:]
+                    else:
+                        without = lines[:index] + lines[index + 1:]
+                    self.assertEqual(self.check("\n".join(without) + "\n")[0], [], base)
+
     def test_recorded_verdicts_of_a_real_parser_are_never_passed(self):
         recorded = self.recorded()
         corpus = differential_corpus()
-        self.assertEqual(
-            corpus_digest(corpus), recorded["corpus_sha256"],
-            f"the corpus changed; regenerate {ORACLE_PATH.name} (see the comment above ORACLE_PATH)",
-        )
         verdicts = recorded["verdicts"]
         self.assertEqual(sorted(verdicts), sorted(name for name, _ in corpus))
-        passed = []
+        self.assertEqual(
+            corpus_digest(corpus, verdicts), recorded["sha256"],
+            f"the corpus or a recorded verdict changed; regenerate {ORACLE_PATH.name} "
+            "(see the comment above ORACLE_PATH)",
+        )
+        passed, refused, judged = [], [], []
         for name, data in corpus:
             with self.subTest(case=name):
-                if self.assertNeverPassed(name, data, verdicts[name]):
+                ok, strict = self.assertNeverPassed(name, data, verdicts[name])
+                if ok:
                     passed.append(name)
-        # Not vacuous in either direction: most of the corpus is hostile, and the
-        # checker still passes the files that are plainly fine.
+                if verdicts[name] != "clean":
+                    if any(": unsupported YAML construct: " in error for error in strict):
+                        refused.append(name)
+                    else:
+                        judged.append(name)
+        # Not vacuous. Outside the two crafted files every hostile case has one
+        # violation, on the rewritten line. Some the strict parser refuses and
+        # some it reads and judges by rule; and it passes what is plainly fine.
         hostile = [name for name in verdicts if verdicts[name] != "clean"]
-        self.assertGreater(len(hostile), 500, len(hostile))
-        self.assertGreater(sum(1 for name in hostile if verdicts[name].startswith("violations:")), 250)
-        self.assertIn("clean", passed)
-        self.assertIn("permissions/read-all-quoted", passed)
-        self.assertIn("comment/write-in-comment", passed)
-        self.assertIn("block/text-only", passed)
+        self.assertGreaterEqual(len(hostile), ORACLE_FLOOR["hostile"], len(hostile))
+        self.assertGreaterEqual(len(refused), ORACLE_FLOOR["refused"], len(refused))
+        self.assertGreaterEqual(len(judged), ORACLE_FLOOR["judged by rule"], len(judged))
+        self.assertGreaterEqual(len(passed), ORACLE_FLOOR["clean and passed"], len(passed))
+        for name in passed:
+            self.assertEqual(verdicts[name], "clean", name)
+        for name in (
+            "clean", "permissions/read-all-quoted", "comment/write-in-comment", "block/text-only",
+            "benign-run/value-dq", "benign-step-name/key-sq", "persist-setting/value-sq",
+            "benign-job-name/comment-with-pipe", "benign-trigger/value-flow-sequence",
+        ) + tuple(f"{base}/unchanged" for base, (kind, _, _) in BASES.items() if kind is None):
+            self.assertIn(name, passed)
 
     def test_live_parser_agrees_on_the_corpus(self):
         yaml = self.pyyaml()
@@ -1614,7 +2424,7 @@ class RealParserDifferential(WorkflowCase):
                         "about": "PyYAML's verdict on each case of differential_corpus() in "
                         "test_check_action_pins.py. Generated; see the comment above ORACLE_PATH there.",
                         "generated_with": f"PyYAML {yaml.__version__}, yaml.SafeLoader (pure Python), compose_all",
-                        "corpus_sha256": corpus_digest(corpus),
+                        "sha256": corpus_digest(corpus, live),
                         "verdicts": live,
                     },
                     indent=1,
@@ -1629,7 +2439,7 @@ class RealParserDifferential(WorkflowCase):
             with self.subTest(case=name):
                 self.assertNeverPassed(name, data, live[name])
                 accepted += self.assertSameTree(yaml, name, data)
-        self.assertGreater(accepted, 60, accepted)
+        self.assertGreater(accepted, 150, accepted)
 
     def test_live_parser_agrees_on_random_mutations(self):
         yaml = self.pyyaml()
@@ -1646,7 +2456,7 @@ class RealParserDifferential(WorkflowCase):
             data = text.encode("utf-8")
             verdict = real_parser_verdict(yaml, data)
             name = f"seed {FUZZ_SEED}, mutation {number}"
-            passed += self.assertNeverPassed(name, data, verdict)
+            passed += self.assertNeverPassed(name, data, verdict)[0]
             accepted += self.assertSameTree(yaml, name, data)
             hostile += verdict != "clean"
         self.assertGreater(accepted, FUZZ_CASES // 10, accepted)
