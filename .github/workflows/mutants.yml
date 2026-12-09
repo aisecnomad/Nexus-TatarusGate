@@ -1,0 +1,427 @@
+# Mutation testing for the workspace crates (cargo-mutants).
+#
+# A pull request, or a merge group, that changes Rust code in a gated crate
+# must come with tests that catch every mutant cargo-mutants makes of the
+# lines it changes. Every workspace crate is gated except those named in
+# EXCLUDED below, so a crate added later is gated from its first change.
+# Only the changed lines are mutated (--in-diff), so the cost is one build and
+# test run per mutant of the change, not of the crate. The plan job lists
+# those mutants and splits them into shards of about fifty that run in
+# parallel. The gate job is the check to require: it runs on every pull
+# request and merge group, and passes only when the plan and every shard
+# succeeded, or when the change has no mutants at all.
+#
+# What the gate measures is whether the tests kill the mutants of the changed
+# code. It is no defence against a change that rewrites its own tests (or its
+# build scripts, or its Cargo configuration) to notice mutation; code review
+# is. cargo-mutants mutates function bodies in library and binary targets. It
+# does not mutate macro_rules! bodies, code outside functions such as const
+# and static initialisers, unsafe fns, build scripts, or items under
+# #[cfg(test)] or a test attribute.
+#
+# Every week, and on demand, a report-only run mutates the whole of each gated
+# crate and keeps mutants.out as an artifact, so that the gaps outside recent
+# changes are visible. It never fails on a surviving mutant.
+#
+# The tool is built from crates.io at an exact version with its own lockfile
+# (--locked), and mutants are built and tested in copies of the tree, never in
+# the checkout itself.
+name: Mutants
+
+on:
+  # No paths filter: the gate reports on every pull request and merge group,
+  # so that it can be a required check.
+  pull_request:
+  merge_group:
+  schedule:
+    # Weekly, Sunday early morning UTC.
+    - cron: '37 1 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: mutants-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Not -D warnings: it would apply to cargo-mutants' own build, and the
+  # mutated code is built with lints capped (--cap-lints) so that a warning
+  # cannot pass a mutant off as unviable.
+  RUSTFLAGS: ""
+  # No debug information: smaller build copies and faster links.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # The workspace crates that are not gated, each with its reason. Every
+  # other member of the workspace is gated, and a name here that is not a
+  # member fails the plan.
+  #   tatarus-devpki: the development certificate authority. Verified CI
+  #     allows it only as a dev-dependency, so none of its code ships.
+  EXCLUDED: >-
+    tatarus-devpki
+  # The plan gives each shard about this many mutants, in at most MAX_SHARDS
+  # shards. Each shard is one job with its own time limit.
+  MUTANTS_PER_SHARD: "50"
+  MAX_SHARDS: "16"
+
+jobs:
+  plan:
+    name: Plan the mutants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      packages: ${{ steps.packages.outputs.json }}
+      count: ${{ steps.count.outputs.count }}
+      shards: ${{ steps.count.outputs.shards }}
+      shard_count: ${{ steps.count.outputs.shard_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # A merge group's base can be several commits behind its head.
+          fetch-depth: 0
+      - name: The change, its Rust diff and the base configuration
+        id: diff
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/plan"
+          mkdir -p "$plan"
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              # actions/checkout checks out GitHub's test merge of the pull
+              # request into its base. Its first parent is that base, so this
+              # diff is what the pull request changes in the tree under test.
+              git rev-parse --verify --quiet 'HEAD^2' > /dev/null || {
+                echo "::error::HEAD is not the test merge of a pull request"
+                exit 1
+              }
+              base=$(git rev-parse 'HEAD^1')
+              ;;
+            merge_group)
+              # The group's head is its base with every queued pull request
+              # ahead of it merged, so this diff covers all of them.
+              if [[ ! "$MERGE_GROUP_BASE" =~ ^[0-9a-f]{40}$ ]] ||
+                ! git merge-base --is-ancestor "$MERGE_GROUP_BASE" HEAD; then
+                echo "::error::The merge group's base ($MERGE_GROUP_BASE) is not an ancestor of HEAD"
+                exit 1
+              fi
+              base=$MERGE_GROUP_BASE
+              ;;
+          esac
+          # --text and --no-textconv: no .gitattributes in the change (such
+          # as `*.rs -diff`) can turn a Rust file into "Binary files ...
+          # differ" without hunks, which would leave nothing to mutate.
+          # core.quotePath=false writes non-ASCII file names as they are, so
+          # that cargo-mutants can match them to the tree.
+          git -c core.quotePath=false diff --text --no-textconv --no-ext-diff --no-color --no-renames \
+            "$base" HEAD -- '*.rs' > "$plan/rust.diff"
+          if grep -q '^Binary files' "$plan/rust.diff"; then
+            echo "::error::git diff shows a Rust file as binary, so the gate cannot see what changed in it"
+            grep '^Binary files' "$plan/rust.diff"
+            exit 1
+          fi
+          # Exclusions are the maintainer's, not the change's: they go into
+          # .cargo/mutants.toml on the base branch. The added lines are joined
+          # without white space, so an attribute split over lines is found.
+          added=$(LC_ALL=C awk '/^diff --git /{hunk=0; next} /^@@ /{hunk=1; next} hunk && /^\+/{print substr($0, 2)}' "$plan/rust.diff")
+          squeezed=$(LC_ALL=C tr -d '[:space:]' <<< "$added")
+          if [[ "$squeezed" == *mutants::skip* ]]; then
+            echo "::error::This change adds mutants::skip to Rust code. Exclusions from the mutants gate go into .cargo/mutants.toml on the base branch, under the maintainer's policy."
+            LC_ALL=C grep -n 'mutants\|skip' <<< "$added" || true
+            exit 1
+          fi
+          # The only cargo-mutants configuration the gate reads is the base
+          # commit's .cargo/mutants.toml. A change to that file in the pull
+          # request takes effect once it is merged, not for its own gate.
+          if git cat-file -e "$base:.cargo/mutants.toml" 2> /dev/null; then
+            git cat-file blob "$base:.cargo/mutants.toml" > "$plan/mutants.toml"
+            echo "cargo-mutants reads .cargo/mutants.toml from the base commit $base"
+          else
+            echo "The base commit has no .cargo/mutants.toml; cargo-mutants runs with --no-config"
+          fi
+          if [ -s "$plan/rust.diff" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            # The stat of the diff itself: git diff --stat ignores --text.
+            git -c core.quotePath=false apply --stat "$plan/rust.diff"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "No Rust source changes; nothing to mutate."
+          fi
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain.
+      - run: rustup show active-toolchain && cargo --version
+      - name: The gated crates
+        id: packages
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/plan"
+          mkdir -p "$plan"
+          cargo metadata --no-deps --format-version 1 --locked > "$RUNNER_TEMP/metadata.json"
+          jq -r '.packages[].name' "$RUNNER_TEMP/metadata.json" | sort > "$RUNNER_TEMP/members.txt"
+          tr -s ' ' '\n' <<< "$EXCLUDED" | sed '/^$/d' | sort > "$RUNNER_TEMP/excluded.txt"
+          stale=$(comm -13 "$RUNNER_TEMP/members.txt" "$RUNNER_TEMP/excluded.txt")
+          if [ -n "$stale" ]; then
+            echo "::error::EXCLUDED in mutants.yml names crates that are not workspace members: $stale"
+            exit 1
+          fi
+          comm -23 "$RUNNER_TEMP/members.txt" "$RUNNER_TEMP/excluded.txt" > "$plan/packages.txt"
+          echo "$(wc -l < "$plan/packages.txt") gated crates:"
+          cat "$plan/packages.txt"
+          echo "json=$(jq -Rnc '[inputs]' "$plan/packages.txt")" >> "$GITHUB_OUTPUT"
+      - name: Install cargo-mutants 27.1.0
+        if: steps.diff.outputs.rust == 'true'
+        run: cargo install --locked cargo-mutants --version =27.1.0
+      - name: Count the mutants of the change and shard them
+        id: count
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/plan"
+          count=0
+          if [ -s "$plan/rust.diff" ] && [ -s "$plan/packages.txt" ]; then
+            args=()
+            while IFS= read -r package; do
+              args+=(--package "$package")
+            done < "$plan/packages.txt"
+            if [ -f "$plan/mutants.toml" ]; then
+              args+=(--config "$plan/mutants.toml")
+            else
+              args+=(--no-config)
+            fi
+            # Listing needs no build. It prints nothing when the diff changes
+            # no code that cargo-mutants would mutate in the gated crates.
+            cargo mutants --list --json --in-diff "$plan/rust.diff" "${args[@]}" > "$RUNNER_TEMP/mutants.json"
+            if [ -s "$RUNNER_TEMP/mutants.json" ]; then
+              count=$(jq length "$RUNNER_TEMP/mutants.json")
+            fi
+          fi
+          shards=$(( (count + MUTANTS_PER_SHARD - 1) / MUTANTS_PER_SHARD ))
+          if [ "$shards" -lt 1 ]; then shards=1; fi
+          if [ "$shards" -gt "$MAX_SHARDS" ]; then
+            shards=$MAX_SHARDS
+            echo "::warning::$count mutants in $MAX_SHARDS shards is more than $MUTANTS_PER_SHARD a shard; a shard may run out of time"
+          fi
+          {
+            echo "count=$count"
+            echo "shard_count=$shards"
+            echo "shards=$(seq 0 $((shards - 1)) | jq -sc .)"
+          } >> "$GITHUB_OUTPUT"
+          echo "### cargo-mutants: $count mutants of the change, $shards shard(s)" >> "$GITHUB_STEP_SUMMARY"
+          echo "$count mutants of the change, in $shards shard(s)"
+      - name: Keep the plan for the shards
+        if: steps.count.outcome == 'success' && steps.count.outputs.count != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-plan
+          path: ${{ runner.temp }}/plan
+          if-no-files-found: error
+          retention-days: 7
+          # A re-run of the plan replaces it.
+          overwrite: true
+
+  mutants:
+    name: Mutants of the change, shard ${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}
+    needs: plan
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      # Every shard runs to the end, so that one run lists every survivor.
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The plan's diff, crates and configuration
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutants-plan
+          path: ${{ runner.temp }}/plan
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain.
+      - run: rustup show active-toolchain && cargo --version
+      - name: Install cargo-mutants 27.1.0
+        run: cargo install --locked cargo-mutants --version =27.1.0
+      - name: Mutate this shard of the changed lines
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ needs.plan.outputs.shard_count }}
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/plan"
+          args=()
+          while IFS= read -r package; do
+            args+=(--package "$package")
+          done < "$plan/packages.txt"
+          if [ -f "$plan/mutants.toml" ]; then
+            args+=(--config "$plan/mutants.toml")
+          else
+            args+=(--no-config)
+          fi
+          # These flags set no build timeout: cargo-mutants would report a
+          # build that ran out of time as a timeout, though its mutant was
+          # never tested. The job's time limit bounds a build that never ends.
+          status=0
+          cargo mutants --in-diff "$plan/rust.diff" "${args[@]}" --shard "$SHARD/$SHARDS" \
+            --jobs 2 --cap-lints=true --output "$RUNNER_TEMP/mutants" || status=$?
+          report="$RUNNER_TEMP/mutants/mutants.out"
+          {
+            echo "### cargo-mutants: shard $SHARD/$SHARDS, exit status $status"
+            for outcome in caught missed timeout unviable; do
+              count=0
+              if [ -f "$report/$outcome.txt" ]; then count=$(wc -l < "$report/$outcome.txt"); fi
+              echo "- $outcome: $count"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Exit status 2 means a mutant was missed and 3 that one made the
+          # tests time out, but cargo-mutants reports 3 even when others were
+          # missed. So a survivor is found in missed.txt, which it writes as
+          # each mutant finishes, and not by the status alone: a non-empty
+          # missed.txt fails whatever the status. 4 means the tests fail
+          # unmutated, 5 and 6 that the diff does not match the tree or cannot
+          # be read; those, and any other status but 0 and 3, fail.
+          if [ -s "$report/missed.txt" ]; then
+            echo "::error::$(grep -c '' "$report/missed.txt") mutant(s) of the changed code survived the tests; see missed.txt in the mutants report"
+            cat "$report/missed.txt"
+            exit 2
+          fi
+          case "$status" in
+            0)
+              if [ ! -d "$report" ]; then
+                echo "::error::cargo-mutants tested nothing in this shard, though the plan counted mutants for it"
+                exit 1
+              fi
+              ;;
+            3)
+              if [ ! -s "$report/timeout.txt" ]; then
+                echo "::error::cargo-mutants reports a timeout, but timeout.txt is empty"
+                exit 1
+              fi
+              timeouts=$(cat "$report/timeout.txt")
+              echo "$timeouts"
+              # A workflow command is one line: escape %, CR and LF.
+              timeouts=${timeouts//'%'/'%25'}
+              timeouts=${timeouts//$'\r'/'%0D'}
+              timeouts=${timeouts//$'\n'/'%0A'}
+              echo "::warning::These mutants made the tests time out, and none was missed:%0A$timeouts"
+              ;;
+            2)
+              echo "::error::cargo-mutants reports a missed mutant, but missed.txt is empty"
+              exit 2
+              ;;
+            *)
+              echo "::error::cargo-mutants failed with exit status $status"
+              exit 1
+              ;;
+          esac
+      - name: Keep the mutants report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/mutants/mutants.out
+          retention-days: 7
+          # A re-run of the shard replaces its report.
+          overwrite: true
+
+  gate:
+    name: Mutants gate
+    needs: [plan, mutants]
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: The plan and every shard succeeded
+        env:
+          PLAN: ${{ needs.plan.result }}
+          SHARDS: ${{ needs.mutants.result }}
+          COUNT: ${{ needs.plan.outputs.count }}
+        run: |
+          set -euo pipefail
+          echo "plan: $PLAN; shards: $SHARDS; mutants of the change: ${COUNT:-unknown}"
+          if [ "$PLAN" != success ]; then
+            echo "::error::The plan job did not succeed ($PLAN)"
+            exit 1
+          fi
+          case "$SHARDS" in
+            success) ;;
+            skipped)
+              # The shards are skipped only when the change has no mutants.
+              if [ "$COUNT" != 0 ]; then
+                echo "::error::The shards were skipped, but the plan's count of mutants is '$COUNT', not 0"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::A shard did not succeed ($SHARDS)"
+              exit 1
+              ;;
+          esac
+
+  weekly:
+    name: Mutants report, ${{ matrix.package }} (report only)
+    needs: plan
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # The run below stops itself after 300 minutes, so that what it found is
+    # still kept when a crate has more mutants than fit in one job.
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        package: ${{ fromJSON(needs.plan.outputs.packages) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain.
+      - run: rustup show active-toolchain && cargo --version
+      - name: Install cargo-mutants 27.1.0
+        run: cargo install --locked cargo-mutants --version =27.1.0
+      # The tree here is the default branch (or the branch a maintainer
+      # dispatched), so its own .cargo/mutants.toml, if any, applies.
+      - name: Mutate the whole crate
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -uo pipefail
+          status=0
+          timeout --signal=INT --kill-after=10m 300m \
+            cargo mutants --package "$PACKAGE" --jobs 2 --cap-lints=true \
+            --output "$RUNNER_TEMP/mutants" || status=$?
+          report="$RUNNER_TEMP/mutants/mutants.out"
+          {
+            echo "### cargo-mutants: $PACKAGE"
+            for outcome in caught missed timeout unviable; do
+              count=0
+              if [ -f "$report/$outcome.txt" ]; then count=$(wc -l < "$report/$outcome.txt"); fi
+              echo "- $outcome: $count"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Report only: missed mutants (2) and timeouts (3) are the findings.
+          case "$status" in
+            0|2|3) ;;
+            124|137) echo "::warning::$PACKAGE: stopped at the time budget; the report is partial" ;;
+            *)
+              echo "::error::cargo-mutants failed with status $status for $PACKAGE; the report is not usable"
+              exit "$status"
+              ;;
+          esac
+      - name: Keep the mutants report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-${{ matrix.package }}
+          path: ${{ runner.temp }}/mutants/mutants.out
+          retention-days: 30
+          overwrite: true
