@@ -18,7 +18,7 @@ use tatarus_crypto::jws::{sign_compact, split_compact, verify_compact_pinned};
 use tatarus_crypto::sig::{PublicKey, SignatureAlgorithm, SigningKey};
 use tatarus_devpki::{DevCa, ExtendedKeyUsage, IssuedIdentity, LeafTemplate};
 use tatarus_exchange_proof::{
-    ExchangeRequest, MAX_PROOF_BYTES, ProofError, ReplayError, ReplayStore, sign,
+    ExchangeRequest, MAX_PROOF_BYTES, PROOF_FRESHNESS, ProofError, ReplayError, ReplayStore, sign,
     verify_and_consume,
 };
 use tatarus_net::{IdentitySource, WorkloadIdentity};
@@ -468,6 +468,13 @@ fn issue_time_and_expiry_are_enforced_before_and_after_storage() {
         lab.check(&proof, &lab.request(), &nonces),
         Err(ProofError::Time)
     );
+    // The window ends at `iat` plus the token TTL with no leeway: the last
+    // millisecond before is taken, the millisecond itself and the next are not.
+    lab.clock.set(NOW.plus(Duration::from_millis(60_001)));
+    assert_eq!(
+        lab.check(&proof, &lab.request(), &nonces),
+        Err(ProofError::Time)
+    );
     lab.clock.set(NOW.plus(Duration::from_secs(60)));
     assert_eq!(
         lab.check(&proof, &lab.request(), &nonces),
@@ -536,23 +543,32 @@ fn bounded_future_clock_skew_within_500ms_is_admitted_and_over_bound_is_rejected
     let signer = key(&agent);
     let nonces = Nonces::default();
 
-    // Proof issued at NOW (claims.iat = 1_800_000_000): 400ms skew <= 500ms succeeds.
-    let proof_within = sign(&signer, &leaf, &request, NOW).unwrap();
-    clock.set(NOW.minus(Duration::from_millis(400)));
-    assert_eq!(
-        verify_and_consume(
-            &service,
-            &actor,
-            &pod,
-            std::slice::from_ref(&leaf),
-            &proof_within,
-            &request,
-            &nonces
-        ),
-        Ok(())
-    );
+    // The proof's clock rule is the one the verifier made before CR-18: 500 ms
+    // ahead at most, no leeway on expiry.
+    assert_eq!(PROOF_FRESHNESS.max_skew_ahead(), Duration::from_millis(500));
+    assert_eq!(PROOF_FRESHNESS.expiry_leeway(), Duration::ZERO);
 
-    // 501ms ahead of verifier clock exceeds MAX_CLOCK_SKEW (500ms) -> ProofError::Time.
+    // Proof issued at NOW (claims.iat = 1_800_000_000): 400ms and exactly
+    // 500ms ahead of the verifier's clock succeed.
+    for ahead in [400, 499, 500] {
+        let proof_within = sign(&signer, &leaf, &request, NOW).unwrap();
+        clock.set(NOW.minus(Duration::from_millis(ahead)));
+        assert_eq!(
+            verify_and_consume(
+                &service,
+                &actor,
+                &pod,
+                std::slice::from_ref(&leaf),
+                &proof_within,
+                &request,
+                &nonces
+            ),
+            Ok(()),
+            "{ahead} ms ahead"
+        );
+    }
+
+    // 501ms ahead of verifier clock exceeds the 500ms skew -> ProofError::Time.
     let proof_over = sign(&signer, &leaf, &request, NOW).unwrap();
     clock.set(NOW.minus(Duration::from_millis(501)));
     assert_eq!(

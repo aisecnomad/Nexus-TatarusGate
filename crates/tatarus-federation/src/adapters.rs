@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tatarus_canon::{Limits, Value, from_value, parse};
+use tatarus_core::freshness::FreshnessPolicy;
 use tatarus_core::{Namespace, ResourceUri, ScopeName, Sha256Digest, UnixMillis};
 use tatarus_crypto::jws::{
     JwsError, split_compact, verify_compact_pinned, verify_compact_rs256_pinned,
@@ -19,7 +21,23 @@ use crate::types::{
     ProviderKind,
 };
 
-const MAX_CLOCK_SKEW_SECS: i64 = 30;
+/// The clock rule every federation adapter applies unless tightened with its
+/// `with_freshness`: `iat` and `nbf` may be at most thirty seconds ahead of
+/// the gateway's clock, and `exp` gets no leeway (CR-18).
+///
+/// Thirty seconds is the allowance the adapters have made since `RMP-032`
+/// for an outside identity provider whose clock the gateway does not
+/// discipline: wider than [`FreshnessPolicy::DEFAULT`]'s one second, which
+/// is for tokens minted inside the cluster, and well inside RFC 9068
+/// section 4's "no more than a few minutes".
+pub const DEFAULT_FEDERATED_FRESHNESS: FreshnessPolicy =
+    match FreshnessPolicy::new(Duration::from_secs(30), Duration::ZERO) {
+        Ok(policy) => policy,
+        // Thirty seconds is below both caps, so this arm is never taken;
+        // were the caps ever lowered below it, the default policy is stricter
+        // on both counts and the adapters fail closed.
+        Err(_) => FreshnessPolicy::DEFAULT,
+    };
 const MAX_IDENTIFIER_BYTES: usize = 512;
 const MAX_JTI_BYTES: usize = 256;
 const MAX_AUDIENCES: usize = 16;
@@ -285,31 +303,36 @@ fn verify_pinned_jws(
     Ok((verified_payload, key_id, signing_digest))
 }
 
+/// Judges a credential's `iat`, `nbf` and `exp` at `now` under `freshness`
+/// and returns the moment it expires. The claims are whole seconds; the
+/// policy compares them in milliseconds, which refuses and admits exactly
+/// what the whole-second comparison did.
 fn check_time_window(
+    freshness: &FreshnessPolicy,
     iat: i64,
     nbf: Option<i64>,
     exp: i64,
     now: UnixMillis,
 ) -> Result<UnixMillis, FederationError> {
-    let now_s = now.as_secs();
     if iat <= 0 || exp <= iat {
         return Err(FederationError::TimeWindow);
     }
     if exp.saturating_sub(iat) > MAX_FEDERATED_LIFETIME_SECS {
         return Err(FederationError::TimeWindow);
     }
-    if iat > now_s.saturating_add(MAX_CLOCK_SKEW_SECS) {
+    if freshness.is_not_yet_valid(UnixMillis::from_secs(iat), now) {
         return Err(FederationError::TimeWindow);
     }
     if let Some(not_before) = nbf
-        && (not_before <= 0 || not_before > now_s.saturating_add(MAX_CLOCK_SKEW_SECS))
+        && (not_before <= 0 || freshness.is_not_yet_valid(UnixMillis::from_secs(not_before), now))
     {
         return Err(FederationError::TimeWindow);
     }
-    if now_s >= exp {
+    let expires_at = UnixMillis::from_secs(exp);
+    if freshness.is_expired(expires_at, now) {
         return Err(FederationError::TimeWindow);
     }
-    Ok(UnixMillis::from_secs(exp))
+    Ok(expires_at)
 }
 
 fn parse_scope_str(raw: Option<&str>) -> Result<BTreeSet<ScopeName>, FederationError> {
@@ -534,6 +557,7 @@ pub struct EntraAdapter {
     extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
+    freshness: FreshnessPolicy,
 }
 
 impl EntraAdapter {
@@ -545,7 +569,24 @@ impl EntraAdapter {
             extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+            freshness: DEFAULT_FEDERATED_FRESHNESS,
         }
+    }
+
+    /// Replaces [`DEFAULT_FEDERATED_FRESHNESS`] with `freshness` for every
+    /// credential this adapter judges. Meant to tighten the rule for a
+    /// provider whose clock is known to be disciplined; the caps in
+    /// [`FreshnessPolicy`] bound how far it can be loosened.
+    #[must_use]
+    pub const fn with_freshness(mut self, freshness: FreshnessPolicy) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    /// The clock rule this adapter judges `iat`, `nbf` and `exp` by.
+    #[must_use]
+    pub const fn freshness(&self) -> &FreshnessPolicy {
+        &self.freshness
     }
 
     /// Configures additional allowlisted companion audiences alongside `config.audience`.
@@ -601,7 +642,8 @@ impl EntraAdapter {
         if !self.config.allowed_clients.contains(&azp) {
             return Err(FederationError::TenantMismatch);
         }
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let expires_at =
+            check_time_window(&self.freshness, claims.iat, claims.nbf, claims.exp, now)?;
         let is_app_token = claims.idtyp.as_deref() == Some("app");
         let (principal, scopes, session_id) = match expected_flow {
             AuthFlow::TwoLegged => {
@@ -722,6 +764,7 @@ pub struct OktaAdapter {
     extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
+    freshness: FreshnessPolicy,
 }
 
 impl OktaAdapter {
@@ -733,7 +776,24 @@ impl OktaAdapter {
             extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+            freshness: DEFAULT_FEDERATED_FRESHNESS,
         }
+    }
+
+    /// Replaces [`DEFAULT_FEDERATED_FRESHNESS`] with `freshness` for every
+    /// credential this adapter judges. Meant to tighten the rule for a
+    /// provider whose clock is known to be disciplined; the caps in
+    /// [`FreshnessPolicy`] bound how far it can be loosened.
+    #[must_use]
+    pub const fn with_freshness(mut self, freshness: FreshnessPolicy) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    /// The clock rule this adapter judges `iat`, `nbf` and `exp` by.
+    #[must_use]
+    pub const fn freshness(&self) -> &FreshnessPolicy {
+        &self.freshness
     }
 
     /// Configures additional allowlisted companion audiences alongside `config.audience`.
@@ -781,7 +841,8 @@ impl OktaAdapter {
         if !is_clean_segment(&claims.sub) {
             return Err(FederationError::MissingClaim);
         }
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let expires_at =
+            check_time_window(&self.freshness, claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_list(&claims.scp)?;
         let is_client_creds =
             claims.uid.is_none() && claims.sub == claims.cid && claims.sid.is_none();
@@ -899,6 +960,7 @@ pub struct KeycloakAdapter {
     extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
+    freshness: FreshnessPolicy,
 }
 
 impl KeycloakAdapter {
@@ -910,7 +972,24 @@ impl KeycloakAdapter {
             extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+            freshness: DEFAULT_FEDERATED_FRESHNESS,
         }
+    }
+
+    /// Replaces [`DEFAULT_FEDERATED_FRESHNESS`] with `freshness` for every
+    /// credential this adapter judges. Meant to tighten the rule for a
+    /// provider whose clock is known to be disciplined; the caps in
+    /// [`FreshnessPolicy`] bound how far it can be loosened.
+    #[must_use]
+    pub const fn with_freshness(mut self, freshness: FreshnessPolicy) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    /// The clock rule this adapter judges `iat`, `nbf` and `exp` by.
+    #[must_use]
+    pub const fn freshness(&self) -> &FreshnessPolicy {
+        &self.freshness
     }
 
     /// Configures additional allowlisted companion audiences alongside `config.audience`.
@@ -968,7 +1047,8 @@ impl KeycloakAdapter {
         {
             return Err(FederationError::FlowMismatch);
         }
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let expires_at =
+            check_time_window(&self.freshness, claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_str(claims.scope.as_deref())?;
 
         let grant = claims.gty.as_deref().or(claims.grant_type.as_deref());
@@ -1080,6 +1160,7 @@ pub struct AwsStsAdapter {
     extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
+    freshness: FreshnessPolicy,
 }
 
 impl AwsStsAdapter {
@@ -1091,7 +1172,24 @@ impl AwsStsAdapter {
             extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+            freshness: DEFAULT_FEDERATED_FRESHNESS,
         }
+    }
+
+    /// Replaces [`DEFAULT_FEDERATED_FRESHNESS`] with `freshness` for every
+    /// credential this adapter judges. Meant to tighten the rule for a
+    /// provider whose clock is known to be disciplined; the caps in
+    /// [`FreshnessPolicy`] bound how far it can be loosened.
+    #[must_use]
+    pub const fn with_freshness(mut self, freshness: FreshnessPolicy) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    /// The clock rule this adapter judges `iat`, `nbf` and `exp` by.
+    #[must_use]
+    pub const fn freshness(&self) -> &FreshnessPolicy {
+        &self.freshness
     }
 
     /// Configures additional allowlisted companion audiences alongside `config.audience`.
@@ -1165,7 +1263,8 @@ impl AwsStsAdapter {
             return Err(FederationError::TenantMismatch);
         }
         let role_owned = role.to_owned();
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let expires_at =
+            check_time_window(&self.freshness, claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_list(&claims.scopes)?;
         let replay_key = JtiReplayGuard::compute_key(
             &self.config.namespace,
@@ -1238,6 +1337,7 @@ pub struct GcpStsAdapter {
     extra_audiences: BTreeSet<String>,
     require_jti: bool,
     replay: JtiReplayGuard,
+    freshness: FreshnessPolicy,
 }
 
 impl GcpStsAdapter {
@@ -1249,7 +1349,24 @@ impl GcpStsAdapter {
             extra_audiences: BTreeSet::new(),
             require_jti: false,
             replay: JtiReplayGuard::new(MAX_REPLAY_ENTRIES),
+            freshness: DEFAULT_FEDERATED_FRESHNESS,
         }
+    }
+
+    /// Replaces [`DEFAULT_FEDERATED_FRESHNESS`] with `freshness` for every
+    /// credential this adapter judges. Meant to tighten the rule for a
+    /// provider whose clock is known to be disciplined; the caps in
+    /// [`FreshnessPolicy`] bound how far it can be loosened.
+    #[must_use]
+    pub const fn with_freshness(mut self, freshness: FreshnessPolicy) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    /// The clock rule this adapter judges `iat`, `nbf` and `exp` by.
+    #[must_use]
+    pub const fn freshness(&self) -> &FreshnessPolicy {
+        &self.freshness
     }
 
     /// Configures additional allowlisted companion audiences alongside `config.audience`.
@@ -1308,7 +1425,8 @@ impl GcpStsAdapter {
         {
             return Err(FederationError::MissingClaim);
         }
-        let expires_at = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
+        let expires_at =
+            check_time_window(&self.freshness, claims.iat, claims.nbf, claims.exp, now)?;
         let scopes = parse_scope_list(&claims.scopes)?;
         let replay_key = JtiReplayGuard::compute_key(
             &self.config.namespace,
@@ -1472,5 +1590,102 @@ impl FederationRouter {
             target_audience,
             max_tree_ends_at,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
+
+    fn window(freshness: &FreshnessPolicy, iat: i64, exp: i64, now: UnixMillis) -> bool {
+        check_time_window(freshness, iat, None, exp, now).is_ok()
+    }
+
+    /// The default rule is thirty seconds ahead and no leeway on expiry,
+    /// judged to the millisecond: `iat` thirty whole seconds ahead of a clock
+    /// anywhere inside its second is taken, thirty-one is not, and `exp` is
+    /// the first millisecond refused.
+    #[test]
+    fn the_default_policy_is_thirty_seconds_ahead_and_no_expiry_leeway() {
+        let policy = DEFAULT_FEDERATED_FRESHNESS;
+        assert_eq!(policy.max_skew_ahead(), Duration::from_secs(30));
+        assert_eq!(policy.expiry_leeway(), Duration::ZERO);
+        let now_s = NOW.as_secs();
+        for now in [
+            NOW,
+            NOW.plus(Duration::from_millis(1)),
+            NOW.plus(Duration::from_millis(999)),
+        ] {
+            assert!(window(&policy, now_s + 29, now_s + 600, now), "{now:?}");
+            assert!(window(&policy, now_s + 30, now_s + 600, now), "{now:?}");
+            assert!(!window(&policy, now_s + 31, now_s + 600, now), "{now:?}");
+        }
+        let exp = now_s + 60;
+        let at_exp = UnixMillis::from_secs(exp);
+        assert!(window(
+            &policy,
+            now_s,
+            exp,
+            at_exp.minus(Duration::from_millis(1))
+        ));
+        assert!(!window(&policy, now_s, exp, at_exp));
+        assert!(!window(
+            &policy,
+            now_s,
+            exp,
+            at_exp.plus(Duration::from_millis(1))
+        ));
+        assert_eq!(
+            check_time_window(&policy, now_s, None, exp, NOW),
+            Ok(at_exp)
+        );
+    }
+
+    /// `nbf` follows the same skew as `iat`, and a zero or negative `nbf` is
+    /// refused whatever the clock says.
+    #[test]
+    fn not_before_follows_the_same_skew_as_issued_at() {
+        let policy = DEFAULT_FEDERATED_FRESHNESS;
+        let now_s = NOW.as_secs();
+        let exp = now_s + 600;
+        assert!(check_time_window(&policy, now_s, Some(now_s + 30), exp, NOW).is_ok());
+        assert_eq!(
+            check_time_window(&policy, now_s, Some(now_s + 31), exp, NOW),
+            Err(FederationError::TimeWindow)
+        );
+        assert_eq!(
+            check_time_window(&policy, now_s, Some(0), exp, NOW),
+            Err(FederationError::TimeWindow)
+        );
+        assert_eq!(
+            check_time_window(&policy, now_s, Some(-1), exp, NOW),
+            Err(FederationError::TimeWindow)
+        );
+    }
+
+    /// A tightened policy moves the `iat` boundary and nothing else.
+    #[test]
+    fn a_tightened_policy_moves_the_boundary() {
+        let strict = FreshnessPolicy::new(Duration::from_secs(5), Duration::ZERO).unwrap();
+        let now_s = NOW.as_secs();
+        assert!(window(&strict, now_s + 5, now_s + 600, NOW));
+        assert!(!window(&strict, now_s + 6, now_s + 600, NOW));
+        assert!(window(
+            &DEFAULT_FEDERATED_FRESHNESS,
+            now_s + 6,
+            now_s + 600,
+            NOW
+        ));
+        let exp = now_s + 60;
+        let at_exp = UnixMillis::from_secs(exp);
+        assert!(window(
+            &strict,
+            now_s,
+            exp,
+            at_exp.minus(Duration::from_millis(1))
+        ));
+        assert!(!window(&strict, now_s, exp, at_exp));
     }
 }

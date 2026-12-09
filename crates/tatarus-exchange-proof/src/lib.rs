@@ -12,9 +12,8 @@ use std::{future::Future, sync::Arc};
 use http::Method;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use tatarus_core::limits::{
-    delegation::TOKEN_MAX_TTL, freshness::MAX_CLOCK_SKEW, size::LLM_MEDIA_REQUEST_MAX,
-};
+use tatarus_core::freshness::FreshnessPolicy;
+use tatarus_core::limits::{delegation::TOKEN_MAX_TTL, size::LLM_MEDIA_REQUEST_MAX};
 use tatarus_core::{Jti, PodUid, ResourceUri, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_crypto::jws::{b64url_encode, sign_compact, split_compact, verify_compact_pinned};
 use tatarus_crypto::random::random_array;
@@ -24,6 +23,31 @@ use tatarus_net::{IdentitySource, WorkloadIdentity};
 
 /// Maximum compact proof size, including a canonical resource URI up to 2 KiB.
 pub const MAX_PROOF_BYTES: usize = 8192;
+
+/// How far ahead of the Token Service's clock a proof's `iat` may be, and
+/// how long after its end a proof is still taken: 500 ms and not at all.
+///
+/// The proof is signed by an agent on a node of the same cluster, and a node
+/// whose clock is more than 500 ms from the signed time in its revocation
+/// heartbeat marks itself stale (`tatarus_core::limits::freshness::MAX_CLOCK_SKEW`),
+/// so an agent on a node that is not stale is never more than 500 ms ahead.
+/// This is tighter than [`FreshnessPolicy::DEFAULT`]'s one second, which
+/// covers tokens whose `iat` is in whole seconds; a proof's `iat` is also in
+/// whole seconds, but the bound here has held since ADR 0006 and loosening
+/// it would let a proof signed on a stale node through. Expiry gets no
+/// leeway: a proof is refused from the moment its window ends. Both
+/// decisions are the ones the verifier made before CR-18; only the clock
+/// rule they come from is now shared.
+pub const PROOF_FRESHNESS: FreshnessPolicy = match FreshnessPolicy::new(
+    std::time::Duration::from_millis(500),
+    std::time::Duration::ZERO,
+) {
+    Ok(policy) => policy,
+    // 500 ms is below both caps, so this arm is never taken; were the
+    // caps ever lowered below it, the default is the stricter of the two
+    // on expiry and no looser than one second on skew.
+    Err(_) => FreshnessPolicy::DEFAULT,
+};
 
 /// Request data computed at each end from the actual exchange. The token
 /// and body are discarded after hashing. Enforce transport size limits
@@ -313,11 +337,11 @@ fn check(
         return Err(ProofError::Time);
     }
     let issued = UnixMillis::from_secs(claims.iat);
-    if issued > now.plus(MAX_CLOCK_SKEW) {
+    if PROOF_FRESHNESS.is_not_yet_valid(issued, now) {
         return Err(ProofError::Time);
     }
     let expires_at = issued.plus(TOKEN_MAX_TTL).min(svid.not_after());
-    if issued < svid.not_before() || now >= expires_at {
+    if issued < svid.not_before() || PROOF_FRESHNESS.is_expired(expires_at, now) {
         return Err(ProofError::Time);
     }
     Ok(Pending {

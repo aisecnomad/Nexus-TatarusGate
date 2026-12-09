@@ -31,8 +31,8 @@
 //! 7. For a key pinned by its certificate, the token lies inside the
 //!    certificate: `iat` no earlier than the second the certificate starts
 //!    in, and `exp` no later than the moment it ends.
-//! 8. The token is current: `iat` no later than [`MAX_CLOCK_SKEW`] after
-//!    now, and now before `exp`.
+//! 8. The token is current under [`FreshnessPolicy::DEFAULT`]: `iat` no
+//!    later than [`MAX_CLOCK_SKEW`] after now, and now before `exp`.
 //!
 //! What it does not check, because it needs the request: that `aud` is the
 //! receiver, that the presenter proves the key in `cnf`, the request-bound
@@ -83,6 +83,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tatarus_core::freshness::FreshnessPolicy;
 use tatarus_core::limits::delegation::{HOPS_CEILING, TOKEN_MAX_TTL};
 use tatarus_core::{KeyCustody, KeyId, Reason, Refusal, ResourceUri, SpiffeId, Stage, UnixMillis};
 use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned};
@@ -106,14 +107,16 @@ pub const MAX_TOKEN_LEN: usize = 8 * 1024;
 /// SHA-256 digest in unpadded base64url.
 const THUMBPRINT_LEN: usize = 43;
 
-/// How far a token's `iat` may lie after the verifier's clock.
+/// How far a token's `iat` may lie after the verifier's clock: the product's
+/// one clock rule, [`FreshnessPolicy::DEFAULT_MAX_SKEW_AHEAD`] (CR-18).
 ///
 /// A node whose clock is more than 500 ms from the signed time in its
 /// heartbeat marks itself stale (specification, *Time is authenticated*), so
 /// two nodes that are not stale differ by at most a second. `iat` is in whole
 /// seconds. No allowance is made on `exp`: a token is never accepted after it
-/// expires.
-pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(1);
+/// expires. [`verify`] judges both with [`FreshnessPolicy::DEFAULT`]; this
+/// constant is kept for the callers that size a lifetime by it.
+pub const MAX_CLOCK_SKEW: Duration = FreshnessPolicy::DEFAULT_MAX_SKEW_AHEAD;
 
 /// How many keys one issuer may have pinned at a time: the current signing
 /// keys of each replica and the ones they replaced, while their tokens live.
@@ -660,11 +663,13 @@ pub fn verify(
     if pinned.window.is_some_and(|window| !window.covers(&claims)) {
         return Err(TokenError::KeyNotInForce);
     }
-    let skew = i64::try_from(MAX_CLOCK_SKEW.as_millis()).unwrap_or(i64::MAX);
-    if seconds_to_millis(claims.iat) > now.as_millis().saturating_add(skew) {
+    // One clock rule for every verifier (CR-18): `iat` at most a second
+    // ahead, `exp` with no leeway.
+    let freshness = FreshnessPolicy::DEFAULT;
+    if freshness.is_not_yet_valid(UnixMillis::from_secs(claims.iat), now) {
         return Err(TokenError::NotYetValid);
     }
-    if now.as_millis() >= seconds_to_millis(claims.exp) {
+    if freshness.is_expired(UnixMillis::from_secs(claims.exp), now) {
         return Err(TokenError::Expired);
     }
     Ok(VerifiedToken {
@@ -806,6 +811,48 @@ mod tests {
         let header = header_json(key.key_id().as_str()).unwrap();
         let payload = claims.to_json().unwrap();
         assert_eq!(compact_len(header.len(), payload.len()), Some(token.len()));
+    }
+
+    /// `verify` judges `iat` and `exp` with the product's one clock policy
+    /// (CR-18): `iat` may be exactly a second ahead and not a millisecond
+    /// more, and `exp` is the first millisecond refused. The public constant
+    /// is that policy's skew, so a caller sizing a lifetime by it agrees
+    /// with the verifier.
+    #[test]
+    fn freshness_follows_the_default_policy_to_the_millisecond() {
+        assert_eq!(MAX_CLOCK_SKEW, FreshnessPolicy::DEFAULT.max_skew_ahead());
+        assert_eq!(FreshnessPolicy::DEFAULT.expiry_leeway(), Duration::ZERO);
+        let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        let claims = claims();
+        let keys = IssuerKeys::uncertified(
+            claims.iss.clone(),
+            std::iter::once((key.key_id(), key.public_key())),
+        )
+        .unwrap();
+        let token = sign(
+            &claims,
+            &claims.iss,
+            &WorkingKey::uncertified(&key).unwrap(),
+        )
+        .unwrap();
+        let iat = UnixMillis::from_secs(claims.iat);
+        let exp = UnixMillis::from_secs(claims.exp);
+        let skew = Duration::from_secs(1);
+        let ms = Duration::from_millis(1);
+        // Around `iat` minus the skew: the first valid millisecond.
+        assert_eq!(
+            verify(&token, &keys, iat.minus(skew).minus(ms)),
+            Err(TokenError::NotYetValid)
+        );
+        assert!(verify(&token, &keys, iat.minus(skew)).is_ok());
+        assert!(verify(&token, &keys, iat.minus(skew).plus(ms)).is_ok());
+        // Around `exp`: the first refused millisecond.
+        assert!(verify(&token, &keys, exp.minus(ms)).is_ok());
+        assert_eq!(verify(&token, &keys, exp), Err(TokenError::Expired));
+        assert_eq!(
+            verify(&token, &keys, exp.plus(ms)),
+            Err(TokenError::Expired)
+        );
     }
 
     /// A token lies inside its key's certificate from the second the

@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
+use tatarus_core::freshness::{FreshnessError, FreshnessPolicy};
 use tatarus_crypto::pinned::PinnedKey;
 
 use crate::uri::HttpsUri;
@@ -27,22 +28,31 @@ pub const MAX_KID_LEN: usize = 256;
 /// covers an identity provider whose clock runs a little fast, so that a
 /// token issued a second from now is not refused as issued in the future.
 /// It is never applied to `exp`, whose leeway is [`DEFAULT_EXP_LEEWAY`].
+///
+/// This is the edge's own default, wider than
+/// [`FreshnessPolicy::DEFAULT_MAX_SKEW_AHEAD`]: the tokens the edge judges
+/// come from an outside identity provider whose clock the product does not
+/// discipline, where the one-second default is for credentials minted
+/// inside the cluster.
 pub const DEFAULT_LEEWAY: Duration = Duration::from_secs(60);
 /// The most clock leeway that may be configured for `iat`, `nbf` and
-/// `auth_time`. RFC 9068 section 4 allows "some small leeway, usually no
-/// more than a few minutes".
-pub const MAX_LEEWAY: Duration = Duration::from_secs(5 * 60);
-/// The leeway for `exp` unless configuration sets its own: none. A token is
-/// refused from the moment its issuer said it expires. A leeway here would
-/// be a window in which every expired token is still accepted, at every
-/// edge, for every user, and the clock it would excuse is the edge's own.
-pub const DEFAULT_EXP_LEEWAY: Duration = Duration::ZERO;
-/// The most leeway for `exp` that may be configured: 30 seconds. Clocks
+/// `auth_time`: the product-wide cap [`FreshnessPolicy::MAX_SKEW_AHEAD`].
+/// RFC 9068 section 4 allows "some small leeway, usually no more than a few
+/// minutes".
+pub const MAX_LEEWAY: Duration = FreshnessPolicy::MAX_SKEW_AHEAD;
+/// The leeway for `exp` unless configuration sets its own: none, as
+/// [`FreshnessPolicy::DEFAULT_EXPIRY_LEEWAY`]. A token is refused from the
+/// moment its issuer said it expires. A leeway here would be a window in
+/// which every expired token is still accepted, at every edge, for every
+/// user, and the clock it would excuse is the edge's own.
+pub const DEFAULT_EXP_LEEWAY: Duration = FreshnessPolicy::DEFAULT_EXPIRY_LEEWAY;
+/// The most leeway for `exp` that may be configured: 30 seconds, the
+/// product-wide cap [`FreshnessPolicy::MAX_EXPIRY_LEEWAY`]. Clocks
 /// disciplined by NTP agree within a second, so this covers an identity
 /// provider whose clock has drifted while staying below the shortest token
 /// lifetime an issuer may be held to ([`MIN_MAX_TOKEN_LIFETIME`]): no token
 /// is ever accepted for as long again as it lived.
-pub const MAX_EXP_LEEWAY: Duration = Duration::from_secs(30);
+pub const MAX_EXP_LEEWAY: Duration = FreshnessPolicy::MAX_EXPIRY_LEEWAY;
 /// The longest access-token lifetime (`exp` minus `iat`) accepted unless an
 /// issuer sets its own: one hour.
 ///
@@ -251,8 +261,7 @@ pub struct EdgeConfig {
     resource: HttpsUri,
     resource_id: String,
     issuers: Vec<Issuer>,
-    leeway: Duration,
-    exp_leeway: Duration,
+    freshness: FreshnessPolicy,
     session_hold: Duration,
 }
 
@@ -283,14 +292,18 @@ impl EdgeConfig {
             }
             issuers.push(Issuer::from_spec(issuer)?);
         }
-        let leeway = spec.leeway.unwrap_or(DEFAULT_LEEWAY);
-        if leeway > MAX_LEEWAY {
-            return Err(ConfigError::Leeway);
-        }
-        let exp_leeway = spec.exp_leeway.unwrap_or(DEFAULT_EXP_LEEWAY);
-        if exp_leeway > MAX_EXP_LEEWAY {
-            return Err(ConfigError::ExpLeeway);
-        }
+        // One clock rule for the edge (CR-18): the leeway ahead of the clock
+        // for `iat`, `nbf` and `auth_time`, and the leeway on `exp`. The
+        // policy's caps are this crate's caps, and it checks them in the
+        // order the edge always did.
+        let freshness = FreshnessPolicy::new(
+            spec.leeway.unwrap_or(DEFAULT_LEEWAY),
+            spec.exp_leeway.unwrap_or(DEFAULT_EXP_LEEWAY),
+        )
+        .map_err(|error| match error {
+            FreshnessError::SkewAheadTooLarge => ConfigError::Leeway,
+            FreshnessError::ExpiryLeewayTooLarge => ConfigError::ExpLeeway,
+        })?;
         let session_hold = spec.session_hold.unwrap_or(DEFAULT_SESSION_HOLD);
         if !(MIN_SESSION_HOLD..=MAX_SESSION_HOLD).contains(&session_hold) {
             return Err(ConfigError::SessionHold);
@@ -299,8 +312,7 @@ impl EdgeConfig {
             resource,
             resource_id: spec.resource,
             issuers,
-            leeway,
-            exp_leeway,
+            freshness,
             session_hold,
         })
     }
@@ -331,18 +343,26 @@ impl EdgeConfig {
         self.issuers.iter().find(|issuer| issuer.issuer == iss)
     }
 
+    /// The clock rule every access token is judged by: how far ahead of the
+    /// clock `iat`, `nbf` and `auth_time` may be ([`Self::leeway`]) and how
+    /// long after `exp` a token is still accepted ([`Self::exp_leeway`]).
+    #[must_use]
+    pub const fn freshness(&self) -> &FreshnessPolicy {
+        &self.freshness
+    }
+
     /// The clock leeway for `iat`, `nbf` and `auth_time`: how far ahead of
     /// the clock each may be.
     #[must_use]
-    pub fn leeway(&self) -> Duration {
-        self.leeway
+    pub const fn leeway(&self) -> Duration {
+        self.freshness.max_skew_ahead()
     }
 
     /// The leeway for `exp`: how long after it a token is still accepted.
     /// None unless configuration says otherwise.
     #[must_use]
-    pub fn exp_leeway(&self) -> Duration {
-        self.exp_leeway
+    pub const fn exp_leeway(&self) -> Duration {
+        self.freshness.expiry_leeway()
     }
 
     /// How long a session stays held to DPoP after its last DPoP request.

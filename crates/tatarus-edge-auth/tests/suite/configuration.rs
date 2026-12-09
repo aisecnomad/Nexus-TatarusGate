@@ -18,6 +18,56 @@ fn refused(edit: impl FnOnce(&mut tatarus_edge_auth::EdgeSpec)) -> ConfigError {
     EdgeConfig::new(spec).unwrap_err()
 }
 
+/// The two leeways are one clock rule (CR-18): the configuration holds a
+/// `FreshnessPolicy` built from the spec, whose caps are this crate's caps,
+/// and each of its two refusals is this crate's matching `ConfigError`, in
+/// the order the edge always checked them.
+#[test]
+fn the_leeways_are_one_freshness_policy_with_the_crate_caps() {
+    use tatarus_core::freshness::FreshnessPolicy;
+
+    assert_eq!(MAX_LEEWAY, FreshnessPolicy::MAX_SKEW_AHEAD);
+    assert_eq!(MAX_EXP_LEEWAY, FreshnessPolicy::MAX_EXPIRY_LEEWAY);
+    assert_eq!(DEFAULT_EXP_LEEWAY, FreshnessPolicy::DEFAULT_EXPIRY_LEEWAY);
+    let config = config();
+    assert_eq!(
+        config.freshness(),
+        &FreshnessPolicy::new(DEFAULT_LEEWAY, DEFAULT_EXP_LEEWAY).unwrap()
+    );
+    assert_eq!(config.freshness().max_skew_ahead(), config.leeway());
+    assert_eq!(config.freshness().expiry_leeway(), config.exp_leeway());
+
+    let mut both = spec();
+    both.leeway = Some(Duration::from_secs(2));
+    both.exp_leeway = Some(Duration::from_secs(3));
+    let config = EdgeConfig::new(both).unwrap();
+    assert_eq!(
+        config.freshness(),
+        &FreshnessPolicy::new(Duration::from_secs(2), Duration::from_secs(3)).unwrap()
+    );
+    // At the caps the policy builds; a millisecond over each is its own refusal.
+    let mut at_caps = spec();
+    at_caps.leeway = Some(MAX_LEEWAY);
+    at_caps.exp_leeway = Some(MAX_EXP_LEEWAY);
+    assert!(EdgeConfig::new(at_caps).is_ok());
+    assert_eq!(
+        refused(|spec| spec.leeway = Some(MAX_LEEWAY + Duration::from_millis(1))),
+        ConfigError::Leeway
+    );
+    assert_eq!(
+        refused(|spec| spec.exp_leeway = Some(MAX_EXP_LEEWAY + Duration::from_millis(1))),
+        ConfigError::ExpLeeway
+    );
+    // Both over: the skew is refused first, as before.
+    assert_eq!(
+        refused(|spec| {
+            spec.leeway = Some(MAX_LEEWAY + Duration::from_millis(1));
+            spec.exp_leeway = Some(MAX_EXP_LEEWAY + Duration::from_millis(1));
+        }),
+        ConfigError::Leeway
+    );
+}
+
 #[test]
 fn the_defaults_apply_when_nothing_is_said() {
     let config = config();

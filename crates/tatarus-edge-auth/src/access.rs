@@ -404,16 +404,17 @@ pub fn verify_access_token<'c>(
     }
     // `exp` is judged by the edge's own clock, with no leeway unless
     // configuration grants one; the leeway for the other dates excuses a
-    // provider whose clock runs ahead.
-    if now >= expires_at.plus(config.exp_leeway()) {
+    // provider whose clock runs ahead. Both come from the one clock rule
+    // the configuration holds (CR-18).
+    let freshness = config.freshness();
+    if freshness.is_expired(expires_at, now) {
         return Err(TokenRefusal::Expired);
     }
-    let leeway = config.leeway();
-    if issued_at > now.plus(leeway) {
+    if freshness.is_not_yet_valid(issued_at, now) {
         return Err(TokenRefusal::IssuedInFuture);
     }
     if let Some(nbf) = claims.nbf
-        && UnixMillis::from_secs(nbf) > now.plus(leeway)
+        && freshness.is_not_yet_valid(UnixMillis::from_secs(nbf), now)
     {
         return Err(TokenRefusal::NotYetValid);
     }
@@ -421,7 +422,7 @@ pub fn verify_access_token<'c>(
         return Err(TokenRefusal::LifetimeTooLong);
     }
     let auth_time = claims.auth_time.map(UnixMillis::from_secs);
-    if auth_time.is_some_and(|auth_time| auth_time > now.plus(leeway)) {
+    if auth_time.is_some_and(|auth_time| freshness.is_not_yet_valid(auth_time, now)) {
         return Err(TokenRefusal::IssuedInFuture);
     }
 

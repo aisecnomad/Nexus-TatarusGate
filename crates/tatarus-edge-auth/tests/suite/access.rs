@@ -245,6 +245,18 @@ fn expiry_and_issue_times_hold_within_the_leeway() {
     assert_eq!(check(&ahead(1)), Ok(()));
     assert_eq!(check(&ahead(60)), Ok(()));
     assert_eq!(check(&ahead(61)), Err(TokenRefusal::IssuedInFuture));
+    // To the millisecond: an `iat` exactly the leeway ahead is taken, and
+    // one millisecond further ahead (a clock one millisecond earlier) is not.
+    let exactly = ahead(60);
+    assert_eq!(check_at(&exactly, secs(0)), Ok(()));
+    assert_eq!(
+        check_at(&exactly, UnixMillis(secs(0).as_millis() + 1)),
+        Ok(())
+    );
+    assert_eq!(
+        check_at(&exactly, UnixMillis(secs(0).as_millis() - 1)),
+        Err(TokenRefusal::IssuedInFuture)
+    );
 
     // nbf at most a leeway ahead.
     let nbf = |offset: i64| okta_with(|claims| claims["nbf"] = json!(NOW_SECS + offset));

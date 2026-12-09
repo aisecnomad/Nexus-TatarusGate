@@ -1625,3 +1625,104 @@ fn single_principal_cannot_exhaust_replay_guard_for_other_principals() {
     let honest = mint_for("honest-oid", 0);
     assert!(adapter.verify(&honest, AuthFlow::ThreeLegged, NOW).is_ok());
 }
+
+#[test]
+fn an_adapter_judges_time_by_its_freshness_policy_and_can_be_tightened() {
+    use tatarus_core::freshness::FreshnessPolicy;
+    use tatarus_federation::adapters::DEFAULT_FEDERATED_FRESHNESS;
+
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut aws_keys = PinnedKeySet::new();
+    aws_keys.insert("aws-k1", key.public_key()).unwrap();
+    let config = AwsStsConfig {
+        issuer: "https://sts.us-east-1.amazonaws.com".to_owned(),
+        audience: "tatarus-gateway".to_owned(),
+        allowed_account_roles: BTreeSet::from([(
+            "123456789012".to_owned(),
+            "TatarusAgentRole".to_owned(),
+        )]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: ns("finance"),
+        keys: aws_keys,
+    };
+    // Each token carries its own `jti`: the replay guard keys on the signed
+    // input, so two tokens with the same claims would read as a replay.
+    let serial = std::sync::atomic::AtomicU64::new(0);
+    let token_at = |iat: i64| {
+        let jti = serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        sign_jwt(
+            &key,
+            "aws-k1",
+            &json!({
+                "iss": "https://sts.us-east-1.amazonaws.com",
+                "aud": "tatarus-gateway",
+                "account": "123456789012",
+                "arn": "arn:aws:sts::123456789012:assumed-role/TatarusAgentRole/pod-01",
+                "jti": format!("jti-{jti}"),
+                "iat": iat,
+                "exp": iat + 600,
+            }),
+        )
+    };
+    let now_s = NOW.as_secs();
+
+    // By default: thirty seconds ahead is taken, thirty-one is not, and the
+    // same holds with the clock anywhere inside its second.
+    let lenient = AwsStsAdapter::new(config.clone());
+    assert_eq!(lenient.freshness(), &DEFAULT_FEDERATED_FRESHNESS);
+    assert_eq!(
+        lenient.freshness().max_skew_ahead(),
+        Duration::from_secs(30)
+    );
+    assert_eq!(lenient.freshness().expiry_leeway(), Duration::ZERO);
+    for now in [NOW, NOW.plus(Duration::from_millis(999))] {
+        let taken = lenient.verify(&token_at(now_s + 30), AuthFlow::TwoLegged, now);
+        assert!(taken.is_ok(), "{taken:?}");
+        assert_eq!(
+            lenient
+                .verify(&token_at(now_s + 31), AuthFlow::TwoLegged, now)
+                .unwrap_err(),
+            FederationError::TimeWindow
+        );
+    }
+
+    // Expiry: the millisecond before `exp` is taken, `exp` and after are not.
+    let exp = UnixMillis::from_secs(now_s + 600);
+    let live = lenient.verify(
+        &token_at(now_s),
+        AuthFlow::TwoLegged,
+        exp.minus(Duration::from_millis(1)),
+    );
+    assert!(live.is_ok(), "{live:?}");
+    assert_eq!(
+        lenient
+            .verify(&token_at(now_s), AuthFlow::TwoLegged, exp)
+            .unwrap_err(),
+        FederationError::TimeWindow
+    );
+    assert_eq!(
+        lenient
+            .verify(
+                &token_at(now_s),
+                AuthFlow::TwoLegged,
+                exp.plus(Duration::from_millis(1))
+            )
+            .unwrap_err(),
+        FederationError::TimeWindow
+    );
+
+    // Tightened to five seconds: six ahead is refused where the default
+    // would have taken it.
+    let strict = AwsStsAdapter::new(config)
+        .with_freshness(FreshnessPolicy::new(Duration::from_secs(5), Duration::ZERO).unwrap());
+    let taken = strict.verify(&token_at(now_s + 5), AuthFlow::TwoLegged, NOW);
+    assert!(taken.is_ok(), "{taken:?}");
+    assert_eq!(
+        strict
+            .verify(&token_at(now_s + 6), AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::TimeWindow
+    );
+    let taken = lenient.verify(&token_at(now_s + 6), AuthFlow::TwoLegged, NOW);
+    assert!(taken.is_ok(), "{taken:?}");
+}
