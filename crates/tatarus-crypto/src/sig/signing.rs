@@ -191,7 +191,13 @@ impl SigningKey {
         if bytes.len() != self.algorithm().signature_len() {
             return Err(SignError::Failed);
         }
-        Ok(bytes.to_vec())
+        let mut out = bytes.to_vec();
+        if let Inner::Es256(_) = &self.inner
+            && let Ok(array) = <&mut [u8; 64]>::try_from(out.as_mut_slice())
+        {
+            super::low_s::normalize_s_low_p256(array);
+        }
+        Ok(out)
     }
 }
 

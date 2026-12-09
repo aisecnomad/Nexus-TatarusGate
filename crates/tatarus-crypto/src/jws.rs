@@ -372,6 +372,34 @@ pub fn verify_compact_pinned<'a>(
     require_pinned_header(verified, names)
 }
 
+/// Like [`verify_compact_pinned`], but rejects ES256 signatures whose S
+/// component exceeds half the curve order.
+///
+/// Product tokens are always signed with the low-S spelling, so a high-S
+/// signature is a second spelling an observer forged. Use this for tokens
+/// this product issued; use [`verify_compact_pinned`] for third-party tokens
+/// that may carry either spelling.
+///
+/// # Errors
+/// The same as [`verify_compact_pinned`], plus [`JwsError::Signature`] with
+/// [`SignatureError::HighS`](crate::sig::SignatureError::HighS) when the S
+/// component is too large.
+pub fn verify_compact_pinned_low_s<'a>(
+    parts: &'a CompactParts,
+    key: &PublicKey,
+) -> Result<VerifiedCompact<'a>, JwsError> {
+    key.verify_low_s(&parts.signing_input, &parts.signature)?;
+    let verified = VerifiedCompact {
+        parts,
+        key: key.key_id(),
+    };
+    let names: &[&str] = match key.algorithm() {
+        SignatureAlgorithm::Es256 => &["ES256"],
+        SignatureAlgorithm::Ed25519 => &["EdDSA", "Ed25519"],
+    };
+    require_pinned_header(verified, names)
+}
+
 /// Checks an RS256 signature under an identity provider's RSA key, and then
 /// that the authenticated header names `RS256`.
 ///
@@ -1222,6 +1250,30 @@ mod tests {
         assert!(!shown.contains("joe"));
         assert!(!shown.contains(&hex::encode(parts.signature())));
         assert!(!shown.contains(&hex::encode(&parts.unverified_payload()[..8])));
+    }
+
+    #[test]
+    fn pinned_low_s_rejects_the_high_s_spelling_of_an_es256_token() {
+        let key = PublicKey::from_jwk(RFC7515_JWK.as_bytes()).unwrap();
+        // The RFC 7515 example signature is high-S.
+        let parts = split_compact(RFC7515_TOKEN, MAX).unwrap();
+        assert_eq!(
+            verify_compact_pinned_low_s(&parts, &key).unwrap_err(),
+            JwsError::Signature(SignatureError::HighS)
+        );
+        // The twin (low-S) is accepted.
+        let twin = rfc7515_twin();
+        let parts = split_compact(&twin, MAX).unwrap();
+        verify_compact_pinned_low_s(&parts, &key).unwrap();
+    }
+
+    #[test]
+    fn product_signed_tokens_pass_pinned_low_s() {
+        for (key, header) in [(es256(), ES256_HEADER), (ed25519(), EDDSA_HEADER)] {
+            let token = sign_compact(header, br#"{"sub":"agent"}"#, &key).unwrap();
+            let parts = split_compact(&token, MAX).unwrap();
+            verify_compact_pinned_low_s(&parts, &key.public_key()).unwrap();
+        }
     }
 
     proptest! {

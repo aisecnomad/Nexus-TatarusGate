@@ -234,12 +234,11 @@ fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn the_correct_spelling_verifies() {
+    // After low-S normalisation S < n/2 < 2^255, so top_bit(s) is never set.
     for shape in [
         (|r: &[u8; 32], s: &[u8; 32]| !top_bit(r) && !top_bit(s))
             as fn(&[u8; 32], &[u8; 32]) -> bool,
-        |r, s| top_bit(r) && top_bit(s),
         |r, s| top_bit(r) && !top_bit(s),
-        |r, s| !top_bit(r) && top_bit(s),
     ] {
         let sample = sample(shape);
         sample
@@ -251,14 +250,13 @@ fn the_correct_spelling_verifies() {
 
 #[test]
 fn every_other_spelling_of_the_same_signature_is_refused() {
+    // After low-S normalisation S < n/2 < 2^255, so top_bit(s) is never set.
     let plain = sample(|r, s| !top_bit(r) && !top_bit(s));
     let r_padded = sample(|r, s| top_bit(r) && !top_bit(s));
-    let s_padded = sample(|r, s| !top_bit(r) && top_bit(s));
-    let both_padded = sample(|r, s| top_bit(r) && top_bit(s));
     let mut failures = Vec::new();
 
     // The baselines the cases below are written from.
-    for sample in [&plain, &r_padded, &s_padded, &both_padded] {
+    for sample in [&plain, &r_padded] {
         sample
             .key
             .verify_es256_der(&sample.message, &der(&sample.r, &sample.s))
@@ -271,7 +269,6 @@ fn every_other_spelling_of_the_same_signature_is_refused() {
     for (name, sample) in [
         ("neither half padded", &plain),
         ("r padded", &r_padded),
-        ("s padded", &s_padded),
     ] {
         let mut r_body = vec![0];
         r_body.extend(minimal_body(&sample.r));
@@ -291,17 +288,12 @@ fn every_other_spelling_of_the_same_signature_is_refused() {
         );
     }
     // A negative INTEGER: the top bit is set and there is no zero pad. A
-    // parser that reads it as unsigned would accept it.
+    // parser that reads it as unsigned would accept it. Only r can have its
+    // top bit set after low-S normalisation.
     respelled(
-        &both_padded,
+        &r_padded,
         "r written without its pad (a negative INTEGER)",
-        &sequence(&[integer_with_body(&both_padded.r), integer(&both_padded.s)]),
-        &mut failures,
-    );
-    respelled(
-        &both_padded,
-        "s written without its pad (a negative INTEGER)",
-        &sequence(&[integer(&both_padded.r), integer_with_body(&both_padded.s)]),
+        &sequence(&[integer_with_body(&r_padded.r), integer(&r_padded.s)]),
         &mut failures,
     );
 
