@@ -18,7 +18,7 @@ use tatarus_core::{
     TaintView, ToolName, TrustDomain, TrustTier,
 };
 use tatarus_policy::{
-    DecisionInput, DenialDetail, PlatformFloor, PolicyAction, PolicyStore, RequestFault,
+    Approvers, DecisionInput, DenialDetail, PlatformFloor, PolicyAction, PolicyStore, RequestFault,
     TeamPolicy, VerifiedApprovals, evaluate, explain,
 };
 
@@ -378,6 +378,199 @@ fn a_self_approval_rule_of_the_floor_denies_a_service_subject_too() {
     let denial = expect_deny(evaluate(&store, &call));
     assert_eq!(denial.detail(), &DenialDetail::SelfApprovalWithoutUser);
     assert_eq!(denial.deciding_rule(), Some(&rule("platform::own-refunds")));
+}
+
+// ---- A self approval does not count on a tree with untrusted content ---------
+//
+// Open question C-5, decided fail closed. A tool result that carried
+// instructions taints the tree with `untrusted_content`. The content that
+// tainted the tree may be what asked for a later high-impact call, and the
+// user it would deceive is the user a `@approvers("self")` hold would ask.
+
+/// A tree that has taken in untrusted content and nothing sensitive: the
+/// state after a tool result carried instructions, before any data joined
+/// them.
+fn untrusted_tree() -> TaintView {
+    TaintView::Known(TaintFlags {
+        untrusted_content: true,
+        sensitive_data: false,
+    })
+}
+
+#[test]
+fn a_self_approval_hold_on_a_tree_with_untrusted_content_is_a_deny() {
+    let store = store(
+        "",
+        &[("finance", &format!("{PERMIT_REFUNDS}{OWN_REFUNDS}"))],
+    );
+
+    // The control: on a clean tree the call is held for the user.
+    let holds = expect_holds(evaluate(&store, &input()));
+    assert_eq!(holds.first().approvers(), &Approvers::SelfUser);
+
+    // A tree whose taint record cannot be read is fully tainted.
+    for tree in [untrusted_tree(), TaintView::Unknown] {
+        let mut call = input();
+        call.context.tree = tree;
+        let decision = evaluate(&store, &call);
+        // The first evaluation decides: nobody is asked.
+        assert_eq!(explain(&decision).passes.len(), 1, "{tree:?}");
+        let denial = expect_deny(decision);
+        assert_eq!(denial.reason(), Reason::PolicyError, "{tree:?}");
+        assert_eq!(
+            denial.detail(),
+            &DenialDetail::SelfApprovalUnderUntrustedContent,
+            "{tree:?}"
+        );
+        assert_eq!(
+            denial.deciding_rule(),
+            Some(&rule("finance::own-refunds")),
+            "{tree:?}"
+        );
+    }
+}
+
+#[test]
+fn sensitive_data_alone_leaves_a_self_approval_hold_as_it_is() {
+    // Only untrusted content can have asked for the call. Data that must not
+    // leave is the other flag; the floor's exfiltration rule is about both.
+    let store = store(
+        "",
+        &[("finance", &format!("{PERMIT_REFUNDS}{OWN_REFUNDS}"))],
+    );
+    let mut call = input();
+    call.context.tree = TaintView::Known(TaintFlags {
+        untrusted_content: false,
+        sensitive_data: true,
+    });
+    let holds = expect_holds(evaluate(&store, &call));
+    assert_eq!(holds.count(), 1);
+    assert_eq!(holds.first().rule(), &rule("finance::own-refunds"));
+    assert_eq!(holds.first().approvers(), &Approvers::SelfUser);
+}
+
+#[test]
+fn an_approval_fact_for_a_self_rule_does_not_count_on_a_tree_with_untrusted_content() {
+    // The user may not approve on such a tree, so a fact that says they did
+    // is not one a verified assertion produced. It must not turn the deny
+    // into a hold or an allow.
+    let store = store(
+        "",
+        &[("finance", &format!("{PERMIT_REFUNDS}{OWN_REFUNDS}"))],
+    );
+    let mut call = input();
+    call.context.tree = untrusted_tree();
+    call.context.approved_rules =
+        VerifiedApprovals::from_verified_assertions([rule("finance::own-refunds")]);
+    let decision = evaluate(&store, &call);
+    assert!(
+        explain(&decision).passes[0].approved.is_empty(),
+        "the self approval must not reach the rules"
+    );
+    let denial = expect_deny(decision);
+    assert_eq!(
+        denial.detail(),
+        &DenialDetail::SelfApprovalUnderUntrustedContent
+    );
+    assert_eq!(denial.deciding_rule(), Some(&rule("finance::own-refunds")));
+
+    // On a clean tree it is what it should be: the approval lifts the hold.
+    call.context.tree = input().context.tree;
+    expect_allow(evaluate(&store, &call));
+}
+
+#[test]
+fn a_group_approval_hold_on_a_tree_with_untrusted_content_is_held_for_the_group() {
+    let store = store(
+        "",
+        &[("finance", &format!("{PERMIT_REFUNDS}{HOLD_OVER_500}"))],
+    );
+    let mut call = refund("500.0100");
+    call.context.tree = untrusted_tree();
+    let holds = expect_holds(evaluate(&store, &call));
+    assert_eq!(holds.count(), 1);
+    assert_eq!(holds.first().rule(), &rule("finance::refunds-over-500"));
+    assert!(
+        matches!(holds.first().approvers(), Approvers::Group { .. }),
+        "{:?}",
+        holds.first().approvers()
+    );
+
+    // The group's approval lifts it, as on a clean tree.
+    call.context.approved_rules =
+        VerifiedApprovals::from_verified_assertions([rule("finance::refunds-over-500")]);
+    expect_allow(evaluate(&store, &call));
+}
+
+#[test]
+fn a_self_hold_beside_a_group_hold_on_a_tree_with_untrusted_content_is_a_deny() {
+    // The group could approve its rule, but nobody may approve the other
+    // one, so the group is not asked in vain.
+    let store = store(
+        "",
+        &[(
+            "finance",
+            &format!("{PERMIT_REFUNDS}{HOLD_OVER_500}{OWN_REFUNDS}"),
+        )],
+    );
+    let mut call = refund("500.0100");
+    // The control: on a clean tree both rules hold.
+    assert_eq!(expect_holds(evaluate(&store, &call)).count(), 2);
+
+    call.context.tree = untrusted_tree();
+    let decision = evaluate(&store, &call);
+    assert_eq!(explain(&decision).passes.len(), 1);
+    let denial = expect_deny(decision);
+    assert_eq!(
+        denial.detail(),
+        &DenialDetail::SelfApprovalUnderUntrustedContent
+    );
+    assert_eq!(denial.deciding_rule(), Some(&rule("finance::own-refunds")));
+}
+
+#[test]
+fn a_self_approval_rule_of_the_floor_denies_a_tree_with_untrusted_content_too() {
+    let floor = OWN_REFUNDS.replace("finance::own-refunds", "platform::own-refunds");
+    let store = store(&floor, &[("finance", PERMIT_REFUNDS)]);
+    let mut call = input();
+    call.context.tree = untrusted_tree();
+    let denial = expect_deny(evaluate(&store, &call));
+    assert_eq!(
+        denial.detail(),
+        &DenialDetail::SelfApprovalUnderUntrustedContent
+    );
+    assert_eq!(denial.deciding_rule(), Some(&rule("platform::own-refunds")));
+}
+
+#[test]
+fn untrusted_content_without_a_self_approval_hold_changes_nothing() {
+    // A permit alone still allows, a plain forbid still denies as a forbid,
+    // and a self approval rule that does not match the call does not deny.
+    let permit_only = store("", &[("finance", PERMIT_REFUNDS)]);
+    let mut call = input();
+    call.context.tree = untrusted_tree();
+    expect_allow(evaluate(&permit_only, &call));
+
+    let forbid = format!(
+        r#"{PERMIT_REFUNDS}
+        @id("no-refunds-on-untrusted-content") forbid (principal, action, resource)
+        when {{ context.tree.untrusted_content && resource.name == "issue_refund" }};"#
+    );
+    let with_forbid = store("", &[("finance", &forbid)]);
+    let denial = expect_deny(evaluate(&with_forbid, &call));
+    assert_eq!(denial.reason(), Reason::PolicyDenied);
+    assert_eq!(denial.detail(), &DenialDetail::Forbidden);
+
+    let other_tool = r#"
+        @id("own-deletes")
+        @effect("require_approval")
+        @approvers("self")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when { resource.name == "delete_ledger" }
+        unless { context.approved_rules.contains("finance::own-deletes") };
+    "#;
+    let with_other_hold = store("", &[("finance", &format!("{PERMIT_REFUNDS}{other_tool}"))]);
+    expect_allow(evaluate(&with_other_hold, &call));
 }
 
 // ---- The trust domain is part of who the principal is ------------------------

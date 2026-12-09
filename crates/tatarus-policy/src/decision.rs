@@ -312,6 +312,13 @@ pub enum DenialDetail {
     /// A rule still holds the call when its own approval is assumed. An
     /// approval could never lift it, so nobody is asked.
     ApprovalDoesNotLiftHold,
+    /// A rule holds the call for approval by the user in `sub` (`@approvers
+    /// ("self")`) while the tree's taint has `untrusted_content` set. Content
+    /// nobody trusted to instruct the tree may be what asked for the call,
+    /// and the user it would deceive is the user such a hold would ask, so
+    /// that user's approval does not count on this tree. A rule that names
+    /// no other approver is refused rather than asked.
+    SelfApprovalUnderUntrustedContent,
     /// No policy bundle is loaded for a namespace whose team must permit the
     /// call.
     NoBundle {
@@ -339,7 +346,8 @@ impl DenialDetail {
             | Self::RequestInvalid(_)
             | Self::EvaluationError(_)
             | Self::UnexpectedEngineResponse
-            | Self::ApprovalDoesNotLiftHold => Reason::PolicyError,
+            | Self::ApprovalDoesNotLiftHold
+            | Self::SelfApprovalUnderUntrustedContent => Reason::PolicyError,
             Self::NoBundle { .. } | Self::Forbidden | Self::NoPermit { .. } => Reason::PolicyDenied,
         }
     }
@@ -532,6 +540,7 @@ mod tests {
             DenialDetail::EvaluationError(EvaluationErrorKind::TypeError),
             DenialDetail::UnexpectedEngineResponse,
             DenialDetail::ApprovalDoesNotLiftHold,
+            DenialDetail::SelfApprovalUnderUntrustedContent,
         ];
         for detail in errors {
             assert_eq!(detail.reason(), Reason::PolicyError, "{detail:?}");

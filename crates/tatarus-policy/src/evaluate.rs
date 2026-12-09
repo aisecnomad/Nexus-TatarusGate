@@ -158,6 +158,16 @@ impl fmt::Debug for PolicyStore {
 /// A rule that holds the call for approval by `sub` itself (`@approvers
 /// ("self")`) while `sub` is not a user is a deny with the reason
 /// `policy_error`: nobody could resolve that ticket.
+///
+/// The same rule is a deny with the reason `policy_error` and the cause
+/// [`DenialDetail::SelfApprovalUnderUntrustedContent`] while the tree's taint has
+/// `untrusted_content` set, and an unknown taint record counts as set.
+/// Content nobody trusted to instruct the tree may be what asked for the
+/// call, and the user it would deceive is the user such a hold would ask, so
+/// the user's own approval does not lift a hold raised on a tainted tree: an
+/// approval fact for such a rule is not read, and a rule that names no other
+/// approver is refused before anyone is asked, naming that rule. A rule that
+/// names a group is held for that group as on a clean tree.
 #[must_use]
 pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
     let mut trace = Trace {
@@ -211,15 +221,21 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
         prepared: &prepared,
         tool: &input.resource,
         sub_is_user: input.context.sub.as_user().is_some(),
+        // The same reading of the view that the Cedar context carries, so
+        // this check and the rules see one value. An unknown record is read
+        // as fully tainted.
+        untrusted_content: input.context.tree.effective().untrusted_content,
     };
-    // Only the user in `sub` can approve under `@approvers("self")`, so an
-    // approval fact for such a rule does not count for any other subject.
+    // Only the user in `sub` can approve under `@approvers("self")`, and only
+    // for a tree that holds no untrusted content, so an approval fact for
+    // such a rule does not count for any other subject or on a tainted tree.
     // Dropping it, instead of acting on it, keeps the hold in force and the
     // call a deny: adding an approval to a request never turns a deny into a
-    // hold. The ticket for such a hold could not be resolved in the first
-    // place, so a fact like this is not one a verified assertion produced.
+    // hold or an allow. The ticket for such a hold could not be resolved in
+    // the first place, so a fact like this is not one a verified assertion
+    // produced.
     let mut approved = input.context.approved_rules.as_set().clone();
-    if !call.sub_is_user {
+    if !call.sub_is_user || call.untrusted_content {
         approved.retain(|rule| !call.is_self_approval(rule));
     }
     let approved = &approved;
@@ -342,6 +358,10 @@ struct Call<'a> {
     /// Whether `sub` is a user, which decides whether a hold whose approver
     /// is `sub` can ever be resolved.
     sub_is_user: bool,
+    /// Whether the tree's effective taint has `untrusted_content` set, which
+    /// decides whether the user in `sub` may approve at all: the content
+    /// that tainted the tree may be what asked for the call.
+    untrusted_content: bool,
 }
 
 impl Call<'_> {
@@ -434,6 +454,24 @@ impl Call<'_> {
         {
             return Verdict::Deny(
                 DenialDetail::SelfApprovalWithoutUser,
+                Some(hold.rule.clone()),
+            );
+        }
+        // Open question C-5, decided fail closed: the user in `sub` may not
+        // approve a call of a tree that holds untrusted content. The content
+        // that tainted the tree may be what asked for the call, and the user
+        // it would deceive is the user such a hold would ask. A hold on a
+        // tainted tree needs an approver the content could not reach, and a
+        // rule that names none is refused rather than asked of the user or,
+        // worse, let through. The cause names this case, and the deciding
+        // rule in the receipt says which rule asked for the user alone.
+        if self.untrusted_content
+            && let Some(hold) = holds
+                .iter()
+                .find(|hold| hold.approvers == Approvers::SelfUser)
+        {
+            return Verdict::Deny(
+                DenialDetail::SelfApprovalUnderUntrustedContent,
                 Some(hold.rule.clone()),
             );
         }
