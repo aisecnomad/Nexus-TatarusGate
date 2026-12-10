@@ -287,6 +287,18 @@ async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(feature = "fips")]
+    {
+        tatarus_crypto::fips::verify_startup()?;
+        ensure!(
+            tatarus_net::tls::fips_provider_enabled(),
+            "TatarusGate TLS provider did not start in FIPS mode"
+        );
+        eprintln!(
+            "AWS-LC FIPS {} startup checks passed",
+            tatarus_crypto::fips::MODULE_VERSION
+        );
+    }
     match Args::parse().command {
         Command::InitKey { secret, public } => {
             ensure!(

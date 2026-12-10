@@ -50,6 +50,14 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
         .clone()
 }
 
+/// Whether the provider actually configured for TatarusGate TLS uses only
+/// algorithms the linked rustls FIPS provider marks as approved.
+#[cfg(feature = "fips")]
+#[must_use]
+pub fn fips_provider_enabled() -> bool {
+    provider().fips()
+}
+
 /// Which HTTP version a TLS session negotiated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {

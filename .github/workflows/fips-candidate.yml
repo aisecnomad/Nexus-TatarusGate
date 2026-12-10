@@ -1,0 +1,47 @@
+name: Linux FIPS candidate
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/fips-candidate.yml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/tatarus-crypto/**
+      - crates/tatarus-net/**
+      - crates/tatarusctl/**
+      - tools/ci/build_fips.py
+      - tools/ci/fips-workspace.patch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fips-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Linux build tools
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          cmake --version
+          clang --version
+          go version
+          nm --version
+          cargo install --locked --version 0.73.2 bindgen-cli
+      - name: Verify the FIPS candidate and run Rust regressions
+        run: python3 -B tools/ci/build_fips.py --target-dir "$RUNNER_TEMP/tatarus-fips" --regression

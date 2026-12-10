@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+fips = ["tatarus-crypto/fips", "tatarus-net/fips"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
