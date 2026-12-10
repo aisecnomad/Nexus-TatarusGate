@@ -93,7 +93,11 @@ pub(crate) fn preflight(
     if !proof.records_operation_and_approval {
         return Err(AssuranceDeny::OperationOrApprovalNotRecorded);
     }
-    if backend.image_digest.as_ref() != Some(&proof.image_digest) {
+    // An image digest without its repository cannot produce the digest-pinned
+    // SPIRE workload registration for this release.
+    if backend.image_repository.is_none()
+        || backend.image_digest.as_ref() != Some(&proof.image_digest)
+    {
         return Err(AssuranceDeny::ReleaseNotProven);
     }
     if backend.review.as_ref().map(|review| review.review_due_at) != Some(proof.review_due_at)

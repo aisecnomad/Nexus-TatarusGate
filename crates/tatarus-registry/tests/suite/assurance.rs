@@ -2,8 +2,9 @@
 
 use tatarus_core::{ActionClass, Effect, PostKillExecution, RevocationCheck, Sha256Digest};
 use tatarus_registry::{
-    AssuranceDeny, AssuranceProfile, CommitAuthorization, FindingCode, RemoteSaasMcpEntry,
-    ReviewPolicy, RouteEntry, UndoEvidence, lint, validate, validate_assurance_migration,
+    AssuranceDeny, AssuranceProfile, CommitAuthorization, FindingCode, ImageRepository,
+    RemoteSaasMcpEntry, ReviewPolicy, RouteEntry, UndoEvidence, lint, validate,
+    validate_assurance_migration,
 };
 
 use crate::common::{
@@ -35,6 +36,7 @@ fn reversal_proof(file: &mut tatarus_registry::RegistryFile) -> UndoEvidence {
 fn fully_reviewed() -> tatarus_registry::RegistryFile {
     let mut file = valid_file();
     let backend = backend_mut(&mut file, "ledger");
+    backend.image_repository = Some(ImageRepository::parse("ghcr.io/aisecnomad/ledger").unwrap());
     backend.image_digest = Some(proof().image_digest);
     backend.review = Some(ReviewPolicy::new(
         person("person:owner-1"),
@@ -110,6 +112,13 @@ fn release_and_review_change_each_invalidate_previous_conformance() {
     let mut file = fully_reviewed();
     assert_eq!(decision(&file, "transfer_funds"), Ok(()));
     backend_mut(&mut file, "ledger").image_digest = Some(Sha256Digest::from_bytes([0xC3; 32]));
+    assert_eq!(
+        decision(&file, "transfer_funds"),
+        Err(AssuranceDeny::ReleaseNotProven)
+    );
+
+    let mut file = fully_reviewed();
+    backend_mut(&mut file, "ledger").image_repository = None;
     assert_eq!(
         decision(&file, "transfer_funds"),
         Err(AssuranceDeny::ReleaseNotProven)
