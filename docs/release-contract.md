@@ -94,8 +94,12 @@ made on.
 
 - Falsified by: a dispatch whose body or audience differs from the decision's, made by any
   component after the decision, that the connector acts on.
-- Today: a `Permit` is bound to the evaluated request only if the caller calls `covers`, it can be
-  used twice, and the dispatch intent carries no payload digest
+- Today: the durable intent record does carry the SHA-256 of the payload it was written for
+  (`request_digest` in `crates/tatarus-wal/src/statement.rs`, set by `DispatchRecorder::dispatch`),
+  its backend and its Registry version. What is missing is the binding to the decision. Nothing
+  compares that digest, or the audience, with the request the Engine decided: a `Permit` is bound
+  to the evaluated request only if the caller calls `covers`, it can be used twice, and the Envoy
+  path's `DispatchIntentRequest` carries no payload at all
   ([known limit P1](kernel/known-limits.md), issues
   [239](https://github.com/aisecnomad/Nexus-TatarusGate/issues/239) and
   [244](https://github.com/aisecnomad/Nexus-TatarusGate/issues/244)).
@@ -113,8 +117,11 @@ claimed.
 | Last mint | After the kill is durable, no token is minted for the killed identity in the cluster where it was issued | A token minted for that identity after the commit |
 | Last dispatch, connected node | Under 1 s at the 99th percentile from the commit to the last dispatch intent, over every pair of drill and gateway in a rolling 30 days, with the slowest gateway published beside it | A drill pair outside the figure that was dropped, or a percentile over the bound |
 | Longest window, disconnected node | A node whose last heartbeat is 5 s old admits no write of any kind, no high-impact call and no new delegation, and starts no new tree. A read on a tree that was live before the heartbeat was lost continues. A node that has never verified a heartbeat admits nothing | A write, a high-impact call or a new tree admitted by a node whose last heartbeat is 5 s old or more |
-| At the resource | Nothing arrives at the backend later than the last dispatch above | A request counted by the fixture backend after that time |
+| At the resource | No request is dispatched after the last dispatch above. One dispatched before it can still be in transit, so the last arrival at the backend is at most that figure plus the call deadline of the route, and it is published as a figure of its own | A request counted by the fixture backend later than the last dispatch plus the call deadline |
 
+- A request in transit when the kill commits is inside the arrival figure, not an exception to
+  it. Stopping it sooner needs a check at the resource, which the path does not have
+  ([issue 241](https://github.com/aisecnomad/Nexus-TatarusGate/issues/241)).
 - Outside every figure: work the backend accepted before the kill. Token expiry does not undo a
   committed effect. The deployment record states, for the connector's backend, whether an accepted
   call can be cancelled.
@@ -129,15 +136,21 @@ claimed.
 
 ### RC-7. No record, no action
 
-A high-impact call is dispatched only after its intent is durable, and its outcome is recorded
-after it.
+A high-impact call is dispatched only after its intent is durable. Its outcome is recorded after
+it when the log can be written. When it cannot, the effect has still happened: the outcome is
+returned to the caller as unrecorded, and reconciliation reports an intent with no outcome until
+the record is written.
 
-- Falsified by: a high-impact dispatch on the path while the intent log is unavailable; or a
-  dispatched call for which no intent can be found.
+- Falsified by: a high-impact dispatch on the path while the intent log is unavailable; a
+  dispatched call for which no intent can be found; or a call whose outcome could not be recorded
+  and that neither the caller nor reconciliation is told about.
 - Today: `crates/tatarus-dispatch-record/tests/dispatch_record.rs` writes the intent to a quorum
   before the payload leaves, and refuses with 503 and no dispatch when the log is unavailable,
-  short of quorum or past its deadline.
-- State: **Shown in a library.**
+  short of quorum or past its deadline. When the quorum is lost after the effect, the same suite
+  shows `OutcomeRecord::Unrecorded` and a reconciliation finding. Nothing retries that record on
+  its own, so the outcome of such a call stays unknown until a caller retries it.
+- State: **Shown in a library** for the intent. The outcome half is a best effort with a
+  reported gap, not a guarantee.
 
 ### RC-8. The floor check is probes and structural subsumption
 

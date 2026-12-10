@@ -932,9 +932,9 @@ requirements:
       New authority can be stopped. A kill switch exists for this: once a kill has been
       issued, the calls it covers are refused and no further token is minted for them, within
       the bounds stated for this guarantee (PRIN-035, PRIN-036 and PRIN-074). An effect is
-      bounded at the resource: nothing arrives there later than the last dispatch. A kill
-      does not undo a committed effect, and work a backend accepted before the kill is
-      outside the bounds.
+      bounded at the resource: nothing is dispatched there after the last dispatch, and a
+      request already in transit arrives within the call deadline. A kill does not undo a
+      committed effect, and work a backend accepted before the kill is outside the bounds.
     spec_ref: "Introduction > Guarantees table > row 5 (Anything can be stopped) > Guarantee and Mechanism"
     spec_lines: [48, 49]
     kind: invariant
@@ -946,9 +946,9 @@ requirements:
       a gateway and then issue a kill for it: after the bound in PRIN-035 every call it sends
       on an open connection is refused, and after the bound in PRIN-074 no call of any kind
       from it reaches a target. A fixture backend counts what arrives after the kill was
-      committed: nothing arrives later than those bounds. The last mint, the last dispatch at
-      a connected node, the longest window at a disconnected node and the arrival at the
-      resource are each published as a figure of their own.
+      committed: nothing arrives later than those bounds plus the call deadline. The last mint,
+      the last dispatch at a connected node, the longest window at a disconnected node and the
+      arrival at the resource are each published as a figure of their own.
     security_critical: true
     notes: >-
       The source's row reads "Anything can be stopped". ADR 0027 rewords the guarantee to
