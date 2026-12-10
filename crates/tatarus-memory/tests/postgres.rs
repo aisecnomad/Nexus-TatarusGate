@@ -17,11 +17,16 @@ use tatarus_core::{
 };
 use tatarus_crypto::{Secret, aead::SealingKey, sha256};
 use tatarus_devpki::DevCa;
+use tatarus_memory::erasure::{
+    Authorize, Journal, Outcome, Plan, PostgresErasure, Preparation, Selector, Target, erase,
+};
 use tatarus_memory::{
     EntryKey, Insert, MemoryKeys, Owner, POSTGRES_SCHEMA, Partition, PartitionTrust, PostgresStore,
     Provenance, Record, Source, Store, Unavailable,
 };
-use tatarus_net::{IdentitySource, WorkloadIdentity};
+use tatarus_net::{ExpectedServer, IdentitySource, WorkloadIdentity, client_config};
+use tokio::net::TcpStream;
+use tokio_postgres::{Config, NoTls, config::SslMode};
 use zeroize::Zeroizing;
 
 struct Keys {
@@ -52,6 +57,47 @@ impl MemoryKeys for Keys {
     }
 }
 
+struct Approved;
+
+impl Authorize for Approved {
+    fn permits(&self, _: &Plan) -> Result<bool, Unavailable> {
+        Ok(true)
+    }
+}
+
+async fn erasure_session(
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    db: &Database,
+) -> PostgresErasure {
+    db.sql(DATABASE, "CREATE ROLE tatarus_eraser LOGIN;
+        GRANT USAGE ON SCHEMA tatarus_memory TO tatarus_eraser;
+        GRANT SELECT ON tatarus_memory.entry, tatarus_memory.erasure, tatarus_memory.legal_hold TO tatarus_eraser;
+        GRANT UPDATE (ciphertext) ON tatarus_memory.entry TO tatarus_eraser;
+        GRANT INSERT, UPDATE (completed) ON tatarus_memory.erasure TO tatarus_eraser;
+        GRANT INSERT ON tatarus_memory.tombstone TO tatarus_eraser;
+        GRANT EXECUTE ON FUNCTION tatarus_memory.lock_subject(text, text), tatarus_memory.lock_partition(bytea) TO tatarus_eraser");
+    let client = client_config(source.clone(), ExpectedServer::Exact(server.clone())).unwrap();
+    let socket = TcpStream::connect(db.address).await.unwrap();
+    let (stream, _) = client
+        .connect_with_alpn(socket, b"postgresql")
+        .await
+        .unwrap();
+    let (client, connection) = Config::new()
+        .dbname(DATABASE)
+        .user("tatarus_eraser")
+        .ssl_mode(SslMode::Disable)
+        .connect_raw(stream, NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _result = connection.await;
+    });
+    PostgresErasure::attach(client, DATABASE, BackendName::parse("notes").unwrap())
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
 async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
@@ -66,7 +112,12 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     let client_cert = client_ca.issue_workload(&client, None, ttl, now).unwrap();
     let db = Database::start(&server_cert, &server_ca, &client_ca);
     db.sql(DATABASE, POSTGRES_SCHEMA);
-    db.sql(DATABASE, "GRANT USAGE ON SCHEMA tatarus_memory TO tatarus_writer; GRANT SELECT, INSERT ON tatarus_memory.entry TO tatarus_writer");
+    db.sql(
+        DATABASE,
+        "GRANT USAGE ON SCHEMA tatarus_memory TO tatarus_writer;
+        GRANT SELECT ON tatarus_memory.entry, tatarus_memory.tombstone TO tatarus_writer;
+        GRANT EXECUTE ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea) TO tatarus_writer",
+    );
     let identity = WorkloadIdentity::from_pem(
         client_cert.cert_chain_pem().as_bytes(),
         client_cert.private_key_pem().as_bytes(),
@@ -108,9 +159,16 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     )
     .await
     .unwrap();
-    let another = PostgresStore::connect(source, server, db.address, DATABASE, WRITER, Keys::new())
-        .await
-        .unwrap();
+    let another = PostgresStore::connect(
+        source.clone(),
+        server.clone(),
+        db.address,
+        DATABASE,
+        WRITER,
+        Keys::new(),
+    )
+    .await
+    .unwrap();
 
     let owner = UserHandle::from_bytes([5; 8]);
     let key = EntryKey {
@@ -124,10 +182,10 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         id: OperationId::from_random([1; 16]),
     };
     let bytes = "a note held only as ciphertext";
-    let record = Record {
+    let mut record = Record {
         provenance: Provenance {
             key: key.clone(),
-            writer: Subject::User(owner),
+            writer: Subject::User(owner.clone()),
             actor: client,
             tree: Txn::from_random([2; 16]),
             source: Source {
@@ -174,4 +232,90 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         .trim(),
         "1"
     );
+
+    let eraser = erasure_session(&source, &server, &db).await;
+    record.provenance.key.id = OperationId::from_random([9; 16]);
+    assert!(matches!(writer.insert(&record).await, Ok(Insert::Written)));
+    let plan = Plan::new(
+        OperationId::from_random([11; 16]),
+        key.partition.tenant.clone(),
+        owner.clone(),
+        vec![Target {
+            partition: key.partition,
+            selector: Selector::PersonalPartition,
+            backups_expire_at: now.plus(ttl),
+        }],
+    )
+    .unwrap();
+    db.sql(
+        DATABASE,
+        &format!(
+            "SELECT tatarus_memory.set_legal_hold('finance', '{}', true)",
+            owner.as_str()
+        ),
+    );
+    assert_eq!(
+        erase(&plan, &Approved, &eraser, &eraser).await,
+        Ok(Outcome::LegalHold)
+    );
+    assert!(writer.get(&record.provenance.key).await.unwrap().is_some());
+
+    db.sql(
+        DATABASE,
+        &format!(
+            "SELECT tatarus_memory.set_legal_hold('finance', '{}', false)",
+            owner.as_str()
+        ),
+    );
+    assert_eq!(
+        eraser.prepare(&plan, plan.digest().unwrap()).await,
+        Ok(Preparation::Ready)
+    );
+    assert!(
+        eraser
+            .complete(&plan, plan.digest().unwrap())
+            .await
+            .is_err()
+    );
+    assert!(writer.get(&record.provenance.key).await.unwrap().is_none());
+    db.sql(
+        DATABASE,
+        &format!(
+            "SELECT tatarus_memory.set_legal_hold('finance', '{}', true)",
+            owner.as_str()
+        ),
+    );
+    assert_eq!(
+        erase(&plan, &Approved, &eraser, &eraser).await,
+        Ok(Outcome::LegalHold)
+    );
+    assert_eq!(
+        db.sql(
+            DATABASE,
+            "SELECT count(*) FROM tatarus_memory.entry WHERE ciphertext IS NOT NULL"
+        )
+        .trim(),
+        "1"
+    );
+    db.sql(
+        DATABASE,
+        &format!(
+            "SELECT tatarus_memory.set_legal_hold('finance', '{}', false)",
+            owner.as_str()
+        ),
+    );
+    assert_eq!(
+        erase(&plan, &Approved, &eraser, &eraser).await,
+        Ok(Outcome::Complete)
+    );
+    assert_eq!(
+        db.sql(
+            DATABASE,
+            "SELECT count(*) FROM tatarus_memory.entry WHERE ciphertext IS NOT NULL"
+        )
+        .trim(),
+        "0"
+    );
+    record.provenance.key.id = OperationId::from_random([10; 16]);
+    assert!(writer.insert(&record).await.is_err());
 }

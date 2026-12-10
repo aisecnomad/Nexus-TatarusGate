@@ -5,6 +5,7 @@
 //! access. Partition checks and the policy decision precede any storage call.
 //! The reader records raised taint before any Zone 3 content leaves the guard.
 
+pub mod erasure;
 mod guard;
 mod postgres;
 

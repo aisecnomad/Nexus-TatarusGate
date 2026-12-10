@@ -70,8 +70,8 @@ impl Database {
         );
         fs::write(data.join("server.crt"), server.cert_chain_pem()).unwrap();
         fs::write(data.join("client-ca.pem"), client_ca.bundle_pem()).unwrap();
-        fs::write(data.join("pg_hba.conf"), "hostssl all postgres 127.0.0.1/32 scram-sha-256\nhostssl tatarus tatarus_writer,elevated 127.0.0.1/32 cert map=writers\nhost all all all reject\n").unwrap();
-        fs::write(data.join("pg_ident.conf"), "writers \"TatarusGate development workload certificate\" tatarus_writer\nwriters \"TatarusGate development workload certificate\" elevated\n").unwrap();
+        fs::write(data.join("pg_hba.conf"), "hostssl all postgres 127.0.0.1/32 scram-sha-256\nhostssl tatarus tatarus_writer,tatarus_eraser,elevated 127.0.0.1/32 cert map=writers\nhost all all all reject\n").unwrap();
+        fs::write(data.join("pg_ident.conf"), "writers \"TatarusGate development workload certificate\" tatarus_writer\nwriters \"TatarusGate development workload certificate\" tatarus_eraser\nwriters \"TatarusGate development workload certificate\" elevated\n").unwrap();
         let mut config = fs::OpenOptions::new()
             .append(true)
             .open(data.join("postgresql.conf"))

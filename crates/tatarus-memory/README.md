@@ -13,12 +13,22 @@ after seven days. When the shipped screening code detects sensitive data, this
 path refuses the write until an authorized redaction step can supply safe text.
 
 `PostgresStore::connect` opens direct TLS to a pinned PostgreSQL 17+ SPIFFE
-identity. Apply `sql/memory.sql` to the dedicated database through a migration
-role. Grant the certificate-mapped service role `USAGE` on the schema and only
-`SELECT` and `INSERT` on `tatarus_memory.entry`. Supply a `MemoryKeys` adapter
-backed by the tenant's key manager. The encrypted record authenticates its
-store key and key version. A separately authorized erasure process can set its
-ciphertext to `NULL` and preserve the entry address as a tombstone.
+identity. Apply `sql/memory.sql` followed by `sql/erasure.sql` to the dedicated
+database through a migration role. Grant the writer `USAGE` on the schema,
+`SELECT` on `entry` and `tombstone`, and `EXECUTE` on `tatarus_memory.put`.
+Supply a `MemoryKeys` adapter backed by the tenant's key manager. The encrypted
+record authenticates its store key and key version.
+
+The native erasure journal records the operator-authorized plan and partition
+tombstones before it deletes bytes. Reads and writes consult those tombstones.
+The legal-hold role uses `tatarus_memory.set_legal_hold`. It shares a subject lock
+with the eraser, so a hold committed first suspends the deletion. The dedicated
+mTLS erasure role needs `USAGE` on the schema, `SELECT` on `entry`, `erasure`
+and `legal_hold`, `INSERT` on `erasure` and `tombstone`, and column-level
+`UPDATE` on `entry.ciphertext` and `erasure.completed`. Grant `EXECUTE` on
+`lock_subject` and `lock_partition` to that role. Completion reads storage
+directly and retains the tombstones. Multi-provider deletion, key destruction
+and restoration from an independent tombstone record still require qualification.
 
 The acceptance test uses a disposable PostgreSQL instance, a development CA,
 and loopback TLS. Put the PostgreSQL 17+ `initdb`, `pg_ctl` and `psql` binaries on

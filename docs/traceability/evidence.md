@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 356 of 3,889 requirements have an entry (314 of 2,757 security-critical): 4 full and 352 partial, over 649 named tests.
+Branch `main`. 359 of 3,889 requirements have an entry (317 of 2,757 security-critical): 4 full and 355 partial, over 652 named tests.
 
 ## By section
 
@@ -27,7 +27,7 @@ Branch `main`. 356 of 3,889 requirements have an entry (314 of 2,757 security-cr
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
-| Persistent memory | MEM | 144 | 0 | 6 |
+| Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 7 |
 | Revocation and kill switch | REV | 151 | 0 | 17 |
@@ -2946,6 +2946,40 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-memory::guard::search_drops_altered_and_wrong_store_chunks_and_labels_the_remainder`
+
+### MEM-086: The tombstone is recorded before any delete path is called
+
+Partial; security-critical; components at level library.
+
+**Shows.** The erasure coordinator calls no provider while a legal hold is active or the tombstone journal is unavailable. It commits the tombstone before the first provider call.
+
+**Does not show.** Deletion and evidence from all deployed providers and their backup systems.
+
+Tests:
+- `tatarus-memory::erasure::legal_holds_and_missing_durable_tombstones_prevent_provider_mutation`
+- `tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider`
+
+### MEM-090: No record derived from a write that a tombstone names is served
+
+Partial; security-critical; components at level library.
+
+**Shows.** The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition.
+
+**Does not show.** Provenance read-back from a deployed provider that rewrites or restores memory.
+
+Tests:
+- `tatarus-memory::erasure::derived_records_are_hidden_without_deleting_an_unrelated_team_entry`
+
+### MEM-093: An erasure is reported complete only when a direct read of each provider finds no record
+
+Partial; security-critical; components at level library.
+
+**Shows.** A successful deletion reply does not mark erasure complete while a direct read of that provider still finds the subject's data. Repeating the plan completes after all reads show absence.
+
+**Does not show.** Independent reads from multiple production providers.
+
+Tests:
+- `tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider`
 
 ### SUP-022: Grants carry a version number that only rises
 

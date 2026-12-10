@@ -3782,6 +3782,25 @@ evidence:
   - tatarus-memory::guard::search_drops_altered_and_wrong_store_chunks_and_labels_the_remainder
   shows: The guard drops an altered stored value and a missing cross-store entry. The remaining scratchpad record labels the result Zone 3.
   not_shown: An MCP or vector store response mapped to exact entry IDs on the wire.
+- requirement: MEM-086
+  covers: partial
+  tests:
+  - tatarus-memory::erasure::legal_holds_and_missing_durable_tombstones_prevent_provider_mutation
+  - tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider
+  shows: The erasure coordinator calls no provider while a legal hold is active or the tombstone journal is unavailable. It commits the tombstone before the first provider call.
+  not_shown: Deletion and evidence from all deployed providers and their backup systems.
+- requirement: MEM-090
+  covers: partial
+  tests:
+  - tatarus-memory::erasure::derived_records_are_hidden_without_deleting_an_unrelated_team_entry
+  shows: The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition.
+  not_shown: Provenance read-back from a deployed provider that rewrites or restores memory.
+- requirement: MEM-093
+  covers: partial
+  tests:
+  - tatarus-memory::erasure::erasure_waits_for_a_direct_read_from_every_provider
+  shows: A successful deletion reply does not mark erasure complete while a direct read of that provider still finds the subject's data. Repeating the plan completes after all reads show absence.
+  not_shown: Independent reads from multiple production providers.
 - requirement: SUP-022
   covers: partial
   tests:

@@ -21,9 +21,13 @@ use crate::{
 
 /// Migration for the dedicated memory database. Apply it as the migration
 /// owner, then grant a separate service role `USAGE` on the schema and `SELECT`
-/// and `INSERT` on the table. A separate erasure role may replace a record's
+/// on the entry and tombstone tables and `EXECUTE` on `tatarus_memory.put`.
+/// A separate erasure role may replace a record's
 /// ciphertext with NULL to retain its tombstone.
-pub const POSTGRES_SCHEMA: &str = include_str!("../sql/memory.sql");
+pub const POSTGRES_SCHEMA: &str = concat!(
+    include_str!("../sql/memory.sql"),
+    include_str!("../sql/erasure.sql")
+);
 
 const MAX_SEALED_BYTES: usize = 212_992;
 const DEADLINE: Duration = Duration::from_millis(250);
@@ -78,6 +82,7 @@ impl<K: MemoryKeys> PostgresStore<K> {
         const CHECK: &str = "SELECT current_database() = $1::text
             AND NOT pg_catalog.pg_is_in_recovery()
             AND current_setting('transaction_read_only') = 'off'
+            AND current_setting('default_transaction_isolation') = 'read committed'
             AND current_setting('fsync') = 'on'
             AND current_setting('synchronous_commit') = 'on'
             AND ssl AND version = 'TLSv1.3' AND client_dn IS NOT NULL
@@ -85,8 +90,14 @@ impl<K: MemoryKeys> PostgresStore<K> {
             AND has_schema_privilege(current_user, 'tatarus_memory', 'USAGE')
             AND NOT has_schema_privilege(current_user, 'tatarus_memory', 'CREATE')
             AND has_table_privilege(current_user, 'tatarus_memory.entry', 'SELECT')
-            AND has_table_privilege(current_user, 'tatarus_memory.entry', 'INSERT')
-            AND NOT has_table_privilege(current_user, 'tatarus_memory.entry', 'DELETE,TRUNCATE,TRIGGER')
+            AND has_table_privilege(current_user, 'tatarus_memory.tombstone', 'SELECT')
+            AND has_function_privilege(current_user, 'tatarus_memory.put(bytea,bytea,text,bytea)', 'EXECUTE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.entry', 'INSERT,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.tombstone', 'INSERT,UPDATE')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.legal_hold', 'INSERT,UPDATE')
+            AND NOT has_function_privilege(current_user, 'tatarus_memory.set_legal_hold(text,text,boolean)', 'EXECUTE')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.entry', 'UPDATE,REFERENCES')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";
@@ -168,10 +179,13 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
     async fn get(&self, key: &EntryKey) -> Result<Option<Record>, Unavailable> {
         let before = self.session_time()?;
         let digest = entry_address(key)?;
+        let partition = partition_address(&key.partition)?;
         let digest_bytes: &[u8] = digest.as_bytes();
+        let partition_bytes: &[u8] = partition.as_bytes();
         let record = database_call(self.client.query_opt(
-            "SELECT key_id, ciphertext FROM tatarus_memory.entry WHERE address = $1",
-            &[&digest_bytes],
+            "SELECT key_id, ciphertext FROM tatarus_memory.entry WHERE address = $1 AND partition_address = $2
+             AND NOT EXISTS (SELECT FROM tatarus_memory.tombstone WHERE partition_address = $2 AND entry_address IN ($1, '\\x'::bytea))",
+            &[&digest_bytes, &partition_bytes],
         ))
         .await?;
         if self.session_time()? < before {
@@ -195,19 +209,24 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         let before = self.session_time()?;
         let key = &record.provenance.key;
         let digest = entry_address(key)?;
+        let partition = partition_address(&key.partition)?;
         let zone = partition_zone(&key.partition);
         let (version, protector) = self.keys.active(&key.partition, zone)?;
         let sealed = seal_record(protector, &version, &digest, record)?;
         let digest_bytes: &[u8] = digest.as_bytes();
-        let written = database_call(self.client.execute(
-            "INSERT INTO tatarus_memory.entry (address, key_id, ciphertext) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-            &[&digest_bytes, &version.as_str(), &sealed],
-        )).await?;
+        let partition_bytes: &[u8] = partition.as_bytes();
+        let written = database_call(self.client.query_one(
+            "SELECT tatarus_memory.put($1, $2, $3, $4)",
+            &[&digest_bytes, &partition_bytes, &version.as_str(), &sealed],
+        ))
+        .await?;
         if self.session_time()? < before {
             return Err(Unavailable);
         }
-        if written == 1 {
-            return Ok(Insert::Written);
+        match written.try_get::<_, i32>(0).map_err(|_| Unavailable)? {
+            1 => return Ok(Insert::Written),
+            0 => {}
+            _ => return Err(Unavailable),
         }
         let stored = self.get(key).await?.ok_or(Unavailable)?;
         Ok(Insert::Existing(Box::new(stored.provenance)))
@@ -227,7 +246,12 @@ struct OpenedEntry {
     text: String,
 }
 
-fn entry_address(key: &EntryKey) -> Result<Sha256Digest, Unavailable> {
+pub(crate) fn entry_address(key: &EntryKey) -> Result<Sha256Digest, Unavailable> {
+    let encoded = canonical_bytes_of(key).map_err(|_| Unavailable)?;
+    Ok(sha256(&encoded))
+}
+
+pub(crate) fn partition_address(key: &Partition) -> Result<Sha256Digest, Unavailable> {
     let encoded = canonical_bytes_of(key).map_err(|_| Unavailable)?;
     Ok(sha256(&encoded))
 }
