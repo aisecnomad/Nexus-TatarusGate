@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 348 of 3,889 requirements have an entry (308 of 2,757 security-critical): 4 full and 344 partial, over 699 named tests.
+Branch `main`. 357 of 3,889 requirements have an entry (316 of 2,757 security-critical): 4 full and 353 partial, over 714 named tests.
 
 ## By section
 
@@ -22,7 +22,7 @@ Branch `main`. 348 of 3,889 requirements have an entry (308 of 2,757 security-cr
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 21 |
 | Delegation | DEL | 124 | 3 | 45 |
-| Authorization and policy | POL | 142 | 0 | 40 |
+| Authorization and policy | POL | 142 | 0 | 48 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
@@ -31,7 +31,7 @@ Branch `main`. 348 of 3,889 requirements have an entry (308 of 2,757 security-cr
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
-| Key management | KEY | 146 | 0 | 9 |
+| Key management | KEY | 146 | 0 | 10 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 27 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
@@ -1934,6 +1934,20 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof`
 
+### POL-007: Evaluator step 2a: the platform floor in Cedar forbids or holds what no team may weaken
+
+Partial; security-critical; components at level library.
+
+**Shows.** The shipped Release 1a floor (`RELEASE_1A_FLOOR`, read from `crates/tatarus-policy/floor/release-1a.cedar`) is loaded through `PlatformFloor::load` and evaluated with a team bundle that permits the call: a plain floor forbid (mode outside the gateway, a code-execution tool) is a deny whose deciding rule is the floor rule, and a floor hold (`platform::financial-transaction-needs-approval`) is `RequireApproval` under a team permit as wide as a team can write. The hold is released only by an approval that names that floor rule.
+
+**Does not show.** The Engine daemon and the order of its stages in a receipt. The floor is evaluated in the library with no advisor stage.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_call_outside_gateway_mode_is_forbidden_before_anything_else`
+- `tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved`
+- `tatarus-policy::shipped_floor::a_financial_transaction_is_held_for_the_user_until_approved`
+- `tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it`
+
 ### POL-009: Evaluator step 2c: the optional external policy advisor can object
 
 Partial; security-critical; components at level library.
@@ -2072,6 +2086,44 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
 
+### POL-039: The platform floor contains only forbid policies
+
+Partial; security-critical; components at level library.
+
+**Shows.** The shipped floor text carries no permit, loads strictly as a floor on the base schema and on a schema generated from a Registry backend, and is proved and signed by two policy signers. The loader's refusal of a permit in a floor is shown by the existing `errors_deny` and `proofs_and_lint` tests.
+
+**Does not show.** Nothing beyond the one shipped text: a floor submitted at run time is not in these tests.
+
+Tests:
+- `tatarus-policy::shipped_floor::text_carries_forbids_and_holds_only`
+- `tatarus-policy::shipped_floor::loads_strictly_on_the_base_schema_and_on_a_deployment_schema`
+- `tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend`
+
+### POL-040: A matching plain floor forbid is a deny that nothing later can lift
+
+Partial; security-critical; components at level library.
+
+**Shows.** Each plain forbid of the shipped floor denies with a team permit covering the same call, and the code-execution forbid denies even when the context carries approvals for every floor hold. The denial's deciding rule is the floor rule and its detail is `Forbidden`.
+
+**Does not show.** An advisor that answers allow: the advisor stage is in `tatarus-pap` and is not part of this evaluation.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_call_outside_gateway_mode_is_forbidden_before_anything_else`
+- `tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved`
+- `tatarus-policy::shipped_floor::a_high_impact_call_on_evaluation_keys_is_forbidden`
+- `tatarus-policy::shipped_floor::a_high_impact_call_without_the_high_assurance_proof_is_forbidden`
+
+### POL-041: Team policy: no matching permit is a deny
+
+Partial; security-critical; components at level library.
+
+**Shows.** Under the shipped floor, a call that passes every floor rule and matches no team permit is denied with no deciding rule.
+
+**Does not show.** The Engine daemon's receipt for such a denial.
+
+Tests:
+- `tatarus-policy::shipped_floor::without_a_team_permit_nothing_is_allowed`
+
 ### POL-043: The advisor runs third and only on a request that Cedar would let through
 
 Partial; not security-critical; components at level library.
@@ -2094,6 +2146,8 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together`
+- `tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it`
 
 ### POL-047: Before opening an approval the Engine re-evaluates as if every hold were satisfied
 
@@ -2173,6 +2227,7 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
+- `tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused`
 
 ### POL-063: Proof 3: no forbid can be skipped because each guards every optional attribute it reads
 
@@ -2196,6 +2251,7 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
 - `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
+- `tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend`
 
 ### POL-070: An amount is never compared without its currency
 
@@ -2225,6 +2281,17 @@ Tests:
 - `tatarus-registry::suite::validation::an_agent_that_records_nothing_is_tier_three_level_one_and_shared_mutable`
 - `tatarus-registry::suite::lint::tier_two_is_warned_about_too_and_tier_one_is_not`
 
+### POL-079: Code execution through a gateway runs only in a sandbox, whatever the route's mode
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** Release 1a ships no sandbox, and the shipped floor refuses every tool in the `code_execution` class outright (`platform::no-code-execution`), whatever approvals the context carries: through this floor no code-execution call is dispatched anywhere. This is the stand that ADR 0027 takes for the release, not the sandbox dispatch the requirement describes.
+
+**Does not show.** A sandbox, dispatch to a sandbox pod, or a route configured to dispatch directly being overridden: none exists in Release 1a.
+
+Tests:
+- `tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved`
+
 ### POL-084: Financial transactions have cumulative limits per user, agent and time window
 
 Partial; security-critical; components at level library.
@@ -2245,6 +2312,43 @@ Tests:
 - `tatarus-token::tool_limits::an_amount_that_a_reader_ignoring_case_could_take_from_another_member_is_refused`
 - `tatarus-token::tool_limits::the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from`
 - `tatarus-token::running_totals::the_amount_reserved_is_read_from_the_request_the_intent_names`
+
+### POL-101: The external sink class has no extra always-applied rule
+
+Partial; not security-critical; components at level library.
+
+**Shows.** In the shipped floor the only rule that names the `external_sink` class is the approval trigger (`platform::tainted-sink-needs-approval`), and a sink call from a clean, known tree is allowed by the floor. The list of rule ids in the text is pinned, so an added unconditional sink rule changes a test.
+
+**Does not show.** Nothing: the claim is about the shipped text, and the text is the thing read.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content`
+- `tatarus-policy::shipped_floor::every_rule_is_named_and_every_hold_names_itself_in_its_unless`
+
+### POL-102: An external sink call needs approval when the tree holds Zone 3 content and sensitive data
+
+Partial; security-critical; components at level library.
+
+**Shows.** Through the shipped floor, a call to an `external_sink` tool is allowed from a known tree with neither flag, with only untrusted content, and with only sensitive data, and is held (`platform::tainted-sink-needs-approval`) when the tree has both. An assumed or unknown tree view, which Release 1a has for every tree because it carries no live taint, is held. Dropping `sensitive_data` from the rule fails the test.
+
+**Does not show.** The Approval Verifier opening the approval, and the live taint that would make the view known in a later release.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content`
+- `tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together`
+
+### POL-120: The platform floor is a set of Cedar forbid policies plus CEL require rules, locked at gateway level
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A team permit as wide as the loader accepts does not lift a shipped-floor hold, and a team hold stacks with the floor's. Removing a rule from the shipped floor without a named exception is refused by the publish-time monotonicity proof.
+
+**Does not show.** CEL require rules: the floor is Cedar only. The gateway-level lock of the floor's deployment.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it`
+- `tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved`
+- `tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused`
 
 ### POL-123: A per-call threshold is always paired with a velocity limit
 
@@ -3215,6 +3319,18 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
+
+### KEY-013: High-impact routes are refused when the key manager is the software key store
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Through the shipped floor, a high-impact call with `key_custody` other than `hardware` is denied by `platform::high-impact-needs-hardware-keys`, and an `internal_record` write on evaluation keys is allowed by the team permit.
+
+**Does not show.** The platform reading the key manager's label and placing it in the context; the status code and reason string of the refusal, which the specification leaves open.
+
+Tests:
+- `tatarus-policy::shipped_floor::a_high_impact_call_on_evaluation_keys_is_forbidden`
+- `tatarus-policy::shipped_floor::an_internal_record_write_needs_neither_hardware_keys_nor_the_proof`
 
 ### KEY-018: Each key in the key manager is usable by exactly one workload identity
 
