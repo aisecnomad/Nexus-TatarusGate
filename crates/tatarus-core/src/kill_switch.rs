@@ -85,7 +85,10 @@ impl KillSwitchSignal {
     /// The canonical message that the signature covers.
     ///
     /// Domain-separated so a signature over another message type cannot be
-    /// replayed as a kill-switch signal.
+    /// replayed as a kill-switch signal. Every field of the signal is under
+    /// the signature: for a trip, its reason, its time and the operator who
+    /// tripped it, so that none of them can be rewritten under a signature
+    /// that was made for other values.
     #[must_use]
     pub fn signing_payload(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(128);
@@ -99,6 +102,19 @@ impl KillSwitchSignal {
             KillSwitchState::Disarmed => 2,
         };
         buf.push(state_tag);
+        if let KillSwitchState::Tripped {
+            reason,
+            tripped_at,
+            tripped_by,
+        } = &self.state
+        {
+            // Each string after its length, so that the reason and the
+            // operator cannot be re-split into other values under the same
+            // signature.
+            push_length_prefixed(&mut buf, reason.as_bytes());
+            buf.extend_from_slice(tripped_at.as_millis().to_be_bytes().as_slice());
+            push_length_prefixed(&mut buf, tripped_by.as_bytes());
+        }
         let channel_tag: u8 = match self.channel {
             KillSwitchChannel::OutOfBand => 0,
             KillSwitchChannel::InBand => 1,
@@ -106,6 +122,13 @@ impl KillSwitchSignal {
         buf.push(channel_tag);
         buf
     }
+}
+
+/// Appends `bytes` after their length as eight big-endian bytes.
+fn push_length_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(len.to_be_bytes().as_slice());
+    buf.extend_from_slice(bytes);
 }
 
 /// Errors from kill-switch verification.
@@ -256,6 +279,57 @@ mod tests {
             issued_at,
             signature: vec![0xAA],
         }
+    }
+
+    fn trip(reason: &str, at: i64, by: &str) -> KillSwitchSignal {
+        make_signal(
+            1,
+            KillSwitchState::Tripped {
+                reason: reason.to_owned(),
+                tripped_at: UnixMillis(at),
+                tripped_by: by.to_owned(),
+            },
+            UnixMillis(1000),
+        )
+    }
+
+    /// A trip's reason, time and operator are all under the signature, each
+    /// string after its length, so that none can be rewritten and no two can
+    /// be re-split into other values.
+    #[test]
+    fn a_trip_signs_its_reason_time_and_operator() {
+        let base = trip("compromise", 900, "alice").signing_payload();
+        assert_ne!(base, trip("drill", 900, "alice").signing_payload());
+        assert_ne!(base, trip("compromise", 901, "alice").signing_payload());
+        assert_ne!(base, trip("compromise", 900, "mallory").signing_payload());
+        assert_ne!(
+            trip("ab", 900, "c").signing_payload(),
+            trip("a", 900, "bc").signing_payload()
+        );
+        let armed = make_signal(1, KillSwitchState::Armed, UnixMillis(1000)).signing_payload();
+        assert!(base.len() > armed.len());
+    }
+
+    /// The attribution of a signed trip cannot be rewritten: the verifier is
+    /// handed a different message and refuses.
+    #[test]
+    fn a_rewritten_attribution_fails_verification() {
+        let signed = trip("compromise", 900, "alice");
+        let signed_payload = signed.signing_payload();
+        let forged = trip("compromise", 900, "mallory");
+        let verifier = |msg: &[u8], _sig: &[u8]| {
+            if msg == signed_payload.as_slice() {
+                Ok(())
+            } else {
+                Err(())
+            }
+        };
+        let mut policy = KillSwitchPolicy::new(Duration::ZERO);
+        assert_eq!(
+            policy.accept(&forged, UnixMillis(1000), verifier),
+            Err(KillSwitchError::InvalidSignature)
+        );
+        assert!(!policy.is_tripped());
     }
 
     #[test]
