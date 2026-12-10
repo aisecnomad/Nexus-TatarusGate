@@ -7,9 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use tatarus_core::{ActionClass, AutonomyLevel, Effect, PersonId, ScopeName, UnixMillis};
+use tatarus_core::{
+    ActionClass, AutonomyLevel, Effect, PersonId, PostKillExecution, ScopeName, UnixMillis,
+};
 
 use crate::approval::RotaSchedule;
+use crate::backend::ToolEntry;
 use crate::file::RegistryFile;
 
 /// How far ahead [`lint`] looks for a gap in a rota.
@@ -34,6 +37,14 @@ pub enum FindingCode {
     /// untrusted content. What a partner or untrusted server returns is Zone 3, and a tool
     /// that does not raise the flag lets a tree read it and stay clean.
     UntrustedSourceUnlabelled,
+    /// A tool that writes may not take effect after a kill, and its backend records no
+    /// revocation check ordered with its commit. A kill stops the platform from issuing
+    /// authority; it does not reach a call the backend has accepted. So either the
+    /// reviewers accept that the effect can outlive a kill, or the backend has to order
+    /// the check, or the call is one the enforcement point will have to refuse. A tool
+    /// that records nothing may not run after a kill, so an undeclared file warns here
+    /// for every tool that writes until it declares (issue 241).
+    EffectOutlivesKill,
 }
 
 impl FindingCode {
@@ -46,6 +57,7 @@ impl FindingCode {
             Self::SmallApproverGroup => "small_approver_group",
             Self::RotaGap => "rota_gap",
             Self::UntrustedSourceUnlabelled => "untrusted_source_unlabelled",
+            Self::EffectOutlivesKill => "effect_outlives_kill",
         }
     }
 
@@ -63,6 +75,9 @@ impl FindingCode {
             Self::RotaGap => "a rota has nobody on duty at some moment in the next 24 hours",
             Self::UntrustedSourceUnlabelled => {
                 "a tool of a trust tier 2 or 3 backend is not labelled as a source of untrusted content"
+            }
+            Self::EffectOutlivesKill => {
+                "a tool that writes may not take effect after a kill, and its backend orders no revocation check with its commit"
             }
         }
     }
@@ -122,6 +137,9 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
             if backend.trust_tier().get() >= 2 && !tool.source_labels().untrusted_content {
                 warn(FindingCode::UntrustedSourceUnlabelled, subject());
             }
+            if effect_outlives_kill(tool, backend.revocation_check().is_ordered()) {
+                warn(FindingCode::EffectOutlivesKill, subject());
+            }
         }
     }
     for remote in &file.remote_saas_mcp {
@@ -141,6 +159,9 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
             }
             if remote.trust_tier().get() >= 2 && !tool.source_labels().untrusted_content {
                 warn(FindingCode::UntrustedSourceUnlabelled, subject());
+            }
+            if effect_outlives_kill(tool, remote.revocation_check().is_ordered()) {
+                warn(FindingCode::EffectOutlivesKill, subject());
             }
         }
     }
@@ -207,6 +228,16 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
     }
 
     findings.into_iter().collect()
+}
+
+/// Whether a call to `tool` that its server accepted before a kill could take effect
+/// after it with nothing to stop it: the tool writes, the reviewers did not accept that,
+/// and the server orders no revocation check with its commit. A read-only tool has no
+/// effect to outlive the kill.
+fn effect_outlives_kill(tool: &ToolEntry, check_ordered: bool) -> bool {
+    tool.effect().is_write()
+        && tool.post_kill_execution() == PostKillExecution::Unacceptable
+        && !check_ordered
 }
 
 /// Whether the sorted spans leave no moment of `[start, end)` uncovered.
