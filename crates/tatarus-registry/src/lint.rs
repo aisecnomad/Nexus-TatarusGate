@@ -194,9 +194,10 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
                         .iter()
                         .filter(|tool| grant.scopes.contains(&tool.scope))
                     {
-                        let result = match backend {
-                            Some(backend) => assurance::preflight(route, backend, tool, now),
-                            None => assurance::preflight_remote(route, tool),
+                        let result = match (backend, remote) {
+                            (Some(backend), _) => assurance::preflight(route, backend, tool, now),
+                            (None, Some(remote)) => assurance::preflight_remote(route, remote, tool),
+                            (None, None) => continue,
                         };
                         if let Err(reason) = result {
                             warn(

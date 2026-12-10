@@ -1,13 +1,14 @@
 //! Negative cases for the signed pre-mint assurance admission (#240, #241).
 
-use tatarus_core::{ActionClass, RevocationCheck, Sha256Digest};
+use tatarus_core::{ActionClass, Effect, PostKillExecution, RevocationCheck, Sha256Digest};
 use tatarus_registry::{
-    AssuranceDeny, AssuranceProfile, CommitAuthorization, FindingCode, ReviewPolicy, UndoEvidence,
-    lint, validate,
+    AssuranceDeny, AssuranceProfile, CommitAuthorization, FindingCode, RemoteSaasMcpEntry,
+    ReviewPolicy, RouteEntry, UndoEvidence, lint, validate,
 };
 
 use crate::common::{
-    HOUR, T0, World, backend_mut, bare_tool, person, route_id, tool_mut, tool_name, valid_file,
+    HOUR, T0, World, backend_mut, backend_name, bare_tool, namespace, person, resource, route_id,
+    tool_mut, tool_name, valid_file,
 };
 
 fn proof() -> CommitAuthorization {
@@ -158,7 +159,10 @@ fn additive_external_sink_is_irreversible_even_with_an_undo_tool() {
     );
     let note = tool_mut(&mut file, "ledger", "add_note");
     note.undo_tool = Some(tool_name("undo_note"));
-    assert_eq!(decision(&file, "add_note"), Err(AssuranceDeny::VersionNotChecked));
+    assert_eq!(
+        decision(&file, "add_note"),
+        Err(AssuranceDeny::VersionNotChecked)
+    );
     tool_mut(&mut file, "ledger", "add_note").undo_evidence = Some(UndoEvidence {
         conformance_report: Sha256Digest::from_bytes([0xD4; 32]),
         image_digest: proof().image_digest,
@@ -190,7 +194,36 @@ fn stale_undo_evidence_cannot_make_an_additive_tool_reversible() {
         image_digest: Sha256Digest::from_bytes([0xE5; 32]),
         review_due_at: proof().review_due_at,
     });
-    assert_eq!(decision(&file, "add_note"), Err(AssuranceDeny::VersionNotChecked));
+    assert_eq!(
+        decision(&file, "add_note"),
+        Err(AssuranceDeny::VersionNotChecked)
+    );
+}
+
+#[test]
+fn reversible_write_still_requires_ordered_kill_check_if_post_kill_is_unacceptable() {
+    let mut file = fully_reviewed();
+    backend_mut(&mut file, "ledger").tools.push(
+        bare_tool("undo_note", "ledger:undo")
+            .with_effect(tatarus_core::Effect::Destructive)
+            .with_action_classes(vec![ActionClass::InternalRecord]),
+    );
+    let note = tool_mut(&mut file, "ledger", "add_note");
+    note.undo_tool = Some(tool_name("undo_note"));
+    note.undo_evidence = Some(UndoEvidence {
+        conformance_report: Sha256Digest::from_bytes([0xD4; 32]),
+        image_digest: proof().image_digest,
+        review_due_at: proof().review_due_at,
+    });
+    assert_eq!(decision(&file, "add_note"), Ok(()));
+    *backend_mut(&mut file, "ledger") = backend_mut(&mut file, "ledger")
+        .clone()
+        .with_revocation_check(RevocationCheck::NotOrdered);
+    assert_eq!(decision(&file, "add_note"), Err(AssuranceDeny::RevocationNotOrdered));
+    *tool_mut(&mut file, "ledger", "add_note") = tool_mut(&mut file, "ledger", "add_note")
+        .clone()
+        .with_post_kill_execution(PostKillExecution::Acceptable);
+    assert_eq!(decision(&file, "add_note"), Ok(()));
 }
 
 #[test]
@@ -216,5 +249,44 @@ fn unknown_signed_route_or_tool_is_denied() {
     assert_eq!(
         registry.assure_tool_call(&route_id("ledger-route"), &tool_name("unknown"), T0),
         Err(AssuranceDeny::UnknownTool)
+    );
+}
+
+#[test]
+fn remote_write_cannot_hide_a_missing_ordered_kill_check_or_backend_commit_verifier() {
+    let mut file = valid_file();
+    let mut remote = RemoteSaasMcpEntry::new(
+        backend_name("saas-crm"),
+        namespace("tenant-a"),
+        "https://crm.example.com",
+        resource("https://crm.example.com/v1"),
+    )
+    .with_pinned_tls_spki_sha256(Sha256Digest::from_bytes([0xC1; 32]));
+    remote.tools.push(
+        bare_tool("send", "crm:write")
+            .with_effect(Effect::Additive)
+            .with_action_classes(vec![ActionClass::ExternalSink]),
+    );
+    file.routes.push(RouteEntry {
+        id: route_id("crm-route"),
+        namespace: namespace("tenant-a"),
+        backend: backend_name("saas-crm"),
+        asynchronous: false,
+        rate_per_minute: None,
+        assurance_profile: None,
+    });
+    file.remote_saas_mcp.push(remote.clone());
+    let world = World::new();
+    let registry = world.load_file(&file).unwrap();
+    assert_eq!(
+        registry.assure_tool_call(&route_id("crm-route"), &tool_name("send"), T0),
+        Err(AssuranceDeny::RevocationNotOrdered)
+    );
+    file.remote_saas_mcp[0] = remote.with_revocation_check(RevocationCheck::OrderedWithCommit);
+    let world = World::new();
+    let registry = world.load_file(&file).unwrap();
+    assert_eq!(
+        registry.assure_tool_call(&route_id("crm-route"), &tool_name("send"), T0),
+        Err(AssuranceDeny::MissingCommitment)
     );
 }

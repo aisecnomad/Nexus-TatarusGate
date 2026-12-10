@@ -4,9 +4,10 @@
 //! commit-time check. The backend verifier and dispatch integration must enforce
 //! the independent checks against the actual effect and current revocation state.
 
-use tatarus_core::UnixMillis;
+use tatarus_core::{PostKillExecution, UnixMillis};
 
 use crate::backend::{AssuranceProfile, BackendEntry, RouteEntry, ToolEntry};
+use crate::remote::RemoteSaasMcpEntry;
 
 /// Reason an irreversible tool cannot be admitted on a signed route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,6 +65,12 @@ pub(crate) fn preflight(
     tool: &ToolEntry,
     now: UnixMillis,
 ) -> Result<(), AssuranceDeny> {
+    if tool.effect().is_write()
+        && tool.post_kill_execution() == PostKillExecution::Unacceptable
+        && !backend.revocation_check().is_ordered()
+    {
+        return Err(AssuranceDeny::RevocationNotOrdered);
+    }
     if !tool.is_irreversible_at(backend, now) {
         return Ok(());
     }
@@ -98,7 +105,17 @@ pub(crate) fn preflight(
 
 /// Remote SaaS servers cannot carry a reviewed local backend image and commit
 /// verifier. They may still serve read-only or genuinely reversible tools.
-pub(crate) fn preflight_remote(route: &RouteEntry, tool: &ToolEntry) -> Result<(), AssuranceDeny> {
+pub(crate) fn preflight_remote(
+    route: &RouteEntry,
+    remote: &RemoteSaasMcpEntry,
+    tool: &ToolEntry,
+) -> Result<(), AssuranceDeny> {
+    if tool.effect().is_write()
+        && tool.post_kill_execution() == PostKillExecution::Unacceptable
+        && !remote.revocation_check().is_ordered()
+    {
+        return Err(AssuranceDeny::RevocationNotOrdered);
+    }
     if !tool.is_irreversible() {
         return Ok(());
     }

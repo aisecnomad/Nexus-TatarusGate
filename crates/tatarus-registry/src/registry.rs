@@ -235,7 +235,7 @@ impl Registry {
             let tool = self
                 .remote_tool(&remote.name, tool)
                 .ok_or(AssuranceDeny::UnknownTool)?;
-            assurance::preflight_remote(route, tool)
+            assurance::preflight_remote(route, remote, tool)
         } else {
             Err(AssuranceDeny::UnknownBackend)
         }

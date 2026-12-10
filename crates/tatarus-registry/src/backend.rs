@@ -250,15 +250,24 @@ impl ToolEntry {
     /// irreversible there.
     #[must_use]
     pub fn is_irreversible(&self) -> bool {
-        self.effect().is_write() || self.action_classes().contains(ActionClass::FinancialTransaction)
+        self.effect().is_write()
+            || self
+                .action_classes()
+                .contains(ActionClass::FinancialTransaction)
     }
 
     /// Classification using independently reviewed, release-bound reversal
     /// evidence. A mere “undo” name, stale report, or external sink never lowers it.
     #[must_use]
-    pub fn is_irreversible_at(&self, backend: &BackendEntry, now: tatarus_core::UnixMillis) -> bool {
+    pub fn is_irreversible_at(
+        &self,
+        backend: &BackendEntry,
+        now: tatarus_core::UnixMillis,
+    ) -> bool {
         if self.effect() == Effect::Destructive
-            || self.action_classes().contains(ActionClass::FinancialTransaction)
+            || self
+                .action_classes()
+                .contains(ActionClass::FinancialTransaction)
             || self.action_classes().contains(ActionClass::ExternalSink)
         {
             return true;
