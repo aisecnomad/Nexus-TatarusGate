@@ -54,7 +54,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | Component | Level on this branch | Crates here | Elsewhere | Requirements naming it |
 | --- | --- | --- | --- | ---: |
 | `engine` | library | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy`, `tatarus-engine` | none | 1,489 |
-| `token-service` | library | `tatarus-token`, `tatarus-token-service`, `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation`, `tatarus-approval`, `tatarus-wal`, `tatarus-tokend` | none | 716 |
+| `token-service` | library | `tatarus-token`, `tatarus-token-service`, `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation`, `tatarus-wal`, `tatarus-token-api`, `tatarus-tokend` | none | 716 |
 | `registry` | library | `tatarus-registry` | none | 398 |
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
 | `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
@@ -67,7 +67,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `vault` | library | `tatarus-vault` | none | 113 |
 | `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | none | 105 |
 | `approval-broker` | library | `tatarus-approval`, `tatarus-registry` | none | 86 |
-| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep`, `tatarus-dataplane-diff`, `tatarus-extproc` | none | 64 |
+| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep`, `tatarus-dataplane-diff`, `tatarus-extproc`, `tatarus-envoy-grpc` | none | 64 |
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |
 | `policy-advisor` | library | `tatarus-pap`, `tatarus-policy` | none | 38 |
 | `relationship-store` | library | `tatarus-relationship` | none | 25 |

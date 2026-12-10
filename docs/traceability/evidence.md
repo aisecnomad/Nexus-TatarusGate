@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 348 of 3,889 requirements have an entry (308 of 2,757 security-critical): 4 full and 344 partial, over 699 named tests.
+Branch `main`. 348 of 3,889 requirements have an entry (308 of 2,757 security-critical): 4 full and 344 partial, over 707 named tests.
 
 ## By section
 
@@ -4481,13 +4481,21 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The in-process model reports a Gate 7 exchange for forwarded requests and detects a scripted Envoy path that omits the exchange, including calls initiated by an edge user.
+**Shows.** The in-process model reports a Gate 7 exchange for forwarded requests and detects a scripted Envoy path that omits the exchange, including calls initiated by an edge user. The gRPC wire server `tatarus-envoy-grpc` answers the external authorization Check and the external processing stream over mutual TLS 1.3 on loopback sockets, for a client that speaks the two methods as Envoy does. A governed call runs whole against the crate's test driver, which records the engine decision, the intent, the exchange and the response inspection in that order; the released request carries the canonical body and the minted credential in place of the caller's. A workload that is not an allowed Envoy is answered by neither method. One allowed Check yields one claim, which opens one stream from the pod that was checked and no other. The messages the server reads and writes agree with vectors that an independent Go encoder (`go-control-plane`) produced.
 
-**Does not show.** Deployment of the external authorization and processing servers. Acceptance requires a request through the tested Envoy listener and a backend observation of the exchanged credential and request bytes.
+**Does not show.** Deployment of the external authorization and processing servers. Acceptance requires a request through the tested Envoy listener and a backend observation of the exchanged credential and request bytes. The wire server's 15 tests against the pinned stock Envoy 1.40.2 and its `grpc-go` client run are ignored by default, so this register cannot name them; they passed when run by hand on the branch and their workflow `envoy-wire-server.yml` has not run on Actions. The wire server ships no production assembly, so the Receipt WAL, the Token Service and the Registry are not behind it (known limits EG1 to EG12).
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::an_edge_user_without_an_inbound_bearer_still_requires_exchange`
 - `tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence`
+- `tatarus-envoy-grpc::lib::path::tests::wire::a_governed_call_runs_the_whole_exchange_over_mutual_tls`
+- `tatarus-envoy-grpc::lib::path::tests::wire::a_workload_that_is_not_an_allowed_envoy_is_answered_by_neither_method`
+- `tatarus-envoy-grpc::lib::path::tests::wire::a_claim_is_good_for_one_stream`
+- `tatarus-envoy-grpc::lib::path::tests::wire::a_claim_is_bound_to_the_pod_that_was_checked`
+- `tatarus-envoy-grpc::lib::path::tests::wire::a_stream_that_does_not_carry_the_claim_where_envoy_puts_it_is_refused`
+- `tatarus-envoy-grpc::lib::path::tests::wire::a_check_the_gates_refuse_is_answered_with_their_status_and_reason`
+- `tatarus-envoy-grpc::golden::a_check_request_means_what_go_encoded`
+- `tatarus-envoy-grpc::golden::the_answers_the_driver_sends_mean_what_go_builds`
 
 ### RMP-055: Phase 2 delivers message signatures on partner routes
 

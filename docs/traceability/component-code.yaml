@@ -41,8 +41,8 @@ components:
     - tatarus-postgres-replay
     - tatarus-idp-session
     - tatarus-federation
-    - tatarus-approval
     - tatarus-wal
+    - tatarus-token-api
     - tatarus-tokend
     note: ADR 0001 places the Token Service in Rust. tatarus-token supplies the transactional exchange
       and mint core (RFC 9068 ES256 profile with certified replica keys, lineage narrowing, hop/call
@@ -58,12 +58,14 @@ components:
       over tatarus-exchange-proof), PostgreSQL replay store
       (tatarus-postgres-replay), IdP session check and expiry rules (tatarus-idp-session, ADR 0024),
       and Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters (tatarus-federation), reached from
-      the service's federated root mint for three-legged credentials. The service redeems approval
-      tickets at the mint (tatarus-approval, ADR 0012), so an exchange for an intent that names an
-      approval recomputes the approval subject from what it verified, redeems the ticket, and writes
-      H into the token and its mint record. Its IntentFeed reads a Receipt WAL replica (tatarus-wal)
-      page by page and hands the service every attested intent and outcome. tatarus-tokend is the
-      networked process (JSON over mutual TLS 1.3, ADR 0015). Callers are admitted from the signed
+      the service's federated root mint for three-legged credentials. The service verifies no approval
+      at the mint, so an exchange for an intent that names an approval is refused; binding an approval
+      ticket into the mint is separate work (#258). Its IntentFeed reads a Receipt WAL replica
+      (tatarus-wal) page by page and hands the service every attested intent and outcome. A workload a
+      gateway names in a request body is held as a ForwardedActor (tatarus-net), a type the service
+      does not accept where it expects the peer of a connection. tatarus-tokend is the networked
+      process (JSON over mutual TLS 1.3, ADR 0015) and tatarus-token-api holds its wire types and the
+      client. Callers are admitted from the signed
       entry catalog, every mint is recorded on the Receipt WAL before its token is returned, and
       nothing is minted without a fresh verified revocation heartbeat. It runs on loopback sockets in
       its tests; a deployment against live SPIRE, WAL replicas and a Revocation service, a durable
@@ -248,10 +250,16 @@ components:
     - tatarus-pep
     - tatarus-dataplane-diff
     - tatarus-extproc
+    - tatarus-envoy-grpc
     note: Fail-closed Envoy 1.40+ configuration and per-stream conformance audit, ext_authz (gates 1-3),
       ext_proc (gates 4-8 + gate 7 Token Service credential injection with inbound Authorization stripping),
-      and cross-data-plane differential replay (`tatarus-dataplane-diff`) against tatarus-pep. gRPC wire
-      server glue and live upstream Envoy 1.40 deployment are separate.
+      and cross-data-plane differential replay (`tatarus-dataplane-diff`) against tatarus-pep.
+      tatarus-envoy-grpc is the gRPC wire server for the two filters (HTTP/2 framing over mutual TLS 1.3,
+      a SPIFFE allowlist of Envoy workloads, and a single-use claim that joins a request's Check to its
+      Process stream). It is a library with a test driver and ships no production assembly, so the
+      Receipt WAL, the Token Service and the Registry are not wired behind it (known limit EG1). Its
+      tests against stock Envoy 1.40.2 and a grpc-go client are ignored by default and run in their own
+      workflow. A live upstream Envoy 1.40 deployment is separate.
   sdk:
     level: none
   behaviour-detector:
