@@ -44,7 +44,11 @@ Until then, they stop traffic with the moves the specification allows when
 the controller is missing
 ([When parts are missing](../spec/architecture.md#when-parts-are-missing)):
 delete the workload's SPIRE registration, apply a deny network policy, or
-scale the workload to zero.
+scale the workload to zero. Where controllers the runbook does not own
+would start the pods again, the tenant re-key runbook also applies a
+ResourceQuota of zero pods to the namespace, a Kubernetes control that
+stops every controller from creating a pod there and that deleting the
+quota undoes. The specification's list does not name it.
 
 Many other actions in the specification have no command yet, such as
 re-signing a tree's state, partition mode, voiding pending approvals and
