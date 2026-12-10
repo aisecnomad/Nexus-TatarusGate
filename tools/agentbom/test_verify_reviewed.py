@@ -33,17 +33,28 @@ class ReviewedInventoryTests(unittest.TestCase):
         self.subject = (FIXTURES / "symbiote-agentbom.json").read_bytes()
         (self.root / "inventory").write_bytes(self.subject)
 
-    def sign(self, *, purpose="reviewed", age=0, revision=REVISION):
+        self.projection = (FIXTURES / "symbiote-cyclonedx.json").read_bytes()
+        (self.root / "cyclonedx").write_bytes(self.projection)
+        self.sign_projection()
+
+    def sign(self, *, purpose="reviewed", age=0, revision=REVISION, projection=False, key=None):
         stamp = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=age)
+        name = "cyclonedx" if projection else "inventory"
         statement = attestation.build_statement(
-            self.subject, name="inventory", purpose=purpose, signed_at=stamp, source_revision=revision)
-        envelope = attestation.sign_statement(statement, [self.key])
-        (self.root / "envelope").write_text(envelope.model_dump_json(by_alias=True))
+            (self.root / name).read_bytes(), name=name, purpose=purpose,
+            signed_at=stamp, source_revision=revision)
+        envelope = attestation.sign_statement(statement, [key or self.key])
+        envelope_name = "cyclonedx-envelope" if projection else "envelope"
+        (self.root / envelope_name).write_text(envelope.model_dump_json(by_alias=True))
+
+    def sign_projection(self, **kwargs):
+        self.sign(projection=True, **kwargs)
 
     def invoke(self):
         return subprocess.run([
             sys.executable, "-I", str(HERE / "verify_reviewed.py"),
-            "--inventory", "inventory", "--envelope", "envelope", "--public-key", "public",
+            "--inventory", "inventory", "--envelope", "envelope", "--cyclonedx", "cyclonedx", "--cyclonedx-envelope", "cyclonedx-envelope",
+            "--public-key", "public",
             "--key-id", self.key_id, "--source-revision", REVISION, "--max-age-seconds", "3600",
         ], cwd=self.root, capture_output=True, timeout=10)
 
@@ -62,6 +73,8 @@ class ReviewedInventoryTests(unittest.TestCase):
             "source_revision": REVISION, "signer_key_id": self.key_id,
             "inventory_sha256": hashlib.sha256(self.subject).hexdigest(),
             "envelope_sha256": hashlib.sha256((self.root / "envelope").read_bytes()).hexdigest(),
+            "cyclonedx_sha256": hashlib.sha256(self.projection).hexdigest(),
+            "cyclonedx_envelope_sha256": hashlib.sha256((self.root / "cyclonedx-envelope").read_bytes()).hexdigest(),
             "content_digest": "sha256:10606c7504edd43c4ad0ce70626e6c349e28b55157e858976a57e9902771cbba",
         })
 
@@ -85,6 +98,25 @@ class ReviewedInventoryTests(unittest.TestCase):
         (self.root / "inventory").write_bytes(self.subject)
         self.key_id = "0" * 64
         self.refused()
+
+    def test_projection_requires_its_own_review_for_the_same_revision(self):
+        self.sign()
+        (self.root / "cyclonedx-envelope").unlink()
+        self.refused()
+        for options in ({"purpose": "generated"}, {"revision": "b" * 40},
+                        {"age": 7200}, {"key": Ed25519PrivateKey.generate()}):
+            with self.subTest(case=tuple(options)):
+                self.sign_projection(**options)
+                self.refused()
+
+    def test_individually_signed_changed_projection_cannot_be_substituted(self):
+        self.sign()
+        changed = json.loads(self.projection)
+        changed["metadata"]["component"]["name"] = "different-reviewed-agent"
+        (self.root / "cyclonedx").write_text(json.dumps(changed, indent=2))
+        self.refused()  # Exact-byte signature no longer matches.
+        self.sign_projection()
+        self.refused()  # Both reviews now verify but the documents disagree.
 
     def test_fifo_does_not_block(self):
         self.sign()
