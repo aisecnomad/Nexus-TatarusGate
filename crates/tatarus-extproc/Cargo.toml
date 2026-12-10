@@ -1,0 +1,29 @@
+[package]
+name = "tatarus-extproc"
+description = "The assembly of the Release 1a path: the Envoy external-processing request path joined to the signed Receipt WAL, so a call is forwarded only with a durable dispatch intent that names the bytes sent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-pep.workspace = true
+tatarus-envoy = { path = "../tatarus-envoy", version = "0.1.0" }
+tatarus-dispatch-record = { path = "../tatarus-dispatch-record", version = "0.1.0" }
+tokio.workspace = true
+
+[dev-dependencies]
+tatarus-crypto.workspace = true
+tatarus-trust.workspace = true
+tatarus-net.workspace = true
+tatarus-revocation.workspace = true
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+tempfile.workspace = true
+
+[lints]
+workspace = true
