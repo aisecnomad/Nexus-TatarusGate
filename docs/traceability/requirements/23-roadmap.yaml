@@ -163,7 +163,7 @@ issues:
   - id: "RMP-Q17"
     description: >-
       Several exit gates give no measurement conditions: 'within 15% of upstream' names no metric or
-      load, 'policy evaluation under 100 µs' and 'a kill reaches every cluster within 5 seconds'
+      load, 'policy evaluation at most 600 µs' and 'a kill reaches every cluster within 5 seconds'
       give no percentile, and 'a changed tool definition is caught' does not say what happens to the
       tool.
     spec_lines: [2666, 2668]
@@ -1142,9 +1142,9 @@ requirements:
       Check that the status sheet maps Phase 2 to capabilities 4, 10 and 11 and to no other.
     security_critical: false
   - id: "RMP-062"
-    title: "Phase 2 exit: policy evaluation takes under 100 µs"
+    title: "Phase 2 exit: policy evaluation takes at most 600 µs"
     statement: >-
-      Phase 2 does not exit until policy evaluation is measured at under 100 µs.
+      Phase 2 does not exit until policy evaluation is measured at 600 µs or less.
     spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Exit gate"
     spec_lines: [2668, 2668]
     kind: limit
@@ -1152,12 +1152,12 @@ requirements:
     phase: "2"
     edition: core
     tunables:
-      policyEvaluationTime: "under 100 µs"
+      policyEvaluationTime: "at most 600 µs"
     verification: >-
       Run the Engine's policy-evaluation benchmark on the reference rig with the reference policy
-      set: the reported evaluation time is under 100 µs.
+      set: the reported evaluation time is at most 600 µs.
     security_critical: false
-    notes: "The percentile is not given in this section."
+    notes: "The percentile is not given in this section. The figure was under 100 µs until ADR 0028 (maintainer decision, 2026-12-10)."
   - id: "RMP-063"
     title: "Phase 2 exit: a changed tool definition is caught"
     statement: >-

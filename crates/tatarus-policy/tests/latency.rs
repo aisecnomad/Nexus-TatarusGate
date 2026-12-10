@@ -1,9 +1,10 @@
 //! How long one policy decision takes, measured through the public interface
 //! of this crate.
 //!
-//! The specification makes "policy evaluation under 100 µs" a release gate
+//! The specification makes "policy evaluation at most 600 µs" a release gate
 //! for this component, and the roadmap lists it in the exit gate of Phase 2.
-//! This file is the measurement.
+//! The figure was "under 100 µs" until ADR 0028. This file is the
+//! measurement.
 //!
 //! - `every_measured_request_decides_as_its_name_says` runs with every
 //!   `cargo test`. It checks that each request in the table below still gets
@@ -21,7 +22,7 @@
 //!   percentile of any gated line is over the budget.
 //!
 //! Three environment variables change the run: `TATARUS_POLICY_BUDGET_US`
-//! (the budget in microseconds, default 100), `TATARUS_POLICY_ITERATIONS`
+//! (the budget in microseconds, default 600), `TATARUS_POLICY_ITERATIONS`
 //! (timed decisions per line, default 20000) and `TATARUS_POLICY_GATE`
 //! (`typical`, the default, gates the small and the typical bundle; `all`
 //! gates the large bundle too).
@@ -499,13 +500,17 @@ fn micros(time: Duration) -> String {
     format!("{:>8.1}", time.as_secs_f64() * 1_000_000.0)
 }
 
+/// The release gate of ADR 0028, `DEP-275` and `RMP-062`: one policy decision
+/// takes at most this many microseconds. The comparison below is inclusive.
+const DEFAULT_BUDGET_US: u64 = 600;
+
 #[test]
 #[ignore = "a timing: run it in a release build on a quiet machine"]
 fn policy_evaluation_meets_the_release_gate() {
     if cfg!(debug_assertions) {
         panic!("this is a debug build: its times say nothing. Run with --release");
     }
-    let budget = Duration::from_micros(setting("TATARUS_POLICY_BUDGET_US", 100));
+    let budget = Duration::from_micros(setting("TATARUS_POLICY_BUDGET_US", DEFAULT_BUDGET_US));
     let iterations = usize::try_from(setting("TATARUS_POLICY_ITERATIONS", 20_000)).unwrap();
     assert!(
         iterations >= 1_000,
