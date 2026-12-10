@@ -202,6 +202,7 @@ impl World {
                 resource_uri: self.resource(),
                 agentic: Some(false),
                 supported_scopes: scopes,
+                destructive_scopes: BTreeSet::new(),
             }],
         }
     }
