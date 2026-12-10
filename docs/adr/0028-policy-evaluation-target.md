@@ -17,15 +17,19 @@ All were taken on shared cloud containers with
 `tatarus_policy::evaluate` for a small bundle (4 floor rules, 8 team rules) and a typical one
 (24 and 48). They say three things.
 
-- **A decision has a fixed cost of about 50 µs before any rule counts.** Building the two Cedar
-  entities and the request, and checking them against the schema, costs that much on these
-  machines. Half the old budget was spent before a rule was read.
+- **A decision has a fixed cost of about 50 µs before any rule counts.** That is what the smallest
+  bundle costs on these machines. A reading of the code puts it in building the two Cedar entities
+  and the request and checking them against the schema, but nothing inside `evaluate` was
+  profiled, so how that cost divides is not known. Half the old budget was spent before a rule
+  was read.
 - **Each rule adds about 1 µs, inside Cedar.** Its authorizer evaluates every policy of a stage
   with no early exit. The old figure left room for about 45 rules at the median.
-- **Two kinds of request cost double by design.** A request held for approval is evaluated a
+- **Two kinds of request cost more by design.** A request held for approval is evaluated a
   second time with the approval assumed, which is how the Engine knows an approval would be
-  enough before anyone is asked for one. A call into another team's namespace is evaluated
-  against both teams' rules.
+  enough before anyone is asked for one, so a hold costs about two evaluations. A call into
+  another team's namespace is evaluated against both teams' rules. That is not a second
+  evaluation: the request is built once and the floor is run once, and the second team adds two
+  runs of Cedar's authorizer, five in place of three.
 
 After the evaluator was rewritten to build Cedar requests natively (6 December), all 16 gated
 lines were still over 100 µs at the 99th percentile. Reaching 100 µs for a bundle of typical size
