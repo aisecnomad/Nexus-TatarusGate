@@ -141,18 +141,15 @@ issues:
       whether an inventory is complete.
   - id: "MEM-Q12"
     description: >-
-      A curated entry may be written "by a promotion that a person approved", and team curated
-      memory needs a promotion approved by a member of the owning group. The section does not say
-      who may approve a promotion into personal curated memory, whether a promotion uses the
-      signed approval flow (approval ticket, Approval Verifier and independent notice) or a
-      lighter one, or which zone a promoted entry takes. Line 1160 says a memory entry takes the
-      least trusted zone its tree had taken in when it wrote, so content promoted from a tainted
-      tree would be Zone 3 inside a partition whose reads do not taint.
+      The product owner decided that only the owning user may approve a personal
+      scratchpad-to-curated promotion and that the approval binds the exact entry
+      (coordination issue 1, comment 7589189118). The specification still leaves
+      the approval ceremony and the zone of a promoted entry open. The zone of
+      previously tainted content affects what authority a later read can acquire.
     spec_lines: [1519, 1521]
     impact: >-
-      The promotion workflow, the approver check for personal memory and the label of a promoted
-      entry cannot be implemented, and it is undecided whether a promotion is a route by which
-      Zone 3 text becomes able to instruct.
+      Implementations can check the approving identity and entry binding. The
+      remaining decisions concern the approval ceremony and trust after promotion.
   - id: "MEM-Q13"
     description: >-
       A personal entry that "a different principal" wrote is Zone 3 to its reader. "Principal" is
@@ -1106,7 +1103,9 @@ requirements:
     title: "A curated entry is written only by an untainted tree or by a promotion a person approved"
     statement: >-
       An entry enters the curated partition in only two ways: it is written by a delegation tree
-      that is not tainted, or it is promoted and a person approved the promotion.
+      that is not tainted, or it is promoted and a person approved the promotion. For personal
+      scratchpad-to-curated promotion that person must be the owning user. The guard checks
+      the verified tenant and subject and the binding to the exact entry at commit.
     spec_ref: "Persistent memory > Partitions > Curated memory stays clean"
     spec_lines: [1519, 1519]
     kind: invariant
@@ -1117,8 +1116,13 @@ requirements:
       Audit every entry in a curated partition after a mixed workload: each has provenance showing
       either an untainted writing tree or an approved promotion with its approver. A write from a
       tainted tree and a promotion with no approval both fail to produce a curated entry.
+      Submit a personal promotion using the owner's approval of this entry and revision.
+      Repeat with another user (including an administrator), the same subject in a different
+      tenant, a different entry with identical content, and content changed after approval.
+      Each denial leaves the curated destination unchanged. The owner's exact-match case
+      passes the approval check and proceeds through the remaining memory controls.
     security_critical: true
-    notes: "Who approves a promotion into personal curated memory is not stated; see MEM-Q12."
+    notes: "The remaining ceremony and post-promotion zone questions are tracked in MEM-Q12."
   - id: "MEM-046"
     title: "Reading a curated entry does not taint a new session"
     statement: >-
