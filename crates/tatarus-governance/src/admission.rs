@@ -10,8 +10,10 @@ use http::{Method, Request, Response, StatusCode, header::CONTENT_TYPE};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
-use tatarus_canon::{Limits, parse_as};
+use serde_json::Value;
+use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Clock, Namespace, ScopeName, Sha256Digest, SpiffeId, UnixMillis};
+use tatarus_crypto::sha256;
 use tatarus_net::{PeerIdentity, empty_response, json_response, read_limited_within};
 use tokio::time::Instant;
 
@@ -44,6 +46,8 @@ pub struct Rule {
     pub image_name: String,
     /// Exact digest required by both the reviewed inventory and build evidence.
     pub image_digest: Sha256Digest,
+    /// Digest of the reviewed defaulted Pod spec, labels and annotations.
+    pub template_digest: Sha256Digest,
     /// Minimum builder assurance assigned for this namespace.
     pub minimum_level: BuildLevel,
     /// Independently authenticated native inventory.
@@ -262,7 +266,9 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         {
             return Ok(Some("InvalidWorkload"));
         }
-        let spec = &request.object.spec;
+        let Ok(spec) = PodSpec::deserialize(&request.object.spec) else {
+            return Ok(Some("InvalidWorkload"));
+        };
         let [container] = spec.containers.as_slice() else {
             return Ok(Some("UnsupportedPodProfile"));
         };
@@ -284,6 +290,7 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         if request.user_info.username != rule.publisher
             || container.image
                 != format!("{}@sha256:{}", rule.image_name, rule.image_digest.to_hex())
+            || request.object.template_digest().ok() != Some(rule.template_digest)
             || rule.verify(self.clock.now()).is_err()
         {
             return Ok(Some("UnreviewedWorkload"));
@@ -299,6 +306,20 @@ impl<H: HoldReader, C: Clock> Webhook<H, C> {
         }
         Ok(None)
     }
+}
+
+/// Computes the deployment pin from a reviewed post-mutation Pod object.
+/// Labels, annotations and the complete Pod spec are covered. Runtime
+/// metadata such as the generated name and resource version is excluded.
+///
+/// # Errors
+/// Refuses a malformed, oversized or non-Pod object.
+pub fn pod_template_digest(object: &[u8]) -> Result<Sha256Digest, EvidenceError> {
+    let pod: Pod = parse_as(object, &LIMITS).map_err(|_| EvidenceError::Format)?;
+    if pod.api_version != "v1" || pod.kind != "Pod" || !pod.spec.is_object() {
+        return Err(EvidenceError::Format);
+    }
+    pod.template_digest()
 }
 
 fn valid_uid(uid: &str) -> bool {
@@ -358,12 +379,29 @@ struct Pod {
     api_version: String,
     kind: String,
     metadata: PodMetadata,
-    spec: PodSpec,
+    spec: Value,
+}
+
+impl Pod {
+    fn template_digest(&self) -> Result<Sha256Digest, EvidenceError> {
+        let body = canonical_bytes_of(&(
+            "tatarus/admission/pod-template/v1",
+            &self.metadata.labels,
+            &self.metadata.annotations,
+            &self.spec,
+        ))
+        .map_err(|_| EvidenceError::Format)?;
+        Ok(sha256(&body))
+    }
 }
 
 #[derive(Deserialize)]
 struct PodMetadata {
     namespace: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]

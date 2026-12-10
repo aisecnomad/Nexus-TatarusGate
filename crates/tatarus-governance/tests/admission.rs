@@ -86,6 +86,8 @@ fn release_rule(name: &str, now: UnixMillis, wrong_source: bool) -> Rule {
     let builder = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let actor = identity(name);
     let image = sha256(name.as_bytes());
+    let review = review(name);
+    let pod = review.pointer("/request/object").unwrap();
     let document = canonical_bytes_of(&json!({
         "metadata":{"spec_version":"1.1.0"},
         "components":[{"bom_ref":"one","component_type":"agent","properties":{
@@ -130,6 +132,10 @@ fn release_rule(name: &str, now: UnixMillis, wrong_source: bool) -> Rule {
         identity: actor,
         image_name: IMAGE.into(),
         image_digest: image,
+        template_digest: tatarus_governance::admission::pod_template_digest(
+            &canonical_bytes_of(pod).unwrap(),
+        )
+        .unwrap(),
         minimum_level: BuildLevel::Two,
         inventory: Arc::new(compiled),
         provenance: sign(inventory::PAYLOAD_TYPE, &provenance, &builder),
@@ -180,8 +186,9 @@ fn review(name: &str) -> Value {
             "kind":{"group":"","version":"v1","kind":"Pod"},
             "resource":{"group":"","version":"v1","resource":"pods"},
             "userInfo":{"username":PUBLISHER},
-            "object":{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"finance"},
-                      "spec":{"serviceAccountName":name,"containers":[
+            "object":{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"finance",
+                      "labels":{"profile":"approved"},"annotations":{"revision":"reviewed"}},
+                      "spec":{"serviceAccountName":name,"terminationGracePeriodSeconds":30,"containers":[
                          {"name":"worker","image":format!("{IMAGE}@sha256:{}",sha256(name.as_bytes()).to_hex())}
                       ]}}
         }
@@ -446,6 +453,15 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
             json!("images.fixture.test/apps/worker:latest"),
         ),
         ("/request/object/metadata/namespace", json!("research")),
+        ("/request/object/metadata/labels/profile", json!("changed")),
+        (
+            "/request/object/metadata/annotations/revision",
+            json!("changed"),
+        ),
+        (
+            "/request/object/spec/terminationGracePeriodSeconds",
+            json!(31),
+        ),
     ] {
         let mut substituted = review("delta");
         *substituted.pointer_mut(field).unwrap() = value;

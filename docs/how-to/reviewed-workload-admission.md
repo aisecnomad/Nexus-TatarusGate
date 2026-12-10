@@ -3,7 +3,11 @@
 Load `admission::Rule` from the verified Registry and security-owned builder
 configuration. The rule binds the Kubernetes namespace, service account,
 publisher, full OCI image reference and SPIFFE workload identity to a reviewed
-AgentBOM and builder attestation. Reserve Pod template publication and
+AgentBOM and builder attestation. Pin the complete Pod spec, labels and
+annotations with `pod_template_digest`. Derive the pin from the reviewed object
+as sent to validating admission after Kubernetes defaulting and mutation.
+Changes to the template or mutating admission require a new review and pin.
+Generated names and other runtime metadata are outside that pin. Reserve Pod template publication and
 Kubernetes impersonation to trusted identities. A valid digest is one part of
 workload authority. Keep existing workload and sandbox policies in force.
 
