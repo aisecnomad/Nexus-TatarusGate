@@ -120,16 +120,17 @@ the incident commander declares a region lost. Where the target starts at an
 event before anyone was paged, such as the loss of a database primary or a
 key's first failed renewal, `PAGED_AT` is still the page: the runbook
 records the earlier time in its first step and measures from it. A runbook
-sets the variables of its own incident in the step that first needs them. `REVOCATION_CHECKPOINT` is
-a copy of the head that the last incident or drill saved and stored away
-from the authority's host: fetch it from that store, not from the host
-itself, which a fault may have rolled back. A cluster that has never saved
-a head has nothing to pin: leave `--checkpoint` out that once, and record
-that the head was not pinned. `repair-journal` cannot leave it out:
+sets the variables of its own incident in the step that first needs them.
+
+`REVOCATION_CHECKPOINT` is a copy of the head that the last incident or
+drill saved and stored away from the authority's host: fetch it from that
+store, not from the host itself, which a fault may have rolled back. A
+cluster that has never saved a head has nothing to pin: leave
+`--checkpoint` out that once, and record that the head was not pinned.
+`repair-journal` cannot leave it out:
 [Revocation partition](revocation-partition.md) step 7 builds the stand-in
-it takes instead. The cluster, `OPERATOR`, tenants,
-selector values and reason codes must be identifiers the revocation authority
-accepts: 1 to 256 letters, digits and the characters `._:/-`. A SPIFFE ID
+it takes instead. The cluster, `OPERATOR`, tenants, selector values and
+reason codes must be identifiers the revocation authority accepts: 1 to 256 letters, digits and the characters `._:/-`. A SPIFFE ID
 passes if it is at most 256 bytes long. Check a tenant or a value you set
 with the loop above before you kill with it: the authority refuses an
 identifier it does not accept, and `tatarusctl kill` then prints only
@@ -140,8 +141,22 @@ clap reads such a value, standing as a word of its own, as a flag.
 
 `spire` runs the SPIRE server's command line inside its container from this
 shell, so every variable in a command expands here and the image needs no
-shell. The `pods/exec` it needs on that pod is as strong as SPIRE admin, so
-grant it for the incident rather than as a standing right.
+shell. The runbooks read its `-output json`, which `entry show` takes from
+SPIRE 1.6.0 on. The `pods/exec` it needs on that pod is as strong as SPIRE
+admin, so grant it for the incident rather than as a standing right, and
+make that grant quick to take: a runbook that needs it asks for it at the
+page, and isolating a node never waits for it. Change `spire` to match how
+your SPIRE server runs:
+
+- Its admin socket is not the default, `/tmp/spire-server/private/api.sock`:
+  add `-socketPath` and the socket's path after `"$@"`. A flag belongs to
+  the subcommand, so it comes after it, and the `entry show` and `entry
+  delete` the runbooks run take only flags.
+- It runs in a cluster other than your current kubeconfig context: add
+  `--context` and that context's name to the `kubectl exec`.
+- It runs outside Kubernetes: run it on its host instead, quoting each word
+  for the remote shell, as in
+  `spire() { ssh spire-host -- "$(printf '%q ' /opt/spire/bin/spire-server "$@")"; }`.
 
 `tatarusctl` reads keys, checkpoints, receipt spools and watcher
 configurations only from regular files, not symbolic links, that are owned
@@ -212,7 +227,22 @@ or `--no-current`). Verified CI runs the same check through
   runbook isolates the node rather than deleting it, and copies and verifies
   its receipt spool against its enrolled key before the pod is removed. Every
   runbook that kills keeps each signed kill record and then the verified
-  revocation head in `$EVIDENCE_DIR`. A deleted pod cannot be examined.
+  revocation head in `$EVIDENCE_DIR`. A deleted pod cannot be examined:
+  deleting it destroys its containers' writable layers, its `emptyDir`
+  volumes and the logs its node keeps for it, so copy what a runbook names
+  before the step that deletes it. A memory checkpoint of a container holds
+  whatever secrets were in its memory: if one is taken, it goes to the
+  platform's restricted forensic store, never into `$EVIDENCE_DIR`.
+- **A registrar can undo an isolation.** Deleting a pod's SPIRE entries holds
+  only while nothing registers the pod again. A registrar that creates
+  entries from pod labels, such as spire-controller-manager, recreates them
+  on its next pass if one of its selectors still matches the isolated pod.
+  The node-compromise runbook leaves that pod only the label
+  `tatarusgate.io/isolated=true`, and checks that its entries stay deleted.
+  The Kubernetes packaging is not built yet; when it is, every
+  `ClusterSPIFFEID` it ships must exclude that label from its pod selector
+  (`matchExpressions: [{key: tatarusgate.io/isolated, operator:
+  DoesNotExist}]`), so a registrar cannot reissue the node's identity.
 - **The kill list is finite.** An authority's journal holds at most 10,000
   entries, and none is ever reclaimed; when it is full, every later kill is
   refused. Re-running a kill on the same selector uses no new entry: the

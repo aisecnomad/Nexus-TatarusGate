@@ -303,9 +303,9 @@ affected.
    - Anything else, once the key paths are right: the journal cannot be
      trusted, as when the repair in step 7 refused. Do not start the
      authority on a new journal. Escalate to the incident commander, who
-     decides how to restore the cluster's kills; [Regional
-     failover](regional-failover.md) re-issues a lost cluster's kills from a
-     verified copy of its journal (its step 3).
+     decides how to restore the cluster's kills;
+     [Regional failover](regional-failover.md) re-issues a lost cluster's
+     kills from a verified copy of its journal (its step 3).
 
 9. Not yet available: failing over to another Revocation service replica,
    and partition mode. The authority is one process; replicas and consensus
