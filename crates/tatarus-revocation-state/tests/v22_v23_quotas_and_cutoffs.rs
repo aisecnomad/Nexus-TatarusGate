@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
+use serde_json::json;
 use tatarus_revocation_state::revocation::{
     Authority, AuthorityCapacity, Block, Kill, KillOrigin, KillRequest, Kind, MAX_TREE_LIFE_MS,
     Operation, Replica, Selector, unix_ms,
@@ -604,6 +605,48 @@ fn a_cutoff_older_than_the_longest_tree_leaves_the_automated_quota() -> Result<(
     );
     // The cap is full, which is past the 80% alert.
     assert!(authority.automated_quota_alert());
+    Ok(())
+}
+
+/// A kill request that omits origin draws the automated quota, not the operator reserve.
+#[test]
+fn an_omitted_origin_on_a_kill_request_is_automated() -> Result<()> {
+    let selector = user_selector("tenant-a", "alice");
+    let authority_key = vec![7_u8; 32];
+    let challenge = vec![9_u8; 32];
+    let body = json!({
+        "cluster": CLUSTER,
+        "authority_key": authority_key.clone(),
+        "kill": {
+            "selector": {
+                "tenant": selector.tenant,
+                "kind": "user",
+                "value": selector.value,
+            },
+            "owner": "idp:okta",
+            "reason_code": "idp_user_disabled",
+        },
+        "challenge": challenge.clone(),
+    });
+    let request: KillRequest = serde_json::from_value(body)?;
+    assert_eq!(request.kill.origin, KillOrigin::Automated);
+    let explicit = json!({
+        "cluster": CLUSTER,
+        "authority_key": authority_key.clone(),
+        "kill": {
+            "selector": {
+                "tenant": selector.tenant,
+                "kind": "user",
+                "value": selector.value,
+            },
+            "owner": "oncall",
+            "reason_code": "emergency_kill",
+            "origin": "operator",
+        },
+        "challenge": challenge.clone(),
+    });
+    let operator: KillRequest = serde_json::from_value(explicit)?;
+    assert_eq!(operator.kill.origin, KillOrigin::Operator);
     Ok(())
 }
 
