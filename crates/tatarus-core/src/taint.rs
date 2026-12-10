@@ -733,4 +733,93 @@ mod tests {
         let back: DeclassificationRule = serde_json::from_str(&json).unwrap();
         assert_eq!(rule, back);
     }
+
+    // --- Issue #247: TaintAuthority tests ---
+
+    #[test]
+    fn restricted_authority_denies_all_taint() {
+        let auth = TaintAuthority::RESTRICTED;
+        assert!(auth.permits(TaintFlags::CLEAN));
+        assert!(!auth.permits(TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false,
+        }));
+        assert!(!auth.permits(TaintFlags {
+            untrusted_content: false,
+            sensitive_data: true,
+        }));
+        assert!(!auth.permits(TaintFlags::ALL));
+    }
+
+    #[test]
+    fn permissive_authority_allows_all_taint() {
+        let auth = TaintAuthority::PERMISSIVE;
+        for flags in ALL_STATES {
+            assert!(auth.permits(flags));
+        }
+    }
+
+    #[test]
+    fn tighten_never_widens() {
+        let wide = TaintAuthority::PERMISSIVE;
+        let narrow = TaintAuthority {
+            allow_untrusted_content: false,
+            allow_sensitive_data: true,
+        };
+        let tightened = wide.tighten(narrow);
+        assert!(!tightened.allow_untrusted_content);
+        assert!(tightened.allow_sensitive_data);
+
+        let tighter = tightened.tighten(TaintAuthority::RESTRICTED);
+        assert_eq!(tighter, TaintAuthority::RESTRICTED);
+    }
+
+    #[test]
+    fn tighten_is_monotonic() {
+        for &a_uc in &[true, false] {
+            for &a_sd in &[true, false] {
+                let a = TaintAuthority {
+                    allow_untrusted_content: a_uc,
+                    allow_sensitive_data: a_sd,
+                };
+                for &b_uc in &[true, false] {
+                    for &b_sd in &[true, false] {
+                        let b = TaintAuthority {
+                            allow_untrusted_content: b_uc,
+                            allow_sensitive_data: b_sd,
+                        };
+                        let t = a.tighten(b);
+                        for flags in ALL_STATES {
+                            if t.permits(flags) {
+                                assert!(a.permits(flags), "tighten widened for {flags:?}");
+                                assert!(b.permits(flags), "tighten widened for {flags:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_authority_is_restricted() {
+        assert_eq!(TaintAuthority::default(), TaintAuthority::RESTRICTED);
+    }
+
+    #[test]
+    fn scoped_taint_permits_checks_authority() {
+        let now = UnixMillis(10_000);
+        let mut st = ScopedTaint::default();
+        let auth = TaintAuthority {
+            allow_untrusted_content: true,
+            allow_sensitive_data: false,
+        };
+        assert!(st.permits(&auth, now));
+
+        st.apply_tree_label(label(TaintCategory::UntrustedContent, 1_000, None));
+        assert!(st.permits(&auth, now));
+
+        st.apply_tree_label(label(TaintCategory::Pii, 2_000, None));
+        assert!(!st.permits(&auth, now));
+    }
 }

@@ -73,12 +73,15 @@ pub enum Assurance {
 /// approved resource version, and record the operation atomically with the
 /// effect. Irreversible operations under this level are refused when the
 /// backend cannot enforce commit-time checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AssuranceLevel {
     /// Standard assurance: the gateway enforces the token and the backend
     /// trusts the gateway's decision. Suitable for read-only or reversible
     /// operations.
+    #[default]
     Standard,
     /// High assurance: the gateway requires proof of possession and the
     /// Token Service keeps the mint open until the outcome is reported.
@@ -103,12 +106,6 @@ impl AssuranceLevel {
     #[must_use]
     pub const fn requires_pop(self) -> bool {
         matches!(self, Self::High | Self::BackendVerified)
-    }
-}
-
-impl Default for AssuranceLevel {
-    fn default() -> Self {
-        Self::Standard
     }
 }
 

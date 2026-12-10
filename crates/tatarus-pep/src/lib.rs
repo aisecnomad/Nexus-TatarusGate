@@ -158,7 +158,9 @@ mod pipeline;
 mod ports;
 mod verdict;
 
-pub use call::{Call, CallTag, Caller, EchoedTag, PresentedToken, Target, TargetKind};
+pub use call::{
+    AuthorizedDispatch, Call, CallTag, Caller, EchoedTag, PresentedToken, Target, TargetKind,
+};
 pub use freshness::Freshness;
 pub use obligation::{Orphan, OrphanSink, abandoned};
 pub use pipeline::{

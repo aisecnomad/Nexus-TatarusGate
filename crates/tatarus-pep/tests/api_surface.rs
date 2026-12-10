@@ -438,6 +438,7 @@ fn the_crate_exports_exactly_these_names() {
         "Allowed",
         "Answered",
         "Authenticated",
+        "AuthorizedDispatch",
         "Budget",
         "Call",
         "CallTag",
