@@ -168,11 +168,12 @@ pub struct SemanticApprovalPolicy {
 }
 
 impl SemanticApprovalPolicy {
-    /// A conservative default: auto-approve only scope-None, escalate from
-    /// Tenant upward.
+    /// A conservative default: auto-approve only scope-None, and escalate
+    /// anything wider than a team. A tenant-wide operation reaches every user
+    /// of an organisation, so one approver is not enough for it by default.
     pub const DEFAULT: Self = Self {
         auto_approve_threshold: BlastRadiusScale::None,
-        escalation_threshold: BlastRadiusScale::Tenant,
+        escalation_threshold: BlastRadiusScale::Team,
     };
 
     /// Evaluate a request against this policy.
@@ -250,45 +251,120 @@ pub trait BlastRadiusEstimator {
     ) -> (BlastRadius, Reversibility);
 }
 
-/// A default estimator that maps action-class keywords to blast-radius
-/// heuristics.
+/// A default estimator that reads the Registry's action classes
+/// (`tatarus_core::ActionClass`) as the specification rates them, and falls
+/// back to keyword heuristics for free-form labels.
+///
+/// A class the estimator cannot read is read as a write of single scope, and
+/// an empty class list as every high-impact class, as `tatarus-core` reads
+/// "not recorded": an estimator that does not know what a call does must not
+/// call it harmless.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultEstimator;
 
+/// What the default estimator reads from one action class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClassProfile {
+    scale: BlastRadiusScale,
+    sensitivity: DataSensitivity,
+    is_write: bool,
+    /// Why the class cannot be undone, when it cannot.
+    irreversible: Option<&'static str>,
+}
+
+impl ClassProfile {
+    /// What an empty class list is read as: every high-impact class, so a
+    /// write that cannot be undone.
+    const NOT_RECORDED: Self = Self {
+        scale: BlastRadiusScale::Single,
+        sensitivity: DataSensitivity::Confidential,
+        is_write: true,
+        irreversible: Some("no action class recorded; read as every high-impact class"),
+    };
+
+    /// What a label the estimator cannot read is read as: a write, of one
+    /// resource, that may or may not be undone.
+    const UNKNOWN: Self = Self {
+        scale: BlastRadiusScale::Single,
+        sensitivity: DataSensitivity::Public,
+        is_write: true,
+        irreversible: None,
+    };
+}
+
 impl DefaultEstimator {
-    fn classify_action_classes(classes: &[String]) -> (BlastRadiusScale, DataSensitivity, bool) {
-        let mut worst_scale = BlastRadiusScale::None;
-        let mut worst_sensitivity = DataSensitivity::Public;
-        let mut is_write = false;
+    /// Reads one action class. The six names the Registry records come first;
+    /// the keyword heuristics cover free-form labels. The class says what a
+    /// call touches, not how much: the arguments say that, and the policy's
+    /// thresholds decide what it needs.
+    fn profile(class: &str) -> ClassProfile {
+        let lower = class.to_ascii_lowercase();
+        let mut profile = match lower.as_str() {
+            "code_execution" => ClassProfile {
+                scale: BlastRadiusScale::Single,
+                sensitivity: DataSensitivity::Internal,
+                is_write: true,
+                irreversible: Some("code execution has effects the gateway cannot see or undo"),
+            },
+            "financial_transaction" => ClassProfile {
+                scale: BlastRadiusScale::Single,
+                sensitivity: DataSensitivity::Confidential,
+                is_write: true,
+                irreversible: Some("money that has moved cannot be recalled by the gateway"),
+            },
+            "production_filesystem" | "production_database" => ClassProfile {
+                scale: BlastRadiusScale::Single,
+                sensitivity: DataSensitivity::Confidential,
+                is_write: true,
+                irreversible: None,
+            },
+            "external_sink" => ClassProfile {
+                scale: BlastRadiusScale::Single,
+                sensitivity: DataSensitivity::Confidential,
+                is_write: true,
+                irreversible: Some("data sent outside the platform cannot be recalled"),
+            },
+            "internal_record" => ClassProfile {
+                scale: BlastRadiusScale::Single,
+                sensitivity: DataSensitivity::Internal,
+                is_write: true,
+                irreversible: None,
+            },
+            "read" | "read-only" | "read_only" | "readonly" => ClassProfile {
+                scale: BlastRadiusScale::None,
+                sensitivity: DataSensitivity::Public,
+                is_write: false,
+                irreversible: None,
+            },
+            _ if lower.contains("global") => ClassProfile {
+                scale: BlastRadiusScale::Global,
+                sensitivity: DataSensitivity::Public,
+                is_write: true,
+                irreversible: None,
+            },
+            _ if lower.contains("admin") => ClassProfile {
+                scale: BlastRadiusScale::Tenant,
+                sensitivity: DataSensitivity::Public,
+                is_write: true,
+                irreversible: Some("admin operations may have cascading effects"),
+            },
+            _ if lower.contains("delete") || lower.contains("destroy") => ClassProfile {
+                scale: BlastRadiusScale::Single,
+                sensitivity: DataSensitivity::Public,
+                is_write: true,
+                irreversible: Some("delete operations cannot be undone"),
+            },
+            _ => ClassProfile::UNKNOWN,
+        };
 
-        for class in classes {
-            let lower = class.to_ascii_lowercase();
-            if lower.contains("admin") || lower.contains("global") {
-                worst_scale = std::cmp::max(worst_scale, BlastRadiusScale::Tenant);
-                is_write = true;
-            } else if lower.contains("delete")
-                || lower.contains("destroy")
-                || lower.contains("write")
-                || lower.contains("update")
-                || lower.contains("create")
-            {
-                worst_scale = std::cmp::max(worst_scale, BlastRadiusScale::Single);
-                is_write = true;
-            }
-
-            if lower.contains("secret") || lower.contains("credential") || lower.contains("key") {
-                worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Restricted);
-            } else if lower.contains("pii")
-                || lower.contains("personal")
-                || lower.contains("health")
-            {
-                worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Confidential);
-            } else if lower.contains("internal") {
-                worst_sensitivity = std::cmp::max(worst_sensitivity, DataSensitivity::Internal);
-            }
+        if lower.contains("secret") || lower.contains("credential") || lower.contains("key") {
+            profile.sensitivity = std::cmp::max(profile.sensitivity, DataSensitivity::Restricted);
+        } else if lower.contains("pii") || lower.contains("personal") || lower.contains("health") {
+            profile.sensitivity = std::cmp::max(profile.sensitivity, DataSensitivity::Confidential);
+        } else if lower.contains("internal") {
+            profile.sensitivity = std::cmp::max(profile.sensitivity, DataSensitivity::Internal);
         }
-
-        (worst_scale, worst_sensitivity, is_write)
+        profile
     }
 
     fn estimate_scope_from_arguments(arguments: &serde_json::Value) -> BlastRadiusScale {
@@ -313,15 +389,26 @@ impl BlastRadiusEstimator for DefaultEstimator {
         action_classes: &[String],
         arguments: &serde_json::Value,
     ) -> (BlastRadius, Reversibility) {
-        let (class_scale, sensitivity, is_write) = Self::classify_action_classes(action_classes);
-
-        let has_delete = action_classes.iter().any(|c| {
-            let l = c.to_ascii_lowercase();
-            l.contains("delete") || l.contains("destroy")
-        });
-        let has_admin = action_classes
+        let profiles: Vec<ClassProfile> = if action_classes.is_empty() {
+            vec![ClassProfile::NOT_RECORDED]
+        } else {
+            action_classes
+                .iter()
+                .map(|class| Self::profile(class))
+                .collect()
+        };
+        let class_scale = profiles
             .iter()
-            .any(|c| c.to_ascii_lowercase().contains("admin"));
+            .map(|p| p.scale)
+            .max()
+            .unwrap_or(BlastRadiusScale::None);
+        let sensitivity = profiles
+            .iter()
+            .map(|p| p.sensitivity)
+            .max()
+            .unwrap_or(DataSensitivity::Public);
+        let is_write = profiles.iter().any(|p| p.is_write);
+        let irreversible = profiles.iter().find_map(|p| p.irreversible);
 
         // Determine user/resource scale.
         let arg_scale = if is_write {
@@ -337,13 +424,9 @@ impl BlastRadiusEstimator for DefaultEstimator {
             data_sensitivity: sensitivity,
         };
 
-        let reversibility = if has_delete {
+        let reversibility = if let Some(reason) = irreversible {
             Reversibility::Irreversible {
-                reason: "delete operations cannot be undone".into(),
-            }
-        } else if has_admin {
-            Reversibility::Irreversible {
-                reason: "admin operations may have cascading effects".into(),
+                reason: reason.into(),
             }
         } else if is_write {
             Reversibility::PartiallyReversible {
@@ -366,7 +449,100 @@ impl BlastRadiusEstimator for DefaultEstimator {
 
 #[cfg(test)]
 mod tests {
+    use tatarus_core::ActionClass;
+
     use super::*;
+
+    /// What the default estimator and the default policy decide for a call
+    /// with these classes and no arguments.
+    fn decide(classes: &[&str]) -> ApprovalRequirement {
+        let classes: Vec<String> = classes.iter().map(|c| (*c).to_owned()).collect();
+        let (br, rev) = DefaultEstimator.estimate("tool", &classes, &serde_json::json!({}));
+        SemanticApprovalPolicy::DEFAULT.evaluate(&br, &rev)
+    }
+
+    /// The names the Registry records are the names the estimator reads: no
+    /// call of a high-impact class is approved by nobody, and the three
+    /// classes whose effects leave the platform are escalated.
+    #[test]
+    fn every_registry_class_needs_a_person_under_the_default_policy() {
+        for class in ActionClass::HIGH_IMPACT {
+            let decision = decide(&[class.as_str()]);
+            assert!(
+                !matches!(decision, ApprovalRequirement::AutoApprove),
+                "{class:?} was auto-approved"
+            );
+        }
+        for class in [
+            ActionClass::CodeExecution,
+            ActionClass::FinancialTransaction,
+            ActionClass::ExternalSink,
+        ] {
+            assert!(
+                matches!(
+                    decide(&[class.as_str()]),
+                    ApprovalRequirement::EscalatedApproval { .. }
+                ),
+                "{class:?} was not escalated"
+            );
+        }
+        assert_eq!(
+            decide(&[ActionClass::InternalRecord.as_str()]),
+            ApprovalRequirement::StandardApproval {
+                approvers_needed: 1
+            }
+        );
+    }
+
+    /// A label the estimator cannot read, and an empty class list, are not
+    /// read as harmless.
+    #[test]
+    fn an_unknown_class_or_no_class_is_not_read_as_harmless() {
+        assert_eq!(
+            decide(&["frobnicate"]),
+            ApprovalRequirement::StandardApproval {
+                approvers_needed: 1
+            }
+        );
+        assert!(matches!(
+            decide(&[]),
+            ApprovalRequirement::EscalatedApproval { .. }
+        ));
+        let (br, rev) = DefaultEstimator.estimate("tool", &[], &serde_json::json!({}));
+        assert!(br.scope() >= BlastRadiusScale::Single);
+        assert!(!rev.is_safe_to_auto_approve());
+    }
+
+    #[test]
+    fn global_means_global() {
+        let (br, _) = DefaultEstimator.estimate(
+            "tool",
+            &["global_config".to_owned()],
+            &serde_json::json!({}),
+        );
+        assert_eq!(br.scope(), BlastRadiusScale::Global);
+    }
+
+    /// The default policy escalates anything wider than a team, so a
+    /// tenant-wide operation does not pass on one approver.
+    #[test]
+    fn default_policy_escalates_tenant_wide_operations() {
+        let br = BlastRadius {
+            affected_users: BlastRadiusScale::Tenant,
+            affected_resources: BlastRadiusScale::Single,
+            data_sensitivity: DataSensitivity::Public,
+        };
+        let rev = Reversibility::FullyReversible {
+            undo_mechanism: "revert".into(),
+        };
+        assert!(matches!(
+            SemanticApprovalPolicy::DEFAULT.evaluate(&br, &rev),
+            ApprovalRequirement::EscalatedApproval {
+                approvers_needed: 2,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn blast_radius_scale_ordering() {
