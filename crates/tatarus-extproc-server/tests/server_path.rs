@@ -13,8 +13,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::envoy::{
     BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Harness, ROUTE, Script, agent, caller_headers,
-    check_request, eventually, request_body, request_headers, response_body, response_headers,
-    tag_of,
+    check_request, check_request_as_map, eventually, request_body, request_headers,
+    request_headers_with, response_body, response_headers, tag_of,
 };
 use common::spiffe;
 use prost::Message;
@@ -664,5 +664,260 @@ async fn a_plain_http_request_is_not_a_grpc_call() {
     let response = envoy.send_request(request).await;
     assert_eq!(response.status(), 415);
     assert_eq!(response.headers().get("grpc-status"), None);
+    harness.stop().await;
+}
+
+/// The caller's headers with the MCP transport headers a session-era call
+/// carries.
+fn caller_headers_with_mcp() -> Vec<(&'static str, &'static str)> {
+    let mut headers = caller_headers();
+    headers.push(("mcp-protocol-version", "2025-11-25"));
+    headers.push(("mcp-session-id", "session-0001"));
+    headers
+}
+
+/// The header mutation of an `ext_proc` reply that forwards the body.
+fn forwarded_mutation(
+    reply: &tatarus_extproc_server::proto::ProcessingResponse,
+) -> tatarus_extproc_server::proto::HeaderMutation {
+    let Some(EnvoyResponse::RequestBody(b)) = &reply.response else {
+        panic!("not forwarded: {reply:?}");
+    };
+    let common = b.response.clone().unwrap();
+    assert_eq!(common.status, response_status::CONTINUE_AND_REPLACE);
+    common.header_mutation.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate_four_reads_the_callers_mcp_headers_from_check_not_the_stripped_stream() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let check = envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &caller_headers_with_mcp(),
+        ))
+        .await;
+    let response = check.message.expect("a CheckResponse");
+    let Some(HttpResponse::OkResponse(ok)) = &response.http_response else {
+        panic!("not allowed: {response:?}");
+    };
+    for name in ["mcp-protocol-version", "mcp-session-id"] {
+        assert!(
+            ok.headers_to_remove.iter().any(|h| h == name),
+            "Check has Envoy strip {name} at the edge: {ok:?}"
+        );
+    }
+    let tag = tag_of(&response);
+
+    // The stream Envoy opens once it applied that answer carries no MCP
+    // header.
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    let _continue = stream.next().await.unwrap();
+    stream.send(&request_body(CALLER_BODY)).await;
+    let reply = stream.next().await.expect("a body response");
+    let _forwarded = forwarded_mutation(&reply);
+    {
+        let seen = harness.gateway.seen();
+        assert_eq!(seen.request_headers.len(), 1);
+        let given = &seen.request_headers[0];
+        for (name, value) in [
+            ("mcp-protocol-version", "2025-11-25"),
+            ("mcp-session-id", "session-0001"),
+        ] {
+            let found: Vec<&(String, Vec<u8>)> = given.iter().filter(|(k, _)| k == name).collect();
+            assert_eq!(
+                found,
+                vec![&(name.to_owned(), value.as_bytes().to_vec())],
+                "gate 4 reads {name} once, as the caller sent it: {given:?}"
+            );
+        }
+        assert!(
+            given
+                .iter()
+                .any(|(k, v)| k == "x-tatarus-call" && v == tag.as_bytes()),
+            "and the stream's own headers: {given:?}"
+        );
+        assert!(
+            !given.iter().any(|(k, _)| k == "authorization"),
+            "the caller's credential is not handed on: {given:?}"
+        );
+    }
+    assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mcp_header_on_the_stream_after_check_stripped_it_is_refused_before_the_engine() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let check = envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &caller_headers_with_mcp(),
+        ))
+        .await;
+    let tag = tag_of(&check.message.unwrap());
+    let mut stream = envoy.process().await;
+    // Envoy did not apply the strip, or something wrote the header again
+    // after Check answered.
+    stream
+        .send(&request_headers_with(
+            &tag,
+            "/mcp",
+            &[("mcp-session-id", "written-after-check")],
+        ))
+        .await;
+    let _continue = stream.next().await.unwrap();
+    stream.send(&request_body(CALLER_BODY)).await;
+    let (status, body) = immediate_status(&stream.next().await.expect("an immediate response"));
+    assert_eq!(status, 403);
+    assert!(
+        body.windows(14).any(|w| w == b"\"policy_error\""),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(stream.finish().await, 0);
+    {
+        let seen = harness.gateway.seen();
+        assert!(
+            seen.request_headers.is_empty(),
+            "the ports never saw the request"
+        );
+        assert_eq!(seen.exchanges, 0, "no credential was minted");
+        assert_eq!(seen.settled.len(), 1, "the reservation came back");
+    }
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert!(
+        sorted.intents.is_empty() && sorted.outcomes.is_empty(),
+        "nothing was written to the WAL"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mcp_headers_the_ports_name_are_set_on_the_forwarded_request() {
+    let harness = Harness::start(Script {
+        upstream_headers: vec![
+            ("mcp-protocol-version".to_owned(), "2025-11-25".to_owned()),
+            ("mcp-session-id".to_owned(), "session-0001".to_owned()),
+        ],
+        ..Script::default()
+    })
+    .await;
+    let mut envoy = harness.envoy().await;
+    let check = envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &caller_headers_with_mcp(),
+        ))
+        .await;
+    let tag = tag_of(&check.message.unwrap());
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    let _continue = stream.next().await.unwrap();
+    stream.send(&request_body(CALLER_BODY)).await;
+    let mutation = forwarded_mutation(&stream.next().await.expect("a body response"));
+    let set: Vec<(String, Vec<u8>)> = mutation
+        .set_headers
+        .iter()
+        .map(|o| {
+            let h = o.header.as_ref().unwrap();
+            (h.key.clone(), h.bytes().to_vec())
+        })
+        .collect();
+    for (name, value) in [
+        ("mcp-protocol-version", "2025-11-25"),
+        ("mcp-session-id", "session-0001"),
+    ] {
+        assert!(
+            set.contains(&(name.to_owned(), value.as_bytes().to_vec())),
+            "the backend receives {name}: {set:?}"
+        );
+        assert!(
+            !mutation.remove_headers.iter().any(|h| h == name),
+            "and the same reply does not remove it: {:?}",
+            mutation.remove_headers
+        );
+    }
+    assert!(
+        set.contains(&(
+            "authorization".to_owned(),
+            b"Bearer short-lived-backend-jwt-001".to_vec()
+        )),
+        "the exchanged credential is still the one set: {set:?}"
+    );
+    assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ports_that_name_the_credential_header_stop_the_call_unsent() {
+    let harness = Harness::start(Script {
+        upstream_headers: vec![(
+            "authorization".to_owned(),
+            "Bearer chosen-by-the-ports".to_owned(),
+        )],
+        ..Script::default()
+    })
+    .await;
+    let mut envoy = harness.envoy().await;
+    let check = envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &caller_headers_with_mcp(),
+        ))
+        .await;
+    let tag = tag_of(&check.message.unwrap());
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    let _continue = stream.next().await.unwrap();
+    stream.send(&request_body(CALLER_BODY)).await;
+    let (status, body) = immediate_status(&stream.next().await.expect("an immediate response"));
+    assert_eq!(status, 403);
+    assert!(
+        body.windows(14).any(|w| w == b"\"policy_error\""),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        !body.windows(9).any(|w| w == b"chosen-by"),
+        "the value is not echoed"
+    );
+    assert_eq!(stream.finish().await, 0);
+    {
+        let seen = harness.gateway.seen();
+        assert_eq!(seen.records.len(), 1, "the intent was closed");
+        assert_eq!(seen.settled.len(), 1, "the reservation came back");
+    }
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::NotSent);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_with_its_headers_as_a_map_is_refused() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    // A repeated MCP header reaches the map form as one joined value.
+    let mut headers = caller_headers_with_mcp();
+    headers.push(("mcp-session-id", "session-0002"));
+    let check = envoy
+        .check(&check_request_as_map(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &headers,
+        ))
+        .await;
+    assert_eq!(denied_status(&check.message.unwrap()), 403);
+    assert_eq!(harness.server.waiting(), 0);
+    assert!(harness.gateway.seen().settled.is_empty());
     harness.stop().await;
 }

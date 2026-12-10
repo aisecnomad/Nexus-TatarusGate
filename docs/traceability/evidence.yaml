@@ -276,6 +276,7 @@ evidence:
   - tatarus-extproc-server::deployment_path::a_route_at_its_rate_refuses_the_next_call_at_check
   - tatarus-extproc-server::ext_authz_contract::the_tag_and_a_refusals_headers_are_in_the_field_envoys_authorizer_reads
   - tatarus-extproc-server::ext_authz_contract::check_is_one_message_and_nothing_after_it
+  - tatarus-extproc-server::server_path::a_check_with_its_headers_as_a_map_is_refused
   shows: '`check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy
     and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns
     identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide`
@@ -292,9 +293,11 @@ evidence:
     configured Envoy identities are refused with nothing left waiting. `Check` writes the tag and a
     refusal''s headers (such as `Retry-After`) to the string `value` Envoy''s `ext_authz` client copies,
     not to `raw_value`, and reads the unary stream to its end before admitting: a second message, or a
-    stream that ends inside one, admits nothing. Removing the client allowlist, the trust-domain check
-    or the abandonment, writing the tag to `raw_value` alone, or answering after the first message
-    each makes its test fail. The `deployment` module binds
+    stream that ends inside one, admits nothing. `Check` reads the request''s headers in Envoy''s raw
+    form only (`encode_raw_headers: true`) and refuses `403 policy_error` a request whose headers come
+    as a map, the form that joins a repeated header into one value. Removing the client allowlist, the
+    trust-domain check or the abandonment, writing the tag to `raw_value` alone, answering after the
+    first message, or accepting the map form each makes its test fail. The `deployment` module binds
     the ports to a deployment: gate 2 verifies the presented token with `tatarus-token-service`''s
     resource-server verifier against the Token Service''s published working certificates, bound to the
     peer''s SPIFFE ID, pod and certificate thumbprint (a credential minted for another pod or another
@@ -346,6 +349,10 @@ evidence:
   - tatarus-extproc-server::ext_proc_contract::a_body_released_in_reply_to_trailers_is_withheld_and_recorded_so
   - tatarus-extproc-server::ext_proc_contract::a_full_duplex_streamed_body_is_refused_before_the_engine
   - tatarus-extproc-server::ext_proc_contract::an_outcome_whose_record_outlives_the_stream_still_reaches_the_gateway
+  - tatarus-extproc-server::server_path::gate_four_reads_the_callers_mcp_headers_from_check_not_the_stripped_stream
+  - tatarus-extproc-server::server_path::an_mcp_header_on_the_stream_after_check_stripped_it_is_refused_before_the_engine
+  - tatarus-extproc-server::server_path::the_mcp_headers_the_ports_name_are_set_on_the_forwarded_request
+  - tatarus-extproc-server::server_path::ports_that_name_the_credential_header_stop_the_call_unsent
   shows: '`process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8
     over `tatarus-pep`''s typestate transitions: request-path allow/deny/pause, dispatch-time revocation
     recheck, and response-path release, withhold (`403 ResponseWithheld`) and high-impact uncertain-outcome
@@ -372,18 +379,29 @@ evidence:
     a response with trailers and no body is ruled on by Gate 8 when they come, and a body released
     there is withheld and recorded withheld; a stream whose bodies are not both BUFFERED is refused
     `403 policy_error` before the ports see the body; and a sent call''s outcome is recorded even when
-    the stream''s lifetime ends while it is being appended. Mutations each make a test fail: tag
+    the stream''s lifetime ends while it is being appended. Envoy strips every `mcp-*` header on
+    `Check`''s answer, so gate 4 reads the caller''s own MCP headers as `Check` read them, once each;
+    an MCP header still on the stream is refused `403 policy_error` before the ports see the request;
+    the MCP headers the ports write from the verified call are set on the forwarded request and taken
+    off its removals, beside the exchanged credential; and ports that name `authorization` stop the
+    call `403 policy_error`, recorded NotSent. Mutations each make a test fail: tag
     match, client allowlist, the per-message bound, observability, trust domain, abandonment,
     no-answer record, forwarded body, the BUFFERED body in either direction, the reply kind, request
     trailers kept, a body-less request forwarded, Gate 8 skipped on trailers, a release at trailers
-    delivered, and a full-duplex stream served. The `deployment` module binds gates 4 to 8 to a
+    delivered, a full-duplex stream served, gate 4 reading the stream''s headers alone, an MCP
+    header on the stream accepted, and the ports'' upstream headers dropped or let replace the
+    credential. The `deployment` module binds gates 4 to 8 to a
     deployment: the body is
     classified with `tatarus-mcp`, the tool resolved in the signed Registry and its `inputSchema`
     compiled, the arguments canonicalised and zoned, and `tatarus-engine` consulted over a
     `PolicyStore` built from the platform floor and the team bundle with the schema `tatarus-pap`
     generates from the Registry; an allowed call''s `DispatchIntent` carries the Registry version, the
     bundle versions, the tool pin, the replica''s revocation sequence and the route''s audience, and
-    the body Envoy forwards is `forward_tools_call`''s canonical form. A tool the Registry does not
+    the body Envoy forwards is `forward_tools_call`''s canonical form, with the MCP protocol revision
+    and session it writes from the verified call set on the forwarded request. The call is classified
+    on the caller''s MCP headers as `Check` read them, with the stream carrying none, as Envoy delivers
+    it once `Check` had them stripped; classified on the stream''s headers alone, every call fails
+    gate 4 with `malformed_request`. A tool the Registry does not
     list is refused before the Engine and its slot is given back; a call no policy permits is refused
     with no intent and no exchange. The backend''s answer is parsed with `parse_response` and
     classified: a result is re-encoded and released, with `isError: true` recorded `Rejected`; a

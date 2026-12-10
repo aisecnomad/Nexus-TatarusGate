@@ -12,11 +12,11 @@ mod common;
 use std::sync::Arc;
 
 use common::deployment::{
-    AGENT_POD, CONNECTOR_NAME, CONNECTOR_RESOURCE, OTHER_POD, READ_TOOL, ROUTE, StubExchange,
-    World, agent, backend_result, canonical_tools_call, mcp_headers, pod, tools_call,
+    AGENT_POD, CONNECTOR_NAME, CONNECTOR_RESOURCE, OTHER_POD, PROTOCOL, READ_TOOL, ROUTE, SESSION,
+    StubExchange, World, agent, backend_result, canonical_tools_call, mcp_headers, pod, tools_call,
 };
 use common::envoy::{
-    Harness, check_request, eventually, request_body, request_headers_with, response_body,
+    Harness, check_request, eventually, request_body, request_headers, response_body,
     response_headers, tag_of,
 };
 use tatarus_core::{Outcome, RouteId};
@@ -178,9 +178,7 @@ async fn a_governed_read_is_authorised_forwarded_recorded_and_released() {
     );
 
     let mut stream = envoy.process().await;
-    stream
-        .send(&request_headers_with(&tag, "/mcp", &mcp_headers()))
-        .await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
 
     stream
@@ -199,6 +197,15 @@ async fn a_governed_read_is_authorised_forwarded_recorded_and_released() {
         )),
         "the credential minted for the backend is set: {set:?}"
     );
+    for (name, value) in [
+        ("mcp-protocol-version", PROTOCOL),
+        ("mcp-session-id", SESSION),
+    ] {
+        assert!(
+            set.contains(&(name.to_owned(), value.as_bytes().to_vec())),
+            "the backend receives {name}, written from the verified call: {set:?}"
+        );
+    }
     assert_eq!(
         world.exchange.asked.lock().unwrap().as_slice(),
         &[tatarus_core::ResourceUri::parse(CONNECTOR_RESOURCE).unwrap()],
@@ -307,9 +314,7 @@ async fn an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot() {
     let (_response, tag) = admitted(&mut envoy, &world, &token).await;
     assert_eq!(gateway.route_slots_taken(&route), 1);
     let mut stream = envoy.process().await;
-    stream
-        .send(&request_headers_with(&tag, "/mcp", &mcp_headers()))
-        .await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
     stream
         .send(&request_body(&tools_call("drop_table", "inv-2026-001", 7)))
@@ -338,9 +343,7 @@ async fn a_call_no_policy_permits_is_refused_by_the_engine_with_nothing_recorded
 
     let (_response, tag) = admitted(&mut envoy, &world, &token).await;
     let mut stream = envoy.process().await;
-    stream
-        .send(&request_headers_with(&tag, "/mcp", &mcp_headers()))
-        .await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
     stream
         .send(&request_body(&tools_call(
@@ -389,9 +392,7 @@ async fn a_tool_error_result_is_released_and_recorded_rejected() {
 
     let (_response, tag) = admitted(&mut envoy, &world, &token).await;
     let mut stream = envoy.process().await;
-    stream
-        .send(&request_headers_with(&tag, "/mcp", &mcp_headers()))
-        .await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
     stream
         .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
@@ -420,9 +421,7 @@ async fn an_unreadable_answer_is_withheld_and_recorded_as_a_write_that_may_have_
 
     let (_response, tag) = admitted(&mut envoy, &world, &token).await;
     let mut stream = envoy.process().await;
-    stream
-        .send(&request_headers_with(&tag, "/mcp", &mcp_headers()))
-        .await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
     stream
         .send(&request_body(&tools_call(
@@ -459,9 +458,7 @@ async fn a_token_service_outage_forwards_nothing_and_records_the_intent_not_sent
 
     let (_response, tag) = admitted(&mut envoy, &world, &token).await;
     let mut stream = envoy.process().await;
-    stream
-        .send(&request_headers_with(&tag, "/mcp", &mcp_headers()))
-        .await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
     stream
         .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))

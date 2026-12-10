@@ -117,7 +117,8 @@ pub fn backend_result(request_id: u64, is_error: bool) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The headers of the request stream beyond the usual ones: the legacy era.
+/// The MCP headers a legacy-era caller sends. They go on `Check`: Envoy
+/// strips them on `Check`'s answer, so the stream never carries them.
 pub fn mcp_headers() -> Vec<(&'static str, &'static str)> {
     vec![
         ("mcp-protocol-version", PROTOCOL),

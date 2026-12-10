@@ -147,6 +147,8 @@ pub struct Script {
     /// How Envoy is configured for the route, when not the conformant
     /// buffered settings.
     pub route_settings: Option<RouteSettings>,
+    /// The headers the ports name for the forwarded request.
+    pub upstream_headers: Vec<(String, String)>,
 }
 
 /// What the gateway saw.
@@ -154,6 +156,8 @@ pub struct Script {
 pub struct Seen {
     /// Bodies the ports were given, in order.
     pub bodies: Vec<Vec<u8>>,
+    /// The headers the ports were given with each body, in order.
+    pub request_headers: Vec<Vec<(String, Vec<u8>)>>,
     /// Reservations handed back to settle.
     pub settled: Vec<Orphan>,
     /// Outcome records handed back.
@@ -211,6 +215,7 @@ pub struct Gates {
     seen: Arc<Mutex<Seen>>,
     refuses: bool,
     body: Vec<u8>,
+    upstream: Vec<(String, String)>,
 }
 
 fn fresh() -> Port<RevocationView> {
@@ -222,9 +227,15 @@ fn fresh() -> Port<RevocationView> {
 }
 
 impl RequestSink for Gates {
-    fn request_arrived(&mut self, _headers: &[(String, Vec<u8>)], body: &[u8]) {
+    fn request_arrived(&mut self, headers: &[(String, Vec<u8>)], body: &[u8]) {
         self.body = body.to_vec();
-        self.seen.lock().unwrap().bodies.push(body.to_vec());
+        let mut seen = self.seen.lock().unwrap();
+        seen.bodies.push(body.to_vec());
+        seen.request_headers.push(headers.to_vec());
+    }
+
+    fn upstream_headers(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.upstream)
     }
 }
 
@@ -377,6 +388,7 @@ impl Gateway for ScriptedGateway {
                 seen: self.seen.clone(),
                 refuses: self.script.engine_refuses,
                 body: Vec::new(),
+                upstream: self.script.upstream_headers.clone(),
             },
             exchange: Exchange {
                 down: self.script.exchange_down,
@@ -716,10 +728,75 @@ impl Stream {
 
 // ---- Messages Envoy sends ---------------------------------------------------
 
+/// A `Check` as Envoy sends it with `encode_raw_headers: true`: the
+/// headers in `header_map`, the pseudo-headers among them, repeats kept.
 pub fn check_request(
     certificate: Option<String>,
     route_name: Option<&str>,
     headers: &[(&str, &str)],
+) -> CheckRequest {
+    let mut raw = vec![
+        HeaderValue::raw(":method", b"POST"),
+        HeaderValue::raw(":path", b"/mcp"),
+    ];
+    raw.extend(
+        headers
+            .iter()
+            .map(|(k, v)| HeaderValue::raw(k, v.as_bytes())),
+    );
+    check_request_with(
+        certificate,
+        route_name,
+        HttpRequest {
+            header_map: Some(EnvoyHeaderMap { headers: raw }),
+            ..http_request()
+        },
+    )
+}
+
+/// A `Check` as Envoy sends it without `encode_raw_headers`: the headers
+/// in the map, a repeated one joined with a comma.
+pub fn check_request_as_map(
+    certificate: Option<String>,
+    route_name: Option<&str>,
+    headers: &[(&str, &str)],
+) -> CheckRequest {
+    let mut map = std::collections::BTreeMap::<String, String>::new();
+    for (k, v) in headers {
+        map.entry((*k).to_owned())
+            .and_modify(|joined| {
+                joined.push(',');
+                joined.push_str(v);
+            })
+            .or_insert_with(|| (*v).to_owned());
+    }
+    check_request_with(
+        certificate,
+        route_name,
+        HttpRequest {
+            headers: map,
+            ..http_request()
+        },
+    )
+}
+
+fn http_request() -> HttpRequest {
+    HttpRequest {
+        id: "req-1".to_owned(),
+        method: "POST".to_owned(),
+        headers: std::collections::BTreeMap::new(),
+        path: "/mcp".to_owned(),
+        host: "gateway".to_owned(),
+        scheme: "https".to_owned(),
+        protocol: "HTTP/2".to_owned(),
+        header_map: None,
+    }
+}
+
+fn check_request_with(
+    certificate: Option<String>,
+    route_name: Option<&str>,
+    http: HttpRequest,
 ) -> CheckRequest {
     CheckRequest {
         attributes: Some(AttributeContext {
@@ -727,21 +804,7 @@ pub fn check_request(
                 principal: String::new(),
                 certificate,
             }),
-            request: Some(AttributeRequest {
-                http: Some(HttpRequest {
-                    id: "req-1".to_owned(),
-                    method: "POST".to_owned(),
-                    headers: headers
-                        .iter()
-                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                        .collect(),
-                    path: "/mcp".to_owned(),
-                    host: "gateway".to_owned(),
-                    scheme: "https".to_owned(),
-                    protocol: "HTTP/2".to_owned(),
-                    header_map: None,
-                }),
-            }),
+            request: Some(AttributeRequest { http: Some(http) }),
             context_extensions: route_name
                 .map(|name| ("tatarus.route".to_owned(), name.to_owned()))
                 .into_iter()

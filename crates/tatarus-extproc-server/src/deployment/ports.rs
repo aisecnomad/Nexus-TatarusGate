@@ -20,7 +20,7 @@ use tatarus_dispatch_record::IntentFacts;
 use tatarus_engine::{
     EngineAllowed, EngineCallRequest, NoOpAdvisor, OutageShare, derive_arg_zones,
 };
-use tatarus_envoy::RouteAudiencePort;
+use tatarus_envoy::{HeaderMutation, RouteAudiencePort};
 use tatarus_extproc::FactsSlot;
 use tatarus_mcp::{
     HeaderBindings, Request, SessionId, Upstream, VerifiedToolsCall, classify, forward_tools_call,
@@ -72,6 +72,8 @@ pub struct RoutePorts {
     verified: Option<Verified>,
     /// The tool the Engine allowed, for the dispatch-time revocation check.
     allowed_tool: Option<ToolName>,
+    /// The MCP headers `forward_tools_call` wrote for the allowed call.
+    upstream: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for RoutePorts {
@@ -115,6 +117,7 @@ impl RoutePorts {
                 body: Vec::new(),
                 verified: None,
                 allowed_tool: None,
+                upstream: Vec::new(),
             },
             response,
         )
@@ -397,6 +400,11 @@ impl RoutePorts {
         let Ok(forward) = forward_tools_call(&verified_call, &upstream) else {
             return rejected(self, Reason::PolicyError);
         };
+        // Checked here, before the intent is written or a credential
+        // minted, by the rule the server applies when it sets them.
+        let Some(upstream_headers) = upstream_headers(forward.headers()) else {
+            return rejected(self, Reason::PolicyError);
+        };
         let Some(versions) = self.bundle_versions(&resolved.backend.namespace) else {
             return rejected(self, Reason::PolicyError);
         };
@@ -429,6 +437,7 @@ impl RoutePorts {
             Err(poisoned) => *poisoned.into_inner() = Some(context),
         }
         self.allowed_tool = Some(tool.name.clone());
+        self.upstream = upstream_headers;
         let (_headers, body) = forward.into_parts();
         EngineReply {
             tag: reply.tag,
@@ -446,6 +455,29 @@ impl RequestSink for RoutePorts {
         self.headers = headers.to_vec();
         self.body = body.to_vec();
     }
+
+    /// The protocol revision, the session and, for a modern call, the
+    /// method, name and mirrored parameters: written from the verified
+    /// call, because the edge stripped the caller's own.
+    fn upstream_headers(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.upstream)
+    }
+}
+
+/// `headers` as the server sets them on the forwarded request, or `None`
+/// when one is not text, or is a header the server does not write
+/// ([`HeaderMutation::set_header`]'s rule, applied to a scratch mutation).
+fn upstream_headers(headers: &HeaderMap) -> Option<Vec<(String, String)>> {
+    let mut scratch = HeaderMutation::strip_untrusted();
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = value.to_str().ok()?;
+            scratch
+                .set_header(name.as_str(), value)
+                .then(|| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 impl Ports<Vec<u8>> for RoutePorts {
@@ -559,5 +591,56 @@ impl RouteAudiencePort for RoutePorts {
             .registry
             .backend_by_name(&entry.backend)
             .map(|backend| backend.resource.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&'static str, &[u8])]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_bytes(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn the_forwarded_mcp_headers_are_taken_as_text() {
+        let taken = upstream_headers(&map(&[
+            ("content-type", b"application/json"),
+            ("mcp-protocol-version", b"2025-11-25"),
+            ("mcp-session-id", b"sess-0001"),
+        ]));
+        assert_eq!(
+            taken,
+            Some(vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("mcp-protocol-version".to_owned(), "2025-11-25".to_owned()),
+                ("mcp-session-id".to_owned(), "sess-0001".to_owned()),
+            ])
+        );
+        assert_eq!(upstream_headers(&HeaderMap::new()), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_header_the_server_does_not_write_refuses_them_all() {
+        assert_eq!(
+            upstream_headers(&map(&[
+                ("mcp-session-id", b"sess-0001"),
+                ("authorization", b"Bearer t"),
+            ])),
+            None,
+            "the credential is the exchange's to set"
+        );
+        assert_eq!(
+            upstream_headers(&map(&[("mcp-session-id", b"caf\xc3\xa9")])),
+            None,
+            "a value that is not ASCII text"
+        );
     }
 }
