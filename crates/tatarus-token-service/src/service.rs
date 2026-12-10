@@ -1333,7 +1333,9 @@ impl TokenService {
     ///
     /// **What does not.** An exchange that names no operation reads no intent, and neither
     /// does `renew`, which refuses a token minted for an operation. The intent's approval
-    /// digest is not read: no token minted through [`TokenService`] carries an approval. No
+    /// digest is held with the intent and must be absent: the service verifies no approval
+    /// yet, so no token it mints carries one, and an intent written under an approval is
+    /// refused with [`CoreMintError::IntentMismatch`] rather than minted for without it. No
     /// mint through [`TokenService`] is under cumulative limits yet: its entry catalog
     /// carries none, so no running total is reserved against the intent.
     ///
@@ -1401,6 +1403,7 @@ impl TokenService {
                 request: statement.request_digest,
                 high_impact: statement.high_impact,
                 call_deadline: statement.call_deadline,
+                approval: statement.approval_h,
             },
             backend: statement.backend.clone(),
             tool: statement.tool.clone(),
@@ -1656,6 +1659,22 @@ impl TokenService {
                 agent: agent.name,
                 target: req.target_backend,
             });
+        }
+
+        // Rule 11 (`tatarus_token::exchange`, `DEL-069`): a scope the entry file marks
+        // destructive at a backend is held only by a token that carries an approval, and no
+        // token minted through this service carries one yet. A root is signed here without the
+        // exchange rules, so the rule is applied here too: a destructive scope cannot enter a
+        // tree at its root with no approval and leave as a token no exchange would mint.
+        if let Some(backend) = self.catalog.backend_by_name(&req.target_backend)
+            && req
+                .requested_scopes
+                .iter()
+                .any(|scope| backend.destructive_scopes.contains(scope))
+        {
+            return Err(MintError::CoreMint(CoreMintError::Refused(
+                ExchangeError::ApprovalRequired,
+            )));
         }
 
         let agent_max_hops = agent.max_hops.unwrap_or(HOPS_DEFAULT);
@@ -2087,11 +2106,19 @@ impl TokenService {
             )),
             proof: actor_proof,
         };
+        // Rule 11 is the exchange's: a scope in this set is minted only to a token that carries
+        // an approval (`DEL-069`). The set is what the entry file marks destructive at the
+        // backend; an agent target marks none.
+        let destructive = self
+            .catalog
+            .backend_by_name(&req.target_backend)
+            .map(|backend| backend.destructive_scopes.clone())
+            .unwrap_or_default();
         let core_target = CoreTarget {
             resource: target_uri.clone(),
             kind: callee_kind,
             policy_max,
-            destructive: BTreeSet::new(),
+            destructive,
             high_assurance: effective_high_assurance,
             external_sink: false,
         };
@@ -2127,6 +2154,10 @@ impl TokenService {
                         time_left >= MIN_TIME_BEFORE_CALL_DEADLINE,
                         IntentField::Deadline,
                     ),
+                    // The intent must name the approval the service verified, and the service
+                    // verifies none yet: an intent written under one names an approval this
+                    // token would not carry, so the call is not minted for.
+                    (intent.approval.is_none(), IntentField::Approval),
                 ];
                 if let Some((_, field)) = holds.into_iter().find(|(holds, _)| !holds) {
                     return Err(MintError::CoreMint(CoreMintError::IntentMismatch(field)));
@@ -2154,6 +2185,10 @@ impl TokenService {
             target: Some(&core_target),
             taint: TaintView::Known(TaintFlags::default()),
             revoked: false,
+            // The service verifies no approval yet (#245), so no token it mints carries one and
+            // the core mint refuses a scope that needs one. Never the intent's `approval_h`: that
+            // is a node's claim, and only a digest the service verified for itself goes here.
+            approval: None,
             limits: &limits,
             spend: None::<Spend<'_>>,
         };
@@ -2346,6 +2381,25 @@ impl TokenService {
                 agent: actor_agent.name,
                 target: req.target_backend,
             });
+        }
+        // Rule 11 holds on renewal as it does at the mint: the entry file may have marked one of
+        // the token's scopes destructive since the token was minted, and a renewal re-issues the
+        // scope. The tree's ceiling above does not see that change, since marking a scope
+        // destructive does not withdraw the grant. A token that carries an approval is refused
+        // below, as not renewable at all.
+        if prev.approval.is_none()
+            && self
+                .catalog
+                .backend_by_name(&req.target_backend)
+                .is_some_and(|backend| {
+                    prev.scope
+                        .names()
+                        .any(|scope| backend.destructive_scopes.contains(scope))
+                })
+        {
+            return Err(MintError::CoreMint(CoreMintError::Refused(
+                ExchangeError::ApprovalRequired,
+            )));
         }
 
         let actor_isolation = actor_agent.effective_isolation();
@@ -2708,6 +2762,7 @@ mod intent_store_tests {
                 request: Sha256Digest::from_bytes([n; 32]),
                 high_impact: true,
                 call_deadline: deadline,
+                approval: None,
             },
             backend: BackendName::parse("payments-mcp").unwrap_or_else(|error| parse(&error)),
             tool: ToolName::parse("refund.create").unwrap_or_else(|error| parse(&error)),
