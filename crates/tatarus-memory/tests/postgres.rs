@@ -3,19 +3,30 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
+#[path = "../../tatarus-approval/tests/common/mod.rs"]
+mod approval_fixture;
 #[path = "../../../tests/support/postgres.rs"]
 mod fixture;
 
+use approval_fixture::{TestWorld, build_es256_assertion, self_hold};
 use fixture::{DATABASE, Database, WRITER};
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
+use tatarus_approval::{
+    ApprovalSubject, AssertionResponse, Ceremony, CodeMode, ExclusionContext, SINGLE_APPROVER_TTL,
+    Ticket, TicketProgress, verify_assertion,
+};
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{
-    BackendName, Clock, DataZone, KeyId, Namespace, OperationId, SpiffeId, Subject, SystemClock,
-    TaintFlags, TaintView, ToolName, TrustDomain, Txn, UserHandle,
+    ActionClass, ActionClasses, BackendName, Clock, DataZone, Effect, KeyId, Namespace,
+    OperationId, PersonId, SpiffeId, Subject, SystemClock, TaintFlags, TaintView, ToolName,
+    TrustDomain, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{Secret, aead::SealingKey, sha256};
 use tatarus_devpki::DevCa;
@@ -24,9 +35,9 @@ use tatarus_memory::erasure::{
     Authorize, Journal, Outcome, Plan, PostgresErasure, Preparation, Selector, Target, erase,
 };
 use tatarus_memory::{
-    Action, Enforcement, EntryKey, Guard, GuardConfig, Insert, MemoryKeys, Owner, POSTGRES_SCHEMA,
-    Partition, PartitionTrust, PostgresStore, Provenance, Record, Session, Source, Store,
-    Unavailable,
+    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MemoryKeys, Owner,
+    POSTGRES_SCHEMA, Partition, PartitionTrust, PersonalPromotion, PostgresStore, PromotionBinding,
+    Provenance, Record, Session, Source, Store, Unavailable,
 };
 use tatarus_net::{ExpectedServer, IdentitySource, WorkloadIdentity, client_config};
 use tokio::net::TcpStream;
@@ -38,7 +49,8 @@ struct Keys {
     key: SealingKey,
 }
 
-struct TestPolicy;
+#[derive(Default)]
+struct TestPolicy(AtomicUsize);
 
 impl Enforcement for TestPolicy {
     fn permits(&self, _: &Session<'_>, _: &EntryKey, _: Action) -> Result<bool, Unavailable> {
@@ -46,6 +58,7 @@ impl Enforcement for TestPolicy {
     }
 
     async fn raise_taint(&self, _: &Txn, _: TaintFlags) -> Result<(), Unavailable> {
+        self.0.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -132,7 +145,9 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         DATABASE,
         "GRANT USAGE ON SCHEMA tatarus_memory TO tatarus_writer;
         GRANT SELECT ON tatarus_memory.entry, tatarus_memory.tombstone TO tatarus_writer;
-        GRANT EXECUTE ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea) TO tatarus_writer",
+        GRANT EXECUTE ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea),
+            tatarus_memory.promote(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint)
+        TO tatarus_writer",
     );
     let identity = WorkloadIdentity::from_pem(
         client_cert.cert_chain_pem().as_bytes(),
@@ -214,6 +229,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             expires_at: now.plus(ttl),
             zone: DataZone::Zone2,
             digest: sha256(bytes.as_bytes()),
+            promotion: None,
         },
         text: Zeroizing::new(bytes.to_owned()),
     };
@@ -255,9 +271,10 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
          WHERE address = decode('{corrupted_address}','hex')"
     ));
     let detector = DetectorPin::new("detectors", "1", "norm-v1", 5_000, 8_000).unwrap();
+    let policy = TestPolicy::default();
     let guard = Guard::new(
         &writer,
-        &TestPolicy,
+        &policy,
         &SystemClock,
         GuardConfig {
             detector: &detector,
@@ -403,4 +420,423 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     );
     record.provenance.key.id = OperationId::from_random([10; 16]);
     assert!(writer.insert(&record).await.is_err());
+
+    assert_eq!(
+        db.sql(
+            DATABASE,
+            "SELECT has_function_privilege('tatarus_eraser',
+        'tatarus_memory.promote(text,text,bytea,bytea,text,bytea,bytea,bytea,text,bytea,bigint)',
+        'EXECUTE')"
+        )
+        .trim(),
+        "f"
+    );
+    Box::pin(check_personal_promotion(&writer, &eraser, &db)).await;
+}
+
+fn approve_promotion(
+    world: &TestWorld,
+    ticket: &mut Ticket,
+    exclusions: &ExclusionContext,
+    now: UnixMillis,
+) {
+    let rule = tatarus_core::RuleId::parse("finance::memory-promotion").unwrap();
+    let (challenge_id, _) = ticket.issue_challenge(&rule, now).unwrap();
+    let person = world
+        .registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap();
+    let credential = person.credentials.first().unwrap();
+    let signed = build_es256_assertion(
+        &world.rp,
+        &world.keys.requester,
+        &challenge_id,
+        ticket.h(),
+        0x05,
+        1,
+    );
+    let verified = verify_assertion(
+        &world.rp,
+        person,
+        credential,
+        0,
+        &Ceremony {
+            challenge_id,
+            h: ticket.h(),
+            rule_id: &rule,
+        },
+        &AssertionResponse {
+            credential_id: credential.credential_id.as_str(),
+            authenticator_data: &signed.auth_data,
+            client_data_json: &signed.client_data_json,
+            signature: &signed.signature_der,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ticket
+            .record_assertion(
+                verified,
+                None,
+                None,
+                &world.registry,
+                exclusions,
+                now.plus(Duration::from_secs(5))
+            )
+            .unwrap(),
+        TicketProgress::AllRulesApproved
+    );
+}
+
+fn promotion_request<'a>(
+    world: &'a TestWorld,
+    ticket: &'a mut Ticket,
+    source: &'a EntryKey,
+    destination: &'a EntryKey,
+    subject: &'a ApprovalSubject,
+    exclusions: &'a ExclusionContext,
+) -> PersonalPromotion<'a> {
+    PersonalPromotion {
+        source,
+        destination,
+        subject,
+        ticket,
+        registry: &world.registry,
+        exclusions,
+    }
+}
+
+async fn check_personal_promotion(
+    writer: &PostgresStore<Keys>,
+    eraser: &PostgresErasure,
+    db: &Database,
+) {
+    let world = TestWorld::new();
+    let tenant = Namespace::parse("finance").unwrap();
+    let domain = BackendName::parse("internal").unwrap();
+    let store = BackendName::parse("notes").unwrap();
+    let scratch = Partition {
+        tenant: tenant.clone(),
+        domain: domain.clone(),
+        store: store.clone(),
+        owner: Owner::Personal(world.requester_user.clone()),
+        trust: PartitionTrust::Scratchpad,
+    };
+    let source = EntryKey {
+        partition: scratch.clone(),
+        id: OperationId::from_random([41; 16]),
+    };
+    let another_source = EntryKey {
+        id: OperationId::from_random([42; 16]),
+        ..source.clone()
+    };
+    let destination = EntryKey {
+        partition: Partition {
+            trust: PartitionTrust::Curated,
+            ..scratch.clone()
+        },
+        id: OperationId::from_random([43; 16]),
+    };
+    let unrelated = EntryKey {
+        id: OperationId::from_random([44; 16]),
+        ..destination.clone()
+    };
+    let now = SystemClock.now();
+    let ttl = Duration::from_secs(300);
+    let owner_subject = Subject::User(world.requester_user.clone());
+    let attacker = Subject::User(world.alice_user.clone());
+    let actor = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/reconciler").unwrap();
+    let tree = Txn::from_random([45; 16]);
+    let groups = BTreeSet::new();
+    let spotlight = SpotlightingSeed::from_secret(&Secret::new(&[2; 32]));
+    let clean = Session {
+        tenant: &tenant,
+        domain: &domain,
+        subject: &owner_subject,
+        groups: &groups,
+        actor: &actor,
+        tree: &tree,
+        taint: TaintView::Known(TaintFlags::CLEAN),
+        sensitive_route: false,
+        sensitive_memory_enabled: false,
+        automatic_read: false,
+        spotlight: &spotlight,
+        turn: 0,
+    };
+    let tainted = Session {
+        taint: TaintView::Known(TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false,
+        }),
+        ..clean
+    };
+    let detector = DetectorPin::new("detectors", "1", "norm-v1", 5_000, 8_000).unwrap();
+    let policy = TestPolicy::default();
+    let guard = Guard::new(
+        writer,
+        &policy,
+        &SystemClock,
+        GuardConfig {
+            detector: &detector,
+            policy_digest: sha256(b"promotion policy"),
+            curated_lifetime: ttl,
+            compliance_list: None,
+        },
+    );
+    let browser_output = Source {
+        tool: ToolName::parse("lookup").unwrap(),
+        model: None,
+        zone: DataZone::Zone3,
+        agent_output: true,
+    };
+    let text = "Quarterly maintenance begins next Tuesday.";
+    for key in [&source, &another_source] {
+        guard
+            .write(&tainted, key.clone(), browser_output.clone(), text)
+            .await
+            .unwrap();
+    }
+    let direct = Source {
+        zone: DataZone::Zone2,
+        agent_output: false,
+        ..browser_output
+    };
+    assert!(matches!(
+        guard
+            .write(&tainted, unrelated.clone(), direct.clone(), text)
+            .await,
+        Err(Error::Denied)
+    ));
+    guard
+        .write(&clean, unrelated.clone(), direct, text)
+        .await
+        .unwrap();
+    assert_eq!(
+        guard.read(&clean, &source).await.unwrap().zone,
+        DataZone::Zone3
+    );
+    assert_eq!(policy.0.load(Ordering::Relaxed), 1);
+
+    let source_record = writer.get(&source).await.unwrap().unwrap();
+    let binding = PromotionBinding::for_record(&source_record, &destination).unwrap();
+    let exclusions = ExclusionContext::default();
+    let mut spec = world.default_spec(vec![self_hold(
+        "finance::memory-promotion",
+        CodeMode::Compare,
+    )]);
+    spec.created_at = now.minus(Duration::from_secs(5));
+    spec.effect = Effect::Additive;
+    spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+    spec.subject.backend = store;
+    spec.subject.tool = ToolName::parse("memory.promote").unwrap();
+    spec.subject.arguments = binding.arguments;
+    spec.subject.preview = binding.preview;
+    spec.subject.actor_chain = vec![actor.clone()];
+    spec.subject.txn = tree.clone();
+    spec.subject.expires_at = spec.created_at.plus(SINGLE_APPROVER_TTL);
+    let subject = spec.subject.clone();
+    let mut ticket = Ticket::register(spec.clone(), &world.registry, &exclusions).unwrap();
+    assert!(matches!(
+        guard
+            .promote_personal(
+                &tainted,
+                promotion_request(
+                    &world,
+                    &mut ticket,
+                    &source,
+                    &destination,
+                    &subject,
+                    &exclusions
+                )
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(writer.get(&destination).await.unwrap().is_none());
+
+    approve_promotion(
+        &world,
+        &mut ticket,
+        &exclusions,
+        now.minus(Duration::from_secs(5)),
+    );
+    let foreign_tenant = Namespace::parse("research").unwrap();
+    let wrong_user = Session {
+        subject: &attacker,
+        ..tainted
+    };
+    let wrong_tenant = Session {
+        tenant: &foreign_tenant,
+        ..tainted
+    };
+    let unavailable_taint = Session {
+        taint: TaintView::Unknown,
+        ..tainted
+    };
+    for session in [&wrong_user, &wrong_tenant, &unavailable_taint] {
+        assert!(matches!(
+            guard
+                .promote_personal(
+                    session,
+                    promotion_request(
+                        &world,
+                        &mut ticket,
+                        &source,
+                        &destination,
+                        &subject,
+                        &exclusions
+                    )
+                )
+                .await,
+            Err(Error::Denied)
+        ));
+    }
+    let other_destination = EntryKey {
+        id: OperationId::from_random([46; 16]),
+        ..destination.clone()
+    };
+    for (source, destination) in [
+        (&another_source, &destination),
+        (&source, &other_destination),
+    ] {
+        assert!(matches!(
+            guard
+                .promote_personal(
+                    &tainted,
+                    promotion_request(
+                        &world,
+                        &mut ticket,
+                        source,
+                        destination,
+                        &subject,
+                        &exclusions
+                    )
+                )
+                .await,
+            Err(Error::Denied)
+        ));
+        assert!(writer.get(destination).await.unwrap().is_none());
+    }
+
+    spec.ticket_id = tatarus_core::TicketId::from_random([49; 16]);
+    spec.created_at = now
+        .minus(SINGLE_APPROVER_TTL)
+        .minus(Duration::from_secs(20));
+    spec.subject.expires_at = spec.created_at.plus(SINGLE_APPROVER_TTL);
+    let stale_subject = spec.subject.clone();
+    let stale_issued = spec.created_at;
+    let mut stale = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    approve_promotion(&world, &mut stale, &exclusions, stale_issued);
+    assert!(matches!(
+        guard
+            .promote_personal(
+                &tainted,
+                promotion_request(
+                    &world,
+                    &mut stale,
+                    &source,
+                    &destination,
+                    &stale_subject,
+                    &exclusions
+                )
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(writer.get(&destination).await.unwrap().is_none());
+
+    let promoted = guard
+        .promote_personal(
+            &tainted,
+            promotion_request(
+                &world,
+                &mut ticket,
+                &source,
+                &destination,
+                &subject,
+                &exclusions,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(promoted.zone, DataZone::Zone2);
+    let stored = writer.get(&destination).await.unwrap().unwrap();
+    let lineage = stored.provenance.promotion.unwrap();
+    assert_eq!(lineage.source, source);
+    assert_eq!(&lineage.approval_digest, ticket.h());
+    assert_eq!(lineage.approver, world.requester_user);
+    let read = guard.read(&clean, &destination).await.unwrap();
+    assert_eq!(read.zone, DataZone::Zone2);
+    assert_eq!(read.text.as_str(), text);
+    assert_eq!(policy.0.load(Ordering::Relaxed), 1);
+    let retry = guard
+        .promote_personal(
+            &tainted,
+            promotion_request(
+                &world,
+                &mut ticket,
+                &source,
+                &destination,
+                &subject,
+                &exclusions,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.expires_at, promoted.expires_at);
+
+    let plan = Plan::new(
+        OperationId::from_random([47; 16]),
+        tenant.clone(),
+        world.requester_user.clone(),
+        vec![Target {
+            partition: scratch,
+            selector: Selector::Writes(BTreeSet::from([source.id.clone()])),
+            backups_expire_at: now.plus(ttl),
+        }],
+    )
+    .unwrap();
+    let plan_digest = plan.digest().unwrap();
+    assert_eq!(
+        eraser.prepare(&plan, plan_digest).await,
+        Ok(Preparation::Ready)
+    );
+    assert!(matches!(
+        guard.read(&clean, &destination).await,
+        Err(Error::Hidden)
+    ));
+    assert!(matches!(
+        guard
+            .promote_personal(
+                &tainted,
+                promotion_request(
+                    &world,
+                    &mut ticket,
+                    &source,
+                    &destination,
+                    &subject,
+                    &exclusions
+                )
+            )
+            .await,
+        Err(Error::Hidden)
+    ));
+    assert!(eraser.complete(&plan, plan_digest).await.is_err());
+    assert_eq!(
+        erase(&plan, &Approved, eraser, eraser).await,
+        Ok(Outcome::Complete)
+    );
+    assert_eq!(
+        db.sql(
+            DATABASE,
+            "SELECT count(*) FROM tatarus_memory.entry
+            WHERE promoted_from_entry IS NOT NULL AND ciphertext IS NOT NULL"
+        )
+        .trim(),
+        "0"
+    );
+    assert!(writer.get(&source).await.unwrap().is_none());
+    assert!(writer.get(&destination).await.unwrap().is_none());
+    assert!(writer.get(&another_source).await.unwrap().is_some());
+    assert!(writer.get(&unrelated).await.unwrap().is_some());
 }

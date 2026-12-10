@@ -11,11 +11,13 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+tatarus-approval = { path = "../tatarus-approval", version = "0.1.0" }
 tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
 tatarus-net.workspace = true
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -25,6 +27,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tatarus-devpki.workspace = true
+tatarus-trust.workspace = true
 tempfile.workspace = true
 
 [lints]

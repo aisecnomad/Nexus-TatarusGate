@@ -8,6 +8,7 @@
 pub mod erasure;
 mod guard;
 mod postgres;
+mod promotion;
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -23,6 +24,7 @@ use zeroize::Zeroizing;
 
 pub use guard::{Guard, GuardConfig, ReadEntry, ReadResult};
 pub use postgres::{MemoryKeys, POSTGRES_SCHEMA, PostgresStore};
+pub use promotion::{PersonalPromotion, PromotionBinding, PromotionCommit, PromotionProvenance};
 
 /// Largest text accepted per entry, on either path.
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024;
@@ -141,6 +143,9 @@ pub struct Provenance {
     pub zone: DataZone,
     /// Digest of the exact text the store must return.
     pub digest: Sha256Digest,
+    /// Verified owner and source revision for a promotion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<PromotionProvenance>,
 }
 
 impl Provenance {
@@ -152,6 +157,7 @@ impl Provenance {
             && self.source == other.source
             && self.zone == other.zone
             && self.digest == other.digest
+            && self.promotion == other.promotion
     }
 }
 
@@ -197,6 +203,15 @@ pub trait Store: Sync {
     /// Persists text with its provenance or returns the original metadata without mutation.
     /// An erased key must stay erased.
     fn insert(&self, record: &Record) -> impl Future<Output = Result<Insert, Unavailable>> + Send;
+
+    /// Atomically checks the original revision and its tombstone, then commits
+    /// the approved copy within its authority lifetime.
+    fn promote(
+        &self,
+        _commit: PromotionCommit<'_>,
+    ) -> impl Future<Output = Result<Insert, Unavailable>> + Send {
+        async { Err(Unavailable) }
+    }
 }
 
 /// Policy and taint effects provided by the enforcement point.
