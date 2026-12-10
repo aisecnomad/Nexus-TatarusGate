@@ -2353,6 +2353,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-data-protection"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-inspection",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-dataplane-diff"
 version = "0.1.0"
 dependencies = [

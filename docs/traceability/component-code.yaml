@@ -135,6 +135,7 @@ components:
     crates:
     - tatarus-inspection
     - tatarus-inspection-service
+    - tatarus-data-protection
     note: Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed
       window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data
       zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking.
@@ -142,8 +143,15 @@ components:
       transport and no caller yet. It has a strictly parsed request and reply bound to the request and the
       detector pin, the 250 ms deadline of each direction, the circuit breaker, what a miss does to a call
       (six always-503 classes, an unset route refuses, pass_tainted taints a clean tree) and the bounded
-      sample of low-risk calls for the deep path with its miss measurement and Wilson interval. No
-      fast-path service process, GPU/ONNX classifier inference or cloud guardrail HTTP connectors yet.
+      sample of low-risk calls for the deep path with its miss measurement and Wilson interval.
+      tatarus-data-protection adds what gates 6 and 8 do with what the scanners find, as a library that
+      nothing calls and that does no I/O. It has the boundary a destination puts content across, the
+      per-route setting (label_and_taint, redact or block; Core redacts across a boundary and Enterprise
+      blocks), a credential in a request blocks it and one in a tool result or error payload is cut out
+      with the backend's owner named for a page, a locator of its own that cuts values out of a JSON
+      message without trusting any scanner's spans, and a check after every cut by the scanners and by the
+      locator. No named-entity model, no tokenisation and no deny lists yet. No fast-path service process,
+      GPU/ONNX classifier inference or cloud guardrail HTTP connectors yet.
   deep-path:
     level: primitives
     crates:

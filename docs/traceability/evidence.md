@@ -10,26 +10,26 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 400 of 3,889 requirements have an entry (354 of 2,757 security-critical): 4 full and 396 partial, over 986 named tests.
+Branch `main`. 424 of 3,889 requirements have an entry (376 of 2,757 security-critical): 4 full and 420 partial, over 1103 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 3 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 6 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
-| Enforcement modes | MODE | 182 | 0 | 27 |
-| Request lifecycle | LIFE | 236 | 0 | 23 |
+| Enforcement modes | MODE | 182 | 0 | 28 |
+| Request lifecycle | LIFE | 236 | 0 | 26 |
 | Identity and trust | IDN | 152 | 0 | 21 |
 | Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 25 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 13 |
-| Data protection | DAT | 172 | 0 | 0 |
+| Data protection | DAT | 172 | 0 | 15 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 37 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 4 |
 | Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 9 |
 | Threat model | THR | 218 | 0 | 0 |
@@ -38,7 +38,7 @@ Branch `main`. 400 of 3,889 requirements have an entry (354 of 2,757 security-cr
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 42 |
+| Roadmap | RMP | 171 | 0 | 43 |
 
 ## The entries
 
@@ -82,6 +82,52 @@ Tests:
 - `tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage`
 - `tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
+
+### PRIN-111: Capability 7: personal data is detected and then labelled, redacted or tokenised by route
+
+Partial; security-critical; components at level library.
+
+**Shows.** Personal data in inspected content is detected, and what then happens to it is set per route. Three routes given the same message with seeded personal data: on the label route the content is forwarded intact and the decision carries the personal-data label and taint; on the redact route the forwarded content has none of the seeded values; on the third route, set to block, nothing is forwarded.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Tokenisation is the third treatment the requirement names and it is not built: the third route here blocks, and no tokens stand in place of values anywhere. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::three_routes_three_treatments_for_the_same_message`
+- `tatarus-data-protection::personal_data_by_boundary::inside_an_approved_domain_the_values_pass_byte_for_byte_and_are_labelled`
+- `tatarus-data-protection::personal_data_by_boundary::across_each_listed_boundary_core_replaces_every_value`
+- `tatarus-data-protection::personal_data_by_boundary::enterprise_by_default_blocks_across_each_listed_boundary`
+- `tatarus-data-protection::lib::decide::tests::a_route_can_choose_to_redact_or_block_inside_a_domain_too`
+
+### PRIN-114: Core handles detected data by redaction and by label-and-taint
+
+Partial; security-critical; components at level library.
+
+**Shows.** In Core, on a route set to redact, the forwarded content holds none of the seeded values; on a route set to label-and-taint the content is forwarded, the decision carries the label and the outcome carries the corresponding `sensitive_data` flag.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. There is no tree taint record: that a later call in the tree is decided as tainted is the Engine's and the token service's. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::across_each_listed_boundary_core_replaces_every_value`
+- `tatarus-data-protection::personal_data_by_boundary::inside_an_approved_domain_the_values_pass_byte_for_byte_and_are_labelled`
+- `tatarus-data-protection::personal_data_by_boundary::label_and_taint_raises_the_sensitive_data_flag_and_the_personal_data_label`
+- `tatarus-data-protection::personal_data_by_boundary::three_routes_three_treatments_for_the_same_message`
+- `tatarus-data-protection::lib::setting::tests::core_redacts_across_a_boundary_and_labels_inside_one`
+
+### PRIN-115: Core blocks secrets
+
+Partial; security-critical; components at level library.
+
+**Shows.** A message with a seeded test credential in each of the library's known formats (a cloud access key, a private key block, a bearer token, a vendor token, a JWT, a connection-string password, a high-entropy value assigned to a password), sent toward a model route and toward an external tool or egress, is blocked, and what the caller gets back holds neither the credential nor any forwarded content.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. The requirement's last clause, that a receipt records the block, is not shown: the library writes no receipt. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut. Where the specification is open the crate chose, and the choices are written in its crate documentation: a credential in a request blocks it for every destination, an internal tool inside an approved domain included, because `PRIN-115` says that content in which a secret is detected "is stopped and is not passed on" while `DAT-034` names only external destinations, model providers and memory stores; in Enterprise, personal data across a boundary is blocked, because nothing here tokenises (`DAT-Q2`); a processing domain is approved when the route's signed configuration says so (`DAT-Q4`); a route has one named-entity setting (`DAT-Q5`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-data-protection::secrets_in_requests::every_kind_of_credential_blocks_a_request_to_every_destination`
+- `tatarus-data-protection::secrets_in_requests::no_route_setting_and_no_edition_lets_a_credential_through`
+- `tatarus-data-protection::secrets_in_requests::nothing_of_a_blocked_request_is_in_what_the_caller_gets_back`
+- `tatarus-data-protection::secrets_in_requests::a_credential_the_scanners_see_and_the_locator_cannot_place_still_blocks_the_request`
+- `tatarus-data-protection::lib::decide::tests::a_credential_in_a_request_blocks_it_whatever_the_destination`
+- `tatarus-data-protection::canary_properties::a_request_never_carries_a_canary_it_was_not_cleared_to`
 
 ### PRIN-133: The Token Service brokers third-party credentials that agents never read
 
@@ -252,6 +298,23 @@ Tests:
 - `tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec`
 - `tatarus-envoy::differential_replay::stream_that_skips_the_response_is_refused_before_any_credential_is_minted`
 - `tatarus-envoy::wire_rehearsal_template::wire_rehearsal_template_skips_the_response_and_the_audit_refuses_it`
+
+### MODE-077: The fast-path deadline is 250 ms
+
+Partial; security-critical; components at level library.
+
+**Shows.** The deadline of a fast-path check is 250 ms in each direction. An answer 240 ms after the check began is used and one 260 ms after is a miss, and an answer at exactly 250 ms is late. A late reply is not read even when it is valid, and the miss gets the route's declared behaviour: a 503 at the gate that asked, or the `pass_tainted` outcome.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. No check was delayed by 300 ms and the Engine did not stop waiting at 250 ms: the delays are times handed to the function, and the timer that fires at the deadline is the Engine's. "Timeouts on any data plane are sized against this figure" is not shown: no data plane exists here, and no timeout in any other crate was compared with 250 ms.
+
+Tests:
+- `tatarus-inspection-service::suite::deadline::the_specified_deadline_is_250_ms_in_each_direction`
+- `tatarus-inspection-service::suite::deadline::an_answer_at_240_ms_is_in_time_and_one_at_260_ms_is_late_in_each_direction`
+- `tatarus-inspection-service::suite::deadline::the_deadline_itself_is_late`
+- `tatarus-inspection-service::suite::client::an_answer_at_240_ms_is_used_and_one_at_260_ms_is_a_miss_in_each_direction`
+- `tatarus-inspection-service::suite::client::the_deadline_is_applied_at_the_millisecond`
+- `tatarus-inspection-service::suite::client::a_late_reply_is_not_read_even_when_it_is_valid`
+- `tatarus-inspection-service::suite::scenario::a_slow_service_is_refused_at_the_gate_that_asked_in_each_direction`
 
 ### MODE-079: Envoy message timeouts are set explicitly above the summed deadlines, or full-duplex streaming is used
 
@@ -687,6 +750,55 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
 - `tatarus-relationship::rebac_conformance::optional_route_and_recordless_call_never_query_store`
+
+### LIFE-062: Gate 6 applies the route's data-protection action
+
+Partial; security-critical; components at level library.
+
+**Shows.** A route configured to redact, sent a request with an e-mail address and a payment card number in it, yields a request with neither; on a route set to label, the content passes, and the outcome carries the label and the sensitive_data flag for the tree.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Gate 6 is not here: that the Engine calls the library at gate 6 and acts on its outcome (forward the content, or return the refusal) is the wiring's. The route is a `Route` value built in a test; the policy language and the route table that configure it are not built. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::three_routes_three_treatments_for_the_same_message`
+- `tatarus-data-protection::personal_data_by_boundary::across_each_listed_boundary_core_replaces_every_value`
+- `tatarus-data-protection::personal_data_by_boundary::inside_an_approved_domain_the_values_pass_byte_for_byte_and_are_labelled`
+- `tatarus-data-protection::personal_data_by_boundary::label_and_taint_raises_the_sensitive_data_flag_and_the_personal_data_label`
+
+### LIFE-070: A late or absent fast path gives 503 on the six protected classes
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** When the fast path is unreachable, and separately when it answers after its deadline, a call in any of the classes (a high-impact action, external egress, a model route, a memory write, a destination of trust tier 2, a destination of trust tier 3) is refused with a 503 and `Retry-After`, at the gate that asked, and nothing is forwarded. The refusal is the same on a route that sets `pass_tainted` and on one that sets nothing. A late reply is not read even when it is valid.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. The service was not made unreachable and not slowed: its being down or late is a fact that a test hands to the rules. The seventh class, a call on an MNPI-governed route, is a fact the caller supplies and no MNPI route exists until Phase 5. That nothing reaches the destination after the 503 is the pipeline's to enforce from the outcome. Where the specification is silent the crate chose, and the choices are in its crate documentation: an open breaker is a miss; a miss on a tree that is not known to be clean is refused even on a `pass_tainted` route; an unset `inspection.fastPathOnMiss` is read as "refuse" (`DEP-Q17`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-inspection-service::suite::miss::each_of_the_six_classes_is_refused_on_a_route_that_passes_on_a_miss`
+- `tatarus-inspection-service::suite::miss::each_of_the_six_classes_is_refused_on_a_route_that_sets_nothing`
+- `tatarus-inspection-service::suite::miss::the_six_classes_are_the_six_the_specification_names`
+- `tatarus-inspection-service::suite::miss::a_refusal_is_a_503_with_retry_after_at_the_gate_that_asked`
+- `tatarus-inspection-service::suite::miss::a_destination_is_strict_from_tier_2_and_a_missing_tier_is_untrusted`
+- `tatarus-inspection-service::suite::scenario::a_service_that_is_down_refuses_the_six_classes_and_recovers`
+- `tatarus-inspection-service::suite::scenario::a_slow_service_is_refused_at_the_gate_that_asked_in_each_direction`
+- `tatarus-inspection-service::suite::client::a_late_reply_is_not_read_even_when_it_is_valid`
+
+### LIFE-071: A late or absent fast path gives 503 elsewhere unless the route sets pass_tainted
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With the fast path missing, a call in none of the six classes, on a route that sets nothing, is refused with a 503. On a route that sets `pass_tainted` the same call is no longer refused for this reason when the tree is known to be clean: it passes with both taint flags, and the next miss on that tree is refused. Only the exact text `pass_tainted` is read as the setting.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. What a route that sets `pass_tainted` does instead is not stated by the specification (`LIFE-Q6`); this crate lets the call through with both taint flags when the tree is known to be clean and refuses otherwise. The taint is a value in the outcome: no state store was written and no receipt says that content went uninspected. No route configuration was read. Where the specification is silent the crate chose, and the choices are in its crate documentation: an open breaker is a miss; a miss on a tree that is not known to be clean is refused even on a `pass_tainted` route; an unset `inspection.fastPathOnMiss` is read as "refuse" (`DEP-Q17`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-inspection-service::suite::miss::a_call_in_no_class_on_an_unset_route_is_refused`
+- `tatarus-inspection-service::suite::miss::only_pass_tainted_is_read_from_the_setting`
+- `tatarus-inspection-service::suite::miss::any_other_text_is_an_unknown_setting_never_a_guess`
+- `tatarus-inspection-service::suite::miss::a_call_on_a_pass_tainted_route_with_a_clean_tree_passes_and_takes_both_flags`
+- `tatarus-inspection-service::suite::miss::a_tree_that_is_not_known_to_be_clean_is_refused_on_a_pass_tainted_route`
+- `tatarus-inspection-service::suite::miss::the_rules_agree_with_a_plain_statement_of_them_for_every_combination`
+- `tatarus-inspection-service::suite::scenario::pass_tainted_lets_one_uninspected_call_through_and_then_the_tree_is_tainted`
 
 ### LIFE-087: The Token Service reserves cumulative limits at gate 7
 
@@ -3042,6 +3154,291 @@ Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
 
+### DAT-004: The pattern profile runs on every inspected message
+
+Partial; security-critical; components at level library.
+
+**Shows.** The pattern profile (patterns and checksums) runs on every message, on an internal tool route, on an external route and for a memory write, and finds a card number with a valid checksum in each; the report the library returns says that it ran. A number that has the shape of a card and fails the checksum is not reported. The rules' edges are pinned: the lengths and leading digits of the eight card networks (a number with a valid checksum and none of their shapes is a card only when it stands alone), the separators that set the groups of a card apart, an IBAN at its shortest and longest length and across tabs, and a national identifier only as a whole number.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. The requirement's deny lists are not in this crate, so a term from a configured deny list is not reported. The fast-path telemetry the verification reads is the `Report` value the library returns: no telemetry is emitted. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::profiles::the_pattern_profile_runs_on_every_message_whatever_the_route`
+- `tatarus-data-protection::profiles::a_number_that_only_has_the_shape_of_a_card_is_not_reported`
+- `tatarus-data-protection::lib::profile::tests::the_pattern_profile_has_no_setting_and_always_runs`
+- `tatarus-data-protection::lib::locate::tests::each_card_network_has_the_lengths_and_the_leading_digits_it_has`
+- `tatarus-data-protection::lib::locate::tests::a_card_glued_to_letters_is_found_for_every_network_and_length`
+- `tatarus-data-protection::lib::locate::tests::a_checksum_passing_number_of_no_network_is_a_card_only_when_it_stands_alone`
+- `tatarus-data-protection::lib::locate::tests::the_groups_of_a_card_can_be_set_apart_by_three_characters_or_four_with_a_line_break`
+- `tatarus-data-protection::lib::locate::tests::an_iban_is_found_at_its_shortest_and_longest_and_across_tabs`
+- `tatarus-data-protection::lib::locate::tests::an_iban_glued_to_letters_is_not_found`
+- `tatarus-data-protection::lib::locate::tests::a_social_security_number_is_found_only_as_a_whole_number`
+
+### DAT-009: The named-entity profile runs only where policy asks for it
+
+Partial; not security-critical; components at level library.
+
+**Shows.** On a route whose policy does not ask for the named-entity profile, a message with a personal name is read by the pattern profile only and the engine is not called; once policy asks for it the engine is asked once for the whole message, is given its text and nothing about where it is going, and the name it reports is found and cut. A route can decline the profile where the default would run it.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. No named-entity model exists: a counting stub reports a name where a test tells it to, so that a model detects names, and at what cost and accuracy, is not shown. The telemetry the verification reads is the `Report` value the library returns.
+
+Tests:
+- `tatarus-data-protection::profiles::the_named_entity_profile_does_not_run_where_policy_does_not_ask_for_it`
+- `tatarus-data-protection::profiles::when_policy_asks_for_it_the_profile_runs_and_reports_the_name`
+- `tatarus-data-protection::profiles::off_declines_the_profile_where_the_default_would_run_it`
+- `tatarus-data-protection::profiles::the_engine_is_asked_once_per_message_not_once_per_string`
+- `tatarus-data-protection::profiles::the_engine_is_given_the_text_of_the_message_and_nothing_about_where_it_goes`
+- `tatarus-data-protection::lib::profile::tests::policy_can_ask_for_the_profile_on_any_route`
+- `tatarus-data-protection::lib::profile::tests::policy_can_decline_the_profile_where_the_default_would_run_it`
+
+### DAT-010: By default the named-entity profile runs on routes to external destinations and on memory writes
+
+Partial; security-critical; components at level library.
+
+**Shows.** With no policy override, the named-entity profile runs on a route to external egress, to an external model route or to a trust tier 2 or 3 destination, and on a memory write, and the name a stub engine reports is found in each and cut; on an internal tool route no named-entity analysis runs. Where the profile is due and no engine is supplied the message is refused as a dependency outage (`Off` is how a deployment says it has none), and so is a message for which the engine fails, answers with a span the library cannot trust (empty, past the end, inside a character), or answers with more findings than the limit.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. No named-entity model exists, so detecting a name was never done by anything but a stub. An unapproved model route or tool does not get the profile by default (it is a crossing for the action, not an external destination), so a name sent there passes unless a route's policy asks for the profile; that is a reading of "external destinations" and is recorded in the crate documentation.
+
+Tests:
+- `tatarus-data-protection::profiles::by_default_it_runs_toward_external_destinations_and_memory_writes`
+- `tatarus-data-protection::profiles::on_an_internal_tool_route_no_named_entity_analysis_runs_by_default`
+- `tatarus-data-protection::profiles::an_answer_gets_the_same_profile_plan_as_a_request`
+- `tatarus-data-protection::profiles::without_an_engine_a_route_that_asks_for_the_profile_is_refused_as_an_outage`
+- `tatarus-data-protection::profiles::declining_the_profile_is_how_a_deployment_without_an_engine_says_so`
+- `tatarus-data-protection::profiles::an_engine_that_fails_refuses_the_message`
+- `tatarus-data-protection::profiles::spans_that_cannot_be_trusted_refuse_the_message_and_never_panic`
+- `tatarus-data-protection::profiles::a_span_that_covers_the_whole_text_cuts_every_string_in_it`
+- `tatarus-data-protection::profiles::too_many_findings_refuse_the_message`
+- `tatarus-data-protection::profiles::an_engine_that_answers_with_more_spans_than_the_limit_is_refused_at_the_limit`
+- `tatarus-data-protection::lib::profile::tests::by_default_the_named_entity_profile_runs_toward_external_destinations_and_memory`
+- `tatarus-data-protection::lib::profile::tests::by_default_it_does_not_run_on_internal_routes`
+- `tatarus-data-protection::lib::destination::tests::memory_and_external_destinations_are_where_the_named_entity_profile_runs`
+
+### DAT-012: The default personal-data action depends on the boundary and is not blanket redaction
+
+Partial; security-critical; components at level library.
+
+**Shows.** The default action depends on the boundary and is not blanket redaction. The same message, with an e-mail address, an account number (an IBAN), a card number and a national identifier in it, is forwarded byte for byte to an internal tool and to an internal model route inside an approved processing domain, and has every one of the values replaced when it goes to external egress, an external or an unapproved model route, a trust tier 2 or 3 destination or a memory write. A destination whose domain is not recorded as approved, or whose trust tier is not recorded, is treated as across the boundary.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Nothing here was captured at a destination: "what the destination receives" is the content of the outcome the library returns. An account number is an IBAN or a card number here; a bank's own account number format is not found. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::inside_an_approved_domain_the_values_pass_byte_for_byte_and_are_labelled`
+- `tatarus-data-protection::personal_data_by_boundary::across_each_listed_boundary_core_replaces_every_value`
+- `tatarus-data-protection::personal_data_by_boundary::a_destination_whose_facts_are_not_recorded_is_treated_as_across_a_boundary`
+- `tatarus-data-protection::personal_data_by_boundary::with_no_route_configuration_each_message_gets_the_documented_default`
+- `tatarus-data-protection::lib::decide::tests::personal_data_inside_an_approved_domain_is_labelled_and_tainted_by_default`
+
+### DAT-013: Internal routes inside an approved processing domain default to label_and_taint
+
+Partial; security-critical; components at level library.
+
+**Shows.** For an internal tool, and for an internal model route, inside an approved processing domain (and at trust tier 0 or 1), the default action on a message with an e-mail address, a card number, an IBAN and a national identifier is label_and_taint, in Core and in Enterprise: the forwarded content equals the content sent, byte for byte on the wire, and the decision the library returns says label_and_taint.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Nothing here was captured at a destination: "what the destination receives" is the content of the outcome the library returns. The decision is the `Decision` value the library returns: no receipt or audit record is written. That the backend is cleared for the data is a fact the caller passes in as the approved domain and the tier. Where the specification is open the crate chose, and the choices are written in its crate documentation: a credential in a request blocks it for every destination, an internal tool inside an approved domain included, because `PRIN-115` says that content in which a secret is detected "is stopped and is not passed on" while `DAT-034` names only external destinations, model providers and memory stores; in Enterprise, personal data across a boundary is blocked, because nothing here tokenises (`DAT-Q2`); a processing domain is approved when the route's signed configuration says so (`DAT-Q4`); a route has one named-entity setting (`DAT-Q5`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::inside_an_approved_domain_the_values_pass_byte_for_byte_and_are_labelled`
+- `tatarus-data-protection::personal_data_by_boundary::enterprise_inside_an_approved_domain_labels_as_core_does`
+- `tatarus-data-protection::lib::decide::tests::personal_data_inside_an_approved_domain_is_labelled_and_tainted_by_default`
+- `tatarus-data-protection::lib::destination::tests::an_internal_tool_in_an_approved_domain_at_an_internal_tier_is_inside`
+- `tatarus-data-protection::lib::destination::tests::an_internal_model_route_in_an_approved_domain_is_inside`
+
+### DAT-014: label_and_taint raises the tree's sensitive_data flag
+
+Partial; security-critical; components at level library.
+
+**Shows.** When label_and_taint lets personal data pass, the outcome carries the `sensitive_data` taint flag (and leaves `untrusted_content` as it was) and the `personal_data` class, for the caller to raise on the delegation tree. A message with nothing in it raises nothing. A message that is redacted, or refused, raises the flag too, because the tree held the data.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. There is no delegation tree: the flag is a value the outcome carries. That the flag is joined into the tree's taint state, that it stays set for the rest of the tree and that a later call in the tree is decided as tainted are the token service's and the Engine's, and this crate does not touch them.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::label_and_taint_raises_the_sensitive_data_flag_and_the_personal_data_label`
+- `tatarus-data-protection::personal_data_by_boundary::a_message_with_nothing_in_it_is_forwarded_as_it_is_and_raises_nothing`
+- `tatarus-data-protection::personal_data_by_boundary::across_each_listed_boundary_core_replaces_every_value`
+- `tatarus-data-protection::personal_data_by_boundary::enterprise_by_default_blocks_across_each_listed_boundary`
+- `tatarus-data-protection::lib::decide::tests::personal_data_inside_an_approved_domain_is_labelled_and_tainted_by_default`
+
+### DAT-015: Core redacts personal data on external egress, external or unapproved model routes, tiers 2 and 3, memory
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** In Core with the default setting, a message with an e-mail address, a card number, an IBAN and a national identifier, sent to external egress, to an external model route, to an unapproved model route, to a trust tier 2 and to a trust tier 3 destination, and into a memory write, comes out with every value replaced by a fixed placeholder of its kind and none in clear, in a string, a key, a number or a value nested in arrays and objects, and what is not personal data is delivered in the same shape. Two keys that become the same placeholder stay two members. A tool result on its way to a model follows the model route's boundary.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Nothing here was captured at a destination: "what the destination receives" is the content of the outcome the library returns. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut. A named-entity profile runs by default toward external destinations and memory writes and not toward an unapproved model route or an unapproved tool; a name is found only when an engine is supplied, and none exists. Where the specification is open the crate chose, and the choices are written in its crate documentation: a credential in a request blocks it for every destination, an internal tool inside an approved domain included, because `PRIN-115` says that content in which a secret is detected "is stopped and is not passed on" while `DAT-034` names only external destinations, model providers and memory stores; in Enterprise, personal data across a boundary is blocked, because nothing here tokenises (`DAT-Q2`); a processing domain is approved when the route's signed configuration says so (`DAT-Q4`); a route has one named-entity setting (`DAT-Q5`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::across_each_listed_boundary_core_replaces_every_value`
+- `tatarus-data-protection::personal_data_by_boundary::a_destination_whose_facts_are_not_recorded_is_treated_as_across_a_boundary`
+- `tatarus-data-protection::personal_data_by_boundary::values_are_found_in_keys_numbers_and_nested_values`
+- `tatarus-data-protection::personal_data_by_boundary::keys_that_become_the_same_placeholder_stay_two_entries`
+- `tatarus-data-protection::personal_data_by_boundary::a_tool_result_bound_for_the_model_follows_the_model_routes_boundary`
+- `tatarus-data-protection::lib::destination::tests::each_kind_of_destination_in_the_specifications_second_row_is_a_crossing`
+- `tatarus-data-protection::lib::decide::tests::personal_data_across_each_listed_boundary_is_redacted_in_core`
+- `tatarus-data-protection::lib::setting::tests::core_redacts_across_a_boundary_and_labels_inside_one`
+
+### DAT-016: Enterprise tokenises or blocks personal data bound for the same destinations
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** In Enterprise with the default setting, a message with personal data sent to each of the listed kinds of destination is blocked: the outcome is a refusal with the cause `PersonalData` and the core reason `inspection_blocked` (`response_withheld` for an answer), nothing of the message is in the refusal, in its `Debug` form either, and the taint is raised.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Only the block half of "tokenise or block" is built. No tokeniser, token vault or token format exists, so a request in which tokens stand in place of the values is not shown, and the maintainer may prefer tokenising by default (`DAT-Q2`), which needs a vault this phase does not have. Where the specification is open the crate chose, and the choices are written in its crate documentation: a credential in a request blocks it for every destination, an internal tool inside an approved domain included, because `PRIN-115` says that content in which a secret is detected "is stopped and is not passed on" while `DAT-034` names only external destinations, model providers and memory stores; in Enterprise, personal data across a boundary is blocked, because nothing here tokenises (`DAT-Q2`); a processing domain is approved when the route's signed configuration says so (`DAT-Q4`); a route has one named-entity setting (`DAT-Q5`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::enterprise_by_default_blocks_across_each_listed_boundary`
+- `tatarus-data-protection::personal_data_by_boundary::no_setting_lets_a_value_cross_a_boundary_in_clear`
+- `tatarus-data-protection::personal_data_by_boundary::an_answer_withheld_for_personal_data_says_that_it_was_withheld`
+- `tatarus-data-protection::lib::setting::tests::enterprise_has_no_tokeniser_so_it_blocks_across_a_boundary`
+- `tatarus-data-protection::lib::decide::tests::personal_data_across_each_listed_boundary_is_blocked_in_enterprise`
+
+### DAT-017: Personal data does not leave in clear across the listed boundaries
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** No setting the types allow lets a value cross a listed boundary in clear: the crossing row has two actions, redact and block, and a message is run through every combination of settings and every listed destination with none of the planted values in what comes out. The cut is checked: after it the scanners of `tatarus-inspection` read the content again and so does the library's own locator, and a message in which either still finds a value of a cut class is refused. A card number with a zero-width character inside it and an address with a soft hyphen, which the scanners read through and the locator does not place, are never forwarded across a boundary, and neither are two card numbers written together as one run of digits (the message is refused). Over planted cards, IBANs, addresses and national identifiers in whole, embedded, key, nested and number placements, a request never carries a canary it was not cleared to carry, the same for an answer, the cut removes the value and nothing else, and a second pass over what goes on changes nothing. Content over the byte, depth, node or finding limit is refused, not skipped or truncated, and so is an answer of a named-entity engine with more spans than the finding limit; a message 100,000 levels deep is refused without a stack overflow. The cut refuses to go on when the strings it reads on its second walk are not the ones the first walk found, and the default limits are pinned at 1 MiB, 64 levels, 100,000 values and 50,000 findings.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Nothing here was captured at a destination: "what the destination receives" is the content of the outcome the library returns. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut. The property tests run 768 cases each in the suite; by hand, on a release build, four runs of 500,000 cases each ended with no counterexample, and those runs are not repeated by any CI job. The canaries are values of the kinds above, so a canary that no rule here or in the scanners detects was not planted: the requirement says canaries that "the active profiles detect". Enterprise is shown for block only, not for tokenise. Where the specification is open the crate chose, and the choices are written in its crate documentation: a credential in a request blocks it for every destination, an internal tool inside an approved domain included, because `PRIN-115` says that content in which a secret is detected "is stopped and is not passed on" while `DAT-034` names only external destinations, model providers and memory stores; in Enterprise, personal data across a boundary is blocked, because nothing here tokenises (`DAT-Q2`); a processing domain is approved when the route's signed configuration says so (`DAT-Q4`); a route has one named-entity setting (`DAT-Q5`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::no_setting_lets_a_value_cross_a_boundary_in_clear`
+- `tatarus-data-protection::personal_data_by_boundary::across_each_listed_boundary_core_replaces_every_value`
+- `tatarus-data-protection::personal_data_by_boundary::enterprise_by_default_blocks_across_each_listed_boundary`
+- `tatarus-data-protection::personal_data_by_boundary::a_value_hidden_from_the_locator_does_not_leave_where_it_must_not`
+- `tatarus-data-protection::canary_properties::a_request_never_carries_a_canary_it_was_not_cleared_to`
+- `tatarus-data-protection::canary_properties::an_answer_never_carries_a_canary_it_was_not_cleared_to`
+- `tatarus-data-protection::canary_properties::what_goes_on_is_stable_under_a_second_pass`
+- `tatarus-data-protection::canary_properties::the_cut_removes_the_value_and_nothing_else`
+- `tatarus-data-protection::limits_and_failure::content_over_the_byte_limit_is_refused_and_content_at_it_is_not`
+- `tatarus-data-protection::limits_and_failure::the_part_of_a_message_past_the_limit_is_not_skipped`
+- `tatarus-data-protection::limits_and_failure::nesting_over_the_depth_limit_is_refused_and_nesting_at_it_is_not`
+- `tatarus-data-protection::limits_and_failure::a_very_deep_message_is_refused_and_does_not_overflow_the_stack`
+- `tatarus-data-protection::limits_and_failure::more_values_than_the_node_limit_is_refused_and_exactly_as_many_is_not`
+- `tatarus-data-protection::limits_and_failure::more_findings_than_the_limit_is_refused_and_exactly_as_many_is_not`
+- `tatarus-data-protection::lib::setting::tests::no_action_of_the_crossing_row_is_the_one_that_lets_data_through`
+- `tatarus-data-protection::lib::decide::tests::no_setting_lets_personal_data_cross_a_boundary_in_clear`
+- `tatarus-data-protection::personal_data_by_boundary::two_cards_written_together_are_never_passed_on_in_clear`
+- `tatarus-data-protection::profiles::an_engine_that_answers_with_more_spans_than_the_limit_is_refused_at_the_limit`
+- `tatarus-data-protection::lib::limits::tests::the_defaults_are_the_numbers_the_documentation_gives`
+- `tatarus-data-protection::lib::protect::tests::the_locator_is_asked_again_after_a_cut`
+- `tatarus-data-protection::lib::protect::tests::the_scanners_are_asked_again_after_a_cut`
+- `tatarus-data-protection::lib::protect::tests::a_class_that_is_not_being_cut_is_not_a_residue`
+- `tatarus-data-protection::lib::protect::tests::a_walk_that_does_not_match_the_one_before_it_is_refused`
+
+### DAT-034: A credential bound for an external destination, a model provider or a memory store blocks the request
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A request with a credential in it (a cloud access key, a vendor token, a bearer token, a JWT, a private key block, a connection-string password, a long value assigned to a password) is blocked, not redacted and sent on, when it goes to external egress, to a model route inside or outside the deployment or into a memory write, under both editions and every route setting the types allow. The refusal carries the core reason `inspection_blocked`, nothing of the credential, and the taint. A credential that only the scanners see (a zero-width character or a percent escape inside it) is blocked as well. A message with look-alikes (placeholders such as `${DB_PASSWORD}`, masked values, UUIDs, hashes, paths) is not.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. No receipt records the block: the library returns a refusal with a cause and a core reason and writes no record, and the 503 or error a caller returns is the caller's. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut. The credential rules are a short list of formats and two generic rules, not a production detector's full set. The block holds for every destination, an internal tool inside an approved domain included, which is a reading (`PRIN-115`) that the specification of this requirement does not state. Where the specification is open the crate chose, and the choices are written in its crate documentation: a credential in a request blocks it for every destination, an internal tool inside an approved domain included, because `PRIN-115` says that content in which a secret is detected "is stopped and is not passed on" while `DAT-034` names only external destinations, model providers and memory stores; in Enterprise, personal data across a boundary is blocked, because nothing here tokenises (`DAT-Q2`); a processing domain is approved when the route's signed configuration says so (`DAT-Q4`); a route has one named-entity setting (`DAT-Q5`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-data-protection::secrets_in_requests::every_kind_of_credential_blocks_a_request_to_every_destination`
+- `tatarus-data-protection::secrets_in_requests::no_route_setting_and_no_edition_lets_a_credential_through`
+- `tatarus-data-protection::secrets_in_requests::nothing_of_a_blocked_request_is_in_what_the_caller_gets_back`
+- `tatarus-data-protection::secrets_in_requests::a_credential_in_the_same_message_as_personal_data_still_blocks_and_both_are_labelled`
+- `tatarus-data-protection::secrets_in_requests::a_credential_is_found_wherever_the_message_keeps_it`
+- `tatarus-data-protection::secrets_in_requests::every_format_has_a_second_example_the_rules_find`
+- `tatarus-data-protection::secrets_in_requests::a_credential_the_scanners_see_and_the_locator_cannot_place_still_blocks_the_request`
+- `tatarus-data-protection::secrets_in_requests::a_request_that_only_looks_like_it_holds_a_credential_goes_on`
+- `tatarus-data-protection::lib::decide::tests::a_credential_in_a_request_blocks_it_whatever_the_destination`
+- `tatarus-data-protection::canary_properties::a_request_never_carries_a_canary_it_was_not_cleared_to`
+
+### DAT-035: A credential in a tool result is cut out at gate 8 before the model sees it
+
+Partial; security-critical; components at level library.
+
+**Shows.** For a tool result with each of the seeded credentials in it, on its way to an internal and to an external model route, the content the library hands on holds none of them: a fixed placeholder is where each was, the same for every kind of credential, and the other members and the text around the credential are delivered as they were. A result whose credential cannot be cut cleanly (a zero-width character inside it, which the library cannot place) is withheld whole with the core reason `response_withheld`, not passed on.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Gate 8 is not here: that the Engine calls the library at gate 8 and gives the model only what it returns is the wiring's, and nothing here knows what reaches a model's context. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::secrets_in_answers::a_credential_in_a_tool_result_is_cut_out_and_the_rest_is_delivered`
+- `tatarus-data-protection::secrets_in_answers::the_placeholder_is_the_same_for_every_credential`
+- `tatarus-data-protection::secrets_in_answers::an_answer_that_cannot_be_cut_cleanly_is_withheld_and_the_owner_is_still_paged`
+- `tatarus-data-protection::secrets_in_answers::personal_data_in_the_same_answer_is_decided_on_its_own_row`
+- `tatarus-data-protection::canary_properties::an_answer_never_carries_a_canary_it_was_not_cleared_to`
+- `tatarus-data-protection::canary_properties::the_cut_removes_the_value_and_nothing_else`
+- `tatarus-data-protection::lib::decide::tests::a_credential_in_an_answer_is_cut_out_whoever_the_model_route_is`
+
+### DAT-036: A credential in a JSON-RPC error payload is cut out at gate 8 before the model sees it
+
+Partial; security-critical; components at level library.
+
+**Shows.** A JSON-RPC error whose `data` member holds a stack trace with a connection string in it, on its way to an internal and to an external model route, is delivered with the password cut out and replaced by a fixed placeholder, and with the code, the message, the rest of the trace and the other members unchanged. An error payload that holds a credential that cannot be cut cleanly is withheld whole.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. The error is a JSON value that a test builds in the shape of a JSON-RPC error; the framing around it (the id, the transport) is the caller's, and no backend's real error was captured. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::secrets_in_answers::a_credential_in_a_json_rpc_error_payload_is_cut_out`
+- `tatarus-data-protection::secrets_in_answers::the_placeholder_is_the_same_for_every_credential`
+- `tatarus-data-protection::secrets_in_answers::an_answer_that_cannot_be_cut_cleanly_is_withheld_and_the_owner_is_still_paged`
+- `tatarus-data-protection::canary_properties::an_answer_never_carries_a_canary_it_was_not_cleared_to`
+
+### DAT-037: The backend's owner is paged when its result or error payload carries a credential
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** When a tool result or an error payload carries a credential, the outcome carries a page that names the backend, the owner recorded for it and whether it was a result or an error, in each of the two cases and also when the answer was withheld. A backend with no recorded owner is still paged for, and the page says there is none. A request, an answer with only personal data in it and an answer with nothing in it page nobody.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Nobody was paged: the library says whom to page and why and sends nothing; there is no paging channel, rota or acknowledgement. Who owns a backend is a Registry fact that the caller passes in, and who answers for a backend with no owner is the caller's.
+
+Tests:
+- `tatarus-data-protection::secrets_in_answers::the_owner_of_the_backend_is_paged_for_a_result_and_for_an_error`
+- `tatarus-data-protection::secrets_in_answers::a_backend_with_no_recorded_owner_is_still_paged_for`
+- `tatarus-data-protection::secrets_in_answers::nobody_is_paged_when_there_was_no_credential`
+- `tatarus-data-protection::secrets_in_answers::an_answer_that_cannot_be_cut_cleanly_is_withheld_and_the_owner_is_still_paged`
+- `tatarus-data-protection::canary_properties::an_answer_never_carries_a_canary_it_was_not_cleared_to`
+
+### DAT-038: Secret detection uses signature and entropy rules that run locally
+
+Partial; security-critical; components at level library.
+
+**Shows.** Credentials are found by signature rules (cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, the password of a connection string) and by an entropy rule (a value of at least eight bytes assigned to a name that ends in a secret-like word, whose entropy is at or above 2.7 bits per byte or that mixes three kinds of characters), in integer arithmetic over the bytes of the text, so one answer on every target. The edges of the rules are pinned: each vendor prefix is a token at its shortest length and not one byte shorter, a JWT needs three parts of the lengths a real one has, a bearer token needs sixteen bytes of two kinds of characters, a value assigned to a name is read between 8 and 512 bytes, fifteen name endings mark a name as a secret and a name that only looks like them does not, a name is read up to 64 bytes, a reference or a marker (`${NAME}`, `<name>`, a path to a secrets file) is not a secret and a value with one slash is. No source file of the crate has a way out of the process, and no network client or async runtime is in its dependency closure.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. The requirement is about the fast-path service: with its egress blocked, a key and a high-entropy string are submitted to it. No such service was run. The scanners of `tatarus-inspection` have signature rules and no entropy rule, so the entropy rule exists only in this crate, and the fast-path service does not have it. That no outbound connection is attempted is shown by construction (no I/O in the source, no network crate in the dependency closure), not by a capture with egress blocked. A weak or short password assigned to a name is not found: a value of eight bytes or more of two kinds of characters with low entropy (`aaaaaaaa11`) is read as not being a credential. A password that is a single word wrapped in `[]`, `{}`, `<>` or `()`, or is written as a path, is read as a reference and is not found.
+
+Tests:
+- `tatarus-data-protection::lib::locate::tests::an_aws_access_key_is_found_with_any_prefix_around_it`
+- `tatarus-data-protection::lib::locate::tests::vendor_tokens_are_found`
+- `tatarus-data-protection::lib::locate::tests::a_jwt_is_found`
+- `tatarus-data-protection::lib::locate::tests::the_token_after_bearer_is_found_and_the_word_is_not`
+- `tatarus-data-protection::lib::locate::tests::a_private_key_is_cut_from_its_header_to_its_footer`
+- `tatarus-data-protection::lib::locate::tests::the_password_of_a_connection_string_is_found_alone`
+- `tatarus-data-protection::lib::locate::tests::a_high_entropy_value_assigned_to_a_password_is_found`
+- `tatarus-data-protection::lib::locate::tests::a_value_that_is_not_a_credential_is_not_found`
+- `tatarus-data-protection::lib::locate::tests::a_reference_or_a_marker_in_place_of_a_secret_is_not_found`
+- `tatarus-data-protection::lib::locate::tests::a_value_with_one_slash_is_a_password_and_not_a_path`
+- `tatarus-data-protection::lib::locate::tests::every_vendor_prefix_is_a_token_at_its_shortest_length_and_not_one_byte_shorter`
+- `tatarus-data-protection::lib::locate::tests::a_jwt_has_three_parts_each_as_long_as_a_real_one_is`
+- `tatarus-data-protection::lib::locate::tests::a_bearer_token_needs_a_mix_of_characters_and_a_length_and_a_word_of_its_own`
+- `tatarus-data-protection::lib::locate::tests::the_length_of_an_assigned_secret_is_between_eight_and_five_hundred_and_twelve_bytes`
+- `tatarus-data-protection::lib::locate::tests::a_weak_password_of_two_kinds_of_characters_is_not_found`
+- `tatarus-data-protection::lib::locate::tests::every_ending_that_marks_a_name_as_a_secret_marks_it`
+- `tatarus-data-protection::lib::locate::tests::a_name_that_only_looks_like_it_ends_in_one_of_them_is_not_one`
+- `tatarus-data-protection::lib::locate::tests::a_name_is_read_up_to_sixty_four_bytes`
+- `tatarus-data-protection::lib::entropy::tests::n_distinct_bytes_have_log2_n_bits`
+- `tatarus-data-protection::lib::entropy::tests::a_repeated_byte_has_no_entropy`
+- `tatarus-data-protection::secrets_in_requests::every_format_has_a_second_example_the_rules_find`
+- `tatarus-data-protection::no_outside_effects::no_source_file_has_a_way_out_of_the_process`
+- `tatarus-data-protection::no_outside_effects::no_network_client_or_runtime_is_reachable_from_the_crate`
+
+### DAT-039: A found credential is never tested against the service that issued it
+
+Partial; security-critical; components at level library.
+
+**Shows.** The crate has no code path that calls an issuer, or anything else outside the process: no source file names a socket, a file, a process, an environment variable, a thread, a clock read, `unsafe` or an HTTP client; its direct dependencies are exactly `serde_json`, `tatarus-core`, `tatarus-inspection` and `thiserror` (and `proptest` for its tests); and no network client or async runtime is reachable from them in `Cargo.lock`.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. A canary credential whose issuer is a test endpoint that records every use was not planted: there is no endpoint and no running component. The check is a text scan of the sources and of `Cargo.lock`, so it is evidence about this crate's code and not about the process that will hold it; whether the scanners of `tatarus-inspection` or a later component call an issuer is outside this crate.
+
+Tests:
+- `tatarus-data-protection::no_outside_effects::no_source_file_has_a_way_out_of_the_process`
+- `tatarus-data-protection::no_outside_effects::the_check_does_see_what_it_looks_for`
+- `tatarus-data-protection::no_outside_effects::the_crate_declares_the_dependencies_it_has_and_no_more`
+- `tatarus-data-protection::no_outside_effects::no_network_client_or_runtime_is_reachable_from_the_crate`
+- `tatarus-data-protection::no_outside_effects::the_graph_reader_does_reach_what_the_crate_depends_on`
+
 ### SBX-007: Each MCP server runs in one pod under a hardened runtime class
 
 Partial; security-critical; components at level primitives.
@@ -3560,6 +3957,21 @@ Tests:
 - `tatarus-egress::egress_security::an_internal_backend_approval_binds_private_addresses_and_refuses_none_loopback_or_link_local`
 - `tatarus-egress::egress_security::a_redirect_resolved_again_binds_its_own_vetted_addresses`
 - `tatarus-egress::egress_security::a_redirect_is_admitted_for_the_identity_its_approval_was_given_for`
+
+### SUP-065: Personal data is masked on egress to trust tiers 2 and 3
+
+Partial; security-critical; components at level library.
+
+**Shows.** A tool call whose arguments hold an e-mail address and a national identifier is forwarded as it is, and labelled, to a tier 0 backend, which follows the route's default, and to a tier 2 and a tier 3 backend with both values masked. A backend whose trust tier is not recorded is treated as untrusted.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. Nothing here was captured at a destination: "what the destination receives" is the content of the outcome the library returns. The effective trust tier is the Registry's to work out and is passed in. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::a_tier_0_backend_follows_the_routes_default_and_tiers_2_and_3_get_masked_values`
+- `tatarus-data-protection::personal_data_by_boundary::a_destination_whose_facts_are_not_recorded_is_treated_as_across_a_boundary`
+- `tatarus-data-protection::lib::destination::tests::a_tier_the_registry_does_not_record_is_untrusted`
+- `tatarus-data-protection::lib::destination::tests::each_kind_of_destination_in_the_specifications_second_row_is_a_crossing`
+- `tatarus-data-protection::lib::destination::tests::an_internal_tool_in_an_approved_domain_at_an_internal_tier_is_inside`
 
 ### SUP-108: The Registry stores the scheme's name beside every digest
 
@@ -5481,6 +5893,23 @@ Tests:
 - `tatarus-inspection-service::suite::contract::a_bound_reply_names_the_request_it_answers`
 - `tatarus-inspection-service::suite::contract::a_service_running_another_detector_cannot_build_a_reply_for_the_request`
 - `tatarus-inspection-service::suite::properties::every_reply_the_real_scanner_makes_is_accepted_and_binding_adds_nothing_to_it`
+
+### RMP-085: Phase 3b delivers defaults for personal data and secrets
+
+Partial; security-critical; components at level library.
+
+**Shows.** With no route-specific setting, the defaults of an edition decide: a message with personal data goes intact and labelled to an internal tool or model route inside an approved domain, has the values replaced in Core and is blocked in Enterprise when it goes across a boundary; a request with a credential in it is blocked, and a credential in a tool result is cut out and the rest of the result delivered.
+
+**Does not show.** `tatarus-data-protection` is a library that nothing calls yet: no gate, Engine, route table, egress enforcement point, model-provider stub, memory store or backend uses it, and no process, socket or timer exists behind it. What was run is its rules over JSON values, destinations, routes and a clock that a test hands it, with the real scanners of `tatarus-inspection` as the check after a cut and a counting stub where a named-entity engine would be. The sample values are synthetic and are put together at run time from pieces. The defaults are `Setting::defaults(edition)`; where a deployment's configuration is read from, how it overrides them, and that the Engine passes the right edition are the wiring's. The Enterprise default is block, not tokenise. Where the specification is open the crate chose, and the choices are written in its crate documentation: a credential in a request blocks it for every destination, an internal tool inside an approved domain included, because `PRIN-115` says that content in which a secret is detected "is stopped and is not passed on" while `DAT-034` names only external destinations, model providers and memory stores; in Enterprise, personal data across a boundary is blocked, because nothing here tokenises (`DAT-Q2`); a processing domain is approved when the route's signed configuration says so (`DAT-Q4`); a route has one named-entity setting (`DAT-Q5`). None of these is a maintainer decision yet. What the library finds is what its own rules and the scanners of `tatarus-inspection` find: payment card numbers (with the Luhn check), IBANs (with the mod-97 check), e-mail addresses, US-style national identifiers, and for credentials cloud access keys, vendor tokens, JWTs, bearer tokens, private key blocks, connection-string passwords and a long value assigned to a name that ends in a secret-like word. A value of another kind, a weak or short password, or a value that is encoded (base64, hex, reversed) or split across fields is not found and so is not cut.
+
+Tests:
+- `tatarus-data-protection::personal_data_by_boundary::with_no_route_configuration_each_message_gets_the_documented_default`
+- `tatarus-data-protection::personal_data_by_boundary::inside_an_approved_domain_the_values_pass_byte_for_byte_and_are_labelled`
+- `tatarus-data-protection::personal_data_by_boundary::across_each_listed_boundary_core_replaces_every_value`
+- `tatarus-data-protection::personal_data_by_boundary::enterprise_by_default_blocks_across_each_listed_boundary`
+- `tatarus-data-protection::secrets_in_requests::every_kind_of_credential_blocks_a_request_to_every_destination`
+- `tatarus-data-protection::secrets_in_answers::a_credential_in_a_tool_result_is_cut_out_and_the_rest_is_delivered`
+- `tatarus-data-protection::lib::setting::tests::core_redacts_across_a_boundary_and_labels_inside_one`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

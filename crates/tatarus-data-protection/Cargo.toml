@@ -1,0 +1,23 @@
+[package]
+name = "tatarus-data-protection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "The data-protection action of Nexus TatarusGate's Core edition at gates 6 and 8: the default for personal data by boundary, secrets blocked on a request and cut out of a tool result, the cut itself with the checks that keep a value from leaving in clear, and which detection profiles run."
+
+[lints]
+workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
