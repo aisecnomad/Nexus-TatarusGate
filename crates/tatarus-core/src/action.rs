@@ -186,12 +186,15 @@ impl fmt::Display for Effect {
 /// Whether a call that the backend accepted before a kill may still run to its
 /// effect after the kill.
 ///
-/// A kill stops the platform from issuing authority: no token is minted and no
-/// dispatch intent is written for the revoked identity (Architecture
-/// specification, "Measuring the kill"). It does not reach work a backend has
-/// already accepted. The reviewers declare per tool whether that is acceptable.
-/// Where it is not, the backend has to check the revocation list in order with
-/// its commit ([`RevocationCheck::OrderedWithCommit`]), or the call is refused.
+/// A kill stops the platform from issuing authority, within the figures the
+/// specification states ("Measuring the kill"): no token is minted for the
+/// revoked identity at once in the cluster the kill was issued in and within the
+/// cross-cluster figure elsewhere, and no dispatch intent is written for it past
+/// the in-cluster figure at a connected gateway or the freshness ladder at a
+/// stale one. None of those figures reaches work a backend has already accepted.
+/// The reviewers declare per tool whether that is acceptable. Where it is not,
+/// the backend has to check the revocation list in order with its commit
+/// ([`RevocationCheck::OrderedWithCommit`]), or the call is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostKillExecution {
