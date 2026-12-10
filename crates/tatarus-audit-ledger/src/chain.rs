@@ -2449,13 +2449,18 @@ impl AuditLedger {
     }
 
     pub(crate) fn verified_receipts_with_instance(&self) -> Vec<(&NodeInstanceId, &ReceiptBody)> {
-        let mut out = Vec::new();
-        for (inst, state) in &self.nodes {
-            for r in &state.receipts {
-                out.push((inst, &r.payload.body));
-            }
-        }
-        out
+        self.iter_verified_receipts().collect()
+    }
+
+    pub(crate) fn enrolled_audit_keys(
+        &self,
+        instances: &BTreeSet<NodeInstanceId>,
+    ) -> BTreeSet<&KeyId> {
+        instances
+            .iter()
+            .filter_map(|instance| self.nodes.get(instance))
+            .flat_map(|state| state.chains_by_kid.keys())
+            .collect()
     }
 
     /// Returns all stored checkpoints for `instance`.

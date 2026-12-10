@@ -54,6 +54,7 @@ pub struct CoveragePlan {
     actor: SpiffeId,
     gateways: BTreeSet<NodeInstanceId>,
     observers: Vec<CoverageObserver>,
+    route: Option<(BackendName, Option<ToolName>)>,
 }
 
 impl CoveragePlan {
@@ -93,6 +94,22 @@ impl CoveragePlan {
             actor,
             gateways,
             observers,
+            route: None,
+        })
+    }
+
+    /// Limits gateway traffic to the configured model or tool route. Hook
+    /// session evidence may name local tools. Exact-call observations are
+    /// filtered to this same route.
+    #[must_use]
+    pub fn for_route(mut self, backend: BackendName, tool: Option<ToolName>) -> Self {
+        self.route = Some((backend, tool));
+        self
+    }
+
+    fn matches_route(&self, receipt: &ReceiptBody) -> bool {
+        self.route.as_ref().is_none_or(|(backend, tool)| {
+            receipt.backend.as_ref() == Some(backend) && receipt.tool == *tool
         })
     }
 }
@@ -189,6 +206,9 @@ pub enum CoverageError {
     /// Deployment assignments are empty, contradictory or too large.
     #[error("invalid coverage deployment assignment")]
     InvalidPlan,
+    /// A current or historical audit key is enrolled in more than one role.
+    #[error("coverage producers share an audit key across roles")]
+    SharedAuditKey,
     /// Start is after end, or the window has not finished yet.
     #[error("invalid coverage time window")]
     InvalidWindow,
@@ -317,6 +337,14 @@ impl AuditLedger {
         if window_start > window_end || window_end > now {
             return Err(CoverageError::InvalidWindow);
         }
+        let mut audit_keys = self.enrolled_audit_keys(&plan.gateways);
+        for observer in &plan.observers {
+            let observer_keys = self.enrolled_audit_keys(&observer.instances);
+            if !audit_keys.is_disjoint(&observer_keys) {
+                return Err(CoverageError::SharedAuditKey);
+            }
+            audit_keys.extend(observer_keys);
+        }
         let mut assigned: BTreeMap<&NodeInstanceId, EnforcementMode> = plan
             .gateways
             .iter()
@@ -368,6 +396,14 @@ impl AuditLedger {
                         problem,
                     });
                 }
+                continue;
+            }
+            let needs_route = plan.gateways.contains(instance)
+                || plan.observers.iter().any(|observer| {
+                    observer.correlation == CoverageCorrelation::Call
+                        && observer.instances.contains(instance)
+                });
+            if needs_route && !plan.matches_route(receipt) {
                 continue;
             }
             receipts_by_source

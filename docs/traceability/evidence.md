@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 348 of 3,889 requirements have an entry (309 of 2,757 security-critical): 4 full and 344 partial, over 651 named tests.
+Branch `main`. 348 of 3,889 requirements have an entry (309 of 2,757 security-critical): 4 full and 344 partial, over 657 named tests.
 
 ## By section
 
@@ -416,7 +416,7 @@ Tests:
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** AuditLedger::reconcile_coverage reads authenticated ledger receipts and matches hook activity by delegation tree, originating principal and actor. A gateway-observed session with no matching event is listed by its receipt sequence. Deployment assignments pin producer node, pod and mode. Another pod or a producer claiming another mode cannot supply coverage.
+**Shows.** AuditLedger::reconcile_coverage reads authenticated ledger receipts and matches hook activity by delegation tree, originating principal and actor. A gateway-observed session with no matching event is listed by its receipt sequence. Deployment assignments pin producer node, pod and mode. Another pod or a producer claiming another mode cannot supply coverage. Current and historical audit keys shared across roles are refused. Explicit model-route selection preserves matching local hook events while excluding unrelated gateway traffic.
 
 **Does not show.** Native hook and model traffic collection, signed deployment assignment distribution, scheduled reconciliation and operator alert delivery. A cooperative producer can fabricate observations under its own key. Session matching proves only the presence of a corresponding event. All covered replicas require countersigned checkpoints through the report window.
 
@@ -424,6 +424,8 @@ Tests:
 - `tatarus-audit-ledger::coverage::hook_events_cover_only_the_same_session_principal_and_actor`
 - `tatarus-audit-ledger::coverage::an_unassigned_pod_cannot_supply_the_missing_observation`
 - `tatarus-audit-ledger::coverage::signed_receipt_cannot_promote_its_producer_to_gateway`
+- `tatarus-audit-ledger::coverage::shared_historical_audit_keys_cannot_establish_independent_coverage`
+- `tatarus-audit-ledger::coverage::model_route_selection_preserves_local_hook_events_and_ignores_other_routes`
 
 ### MODE-153: Every Engine verifies a bundle's signatures
 
@@ -1674,12 +1676,16 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A request whose scope names any of the scopes the Registry marks destructive at the target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's other scopes are minted.
+**Shows.** A request whose scope names any of the scopes the Registry marks destructive at the target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's other scopes are minted. The Token Service gives the exchange the scopes its signed entry file marks destructive at the backend (`MinimalBackendEntry::destructive_scopes`), and applies the same rule to a root mint and to a renewal, so no path mints or re-issues such a scope to a token with no approval, and a refused request charges the tree nothing and opens no tree. A live token whose scope a later file marks destructive is not renewed, while a token in the same tree for an unmarked scope is. A file that marks a scope the backend does not accept is refused at load.
 
-**Does not show.** A token that carries an approval and so receives the destructive scope: the `approval` claim is never set. The backend or enforcement point that refuses the tool without the scope. Which scopes are destructive is an input (`Target::destructive`).
+**Does not show.** A token that carries an approval and so receives the destructive scope: the `approval` claim is never set. The backend or enforcement point that refuses the tool without the scope. Which scopes are destructive is the entry file's declaration per backend, not a reading of each tool's effect as the Registry records it; a file that declares none refuses nothing.
 
 Tests:
 - `tatarus-token::exchange_rules::a_destructive_scope_needs_an_approval`
+- `tatarus-token-service::destructive_scopes::an_exchange_for_a_destructive_scope_is_refused_and_the_tree_is_not_charged`
+- `tatarus-token-service::destructive_scopes::a_root_for_a_destructive_scope_is_refused_and_opens_no_tree`
+- `tatarus-token-service::destructive_scopes::a_destructive_scope_the_backend_does_not_accept_is_refused_at_load`
+- `tatarus-token-service::destructive_scopes::a_live_token_whose_scope_the_file_now_marks_destructive_is_not_renewed`
 
 ### DEL-072: Rule 12: scope strings are never compared or copied across audiences
 

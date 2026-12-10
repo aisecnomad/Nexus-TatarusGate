@@ -12,12 +12,96 @@ use tatarus_audit_ledger::coverage::{
 };
 use tatarus_audit_ledger::{
     AuditLedger, CHECKPOINT_SCHEMA, CheckpointPayload, MerkleTree, NodeInstanceId, ReceiptBody,
-    ReceiptDecision, SignedCheckpoint, SignedReceipt,
+    ReceiptDecision, SignedCheckpoint, SignedReceipt, VerifiedSvidAttestation,
+    enrol_node_audit_key, sign_enrolment_request,
 };
 use tatarus_core::{
     BackendName, EnforcementMode, PodUid, Sha256Digest, Subject, ToolName, TraceId, Txn,
 };
-use tatarus_crypto::{SigningKey, sha256};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
+
+#[test]
+fn shared_historical_audit_keys_cannot_establish_independent_coverage() {
+    let mut f = Fixture::new(EnforcementMode::ToolHook);
+    let call = f.call();
+    f.gateway.append(&f.world, &mut f.ledger, call.clone());
+    f.observer.append(&f.world, &mut f.ledger, call);
+    f.finish();
+    let rotate_at = T0.plus(Duration::from_secs(6));
+    let svid_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let valid_until = T0.plus(Duration::from_secs(300));
+    let request = sign_enrolment_request(
+        f.observer.instance.node_id.clone(),
+        f.observer.instance.pod_uid.clone(),
+        &svid_key,
+        &f.gateway.key,
+        rotate_at,
+        valid_until,
+    )
+    .unwrap();
+    let svid = VerifiedSvidAttestation {
+        spiffe_id: f.observer.instance.node_id.clone(),
+        svid_public_key: svid_key.public_key(),
+        svid_not_before: rotate_at,
+        svid_not_after: valid_until,
+        pod_uid: f.observer.instance.pod_uid.clone(),
+    };
+    let enrolled = enrol_node_audit_key(
+        &request,
+        Some(&svid),
+        &f.world.enrolment_signing_key,
+        &f.world.enrolment_cert,
+        &f.world.roots,
+        rotate_at,
+    )
+    .unwrap();
+    f.ledger
+        .register_node_chain(enrolled.chain, &f.world.roots, rotate_at)
+        .unwrap();
+    let next_rotation = T0.plus(Duration::from_secs(7));
+    let (_, _, fresh) = f.world.enrol_node_pod(
+        "observer",
+        f.observer.instance.pod_uid.clone(),
+        next_rotation,
+    );
+    f.ledger
+        .register_node_chain(fresh.chain, &f.world.roots, next_rotation)
+        .unwrap();
+    let end = T0.plus(Duration::from_secs(5));
+    assert_eq!(
+        f.ledger
+            .reconcile_coverage(&f.plan(CoverageCorrelation::Call), T0, end, next_rotation),
+        Err(CoverageError::SharedAuditKey)
+    );
+}
+
+#[test]
+fn model_route_selection_preserves_local_hook_events_and_ignores_other_routes() {
+    let mut f = Fixture::new(EnforcementMode::ToolHook);
+    let mut call = f.call();
+    let model = BackendName::parse("model").unwrap();
+    call.backend = Some(model.clone());
+    call.tool = None;
+    f.gateway.append(&f.world, &mut f.ledger, call.clone());
+    call.backend = Some(BackendName::parse("local-files").unwrap());
+    call.tool = Some(ToolName::parse("read").unwrap());
+    f.observer.append(&f.world, &mut f.ledger, call.clone());
+    call.txn = Txn::from_random([99; 16]);
+    f.gateway.append(&f.world, &mut f.ledger, call);
+    f.finish();
+    let plan = f.plan(CoverageCorrelation::Session).for_route(model, None);
+    let end = T0.plus(Duration::from_secs(5));
+    let report = f.ledger.reconcile_coverage(&plan, T0, end, end).unwrap();
+    assert!(report.is_reconciled(), "{report:?}");
+    assert_eq!(report.gateway_calls, 1);
+    assert_eq!(report.observers[0].matched_gateway_calls, 1);
+    assert_eq!(
+        f.report(CoverageCorrelation::Session).observers[0]
+            .missing
+            .len(),
+        1
+    );
+}
 
 struct Producer {
     instance: NodeInstanceId,
