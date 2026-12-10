@@ -40,3 +40,58 @@ Until that evidence exists the sidecar remains cooperative.
 
 [Pod Security Admission](https://kubernetes.io/docs/concepts/security/pod-security-admission/) ·
 [Network policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+
+## Same-pod identity pilot
+
+An administrator can opt a fresh Linux namespace into a second admission rule.
+It admits direct Pods from the namespace's `tatarus-sidecar-publisher` service
+account. Each Pod has exactly two confined containers. The agent runs as UID
+and GID 20001 and mounts no volumes. The sidecar runs as UID and GID 20002
+and exclusively mounts a projected service-account token and a memory-backed
+directory for a local filesystem Unix socket. The projection requests a
+600-second token for audience `tatarus-sidecar-pilot`. The recipient must
+verify issuer, audience, expiration and workload identity.
+
+The publisher is a privileged workload author. It must construct the sidecar
+from an operator-approved immutable image, command and configuration. Reserve
+publisher credentials, publisher impersonation, TokenRequest privileges and
+sidecar exec/attach access for trusted operators. Give the workload account no
+Kubernetes API privileges. Restrict node access and administration of the
+namespace, RBAC, policy and binding. Ordinary Deployment and Job controllers
+use their own identities and cannot publish Pods in this pilot.
+
+Install the cluster-scoped policy and binding once using an administrator
+context. In a fresh Restricted v1.37 namespace, configure and verify the egress
+policy first, then create the workload accounts and opt the namespace in. Keep
+workload submission closed during installation. An existing Pod keeps its
+original mounts and privileges after a namespace label changes.
+
+```sh
+set -eu
+kubectl --context "$PILOT_CONTEXT" create -f deploy/sidecar/identity/policy.yaml
+kubectl --context "$PILOT_CONTEXT" create -f deploy/sidecar/identity/binding.yaml
+kubectl --context "$PILOT_CONTEXT" -n "$PILOT_NAMESPACE" create -f deploy/sidecar/identity/accounts.yaml
+kubectl --context "$PILOT_CONTEXT" -n "$PILOT_NAMESPACE" create role sidecar-publisher --verb=create --resource=pods
+kubectl --context "$PILOT_CONTEXT" -n "$PILOT_NAMESPACE" create rolebinding sidecar-publisher \
+  --role=sidecar-publisher --serviceaccount="$PILOT_NAMESPACE:tatarus-sidecar-publisher"
+kubectl --context "$PILOT_CONTEXT" label namespace "$PILOT_NAMESPACE" tatarusgate.dev/sidecar-identity=enforced
+```
+
+Before opening admission, check policy type warnings and submit a compliant
+server dry-run as the publisher. Repeat with an agent-side identity mount and
+verify that the API returns the policy's mount refusal. Roll back by stopping
+workload submissions and draining the namespace before changing its opt-in
+label. Removing the cluster-wide binding affects every opted-in namespace.
+
+Verified CI checks policy activation, publisher identity, token automounting,
+UID/GID separation, mount aliases, extra containers and a live ephemeral
+container update. It opens the token and exchanges a byte over the test socket
+inside the sidecar. Inside the agent it verifies the absence of both paths and
+of the default token, separate PID namespaces and failed UID/GID changes. No
+token bytes are emitted. The test creates its own network-isolated namespace
+and synthetic socket server. SPIFFE issuance and mTLS, connection redirection,
+host-node traffic and supported production CNIs require deployment evidence.
+
+[Admission policy](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/) ·
+[Security context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/) ·
+[Projected volumes](https://kubernetes.io/docs/concepts/storage/projected-volumes/)

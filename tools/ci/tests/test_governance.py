@@ -809,7 +809,7 @@ class TheGatesRunWhole(unittest.TestCase):
             "    runs-on: ubuntu-24.04",
             "    timeout-minutes: 15",
         ])
-        for script in ("check_admission.py", "check_traffic.py"):
+        for script in ("check_admission.py", "check_traffic.py", "check_identity.py"):
             self.assertIn(f'          python3 -I deploy/sidecar/{script} "$config" "kind-$name"', steps[-1])
 
     def test_the_workflow_environment_is_exactly_this(self):

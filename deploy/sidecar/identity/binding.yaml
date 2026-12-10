@@ -1,0 +1,11 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sidecar-identity.tatarusgate.dev
+spec:
+  policyName: sidecar-identity.tatarusgate.dev
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        tatarusgate.dev/sidecar-identity: enforced
