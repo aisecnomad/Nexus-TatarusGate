@@ -200,9 +200,23 @@ components:
       24 tests. Deployment-level requirements (Kata/gVisor pods, network policies, SPIFFE
       registration, image verification) need the sandbox controller and sidecar.'
   shim:
-    level: none
+    level: library
+    crates: [tatarus-shim]
+    note: 'Sandbox credential shim: validated configuration (proxy_shim serial
+      enforcement, deadline floor, pool size), per-call handle lifecycle (active/
+      completed/deadline-exceeded/revoked state machine), connection pool state
+      tracking with flush enforcement and audit records, and local admission checks
+      (concurrency, deadline, draining, revocation). 24 tests. Live stdio-to-HTTP
+      proxy, Proxy-Authorization injection, and pool socket management are separate.'
   hook-daemon:
-    level: none
+    level: library
+    crates: [tatarus-hook-daemon]
+    note: 'Hook daemon for coding agents: policy bundle freshness tracking with
+      15-minute staleness limit and offline profile switchover, SO_PEERCRED peer
+      credential verification with UID allowlist, coding session lifecycle with
+      skill digest binding, and hook verdict types (allow/deny/ask/modify) with
+      headless promotion and offline resolution. 23 tests. Live Unix socket
+      listener, Engine integration, and policy evaluation are separate.'
   middleware-adapter:
     level: none
   sidecar:

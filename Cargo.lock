@@ -2513,6 +2513,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-hook-daemon"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-idp-events"
 version = "0.1.0"
 dependencies = [
@@ -2768,6 +2778,17 @@ dependencies = [
  "serde_json",
  "tatarus-canon",
  "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-shim"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-sandbox",
  "thiserror",
 ]
 
