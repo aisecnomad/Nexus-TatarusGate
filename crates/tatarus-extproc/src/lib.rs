@@ -18,6 +18,9 @@
 //!   call's Engine port to its intent port.
 //! - [`process_request`] runs `tatarus_envoy::process_ext_proc_request` with
 //!   that port and ties the recorded intent to what the request path decided.
+//! - [`SentCall`] and [`AnsweredCall`] are the response half: the call that
+//!   was released to Envoy is ended once, and its signed outcome is written
+//!   to the WAL before the result is handed back.
 //!
 //! # What the types guarantee
 //!
@@ -27,6 +30,13 @@
 //!   forward from it without the intent. This holds under every recorder
 //!   policy: a call that the recorder's policy would leave unrecorded is
 //!   refused, not forwarded without a record.
+//! - **A call that was sent ends once, in the log and for the caller
+//!   alike.** [`RecordedForward::dispatch`] is the only way to the payload,
+//!   and it returns one [`SentCall`] holding the pep's hold on the call and
+//!   the intent. Ending it writes the outcome that matches what the caller
+//!   is told: `not_sent`, `unknown`, or what the backend said it did, with
+//!   `response_withheld` set whenever gate 8 kept the response back. The
+//!   two cannot be ended apart or differently.
 //! - **A call that is stopped after its intent was written is closed.** When
 //!   the token exchange fails, or anything else stops the call once the
 //!   intent is durable, the intent gets a signed `not_sent` outcome before
@@ -48,12 +58,11 @@
 //!
 //! It opens no socket: the gRPC server for `ext_authz` and `ext_proc`, the
 //! Token Service client behind [`tatarus_envoy::TokenExchangePort`], the
-//! Engine behind [`tatarus_pep::Ports`], the response half that writes the
-//! outcome after gate 8, the connector and the shipped floor are the
-//! increments that follow. Until they exist no release-contract claim is
-//! shown on a deployed path, and the contract says so.
+//! Engine behind [`tatarus_pep::Ports`], the connector and the shipped floor
+//! are the increments that follow. Until they exist no release-contract
+//! claim is shown on a deployed path, and the contract says so.
 //!
-//! Three limits of this increment are worth knowing:
+//! Five limits are worth knowing:
 //!
 //! - A refusal for evaluation key custody reaches the caller as
 //!   `503 record_unavailable`, because the Envoy intent port can say only
@@ -63,21 +72,34 @@
 //!   call from an edge user with no token is refused at the intent.
 //! - The request path blocks its thread for the WAL append, for at most the
 //!   port's wait.
+//! - What the backend did ([`BackendResult`]) is the adapter's reading of
+//!   the response. Nothing here checks it.
+//! - Only the intent and the outcome are written. The mint record, the
+//!   record of an approval's use and the receipt belong to services this
+//!   crate does not reach yet, so reconciliation reports them as missing
+//!   for a committed high-impact call.
 
 mod intent;
+mod sent;
 
+use tatarus_envoy::server::EnvoyUpstreamRequest;
 use tatarus_envoy::{
     EnvoyForward, EnvoyImmediateResponse, ExchangeBinding, ExtProcRequestOutcome,
     InboundHeaderNames, RouteAudiencePort, StreamSettings, TokenExchangePort,
     process_ext_proc_request,
 };
-use tatarus_pep::{Admitted, Call, Ports};
+use tatarus_pep::{Admitted, Call, OrphanSink, Ports};
 
 pub use intent::{FactsSlot, IntentFailure, SlotOccupied, WalIntentPort};
-pub use tatarus_dispatch_record::{IntentByDigest, OutcomeRecord};
+pub use sent::{AnsweredCall, Ended, SentCall};
+pub use tatarus_dispatch_record::{BackendOutcome, BackendResult, IntentByDigest, OutcomeRecord};
 
 /// A call every gate passed, with the durable intent that must be closed
 /// once the call has been sent.
+///
+/// The payload leaves it one way, through [`RecordedForward::dispatch`],
+/// which keeps the pep's hold on the call and the intent together in a
+/// [`SentCall`]. There is no way to take the forward and the intent apart.
 ///
 /// It has no public constructor: [`process_request`] builds it, and only
 /// with an intent a WAL quorum acknowledged.
@@ -91,17 +113,34 @@ pub use tatarus_dispatch_record::{IntentByDigest, OutcomeRecord};
 /// }
 /// ```
 #[derive(Debug)]
-#[must_use = "the call must be sent and its intent closed"]
+#[must_use = "the call must be dispatched and the sent call ended"]
 pub struct RecordedForward<P> {
     forward: EnvoyForward<P>,
     intent: IntentByDigest,
 }
 
 impl<P> RecordedForward<P> {
-    /// The forward to release with [`EnvoyForward::dispatch`], and the
-    /// intent to end by `not_sent`, `no_answer` or `answered` afterwards.
-    pub fn into_parts(self) -> (EnvoyForward<P>, IntentByDigest) {
-        (self.forward, self.intent)
+    /// Hands over the `ext_proc` reply that releases the call upstream
+    /// ([`EnvoyForward::dispatch`]), and the sent call to end once Envoy has
+    /// the reply: by [`SentCall::not_sent`], [`SentCall::no_answer`] or
+    /// [`SentCall::answered`].
+    pub fn dispatch(self) -> (EnvoyUpstreamRequest<P>, SentCall)
+    where
+        P: AsRef<[u8]>,
+    {
+        let Self { forward, intent } = self;
+        let (reply, dispatched) = forward.dispatch();
+        (reply, SentCall { dispatched, intent })
+    }
+
+    /// Names who is told if this call is dropped before it has ended (see
+    /// [`EnvoyForward::watched`]).
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        let Self { forward, intent } = self;
+        Self {
+            forward: forward.watched(sink),
+            intent,
+        }
     }
 
     /// The forward, to read its operation and target.
@@ -160,12 +199,14 @@ impl<P> Stopped<P> {
 
     /// Takes what [`Stopped::closed`] shows, leaving `None`.
     ///
-    /// An outcome that no quorum acknowledged is
-    /// [`OutcomeRecord::Unrecorded`], and the signed record inside it is the
+    /// An outcome that is not durable is [`OutcomeRecord::Unrecorded`].
+    /// When no quorum acknowledged it, the signed record inside it is the
     /// only copy. Take it before [`Stopped::into_outcome`], which drops what
     /// is left, so that it can be retried with
     /// [`DispatchRecorder::retry`](tatarus_dispatch_record::DispatchRecorder::retry)
-    /// while the refusal is returned to Envoy.
+    /// while the refusal is returned to Envoy. When the node key would not
+    /// sign it there is nothing to retry (`is_retryable()` is false), and
+    /// reconciliation reports the intent.
     pub const fn take_closed(&mut self) -> Option<OutcomeRecord> {
         self.closed.take()
     }

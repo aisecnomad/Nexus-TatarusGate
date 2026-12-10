@@ -158,7 +158,12 @@ the record is written.
   before the payload leaves, and refuses with 503 and no dispatch when the log is unavailable,
   short of quorum or past its deadline. When the quorum is lost after the effect, the same suite
   shows `OutcomeRecord::Unrecorded` and a reconciliation finding. Nothing retries that record on
-  its own, so the outcome of such a call stays unknown until a caller retries it.
+  its own, so the outcome of such a call stays unknown until a caller retries it. On the Envoy
+  path the same holds in a library test (`crates/tatarus-extproc/tests/wal_intent.rs`): the
+  payload leaves only through a value that also holds the intent, each way of ending that value
+  writes the matching signed outcome before the result is handed back, a call the recorder's
+  policy would leave unrecorded is refused, and an outcome that found no quorum is returned to
+  the adapter to retry while reconciliation reports the intent. No server runs that path yet.
 - State: **Shown in a library** for the intent. The outcome half is a best effort with a
   reported gap, not a guarantee.
 
