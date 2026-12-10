@@ -32,12 +32,13 @@ class Daemon:
         self.decision = "allow"
         self.tasks = set()
         self.named = named
+        self.closing = False
 
     async def __aenter__(self):
         self.directory = tempfile.TemporaryDirectory(prefix="tg-")
         self.path = self.directory.name + "/s"
         if self.named:
-            self.server = await asyncio.start_unix_server(self.serve, path=self.path)
+            self.server = await asyncio.start_unix_server(self.accept, path=self.path)
         else:
             self.real_open = asyncio.open_unix_connection
             self.connector = patch("asyncio.open_unix_connection", self.open_pair)
@@ -46,15 +47,28 @@ class Daemon:
         return self
 
     async def __aexit__(self, *_):
+        self.closing = True
         if self.named:
             self.server.close()
-            await self.server.wait_closed()
         else:
             self.connector.stop()
         for task in tuple(self.tasks):
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+        if self.named:
+            # Python 3.12 waits for active clients here. Cancel handlers first:
+            # a test deliberately parks one forever to exercise cancellation.
+            async with asyncio.timeout(2):
+                await self.server.wait_closed()
         self.directory.cleanup()
+
+    def accept(self, reader, writer):
+        if self.closing:
+            writer.close()
+            return
+        task = asyncio.create_task(self.serve(reader, writer))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
 
     async def open_pair(self, path, **kwargs):
         # Local component tests use real kernel sockets without a filesystem
@@ -66,13 +80,10 @@ class Daemon:
         client.setblocking(False)
         server.setblocking(False)
         reader, writer = await self.real_open(sock=server)
-        task = asyncio.create_task(self.serve(reader, writer))
-        self.tasks.add(task)
+        self.accept(reader, writer)
         return await self.real_open(sock=client, **kwargs)
 
     async def serve(self, reader, writer):
-        task = asyncio.current_task()
-        self.tasks.add(task)
         try:
             size = struct.unpack("!I", await reader.readexactly(4))[0]
             if size > MAX_FRAME:
@@ -111,8 +122,10 @@ class Daemon:
             pass
         finally:
             writer.close()
-            await writer.wait_closed()
-            self.tasks.remove(task)
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
