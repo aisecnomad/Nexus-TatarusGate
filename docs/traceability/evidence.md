@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 351 of 3,889 requirements have an entry (312 of 2,757 security-critical): 4 full and 347 partial, over 653 named tests.
 
 ## By section
 
@@ -26,7 +26,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
-| Data protection | DAT | 172 | 0 | 0 |
+| Data protection | DAT | 172 | 0 | 5 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
@@ -2880,6 +2880,71 @@ Partial; security-critical; components at level library, primitives.
 Tests:
 - `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
 - `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
+
+### DAT-125: A read registers a lease for its call deadline plus 5 seconds, 35 seconds by default
+
+Partial; security-critical; components at level library.
+
+**Shows.** A lease registered in `ReadLeaseTable` expires at the registration time plus the read's call deadline plus 5 seconds: 35 seconds for the 30-second default deadline and 15 seconds for a 10-second deadline. The lease counts as open up to, and not at, that instant. The property test checks the expiry of every lease it registers.
+
+**Does not show.** That every read registers a lease. Nothing registers or checks a lease yet: no gate, Engine or Token Service calls `ReadLeaseTable`. The table lives in one process, so a lease registered on one node is not seen by another until a shared store is behind it.
+
+Tests:
+- `tatarus-state-store::read_leases::a_lease_lasts_its_call_deadline_plus_five_seconds`
+- `tatarus-state-store::read_leases::a_sink_is_clear_exactly_when_no_read_of_its_tree_is_in_flight`
+
+### DAT-126: A sink decision waits at most 2 seconds for open leases, then treats the tree as tainted
+
+Partial; security-critical; components at level library.
+
+**Shows.** With a read lease open on its tree, a sink check answers `Wait` until 2 seconds after the sink call arrived and `Tainted` from that instant on. If the read ends inside the 2 seconds the check answers `Clear` and the decision uses the tree's state as read. After the wait a state that was read becomes both flags, and a record that could not be read keeps its own reason. The property test checks that no answer tells a sink to wait past 2 seconds from its arrival.
+
+**Does not show.** A sink decision that waits. The table answers a question and holds no call. Which flags and labels a tree treated as tainted assumes is open in the specification (DAT-Q14): the code assumes both flags and models no labels. Nothing registers or checks a lease yet: no gate, Engine or Token Service calls `ReadLeaseTable`. The table lives in one process, so a lease registered on one node is not seen by another until a shared store is behind it.
+
+Tests:
+- `tatarus-state-store::read_leases::a_sink_waits_at_most_two_seconds_for_a_read_in_flight_and_is_then_decided_as_tainted`
+- `tatarus-state-store::read_leases::a_sink_that_waited_for_a_short_read_is_decided_on_the_trees_real_state`
+- `tatarus-state-store::read_leases::a_sink_is_told_to_ask_again_when_the_last_read_in_flight_runs_out`
+- `tatarus-state-store::read_leases::a_sink_decided_after_the_wait_assumes_both_flags`
+- `tatarus-state-store::read_leases::a_sink_is_clear_exactly_when_no_read_of_its_tree_is_in_flight`
+
+### DAT-127: A crashed node cannot deadlock a tree
+
+Partial; security-critical; components at level library.
+
+**Shows.** A lease that nobody ends, as when its holder is gone, holds each sink of its tree for at most 2 seconds, after which the sink is decided as tainted. At the end of its 35 seconds the lease is dropped and the tree is decided on its state again. A lease that ran out cannot end a later lease of the same tree.
+
+**Does not show.** A node that crashes. The test drops the lease handle in one process. Nothing registers or checks a lease yet: no gate, Engine or Token Service calls `ReadLeaseTable`. The table lives in one process, so a lease registered on one node is not seen by another until a shared store is behind it.
+
+Tests:
+- `tatarus-state-store::read_leases::a_lease_nobody_ends_blocks_no_sink_for_more_than_the_wait_and_runs_out_on_its_own`
+- `tatarus-state-store::read_leases::a_lease_that_ran_out_cannot_end_a_later_lease_of_the_same_tree`
+
+### DAT-128: A slow read cannot be raced
+
+Partial; security-critical; components at level library.
+
+**Shows.** Over 512 random sequences of reads registered, ended, withdrawn and abandoned on three trees, a sink check answers `Clear` exactly when no lease of that tree is in flight, and otherwise `Wait` or `Tainted`. A read in another tree does not hold the sink. A read that cannot get a lease, because its tree holds 256 or the table holds 65,536, is refused rather than left uncovered.
+
+**Does not show.** A sink call decided at a gate. The caller has to register the lease before it sends the read and has to use the answer; neither is wired. The Token Service's part of the requirement is not built. Nothing registers or checks a lease yet: no gate, Engine or Token Service calls `ReadLeaseTable`. The table lives in one process, so a lease registered on one node is not seen by another until a shared store is behind it.
+
+Tests:
+- `tatarus-state-store::read_leases::a_sink_is_clear_exactly_when_no_read_of_its_tree_is_in_flight`
+- `tatarus-state-store::read_leases::a_read_in_one_tree_does_not_hold_a_sink_in_another`
+- `tatarus-state-store::read_leases::a_read_that_was_never_sent_gives_its_lease_back_and_only_its_own`
+- `tatarus-state-store::read_leases::the_table_is_bounded_per_tree_and_in_total_and_an_uncovered_read_is_refused`
+
+### DAT-130: A read's lease ends only after gate 8 has written what the response raised
+
+Partial; security-critical; components at level library.
+
+**Shows.** `end_after_write` ends a lease only when the watermark passed to it holds every flag the response raised. With one flag missing, or a different flag written, it hands the lease back still open and names the missing flag, and a sink arriving then still waits.
+
+**Does not show.** Gate 8. The caller passes the watermark the store confirmed, and nothing checks that it came from the store. Labels (data class and compartment) are not modelled: only the two flags are compared. Nothing registers or checks a lease yet: no gate, Engine or Token Service calls `ReadLeaseTable`. The table lives in one process, so a lease registered on one node is not seen by another until a shared store is behind it.
+
+Tests:
+- `tatarus-state-store::read_leases::a_lease_does_not_end_before_gate_8s_write_is_confirmed`
+- `tatarus-state-store::read_leases::a_sink_is_clear_exactly_when_no_read_of_its_tree_is_in_flight`
 
 ### SUP-022: Grants carry a version number that only rises
 

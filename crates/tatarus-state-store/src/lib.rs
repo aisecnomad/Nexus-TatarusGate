@@ -21,14 +21,23 @@
 //!   and keeps a reserve for light workloads (`CCA-056`), and holds
 //!   `sub -> PersonId` in one erasable record
 //!   (`DEP-092`, `DEP-093`, `DEP-153`, `CMP-067`).
+//! - **Read leases** ([`ReadLeaseTable`]): a read registers a lease on its
+//!   tree for its call deadline plus 5 seconds, a sink decision waits at most
+//!   2 seconds for open leases and then treats the tree as tainted, and a
+//!   lease ends only after gate 8's write is confirmed (`DAT-125..130`).
 
 pub mod fenced_db;
+pub mod leases;
 pub mod topology;
 pub mod volatile;
 
 pub use fenced_db::{
     ClusterDbState, FencedTokenDatabase, FencingEpoch, MintCommitReceipt, MintTransaction,
     PRIMARY_DB_DEADLINE, PRIMARY_LOSS_TREE_SURVIVAL, PrimaryLease, StateStoreError, TxnRecord,
+};
+pub use leases::{
+    DEFAULT_READ_CALL_DEADLINE, LeaseError, MAX_READ_LEASES, MAX_READ_LEASES_PER_TREE, NotWritten,
+    READ_LEASE_GRACE, ReadLease, ReadLeaseTable, SINK_LEASE_WAIT, SinkLeaseCheck,
 };
 pub use topology::{
     MAX_ZONE_NAME_LEN, MIN_POSTGRES_ZONES, StoreDeploymentConfig, StoreEncryptionConfig,

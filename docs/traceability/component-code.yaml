@@ -250,4 +250,6 @@ components:
       volatile replay cache with post-rebuild cutoff, single-record erasable subject-to-person directory,
       and per-node certified Ed25519 signed security state, authenticated time + freshness ladder binding,
       and node-compromise key revocation & active-tree re-signing (`tatarus-node-state`). Live PostgreSQL/Valkey
-      drivers and Kubernetes deployment manifests are separate.'
+      drivers and Kubernetes deployment manifests are separate. `ReadLeaseTable` (`DAT-125..130`) holds
+      read leases per tree in one process: 35-second default lease, 2-second sink wait, lease ended only
+      after the confirmed taint write; no gate calls it yet and no shared store is behind it.'
