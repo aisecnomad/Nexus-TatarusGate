@@ -28,10 +28,34 @@ func TestPinnedEnvoyLoadsTheHeaderContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render template: %v", err)
 	}
-	output, err := exec.Command(binary, "--mode", "validate", "-c", config).CombinedOutput()
+	// The release asset is not executable. The rehearsal copies it before exec;
+	// this test does the same so a mode-0644 download is not a false failure.
+	output, err := exec.Command(executableCopy(t, binary), "--mode", "validate", "-c", config).CombinedOutput()
 	if err != nil {
 		t.Fatalf("pinned Envoy 1.40.2 rejected envoy.yaml.tmpl: %v\n%s", err, output)
 	}
+}
+
+func executableCopy(t *testing.T, source string) string {
+	t.Helper()
+	input, err := os.Open(source)
+	if err != nil {
+		t.Fatalf("open envoy: %v", err)
+	}
+	defer input.Close()
+	destination := filepath.Join(t.TempDir(), "envoy")
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatalf("stage envoy: %v", err)
+	}
+	if _, err := io.Copy(output, input); err != nil {
+		output.Close()
+		t.Fatalf("copy envoy: %v", err)
+	}
+	if err := output.Close(); err != nil {
+		t.Fatalf("close envoy: %v", err)
+	}
+	return destination
 }
 
 func pinnedEnvoy(t *testing.T) string {
