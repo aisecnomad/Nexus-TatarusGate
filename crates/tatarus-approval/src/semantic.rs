@@ -272,7 +272,8 @@ pub trait BlastRadiusEstimator {
 ///
 /// Whatever is not stated is read as the dangerous case, as everywhere else
 /// in the workspace (`tatarus_core::action`): an unstated effect is
-/// destructive, and an unrecognised class reaches a whole tenant. An estimate
+/// destructive, and an unrecognised class reaches a whole tenant and
+/// restricted data. An estimate
 /// is therefore never "read-only" because a name was not understood.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultEstimator;
@@ -293,11 +294,17 @@ struct ClassReading {
     escapes: bool,
 }
 
-/// The reading of a class nobody described: it reaches the tenant, and its
-/// effect, not being stated, is the most dangerous one.
+/// The reading of a class nobody described: it reaches the tenant and
+/// restricted data, and its effect, not being stated, is the most dangerous
+/// one.
+///
+/// This is no more lenient than any Registry class in any respect, because
+/// the Registry reads a tool with no recorded class as every high-impact
+/// class ([`ActionClasses::most_dangerous`]). A name this estimator does not
+/// know must not earn a lighter requirement than `code_execution` would.
 const UNRECOGNISED: ClassReading = ClassReading {
     scale: BlastRadiusScale::Tenant,
-    sensitivity: DataSensitivity::Public,
+    sensitivity: DataSensitivity::Restricted,
     effect: Some(Effect::MOST_DANGEROUS),
     escapes: true,
 };
@@ -430,7 +437,7 @@ impl DefaultEstimator {
             .iter()
             .map(|r| r.sensitivity)
             .max()
-            .unwrap_or(DataSensitivity::Public);
+            .unwrap_or(DataSensitivity::Restricted);
         if !effect.is_write() {
             return (
                 BlastRadius {
@@ -915,6 +922,42 @@ mod tests {
         let (radius, _) =
             DefaultEstimator.estimate("tool", &names(&["frobnicate"]), &serde_json::json!({}));
         assert_eq!(radius.scope(), BlastRadiusScale::Tenant);
+    }
+
+    /// The Registry reads a tool with no class as every high-impact class. A
+    /// name the estimator does not know is the same case reached by text, so
+    /// its reading may not be lighter than any Registry class in any respect.
+    #[test]
+    fn an_unrecognised_class_is_read_no_more_leniently_than_any_registry_class() {
+        for class in REGISTRY_CLASSES {
+            let known = DefaultEstimator::registered(class);
+            assert!(UNRECOGNISED.scale >= known.scale, "{class:?}");
+            assert!(UNRECOGNISED.sensitivity >= known.sensitivity, "{class:?}");
+            assert!(UNRECOGNISED.escapes || !known.escapes, "{class:?}");
+        }
+        assert_eq!(UNRECOGNISED.effect, Some(Effect::MOST_DANGEROUS));
+    }
+
+    /// An unknown class beside a global one is decided as `code_execution`
+    /// beside it would be: restricted data at global scope is denied, not
+    /// sent to three approvers.
+    #[test]
+    fn an_unrecognised_class_at_global_scope_is_denied_as_code_execution_is() {
+        let with_known = decide(&["global_write", "code_execution"]);
+        assert!(matches!(
+            with_known,
+            ApprovalRequirement::DenyWithoutApproval { .. }
+        ));
+        for unknown in ["frobnicate", "", "Code_Execution"] {
+            assert_eq!(
+                decide(&["global_write", unknown]),
+                with_known,
+                "{unknown:?}"
+            );
+        }
+        let (radius, _) =
+            DefaultEstimator.estimate("tool", &names(&["frobnicate"]), &serde_json::json!({}));
+        assert_eq!(radius.data_sensitivity, DataSensitivity::Restricted);
     }
 
     #[test]
