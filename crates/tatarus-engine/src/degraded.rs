@@ -7,9 +7,10 @@
 //! every request. The [`DegradedModePolicy`] derives the current
 //! [`DegradedMode`] from the breaker states of each dependency.
 //!
-//! Capability shedding is ordered by severity: the engine drops the least
-//! critical capabilities first (external advisor) and escalates to emergency
-//! deny-all only when all critical paths are down.
+//! Every shed rule fails closed: a decision that needs the missing dependency
+//! is refused or taken in the safe direction, never guessed. Shedding is
+//! ordered by severity, and the engine escalates to emergency deny-all only
+//! when all critical paths are down.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +20,14 @@ use tatarus_core::UnixMillis;
 /// A single capability the engine can shed under degraded operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShedRule {
-    /// Skip the external policy advisor. The platform floor and team Cedar
-    /// rules still apply.
-    DropAdvisor,
+    /// The PAP is unreachable. The engine keeps serving the last verified
+    /// bundle and takes no update; nothing is shed from the decision itself.
+    FreezePolicyUpdates,
+    /// The external policy advisor is unreachable. A call whose route needs
+    /// the advisor's verdict is refused as an outage (the engine never
+    /// decides such a call without it); a call that needs no advisor still
+    /// runs under the platform floor and team Cedar rules.
+    DenyAdvisorRequired,
     /// Skip per-identity budget checks. Hard per-node limits still apply, but
     /// fine-grained identity budgets that require the state store are skipped.
     DropBudgetCheck,
@@ -39,10 +45,11 @@ impl ShedRule {
     #[must_use]
     pub const fn severity(self) -> u8 {
         match self {
-            Self::DropAdvisor => 1,
-            Self::DropBudgetCheck => 2,
-            Self::DropTaintLookup => 3,
-            Self::DropApproval => 4,
+            Self::FreezePolicyUpdates => 1,
+            Self::DenyAdvisorRequired => 2,
+            Self::DropBudgetCheck => 3,
+            Self::DropTaintLookup => 4,
+            Self::DropApproval => 5,
         }
     }
 
@@ -50,7 +57,10 @@ impl ShedRule {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::DropAdvisor => "external advisor skipped",
+            Self::FreezePolicyUpdates => "policy updates frozen (last verified bundle served)",
+            Self::DenyAdvisorRequired => {
+                "external advisor unavailable (calls that need it are refused)"
+            }
             Self::DropBudgetCheck => "budget checks skipped (hard limits only)",
             Self::DropTaintLookup => "taint lookup skipped (assumed tainted)",
             Self::DropApproval => "approval unavailable (deny instead of hold)",
@@ -145,8 +155,13 @@ impl DegradedModePolicy {
 
         let mut shed = Vec::new();
 
-        if advisor_down || pap_down {
-            shed.push(ShedRule::DropAdvisor);
+        // The PAP and the advisor are independent dependencies: a PAP outage
+        // says nothing about the advisor, and must not switch it off.
+        if pap_down {
+            shed.push(ShedRule::FreezePolicyUpdates);
+        }
+        if advisor_down {
+            shed.push(ShedRule::DenyAdvisorRequired);
         }
 
         if store_down {
@@ -200,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn advisor_down_sheds_advisor() {
+    fn advisor_down_refuses_calls_that_need_it() {
         let mut h = healthy();
         trip(&mut h.advisor, UnixMillis(1_000));
         let policy = DegradedModePolicy::new(h);
@@ -208,7 +223,7 @@ mod tests {
         assert_eq!(
             mode,
             DegradedMode::ReducedCapability {
-                shed: vec![ShedRule::DropAdvisor],
+                shed: vec![ShedRule::DenyAdvisorRequired],
             }
         );
     }
@@ -231,8 +246,12 @@ mod tests {
         }
     }
 
+    /// A PAP outage freezes policy updates and nothing else. It must not
+    /// switch the advisor off: the two are independent, and skipping the
+    /// advisor because the PAP is down would fail open on every route that
+    /// needs its verdict.
     #[test]
-    fn pap_down_sheds_advisor() {
+    fn pap_down_freezes_policy_updates_and_keeps_the_advisor() {
         let mut h = healthy();
         trip(&mut h.pap, UnixMillis(1_000));
         let policy = DegradedModePolicy::new(h);
@@ -240,7 +259,22 @@ mod tests {
         assert_eq!(
             mode,
             DegradedMode::ReducedCapability {
-                shed: vec![ShedRule::DropAdvisor],
+                shed: vec![ShedRule::FreezePolicyUpdates],
+            }
+        );
+    }
+
+    #[test]
+    fn pap_and_advisor_down_shed_both() {
+        let mut h = healthy();
+        trip(&mut h.pap, UnixMillis(1_000));
+        trip(&mut h.advisor, UnixMillis(1_000));
+        let policy = DegradedModePolicy::new(h);
+        let mode = policy.evaluate(UnixMillis(1_000));
+        assert_eq!(
+            mode,
+            DegradedMode::ReducedCapability {
+                shed: vec![ShedRule::FreezePolicyUpdates, ShedRule::DenyAdvisorRequired],
             }
         );
     }
@@ -289,7 +323,8 @@ mod tests {
     #[test]
     fn shed_rule_labels_are_nonempty() {
         let rules = [
-            ShedRule::DropAdvisor,
+            ShedRule::FreezePolicyUpdates,
+            ShedRule::DenyAdvisorRequired,
             ShedRule::DropBudgetCheck,
             ShedRule::DropTaintLookup,
             ShedRule::DropApproval,
