@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 687 named tests.
+Branch `main`. 348 of 3,889 requirements have an entry (308 of 2,757 security-critical): 4 full and 344 partial, over 694 named tests.
 
 ## By section
 
@@ -30,7 +30,7 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
-| Revocation and kill switch | REV | 151 | 0 | 17 |
+| Revocation and kill switch | REV | 151 | 0 | 19 |
 | Key management | KEY | 146 | 0 | 9 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 27 |
@@ -3096,6 +3096,35 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
 - `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
+### REV-111: Work a backend accepted before the kill is outside the figure
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The exclusion is made visible per tool rather than claimed away. A Registry tool entry records whether a call the backend accepted before a kill may take effect after it (`post_kill_execution`), and a backend or hosted server records whether it checks the revocation list in order with its commit (`revocation_check`). A tool that records nothing may not run after a kill, and a server that records nothing orders no check. `lint` warns `effect_outlives_kill` for every tool that writes, may not run after a kill, and sits at a server that orders no check, naming `backend/tool`, so a reviewer signing the file and an operator reading it are told exactly which effects a kill does not reach. The warning is quiet when the reviewers accept the effect, when the server orders the check, and for a read-only tool, which has no effect to outlive a kill.
+
+**Does not show.** The published figures and the operator documentation that state the exclusion, and the drill report that excludes calls whose intent precedes the commit: not read for this entry. The enforcement half (issue 241): no enforcement point refuses a call to a tool that may not run after a kill at a server that orders no check, and the ordered check itself is a backend protocol with no specification section yet. The declaration and the lint are read by no live path, so they do not close the issue.
+
+Tests:
+- `tatarus-registry::suite::lint::a_writing_tool_that_may_not_run_after_a_kill_warns_when_its_backend_orders_no_check`
+- `tatarus-registry::suite::lint::the_warning_is_quiet_when_the_reviewers_accept_the_effect_or_the_backend_orders_the_check`
+- `tatarus-registry::suite::lint::a_read_only_tool_has_no_effect_to_outlive_a_kill`
+- `tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule`
+- `tatarus-registry::suite::defaults::a_tool_entry_with_no_action_classes_no_effect_and_no_idempotent_member_reads_as_the_most_dangerous`
+- `tatarus-core::lib::action::tests::unknown_effect_is_destructive_and_unknown_agent_is_powerless`
+
+### REV-112: The deployment record states per provider and backend whether an accepted call can be cancelled
+
+Partial; not security-critical; components at level none.
+
+**Shows.** The signed Registry file is where a backend states, in a form policy and tooling read, whether it checks the revocation list in order with its commit and so can stop an accepted call from taking effect after a kill (`revocation_check`: `not_ordered` or `ordered_with_commit`, per backend and per hosted server). An entry that records nothing orders no check, a recorded value is read as recorded, and a value outside the two names is an error and never a default.
+
+**Does not show.** The deployment record itself, per provider, and whether a call a provider has accepted can be cancelled: the Registry records the backend's check, not a provider's cancellation. What the reviewers accepted as "ordered with the commit" is their judgement; nothing here tests the backend.
+
+Tests:
+- `tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three`
+- `tatarus-registry::suite::defaults::a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default`
+- `tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule`
 
 ### REV-134: Three signals end a user's trees: a pushed event, a poll and expiry
 
