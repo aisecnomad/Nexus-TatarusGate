@@ -142,10 +142,11 @@ fn advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_dea
     // 2. With no advisor configured (`POL-009`), Cedar Allow returns a genuine `Permit` covering `input`.
     let small_input = make_refund_input("100.0000");
     let no_adv_out = evaluate_with_advisor::<StubAdvisor>(&store, &small_input, None);
-    let ComposedOutcome::Decision(ComposedDecision::Allow(permit)) = no_adv_out else {
+    let ComposedOutcome::Decision(ComposedDecision::Allow(authorization)) = no_adv_out else {
         panic!("expected Allow, got {no_adv_out:?}");
     };
-    assert!(permit.covers(&small_input));
+    assert!(authorization.permit().covers(&small_input));
+    assert_eq!(authorization.arguments(), &small_input.context.input);
 
     // 3. Cedar Deny + Advisor `allow` (`POL-020`, `POL-031`, `POL-043`):
     //    Advisor is NOT called (`call_count == 0`) and decision remains Deny!

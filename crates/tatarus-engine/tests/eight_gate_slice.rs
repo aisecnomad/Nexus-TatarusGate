@@ -350,7 +350,16 @@ fn drive_call(call: &Call<'_>, slice: &mut Slice<'_>, expect: Expect) {
                 panic!("forwarded, expected a refusal or a pause");
             };
             let (allowed, dispatched) = forward.dispatch();
-            assert!(allowed.permit.covers(&allowed.decision_input));
+            assert!(
+                allowed
+                    .authorization
+                    .permit()
+                    .covers(allowed.authorization.input())
+            );
+            assert_eq!(
+                allowed.authorization.arguments(),
+                &allowed.authorization.input().context.input
+            );
             assert_eq!(slice.outcome, Some(RecordedOutcome::Allow));
             assert!(slice.engine.settle_call(allowed.reservation, 90));
             let answered = dispatched.answered();

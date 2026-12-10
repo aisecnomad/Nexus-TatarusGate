@@ -4,8 +4,8 @@
 //!
 //! # Structural Restrict-Only Guarantee
 //!
-//! [`ComposedDecision::Allow`] wraps [`tatarus_policy::Permit`], which has private fields
-//! and no public constructor outside `tatarus-policy`. Because [`evaluate_with_advisor`]
+//! [`ComposedDecision::Allow`] wraps [`tatarus_policy::Authorized`], which is a
+//! [`tatarus_policy::Permit`] spent on the evaluated input. Because [`evaluate_with_advisor`]
 //! returns immediately on [`tatarus_policy::Decision::Deny`] without consulting the advisor
 //! (`POL-043`), and because an advisor `"allow"` (`AdvisorVerdict::NoObjection`) can never
 //! manufacture a [`Permit`] or lift a Cedar [`tatarus_policy::Decision::RequireApproval`],
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tatarus_canon::{Limits, from_serde_json, parse_as, to_canonical_bytes};
 use tatarus_core::{ActionClass, Effect, GroupName, Reason, RuleId, ScopeName};
 use tatarus_policy::{
-    ACTION_TOOLS_CALL, ACTION_TOOLS_LIST, ApproverCount, Approvers, CodeMode, Decision,
+    ACTION_TOOLS_CALL, ACTION_TOOLS_LIST, ApproverCount, Approvers, Authorized, CodeMode, Decision,
     DecisionInput, Hold, Permit, PolicyAction, PolicyStore, VerifiedApprovals, evaluate,
 };
 
@@ -523,10 +523,11 @@ impl HeldCall {
 }
 
 /// Policy decision after composing Cedar (`floor` + `team`) with the optional External Policy Advisor.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ComposedDecision {
-    /// Request is allowed with an unforgeable [`Permit`] minted solely by [`tatarus_policy::evaluate`] (`POL-020`).
-    Allow(Permit),
+    /// Request is allowed. The [`Authorized`] value is a [`Permit`] spent on `input`.
+    /// Boxed so the denial and hold variants stay small.
+    Allow(Box<Authorized>),
     /// Request is denied (`POL-015`, `POL-016`, `POL-035`, `POL-036`).
     Deny {
         /// Stable denial reason (`forbidden_by_policy`, `policy_error`, etc.).
@@ -540,7 +541,7 @@ pub enum ComposedDecision {
 
 /// Complete Engine + Advisor evaluation result distinguishing `503` outages (`POL-018`, `POL-034`)
 /// from `403` policy decisions (`POL-035`, `POL-036`).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ComposedOutcome {
     /// Definitive authorization decision (`Allow`, `Deny`, or `RequireApproval`).
     Decision(ComposedDecision),
@@ -553,6 +554,19 @@ pub enum ComposedOutcome {
         /// Stable telemetry reason (`Reason::DependencyUnavailable`).
         reason: Reason,
     },
+}
+
+/// Spends `permit` on `input` before it can leave this function.
+fn redeem_allow(store: &PolicyStore, input: &DecisionInput, permit: Permit) -> ComposedOutcome {
+    match permit.redeem(store, input) {
+        Ok(authorization) => {
+            ComposedOutcome::Decision(ComposedDecision::Allow(Box::new(authorization)))
+        }
+        Err(_) => ComposedOutcome::Decision(ComposedDecision::Deny {
+            reason: Reason::PolicyError,
+            deciding_rule: None,
+        }),
+    }
 }
 
 /// Evaluates `input` against `store` (Step 1 floor + Step 2 team) and, ONLY if Cedar did not
@@ -586,7 +600,7 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
     // POL-009: When no advisor is configured, return Cedar's result directly with zero network/socket calls.
     let Some((config, port)) = advisor else {
         return match cedar_permit {
-            Some(permit) => ComposedOutcome::Decision(ComposedDecision::Allow(permit)),
+            Some(permit) => redeem_allow(store, input, permit),
             None => ComposedOutcome::Decision(ComposedDecision::RequireApproval(cedar_holds)),
         };
     };
@@ -622,15 +636,7 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
             });
         }
         AdvisorVerdict::NoObjection => match cedar_permit {
-            Some(permit) => {
-                if !permit.covers(input) {
-                    return ComposedOutcome::Decision(ComposedDecision::Deny {
-                        reason: Reason::PolicyError,
-                        deciding_rule: None,
-                    });
-                }
-                return ComposedOutcome::Decision(ComposedDecision::Allow(permit));
-            }
+            Some(permit) => return redeem_allow(store, input, permit),
             // Advisor `allow` means only "no objection" — it NEVER lifts Cedar holds!
             // Still proceed through Step 5 (`POL-047`) so an advisor that would deny once
             // those Cedar holds are satisfied denies immediately rather than asking in vain.
@@ -679,10 +685,8 @@ pub fn evaluate_with_advisor<P: AdvisorPort>(
 
             if union_map.is_empty() {
                 return match cedar_permit {
-                    Some(permit) if permit.covers(input) => {
-                        ComposedOutcome::Decision(ComposedDecision::Allow(permit))
-                    }
-                    _ => ComposedOutcome::Decision(ComposedDecision::Deny {
+                    Some(permit) => redeem_allow(store, input, permit),
+                    None => ComposedOutcome::Decision(ComposedDecision::Deny {
                         reason: Reason::PolicyError,
                         deciding_rule: None,
                     }),

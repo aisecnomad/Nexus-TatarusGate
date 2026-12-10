@@ -18,8 +18,8 @@ use tatarus_core::{
     TaintView, ToolName, TrustDomain, TrustTier,
 };
 use tatarus_policy::{
-    DecisionInput, DenialDetail, PlatformFloor, PolicyAction, PolicyStore, RequestFault,
-    TeamPolicy, VerifiedApprovals, evaluate, explain,
+    DecisionInput, DenialDetail, PlatformFloor, PolicyAction, PolicyStore, RedeemError,
+    RequestFault, TeamPolicy, VerifiedApprovals, evaluate, explain,
 };
 
 /// Permits every tool call and every listing of the ERP backend.
@@ -459,4 +459,44 @@ fn the_trust_domain_is_an_attribute_of_the_agent_that_policy_can_read() {
     let denial = expect_deny(evaluate(&store, &input()));
     assert_eq!(denial.detail(), &DenialDetail::Forbidden);
     assert_eq!(denial.deciding_rule(), Some(&rule("platform::no-prod")));
+}
+
+#[test]
+fn redeem_spends_a_permit_on_the_input_it_was_issued_for() {
+    let store = store("", &[("finance", PERMIT_REFUNDS)]);
+    let call = refund("100.0000");
+    let permit = expect_allow(evaluate(&store, &call));
+    let authorized = permit.redeem(&store, &call).expect("covered input");
+    assert_eq!(authorized.arguments(), &call.context.input);
+    assert!(authorized.permit().covers(authorized.input()));
+    // A later edit of the caller's value is not what was authorized.
+    let mut edited = call.clone();
+    edited.context.input = json!({ "amount_usd": decimal("50000.0000") });
+    assert_ne!(authorized.arguments(), &edited.context.input);
+}
+
+#[test]
+fn redeem_refuses_a_different_amount_and_returns_no_arguments() {
+    let store = store("", &[("finance", PERMIT_REFUNDS)]);
+    let permit = expect_allow(evaluate(&store, &refund("100.0000")));
+    let err = permit
+        .redeem(&store, &refund("50000.0000"))
+        .expect_err("a different amount is a different request");
+    assert_eq!(err, RedeemError::NotCovered);
+}
+
+#[test]
+fn redeem_refuses_a_store_whose_team_bundle_version_changed() {
+    let store = store("", &[("finance", PERMIT_REFUNDS)]);
+    let call = refund("100.0000");
+    let permit = expect_allow(evaluate(&store, &call));
+    let schema = schema();
+    let floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let team =
+        TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 99)).unwrap();
+    let replaced = PolicyStore::new(trust_domain(), floor, [team]).unwrap();
+    let err = permit
+        .redeem(&replaced, &call)
+        .expect_err("the team bundle is no longer the one that was evaluated");
+    assert_eq!(err, RedeemError::StoreSuperseded);
 }

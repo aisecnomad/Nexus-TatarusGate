@@ -23,8 +23,8 @@ use tatarus_core::{ActionClass, Effect, Namespace, RuleId, TrustDomain};
 use crate::approval::{ApproverCount, Approvers, CodeMode, Hold, HoldSpec};
 use crate::bundle::{Bundle, BundleVersion, CATCH_ALL_ID, PlatformFloor, RuleKind, TeamPolicy};
 use crate::decision::{
-    Decision, Denial, DenialDetail, EvaluationErrorKind, Holds, PassTrace, Permit, RequestFault,
-    RuleFailure, StageKind, StageTrace, Trace,
+    Authorized, Decision, Denial, DenialDetail, EvaluationErrorKind, Holds, PassTrace, Permit,
+    RedeemError, RequestFault, RuleFailure, StageKind, StageTrace, Trace,
 };
 use crate::input::{DecisionInput, Prepared, Tool};
 use crate::schema::PolicySchema;
@@ -116,6 +116,45 @@ impl PolicyStore {
     #[must_use]
     pub fn team_version(&self, namespace: &Namespace) -> Option<BundleVersion> {
         self.teams.get(namespace).map(TeamPolicy::version)
+    }
+}
+
+impl Permit {
+    /// Spends this permit on `input`, if it is the request that was evaluated
+    /// and `store` still has the bundle versions recorded on the permit.
+    ///
+    /// The returned [`Authorized`] owns a copy of `input` taken at this
+    /// check. Later edits to the caller's value do not change
+    /// [`Authorized::arguments`]. A mismatch consumes the permit and returns
+    /// [`RedeemError`]; it does not return a forwardable value.
+    ///
+    /// Versions are the bundle version numbers, not a hash of policy text. A
+    /// publisher that replaces a bundle without raising its version number
+    /// defeats this check. Version numbers only increase, including across a
+    /// rollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RedeemError::NotCovered`] when `input` is not the evaluated
+    /// request, and [`RedeemError::StoreSuperseded`] when the floor version
+    /// or a recorded team version differs from `store`.
+    pub fn redeem(
+        self,
+        store: &PolicyStore,
+        input: &DecisionInput,
+    ) -> Result<Authorized, RedeemError> {
+        if !self.covers(input) {
+            return Err(RedeemError::NotCovered);
+        }
+        if self.floor_version() != store.floor_version() {
+            return Err(RedeemError::StoreSuperseded);
+        }
+        for (namespace, version) in self.team_versions() {
+            if store.team_version(namespace) != Some(*version) {
+                return Err(RedeemError::StoreSuperseded);
+            }
+        }
+        Ok(Authorized::bind(self, input.clone()))
     }
 }
 

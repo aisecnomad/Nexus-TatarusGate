@@ -222,7 +222,16 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
     );
     match out.decision {
         EngineDecision::Allow(allowed) => {
-            assert!(allowed.permit.covers(&allowed.decision_input));
+            assert!(
+                allowed
+                    .authorization
+                    .permit()
+                    .covers(allowed.authorization.input())
+            );
+            assert_eq!(
+                allowed.authorization.arguments(),
+                &allowed.authorization.input().context.input
+            );
             assert!(engine.settle_call(allowed.reservation, 90));
         }
         EngineDecision::Deny { .. }

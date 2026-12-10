@@ -31,10 +31,11 @@
 //!
 //! Only [`evaluate`] can create a [`Permit`]. A permit is proof that policy
 //! allowed *the input that was evaluated*: it records the digest of that
-//! input's canonical form, and [`Permit::covers`] says whether another input
-//! is the same one. A function that takes a `&Permit` and forwards a request
-//! must call `covers` on the exact request it forwards; holding a permit
-//! proves nothing about a request that `covers` does not accept.
+//! input's canonical form. [`Permit::redeem`] consumes the permit and returns
+//! an [`Authorized`] only when that input is the one being forwarded and the
+//! store still holds the bundle versions that were evaluated. Forwarded
+//! arguments are [`Authorized::arguments`]. [`Permit::covers`] is the
+//! predicate `redeem` uses; it is not itself permission to forward.
 //!
 //! # What this crate does not do
 //!

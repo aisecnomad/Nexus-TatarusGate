@@ -40,19 +40,17 @@ pub enum Decision {
 /// [`DecisionInput`] that was evaluated: the arguments, their zones, the
 /// scopes, the taint of the tree, the approvals and every other fact policy
 /// read. [`Permit::covers`] recomputes that digest for an input and compares.
-///
-/// **The dispatcher must call [`Permit::covers`] on the exact request it
-/// forwards, immediately before it forwards it, and must refuse to forward
-/// when it returns `false`.** Without that call a permit proves only that
-/// some request for this tool was allowed. A permit for a refund of 5 does
-/// not cover a refund of 50 000, and a permit for a `tools/list` does not
-/// cover a `tools/call`; `covers` is what tells them apart.
+/// [`Permit::redeem`](crate::Permit::redeem) is what a dispatcher calls: it
+/// consumes the permit and returns an [`Authorized`] only when the input is
+/// that request and the store still has the bundle versions that were
+/// evaluated. Forwarded arguments come from [`Authorized::arguments`], not
+/// from a buffer the caller kept beside the permit.
 ///
 /// `covers` binds the permit to a [`DecisionInput`], not to wire bytes. The
-/// caller must build the input that it passes to `covers` from the request
-/// it forwards, by the same code that built the input it passed to
-/// [`evaluate`](crate::evaluate), and must not forward arguments that it did
-/// not put into `input`. Object member order does not matter, because the
+/// caller must build the input that it passes to `redeem` from the request
+/// it would forward, by the same code that built the input it passed to
+/// [`evaluate`](crate::evaluate), and must forward [`Authorized::arguments`]
+/// rather than a later copy. Object member order does not matter, because the
 /// digest is taken over the canonical form. An input without a canonical
 /// form (a float, an integer beyond 2^53 - 1) is denied by `evaluate`, and
 /// is never covered.
@@ -231,6 +229,128 @@ impl Permit {
     #[must_use]
     pub fn team_versions(&self) -> &[(Namespace, BundleVersion)] {
         &self.trace.team_versions
+    }
+}
+
+/// Why [`Permit::redeem`](crate::Permit::redeem) refused to bind a permit.
+///
+/// The permit is consumed either way. A refusal does not return it, and it
+/// does not echo the request: arguments can carry secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedeemError {
+    /// `input` is not the request this permit was issued for, or it has no
+    /// canonical form.
+    NotCovered,
+    /// The store's floor version, or the version of a team bundle named on
+    /// the permit, is not the version that was evaluated.
+    StoreSuperseded,
+}
+
+/// A permit that has been spent on exactly one input.
+///
+/// Only [`Permit::redeem`](crate::Permit::redeem) creates a value of this
+/// type. It is not [`Clone`]: forwarding is a move. The arguments that may
+/// be forwarded are [`arguments`](Self::arguments), the value inside the
+/// input that matched the permit, not a buffer the caller still holds.
+///
+/// A struct literal does not compile outside this crate:
+///
+/// ```compile_fail,E0451
+/// fn forge(
+///     permit: tatarus_policy::Permit,
+///     input: tatarus_policy::DecisionInput,
+/// ) -> tatarus_policy::Authorized {
+///     tatarus_policy::Authorized { permit, input }
+/// }
+/// ```
+///
+/// Nor a copy of one that exists:
+///
+/// ```compile_fail,E0277
+/// fn duplicate(authorization: &tatarus_policy::Authorized) -> tatarus_policy::Authorized {
+///     authorization.clone()
+/// }
+/// ```
+#[derive(Debug, PartialEq)]
+pub struct Authorized {
+    permit: Permit,
+    input: DecisionInput,
+}
+
+impl Authorized {
+    pub(crate) fn bind(permit: Permit, input: DecisionInput) -> Self {
+        Self { permit, input }
+    }
+
+    /// The input the permit was redeemed against.
+    ///
+    /// This is the request that may be forwarded. A copy the caller mutated
+    /// after `redeem` is a different value and must not be sent.
+    #[must_use]
+    pub fn input(&self) -> &DecisionInput {
+        &self.input
+    }
+
+    /// The tool arguments policy allowed.
+    ///
+    /// Taken from the covered input. Dispatch reads this, not a side buffer.
+    #[must_use]
+    pub fn arguments(&self) -> &serde_json::Value {
+        &self.input.context.input
+    }
+
+    /// The spent permit, for a receipt. It does not yield arguments.
+    #[must_use]
+    pub fn permit(&self) -> &Permit {
+        &self.permit
+    }
+
+    /// The actor the call was allowed for.
+    #[must_use]
+    pub fn principal(&self) -> &SpiffeId {
+        self.permit.principal()
+    }
+
+    /// The action that was allowed.
+    #[must_use]
+    pub fn action(&self) -> PolicyAction {
+        self.permit.action()
+    }
+
+    /// The backend of the tool the call was allowed on.
+    #[must_use]
+    pub fn backend(&self) -> &BackendName {
+        self.permit.backend()
+    }
+
+    /// The tool the call was allowed on.
+    #[must_use]
+    pub fn tool(&self) -> &ToolName {
+        self.permit.tool()
+    }
+
+    /// The permit rules that matched.
+    #[must_use]
+    pub fn rules(&self) -> &[RuleId] {
+        self.permit.rules()
+    }
+
+    /// The digest of the covered input.
+    #[must_use]
+    pub fn input_digest(&self) -> Sha256Digest {
+        self.permit.input_digest()
+    }
+
+    /// The floor version recorded on the permit.
+    #[must_use]
+    pub fn floor_version(&self) -> BundleVersion {
+        self.permit.floor_version()
+    }
+
+    /// The team bundle versions recorded on the permit.
+    #[must_use]
+    pub fn team_versions(&self) -> &[(Namespace, BundleVersion)] {
+        self.permit.team_versions()
     }
 }
 

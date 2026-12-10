@@ -57,8 +57,11 @@ The loader's analysis is sound for the cases it checks and says so when it
 cannot check one: at most 10 optional-attribute paths per rule, all
 combinations checked. Two fail-open forms are accepted and pinned by tests
 (a permit limited by an `unless` clause, and a forbid with an unrelated
-alternative). A `Permit` is bound to its request by `covers`, which the
-dispatcher must call. See [known limits](../kernel/known-limits.md).
+alternative). A permit is spent by [`Permit::redeem`](../../crates/tatarus-policy/src/evaluate.rs),
+which returns an `Authorized` carrying the covered input only when that input
+matches and the store still has the recorded bundle versions. The engine and
+the advisor allow path redeem before they return an allow. See
+[known limits](../kernel/known-limits.md).
 
 ## Consequences
 

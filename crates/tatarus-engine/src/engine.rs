@@ -19,8 +19,8 @@ use tatarus_pep::{
     Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target, TargetKind,
 };
 use tatarus_policy::{
-    Approvers, CallContext, Decision, DecisionInput, Denial, Holds, Permit, PolicyAction,
-    PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
+    Approvers, Authorized, CallContext, Decision, DecisionInput, Denial, Holds, Permit,
+    PolicyAction, PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
 };
 use tatarus_schema::{CompiledSchema, project};
 
@@ -251,14 +251,13 @@ pub struct EngineDecisionRecord {
 
 /// Forwardable payload returned when the Engine allows a call.
 ///
-/// Carries the unforgeable [`Permit`] from `tatarus-policy` alongside the
-/// canonical validated [`DecisionInput`] so downstream dispatchers can verify
-/// `permit.covers(&decision_input)` immediately before forwarding.
+/// [`Authorized`] is a spent [`Permit`]: the arguments that may be forwarded
+/// are [`Authorized::arguments`](tatarus_policy::Authorized::arguments), copied
+/// from the input at redemption. A later edit of the request that was
+/// evaluated is not this value.
 pub struct EngineAllowed {
-    /// Unforgeable Cedar permit proving evaluation succeeded for `decision_input`.
-    pub permit: Permit,
-    /// Exact validated & typed [`DecisionInput`] covered by `permit`.
-    pub decision_input: DecisionInput,
+    /// Spent permit bound to the input that was evaluated.
+    pub authorization: Authorized,
     /// Active budget reservation to settle at Gate 8 (`MED-167`) or release if unsent (`LIFE-147`).
     pub reservation: Reservation,
     /// Operation ID for the allowed call.
@@ -269,7 +268,7 @@ pub struct EngineAllowed {
 
 /// Outcome of [`DecisionEngine::evaluate_call`].
 pub enum EngineDecision {
-    /// Call is allowed; carries unforgeable [`Permit`] and budget [`Reservation`].
+    /// Call is allowed; carries a spent [`Authorized`] and budget [`Reservation`].
     Allow(Box<EngineAllowed>),
     /// Call is denied at Gate 4 (schema/projection) or Gate 5 (policy/advisor).
     Deny {
@@ -709,34 +708,38 @@ impl DecisionEngine {
             }
         };
 
-        // 5. Final Permit coverage sanity check before returning `Allow`.
-        if !permit.covers(&decision_input) {
-            let _ = self.budgets.release(reservation);
-            let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
-                .with_trace(req.trace_id.clone());
-            return EvaluationOutput {
-                decision: EngineDecision::Deny {
-                    refusal,
-                    policy_denial: None,
-                },
-                record: EngineDecisionRecord {
-                    tenant_id: req.tenant_id.to_owned(),
-                    action_classes,
-                    effect,
-                    outcome: RecordedOutcome::Deny,
-                    input_digest: Some(input_digest),
-                    policy_eval_micros,
-                },
-            };
-        }
+        // 5. Spend the permit on this input and on the store that evaluated it.
+        // A mismatch is a broken invariant (or a store swapped under us) and
+        // must not forward. The reservation is released; nothing was sent.
+        let authorization = match permit.redeem(&self.policy_store, &decision_input) {
+            Ok(authorization) => authorization,
+            Err(_) => {
+                let _ = self.budgets.release(reservation);
+                let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
+                    .with_trace(req.trace_id.clone());
+                return EvaluationOutput {
+                    decision: EngineDecision::Deny {
+                        refusal,
+                        policy_denial: None,
+                    },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes,
+                        effect,
+                        outcome: RecordedOutcome::Deny,
+                        input_digest: Some(input_digest),
+                        policy_eval_micros,
+                    },
+                };
+            }
+        };
 
         self.open_operations
             .insert(req.operation_id.clone(), reservation);
 
         EvaluationOutput {
             decision: EngineDecision::Allow(Box::new(EngineAllowed {
-                permit,
-                decision_input,
+                authorization,
                 reservation,
                 operation: req.operation_id.clone(),
                 target: verified_target,
