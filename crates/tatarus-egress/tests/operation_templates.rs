@@ -15,7 +15,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 use serde_json::json;
 use tatarus_canon::{Limits, Value};
-use tatarus_core::{SpiffeId, ToolName, UnixMillis};
+use tatarus_core::{Sha256Digest, SpiffeId, ToolName, UnixMillis};
 use tatarus_egress::template::{
     MAX_FREE_HEADER_LEN, MAX_HANDLE_LIFE, MAX_TEMPLATES, MAX_TEXT_LEN, MAX_TRACKED_HANDLES,
     MAX_USES_CEILING,
@@ -131,19 +131,27 @@ fn the_payment() -> Sent {
 }
 
 /// One egress point: its templates, its table of spent handles and its
-/// clock.
+/// clock, and the template digest the handles it is shown carry.
 struct Egress {
     set: TemplateSet,
     uses: HandleUses,
     now: UnixMillis,
+    minted_under: Option<Sha256Digest>,
+}
+
+/// When the tables in these tests start counting: long enough before `T0`
+/// that every handle the tests mint could not have been spent before.
+fn table_start() -> UnixMillis {
+    T0.minus(MAX_HANDLE_LIFE)
 }
 
 impl Egress {
     fn new(set: TemplateSet) -> Self {
         Self {
             set,
-            uses: HandleUses::new(),
+            uses: HandleUses::new(table_start()),
             now: T0,
+            minted_under: None,
         }
     }
 
@@ -186,6 +194,7 @@ impl Egress {
                 id,
                 tool,
                 expires_at,
+                template: self.minted_under,
             });
         self.set
             .decide(&mut self.uses, self.now, &request, handle.as_ref(), decided)
@@ -214,10 +223,18 @@ fn mismatch(decision: TemplateDecision) -> Mismatch {
 }
 
 fn not_canonical(decision: TemplateDecision) -> NotCanonical {
-    let TemplateDecision::Refuse(TemplateRefusal::NotCanonical(why)) = decision else {
+    let TemplateDecision::Refuse(TemplateRefusal::NotCanonical { why, .. }) = decision else {
         panic!("not refused as not canonical: {decision:?}")
     };
     why
+}
+
+/// The finding a request that backends read in different ways carries.
+fn unreadable_finding(decision: TemplateDecision) -> Option<ReservationFinding> {
+    let TemplateDecision::Refuse(TemplateRefusal::NotCanonical { finding, .. }) = decision else {
+        panic!("not refused as not canonical: {decision:?}")
+    };
+    finding.map(|finding| *finding)
 }
 
 fn finding(decision: TemplateDecision) -> ReservationFinding {
@@ -503,6 +520,8 @@ fn a_value_that_could_change_the_path_is_never_placed_in_it() {
     for from in [
         "../admin", "a/b", "a\\b", "a%2Fb", "a;b=c", "a?b", "a#b", ".", "..", "", "a\nb",
         "a\u{7f}", "\u{0}",
+        // Dots and spaces alone, which a backend may trim to a dot segment.
+        "...", ". ", ".. ", " ", ". .",
     ] {
         let values = DecidedArguments::from_iter([
             ("from".to_owned(), Value::String(from.to_owned())),
@@ -735,9 +754,50 @@ fn a_body_that_allows_unlisted_members_still_checks_the_listed_ones() {
             r#"{"payment":{"to":"X","amount":10,"amount":1000},"a/b":{"c~d":{"k":[1,2]}}}"#,
             Mismatch::BodyNotJson,
         ),
+        // Nor a member that a reader folding case binds in a listed
+        // member's place: Go's and .NET's readers take the last, the
+        // canonical order may put either first.
+        (
+            r#"{"payment":{"to":"X","To":"Y","amount":10},"a/b":{"c~d":{"k":[1,2]}}}"#,
+            Mismatch::BodyNameFolded,
+        ),
+        (
+            r#"{"payment":{"to":"X","tO":"Y","amount":10},"a/b":{"c~d":{"k":[1,2]}}}"#,
+            Mismatch::BodyNameFolded,
+        ),
+        (
+            r#"{"Payment":{"to":"Y","amount":1000},"payment":{"to":"X","amount":10},"a/b":{"c~d":{"k":[1,2]}}}"#,
+            Mismatch::BodyNameFolded,
+        ),
+        (
+            r#"{"payment":{"to":"X","AMOUNT":1000,"amount":10},"a/b":{"c~d":{"k":[1,2]}}}"#,
+            Mismatch::BodyNameFolded,
+        ),
     ] {
         assert_eq!(mismatch(egress.pay(&body(other))), why, "{other}");
     }
+    // The long s and the Kelvin sign, which Go folds onto `s` and `k`.
+    let mut spec = pay_spec();
+    spec["body"]["json"]["unlisted"] = json!("allow");
+    spec["body"]["json"]["members"] = json!([
+        {"at": "/amount", "argument": "amount"},
+        {"at": "/to", "argument": "to"},
+        {"at": "/kind", "literal": "transfer"},
+        {"at": "/status", "literal": "new"},
+    ]);
+    let mut egress = Egress::new(TemplateSet::new([template(spec)]).unwrap());
+    let base = r#""amount":10,"to":"X","kind":"transfer","status":"new""#;
+    injected(egress.pay(&body(&format!("{{{base},\"note\":1}}"))));
+    for alias in ["\u{212a}ind", "\u{17f}tatus", "KIND", "Status"] {
+        let sent = format!("{{{base},\"{alias}\":\"other\"}}");
+        assert_eq!(
+            mismatch(egress.pay(&body(&sent))),
+            Mismatch::BodyNameFolded,
+            "{sent}"
+        );
+    }
+    // A name that differs in more than case is another member.
+    injected(egress.pay(&body(&format!("{{{base},\"kinds\":1,\"to_\":2}}"))));
 
     // The whole body as one decided value.
     let spec = json!({
@@ -814,7 +874,7 @@ fn a_spent_handle_stays_spent_until_it_expires_and_cannot_be_revived() {
     let values = decided(PAY_DECIDED);
     let after = |secs: u64| T0.plus(Duration::from_secs(secs));
     let mut egress = Egress::new(pay_set());
-    egress.uses = HandleUses::with_capacity(2);
+    egress.uses = HandleUses::with_capacity(table_start(), 2);
     let ask = |egress: &mut Egress, id: &str, expires_at: UnixMillis| {
         egress.decide_until(&the_payment(), Some((id, PAY)), Some(&values), expires_at)
     };
@@ -866,15 +926,56 @@ fn a_spent_handle_stays_spent_until_it_expires_and_cannot_be_revived() {
         ask(&mut egress, "h2", after(20)),
         TemplateDecision::Refuse(TemplateRefusal::HandleExpired)
     );
-    assert_eq!(HandleUses::default(), HandleUses::new());
-    assert!(HandleUses::with_capacity(usize::MAX).is_empty());
+    assert!(HandleUses::with_capacity(T0, usize::MAX).is_empty());
+    assert_eq!(HandleUses::new(T0).started_at(), T0);
     // A table cannot be made larger than the crate allows.
-    assert_eq!(HandleUses::new().capacity(), MAX_TRACKED_HANDLES);
+    assert_eq!(HandleUses::new(T0).capacity(), MAX_TRACKED_HANDLES);
     assert_eq!(
-        HandleUses::with_capacity(usize::MAX).capacity(),
+        HandleUses::with_capacity(T0, usize::MAX).capacity(),
         MAX_TRACKED_HANDLES
     );
-    assert_eq!(HandleUses::with_capacity(2).capacity(), 2);
+    assert_eq!(HandleUses::with_capacity(T0, 2).capacity(), 2);
+}
+
+/// SBX-057 across a restart: a table that started after a handle could have
+/// been spent does not honour it, so a restart does not forget a payment.
+#[test]
+fn a_restarted_table_refuses_handles_it_cannot_know_were_spent() {
+    let values = decided(PAY_DECIDED);
+    let after = |millis: u64| T0.plus(Duration::from_millis(millis));
+    let expires_at = after(30_000);
+
+    // The payment is made through the first table.
+    let mut egress = Egress::new(pay_set());
+    injected(egress.decide_until(&the_payment(), Some(("h1", PAY)), Some(&values), expires_at));
+
+    // The egress point restarts five seconds later with an empty table, and
+    // the server sends the same request under the same handle.
+    egress.uses = HandleUses::new(after(5_000));
+    egress.now = after(6_000);
+    assert_eq!(
+        egress.decide_until(&the_payment(), Some(("h1", PAY)), Some(&values), expires_at),
+        TemplateDecision::Refuse(TemplateRefusal::UsesUnknown)
+    );
+    // Nor is any other handle that could have been minted before the
+    // restart, up to the longest life a handle may claim.
+    let edge = after(5_000).plus(MAX_HANDLE_LIFE);
+    assert_eq!(
+        egress.decide_until(&the_payment(), Some(("h2", PAY)), Some(&values), edge),
+        TemplateDecision::Refuse(TemplateRefusal::UsesUnknown)
+    );
+    assert!(egress.uses.is_empty());
+    // A handle minted after the restart, with the full life, is honoured
+    // once the table is older than the clock-skew allowance.
+    let fresh = edge.plus(Duration::from_millis(1));
+    assert_eq!(
+        injected(egress.decide_until(&the_payment(), Some(("h3", PAY)), Some(&values), fresh))
+            .use_number,
+        1
+    );
+    // A handle the table never saw is refused only for want of knowing:
+    // the refusal spends nothing.
+    assert_eq!(egress.uses.len(), 1);
 }
 
 // ------------------------------------------------- SBX-058, SBX-059, SBX-060
@@ -918,7 +1019,6 @@ fn a_template_reserves_its_operation_for_its_own_tool() {
     let balance = Sent::new("GET", "/v1/accounts/acct_1/balance");
     for request in [
         balance.clone(),
-        Sent::new("GET", PAY_PATH),
         Sent::new("POST", "/v1/accounts/acct_1/payments/p1"),
         Sent::new("POST", "/v1/accounts"),
         the_payment().to("https://api.other.example"),
@@ -934,11 +1034,7 @@ fn a_template_reserves_its_operation_for_its_own_tool() {
         TemplateDecision::NotTemplated
     );
     // A harmless escape in another operation's path is not refused.
-    for target in [
-        "/v1/files/%7Efoo",
-        "/v1/caf%c3%a9",
-        "/v1/a%3Fb/c%3Bd/e%23f/g",
-    ] {
+    for target in ["/v1/files/%7Efoo", "/v1/caf%c3%a9", "/v1/a%41b/c%20d/g"] {
         assert_eq!(
             egress.decide(
                 &Sent::new("GET", target),
@@ -949,6 +1045,36 @@ fn a_template_reserves_its_operation_for_its_own_tool() {
             "{target}"
         );
     }
+    // An escape some backend cuts at is refused, and the refusal is a
+    // finding: the request could be aimed at the reserved operation.
+    let cut = Sent::new("GET", "/v1/a%3Fb/c%3Bd/e%23f/g");
+    let found = unreadable_finding(egress.decide(&cut, Some(("h-balance", BALANCE)), None));
+    assert_eq!(found.map(|found| found.templates), Some(vec![tool(PAY)]));
+
+    // SBX-058 for every method: a backend may route a PUT to the handler of
+    // a POST, a HEAD to that of a GET, or not look at the method at all.
+    for method in ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS", "FOO"] {
+        let sent = Sent::json(method, PAY_PATH, PAY_BODY);
+        let found = finding(egress.decide(&sent, Some(("h-balance", BALANCE)), None));
+        assert_eq!(found.method, method);
+        assert_eq!(found.templates, [tool(PAY)], "{method}");
+    }
+    // Unless the template frees a method by name, for an operation the
+    // reviewer of the entry knows to be another one.
+    let mut freed = pay_spec();
+    freed["unreserved_methods"] = json!(["GET"]);
+    assert_eq!(template(freed.clone()).unreserved_methods(), [Method::Get]);
+    let mut lists = Egress::new(TemplateSet::new([template(freed)]).unwrap());
+    assert_eq!(
+        lists.decide(&Sent::new("GET", PAY_PATH), Some(("h-list", BALANCE)), None),
+        TemplateDecision::NotTemplated
+    );
+    let put = Sent::json("PUT", PAY_PATH, PAY_BODY);
+    assert_eq!(
+        finding(lists.decide(&put, Some(("h-list", BALANCE)), None)).templates,
+        [tool(PAY)]
+    );
+
     // Nothing above spent a handle.
     assert!(egress.uses.is_empty());
     // A handle with no usable identifier is refused before it is named in a
@@ -989,11 +1115,16 @@ fn the_reservation_holds_against_a_request_written_to_slip_past_it() {
         "/v1/accounts/acct_1/%EF%BD%90ayments",
         "/v1/accounts/acct_1/payments%c3%a9",
         "/v1/accounts/acct_1/payments%20",
-        "/v1/accounts/acct_1/payments%3Bx=1",
-        "/v1/accounts/acct_1/payments%3Fx",
-        "/v1/accounts/acct_1/payments%23x",
         "/%E2%85%B41/accounts/acct_1/payments",
-        "/v1/accounts/%2E%2E%2E/payments",
+        // A format suffix, which Rails, DRF and older Spring route to the
+        // same handler.
+        "/v1/accounts/acct_1/payments.json",
+        "/v1/accounts/acct_1/PAYMENTS.JSON",
+        "/v1/accounts/acct_1/payments.",
+        "/v1.0/accounts/acct_1/payments",
+        // A prefix that a front controller or a proxy strips.
+        "/index.php/v1/accounts/acct_1/payments",
+        "/api/v2/v1/accounts/acct_1/payments.xml/",
     ] {
         let found = finding(ask(&Sent::json("POST", target, PAY_BODY)));
         assert_eq!(found.templates, [tool(PAY)], "{target}");
@@ -1029,6 +1160,19 @@ fn the_reservation_holds_against_a_request_written_to_slip_past_it() {
         "/v1/accounts/acct_1/payments#x",
         "/v1/accounts/acct_1/payments?a=b#x",
         "/v1/accounts/acct_1/payments?a b",
+        // An escape of a separator some backend decodes before it cuts.
+        "/v1/accounts/acct_1/payments%3Bx=1",
+        "/v1/accounts/acct_1/payments%3Fx",
+        "/v1/accounts/acct_1/payments%23x",
+        "/v1/accounts/acct_1/x/..%3B/payments",
+        "/v1/accounts/acct_1/payments%3Fx/y",
+        "/v1/accounts/acct_1/payments%23x/y",
+        // Dots and spaces, which a backend may trim to a dot segment.
+        "/v1/accounts/%2E%2E%2E/payments",
+        "/v1/accounts/.../payments",
+        "/v1/x/..%20/accounts/acct_1/payments",
+        "/v1/x/.%20./accounts/acct_1/payments",
+        "/v1/%20/accounts/acct_1/payments",
         "v1/accounts/acct_1/payments",
         "https://api.bank.example/v1/accounts/acct_1/payments",
         "*",
@@ -1063,19 +1207,41 @@ fn the_reservation_holds_against_a_request_written_to_slip_past_it() {
             "{method:?}"
         );
     }
-    // A GET that asks to be treated as a POST.
+    // A request that asks to be treated as another method, with the name
+    // spelled with `-` or with `_`, which CGI, WSGI, Rack and PHP read as
+    // one name.
     for header in [
         "X-HTTP-Method-Override",
         "x-http-method",
         "X-Method-Override",
+        "X_HTTP_Method_Override",
+        "x_http_method",
+        "X_METHOD-OVERRIDE",
     ] {
-        let sent = Sent::new("GET", PAY_PATH).header(header, "POST");
+        let sent = Sent::new("GET", "/v1/accounts/7").header(header, "POST");
         assert_eq!(
             not_canonical(ask(&sent)),
             NotCanonical::MethodOverrideHeader,
             "{header}"
         );
     }
+    // Or routed to another path.
+    for header in [
+        "X-Original-URL",
+        "x-rewrite-url",
+        "X_ORIGINAL_URL",
+        "x_rewrite_url",
+    ] {
+        let sent = Sent::new("POST", "/healthz").header(header, PAY_PATH);
+        assert_eq!(
+            not_canonical(ask(&sent)),
+            NotCanonical::PathOverrideHeader,
+            "{header}"
+        );
+    }
+    // A name that only looks like one of them is not one.
+    let sent = Sent::new("GET", "/v1/accounts/7").header("x-http-method-overrid", "POST");
+    assert_eq!(ask(&sent), TemplateDecision::NotTemplated);
     // A header name that is not a token could hide one.
     for header in ["x-http-method-override ", "x:y", "", "x y"] {
         let sent = Sent::new("GET", PAY_PATH).header(header, "POST");
@@ -1086,10 +1252,30 @@ fn the_reservation_holds_against_a_request_written_to_slip_past_it() {
         );
     }
 
-    // A handle of the payment tool does not excuse any of it.
+    // Each of those refusals is a finding against the server: it holds a
+    // balance handle and wrote a request the payment could hide in.
+    let probe = Sent::json("POST", "/v1/accounts/acct_1/payments;x=1?a=b", PAY_BODY);
+    let found = unreadable_finding(ask(&probe)).unwrap();
+    assert_eq!(found.templates, [tool(PAY)]);
+    assert_eq!(found.path, "/v1/accounts/acct_1/payments;x=1");
+    assert_eq!(found.presented_tool, Some(tool(BALANCE)));
+    assert_eq!(found.server, server());
+    // What the server wrote is recorded within bounds.
+    let long_method = "P".repeat(100);
+    let found = unreadable_finding(ask(&Sent::new(&long_method, PAY_PATH))).unwrap();
+    assert_eq!(found.method, "P".repeat(16));
+    let found = unreadable_finding(ask(&Sent::new("é".repeat(9).as_str(), PAY_PATH))).unwrap();
+    assert_eq!(found.method, "é".repeat(8));
+    let long = format!("/{}", "a".repeat(9_000));
+    let found = unreadable_finding(ask(&Sent::new("GET", &long))).unwrap();
+    assert_eq!(found.path.len(), 8_192);
+
+    // A handle of the payment tool does not excuse any of it, and its own
+    // malformed request is not evidence that it was aimed at another tool.
     let mut egress = Egress::new(pay_set());
     let odd = Sent::json("POST", "/v1/accounts/acct_1/payments;x=1", PAY_BODY);
     assert_eq!(not_canonical(egress.pay(&odd)), NotCanonical::Target);
+    assert_eq!(unreadable_finding(egress.pay(&odd)), None);
     let overridden = the_payment().header("X-HTTP-Method-Override", "DELETE");
     assert_eq!(
         not_canonical(egress.pay(&overridden)),
@@ -1111,11 +1297,29 @@ fn a_preview_tool_that_shares_an_operation_needs_a_template_of_its_own() {
     ));
     assert_eq!(found.templates, [tool(PAY)]);
 
-    // With a template of its own its call succeeds.
+    // With a template of its own its call succeeds. The two templates reserve
+    // one operation, so each must say that the other's requests may be it.
     let mut preview_spec = pay_spec();
     preview_spec["tool"] = json!("bank.preview");
     preview_spec["query"] = json!([{"name": "dry_run", "literal": "true"}]);
-    let set = TemplateSet::new([template(pay_spec()), template(preview_spec)]).unwrap();
+    let mut pay_shared = pay_spec();
+    pay_shared["shares_operation_with"] = json!(["bank.preview"]);
+    assert_eq!(
+        TemplateSet::new([template(pay_shared.clone()), template(preview_spec.clone())]),
+        Err(TemplateSetError::UnacknowledgedOverlap {
+            tool: tool("bank.preview"),
+            reserved_by: tool(PAY),
+        })
+    );
+    preview_spec["shares_operation_with"] = json!([PAY]);
+    assert_eq!(
+        TemplateSet::new([template(pay_spec()), template(preview_spec.clone())]),
+        Err(TemplateSetError::UnacknowledgedOverlap {
+            tool: tool(PAY),
+            reserved_by: tool("bank.preview"),
+        })
+    );
+    let set = TemplateSet::new([template(pay_shared), template(preview_spec)]).unwrap();
     assert_eq!(set.len(), 2);
     assert!(set.template_of(&tool("bank.preview")).is_some());
     let mut egress = Egress::new(set);
@@ -1303,6 +1507,19 @@ fn a_template_that_is_not_well_formed_is_refused() {
         "/v1/{from}x",
         "/v1/x{from}",
         "/v1/payments//",
+        // Dots and spaces, and an escape of a separator.
+        "/v1/...",
+        "/v1/.%20",
+        "/v1/%20",
+        "/v1/x%3By",
+        "/v1/x%3F",
+        "/v1/x%23",
+        // A literal is written one way: no escape of a byte that may appear
+        // as it is, which the reservation would not see as that byte.
+        "/v1/%7Euser/transfer",
+        "/v1/%61ccounts",
+        "/v1/payments%3Acancel",
+        "/v1/%2B",
         &"/a".repeat(33),
         &format!("/{}", "a".repeat(1_025)),
     ] {
@@ -1335,7 +1552,7 @@ fn a_template_that_is_not_well_formed_is_refused() {
         "/v1/payments:cancel",
         "/v1/a@b/x!$&'()*+,=y",
         "/v1/caf%C3%A9/{from}",
-        "/v1/%7Euser/caf%c3%a9/...",
+        "/v1/~user/caf%c3%a9/x.y",
         &"/a".repeat(32),
     ] {
         let mut spec = pay_spec();
@@ -1416,6 +1633,8 @@ fn a_template_that_is_not_well_formed_is_refused() {
         "X-HTTP-Method-Override",
         "x-http-method",
         "x-method-override",
+        "X-Original-URL",
+        "x-rewrite-url",
     ] {
         assert_eq!(
             with("headers", json!([{"name": name, "literal": "v"}])),
@@ -1536,6 +1755,36 @@ fn a_template_that_is_not_well_formed_is_refused() {
     }
     assert!(with("max_uses", json!(MAX_USES_CEILING)).is_ok());
     assert!(with("max_uses", json!(null)).is_ok());
+
+    // A template frees methods other than its own, each once.
+    for methods in [
+        json!(["POST"]),
+        json!(["GET", "GET"]),
+        json!(["GET", "POST"]),
+    ] {
+        assert_eq!(
+            with("unreserved_methods", methods.clone()),
+            error(TemplateError::UnreservedMethod),
+            "{methods}"
+        );
+    }
+    assert!(with("unreserved_methods", json!(["GET", "PUT"])).is_ok());
+    assert!(with("unreserved_methods", json!(["HEAD"])).is_err());
+    // And names other tools, each once, and not too many.
+    let many_tools = |n: usize| -> Vec<String> { (0..n).map(|i| format!("bank.t{i}")).collect() };
+    for tools in [
+        json!([PAY]),
+        json!(["bank.preview", "bank.preview"]),
+        json!(many_tools(65)),
+    ] {
+        assert_eq!(
+            with("shares_operation_with", tools.clone()),
+            error(TemplateError::SharedTool),
+            "{tools}"
+        );
+    }
+    assert!(with("shares_operation_with", json!(many_tools(64))).is_ok());
+    assert!(with("shares_operation_with", json!(["bank pay"])).is_err());
 }
 
 #[test]
@@ -1553,9 +1802,12 @@ fn a_set_holds_one_template_for_each_tool() {
         TemplateSet::new([template(pay_spec()), template(other)]),
         Err(TemplateSetError::DuplicateTool(tool(PAY)))
     );
+    // Templates at different origins never overlap, so this checks the
+    // bound alone.
     let numbered = |i: usize| {
         let mut spec = pay_spec();
         spec["tool"] = json!(format!("bank.pay{i}"));
+        spec["host"] = json!(format!("https://api{i}.bank.example"));
         template(spec)
     };
     assert_eq!(
@@ -1566,6 +1818,256 @@ fn a_set_holds_one_template_for_each_tool() {
         TemplateSet::new((0..=MAX_TEMPLATES).map(numbered)),
         Err(TemplateSetError::TooMany)
     );
+}
+
+/// A handle minted under a template is honoured only where that template is
+/// the one loaded. A set that lacks it, or holds another, refuses the handle
+/// instead of treating it as a handle with no template.
+#[test]
+fn a_handle_minted_under_a_template_is_refused_where_that_template_is_not_loaded() {
+    let pay = template(pay_spec());
+    let digest = pay.digest();
+    let values = decided(PAY_DECIDED);
+
+    // The template that was in force: the request is matched as usual.
+    let mut egress = Egress::new(pay_set());
+    egress.minted_under = Some(digest);
+    injected(egress.decide(&the_payment(), Some(("h1", PAY)), Some(&values)));
+
+    // A set that has lost the template: without the digest the handle would
+    // be an ordinary one and any request to the origin would get the
+    // credential, the tampered payment included.
+    let tampered = Sent::json(
+        "POST",
+        PAY_PATH,
+        r#"{"amount":1000,"to":"Y","currency":"USD"}"#,
+    );
+    let mut lost = Egress::new(TemplateSet::default());
+    assert_eq!(
+        lost.decide(&tampered, Some(("h2", PAY)), Some(&values)),
+        TemplateDecision::NotTemplated
+    );
+    lost.minted_under = Some(digest);
+    for request in [&tampered, &the_payment()] {
+        assert_eq!(
+            lost.decide(request, Some(("h2", PAY)), Some(&values)),
+            TemplateDecision::Refuse(TemplateRefusal::TemplateChanged)
+        );
+    }
+
+    // A set that holds another template for the tool.
+    let mut looser = pay_spec();
+    looser["max_uses"] = json!(3);
+    let mut changed = Egress::new(TemplateSet::new([template(looser)]).unwrap());
+    changed.minted_under = Some(digest);
+    assert_eq!(
+        changed.decide(&the_payment(), Some(("h3", PAY)), Some(&values)),
+        TemplateDecision::Refuse(TemplateRefusal::TemplateChanged)
+    );
+    assert!(lost.uses.is_empty() && changed.uses.is_empty());
+
+    // The digest covers what the template enforces and nothing else.
+    let mut respelled = pay_spec();
+    respelled["method"] = json!("POST");
+    respelled["max_uses"] = json!(1);
+    assert_eq!(template(respelled).digest(), digest);
+    let mut headed = pay_spec();
+    headed["headers"] = json!([{"name": "X-Api-Version", "literal": "1"}]);
+    let mut lower = pay_spec();
+    lower["headers"] = json!([{"name": "x-api-version", "literal": "1"}]);
+    assert_eq!(template(headed.clone()).digest(), template(lower).digest());
+    let mut others = vec![headed];
+    for (field, value) in [
+        ("tool", json!("bank.pay2")),
+        ("method", json!("PUT")),
+        ("host", json!("https://api.bank.example:8443")),
+        ("path", json!("/v1/accounts/{from}/payments/")),
+        ("path", json!("/v1/accounts/{to}/payments")),
+        ("query", json!([{"name": "x", "literal": "1"}])),
+        ("free_headers", json!(["idempotency-key"])),
+        ("max_uses", json!(2)),
+        ("unreserved_methods", json!(["GET"])),
+        ("shares_operation_with", json!(["bank.preview"])),
+    ] {
+        let mut spec = pay_spec();
+        spec[field] = value;
+        others.push(spec);
+    }
+    let mut allow = pay_spec();
+    allow["body"]["json"]["unlisted"] = json!("allow");
+    others.push(allow);
+    let mut usd = pay_spec();
+    usd["body"]["json"]["members"][2]["literal"] = json!("EUR");
+    others.push(usd);
+    let mut digests: Vec<Sha256Digest> = others
+        .into_iter()
+        .map(|spec| template(spec).digest())
+        .collect();
+    digests.push(digest);
+    let distinct: std::collections::BTreeSet<_> =
+        digests.iter().map(Sha256Digest::to_hex).collect();
+    assert_eq!(distinct.len(), digests.len());
+}
+
+/// SBX-060 and SBX-Q11: a template whose own requests could be an operation
+/// another template reserves is refused unless it names that tool. Its own
+/// match is injected whatever the other reserves, so a tool approved under
+/// a weaker policy could otherwise do what the reservation is there to stop.
+#[test]
+fn two_templates_share_an_operation_only_when_they_say_so() {
+    let spec = |name: &str, method: &str, path: &str| {
+        json!({
+            "tool": name, "method": method, "host": BANK, "path": path,
+            "body": {"json": {"members": [{"at": "", "argument": "payload"}]}},
+        })
+    };
+    let set = |specs: Vec<serde_json::Value>| TemplateSet::new(specs.into_iter().map(template));
+    let overlap = |tool_name: &str, reserved_by: &str| {
+        Err(TemplateSetError::UnacknowledgedOverlap {
+            tool: tool(tool_name),
+            reserved_by: tool(reserved_by),
+        })
+    };
+
+    // The reviewer's case: a template whose path takes the collection as an
+    // argument reaches the transfer operation another template reserves.
+    let transfer = spec("bank.transfer", "POST", "/v1/transfers");
+    let collection = spec("bank.collection", "POST", "/v1/{collection}");
+    assert_eq!(
+        set(vec![transfer.clone(), collection.clone()]),
+        overlap("bank.collection", "bank.transfer")
+    );
+    let mut named = collection.clone();
+    named["shares_operation_with"] = json!(["bank.transfer"]);
+    // The transfer's requests are in the other's reservation too.
+    assert_eq!(
+        set(vec![transfer.clone(), named.clone()]),
+        overlap("bank.transfer", "bank.collection")
+    );
+    let mut both = transfer.clone();
+    both["shares_operation_with"] = json!(["bank.collection"]);
+    assert_eq!(set(vec![both, named]).map(|set| set.len()), Ok(2));
+
+    // A method each frees is not shared.
+    let mut list = spec("bank.list", "GET", "/v1/transfers");
+    let mut create = transfer.clone();
+    assert_eq!(
+        set(vec![create.clone(), list.clone()]),
+        overlap("bank.list", "bank.transfer")
+    );
+    create["unreserved_methods"] = json!(["GET"]);
+    assert_eq!(
+        set(vec![create.clone(), list.clone()]),
+        overlap("bank.transfer", "bank.list")
+    );
+    list["unreserved_methods"] = json!(["POST"]);
+    assert!(set(vec![create, list]).is_ok());
+
+    // The loose reading counts: a format suffix, a prefix, an escape.
+    for (path, reaches) in [
+        ("/api/v1/transfers.json", true),
+        ("/index.php/v1/TRANSFERS", true),
+        ("/v1/caf%C3%A9", true),
+        ("/v1/transfers/{id}", false),
+        ("/v1/refunds", false),
+        ("/v2/transfers", false),
+        // The transfer's own path ends in this one's segments, so it is in
+        // this one's reservation: a proxy may strip the `/v1`.
+        ("/transfers", true),
+    ] {
+        let other = spec("bank.other", "POST", path);
+        let result = set(vec![transfer.clone(), other]);
+        assert_eq!(result.is_err(), reaches, "{path}: {result:?}");
+    }
+    // A template with no literal segment reserves paths of its own length
+    // only, so a longer path is not in its reservation.
+    let any = spec("bank.any", "POST", "/{collection}");
+    assert!(set(vec![transfer.clone(), any.clone()]).is_ok());
+    assert_eq!(
+        set(vec![spec("bank.one", "POST", "/v1"), any]),
+        overlap("bank.any", "bank.one")
+    );
+    // Templates at other origins never share an operation.
+    let mut elsewhere = transfer.clone();
+    elsewhere["tool"] = json!("other.transfer");
+    elsewhere["host"] = json!("https://api.other.example");
+    assert!(set(vec![transfer, elsewhere]).is_ok());
+
+    // Many templates at one origin are checked pair by pair.
+    let many: Vec<serde_json::Value> = (0..256)
+        .map(|i| spec(&format!("bank.op{i}"), "POST", &format!("/v1/op{i}/run")))
+        .collect();
+    assert_eq!(set(many).map(|set| set.len()), Ok(256));
+}
+
+/// What a request or a match prints for a log leaves out the body and the
+/// header values, which may hold a credential or personal data.
+#[test]
+fn debug_output_leaves_out_bodies_and_header_values() {
+    let mut spec = pay_spec();
+    spec["free_headers"] = json!(["idempotency-key"]);
+    spec["query"] = json!([{"name": "note", "literal": "secret-note"}]);
+    let mut egress = Egress::new(TemplateSet::new([template(spec)]).unwrap());
+    let sent = Sent::json("POST", &format!("{PAY_PATH}?note=secret-note"), PAY_BODY)
+        .header("idempotency-key", "secret-key-123");
+    let matched = injected(egress.pay(&sent));
+    let printed = format!("{matched:?}");
+    assert!(
+        printed.contains("idempotency-key")
+            && printed.contains(PAY_PATH)
+            && printed.contains("query_len: Some(16)"),
+        "{printed}"
+    );
+    assert_shows_neither(
+        &printed,
+        &[
+            "secret-key-123",
+            "secret-note",
+            "application/json",
+            &matched_body(&matched),
+        ],
+    );
+
+    let sender = server();
+    let headers: Vec<(&str, &[u8])> = vec![("authorization", b"Bearer secret-token".as_slice())];
+    let target = format!("{PAY_PATH}?sig=secret-signature");
+    let request = OutboundRequest {
+        sender: &sender,
+        origin: &sent.origin,
+        method: "POST",
+        target: &target,
+        headers: &headers,
+        body: PAY_BODY.as_bytes(),
+    };
+    let printed = format!("{request:?}");
+    assert!(
+        printed.contains("authorization")
+            && printed.contains(PAY_PATH)
+            && printed.contains("query_len: Some(20)")
+            && printed.contains("body_len"),
+        "{printed}"
+    );
+    assert_shows_neither(
+        &printed,
+        &["Bearer secret-token", PAY_BODY, "secret-signature"],
+    );
+}
+
+fn matched_body(matched: &MatchedRequest) -> String {
+    String::from_utf8(matched.body.clone()).unwrap()
+}
+
+/// Neither the text of each secret nor its bytes as `Debug` prints them.
+fn assert_shows_neither(printed: &str, secrets: &[&str]) {
+    for secret in secrets {
+        let bytes = format!("{:?}", secret.as_bytes());
+        let bytes = bytes.trim_start_matches('[').trim_end_matches(']');
+        assert!(!printed.contains(secret), "{secret} in {printed}");
+        assert!(
+            !printed.contains(bytes),
+            "the bytes of {secret} in {printed}"
+        );
+    }
 }
 
 // ------------------------------------------------------------- properties
@@ -1617,7 +2119,7 @@ proptest! {
     /// member, the account, the query or the method.
     #[test]
     fn only_the_approved_request_is_injected(
-        from in "[a-zA-Z0-9_~.-]{1,12}".prop_filter("a dot segment", |s| s != "." && s != ".."),
+        from in "[a-zA-Z0-9_~.-]{1,12}".prop_filter("dots alone", |s| !s.bytes().all(|b| b == b'.')),
         amount in 0i64..1_000_000,
         to in "[a-zA-Z0-9 /%&=+\"\\\\é]{0,12}",
         memo in "[ -~é]{0,12}",
@@ -1646,9 +2148,11 @@ proptest! {
             Tamper::Payee(other) => { body["to"] = json!(other); *other != to }
             Tamper::Account(other) => { sent_from = other.clone(); *other != from }
             Tamper::ExtraMember(name) => {
-                let new = !body.as_object().unwrap().contains_key(name);
+                // The name may be one the body already has: then the body
+                // changed only if the value did.
+                let before = body.get(name).cloned();
                 body[name] = json!(1);
-                new
+                before != Some(json!(1))
             }
             Tamper::Query(extra) => { query = format!("{query}&{extra}"); true }
             Tamper::Currency(other) => { body["currency"] = json!(other); other != "USD" }
@@ -1670,16 +2174,20 @@ proptest! {
     }
 
     /// A server with a handle for a tool that has no template never gets a
-    /// credential for the payment operation, however it respells the path:
-    /// changed case, a trailing slash, percent-escapes, a parameter after a
-    /// semicolon, a doubled slash, a dot segment, a backslash.
+    /// credential for the payment operation, however it respells the path
+    /// or whatever method it sends: changed case, a trailing slash,
+    /// percent-escapes, a parameter after a semicolon, a doubled slash, a dot
+    /// segment, a backslash, a format suffix, a prefix, and an escape of a
+    /// separator or of dots and spaces.
     #[test]
     fn no_respelling_of_a_reserved_path_gets_past_the_reservation(
+        respell in any::<bool>(),
         flips in prop::collection::vec(any::<bool>(), 28),
         escapes in prop::collection::vec(0u8..4, 28),
         trailing in any::<bool>(),
-        splice in 0usize..6,
+        splice in 0usize..16,
         at in 1usize..4,
+        method in prop::sample::select(vec!["POST", "POST", "PUT", "PATCH", "DELETE", "GET", "HEAD"]),
     ) {
         let mut segments: Vec<String> = ["v1", "accounts", "acct_1", "payments"]
             .iter()
@@ -1688,7 +2196,7 @@ proptest! {
         // Respell the three literal segments. The account is a value, and a
         // backend does not fold values, so it is left alone.
         let mut i = 0;
-        for index in [0, 1, 3] {
+        for index in [0, 1, 3].into_iter().filter(|_| respell) {
             segments[index] = segments[index]
                 .chars()
                 .map(|c| {
@@ -1709,6 +2217,17 @@ proptest! {
             1 => segments.insert(at, String::new()),
             2 => segments.insert(at, ".".to_owned()),
             3 => { segments.insert(at, "x".to_owned()); segments.insert(at + 1, "..".to_owned()); }
+            // A format suffix on the last segment, or on another.
+            5 => segments[3].push_str(".json"),
+            6 => segments[at].push_str(".x"),
+            // A prefix a front controller or a proxy strips.
+            7 => segments.insert(0, "index.php".to_owned()),
+            8 => { segments.insert(0, "v2".to_owned()); segments.insert(0, "api".to_owned()); }
+            // An escape a backend may cut at once decoded.
+            9 => segments[at].push_str("%3Bx"),
+            10 => segments[at].push_str("%3F/y"),
+            11 => segments[at].push_str("%23"),
+            12 => segments.insert(at, "..%20".to_owned()),
             _ => {}
         }
         let mut target = format!("/{}", segments.join("/"));
@@ -1720,14 +2239,15 @@ proptest! {
         }
         let mut egress = Egress::new(pay_set());
         let decision = egress.decide(
-            &Sent::json("POST", &target, PAY_BODY),
+            &Sent::json(method, &target, PAY_BODY),
             Some(("h-balance", BALANCE)),
             None,
         );
-        prop_assert!(is_refused(&decision), "{target} {decision:?}");
+        prop_assert!(is_refused(&decision), "{method} {target} {decision:?}");
         // And the payment tool's own handle gets a credential for the one
-        // spelling only.
-        let own = egress.pay(&Sent::json("POST", &target, PAY_BODY));
-        prop_assert_eq!(matches!(own, TemplateDecision::Inject(_)), target == PAY_PATH, "{}", target);
+        // spelling and the one method only.
+        let own = egress.pay(&Sent::json(method, &target, PAY_BODY));
+        let approved = target == PAY_PATH && method == "POST";
+        prop_assert_eq!(matches!(own, TemplateDecision::Inject(_)), approved, "{} {}", method, target);
     }
 }
