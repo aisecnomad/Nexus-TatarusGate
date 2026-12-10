@@ -594,8 +594,11 @@ fn file_with_every_warning() -> RegistryFile {
 #[test]
 fn each_of_the_six_codes_is_reported_once_for_a_file_that_has_all_six() {
     let found = lint(&file_with_every_warning(), T0);
-    let codes: Vec<FindingCode> = found.iter().map(|f| f.code)
-        .filter(|code| !matches!(code, FindingCode::AssuranceGap(_))).collect();
+    let codes: Vec<FindingCode> = found
+        .iter()
+        .map(|f| f.code)
+        .filter(|code| !matches!(code, FindingCode::AssuranceGap(_)))
+        .collect();
     assert_eq!(
         codes,
         [
@@ -702,7 +705,8 @@ fn the_extremes_of_time_do_not_panic_and_review_assurance_varies_with_time() {
     for now in [UnixMillis(i64::MIN), UnixMillis(0), UnixMillis(i64::MAX)] {
         let found = lint(&file, now);
         assert!(
-            found.iter().all(|f| f.code == FindingCode::RotaGap || matches!(f.code, FindingCode::AssuranceGap(_))),
+            found.iter().all(|f| f.code == FindingCode::RotaGap
+                || matches!(f.code, FindingCode::AssuranceGap(_))),
             "{now:?}: {found:?}"
         );
     }

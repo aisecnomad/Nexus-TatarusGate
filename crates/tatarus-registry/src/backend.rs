@@ -103,10 +103,15 @@ pub struct ToolEntry {
     /// A read-only tool of the same backend that says what became of an idempotency key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_tool: Option<ToolName>,
-    /// A same-backend write tool whose reviewed behavior practically reverses this
-    /// additive effect. External sinks are irreversible even when an undo is named.
+    /// A same-backend write tool that may reverse this additive effect. Naming
+    /// one alone never establishes practical reversibility; evidence is required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_tool: Option<ToolName>,
+    /// Evidence that the named undo was exercised against this exact backend
+    /// image and review cycle. Missing or stale evidence leaves the write
+    /// irreversible. An external sink cannot be recalled even with evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_evidence: Option<UndoEvidence>,
     /// A read-only tool of the same backend that previews what this tool would change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_tool: Option<ToolName>,
@@ -145,6 +150,7 @@ impl ToolEntry {
             idempotency_key_argument: None,
             status_tool: None,
             undo_tool: None,
+            undo_evidence: None,
             preview_tool: None,
             preview_supported: None,
             backend_enforces_preview_digest: false,
@@ -239,16 +245,47 @@ impl ToolEntry {
         PostKillExecution::from_recorded(self.post_kill_execution)
     }
 
-    /// Conservative real-world irreversibility classification. A later action cannot
-    /// recall data already sent to a third party or a completed financial transfer.
+    /// Conservative context-free classification. A remote server cannot prove
+    /// backend-image-bound reversibility, so all additive writes are treated as
+    /// irreversible there.
     #[must_use]
     pub fn is_irreversible(&self) -> bool {
-        let classes = self.action_classes();
-        self.effect() == Effect::Destructive
-            || classes.contains(ActionClass::FinancialTransaction)
-            || (self.effect() == Effect::Additive
-                && (classes.contains(ActionClass::ExternalSink) || self.undo_tool.is_none()))
+        self.effect().is_write() || self.action_classes().contains(ActionClass::FinancialTransaction)
     }
+
+    /// Classification using independently reviewed, release-bound reversal
+    /// evidence. A mere “undo” name, stale report, or external sink never lowers it.
+    #[must_use]
+    pub fn is_irreversible_at(&self, backend: &BackendEntry, now: tatarus_core::UnixMillis) -> bool {
+        if self.effect() == Effect::Destructive
+            || self.action_classes().contains(ActionClass::FinancialTransaction)
+            || self.action_classes().contains(ActionClass::ExternalSink)
+        {
+            return true;
+        }
+        if self.effect() == Effect::ReadOnly {
+            return false;
+        }
+        let Some(evidence) = &self.undo_evidence else {
+            return true;
+        };
+        self.undo_tool.is_none()
+            || backend.image_digest.as_ref() != Some(&evidence.image_digest)
+            || backend.review.as_ref().map(|r| r.review_due_at) != Some(evidence.review_due_at)
+            || now >= evidence.review_due_at
+    }
+}
+
+/// Reviewer-signed report of practical undo behavior for an additive tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoEvidence {
+    /// Digest of the tested forward-and-undo conformance report.
+    pub conformance_report: tatarus_core::Sha256Digest,
+    /// Exact backend image on which the test was performed.
+    pub image_digest: tatarus_core::Sha256Digest,
+    /// Review cycle on which the reversal was evaluated.
+    pub review_due_at: tatarus_core::UnixMillis,
 }
 
 /// Commit-time assurances verified by reviewers against a particular backend image

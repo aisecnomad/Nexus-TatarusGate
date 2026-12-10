@@ -108,7 +108,9 @@ impl fmt::Display for TextField {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ValidationError {
     /// An undo declaration must identify a distinct write tool of this backend.
-    #[error("backend {backend} tool {tool}: undo_tool must name another write tool of the same backend")]
+    #[error(
+        "backend {backend} tool {tool}: undo_tool must name another write tool of the same backend"
+    )]
     InvalidUndoTool {
         /// Backend containing the declaration.
         backend: String,

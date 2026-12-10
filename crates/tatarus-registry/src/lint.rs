@@ -176,12 +176,24 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
 
     for agent in &file.agents {
         for grant in &agent.grants {
-            for route in file.routes.iter().filter(|route| route.backend == grant.backend) {
+            for route in file
+                .routes
+                .iter()
+                .filter(|route| route.backend == grant.backend)
+            {
                 let backend = file.backends.iter().find(|b| b.name == route.backend);
-                let remote = file.remote_saas_mcp.iter().find(|b| b.name == route.backend);
-                let tools = backend.map(|b| b.tools.as_slice()).or_else(|| remote.map(|r| r.tools.as_slice()));
+                let remote = file
+                    .remote_saas_mcp
+                    .iter()
+                    .find(|b| b.name == route.backend);
+                let tools = backend
+                    .map(|b| b.tools.as_slice())
+                    .or_else(|| remote.map(|r| r.tools.as_slice()));
                 if let Some(tools) = tools {
-                    for tool in tools.iter().filter(|tool| grant.scopes.contains(&tool.scope)) {
+                    for tool in tools
+                        .iter()
+                        .filter(|tool| grant.scopes.contains(&tool.scope))
+                    {
                         let result = match backend {
                             Some(backend) => assurance::preflight(route, backend, tool, now),
                             None => assurance::preflight_remote(route, tool),
@@ -189,7 +201,13 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
                         if let Err(reason) = result {
                             warn(
                                 FindingCode::AssuranceGap(reason),
-                                format!("{}/{}/{}/{}", agent.name.as_str(), route.id.as_str(), grant.backend.as_str(), tool.name.as_str()),
+                                format!(
+                                    "{}/{}/{}/{}",
+                                    agent.name.as_str(),
+                                    route.id.as_str(),
+                                    grant.backend.as_str(),
+                                    tool.name.as_str()
+                                ),
                             );
                         }
                     }

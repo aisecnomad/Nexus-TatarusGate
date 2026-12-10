@@ -64,7 +64,7 @@ pub(crate) fn preflight(
     tool: &ToolEntry,
     now: UnixMillis,
 ) -> Result<(), AssuranceDeny> {
-    if !tool.is_irreversible() {
+    if !tool.is_irreversible_at(backend, now) {
         return Ok(());
     }
     if route.assurance_profile() == AssuranceProfile::Standard {
@@ -98,10 +98,7 @@ pub(crate) fn preflight(
 
 /// Remote SaaS servers cannot carry a reviewed local backend image and commit
 /// verifier. They may still serve read-only or genuinely reversible tools.
-pub(crate) fn preflight_remote(
-    route: &RouteEntry,
-    tool: &ToolEntry,
-) -> Result<(), AssuranceDeny> {
+pub(crate) fn preflight_remote(route: &RouteEntry, tool: &ToolEntry) -> Result<(), AssuranceDeny> {
     if !tool.is_irreversible() {
         return Ok(());
     }

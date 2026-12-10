@@ -15,10 +15,10 @@ use tatarus_trust::{
 };
 
 use crate::agent::{AgentEntry, EdgeEntry};
-use crate::assurance::{self, AssuranceDeny};
 use crate::approval::{
     ApproverEntry, Credential, CredentialId, GroupEntry, RotaEntry, RotaSchedule,
 };
+use crate::assurance::{self, AssuranceDeny};
 use crate::backend::{BackendEntry, RouteEntry, ToolEntry};
 use crate::error::{EntryKind, RegistryError};
 use crate::file::RegistryFile;

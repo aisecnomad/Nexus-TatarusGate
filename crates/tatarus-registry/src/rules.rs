@@ -705,6 +705,12 @@ fn helper_rules(
     tool: &ToolEntry,
     by_name: &BTreeMap<ToolName, usize>,
 ) -> Result<(), ValidationError> {
+    if tool.undo_evidence.is_some() && tool.undo_tool.is_none() {
+        return Err(ValidationError::InvalidUndoTool {
+            backend: backend_name.to_owned(),
+            tool: tool.name.as_str().to_owned(),
+        });
+    }
     if let Some(undo) = &tool.undo_tool {
         let valid = undo != &tool.name
             && by_name
