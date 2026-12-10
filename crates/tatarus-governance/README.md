@@ -18,10 +18,20 @@ independent, current mesh snapshot. Incomplete scans freeze promotions without
 creating holds. Enforcing holds are limited to three per ten minutes and five
 percent of the scope's backends per hour. The default mode is audit.
 
+`PostgresLedger::record` locks the configured scope row, checks the current
+inventory generation, and commits holds, promotion freezes and the replay
+watermark in one transaction. Read `active_holds` after a lost acknowledgement.
+Apply `sql/discovery.sql` as the migration owner. The controller sets scanner,
+generation, backend count and mode. Give the mTLS writer `USAGE` on the schema,
+`SELECT` on both tables, `INSERT` on `hold`, and column-level `UPDATE` on only
+`scope.last_sequence`, `scope.last_seen` and `scope.frozen`.
+
 ```sh
 cargo test --locked -p tatarus-governance
+cargo test --locked -p tatarus-governance --test postgres -- --ignored
 ```
 
-The tests replay the tracked SymBiote and ShadowScan fixtures. Deployed admission,
-Sigstore integration, findings intake and enforcement, and persistent fleet state
-remain separate qualification work.
+The tests replay the tracked SymBiote and ShadowScan fixtures. The PostgreSQL
+test uses the PostgreSQL 17+ binaries on `PATH` and proves concurrent replay
+refusal and budget retention on a fresh connection. Deployed admission, Sigstore
+integration, findings intake and consumption of committed holds remain open.

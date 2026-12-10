@@ -2511,7 +2511,13 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "zeroize",
 ]
 
 [[package]]

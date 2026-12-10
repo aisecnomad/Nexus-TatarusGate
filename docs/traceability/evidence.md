@@ -3015,7 +3015,7 @@ Partial; not security-critical; components at level none.
 
 **Shows.** The first report can produce at most three holds. A later report remains subject to the hourly limit.
 
-**Does not show.** A durable scope budget shared by replicas of the deployed findings service.
+**Does not show.** Hold enforcement with a durable scope budget shared by replicas of the deployed findings service.
 
 Tests:
 - `tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities`

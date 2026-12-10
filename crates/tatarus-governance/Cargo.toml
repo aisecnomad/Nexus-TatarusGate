@@ -16,9 +16,15 @@ tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tatarus-devpki.workspace = true
+tatarus-net.workspace = true
+tempfile.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

@@ -212,7 +212,8 @@ components:
     crates:
     - tatarus-governance
     note: Signed findings validation and bounded hold decisions using independent mesh evidence.
-      Deployed intake, durable fleet state, and runtime hold enforcement remain open.
+      PostgreSQL serializes scope budgets and replay watermarks across sessions. Deployed intake
+      and runtime hold enforcement remain open.
   agentbom-compiler:
     level: primitives
     crates:

@@ -9,6 +9,9 @@ use tatarus_core::{Namespace, ScopeName, SpiffeId, TrustTier, UnixMillis};
 
 use crate::{EvidenceError, SigningPin, verify_envelope};
 
+mod postgres;
+pub use postgres::{AppliedReport, LedgerError, POSTGRES_SCHEMA, PostgresLedger};
+
 /// Signed findings media type for the gateway's findings endpoint.
 pub const PAYLOAD_TYPE: &str = "application/vnd.tatarusgate.findings.v1+json";
 /// A stale scanner result may not change fleet state.
@@ -71,6 +74,7 @@ pub struct Report {
 pub struct VerifiedReport {
     scanner: SpiffeId,
     report: Report,
+    signer_expires_at: UnixMillis,
 }
 
 /// Checks that the authenticated workload, pinned signer and report scope agree.
@@ -118,6 +122,7 @@ pub fn verify(
     Ok(VerifiedReport {
         scanner: peer.clone(),
         report,
+        signer_expires_at: pin.signer.valid_until,
     })
 }
 
@@ -231,6 +236,7 @@ impl Discovery {
             || view.scope != &self.scope
             || &report.tenant != view.tenant
             || !fresh(report.issued_at, now)
+            || now >= verified.signer_expires_at
             || report.sequence <= self.last_sequence
             || self.last_time.is_some_and(|last| now < last)
         {

@@ -3853,7 +3853,7 @@ evidence:
   tests:
   - tatarus-governance::contracts::signed_claims_cannot_hold_unattested_platform_or_over_budget_identities
   shows: The first report can produce at most three holds. A later report remains subject to the hourly limit.
-  not_shown: A durable scope budget shared by replicas of the deployed findings service.
+  not_shown: Hold enforcement with a durable scope budget shared by replicas of the deployed findings service.
 - requirement: SUP-108
   covers: partial
   tests:
