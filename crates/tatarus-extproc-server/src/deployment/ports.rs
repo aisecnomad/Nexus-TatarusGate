@@ -1,0 +1,563 @@
+//! Gates 1 to 7 for one call on one route.
+//!
+//! The ports hold the trust the call began with, so a reload between two
+//! gates cannot make a call half-decided under one Registry and half under
+//! another. Every answer is the dependency's own: this module looks things
+//! up, it does not decide.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use http::{HeaderMap, HeaderName, HeaderValue};
+use tatarus_canon::{Value, to_canonical_bytes};
+use tatarus_core::{
+    EnforcementMode, Namespace, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage,
+    TaintView, ToolName,
+};
+use tatarus_crypto::random::random_array;
+use tatarus_dispatch_record::IntentFacts;
+use tatarus_engine::{
+    EngineAllowed, EngineCallRequest, NoOpAdvisor, OutageShare, derive_arg_zones,
+};
+use tatarus_envoy::RouteAudiencePort;
+use tatarus_extproc::FactsSlot;
+use tatarus_mcp::{
+    HeaderBindings, Request, SessionId, Upstream, VerifiedToolsCall, classify, forward_tools_call,
+};
+use tatarus_pep::{
+    AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
+    PortFailure, Ports, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
+};
+use tatarus_policy::{PolicyAction, Principal, Tool, VerifiedApprovals};
+use tatarus_registry::{AgentEntry, BackendEntry, RouteEntry, ToolEntry};
+use tatarus_revocation_state::revocation::{Kind, Selector};
+use tatarus_schema::{Limits as SchemaLimits, compile};
+use tatarus_token::{Confirmation, DelegationClaims};
+use tatarus_token_service::{OAuthResourceServer, PeerBinding};
+use tatarus_wal::statement::BundleVersions;
+
+use super::response::{ContextCell, ResponseContext, RouteResponse};
+use super::{Shared, TrustState};
+use crate::gateway::RequestSink;
+use crate::peer::PresentedPeer;
+
+/// The owner of the platform floor in a bundle-version map.
+const PLATFORM: &str = "platform";
+
+/// The route and its backend, as the Registry had them when the call began.
+#[derive(Debug, Clone)]
+struct Resolved {
+    route: RouteEntry,
+    backend: BackendEntry,
+}
+
+/// The credential the caller presented, verified at gate 2.
+#[derive(Debug, Clone)]
+struct Verified {
+    claims: DelegationClaims,
+    agent: AgentEntry,
+}
+
+/// The ports of one call.
+pub struct RoutePorts {
+    shared: Arc<Shared>,
+    trust: Arc<TrustState>,
+    route: Option<Resolved>,
+    peer: Option<PresentedPeer>,
+    slot: FactsSlot,
+    context: ContextCell,
+    headers: Vec<(String, Vec<u8>)>,
+    body: Vec<u8>,
+    verified: Option<Verified>,
+    /// The tool the Engine allowed, for the dispatch-time revocation check.
+    allowed_tool: Option<ToolName>,
+}
+
+impl std::fmt::Debug for RoutePorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutePorts")
+            .field("route", &self.route.as_ref().map(|r| r.route.id.clone()))
+            .field("peer", &self.peer)
+            .field("body_bytes", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RoutePorts {
+    pub(crate) fn begin(
+        shared: Arc<Shared>,
+        trust: Arc<TrustState>,
+        route: RouteId,
+        peer: Option<PresentedPeer>,
+        slot: FactsSlot,
+    ) -> (Self, RouteResponse) {
+        let resolved = trust.registry.route(&route).and_then(|entry| {
+            trust
+                .registry
+                .backend_by_name(&entry.backend)
+                .map(|backend| Resolved {
+                    route: entry.clone(),
+                    backend: backend.clone(),
+                })
+        });
+        let context: ContextCell = Arc::new(Mutex::new(None));
+        let response = RouteResponse::new(shared.clone(), context.clone());
+        (
+            Self {
+                shared,
+                trust,
+                route: resolved,
+                peer,
+                slot,
+                context,
+                headers: Vec::new(),
+                body: Vec::new(),
+                verified: None,
+                allowed_tool: None,
+            },
+            response,
+        )
+    }
+
+    fn refuse(
+        call: &Call<'_>,
+        admitted: &Admitted<'_>,
+        reason: Reason,
+        stage: Stage,
+    ) -> EngineReply<Vec<u8>> {
+        EngineReply {
+            tag: EchoedTag::from_wire(admitted.tag().wire()),
+            answer: EngineAnswer::Refuse(
+                Refusal::new(reason, stage).with_trace(call.trace_id.clone()),
+            ),
+        }
+    }
+
+    fn refuse_with(admitted: &Admitted<'_>, refusal: Refusal) -> EngineReply<Vec<u8>> {
+        EngineReply {
+            tag: EchoedTag::from_wire(admitted.tag().wire()),
+            answer: EngineAnswer::Refuse(refusal),
+        }
+    }
+
+    /// The headers as the MCP classifier reads them; Envoy's pseudo-headers
+    /// are not HTTP header names and are left out.
+    fn header_map(&self) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in &self.headers {
+            if name.starts_with(':') {
+                continue;
+            }
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_bytes(value),
+            ) {
+                map.append(name, value);
+            }
+        }
+        map
+    }
+
+    /// The revocation selectors a call is checked against: the caller's
+    /// workload and instance, the tree, the subject, the logical agent and
+    /// the route's backend; `tool` once the Engine has named one.
+    fn selectors(&self, token: Option<&TokenFacts>, tool: Option<&ToolName>) -> Vec<Selector> {
+        let tenant = self.shared.tenant().to_owned();
+        let selector = |kind: Kind, value: String| Selector {
+            tenant: tenant.clone(),
+            kind,
+            value,
+        };
+        let mut selectors = Vec::new();
+        if let Some(peer) = &self.peer {
+            selectors.push(selector(
+                Kind::Workload,
+                peer.spiffe_id().as_str().to_owned(),
+            ));
+            if let Some(pod) = peer.pod_uid() {
+                selectors.push(selector(Kind::Instance, pod.as_str().to_owned()));
+            }
+        }
+        if let Some(token) = token {
+            selectors.push(selector(Kind::Transaction, token.txn.as_str().to_owned()));
+            selectors.push(selector(Kind::User, token.subject.to_string()));
+        }
+        if let Some(verified) = &self.verified {
+            selectors.push(selector(
+                Kind::LogicalAgent,
+                verified.agent.name.as_str().to_owned(),
+            ));
+        }
+        if let Some(resolved) = &self.route {
+            selectors.push(selector(
+                Kind::Backend,
+                resolved.backend.name.as_str().to_owned(),
+            ));
+        }
+        if let Some(tool) = tool {
+            selectors.push(selector(Kind::Tool, tool.as_str().to_owned()));
+        }
+        selectors
+    }
+
+    fn view(&self, token: Option<&TokenFacts>, tool: Option<&ToolName>) -> Port<RevocationView> {
+        let selectors = self.selectors(token, tool);
+        let tree_started = token
+            .and_then(|facts| facts.session_started_at)
+            .and_then(|at| u64::try_from(at.0).ok());
+        self.shared
+            .with_replica(|replica| replica.view(&selectors, tree_started, Instant::now()))
+            .map_err(|_blocked| PortFailure::Unavailable)
+    }
+
+    fn tool_target(tool: &ToolEntry) -> Target {
+        Target {
+            kind: TargetKind::Tool,
+            classes: tool.action_classes(),
+            effect: tool.effect(),
+        }
+    }
+
+    /// The versions of the policy bundles the decision used.
+    fn bundle_versions(&self, namespace: &Namespace) -> Option<BundleVersions> {
+        let platform = Namespace::parse(PLATFORM).ok()?;
+        let mut versions = BTreeMap::new();
+        self.shared.with_engine(|engine| {
+            let store = engine.policy_store();
+            versions.insert(platform, store.floor_version().0);
+            if let Some(team) = store.team_version(namespace) {
+                versions.insert(namespace.clone(), team.0);
+            }
+        });
+        BundleVersions::new(versions).ok()
+    }
+
+    fn idempotency_digest(
+        tool: &ToolEntry,
+        verified: &VerifiedToolsCall,
+    ) -> Option<tatarus_core::Sha256Digest> {
+        let argument = tool.idempotency_key_argument.as_deref()?;
+        let value = verified.call().arguments().get(argument)?;
+        Some(tatarus_crypto::sha256(&to_canonical_bytes(value)))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn evaluate(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> EngineReply<Vec<u8>> {
+        let trace = call.trace_id.clone();
+        let Some(resolved) = self.route.clone() else {
+            return Self::refuse(call, admitted, Reason::RouteForbidden, Stage::Validate);
+        };
+        let Some(verified) = self.verified.clone() else {
+            // Gate 2 never verified a credential: the pipeline would not
+            // have come this far, so this is the adapter's own fault.
+            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Authorize);
+        };
+        let Some(peer) = self.peer.clone() else {
+            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Authorize);
+        };
+
+        // Gate 4, first half: one strict JSON-RPC `tools/call` whose
+        // mirrored headers agree with its body.
+        let headers = self.header_map();
+        let classified = match classify(&headers, &self.body) {
+            Ok(classified) => classified,
+            Err(rejected) => return Self::refuse_with(admitted, rejected.refusal(Some(trace))),
+        };
+        let era = classified.era();
+        let session: Option<SessionId> = classified.session().cloned();
+        let Request::ToolsCall(tools_call) = classified.into_request() else {
+            return Self::refuse(
+                call,
+                admitted,
+                Reason::UnsupportedOperation,
+                Stage::Validate,
+            );
+        };
+        let Some(tool) = self
+            .trust
+            .registry
+            .tool(&resolved.backend.name, tools_call.name())
+            .cloned()
+        else {
+            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
+        };
+        let Some(input_schema) = tool.definition.get("inputSchema").cloned() else {
+            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
+        };
+        let Ok(bindings) = HeaderBindings::from_input_schema(&input_schema) else {
+            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
+        };
+        let verified_call = match tools_call.verify_headers(&headers, &bindings) {
+            Ok(verified_call) => verified_call,
+            Err(rejected) => return Self::refuse_with(admitted, rejected.refusal(Some(trace))),
+        };
+        let Ok(schema) = compile(&input_schema, &SchemaLimits::DEFAULT) else {
+            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
+        };
+        let raw_arguments =
+            to_canonical_bytes(&Value::Object(verified_call.call().arguments().clone()));
+        let (index, key) = self.shared.zones();
+        let arg_zones = match derive_arg_zones(&raw_arguments, index, key) {
+            Ok(zones) => zones,
+            Err(reason) => return Self::refuse(call, admitted, reason, Stage::Validate),
+        };
+        let Ok(operation_bytes) = random_array::<16>() else {
+            return Self::refuse(
+                call,
+                admitted,
+                Reason::DependencyUnavailable,
+                Stage::Authorize,
+            );
+        };
+        let operation = OperationId::from_random(operation_bytes);
+        let target = Self::tool_target(&tool);
+        let now = self.shared.now();
+        let config = self.shared.config();
+
+        let request = EngineCallRequest {
+            tenant_id: self.shared.tenant(),
+            trace_id: &call.trace_id,
+            txn: &verified.claims.txn,
+            principal: Principal {
+                id: verified.agent.spiffe_id.clone(),
+                entry: verified.agent.name.clone(),
+                trust_tier: verified.agent.trust_tier(),
+                autonomy_level: verified.agent.autonomy_level(),
+            },
+            action: PolicyAction::ToolsCall,
+            tool: Tool {
+                namespace: resolved.backend.namespace.clone(),
+                backend: resolved.backend.name.clone(),
+                name: tool.name.clone(),
+                classes: tool.action_classes(),
+                effect: tool.effect(),
+                server_trust_tier: resolved.backend.trust_tier(),
+                agentic: resolved.backend.agentic(),
+            },
+            schema: &schema,
+            raw_arguments_json: &raw_arguments,
+            arg_zones,
+            sub: verified.claims.sub.clone(),
+            pod: peer.pod_uid().cloned(),
+            scope: verified.claims.scope.names().cloned().collect(),
+            // No taint evidence reaches a Release 1a gateway: the tree is
+            // evaluated as fully tainted.
+            tree_taint: TaintView::Unknown,
+            record_in_task_scope: false,
+            mode: EnforcementMode::Gateway,
+            high_assurance: false,
+            hops_left: verified.claims.hops_left,
+            key_custody: self.trust.roots.custody(),
+            // No Approval Verifier: no rule is approved.
+            approved_rules: VerifiedApprovals::none(),
+            estimated_budget_units: config.estimated_units,
+            outage_share: OutageShare::CONNECTED,
+            consult_advisor: false,
+            operation_id: operation.clone(),
+            target,
+            hold_ticket_id: None,
+        };
+        let output = self
+            .shared
+            .with_engine(|engine| engine.evaluate_call(&request, &mut NoOpAdvisor, now));
+        let reply = output.into_pep_reply(EchoedTag::from_wire(admitted.tag().wire()));
+        let allowed: Allowed<EngineAllowed> = match reply.answer {
+            EngineAnswer::Allow(allowed) => allowed,
+            EngineAnswer::Refuse(refusal) => return Self::refuse_with(admitted, refusal),
+            EngineAnswer::Pause(pending) => {
+                return EngineReply {
+                    tag: reply.tag,
+                    answer: EngineAnswer::Pause(pending),
+                };
+            }
+        };
+
+        // The permit must cover the input it was evaluated on; a permit
+        // that does not is the Engine contradicting itself, and the call
+        // is refused rather than forwarded on it.
+        let rejected = |this: &Self, reason: Reason| {
+            let _released = this.shared.with_engine(|engine| {
+                engine.close_operation(&operation, tatarus_core::Outcome::Rejected, None)
+            });
+            Self::refuse(call, admitted, reason, Stage::Authorize)
+        };
+        if !allowed
+            .payload
+            .permit
+            .covers(&allowed.payload.decision_input)
+        {
+            return rejected(self, Reason::PolicyError);
+        }
+        let upstream = Upstream::new(
+            verified_call.call().revision(),
+            session.as_ref(),
+            &config.implementation,
+        );
+        let Ok(forward) = forward_tools_call(&verified_call, &upstream) else {
+            return rejected(self, Reason::PolicyError);
+        };
+        let Some(versions) = self.bundle_versions(&resolved.backend.namespace) else {
+            return rejected(self, Reason::PolicyError);
+        };
+        let revocation_seq = self.shared.with_replica(|replica| replica.head().sequence);
+        let facts = IntentFacts {
+            txn: verified.claims.txn.clone(),
+            sub: verified.claims.sub.clone(),
+            actor: verified.agent.spiffe_id.clone(),
+            backend: resolved.backend.name.clone(),
+            tool: tool.name.clone(),
+            target: resolved.backend.resource.clone(),
+            idempotency_key_digest: Self::idempotency_digest(&tool, &verified_call),
+            tool_pin: tool.pin.digest,
+            registry_version: self.trust.registry.version(),
+            policy_bundle_versions: versions,
+            revocation_seq,
+            call_deadline: now.plus(config.message_timeout),
+            approval_h: verified.claims.approval,
+        };
+        if self.slot.put(operation.clone(), facts).is_err() {
+            return rejected(self, Reason::PolicyError);
+        }
+        let context = ResponseContext {
+            request_id: verified_call.call().id().clone(),
+            era,
+            operation: operation.clone(),
+        };
+        match self.context.lock() {
+            Ok(mut guard) => *guard = Some(context),
+            Err(poisoned) => *poisoned.into_inner() = Some(context),
+        }
+        self.allowed_tool = Some(tool.name.clone());
+        let (_headers, body) = forward.into_parts();
+        EngineReply {
+            tag: reply.tag,
+            answer: EngineAnswer::Allow(Allowed {
+                operation: allowed.operation,
+                target: allowed.target,
+                payload: body,
+            }),
+        }
+    }
+}
+
+impl RequestSink for RoutePorts {
+    fn request_arrived(&mut self, headers: &[(String, Vec<u8>)], body: &[u8]) {
+        self.headers = headers.to_vec();
+        self.body = body.to_vec();
+    }
+}
+
+impl Ports<Vec<u8>> for RoutePorts {
+    /// Gate 2. The credential must be the Token Service's, issued to the
+    /// presenting workload's own Registry entry, bound to the certificate
+    /// Envoy forwarded and to its pod. A caller the Registry does not know,
+    /// or one whose certificate names no pod, presents nothing that can be
+    /// verified.
+    fn verify_token(&mut self, call: &Call<'_>) -> Port<TokenAnswer> {
+        let Some(token) = call.token.as_ref() else {
+            return Ok(TokenAnswer::Invalid);
+        };
+        let Some(peer) = &self.peer else {
+            return Ok(TokenAnswer::Invalid);
+        };
+        let Some(pod) = peer.pod_uid() else {
+            return Ok(TokenAnswer::Invalid);
+        };
+        let Some(agent) = self
+            .trust
+            .registry
+            .agent_by_spiffe_id(peer.spiffe_id())
+            .cloned()
+        else {
+            return Ok(TokenAnswer::Invalid);
+        };
+        let config = self.shared.config();
+        let server = OAuthResourceServer::new(
+            agent.resource.clone(),
+            config.issuer.clone(),
+            config.token_service.clone(),
+        );
+        let binding = PeerBinding {
+            spiffe_id: peer.spiffe_id(),
+            pod_uid: pod,
+            cnf: Confirmation::SvidThumbprint(*peer.thumbprint()),
+        };
+        match server.verify_access_token(
+            Some(token.expose()),
+            &self.trust.working_certificates,
+            &self.trust.roots,
+            &binding,
+            None,
+            self.shared.now(),
+        ) {
+            Ok(verified) => {
+                let claims = verified.into_claims();
+                let facts = TokenFacts::new(claims.txn.clone(), claims.sub.clone())
+                    .with_actor(peer.spiffe_id().clone());
+                self.verified = Some(Verified { claims, agent });
+                Ok(TokenAnswer::Valid(facts))
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "credential refused at gate 2");
+                Ok(TokenAnswer::Invalid)
+            }
+        }
+    }
+
+    fn revocation(&mut self, _call: &Call<'_>, token: Option<&TokenFacts>) -> Port<RevocationView> {
+        self.view(token, None)
+    }
+
+    fn admit(&mut self, call: &Call<'_>, _token: Option<&TokenFacts>) -> Port<AdmissionAnswer> {
+        let rate = self
+            .route
+            .as_ref()
+            .and_then(|resolved| resolved.route.rate_per_minute);
+        let now = self.shared.now();
+        Ok(
+            match self
+                .shared
+                .with_limiter(|limiter| limiter.reserve(&call.route, rate, now))
+            {
+                Ok(reservation) => AdmissionAnswer::Admitted(reservation),
+                Err(limited) => AdmissionAnswer::RateLimited {
+                    retry_after_secs: Some(limited.retry_after_secs),
+                },
+            },
+        )
+    }
+
+    fn route_rules(&mut self, _call: &Call<'_>) -> Port<RouteRules> {
+        Ok(if self.route.is_some() {
+            RouteRules::Pass
+        } else {
+            RouteRules::Fail
+        })
+    }
+
+    fn engine(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<Vec<u8>>> {
+        Ok(self.evaluate(call, admitted))
+    }
+
+    fn revocation_at_dispatch(
+        &mut self,
+        _call: &Call<'_>,
+        token: Option<&TokenFacts>,
+        _operation: &OperationId,
+        _target: &Target,
+    ) -> Port<RevocationView> {
+        let tool = self.allowed_tool.clone();
+        self.view(token, tool.as_ref())
+    }
+}
+
+impl RouteAudiencePort for RoutePorts {
+    fn route_audience(&mut self, route: &RouteId) -> Option<ResourceUri> {
+        let entry = self.trust.registry.route(route)?;
+        self.trust
+            .registry
+            .backend_by_name(&entry.backend)
+            .map(|backend| backend.resource.clone())
+    }
+}

@@ -1,0 +1,61 @@
+[package]
+name = "tatarus-extproc-server"
+description = "The processing server of Release 1a: Envoy's ext_authz and ext_proc services over gRPC on mutual TLS, running the tatarus-extproc request path for each call behind the ports a deployment supplies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "tatarus-extproc-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-net.workspace = true
+tatarus-pep.workspace = true
+tatarus-envoy = { path = "../tatarus-envoy", version = "0.1.0" }
+tatarus-extproc = { path = "../tatarus-extproc", version = "0.1.0" }
+tatarus-mcp = { path = "../tatarus-mcp", version = "0.1.0" }
+tatarus-pap = { path = "../tatarus-pap", version = "0.1.0" }
+tatarus-dispatch-record = { path = "../tatarus-dispatch-record", version = "0.1.0" }
+tatarus-engine = { path = "../tatarus-engine", version = "0.1.0" }
+tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
+tatarus-policy = { path = "../tatarus-policy", version = "0.1.0" }
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tatarus-revocation.workspace = true
+tatarus-revocation-state.workspace = true
+tatarus-revocation-api = { path = "../tatarus-revocation-api", version = "0.1.0" }
+tatarus-schema = { path = "../tatarus-schema", version = "0.1.0" }
+tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
+tatarus-token-service = { path = "../tatarus-token-service", version = "0.1.0" }
+tatarus-trust.workspace = true
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+prost.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+tatarus-canon.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+hyper-util.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

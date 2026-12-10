@@ -1,0 +1,723 @@
+//! The files the processing server reads, and the checks each passes before
+//! anything it says is used.
+//!
+//! Every file is opened once and checked on the open handle, so a check
+//! describes the bytes that are then read and not whatever the path names a
+//! moment later. Every read is bounded by what the file's consumer accepts.
+//!
+//! [`Inputs`] holds the signed state: the trust roots, pinned by the digest
+//! the operator gives; the Registry, which only moves forward under its own
+//! [`VersionGuard`]; the Token Service's working certificates; and the
+//! platform policy bundle, which only moves forward under the policy
+//! loader's guard and floor record ([`EngineBundleLoader`]). The bundle must
+//! have been proved against the Cedar schema that `tatarus-pap` generates
+//! from the Registry being served (`POL-021`): a Registry whose tools changed
+//! needs a policy bundle signed for them.
+//!
+//! [`load_node_signer`] reads the node's audit key and the chain that
+//! certifies it. A key in a file has none of the protection that hardware
+//! custody promises the records it signs, so it is refused when its chain
+//! says hardware.
+
+use std::fs::{File, Metadata};
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rustix::fs::{Mode, OFlags};
+use tatarus_canon::{Limits, ParseAsError, parse_as};
+use tatarus_core::{KeyCustody, PodUid, Sha256Digest, SpiffeId, TrustDomain, UnixMillis};
+use tatarus_crypto::dsse::Envelope;
+use tatarus_crypto::{KeyError, PublicKey, SignatureAlgorithm};
+use tatarus_net::WorkloadIdentity;
+use tatarus_pap::{
+    BundleLoadError, EngineBundleLoader, PolicyBundleKind, SchemaGenError, generate_policy_schema,
+    verify_policy_bundle_envelope,
+};
+use tatarus_policy::{
+    ANNOTATION_SEMANTICS, BundleSource, BundleVersion, LoadError as PolicyLoadError, PlatformFloor,
+    PolicySchema, PolicyStore, SchemaError, StoreError, TeamPolicy,
+};
+use tatarus_registry::{MAX_ENVELOPE_BYTES, Registry, RegistryError};
+use tatarus_trust::{
+    MAX_STATEMENT_BYTES, NodeChain, RollbackError, TrustRoots, TrustRootsError, VersionGuard,
+};
+use tatarus_wal::{NodeSigner, SignerError};
+use zeroize::Zeroizing;
+
+use crate::deployment::TrustState;
+
+/// The largest trust-roots document, working-certificate set or node chain
+/// the server reads. Each is a few kilobytes.
+pub const MAX_SMALL_FILE_BYTES: u64 = 1 << 20;
+
+/// The length of an Ed25519 seed or public key file: the raw 32 bytes.
+pub const KEY_FILE_BYTES: usize = 32;
+
+/// The Registry's version guard, in the state directory.
+pub const REGISTRY_VERSION_FILE: &str = "registry-versions.json";
+
+/// The policy loader's version guard, in the state directory. Its floor
+/// record sits beside it.
+pub const POLICY_VERSION_FILE: &str = "policy-versions.json";
+
+/// A policy bundle envelope is shallow: a payload type, a payload and a few
+/// signatures. The limits are the policy loader's own.
+const BUNDLE_ENVELOPE_LIMITS: Limits = Limits::new(MAX_STATEMENT_BYTES, 64, 1_000_000);
+
+/// Why a file was not read.
+#[derive(Debug, thiserror::Error)]
+pub enum FileError {
+    /// The file could not be opened or read.
+    #[error("read {}: {source}", .path.display())]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// What the operating system said.
+        #[source]
+        source: io::Error,
+    },
+    /// The path does not name a regular file.
+    #[error("{} is not a regular file", .path.display())]
+    NotRegular {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The file is larger than its consumer accepts.
+    #[error("{} is larger than {limit} bytes", .path.display())]
+    TooLarge {
+        /// The file.
+        path: PathBuf,
+        /// The largest size accepted.
+        limit: u64,
+    },
+    /// A key file is not exactly the length of a key.
+    #[error("{} is {found} bytes; a key file holds exactly {KEY_FILE_BYTES}", .path.display())]
+    KeyLength {
+        /// The file.
+        path: PathBuf,
+        /// Its length.
+        found: u64,
+    },
+    /// A key file changed length between the check on its handle and the
+    /// read.
+    #[error("{} changed while it was read", .path.display())]
+    Changed {
+        /// The file.
+        path: PathBuf,
+    },
+    /// A secret file can be read by someone other than its owner, or is owned
+    /// by another user than this process's.
+    #[error(
+        "{} has mode {mode:03o} and owner {owner}; a secret file must belong to this process's user \
+         (uid {expected_owner}) and be readable by it alone (chmod 0600), and a secret that others \
+         could read must be rotated",
+        .path.display()
+    )]
+    Exposed {
+        /// The file.
+        path: PathBuf,
+        /// Its permission bits.
+        mode: u32,
+        /// Its owner.
+        owner: u32,
+        /// This process's effective user.
+        expected_owner: u32,
+    },
+    /// A secret file has more than one name, so removing it would not remove
+    /// the secret.
+    #[error("{} has {links} links; a secret file must have exactly one", .path.display())]
+    Links {
+        /// The file.
+        path: PathBuf,
+        /// How many names it has.
+        links: u64,
+    },
+}
+
+impl FileError {
+    fn io(path: &Path) -> impl FnOnce(io::Error) -> Self + '_ {
+        move |source| Self::Io {
+            path: path.to_owned(),
+            source,
+        }
+    }
+}
+
+/// Opens `path` for reading without waiting on it.
+///
+/// Opening a named pipe for reading waits until something opens it for
+/// writing, and some devices wait too: a path that names one would hang the
+/// server's start where it should be refused. The flag changes nothing for a
+/// regular file, which is the only kind a caller goes on to read.
+fn open_input(path: &Path) -> Result<File, FileError> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    rustix::fs::open(path, flags, Mode::empty())
+        .map(File::from)
+        .map_err(|errno| FileError::io(path)(io::Error::from(errno)))
+}
+
+/// Opens `path` and checks, on the handle, that it is a regular file of at
+/// most `limit` bytes.
+fn open_regular(path: &Path, limit: u64) -> Result<(File, Metadata), FileError> {
+    let file = open_input(path)?;
+    let metadata = file.metadata().map_err(FileError::io(path))?;
+    if !metadata.is_file() {
+        return Err(FileError::NotRegular {
+            path: path.to_owned(),
+        });
+    }
+    if metadata.len() > limit {
+        return Err(FileError::TooLarge {
+            path: path.to_owned(),
+            limit,
+        });
+    }
+    Ok((file, metadata))
+}
+
+/// Reads an opened file to its end, refusing one that grows past `limit`
+/// while it is read.
+fn read_rest(file: File, path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
+    let mut contents = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut contents)
+        .map_err(FileError::io(path))?;
+    if u64::try_from(contents.len()).unwrap_or(u64::MAX) > limit {
+        return Err(FileError::TooLarge {
+            path: path.to_owned(),
+            limit,
+        });
+    }
+    Ok(contents)
+}
+
+/// Reads a regular file of at most `limit` bytes.
+///
+/// # Errors
+/// Returns [`FileError`] when the file cannot be read, is not a regular file
+/// or is larger than `limit`.
+pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
+    let (file, _) = open_regular(path, limit)?;
+    read_rest(file, path, limit)
+}
+
+/// Reads a raw Ed25519 public key: a file of exactly 32 bytes.
+///
+/// # Errors
+/// Returns [`LoadError::File`] when the file cannot be read or is not 32
+/// bytes long, and [`LoadError::Key`] when the bytes are not a public key.
+pub fn read_public_key(path: &Path) -> Result<PublicKey, LoadError> {
+    let (mut file, _) = open_key_file(path)?;
+    let mut bytes = [0_u8; KEY_FILE_BYTES];
+    read_exactly(&mut file, path, &mut bytes)?;
+    Ok(PublicKey::from_bytes(SignatureAlgorithm::Ed25519, &bytes)?)
+}
+
+/// Reads a raw Ed25519 seed: a file of exactly 32 bytes that belongs to this
+/// process's user, that no one else may read or write, and that has one name.
+///
+/// The checks are the ones `tatarusctl` applies to its signing keys, with
+/// read access by group and others refused as well: a seed that others could
+/// read is already theirs. The seed is read straight into memory that is
+/// wiped when it is dropped.
+///
+/// # Errors
+/// Returns [`FileError`] when any check fails or the file cannot be read.
+pub fn read_seed(path: &Path) -> Result<Zeroizing<[u8; KEY_FILE_BYTES]>, FileError> {
+    let (mut file, metadata) = open_key_file(path)?;
+    let expected_owner = rustix::process::geteuid().as_raw();
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o077 != 0 || metadata.uid() != expected_owner {
+        return Err(FileError::Exposed {
+            path: path.to_owned(),
+            mode,
+            owner: metadata.uid(),
+            expected_owner,
+        });
+    }
+    if metadata.nlink() != 1 {
+        return Err(FileError::Links {
+            path: path.to_owned(),
+            links: metadata.nlink(),
+        });
+    }
+    let mut seed = Zeroizing::new([0_u8; KEY_FILE_BYTES]);
+    read_exactly(&mut file, path, seed.as_mut())?;
+    Ok(seed)
+}
+
+/// Opens a key file and checks, on the handle, that it is a regular file of
+/// exactly [`KEY_FILE_BYTES`].
+fn open_key_file(path: &Path) -> Result<(File, Metadata), FileError> {
+    let file = open_input(path)?;
+    let metadata = file.metadata().map_err(FileError::io(path))?;
+    if !metadata.is_file() {
+        return Err(FileError::NotRegular {
+            path: path.to_owned(),
+        });
+    }
+    if metadata.len() != u64::try_from(KEY_FILE_BYTES).unwrap_or(u64::MAX) {
+        return Err(FileError::KeyLength {
+            path: path.to_owned(),
+            found: metadata.len(),
+        });
+    }
+    Ok((file, metadata))
+}
+
+/// Fills `buffer` from `file` and checks that nothing follows, so a key file
+/// that changed length after it was opened is refused.
+fn read_exactly(file: &mut File, path: &Path, buffer: &mut [u8]) -> Result<(), FileError> {
+    let changed = || FileError::Changed {
+        path: path.to_owned(),
+    };
+    file.read_exact(buffer).map_err(|source| {
+        if source.kind() == io::ErrorKind::UnexpectedEof {
+            changed()
+        } else {
+            FileError::io(path)(source)
+        }
+    })?;
+    let mut more = [0_u8; 1];
+    match file.read(&mut more) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(changed()),
+        Err(source) => Err(FileError::io(path)(source)),
+    }
+}
+
+/// Why the signed state was not loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// A file was not read.
+    #[error(transparent)]
+    File(#[from] FileError),
+    /// The trust roots are not the pinned document, or are not well formed.
+    #[error("trust roots: {0}")]
+    TrustRoots(#[from] TrustRootsError),
+    /// The trust roots are for another trust domain than the one configured.
+    #[error("the trust roots are for {found}, not {expected}")]
+    TrustDomain {
+        /// The trust domain configured.
+        expected: TrustDomain,
+        /// The trust domain of the roots.
+        found: TrustDomain,
+    },
+    /// A version guard could not be opened.
+    #[error("version guard {}: {source}", .path.display())]
+    Guard {
+        /// The state file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: RollbackError,
+    },
+    /// The Registry was refused.
+    #[error("registry: {0}")]
+    Registry(#[from] RegistryError),
+    /// The working certificates are not a JSON array of DSSE envelopes.
+    #[error("working certificates: {0}")]
+    WorkingCertificates(serde_json::Error),
+    /// The working-certificate set is empty, so no credential could verify.
+    #[error("the working-certificate set is empty: no credential could verify")]
+    NoWorkingCertificates,
+    /// The Cedar schema could not be generated from the Registry.
+    #[error("the policy schema of registry version {version}: {source}")]
+    SchemaGeneration {
+        /// The Registry's version.
+        version: u64,
+        /// Why.
+        #[source]
+        source: SchemaGenError,
+    },
+    /// The policy bundle envelope is not well formed.
+    #[error("policy bundle: {0}")]
+    BundleEnvelope(ParseAsError),
+    /// The policy bundle was refused.
+    #[error("policy bundle: {0}")]
+    Bundle(#[from] BundleLoadError),
+    /// The bundle is a standalone team bundle, not a platform bundle.
+    #[error("policy bundle: a platform bundle is required, with the floor and every team")]
+    NotPlatformBundle,
+    /// The bundle uses annotation semantics this Engine does not implement.
+    #[error("policy bundle: annotation semantics {found} is not {ANNOTATION_SEMANTICS}")]
+    AnnotationSemantics {
+        /// The bundle's.
+        found: u32,
+    },
+    /// The bundle was proved against another schema than the one the Registry
+    /// being served generates (`POL-021`).
+    #[error(
+        "policy bundle version {bundle_version} was proved against another Cedar schema than the one \
+         registry version {registry_version} generates; sign a bundle for this Registry's tools"
+    )]
+    SchemaMismatch {
+        /// The Registry's version.
+        registry_version: u64,
+        /// The bundle's version.
+        bundle_version: u64,
+    },
+    /// The bundle's schema text is not a valid policy schema.
+    #[error("policy bundle schema: {0}")]
+    Schema(#[from] SchemaError),
+    /// A policy in the bundle did not load.
+    #[error("policy bundle: the policies of {owner}: {source}")]
+    Policy {
+        /// The floor, or the team's namespace.
+        owner: String,
+        /// Why.
+        #[source]
+        source: PolicyLoadError,
+    },
+    /// The floor and teams do not make a policy store.
+    #[error("policy bundle: {0}")]
+    Store(#[from] StoreError),
+    /// The policy loader accepted another bundle than the one read here.
+    #[error("the policy loader accepted another payload than the one read")]
+    PolicyDigest,
+    /// A key is not a valid key.
+    #[error("key: {0}")]
+    Key(#[from] KeyError),
+    /// The node chain is not a JSON node chain.
+    #[error("node chain: {0}")]
+    NodeChain(serde_json::Error),
+    /// The node signer was refused.
+    #[error("node signer: {0}")]
+    Signer(#[from] SignerError),
+    /// A file key under a chain of hardware custody.
+    #[error(
+        "the node chain claims hardware custody, but the node key was read from a file; a file key \
+         may sign only under evaluation custody"
+    )]
+    FileKeyUnderHardwareCustody,
+    /// The node chain certifies the audit key for another workload than the
+    /// one this node presents.
+    #[error(
+        "the node chain certifies the audit key for {chain}, but this workload is {workload}; every \
+         write-ahead log replica would refuse its records"
+    )]
+    NodeOfAnotherWorkload {
+        /// The workload the chain names.
+        chain: SpiffeId,
+        /// The workload this node presents.
+        workload: SpiffeId,
+    },
+    /// The node chain certifies the audit key for another pod than the one
+    /// this node's certificate names.
+    #[error(
+        "the node chain certifies the audit key for pod {chain}, but this workload's certificate \
+         names {}; every write-ahead log replica would refuse its records",
+        workload.as_ref().map_or("no pod", PodUid::as_str)
+    )]
+    NodeOfAnotherPod {
+        /// The pod the chain names.
+        chain: PodUid,
+        /// The pod this node's certificate names, if any.
+        workload: Option<PodUid>,
+    },
+}
+
+/// Where the signed state is, and the digest that pins the trust roots.
+#[derive(Debug, Clone)]
+pub struct InputPaths {
+    /// The signed trust-roots document.
+    pub trust_roots: PathBuf,
+    /// The SHA-256 the trust-roots document must have.
+    pub trust_roots_sha256: Sha256Digest,
+    /// The signed Registry envelope.
+    pub registry: PathBuf,
+    /// The Token Service's published working certificates: a JSON array of
+    /// DSSE envelopes.
+    pub working_certificates: PathBuf,
+    /// The signed platform policy bundle envelope.
+    pub policy_bundle: PathBuf,
+    /// A directory only this service's user can write, which survives a
+    /// restart: the version guards and the floor record live here.
+    pub state_directory: PathBuf,
+}
+
+/// The signed state, the guards that keep it moving forward, and the
+/// policy bundle the Engine runs.
+#[derive(Debug)]
+pub struct Inputs {
+    paths: InputPaths,
+    trust_domain: TrustDomain,
+    registry_guard: VersionGuard,
+    policy: EngineBundleLoader,
+    /// The schema text the running bundle was proved against.
+    policy_schema: String,
+}
+
+/// What [`Inputs::open`] hands the deployment.
+#[derive(Debug)]
+pub struct Loaded {
+    /// The trust the deployment starts with.
+    pub trust: TrustState,
+    /// The policy store the Engine starts with.
+    pub policy: PolicyStore,
+}
+
+impl Inputs {
+    /// Reads and checks the signed state, for a server in `trust_domain`.
+    ///
+    /// The Registry's guard accepts the Registry as soon as it verifies; the
+    /// policy loader's guard and floor record accept the bundle only once the
+    /// bundle has been checked against the Registry's schema and its policy
+    /// store has been built.
+    ///
+    /// # Errors
+    /// Returns [`LoadError`] for the first file or check that fails.
+    pub fn open(
+        paths: InputPaths,
+        trust_domain: TrustDomain,
+        now: UnixMillis,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let roots = load_roots(&paths, &trust_domain)?;
+        let registry_guard = open_guard(&paths.state_directory.join(REGISTRY_VERSION_FILE))?;
+        let policy_state = paths.state_directory.join(POLICY_VERSION_FILE);
+        let mut policy =
+            EngineBundleLoader::open(trust_domain.clone(), roots.clone(), &policy_state)?;
+        let trust = load_trust(&paths, roots, &registry_guard, now)?;
+        let schema = registry_schema(&trust.registry)?;
+
+        let bytes = read_file(
+            &paths.policy_bundle,
+            u64::try_from(MAX_STATEMENT_BYTES).unwrap_or(u64::MAX),
+        )?;
+        let envelope: Envelope =
+            parse_as(&bytes, &BUNDLE_ENVELOPE_LIMITS).map_err(LoadError::BundleEnvelope)?;
+        let (store, digest) = build_policy_store(&envelope, &trust, &schema, &trust_domain, now)?;
+        // Only now does the bundle reach the loader, which advances its guard
+        // and floor record: everything this server needs from the bundle is
+        // already in hand, so a refusal from here on leaves nothing half
+        // accepted that the server would run.
+        policy.apply_envelope(&envelope, now)?;
+        if policy
+            .active()
+            .map(tatarus_pap::ActiveBundle::payload_digest)
+            != Some(digest)
+        {
+            return Err(LoadError::PolicyDigest);
+        }
+        Ok((
+            Self {
+                paths,
+                trust_domain,
+                registry_guard,
+                policy,
+                policy_schema: schema.text().to_owned(),
+            },
+            Loaded {
+                trust,
+                policy: store,
+            },
+        ))
+    }
+
+    /// Reads the trust roots, the Registry and the working certificates
+    /// again, with the checks [`Self::open`] applies, for `SIGHUP`.
+    ///
+    /// The policy bundle is not read again: the running bundle stays, and a
+    /// Registry whose tools need another schema than the one it was proved
+    /// against is refused. The Registry's guard has then accepted its
+    /// version, so the next start needs a bundle signed for its tools.
+    ///
+    /// # Errors
+    /// Returns [`LoadError`] for the first file or check that fails.
+    pub fn reload_trust(&self, now: UnixMillis) -> Result<TrustState, LoadError> {
+        let roots = load_roots(&self.paths, &self.trust_domain)?;
+        let trust = load_trust(&self.paths, roots, &self.registry_guard, now)?;
+        let schema = registry_schema(&trust.registry)?;
+        if schema.text() != self.policy_schema {
+            return Err(LoadError::SchemaMismatch {
+                registry_version: trust.registry.version(),
+                bundle_version: self.policy_version().map_or(0, |version| version.0),
+            });
+        }
+        Ok(trust)
+    }
+
+    /// The version of the policy bundle the Engine runs.
+    #[must_use]
+    pub fn policy_version(&self) -> Option<BundleVersion> {
+        self.policy.running_version()
+    }
+
+    /// The trust domain the state is for.
+    #[must_use]
+    pub fn trust_domain(&self) -> &TrustDomain {
+        &self.trust_domain
+    }
+}
+
+fn open_guard(path: &Path) -> Result<VersionGuard, LoadError> {
+    VersionGuard::open(path).map_err(|source| LoadError::Guard {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn load_roots(paths: &InputPaths, trust_domain: &TrustDomain) -> Result<TrustRoots, LoadError> {
+    let bytes = read_file(&paths.trust_roots, MAX_SMALL_FILE_BYTES)?;
+    let roots = TrustRoots::load(&bytes, &paths.trust_roots_sha256)?;
+    if roots.trust_domain() != trust_domain {
+        return Err(LoadError::TrustDomain {
+            expected: trust_domain.clone(),
+            found: roots.trust_domain().clone(),
+        });
+    }
+    Ok(roots)
+}
+
+fn load_trust(
+    paths: &InputPaths,
+    roots: TrustRoots,
+    guard: &VersionGuard,
+    now: UnixMillis,
+) -> Result<TrustState, LoadError> {
+    let bytes = read_file(
+        &paths.registry,
+        u64::try_from(MAX_ENVELOPE_BYTES).unwrap_or(u64::MAX),
+    )?;
+    let registry = Registry::load(&bytes, &roots, guard, now)?;
+    let bytes = read_file(&paths.working_certificates, MAX_SMALL_FILE_BYTES)?;
+    let working_certificates: Vec<Envelope> =
+        serde_json::from_slice(&bytes).map_err(LoadError::WorkingCertificates)?;
+    if working_certificates.is_empty() {
+        return Err(LoadError::NoWorkingCertificates);
+    }
+    Ok(TrustState {
+        registry,
+        roots,
+        working_certificates,
+    })
+}
+
+fn registry_schema(registry: &Registry) -> Result<PolicySchema, LoadError> {
+    generate_policy_schema(registry).map_err(|source| LoadError::SchemaGeneration {
+        version: registry.version(),
+        source,
+    })
+}
+
+/// Verifies the bundle and builds the policy store it describes, with the
+/// checks and the loading the policy loader applies, and the check that the
+/// bundle was proved against `schema`. Nothing here changes state.
+fn build_policy_store(
+    envelope: &Envelope,
+    trust: &TrustState,
+    schema: &PolicySchema,
+    trust_domain: &TrustDomain,
+    now: UnixMillis,
+) -> Result<(PolicyStore, Sha256Digest), LoadError> {
+    let (document, verified) = verify_policy_bundle_envelope(envelope, &trust.roots, now)?;
+    if document.annotation_semantics != ANNOTATION_SEMANTICS {
+        return Err(LoadError::AnnotationSemantics {
+            found: document.annotation_semantics,
+        });
+    }
+    let PolicyBundleKind::Platform {
+        floor_cedar, teams, ..
+    } = document.kind
+    else {
+        return Err(LoadError::NotPlatformBundle);
+    };
+    if document.policy_schema != schema.text() {
+        return Err(LoadError::SchemaMismatch {
+            registry_version: trust.registry.version(),
+            bundle_version: document.version,
+        });
+    }
+    let version = BundleVersion(document.version);
+    let bundle_schema = PolicySchema::parse(&document.policy_schema)?;
+    let floor = PlatformFloor::load(&BundleSource {
+        annotation_semantics: document.annotation_semantics,
+        version,
+        schema: &bundle_schema,
+        policies: &floor_cedar,
+    })
+    .map_err(|source| LoadError::Policy {
+        owner: "the platform floor".to_owned(),
+        source,
+    })?;
+    let mut loaded = Vec::with_capacity(teams.len());
+    for team in teams {
+        let policy = TeamPolicy::load(
+            team.namespace.clone(),
+            &BundleSource {
+                annotation_semantics: document.annotation_semantics,
+                version,
+                schema: &bundle_schema,
+                policies: &team.cedar,
+            },
+        )
+        .map_err(|source| LoadError::Policy {
+            owner: format!("team {}", team.namespace.as_str()),
+            source,
+        })?;
+        loaded.push(policy);
+    }
+    let store = PolicyStore::new(trust_domain.clone(), floor, loaded)?;
+    Ok((store, verified.payload_digest()))
+}
+
+/// Reads the node's audit key from `seed` and its chain from `chain`, and
+/// checks that the chain certifies the key at `now` under `roots`.
+///
+/// # Errors
+/// Returns [`LoadError`] when a file is refused, the chain does not certify
+/// the key, or the chain claims hardware custody for a key held in a file.
+pub fn load_node_signer(
+    seed: &Path,
+    chain: &Path,
+    roots: &TrustRoots,
+    now: UnixMillis,
+) -> Result<NodeSigner, LoadError> {
+    let seed = read_seed(seed)?;
+    let key = tatarus_revocation_state::signing_key_from_seed(&seed)?;
+    let bytes = read_file(chain, MAX_SMALL_FILE_BYTES)?;
+    let chain: NodeChain = serde_json::from_slice(&bytes).map_err(LoadError::NodeChain)?;
+    let signer = NodeSigner::new(Arc::new(key), chain, roots, now)?;
+    // Hardware custody tells every verifier that the chain's keys are held
+    // where they cannot be copied, and verifiers accept high-impact records
+    // on the strength of it. A key read from a file can be copied by whoever
+    // reads the file, so it signs only what evaluation custody permits.
+    if signer.custody() != KeyCustody::Evaluation {
+        return Err(LoadError::FileKeyUnderHardwareCustody);
+    }
+    Ok(signer)
+}
+
+/// Refuses an audit key that `workload` could not write records with.
+///
+/// A write-ahead log replica takes a record only from the workload its
+/// key's certificate names, and only from the pod that certificate names
+/// where it names one. A node whose chain names another workload or pod
+/// would start, answer Envoy and then fail every call at its intent; this
+/// says why before anything is served.
+///
+/// # Errors
+/// Returns [`LoadError::NodeOfAnotherWorkload`] or
+/// [`LoadError::NodeOfAnotherPod`].
+pub fn check_node_identity(
+    signer: &NodeSigner,
+    workload: &WorkloadIdentity,
+) -> Result<(), LoadError> {
+    if signer.subject() != workload.spiffe_id() {
+        return Err(LoadError::NodeOfAnotherWorkload {
+            chain: signer.subject().clone(),
+            workload: workload.spiffe_id().clone(),
+        });
+    }
+    if let Some(pod) = signer.writer().pod_uid()
+        && workload.pod_uid() != Some(pod)
+    {
+        return Err(LoadError::NodeOfAnotherPod {
+            chain: pod.clone(),
+            workload: workload.pod_uid().cloned(),
+        });
+    }
+    Ok(())
+}
