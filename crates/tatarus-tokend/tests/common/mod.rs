@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -130,6 +130,66 @@ pub(crate) struct Workload {
     pub(crate) thumbprint: Sha256Digest,
 }
 
+// ---- The process's own log --------------------------------------------------------------------
+
+/// A writer that keeps what the process logs.
+#[derive(Clone, Default)]
+pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+static LOG: OnceLock<Captured> = OnceLock::new();
+
+/// Installs the service's own logger for this test binary, once. It is process-wide because the
+/// endpoint answers from tasks on other threads; a test finds its own lines by the trace
+/// identifier its refusal carries.
+pub(crate) fn install_log() -> &'static Captured {
+    LOG.get_or_init(|| {
+        let captured = Captured::default();
+        tracing::subscriber::set_global_default(tatarus_tokend::log::Log::new(captured.clone()))
+            .ok();
+        captured
+    })
+}
+
+/// Every line the process has logged so far.
+pub(crate) fn logged() -> Vec<String> {
+    let bytes = install_log().0.lock().unwrap().clone();
+    String::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The one line logged for the refusal that carries `trace`.
+pub(crate) fn line_for(trace: &str) -> String {
+    let lines: Vec<String> = logged()
+        .into_iter()
+        .filter(|line| line.contains(trace))
+        .collect();
+    assert_eq!(lines.len(), 1, "lines for trace {trace}: {lines:#?}");
+    lines.into_iter().next().unwrap()
+}
+
+/// The trace identifier a refusal was given.
+pub(crate) fn trace_of(body: &Bytes) -> String {
+    refusal(body)
+        .trace_id
+        .expect("a refusal carries a trace identifier")
+        .as_str()
+        .to_owned()
+}
+
 pub(crate) struct Harness {
     pub(crate) ca: DevCa,
     pub(crate) clock: Arc<ManualClock>,
@@ -215,6 +275,7 @@ impl Harness {
     }
 
     pub(crate) async fn start() -> Self {
+        install_log();
         let dir = TempDir::new().unwrap();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
         let ca = DevCa::generate(&domain).unwrap();

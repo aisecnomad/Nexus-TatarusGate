@@ -96,3 +96,27 @@ pub(crate) fn refusal_for(error: &MintError, trace: Option<TraceId>) -> Refusal 
         ..Refusal::new(reason, stage)
     }
 }
+
+/// What decided a refusal, carried on its response so that the endpoint can log it in one place.
+///
+/// A response extension is not sent: the caller is told the [`Refusal`] and nothing here.
+#[derive(Debug, Clone)]
+pub(crate) struct Refused {
+    pub(crate) reason: Reason,
+    pub(crate) stage: Stage,
+    pub(crate) trace: Option<TraceId>,
+    /// The service's own account of the check that failed, for the refusal of a mint.
+    pub(crate) detail: Option<String>,
+}
+
+/// The longest account of a failed check that is logged. No variant of [`MintError`] writes
+/// text a caller chose, but the bound does not depend on that staying so.
+const DETAIL_MAX: usize = 256;
+
+/// `error` as the operator is told it, cut to [`DETAIL_MAX`] bytes.
+pub(crate) fn detail_of(error: &MintError) -> String {
+    let mut text = error.to_string();
+    let end = text.floor_char_boundary(DETAIL_MAX);
+    text.truncate(end);
+    text
+}

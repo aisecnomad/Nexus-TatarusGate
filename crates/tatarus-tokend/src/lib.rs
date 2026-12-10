@@ -25,12 +25,14 @@ pub mod feed;
 pub mod log;
 pub mod mintlog;
 pub(crate) mod refusal;
+pub mod refusals;
 pub mod replay;
 pub mod revocation;
 pub mod server;
 pub use tatarus_token_api::wire;
 
 pub use mintlog::{MintLog, MintLogUnavailable, WalMintLog};
+pub use refusals::{REFUSAL_LINES_PER_WINDOW, REFUSAL_WINDOW_SECS};
 pub use replay::MemoryReplayStore;
 pub use revocation::{ReplicaView, RevocationSource, StaleRevocation};
 pub use server::{EndpointParts, TokenEndpoint, serve};

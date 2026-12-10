@@ -22,6 +22,7 @@ use serde_json::Value;
 use tatarus_core::{Clock, Namespace, Reason, Subject, UnixMillis, UserHandle};
 use tatarus_crypto::{b64_encode, sha256};
 use tatarus_token_service::RevocationSelector;
+use tatarus_tokend::REFUSAL_LINES_PER_WINDOW;
 use tatarus_tokend::wire::{
     ConfirmationBody, EXCHANGE_PATH, FEDERATED_ROOT_PATH, FederatedRootBody, FlowBody, HEALTH_PATH,
     HealthBody, ProviderBody, ROOT_PATH, SessionBody, TOKEN_EXCHANGE_GRANT, TokenResponse,
@@ -272,6 +273,142 @@ async fn a_token_is_withheld_when_its_record_cannot_be_made_durable() {
     assert!(!text.contains("eyJ"), "{text}");
     assert_fixed_refusal(&body);
     assert!(world.harness.records().is_empty());
+}
+
+#[tokio::test]
+async fn a_refusal_is_logged_under_the_trace_the_caller_was_given_and_without_what_it_sent() {
+    let world = World::start().await;
+    let stranger = &world.stranger;
+    // The body says something that must not reach the log, whoever it is addressed to.
+    let body = br#"{"client_id":"marker-client-4f9d2c","note":"marker-body-7a1e"}"#.to_vec();
+    let (status, answer) = world
+        .harness
+        .send(stranger, Method::POST, ROOT_PATH, body)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let line = line_for(&trace_of(&answer));
+    assert!(line.contains("level=INFO"), "{line}");
+    assert!(line.contains("reason=\"route_forbidden\""), "{line}");
+    assert!(line.contains("stage=\"gate3\""), "{line}");
+    assert!(line.contains("route=\"root\""), "{line}");
+    assert!(
+        line.contains(&format!("peer=\"{}\"", stranger.id)),
+        "{line}"
+    );
+    assert!(!line.contains("marker-"), "{line}");
+}
+
+#[tokio::test]
+async fn a_refused_mint_is_logged_with_the_check_that_failed_and_not_the_token() {
+    let world = World::start().await;
+    let root = world.root().await;
+    world
+        .harness
+        .revoke(RevocationSelector::Subject(Subject::Service(spiffe(
+            "finance",
+            "scheduler",
+        ))));
+    let (status, answer) = world
+        .harness
+        .post(
+            &world.specialist,
+            EXCHANGE_PATH,
+            &exchange_body(root.access_token.clone(), None),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(refusal(&answer).reason, Reason::Revoked);
+
+    let line = line_for(&trace_of(&answer));
+    assert!(line.contains("reason=\"revoked\""), "{line}");
+    assert!(line.contains("route=\"exchange\""), "{line}");
+    assert!(
+        line.contains(&format!("peer=\"{}\"", world.specialist.id)),
+        "{line}"
+    );
+    // The operator is told which check failed. The caller was told only the reason.
+    assert!(line.contains(" detail=\""), "{line}");
+    // The token it was sent is a credential, and the line is not a place for one.
+    assert!(!line.contains(&root.access_token), "{line}");
+    assert!(!line.contains("eyJ"), "{line}");
+}
+
+#[tokio::test]
+async fn a_request_for_a_route_that_does_not_exist_is_logged_without_the_path() {
+    let world = World::start().await;
+    let (status, answer) = world
+        .harness
+        .send(
+            &world.edge,
+            Method::GET,
+            "/v1/token/marker-path-5c1b",
+            Vec::new(),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status}");
+    let line = line_for(&trace_of(&answer));
+    assert!(line.contains("route=\"unknown\""), "{line}");
+    assert!(line.contains("reason=\"unsupported_operation\""), "{line}");
+    assert!(!line.contains("marker-"), "{line}");
+}
+
+#[tokio::test]
+async fn a_refusal_that_a_dependency_caused_is_logged_as_a_warning() {
+    let world = World::start().await;
+    world.harness.set_fresh(false);
+    let (status, answer) = world
+        .harness
+        .post(&world.edge, ROOT_PATH, &root_body(sha256(b"planner"), 1))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal(&answer).reason, Reason::StaleFreshness);
+    let line = line_for(&trace_of(&answer));
+    assert!(line.contains("level=WARN"), "{line}");
+    assert!(line.contains("reason=\"stale_freshness\""), "{line}");
+}
+
+#[tokio::test]
+async fn a_flood_of_refusals_from_one_peer_writes_a_bounded_number_of_lines() {
+    let world = World::start().await;
+    let limit = usize::try_from(REFUSAL_LINES_PER_WINDOW).unwrap();
+    let requests = limit * 4;
+    let mut traces = Vec::new();
+    for _ in 0..requests {
+        let (status, answer) = world
+            .harness
+            .send(&world.stranger, Method::POST, ROOT_PATH, b"{}".to_vec())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        traces.push(trace_of(&answer));
+    }
+    // Every caller was told, and refused; the log is what is limited.
+    let lines = logged();
+    let written: Vec<&String> = lines
+        .iter()
+        .filter(|line| traces.iter().any(|trace| line.contains(trace.as_str())))
+        .collect();
+    // The loop can straddle the end of a window, so two windows' worth is the most.
+    assert!(!written.is_empty(), "no refusal was logged");
+    assert!(
+        written.len() <= 2 * limit,
+        "{} lines for {requests} refusals",
+        written.len()
+    );
+    assert!(
+        written.len() < requests,
+        "every refusal of a flood was written"
+    );
+    // The last line of a window that hit the limit says so.
+    assert!(
+        written.iter().any(|line| line.contains(" limited=true")),
+        "{written:#?}"
+    );
 }
 
 #[tokio::test]

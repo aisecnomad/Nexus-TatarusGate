@@ -78,7 +78,10 @@ async fn run(args: Args) -> Result<()> {
         Command::Serve { config } => {
             StderrLog::install().context("install the logger")?;
             let running = Config::load(&config)?.start().await?;
-            tracing::info!(addr = ?running.local_addr().ok(), "token service listening");
+            let addr = running
+                .local_addr()
+                .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
+            tracing::info!(addr, "token service listening");
             running.run(terminated()).await;
             Ok(())
         }

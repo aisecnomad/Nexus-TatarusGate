@@ -41,7 +41,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tatarus_canon::{canonical_bytes_of, parse_as};
 use tatarus_core::limits::size::MCP_REQUEST_MAX;
-use tatarus_core::{Clock, Reason, Refusal, SpiffeId, Stage, TraceId, UnixMillis};
+use tatarus_core::{Clock, Reason, ReasonKind, Refusal, SpiffeId, Stage, TraceId, UnixMillis};
 use tatarus_crypto::{KeyManager, b64_decode_strict, b64url_decode_strict};
 use tatarus_net::{
     BodyError, IdentitySource, PeerIdentity, ServerLimits, ServerTls, ShutdownReport,
@@ -59,7 +59,8 @@ use tokio::net::TcpListener;
 use tokio::time::Instant;
 
 use crate::mintlog::MintLog;
-use crate::refusal::{classify, new_trace, refusal_for, trace_text};
+use crate::refusal::{Refused, detail_of, new_trace, refusal_for, trace_text};
+use crate::refusals::{RefusalLimiter, Verdict};
 use crate::replay::MemoryReplayStore;
 use crate::revocation::RevocationSource;
 use crate::wire::{
@@ -79,6 +80,19 @@ enum Route {
     Health,
 }
 
+impl Route {
+    /// The name the log gives the route.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Exchange => "exchange",
+            Self::Renew => "renew",
+            Self::Root => "root",
+            Self::FederatedRoot => "root_federated",
+            Self::Health => "health",
+        }
+    }
+}
+
 /// The service and everything an endpoint needs besides it.
 pub struct TokenEndpoint {
     service: Mutex<TokenService>,
@@ -90,6 +104,7 @@ pub struct TokenEndpoint {
     identity: Arc<IdentitySource>,
     replay: Option<Arc<MemoryReplayStore>>,
     request_timeout: Duration,
+    refusals: RefusalLimiter,
 }
 
 impl std::fmt::Debug for TokenEndpoint {
@@ -137,6 +152,7 @@ impl TokenEndpoint {
             identity: parts.identity,
             replay: parts.replay,
             request_timeout: parts.request_timeout,
+            refusals: RefusalLimiter::new(),
         }
     }
 
@@ -182,10 +198,51 @@ impl TokenEndpoint {
         })
     }
 
-    /// Answers one request.
+    /// Answers one request, and logs it if it is refused (see [`crate::refusals`]).
     pub async fn handle(
         &self,
+        request: Request<Incoming>,
+        peer: &PeerIdentity,
+    ) -> Response<Full<Bytes>> {
+        let route = route_of(request.method(), request.uri().path());
+        let response = self.answer(request, route, peer).await;
+        if let Some(refused) = response.extensions().get::<Refused>() {
+            self.log_refusal(route, peer.spiffe_id(), refused);
+        }
+        response
+    }
+
+    /// Writes the line for one refusal, if the limiter allows it.
+    fn log_refusal(&self, route: Option<Route>, peer: &SpiffeId, refused: &Refused) {
+        let Verdict::Write { unlogged, limited } = self.refusals.verdict(peer.as_str()) else {
+            return;
+        };
+        // A field that is `None` is not written, so a line says `unlogged` and `limited` only
+        // when there is something to say. The route is a name from this file: the path a caller
+        // asked for is its own text, and it is not logged.
+        let trace = trace_text(&refused.trace);
+        let reason = refused.reason.as_str();
+        let stage = refused.stage.as_str();
+        let route = route.map_or("unknown", Route::name);
+        let peer = peer.as_str();
+        let detail = refused.detail.as_deref();
+        let unlogged = (unlogged > 0).then_some(unlogged);
+        let limited = limited.then_some(true);
+        if refused.reason.kind() == ReasonKind::Outage {
+            tracing::warn!(
+                trace, reason, stage, route, peer, detail, unlogged, limited, "refused"
+            );
+        } else {
+            tracing::info!(
+                trace, reason, stage, route, peer, detail, unlogged, limited, "refused"
+            );
+        }
+    }
+
+    async fn answer(
+        &self,
         mut request: Request<Incoming>,
+        route: Option<Route>,
         peer: &PeerIdentity,
     ) -> Response<Full<Bytes>> {
         // Nothing in a header names a caller; one that claims to is dropped before anything
@@ -195,18 +252,12 @@ impl TokenEndpoint {
         let started = Instant::now();
         let deadline = started.checked_add(self.request_timeout).unwrap_or(started);
 
-        let Some(route) = route_of(request.method(), request.uri().path()) else {
+        let Some(route) = route else {
             return refuse(Reason::UnsupportedOperation, Stage::Validate, trace);
         };
         match self.admits(route, peer.spiffe_id()) {
             Ok(true) => {}
-            Ok(false) => {
-                tracing::debug!(
-                    trace = trace_text(&trace),
-                    "refused a caller that is not on the endpoint's allowlist"
-                );
-                return refuse(Reason::RouteForbidden, Stage::Admit, trace);
-            }
+            Ok(false) => return refuse(Reason::RouteForbidden, Stage::Admit, trace),
             Err(ServiceUnavailable) => {
                 return refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace);
             }
@@ -539,14 +590,13 @@ impl Failure {
             Self::Stale => refuse(Reason::StaleFreshness, Stage::Dispatch, trace),
             Self::Unavailable => refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace),
             Self::Mint(error) => {
-                let (reason, _) = classify(&error);
-                // The detail is the operator's, under the trace the caller was given.
-                if reason.kind() == tatarus_core::ReasonKind::Outage {
-                    tracing::warn!(trace = trace_text(&trace), %error, "a mint failed on a dependency");
-                } else {
-                    tracing::debug!(trace = trace_text(&trace), %error, "a mint was refused");
+                let mut response = refusal_response(&refusal_for(&error, trace));
+                // The detail is the operator's, under the trace the caller was given: it goes
+                // on the line `handle` writes and not into the body.
+                if let Some(refused) = response.extensions_mut().get_mut::<Refused>() {
+                    refused.detail = Some(detail_of(&error));
                 }
-                refusal_response(&refusal_for(&error, trace))
+                response
             }
         }
     }
@@ -662,6 +712,12 @@ fn refusal_response(refusal: &Refusal) -> Response<Full<Bytes>> {
         StatusCode::from_u16(refusal.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = canonical_bytes_of(refusal).unwrap_or_default();
     let mut response = json_response(status, body);
+    response.extensions_mut().insert(Refused {
+        reason: refusal.reason,
+        stage: refusal.stage,
+        trace: refusal.trace_id.clone(),
+        detail: None,
+    });
     if let Some(seconds) = refusal.retry_after_secs
         && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
     {
