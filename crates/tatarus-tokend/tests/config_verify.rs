@@ -303,6 +303,93 @@ fn a_consistent_deployment_passes_the_checks() {
     assert_eq!(verified.node_subject(), &deployment.service);
 }
 
+/// What is in the state directory: each file's name and bytes.
+fn state_files(deployment: &Deployment) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(deployment.path("state"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn check_config_runs_beside_a_live_node_and_records_nothing() {
+    let deployment = Deployment::new();
+    deployment.write_catalog(5, 2);
+    // The node that is serving holds the version state, and has recorded version 5.
+    let live = deployment
+        .load(&deployment.config())
+        .unwrap()
+        .verify()
+        .unwrap();
+    assert_eq!(live.catalog_version(), 5);
+    let before = state_files(&deployment);
+
+    // The next rollout's catalog is checked while the node serves: the check does not need the
+    // lock the node holds.
+    deployment.write_catalog(6, 2);
+    let checked = deployment
+        .load(&deployment.config())
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(checked.catalog_version(), 6);
+    assert_eq!(checked.node_subject(), &deployment.service);
+    assert_eq!(state_files(&deployment), before, "the check wrote");
+
+    // It did not record version 6, so the node that is running version 5 can restart on it.
+    drop(live);
+    deployment.write_catalog(5, 2);
+    let restarted = deployment
+        .load(&deployment.config())
+        .unwrap()
+        .verify()
+        .unwrap();
+    assert_eq!(restarted.catalog_version(), 5);
+}
+
+#[test]
+fn check_config_refuses_what_the_node_would_refuse_and_creates_nothing_on_a_first_start() {
+    let deployment = Deployment::new();
+    // A first start: the check passes and leaves the state directory as it found it.
+    deployment
+        .load(&deployment.config())
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(state_files(&deployment).is_empty());
+
+    // After a node has accepted version 5, an older catalog is refused by the check as it is by
+    // the node.
+    deployment.write_catalog(5, 2);
+    drop(
+        deployment
+            .load(&deployment.config())
+            .unwrap()
+            .verify()
+            .unwrap(),
+    );
+    deployment.write_catalog(4, 2);
+    let config = deployment.load(&deployment.config()).unwrap();
+    let message = refused(config.check());
+    assert!(
+        message.contains("older than one this node accepted"),
+        "{message}"
+    );
+    let message = refused(config.verify());
+    assert!(
+        message.contains("older than one this node accepted"),
+        "{message}"
+    );
+}
+
 #[test]
 fn a_setting_the_process_does_not_know_is_an_error_and_not_ignored() {
     let deployment = Deployment::new();
@@ -313,6 +400,58 @@ fn a_setting_the_process_does_not_know_is_an_error_and_not_ignored() {
     let mut nested = deployment.config();
     nested["revocation"]["clustr"] = json!("cluster-a");
     assert!(deployment.load(&nested).is_err());
+}
+
+#[test]
+fn the_receipt_wal_deadline_is_a_real_deadline_inside_the_request_deadline() {
+    let deployment = Deployment::new();
+    let with = |request_timeout_ms: Option<u64>, deadline_ms: Option<u64>| {
+        let mut config = deployment.config();
+        if let Some(ms) = request_timeout_ms {
+            config["request_timeout_ms"] = json!(ms);
+        }
+        if let Some(ms) = deadline_ms {
+            config["receipt_wal"]["deadline_ms"] = json!(ms);
+        }
+        deployment.load(&config)
+    };
+
+    // Absent, the specification's 15 ms applies. Anything from one millisecond to the request's
+    // own deadline (250 ms unless the configuration says otherwise) is accepted.
+    for (request_timeout, deadline) in [
+        (None, None),
+        (None, Some(1)),
+        (None, Some(15)),
+        (None, Some(250)),
+        (Some(100), Some(100)),
+        (Some(2_000), Some(2_000)),
+    ] {
+        assert!(
+            with(request_timeout, deadline).is_ok(),
+            "{request_timeout:?} {deadline:?}"
+        );
+    }
+
+    // Zero fails every record, so the service would start and refuse every mint. A deadline
+    // longer than the request's is one the request cannot wait for.
+    for (request_timeout, deadline) in [
+        (None, Some(0)),
+        (None, Some(251)),
+        (None, Some(60_000)),
+        (Some(100), Some(101)),
+        (Some(2_000), Some(2_001)),
+        // The largest number the configuration's JSON can carry.
+        (None, Some(9_007_199_254_740_991)),
+    ] {
+        let error = with(request_timeout, deadline)
+            .err()
+            .unwrap_or_else(|| panic!("{request_timeout:?} {deadline:?} was accepted"));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("receipt_wal.deadline_ms"),
+            "{request_timeout:?} {deadline:?}: {message}"
+        );
+    }
 }
 
 #[test]

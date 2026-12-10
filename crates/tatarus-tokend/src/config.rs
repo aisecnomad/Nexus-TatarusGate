@@ -69,6 +69,10 @@ const WORKLOAD_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 250;
 /// The longest request deadline a configuration may set. A longer wait than this is a queue.
 const MAX_REQUEST_TIMEOUT_MS: u64 = 2_000;
+/// How far past the process's own request deadline the transport lets a handler run before it
+/// drops it. The endpoint answers inside its deadline by itself; the transport's timeout is the
+/// backstop for a wait it did not bound, and without this it would be the library's minute.
+const TRANSPORT_MARGIN: Duration = Duration::from_secs(1);
 const DEFAULT_FEED_POLL_MS: u64 = 500;
 const MIN_FEED_POLL_MS: u64 = 100;
 
@@ -172,7 +176,9 @@ struct WalFiles {
     node_key: PathBuf,
     /// The certificate chain that vouches for that key (`tatarus_trust::NodeChain`, JSON).
     node_chain: PathBuf,
-    /// The append deadline in milliseconds. The specification's 15 ms when absent.
+    /// The append deadline in milliseconds. The specification's 15 ms when absent. It is at least
+    /// 1, because a zero deadline fails every record, and at most `request_timeout_ms`, because
+    /// a record is part of a request and the request does not wait past its own deadline for it.
     #[serde(default)]
     deadline_ms: Option<u64>,
 }
@@ -256,7 +262,29 @@ pub struct Config {
     request_timeout_ms: Option<u64>,
 }
 
-/// The inputs that need no network: loaded and checked first, by `serve` and `check-config`.
+/// What `check-config` found: the checks `serve` makes, and what it would run on.
+#[derive(Debug)]
+pub struct Checked {
+    catalog_version: u64,
+    node_subject: SpiffeId,
+}
+
+impl Checked {
+    /// The version of the entry catalog that was checked.
+    #[must_use]
+    pub const fn catalog_version(&self) -> u64 {
+        self.catalog_version
+    }
+
+    /// The identity the Receipt WAL node key is certified for.
+    #[must_use]
+    pub const fn node_subject(&self) -> &SpiffeId {
+        &self.node_subject
+    }
+}
+
+/// The inputs that need no network, loaded and checked first by `serve`. It holds the lock on
+/// the version state, so a process that has one has recorded the catalog it will run on.
 pub struct Verified {
     roots: Arc<TrustRoots>,
     catalog: SignedEntryCatalog,
@@ -380,6 +408,14 @@ impl Config {
             !self.receipt_wal.replicas.is_empty(),
             "receipt_wal needs at least one replica"
         );
+        if let Some(deadline) = self.receipt_wal.deadline_ms {
+            ensure!(
+                (1..=timeout).contains(&deadline),
+                "receipt_wal.deadline_ms must be between 1 and request_timeout_ms ({timeout}): a \
+                 zero deadline fails every mint, and a request does not wait for a record past \
+                 its own deadline"
+            );
+        }
         if let Some(feed) = &self.intent_feed {
             ensure!(
                 feed.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS) >= MIN_FEED_POLL_MS,
@@ -389,15 +425,12 @@ impl Config {
         Ok(())
     }
 
-    /// Loads and verifies every input that needs no network.
-    ///
-    /// # Errors
-    /// A file is missing or has the wrong owner or mode, the trust roots do not match their
-    /// pinned digest, the catalog is not signed by enough reviewers or is older than one this
-    /// node accepted, the key store does not open, or the node key is not the one the node
-    /// chain certifies.
-    pub fn verify(&self) -> Result<Verified> {
-        let now = SystemClock.now();
+    /// The trust roots, checked against their pinned digest, and the entry catalog, checked
+    /// against them: the part of every start-up check that reads the signed inputs.
+    fn signed_inputs(
+        &self,
+        now: tatarus_core::UnixMillis,
+    ) -> Result<(TrustRoots, SignedEntryCatalog)> {
         let roots = TrustRoots::load(
             &read_policy_file(&self.trust_roots, "trust roots")?,
             &self.trust_roots_sha256,
@@ -410,6 +443,53 @@ impl Config {
             now,
         )
         .context("verify the signed entry catalog")?;
+        Ok((roots, catalog))
+    }
+
+    /// Everything `serve` checks before it opens a socket, with nothing recorded and nothing
+    /// locked: what `check-config` runs.
+    ///
+    /// It reads the version state ([`VersionGuard::observe`]) and refuses a catalog that
+    /// [`Config::verify`] would refuse for being older than the node has accepted, but it does
+    /// not record the candidate's version. A pre-flight that recorded it would make a
+    /// candidate that was never deployed the version every later start is held to, and one
+    /// that took the guard's lock could not run beside the node that is serving.
+    ///
+    /// # Errors
+    /// The same as [`Config::verify`].
+    pub fn check(&self) -> Result<Checked> {
+        let now = SystemClock.now();
+        let (roots, catalog) = self.signed_inputs(now)?;
+        VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
+            .context("read the durable version state")?
+            .would_accept(
+                CATALOG_KIND,
+                roots.trust_domain().as_str(),
+                catalog.version(),
+                catalog.digest(),
+            )
+            .context(
+                "the entry catalog is older than one this node accepted, or conflicts with it",
+            )?;
+        SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
+        let node = self.node_signer(&roots, now)?;
+        Ok(Checked {
+            catalog_version: catalog.version(),
+            node_subject: node.subject().clone(),
+        })
+    }
+
+    /// Loads and verifies every input that needs no network, and records the catalog's version
+    /// so that no older one is accepted after it.
+    ///
+    /// # Errors
+    /// A file is missing or has the wrong owner or mode, the trust roots do not match their
+    /// pinned digest, the catalog is not signed by enough reviewers or is older than one this
+    /// node accepted, the key store does not open, or the node key is not the one the node
+    /// chain certifies.
+    pub fn verify(&self) -> Result<Verified> {
+        let now = SystemClock.now();
+        let (roots, catalog) = self.signed_inputs(now)?;
         let versions = VersionGuard::open(&self.state_dir.join(VERSION_STATE))
             .context("open the durable version state")?;
         versions
@@ -543,11 +623,21 @@ impl Config {
             _versions: verified.versions,
             listener,
             tls,
-            limits: ServerLimits::default(),
+            limits: transport_limits(timeout),
             endpoint,
             follower,
             pump,
         })
+    }
+}
+
+/// The transport's limits for a process whose requests have `request_timeout`: the library's
+/// defaults, with the time a handler may run brought from a minute to just past the process's
+/// own deadline.
+fn transport_limits(request_timeout: Duration) -> ServerLimits {
+    ServerLimits {
+        request_timeout: request_timeout.saturating_add(TRANSPORT_MARGIN),
+        ..ServerLimits::default()
     }
 }
 
@@ -688,6 +778,23 @@ mod tests {
         assert!(wal(3, Some(4)).replication().is_err());
         assert!(wal(1, Some(2)).replication().is_err());
         assert!(wal(0, None).replication().is_err());
+    }
+
+    #[test]
+    fn the_transport_gives_a_handler_the_process_deadline_and_a_margin_and_not_a_minute() {
+        let limits = transport_limits(Duration::from_millis(250));
+        assert_eq!(limits.request_timeout, Duration::from_millis(1250));
+        // Everything else is the library's own.
+        let default = ServerLimits::default();
+        assert_eq!(limits.idle_timeout, default.idle_timeout);
+        assert_eq!(limits.first_request_timeout, default.first_request_timeout);
+        assert_eq!(limits.header_read_timeout, default.header_read_timeout);
+        assert_eq!(limits.tls_handshake_timeout, default.tls_handshake_timeout);
+        assert_eq!(
+            limits.max_concurrent_streams,
+            default.max_concurrent_streams
+        );
+        assert!(limits.request_timeout < default.request_timeout);
     }
 
     #[test]

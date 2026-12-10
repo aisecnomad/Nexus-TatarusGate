@@ -40,7 +40,8 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Verify the configuration and the files it names, without touching the network.
+    /// Verify the configuration and the files it names. It opens no socket, records nothing and
+    /// takes no lock, so it can run beside a node that is serving.
     CheckConfig {
         /// The configuration file.
         #[arg(long)]
@@ -67,11 +68,11 @@ async fn terminated() {
 async fn run(args: Args) -> Result<()> {
     match args.command {
         Command::CheckConfig { config } => {
-            let verified = Config::load(&config)?.verify()?;
+            let checked = Config::load(&config)?.check()?;
             println!(
                 "ok: entry catalog version {}, receipt WAL node {}",
-                verified.catalog_version(),
-                verified.node_subject()
+                checked.catalog_version(),
+                checked.node_subject()
             );
             Ok(())
         }

@@ -21,7 +21,7 @@ use http::{Method, StatusCode};
 use serde_json::Value;
 use tatarus_core::{Clock, Namespace, Reason, Subject, UnixMillis, UserHandle};
 use tatarus_crypto::{b64_encode, sha256};
-use tatarus_token_service::RevocationSelector;
+use tatarus_token_service::{ADVISORY_LABEL_MAX, RevocationSelector, valid_advisory_label};
 use tatarus_tokend::REFUSAL_LINES_PER_WINDOW;
 use tatarus_tokend::wire::{
     ConfirmationBody, EXCHANGE_PATH, FEDERATED_ROOT_PATH, FederatedRootBody, FlowBody, HEALTH_PATH,
@@ -409,6 +409,45 @@ async fn a_flood_of_refusals_from_one_peer_writes_a_bounded_number_of_lines() {
         written.iter().any(|line| line.contains(" limited=true")),
         "{written:#?}"
     );
+}
+
+#[tokio::test]
+async fn an_advisory_label_is_bounded_to_what_a_kill_can_name() {
+    let world = World::start().await;
+    let h = &world.harness;
+    let with_label = |label: &str, pod: u32| {
+        let mut body = root_body(sha256(b"planner"), pod);
+        body.advisory_label = Some(label.to_owned());
+        body
+    };
+
+    // Strings a caller chose that the service would otherwise keep for the life of the tree.
+    let refused_labels = [
+        String::new(),
+        "x".repeat(ADVISORY_LABEL_MAX + 1),
+        "x".repeat(1_500_000),
+        "line one\nline two".to_owned(),
+        "has space".to_owned(),
+        "caf\u{e9}".to_owned(),
+        "quote\"".to_owned(),
+    ];
+    for (pod, label) in (10_u32..).zip(&refused_labels) {
+        let (status, body) = h
+            .post(&world.edge, ROOT_PATH, &with_label(label, pod))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{} bytes", label.len());
+        assert_eq!(refusal(&body).reason, Reason::MalformedRequest);
+    }
+    assert!(h.records().is_empty(), "a refused label minted");
+
+    // The longest label, in every character a label may use, is the same label a kill names.
+    let longest = format!("{}{}", "a._:/-Z9", "x".repeat(ADVISORY_LABEL_MAX - 8));
+    assert_eq!(longest.len(), ADVISORY_LABEL_MAX);
+    assert!(valid_advisory_label(&longest));
+    let (status, body) = h
+        .post(&world.edge, ROOT_PATH, &with_label(&longest, 30))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 }
 
 #[tokio::test]

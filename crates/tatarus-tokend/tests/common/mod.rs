@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -88,10 +89,47 @@ pub(crate) fn scopes(names: &[&str]) -> BTreeSet<ScopeName> {
 pub(crate) struct FixedRevocation {
     pub(crate) set: Mutex<RevocationSet>,
     pub(crate) fresh: AtomicBool,
+    /// Holds the next caller of `current` until the test lets it go.
+    gate: Mutex<Option<Gate>>,
+}
+
+/// A caller of the revocation source that has been stopped: it says it is there, and waits.
+struct Gate {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+/// What a test holds of a [`Gate`].
+pub(crate) struct GateHandle {
+    /// Resolves once a caller is inside the revocation read.
+    pub(crate) entered: mpsc::Receiver<()>,
+    /// Lets the caller go.
+    pub(crate) release: mpsc::Sender<()>,
+}
+
+impl FixedRevocation {
+    /// Stops the next caller of `current` inside it, until the handle's `release` is used.
+    pub(crate) fn hold_next(&self) -> GateHandle {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *self.gate.lock().unwrap() = Some(Gate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        GateHandle {
+            entered: entered_rx,
+            release: release_tx,
+        }
+    }
 }
 
 impl RevocationSource for FixedRevocation {
     fn current(&self) -> Result<Arc<RevocationSet>, StaleRevocation> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered.send(()).ok();
+            gate.release.recv_timeout(PATIENCE).ok();
+        }
         if self.fresh.load(Ordering::SeqCst) {
             Ok(Arc::new(self.set.lock().unwrap().clone()))
         } else {
@@ -100,11 +138,15 @@ impl RevocationSource for FixedRevocation {
     }
 }
 
-/// A mint log that keeps what it was given, or refuses it.
+/// A mint log that keeps what it was given, or refuses it. It can be made slow, as a Receipt WAL
+/// quorum is when a replica is.
 #[derive(Default)]
 pub(crate) struct RecordingLog {
     pub(crate) records: Mutex<Vec<MintRecord>>,
     pub(crate) refuse: AtomicBool,
+    /// How long a record takes to be acknowledged. A record is kept only when it has been
+    /// acknowledged, so a request that gave up on a slow log leaves nothing here.
+    pub(crate) delay: Mutex<Duration>,
 }
 
 impl MintLog for RecordingLog {
@@ -113,6 +155,10 @@ impl MintLog for RecordingLog {
         record: &'a MintRecord,
     ) -> BoxFuture<'a, Result<(), MintLogUnavailable>> {
         Box::pin(async move {
+            let delay = *self.delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             if self.refuse.load(Ordering::SeqCst) {
                 return Err(MintLogUnavailable::outage());
             }
@@ -197,10 +243,21 @@ pub(crate) fn trace_of(body: &Bytes) -> String {
 pub(crate) struct FlakyKeys {
     inner: Arc<SoftwareKeyStore>,
     pub(crate) down: AtomicBool,
+    /// How long a call takes. The Key Manager is a synchronous call that the service makes
+    /// holding its lock, so a slow one stalls every request that is waiting for it.
+    pub(crate) delay: Mutex<Duration>,
+    /// Set when a call has started to wait.
+    pub(crate) waiting: AtomicBool,
 }
 
 impl FlakyKeys {
     fn guard(&self) -> Result<(), KeyManagerError> {
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            self.waiting.store(true, Ordering::SeqCst);
+            std::thread::sleep(delay);
+            self.waiting.store(false, Ordering::SeqCst);
+        }
         if self.down.load(Ordering::SeqCst) {
             Err(KeyManagerError::Unavailable)
         } else {
@@ -328,6 +385,11 @@ impl Harness {
     }
 
     pub(crate) async fn start() -> Self {
+        Self::start_with_timeout(Duration::from_secs(5)).await
+    }
+
+    /// As [`Harness::start`], with the endpoint's request deadline set to `request_timeout`.
+    pub(crate) async fn start_with_timeout(request_timeout: Duration) -> Self {
         install_log();
         let dir = TempDir::new().unwrap();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
@@ -357,6 +419,8 @@ impl Harness {
         let km = Arc::new(FlakyKeys {
             inner: store,
             down: AtomicBool::new(false),
+            delay: Mutex::new(Duration::ZERO),
+            waiting: AtomicBool::new(false),
         });
         let lifetime = Duration::from_secs(100 * 24 * 60 * 60);
         let reviewer_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
@@ -412,6 +476,7 @@ impl Harness {
         let revocation = Arc::new(FixedRevocation {
             set: Mutex::new(RevocationSet::new()),
             fresh: AtomicBool::new(true),
+            gate: Mutex::new(None),
         });
         let log = Arc::new(RecordingLog::default());
         let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
@@ -423,7 +488,7 @@ impl Harness {
             clock: clock.clone(),
             identity,
             replay: None,
-            request_timeout: Duration::from_secs(5),
+            request_timeout,
         }));
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(tatarus_tokend::serve(
@@ -733,7 +798,12 @@ pub(crate) struct World {
 
 impl World {
     pub(crate) async fn start() -> Self {
-        let harness = Harness::start().await;
+        Self::start_with_timeout(Duration::from_secs(5)).await
+    }
+
+    /// As [`World::start`], with the endpoint's request deadline set to `request_timeout`.
+    pub(crate) async fn start_with_timeout(request_timeout: Duration) -> Self {
+        let harness = Harness::start_with_timeout(request_timeout).await;
         let edge = harness.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
         let egress = harness.workload(&spiffe("tatarus-system", "gateway-egress"), pod(91));
         let specialist = harness.workload(&spiffe("finance", "specialist-agent"), pod(2));

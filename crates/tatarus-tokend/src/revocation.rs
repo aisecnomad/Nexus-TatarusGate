@@ -48,6 +48,10 @@ pub struct StaleRevocation;
 pub trait RevocationSource: Send + Sync {
     /// The set to check a mint against, or [`StaleRevocation`].
     ///
+    /// The endpoint calls this while it holds the service's lock, so that no mint is cleared by
+    /// a set that is older than the mint. An implementation answers from memory and never waits
+    /// for I/O: every other request waits while it runs.
+    ///
     /// # Errors
     /// [`StaleRevocation`] when the heartbeat is older than the freshness budget, when none was
     /// ever verified for the current head, or when an entry could not be read.

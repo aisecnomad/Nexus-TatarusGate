@@ -21,12 +21,23 @@
 //!
 //! In order, each of which fails closed:
 //!
-//! 1. the revocation evidence must be fresh enough for the kind of mint
-//!    ([`RevocationSource`]);
+//! 1. the request must still have time: a request that waited for the service past its deadline
+//!    is shed and mints nothing;
 //! 2. the service mints under its lock, which holds the tree state, so that two requests for one
-//!    tree are serialised as the transactional store requires;
-//! 3. the mint record is made durable on the Receipt WAL quorum ([`MintLog`]);
+//!    tree are serialised as the transactional store requires. The revocation evidence is read
+//!    and the clock is taken under that same lock, so a mint is never cleared by a verdict that
+//!    is older than the mint, and the evidence must be fresh enough for the kind of mint
+//!    ([`RevocationSource`]);
+//! 3. the mint record is made durable on the Receipt WAL quorum ([`MintLog`]) before the
+//!    request's deadline. A record that is not acknowledged by then withholds the token;
 //! 4. only then does the token leave.
+//!
+//! # The deadline
+//!
+//! A request has [`EndpointParts::request_timeout`], from the moment the endpoint starts on it,
+//! for everything: reading the body, waiting for the service, minting, and the record. The
+//! caller's own deadline cannot lengthen it. A token is never released after the deadline, so a
+//! caller that gave up and a service that answered agree that the call failed (ADR 0015).
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -52,8 +63,8 @@ use tatarus_net::{
 use tatarus_token_service::{
     AuthFlow, Confirmation, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
     FederatedRootMintRequest, FeedError, FeedReport, ForwardedProof, IntentFeed, IssuerName,
-    MintError, MintedToken, ProviderKind, RenewalRequest, RootMintRequest, SessionKey,
-    TokenService,
+    MintError, MintedToken, ProviderKind, RenewalRequest, RevocationSet, RootMintRequest,
+    SessionKey, TokenService,
 };
 use tatarus_trust::TrustRoots;
 use tatarus_wal::wire::ReadResponse;
@@ -310,6 +321,12 @@ impl TokenEndpoint {
             Route::Keys => return self.keys(trace),
             Route::Exchange | Route::Renew | Route::Root | Route::FederatedRoot => {}
         }
+        // Checking the allowlist waits for the service lock, which a slow Key Manager call can
+        // hold. Time that ran out there is the service's own, not the caller's: it is answered
+        // as a shed request the caller may retry, and not as a body that was too slow.
+        if Instant::now() >= deadline {
+            return shed(trace);
+        }
         let body = match read_limited_within(request.into_body(), MAX_REQUEST_BYTES, deadline).await
         {
             Ok(body) => body,
@@ -320,22 +337,21 @@ impl TokenEndpoint {
                 return refuse(Reason::MalformedRequest, Stage::Validate, trace);
             }
         };
-        let now = self.clock.now();
         let minted = match route {
             Route::Exchange => match parse::<ExchangeBody>(&body) {
-                Some(parsed) => self.exchange(peer, parsed, now),
+                Some(parsed) => self.exchange(peer, parsed, deadline),
                 None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
             },
             Route::Renew => match parse::<RenewBody>(&body) {
-                Some(parsed) => self.renew(peer, parsed, now),
+                Some(parsed) => self.renew(peer, parsed, deadline),
                 None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
             },
             Route::Root => match parse::<RootBody>(&body) {
-                Some(parsed) => self.root(peer, parsed, now),
+                Some(parsed) => self.root(peer, parsed, deadline),
                 None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
             },
             Route::FederatedRoot => match parse::<FederatedRootBody>(&body) {
-                Some(parsed) => self.federated_root(peer, parsed, now),
+                Some(parsed) => self.federated_root(peer, parsed, deadline),
                 None => return refuse(Reason::MalformedRequest, Stage::Validate, trace),
             },
             Route::Health | Route::Keys => {
@@ -349,11 +365,28 @@ impl TokenEndpoint {
         };
 
         // The record comes before the token. A token that leaves with no record behind it is
-        // one the audit trail cannot account for.
-        if let Err(unavailable) = self.log.record(&minted.mint_record).await {
-            return refuse(unavailable.reason(), Stage::Dispatch, trace);
+        // one the audit trail cannot account for. The record has until the request's deadline
+        // and no longer, whatever the log's own deadline is: a token whose record is not
+        // acknowledged by then is withheld, and the record that may or may not have been
+        // written is one for a token nobody holds. The future is dropped, not finished in the
+        // background, so a slow log cannot make the process hold work for requests that are over.
+        if Instant::now() >= deadline {
+            return with_detail(
+                refuse(Reason::RecordUnavailable, Stage::Dispatch, trace),
+                "the request deadline passed before the mint record could be written".to_owned(),
+            );
         }
-        ok_response(&token_response(&minted, now))
+        match tokio::time::timeout_at(deadline, self.log.record(&minted.token.mint_record)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(unavailable)) => return refuse(unavailable.reason(), Stage::Dispatch, trace),
+            Err(_elapsed) => {
+                return with_detail(
+                    refuse(Reason::RecordUnavailable, Stage::Dispatch, trace),
+                    "the mint record was not acknowledged before the request deadline".to_owned(),
+                );
+            }
+        }
+        ok_response(&token_response(&minted.token, minted.at))
     }
 
     fn health(&self, trace: Option<TraceId>) -> Response<Full<Bytes>> {
@@ -431,8 +464,8 @@ impl TokenEndpoint {
         &self,
         peer: &PeerIdentity,
         body: ExchangeBody,
-        now: UnixMillis,
-    ) -> Result<MintedToken, Failure> {
+        deadline: Instant,
+    ) -> Result<Minted, Failure> {
         if body.grant_type != TOKEN_EXCHANGE_GRANT
             || body.subject_token_type != ACCESS_TOKEN_TYPE
             || body
@@ -452,7 +485,7 @@ impl TokenEndpoint {
                 Some(bytes)
             }
         };
-        let (caller, with_proof) = self.caller_of(peer, body.actor.as_ref(), now)?;
+        let (caller, with_proof) = self.caller_of(peer, body.actor.as_ref(), self.clock.now())?;
         let request = ExchangeRequest {
             subject_token: body.subject_token,
             caller,
@@ -464,8 +497,7 @@ impl TokenEndpoint {
                 .map(|binding| (binding.operation_id, binding.request_digest)),
             canonical_request,
         };
-        let revocations = self.revocation.current().map_err(|_| Failure::Stale)?;
-        self.with_service(|service| {
+        self.mint(deadline, |service, revocations, now| {
             if with_proof {
                 // Only reachable with a nonce store: `caller_of` refused otherwise.
                 let Some(store) = &self.replay else {
@@ -474,17 +506,15 @@ impl TokenEndpoint {
                 service.exchange_with_proof(
                     request,
                     &self.roots,
-                    &revocations,
+                    revocations,
                     &self.identity,
                     store.as_ref(),
                     now,
                 )
             } else {
-                service.exchange(request, &self.roots, &revocations, now)
+                service.exchange(request, &self.roots, revocations, now)
             }
         })
-        .map_err(|_| Failure::Unavailable)?
-        .map_err(Failure::Mint)
     }
 
     /// The caller of an exchange: the peer, or, where a forwarding gateway exchanges for an
@@ -557,25 +587,24 @@ impl TokenEndpoint {
         &self,
         peer: &PeerIdentity,
         body: RenewBody,
-        now: UnixMillis,
-    ) -> Result<MintedToken, Failure> {
+        deadline: Instant,
+    ) -> Result<Minted, Failure> {
         let request = RenewalRequest {
             current_token: body.subject_token,
             target_backend: body.audience,
             caller: peer.clone(),
         };
-        let revocations = self.revocation.current().map_err(|_| Failure::Stale)?;
-        self.with_service(|service| service.renew(request, &self.roots, &revocations, now))
-            .map_err(|_| Failure::Unavailable)?
-            .map_err(Failure::Mint)
+        self.mint(deadline, |service, revocations, now| {
+            service.renew(request, &self.roots, revocations, now)
+        })
     }
 
     fn root(
         &self,
         peer: &PeerIdentity,
         body: RootBody,
-        now: UnixMillis,
-    ) -> Result<MintedToken, Failure> {
+        deadline: Instant,
+    ) -> Result<Minted, Failure> {
         let session = body.session.map(edge_session).transpose()?;
         let request = RootMintRequest {
             edge_caller: peer.spiffe_id().clone(),
@@ -598,18 +627,17 @@ impl TokenEndpoint {
             operation_binding: None,
             session,
         };
-        let revocations = self.revocation.current().map_err(|_| Failure::Stale)?;
-        self.with_service(|service| service.mint_root(request, &self.roots, &revocations, now))
-            .map_err(|_| Failure::Unavailable)?
-            .map_err(Failure::Mint)
+        self.mint(deadline, |service, revocations, now| {
+            service.mint_root(request, &self.roots, revocations, now)
+        })
     }
 
     fn federated_root(
         &self,
         peer: &PeerIdentity,
         body: FederatedRootBody,
-        now: UnixMillis,
-    ) -> Result<MintedToken, Failure> {
+        deadline: Instant,
+    ) -> Result<Minted, Failure> {
         let session_issuer = body
             .session_issuer
             .as_deref()
@@ -636,20 +664,82 @@ impl TokenEndpoint {
             high_assurance: body.high_assurance,
             advisory_label: body.advisory_label,
         };
-        let revocations = self.revocation.current().map_err(|_| Failure::Stale)?;
+        self.mint(deadline, |service, revocations, now| {
+            service
+                .mint_root_federated(
+                    request,
+                    self.key_manager.as_ref(),
+                    &self.roots,
+                    revocations,
+                    now,
+                )
+                .map(|federated| federated.token)
+        })
+    }
+
+    /// Runs one mint under the service lock.
+    ///
+    /// Everything the verdict rests on is taken once the lock is held, not before it is waited
+    /// for: the time the request has left, the revocation set and the clock. A request that
+    /// queued behind a slow mint or a rotation past its deadline is shed instead of minted, its
+    /// caller having been told, or being about to be told, that it failed. A kill that reached
+    /// the revocation set while the request waited is seen by it. The lock order is the service
+    /// first and the revocation view second; nothing takes them the other way round.
+    fn mint(
+        &self,
+        deadline: Instant,
+        mint: impl FnOnce(
+            &mut TokenService,
+            &RevocationSet,
+            UnixMillis,
+        ) -> Result<MintedToken, MintError>,
+    ) -> Result<Minted, Failure> {
         self.with_service(|service| {
-            service.mint_root_federated(
-                request,
-                self.key_manager.as_ref(),
-                &self.roots,
-                &revocations,
-                now,
+            start_mint(
+                service,
+                deadline,
+                self.revocation.as_ref(),
+                self.clock.as_ref(),
+                mint,
             )
         })
-        .map_err(|_| Failure::Unavailable)?
-        .map(|federated| federated.token)
-        .map_err(Failure::Mint)
+        .map_err(|ServiceUnavailable| Failure::Unavailable)?
+        .map(|(token, at)| Minted { token, at })
     }
+}
+
+/// A token the service has minted and not yet released, and the time it was minted at.
+struct Minted {
+    token: MintedToken,
+    at: UnixMillis,
+}
+
+/// What must hold at the moment a mint starts, checked in this order with the service's lock
+/// already held, and then the mint itself.
+///
+/// 1. The request still has time. A request that waited for the lock past its deadline is not
+///    started: its caller has been, or is about to be, told that it failed, and a mint that is
+///    then withheld is state committed for nothing.
+/// 2. The revocation evidence clears a mint now. It is read here and not before the wait for the
+///    lock, so a kill that reached the set while the request waited is seen by it.
+/// 3. The time the mint is made at is the time after the wait.
+///
+/// The service is a type parameter only so that the order can be tested without one; `mint` is
+/// the only thing that touches it.
+fn start_mint<S, T>(
+    service: &mut S,
+    deadline: Instant,
+    revocation: &dyn RevocationSource,
+    clock: &dyn Clock,
+    mint: impl FnOnce(&mut S, &RevocationSet, UnixMillis) -> Result<T, MintError>,
+) -> Result<(T, UnixMillis), Failure> {
+    if Instant::now() >= deadline {
+        return Err(Failure::Late);
+    }
+    let revocations = revocation.current().map_err(|_| Failure::Stale)?;
+    let at = clock.now();
+    let token = mint(service, &revocations, at).map_err(Failure::Mint)?;
+    Ok((token, at))
 }
 
 /// The lock on the service is poisoned.
@@ -678,6 +768,8 @@ enum Failure {
     BadActor,
     /// The revocation evidence cannot clear this mint.
     Stale,
+    /// The request's time ran out while it waited for the service, and nothing was minted.
+    Late,
     /// The service lock is poisoned.
     Unavailable,
     /// The service refused.
@@ -691,15 +783,13 @@ impl Failure {
             Self::TooLarge => refuse(Reason::TooLarge, Stage::Validate, trace),
             Self::BadActor => refuse(Reason::Unauthenticated, Stage::Authenticate, trace),
             Self::Stale => refuse(Reason::StaleFreshness, Stage::Dispatch, trace),
+            Self::Late => shed(trace),
             Self::Unavailable => refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace),
             Self::Mint(error) => {
-                let mut response = refusal_response(&refusal_for(&error, trace));
+                let response = refusal_response(&refusal_for(&error, trace));
                 // The detail is the operator's, under the trace the caller was given: it goes
                 // on the line `handle` writes and not into the body.
-                if let Some(refused) = response.extensions_mut().get_mut::<Refused>() {
-                    refused.detail = Some(detail_of(&error));
-                }
-                response
+                with_detail(response, detail_of(&error))
             }
         }
     }
@@ -801,6 +891,24 @@ fn refuse(reason: Reason, stage: Stage, trace: Option<TraceId>) -> Response<Full
     })
 }
 
+/// The answer to a request whose time ran out before the service could start on it: the service
+/// is busy, nothing was minted, and the caller may retry.
+fn shed(trace: Option<TraceId>) -> Response<Full<Bytes>> {
+    with_detail(
+        refuse(Reason::Overloaded, Stage::Admit, trace),
+        "the request deadline passed before the mint could start".to_owned(),
+    )
+}
+
+/// `response` with `detail` on the line the endpoint logs for it. The detail is the operator's,
+/// under the trace the caller was given, and it is never in the body.
+fn with_detail(mut response: Response<Full<Bytes>>, detail: String) -> Response<Full<Bytes>> {
+    if let Some(refused) = response.extensions_mut().get_mut::<Refused>() {
+        refused.detail = Some(detail);
+    }
+    response
+}
+
 /// A successful answer: `200` with the canonical JSON of `body`.
 fn ok_response<T: Serialize>(body: &T) -> Response<Full<Bytes>> {
     match canonical_bytes_of(body) {
@@ -874,4 +982,135 @@ where
         async move { endpoint.handle(request, &peer).await }
     };
     tatarus_net::serve(listener, tls, limits, handler, shutdown).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tatarus_core::ManualClock;
+    use tatarus_token_service::RevocationSelector;
+
+    use super::*;
+    use crate::revocation::StaleRevocation;
+
+    /// A revocation source that counts how often it is asked.
+    struct Counting {
+        asked: AtomicUsize,
+        fresh: bool,
+        set: Arc<RevocationSet>,
+    }
+
+    impl Counting {
+        fn new(fresh: bool, set: RevocationSet) -> Self {
+            Self {
+                asked: AtomicUsize::new(0),
+                fresh,
+                set: Arc::new(set),
+            }
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    impl RevocationSource for Counting {
+        fn current(&self) -> Result<Arc<RevocationSet>, StaleRevocation> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if self.fresh {
+                Ok(self.set.clone())
+            } else {
+                Err(StaleRevocation)
+            }
+        }
+    }
+
+    const NOW: UnixMillis = UnixMillis(1_800_000_000_000);
+
+    fn with_time_left() -> Instant {
+        Instant::now().checked_add(Duration::from_secs(60)).unwrap()
+    }
+
+    #[test]
+    fn a_request_whose_time_ran_out_while_it_waited_is_not_started() {
+        let source = Counting::new(true, RevocationSet::new());
+        let clock = ManualClock::new(NOW);
+        let mut started = false;
+        // The deadline is this instant: by the time the lock is held it has been reached.
+        let result = start_mint(&mut started, Instant::now(), &source, &clock, |s, _, _| {
+            *s = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(Failure::Late)), "{result:?}");
+        assert!(!started, "a mint was made for a request that was over");
+        assert_eq!(
+            source.asked(),
+            0,
+            "the evidence was read for a dead request"
+        );
+    }
+
+    #[test]
+    fn evidence_that_cannot_clear_the_mint_stops_it_before_it_starts() {
+        let source = Counting::new(false, RevocationSet::new());
+        let clock = ManualClock::new(NOW);
+        let mut started = false;
+        let result = start_mint(
+            &mut started,
+            with_time_left(),
+            &source,
+            &clock,
+            |s, _, _| {
+                *s = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Failure::Stale)), "{result:?}");
+        assert!(!started);
+        assert_eq!(source.asked(), 1);
+    }
+
+    #[test]
+    fn the_mint_is_given_the_set_and_the_time_taken_after_the_checks() {
+        let mut held = RevocationSet::new();
+        held.insert(RevocationSelector::Workload(
+            SpiffeId::parse("spiffe://prod.tatarus.internal/ns/finance/sa/specialist-agent")
+                .unwrap(),
+        ));
+        let source = Counting::new(true, held.clone());
+        let clock = ManualClock::new(NOW);
+        let (seen, at) = start_mint(
+            &mut (),
+            with_time_left(),
+            &source,
+            &clock,
+            |(), set, now| {
+                // What the mint sees is the set the source holds now, and the clock's time.
+                assert_eq!(now, NOW);
+                Ok(set.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, held);
+        assert_eq!(at, NOW);
+        assert_eq!(source.asked(), 1);
+    }
+
+    #[test]
+    fn a_refusal_of_the_mint_is_passed_on_as_it_is() {
+        let source = Counting::new(true, RevocationSet::new());
+        let clock = ManualClock::new(NOW);
+        let result: Result<((), UnixMillis), Failure> =
+            start_mint(&mut (), with_time_left(), &source, &clock, |(), _, _| {
+                Err(MintError::HighAssuranceRequiresFreshPop)
+            });
+        assert!(
+            matches!(
+                result,
+                Err(Failure::Mint(MintError::HighAssuranceRequiresFreshPop))
+            ),
+            "{result:?}"
+        );
+    }
 }
