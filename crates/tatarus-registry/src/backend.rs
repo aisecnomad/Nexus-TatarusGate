@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use tatarus_canon::Value;
 use tatarus_core::{
-    ActionClass, ActionClasses, BackendName, DataZone, Effect, Namespace, ResourceUri, RouteId,
-    ScopeName, SpiffeId, TaintFlags, ToolName, TrustTier,
+    ActionClass, ActionClasses, BackendName, DataZone, Effect, Namespace, PostKillExecution,
+    ResourceUri, RevocationCheck, RouteId, ScopeName, SpiffeId, TaintFlags, ToolName, TrustTier,
 };
 
 use crate::pin::Pin;
@@ -70,8 +70,8 @@ pub struct CumulativeLimit {
 /// (Architecture specification, "Authorization and policy", "Tool servers do not describe
 /// their own risk"). Whatever the file does not record reads as the most dangerous value:
 /// every high-impact class, destructive, not idempotent, a source of untrusted and of
-/// sensitive content, and Zone 3. The raw members are private so that no caller can read
-/// one without its default.
+/// sensitive content, Zone 3, and not to take effect after a kill. The raw members are
+/// private so that no caller can read one without its default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolEntry {
@@ -95,6 +95,8 @@ pub struct ToolEntry {
     output_zone: Option<DataZone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idempotent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_kill_execution: Option<PostKillExecution>,
     /// The argument that carries the idempotency key, where the tool takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key_argument: Option<String>,
@@ -120,8 +122,9 @@ pub struct ToolEntry {
 
 impl ToolEntry {
     /// An entry that records nothing about the tool's risk: it reads as in every
-    /// high-impact class, destructive, not idempotent, a source of both taint flags and
-    /// Zone 3. A caller records what the reviewers approved with the `with_*` methods.
+    /// high-impact class, destructive, not idempotent, a source of both taint flags,
+    /// Zone 3, and not to take effect after a kill. A caller records what the reviewers
+    /// approved with the `with_*` methods.
     #[must_use]
     pub fn new(name: ToolName, definition: Value, pin: Pin, scope: ScopeName) -> Self {
         Self {
@@ -134,6 +137,7 @@ impl ToolEntry {
             source_labels: None,
             output_zone: None,
             idempotent: None,
+            post_kill_execution: None,
             idempotency_key_argument: None,
             status_tool: None,
             preview_tool: None,
@@ -178,6 +182,13 @@ impl ToolEntry {
         self
     }
 
+    /// Records whether a call the backend accepted before a kill may take effect after it.
+    #[must_use]
+    pub fn with_post_kill_execution(mut self, execution: PostKillExecution) -> Self {
+        self.post_kill_execution = Some(execution);
+        self
+    }
+
     /// The action classes. A tool that records none, or an empty list, is in every
     /// high-impact class and carries the safeguards of each (Architecture specification,
     /// "High-impact actions").
@@ -213,6 +224,15 @@ impl ToolEntry {
     pub fn idempotent(&self) -> bool {
         self.idempotent.unwrap_or(false)
     }
+
+    /// Whether a call the backend accepted before a kill may take effect after it. A tool
+    /// that records nothing may not: a kill stops the platform from issuing authority, and
+    /// only the reviewers can say that an effect it does not reach is acceptable
+    /// (Architecture specification, "Measuring the kill", "At the resource").
+    #[must_use]
+    pub fn post_kill_execution(&self) -> PostKillExecution {
+        PostKillExecution::from_recorded(self.post_kill_execution)
+    }
 }
 
 /// A backend: a tool server, reached over a pinned identity.
@@ -244,6 +264,8 @@ pub struct BackendEntry {
     agentic: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trust_tier: Option<TrustTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revocation_check: Option<RevocationCheck>,
     /// The pin of the server's instruction block, where it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_pin: Option<Pin>,
@@ -252,8 +274,9 @@ pub struct BackendEntry {
 }
 
 impl BackendEntry {
-    /// An entry with no tools and nothing recorded for `agentic` and the trust tier,
-    /// which read as agentic and tier 3.
+    /// An entry with no tools and nothing recorded for `agentic`, the trust tier and the
+    /// revocation check, which read as agentic, tier 3 and no check ordered with the
+    /// commit.
     #[must_use]
     pub fn new(
         name: BackendName,
@@ -273,6 +296,7 @@ impl BackendEntry {
             review: None,
             agentic: None,
             trust_tier: None,
+            revocation_check: None,
             instructions_pin: None,
             tools: Vec::new(),
         }
@@ -353,6 +377,21 @@ impl BackendEntry {
     #[must_use]
     pub fn trust_tier(&self) -> TrustTier {
         TrustTier::from_recorded(self.trust_tier)
+    }
+
+    /// Records whether the backend checks the revocation list in order with its commit.
+    #[must_use]
+    pub fn with_revocation_check(mut self, check: RevocationCheck) -> Self {
+        self.revocation_check = Some(check);
+        self
+    }
+
+    /// Whether the backend checks the revocation list in order with its commit. An entry
+    /// that records nothing orders no check: a check the reviewers did not accept is not
+    /// relied on to stop an effect after a kill.
+    #[must_use]
+    pub fn revocation_check(&self) -> RevocationCheck {
+        RevocationCheck::from_recorded(self.revocation_check)
     }
 }
 
