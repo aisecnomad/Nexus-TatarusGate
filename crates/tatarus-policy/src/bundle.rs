@@ -2208,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    fn known_limit_a_condition_that_is_true_for_every_request_but_is_not_a_constant_is_accepted() {
+    fn known_limit_a_condition_that_is_true_for_every_request_but_is_not_a_constant_is_refused() {
         // Grok-6, TG-AUD-005, AG-AUD-028: Domain-bounded comparisons, excluded-middle
         // disjunctions, exhaustive action disjunctions, schema-required `has` checks,
         // reflexive pure paths, wildcard `like "*"`, and `containsAll([])` are all
