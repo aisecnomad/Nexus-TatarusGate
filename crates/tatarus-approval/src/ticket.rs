@@ -22,6 +22,8 @@ use crate::code::{
 };
 use crate::digest::{ApprovalSubject, PreviewBinding};
 use crate::display::MAX_DISPLAY_ARGUMENTS;
+use crate::page::TICKET_PATH_PREFIX;
+use crate::payment::{PaymentPolicy, PaymentTerms};
 use crate::webauthn::{VerifiedAssertion, encoded_webauthn_challenge};
 
 /// Default ticket lifetime for a single-approver hold (`15 minutes`, `APR-085`).
@@ -449,6 +451,14 @@ pub struct TicketSpec {
     /// affected: their only eligible approver is the user in `sub`. Set `false` only when
     /// policy accepts one person covering several group rules.
     pub distinct_person_across_rules: bool,
+    /// Whether an approval must be a payment confirmation (`APR-070`, `APR-077`). Fixed here
+    /// and not by the signing page, which cannot be trusted to choose: with
+    /// [`PaymentPolicy::Required`] registration reads the payment terms out of `subject`
+    /// and refuses a ticket whose terms cannot be read, and the ticket accepts no assertion
+    /// that did not confirm exactly those terms. [`PaymentPolicy::NotRequired`] is the
+    /// default for a tool that is not a payment and for one whose approvers may use a browser
+    /// without a payment dialog.
+    pub payment: PaymentPolicy,
 }
 
 impl TicketSpec {
@@ -503,6 +513,9 @@ pub struct Ticket {
     min_read_duration: Duration,
     distinct_person_across_rules: bool,
     fast_decision_flagged: bool,
+    /// The terms an approval must confirm, for a ticket registered with
+    /// [`PaymentPolicy::Required`]; `None` otherwise.
+    payment: Option<PaymentTerms>,
     state: TicketState,
 }
 
@@ -539,7 +552,9 @@ impl Ticket {
     /// actors in `&Registry`, and on-duty rota availability (`APR-115`, `APR-116`).
     ///
     /// # Errors
-    /// Returns [`ApprovalError`] if any structural, eligibility, or rota check fails.
+    /// Returns [`ApprovalError`] if any structural, eligibility, or rota check fails, and
+    /// [`ApprovalError::PaymentTerms`] for a [`PaymentPolicy::Required`] ticket whose
+    /// payment terms cannot be read from its arguments.
     pub fn register(
         spec: TicketSpec,
         registry: &Registry,
@@ -596,6 +611,18 @@ impl Ticket {
         )?;
 
         let h = spec.subject.digest()?;
+        // The agent chose the arguments, so it must not be able to choose to have no
+        // terms: a payment that cannot be read is a ticket that is not registered.
+        let payment = match spec.payment {
+            PaymentPolicy::NotRequired => None,
+            PaymentPolicy::Required {
+                members,
+                instrument,
+            } => Some(
+                PaymentTerms::from_subject(&spec.subject, &h, &members, instrument)
+                    .map_err(ApprovalError::PaymentTerms)?,
+            ),
+        };
         let code_mode = effective_code_mode(&spec.action_classes, spec.effect, &spec.holds);
         let approvals_by_rule = holds_map
             .keys()
@@ -617,8 +644,18 @@ impl Ticket {
             min_read_duration: spec.min_read_duration,
             distinct_person_across_rules: spec.distinct_person_across_rules,
             fast_decision_flagged: false,
+            payment,
             state: TicketState::Pending,
         })
+    }
+
+    /// The payment terms an approval of this ticket must confirm, for a ticket registered
+    /// with [`PaymentPolicy::Required`]; `None` for any other. The Verifier hands these
+    /// to the page and to [`crate::verify_payment_assertion`], so that the terms are the
+    /// ticket's own and no other.
+    #[must_use]
+    pub const fn required_payment_terms(&self) -> Option<&PaymentTerms> {
+        self.payment.as_ref()
     }
 
     /// Ticket identifier.
@@ -859,6 +896,17 @@ impl Ticket {
         let Some(hold) = self.holds.get(verified.rule_id()).cloned() else {
             return Err(ApprovalError::UnknownHoldingRule);
         };
+        // A ticket that requires a payment confirmation takes only one that checked this
+        // ticket's own terms. Refused before the challenge is used and before a code is
+        // counted, so a page that ran the wrong ceremony costs the approver nothing but
+        // another attempt on the right one.
+        if self
+            .payment
+            .as_ref()
+            .is_some_and(|required| verified.payment() != Some(required))
+        {
+            return Err(ApprovalError::PaymentConfirmationRequired);
+        }
 
         // Check challenge existence, unused status, and 5-minute freshness (`APR-088`).
         let issued_at = {
@@ -1422,7 +1470,11 @@ pub fn pause_signal_for_ticket(
             poll_after_ms: poll_after_ms.max(100),
         });
     }
-    let approval_url = format!("{verifier_origin}/approve/{}", ticket.ticket_id().as_str());
+    // The page the Verifier serves for a ticket (`crate::page::route`), and no other path.
+    let approval_url = format!(
+        "{verifier_origin}{TICKET_PATH_PREFIX}{}",
+        ticket.ticket_id().as_str()
+    );
     Ok(match surface {
         ProtocolSurface::Mcp2026_07_28 => PauseSignal::McpInputRequiredUrlElicitation {
             ticket_id: ticket.ticket_id().clone(),

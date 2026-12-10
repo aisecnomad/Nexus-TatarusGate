@@ -10,10 +10,12 @@ use std::time::Duration;
 use tatarus_approval::{
     ApprovalError, ApproverCount, AssertionResponse, Ceremony, DisplayInput, DrillError,
     DrillLedger, DrillMismatch, DrillOutcome, DrillTicket, EntryCodeKey, ExclusionContext,
-    NoticeCode, RateReport, Ticket, TicketState, VoidReason, verify_assertion,
+    HoldingRule, NoticeCode, RateReport, Ticket, TicketSpec, TicketState, VoidReason,
+    verify_assertion,
 };
-use tatarus_core::{BackendName, Namespace, PersonId, RuleId, TaintFlags, TicketId};
+use tatarus_core::{BackendName, Effect, Namespace, PersonId, RuleId, TaintFlags, TicketId};
 use tatarus_crypto::Secret;
+use tatarus_registry::{Registry, ToolEntry};
 
 use crate::common::{T0, TestWorld, build_es256_assertion, group_hold, self_hold};
 
@@ -21,8 +23,15 @@ const RULE: &str = "finance::wire_hold";
 const UP_UV: u8 = 0x01 | 0x04;
 
 fn drill_backend() -> BackendName {
-    // The world's one backend stands in for the deployment's drill backend.
-    BackendName::parse("ledger").unwrap()
+    // The world's `drill-sink`: a backend of the Registry's own, every tool of it read-only.
+    BackendName::parse("drill-sink").unwrap()
+}
+
+/// The world's transfer, registered for the drill backend.
+fn drill_spec(world: &TestWorld, holds: Vec<HoldingRule>) -> TicketSpec {
+    let mut spec = world.default_spec(holds);
+    spec.subject.backend = drill_backend();
+    spec
 }
 
 fn argument(name: &str, shown: &str) -> DrillMismatch {
@@ -52,12 +61,15 @@ fn display() -> DisplayInput {
 }
 
 fn drill(world: &TestWorld, id: u8, mismatch: DrillMismatch) -> DrillTicket {
-    let mut spec = world.default_spec(vec![group_hold(
-        RULE,
-        "finance-approvers",
-        "finance-oncall",
-        ApproverCount::One,
-    )]);
+    let mut spec = drill_spec(
+        world,
+        vec![group_hold(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            ApproverCount::One,
+        )],
+    );
     spec.ticket_id = TicketId::from_random([id; 16]);
     DrillTicket::register(
         spec,
@@ -83,31 +95,131 @@ fn a_drill_must_name_the_drill_backend_and_hold_for_a_group() {
             &ExclusionContext::default(),
         )
     };
-    let group = world.default_spec(vec![group_hold(
-        RULE,
-        "finance-approvers",
-        "finance-oncall",
-        ApproverCount::One,
-    )]);
-    assert!(register(group.clone(), "ledger").is_ok());
-    // A drill for a backend that does something is never made.
+    let group = drill_spec(
+        &world,
+        vec![group_hold(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            ApproverCount::One,
+        )],
+    );
+    assert!(register(group.clone(), "drill-sink").is_ok());
+    // A drill for another backend than the drill backend is never made.
     assert_eq!(
         register(group, "payments").unwrap_err(),
         DrillError::NotTheDrillBackend
     );
     // A rule held by the requester has no group to count a response for.
-    let own = world.default_spec(vec![self_hold(RULE, tatarus_approval::CodeMode::Entry)]);
-    assert_eq!(register(own, "ledger").unwrap_err(), DrillError::NoGroup);
+    let own = drill_spec(
+        &world,
+        vec![self_hold(RULE, tatarus_approval::CodeMode::Entry)],
+    );
+    assert_eq!(
+        register(own, "drill-sink").unwrap_err(),
+        DrillError::NoGroup
+    );
+}
+
+/// Registers a drill for `backend`, which the spec names too, under `registry`.
+fn register_for(
+    world: &TestWorld,
+    registry: &Registry,
+    backend: &str,
+) -> Result<DrillTicket, DrillError> {
+    let mut spec = drill_spec(
+        world,
+        vec![group_hold(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            ApproverCount::One,
+        )],
+    );
+    spec.subject.backend = BackendName::parse(backend).unwrap();
+    DrillTicket::register(
+        spec,
+        argument("amount_minor", "25"),
+        &BackendName::parse(backend).unwrap(),
+        Some(&entry_key()),
+        registry,
+        &ExclusionContext::default(),
+    )
+}
+
+#[test]
+fn the_drill_backend_must_be_one_the_registry_records_as_having_no_effect() {
+    let world = TestWorld::new();
+    // The sink the world records: one tool, read-only.
+    assert!(register_for(&world, &world.registry, "drill-sink").is_ok());
+
+    // A backend that moves money is not a sink, however the deployment names it, and
+    // neither is a name the Registry has no backend of its own for.
+    assert_eq!(
+        register_for(&world, &world.registry, "ledger").unwrap_err(),
+        DrillError::NotASink
+    );
+    assert_eq!(
+        register_for(&world, &world.registry, "payments").unwrap_err(),
+        DrillError::NotASink
+    );
+
+    let edited = |edit: &dyn Fn(&mut Vec<ToolEntry>)| {
+        world.registry_with(|file| {
+            let sink = file
+                .backends
+                .iter_mut()
+                .find(|backend| backend.name == drill_backend())
+                .unwrap();
+            edit(&mut sink.tools);
+        })
+    };
+    // A backend with no tool says nothing about what its tools do.
+    let none = edited(&|tools| tools.clear());
+    assert_eq!(
+        register_for(&world, &none, "drill-sink").unwrap_err(),
+        DrillError::NotASink
+    );
+    // A tool that only adds state is not read-only either. (The world's `ledger`, above,
+    // has two read-only tools and one that moves money, and is refused for the one.)
+    let additive = edited(&|tools| {
+        tools[0] = tools[0].clone().with_effect(Effect::Additive);
+    });
+    assert_eq!(
+        register_for(&world, &additive, "drill-sink").unwrap_err(),
+        DrillError::NotASink
+    );
+    // A tool that records no effect reads as destructive, so silence is not a sink.
+    let unrecorded = edited(&|tools| {
+        let template = tools[0].clone();
+        let mut bare = ToolEntry::new(
+            template.name.clone(),
+            template.definition.clone(),
+            template.pin.clone(),
+            template.scope.clone(),
+        );
+        // Recording nothing puts the tool in every class, and the Registry wants a
+        // preview statement for those.
+        bare.preview_supported = Some(false);
+        tools[0] = bare;
+    });
+    assert_eq!(
+        register_for(&world, &unrecorded, "drill-sink").unwrap_err(),
+        DrillError::NotASink
+    );
 }
 
 /// The ticket the drill would have been, registered plainly.
 fn real_ticket(world: &TestWorld, id: u8) -> Ticket {
-    let mut spec = world.default_spec(vec![group_hold(
-        RULE,
-        "finance-approvers",
-        "finance-oncall",
-        ApproverCount::One,
-    )]);
+    let mut spec = drill_spec(
+        world,
+        vec![group_hold(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            ApproverCount::One,
+        )],
+    );
     spec.ticket_id = TicketId::from_random([id; 16]);
     Ticket::register(spec, &world.registry, &ExclusionContext::default()).unwrap()
 }
@@ -157,12 +269,15 @@ fn the_notice_shows_one_value_the_page_does_not_and_the_tickets_own_code() {
 fn a_target_or_a_tool_can_be_the_thing_that_differs() {
     let world = TestWorld::new();
     let key = entry_key();
-    let mut spec = world.default_spec(vec![group_hold(
-        RULE,
-        "finance-approvers",
-        "finance-oncall",
-        ApproverCount::One,
-    )]);
+    let mut spec = drill_spec(
+        &world,
+        vec![group_hold(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            ApproverCount::One,
+        )],
+    );
     spec.ticket_id = TicketId::from_random([2; 16]);
     for (mismatch, check) in [
         (
@@ -207,12 +322,15 @@ fn a_target_or_a_tool_can_be_the_thing_that_differs() {
 fn a_mismatch_that_changes_nothing_or_names_nothing_is_refused_at_registration() {
     let world = TestWorld::new();
     let spec = |id: u8| {
-        let mut spec = world.default_spec(vec![group_hold(
-            RULE,
-            "finance-approvers",
-            "finance-oncall",
-            ApproverCount::One,
-        )]);
+        let mut spec = drill_spec(
+            &world,
+            vec![group_hold(
+                RULE,
+                "finance-approvers",
+                "finance-oncall",
+                ApproverCount::One,
+            )],
+        );
         spec.ticket_id = TicketId::from_random([id; 16]);
         spec
     };

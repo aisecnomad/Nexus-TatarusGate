@@ -21,11 +21,13 @@ use tatarus_approval::page::{
 };
 use tatarus_approval::webauthn::{MAX_AUTHENTICATOR_DATA_BYTES, MAX_CLIENT_DATA_BYTES};
 use tatarus_approval::{
-    AmountMember, ApproverCount, ArgumentMetadata, Ceremony, CeremonyKind, CeremonyRequest,
-    DisplayInput, EntryCodeKey, ExclusionContext, PageError, PaymentInstrument, PaymentMembers,
-    PaymentTerms, PaymentTermsError, PreviewBinding, RouteRefusal, SECURITY_HEADERS,
-    SubmissionError, Ticket, TicketProgress, VerifierRoute, content_security_policy, escape_html,
-    parse_submission, refusal_response, render_signing_page, render_views, route, verify_assertion,
+    AmountMember, ApproverCount, ArgumentMetadata, AuditorVerdict, Ceremony, CeremonyKind,
+    CeremonyRequest, CumulativeSpendSummary, CurrencyExponents, DisplayInput, EntryCodeKey,
+    ExclusionContext, NoticeCode, PageError, PauseSignal, PaymentCeremony, PaymentInstrument,
+    PaymentMembers, PaymentTerms, PaymentTermsError, PreviewBinding, ProtocolSurface, RouteRefusal,
+    SECURITY_HEADERS, SubmissionError, Ticket, TicketProgress, VerifierRoute,
+    content_security_policy, escape_html, parse_submission, pause_signal_for_ticket,
+    refusal_response, render_signing_page, render_views, result_response, route, verify_assertion,
 };
 use tatarus_canon::{Limits, parse};
 use tatarus_core::{DataZone, Namespace, RuleId, TaintFlags, TicketId};
@@ -217,7 +219,11 @@ impl Fixture {
     fn ceremony(&mut self, credentials: Vec<CredentialId>, payment: bool) -> CeremonyRequest {
         let rule = RuleId::parse(RULE).unwrap();
         let (challenge_id, challenge) = self.ticket.issue_challenge(&rule, T0).unwrap();
-        let payment = payment.then(|| self.payment_terms().unwrap());
+        let payment = if payment {
+            PaymentCeremony::Offered(self.payment_terms().unwrap())
+        } else {
+            PaymentCeremony::Standard
+        };
         CeremonyRequest {
             challenge_id,
             challenge,
@@ -228,6 +234,19 @@ impl Fixture {
     }
 
     fn payment_terms(&self) -> Result<PaymentTerms, PaymentTermsError> {
+        self.payment_terms_with(
+            PaymentInstrument::new(
+                "TatarusGate approval",
+                "https://approve.eval.example/instrument.png",
+            )
+            .unwrap(),
+        )
+    }
+
+    fn payment_terms_with(
+        &self,
+        instrument: PaymentInstrument,
+    ) -> Result<PaymentTerms, PaymentTermsError> {
         PaymentTerms::from_ticket(
             &self.ticket,
             &PaymentMembers {
@@ -235,14 +254,11 @@ impl Fixture {
                 currency: "currency".to_owned(),
                 amount: AmountMember::MinorUnits {
                     member: "amount_minor".to_owned(),
-                    scale: 2,
+                    exponents: CurrencyExponents::new(&[("USD", 2), ("EUR", 2), ("JPY", 0)])
+                        .unwrap(),
                 },
             },
-            PaymentInstrument::new(
-                "TatarusGate approval",
-                "https://approve.eval.example/instrument.png",
-            )
-            .unwrap(),
+            instrument,
         )
     }
 
@@ -333,13 +349,15 @@ fn every_ticket_gets_the_same_template() {
 }
 
 /// The elements and attributes the template uses. A page holds no other.
-const ELEMENTS: [&str; 24] = [
+const ELEMENTS: [&str; 25] = [
     "!doctype", "html", "head", "meta", "title", "body", "main", "h1", "h2", "dl", "dt", "dd",
     "table", "thead", "tbody", "tr", "th", "td", "p", "label", "input", "output", "button",
-    "script",
+    "script", "bdo",
 ];
-const ATTRIBUTES: [&str; 24] = [
+const ATTRIBUTES: [&str; 26] = [
     "lang",
+    "dir",
+    "data-require-payment",
     "charset",
     "name",
     "content",
@@ -522,9 +540,11 @@ fn the_entry_code_is_nowhere_in_the_response() {
     for (name, value) in &page.headers {
         assert!(!value.contains(&code), "{name}");
     }
-    // The notice does hold it, so the check above can fail.
+    // The notice does hold it, so the check above can fail, and it does not
+    // print it when it is debugged.
     let (_, notice) = render_views(&f.ticket, &plain_display(), Some(&f.entry_key)).unwrap();
-    assert!(format!("{:?}", notice.code).contains("redacted") || true);
+    assert!(matches!(&notice.code, NoticeCode::Entry(held) if held.expose() == code));
+    assert!(!format!("{notice:?}").contains(&code));
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -1128,11 +1148,13 @@ fn a_posted_body_for_another_challenge_or_rule_does_not_verify() {
 /// Writes one page, with the headers it is served with, for a browser to load.
 /// Run by hand: `TATARUS_PAGE_DUMP=<dir> cargo test -p tatarus-approval --test
 /// verifier_page -- --ignored dump_a_page`. Nothing in CI runs it.
+/// `TATARUS_PAGE_ARGUMENTS`, if set, is the JSON the ticket's arguments are.
 #[test]
 #[ignore = "writes files for a manual browser check"]
 fn dump_a_page_for_a_browser() {
     let dir = std::env::var("TATARUS_PAGE_DUMP").expect("TATARUS_PAGE_DUMP names a directory");
-    let mut f = fixture(PLAIN);
+    let arguments = std::env::var("TATARUS_PAGE_ARGUMENTS").unwrap_or_else(|_| PLAIN.to_owned());
+    let mut f = fixture(&arguments);
     // No credential list: the browser's own authenticator offers its own.
     let view = f.views(&plain_display());
     let ceremony = f.ceremony(Vec::new(), false);
@@ -1151,6 +1173,42 @@ fn dump_a_page_for_a_browser() {
     .unwrap();
 }
 
+/// Runs the page's script against stand-ins for the browser under Node
+/// (`tests/fixtures/page_script/harness.mjs`): which ceremony runs when, that a
+/// ticket which requires the payment dialog stops where the browser has none,
+/// that the dialog is told how it went only after the server answered, and that
+/// a synchronous throw becomes a message. It is a check of the script's control
+/// flow and says nothing about a real browser's WebAuthn or Payment Request.
+///
+/// Run by hand: `NODE=<path to node> cargo test -p tatarus-approval --test
+/// verifier_page -- --ignored the_page_script`. Nothing in CI runs it.
+#[test]
+#[ignore = "needs Node; run by hand"]
+fn the_page_script_runs_against_stand_ins_under_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("page-script.js");
+    std::fs::write(&script, PAGE_SCRIPT).unwrap();
+    let harness = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/page_script/harness.mjs"
+    );
+    let node = std::env::var("NODE").unwrap_or_else(|_| "node".to_owned());
+    let run = std::process::Command::new(node)
+        .arg(harness)
+        .arg(&script)
+        .output()
+        .expect("Node is on PATH, or NODE names it");
+    let report = String::from_utf8_lossy(&run.stdout);
+    println!("{report}");
+    assert!(
+        run.status.success(),
+        "{report}{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!report.contains("FAIL"), "{report}");
+    assert!(report.contains(" checks passed"), "{report}");
+}
+
 /// Reads what the page's script posted in the browser and checks that the
 /// verifier takes it. `TATARUS_PAGE_POST` names the captured request body.
 #[test]
@@ -1160,4 +1218,569 @@ fn the_body_a_browser_posted_is_read() {
     let body = std::fs::read(path).unwrap();
     let submission = parse_submission(&body).unwrap();
     println!("{submission:?}");
+}
+
+// ------------------------------------------- one request, one page (`APR-026`)
+
+/// A second request of the same shape. Its challenge and its terms are what a
+/// page for the first ticket would be given if the pieces were mixed up.
+const OTHER: &str = r#"{"amount_minor":9900000,"currency":"USD","destination":"acct_evil"}"#;
+
+#[test]
+fn a_page_is_not_rendered_for_a_challenge_or_terms_of_another_request() {
+    let mut a = fixture(PLAIN);
+    let mut b = fixture(OTHER);
+    let view_a = a.views(&plain_display());
+    let credentials = a.credential_ids();
+    let own = a.ceremony(credentials, true);
+    let theirs = {
+        let credentials = b.credential_ids();
+        b.ceremony(credentials, true)
+    };
+    let render = |view: &tatarus_approval::SigningPageView, ceremony: &CeremonyRequest| {
+        render_signing_page(view, &a.world.rp, ceremony).map(|page| page.status)
+    };
+
+    // The page's own pieces render.
+    assert_eq!(render(&view_a, &own), Ok(200));
+
+    // A's table with B's challenge and B's terms: the approver would read one
+    // request and the key would sign another.
+    assert_eq!(
+        render(&view_a, &theirs),
+        Err(PageError::ChallengeForAnotherRequest)
+    );
+    // A's challenge with B's terms, offered or required: the dialog would show
+    // B's payee and amount over A's table.
+    let b_terms = b.payment_terms().unwrap();
+    for payment in [
+        PaymentCeremony::Offered(b_terms.clone()),
+        PaymentCeremony::Required(b_terms.clone()),
+    ] {
+        let mixed = CeremonyRequest {
+            payment,
+            ..own.clone()
+        };
+        assert_eq!(
+            render(&view_a, &mixed),
+            Err(PageError::TermsForAnotherRequest)
+        );
+    }
+    // A challenge of the right shape that nothing issued for this request, and
+    // B's identifier with A's challenge.
+    let made_up = CeremonyRequest {
+        challenge: b64url_encode(&[7_u8; 32]),
+        ..own.clone()
+    };
+    assert_eq!(
+        render(&view_a, &made_up),
+        Err(PageError::ChallengeForAnotherRequest)
+    );
+    let wrong_id = CeremonyRequest {
+        challenge_id: theirs.challenge_id,
+        ..own.clone()
+    };
+    assert_eq!(
+        render(&view_a, &wrong_id),
+        Err(PageError::ChallengeForAnotherRequest)
+    );
+    // The shape check still comes first, and a view without a digest is not a view.
+    let short = CeremonyRequest {
+        challenge: b64url_encode(&[7_u8; 31]),
+        ..own.clone()
+    };
+    assert_eq!(render(&view_a, &short), Err(PageError::Challenge));
+    let mut broken = view_a.clone();
+    broken.h_prefixed = "sha256:not-a-digest".to_owned();
+    assert_eq!(render(&broken, &own), Err(PageError::ViewDigest));
+    let mut upper = view_a;
+    upper.h_prefixed = upper.h_prefixed.to_uppercase();
+    assert_eq!(render(&upper, &own), Err(PageError::ViewDigest));
+}
+
+#[test]
+fn the_icon_the_browser_fetches_is_on_this_verifiers_origin() {
+    let mut f = fixture(PLAIN);
+    let view = f.views(&plain_display());
+    let credentials = f.credential_ids();
+    let base = f.ceremony(credentials, false);
+    let origin = f.world.rp.origin().to_owned();
+    let page_with = |icon: &str| {
+        let instrument = PaymentInstrument::new("TatarusGate approval", icon).unwrap();
+        let terms = f.payment_terms_with(instrument).unwrap();
+        [
+            PaymentCeremony::Offered(terms.clone()),
+            PaymentCeremony::Required(terms),
+        ]
+        .map(|payment| {
+            let ceremony = CeremonyRequest {
+                payment,
+                ..base.clone()
+            };
+            render_signing_page(&view, &f.world.rp, &ceremony).map(|page| page.status)
+        })
+    };
+    for icon in [
+        format!("{origin}/instrument.png"),
+        format!("{origin}/a/b/instrument.png"),
+        format!("{origin}/i.png?v=2"),
+    ] {
+        assert_eq!(page_with(&icon), [Ok(200), Ok(200)], "{icon}");
+    }
+    for icon in [
+        // Another host, one that starts with this origin's text, another
+        // port, another scheme's spelling of this host, and no path at all.
+        "https://attacker.example/instrument.png".to_owned(),
+        format!("{origin}.attacker.example/instrument.png"),
+        format!("{origin}:8443/instrument.png"),
+        format!("{origin}x/instrument.png"),
+        origin.clone(),
+        origin.replacen("https://", "https://www.", 1) + "/i.png",
+    ] {
+        assert_eq!(
+            page_with(&icon),
+            [Err(PageError::IconNotOnThisOrigin); 2],
+            "{icon}"
+        );
+    }
+}
+
+#[test]
+fn a_page_for_a_ticket_that_requires_the_dialog_says_so_and_no_other_does() {
+    let mut f = fixture(PLAIN);
+    let view = f.views(&plain_display());
+    let credentials = f.credential_ids();
+    let base = f.ceremony(credentials, false);
+    let terms = f.payment_terms().unwrap();
+    let body = |payment| {
+        let ceremony = CeremonyRequest {
+            payment,
+            ..base.clone()
+        };
+        render_signing_page(&view, &f.world.rp, &ceremony)
+            .unwrap()
+            .body
+    };
+    let required = body(PaymentCeremony::Required(terms.clone()));
+    let offered = body(PaymentCeremony::Offered(terms.clone()));
+    let standard = body(PaymentCeremony::Standard);
+    assert!(required.contains(" data-require-payment=\"true\""));
+    assert!(!offered.contains("data-require-payment"));
+    assert!(!standard.contains("data-require-payment"));
+    // Both ceremonies that run the dialog pass its terms; the standard one passes none.
+    for with_terms in [&required, &offered] {
+        assert!(with_terms.contains(" data-payee=\"acct_991\""));
+        assert!(with_terms.contains(" data-currency=\"USD\""));
+        assert!(with_terms.contains(" data-amount=\"2500\""));
+        assert!(with_terms.contains(" data-instrument-name=\"TatarusGate approval\""));
+        assert!(
+            with_terms
+                .contains(" data-instrument-icon=\"https://approve.eval.example/instrument.png\"")
+        );
+    }
+    assert!(!standard.contains("data-payee"));
+    // The ceremony a ticket requires is read from the ticket and not chosen by the caller.
+    assert_eq!(
+        PaymentCeremony::required_by(&f.ticket),
+        PaymentCeremony::Standard
+    );
+    assert_eq!(PaymentCeremony::Standard.terms(), None);
+    assert_eq!(
+        PaymentCeremony::Required(terms.clone()).terms(),
+        Some(&terms)
+    );
+    assert_eq!(
+        PaymentCeremony::Offered(terms.clone()).terms(),
+        Some(&terms)
+    );
+    assert_eq!(PaymentCeremony::default(), PaymentCeremony::Standard);
+}
+
+// ------------------------------------------------------- reading order (F-03)
+
+#[test]
+fn every_value_is_drawn_in_the_order_it_is_stored_in() {
+    let mut f = fixture(PLAIN);
+    let display = DisplayInput {
+        argument_metadata: vec![ArgumentMetadata {
+            name: "amount_minor".to_owned(),
+            referenced_record_name: Some("Operating Account".to_owned()),
+            source_label: "user_prompt".to_owned(),
+            zones: vec![DataZone::Zone2],
+            pasted_or_unattested: true,
+        }],
+        tree_taint: TaintFlags::ALL,
+        cumulative_spend: Some(CumulativeSpendSummary {
+            running_total_minor: 500_000,
+            call_amount_minor: 250_000,
+            ceiling_minor: 1_000_000,
+        }),
+        preview_summary: None,
+        auditor_verdict: Some(AuditorVerdict::GoalDrift),
+    };
+    let page = f.page(&display, true);
+    assert!(
+        page.body.contains("<html lang=\"en\" dir=\"ltr\">"),
+        "the page itself reads left to right"
+    );
+    // Every description and every table cell is exactly one element that draws
+    // its text in stored order. Nothing else in a cell, so no value is laid
+    // out by the page's own direction, and the browser's bidirectional
+    // algorithm has no run to reorder across two values.
+    let mut seen = 0;
+    for tag in ["dd", "td"] {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        for part in page.body.split(&open).skip(1) {
+            let inner = &part[..part.find(&close).expect("an element is closed")];
+            assert!(
+                inner.starts_with("<bdo dir=\"ltr\">")
+                    && inner.ends_with("</bdo>")
+                    && inner.matches("<bdo").count() == 1
+                    && inner.matches("</bdo>").count() == 1,
+                "{tag}: {inner}"
+            );
+            seen += 1;
+        }
+    }
+    // Five head rows, six cells for each argument, and every other row.
+    assert!(seen > 20, "{seen}");
+    assert!(!page.body.contains("<bdi"));
+    assert!(!page.body.contains("dir=\"rtl\""));
+    assert!(!page.body.contains("dir=\"auto\""));
+}
+
+#[test]
+fn right_to_left_text_anywhere_on_the_page_is_said_so() {
+    const LABEL: &str = "<dt>Contains right-to-left text (shown in stored order)</dt>";
+    let flag = |body: &str| {
+        let at = body.find(LABEL).expect("the row is always there") + LABEL.len();
+        let row = &body[at..body[at..].find("</dd>").unwrap() + at];
+        match row {
+            "<dd><bdo dir=\"ltr\">Yes</bdo>" => true,
+            "<dd><bdo dir=\"ltr\">No</bdo>" => false,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut plain = fixture(PLAIN);
+    assert!(!flag(&plain.page(&plain_display(), false).body));
+
+    let hebrew = "\u{05D0}\u{05D1}\u{05D2}";
+    let arabic_digits = "\u{0661}\u{0662}\u{0663}";
+    for word in [hebrew, arabic_digits, "x \u{FB2A} y", "\u{10800}"] {
+        // In a value, in a name, in a record name and a source, in a preview.
+        let value = json!({
+            "amount_minor": 250000, "currency": "USD", "destination": word
+        })
+        .to_string();
+        let mut f = fixture(&value);
+        assert!(
+            flag(&f.page(&plain_display(), false).body),
+            "value {word:?}"
+        );
+
+        let name = json!({
+            "amount_minor": 250000, "currency": "USD", "destination": "acct_991", word: 1
+        })
+        .to_string();
+        let mut f = fixture(&name);
+        assert!(flag(&f.page(&plain_display(), false).body), "name {word:?}");
+
+        let mut f = fixture(PLAIN);
+        let display = DisplayInput {
+            argument_metadata: vec![ArgumentMetadata {
+                name: "destination".to_owned(),
+                referenced_record_name: Some(word.to_owned()),
+                source_label: "user_prompt".to_owned(),
+                zones: vec![DataZone::Zone3],
+                pasted_or_unattested: false,
+            }],
+            ..plain_display()
+        };
+        assert!(flag(&f.page(&display, false).body), "record {word:?}");
+        let display = DisplayInput {
+            argument_metadata: vec![ArgumentMetadata {
+                name: "destination".to_owned(),
+                referenced_record_name: None,
+                source_label: word.to_owned(),
+                zones: vec![DataZone::Zone3],
+                pasted_or_unattested: false,
+            }],
+            ..plain_display()
+        };
+        assert!(flag(&f.page(&display, false).body), "source {word:?}");
+
+        let mut f = fixture_with_preview(PLAIN, Some(word));
+        let display = DisplayInput {
+            preview_summary: Some(word.to_owned()),
+            ..plain_display()
+        };
+        assert!(flag(&f.page(&display, false).body), "preview {word:?}");
+    }
+    // Text in other scripts, and in the Latin extensions, is not flagged.
+    for word in [
+        "\u{00E9}cole",
+        "\u{0416}\u{0420}",
+        "\u{4E2D}\u{6587}",
+        "\u{03A9}",
+    ] {
+        let value = json!({
+            "amount_minor": 250000, "currency": "USD", "destination": word
+        })
+        .to_string();
+        let mut f = fixture(&value);
+        assert!(!flag(&f.page(&plain_display(), false).body), "{word:?}");
+    }
+}
+
+// --------------------------------------------------- what the template holds
+
+#[test]
+fn the_page_holds_every_label_and_value_the_view_holds() {
+    // Everything the view can show is shown, so a label or a value dropped
+    // from the template, or one that goes to the wrong row, is seen.
+    let mut f = fixture_with_preview(PLAIN, Some("Debit acct_001 -> Credit acct_991"));
+    let display = DisplayInput {
+        argument_metadata: vec![
+            ArgumentMetadata {
+                name: "destination".to_owned(),
+                referenced_record_name: Some("Operating Account".to_owned()),
+                source_label: "user_prompt".to_owned(),
+                zones: vec![DataZone::Zone2, DataZone::Zone1],
+                pasted_or_unattested: false,
+            },
+            ArgumentMetadata {
+                name: "currency".to_owned(),
+                referenced_record_name: None,
+                source_label: "mcp:web-search".to_owned(),
+                zones: vec![DataZone::Zone3],
+                pasted_or_unattested: true,
+            },
+        ],
+        tree_taint: TaintFlags::ALL,
+        cumulative_spend: Some(CumulativeSpendSummary {
+            running_total_minor: 500_000,
+            call_amount_minor: 250_000,
+            ceiling_minor: 1_000_000,
+        }),
+        preview_summary: Some("Debit acct_001 -> Credit acct_991".to_owned()),
+        auditor_verdict: Some(AuditorVerdict::PromptInjectionSuspected),
+    };
+    let page = f.page(&display, false);
+    let cell = |text: &str| format!("<td><bdo dir=\"ltr\">{text}</bdo></td>");
+    let row =
+        |label: &str, text: &str| format!("<dt>{label}</dt><dd><bdo dir=\"ltr\">{text}</bdo></dd>");
+    let h = f.ticket.h();
+    let expected = [
+        "<h1>Approval request</h1>".to_owned(),
+        "<h2>Arguments</h2>".to_owned(),
+        "<h2>What this agent has read</h2>".to_owned(),
+        "<h2>Running total</h2>".to_owned(),
+        "<h2>Preview</h2>".to_owned(),
+        "<h2>Findings</h2>".to_owned(),
+        "<h2>Confirm</h2>".to_owned(),
+        row("Ticket", f.ticket.ticket_id().as_str()),
+        row("Request digest", &h.to_prefixed()),
+        row("Backend", "ledger"),
+        row("Tool", "transfer_funds"),
+        row("Target", &escape_html(f.ticket.subject().target.as_str())),
+        row("Untrusted content", "Yes"),
+        row("Sensitive data", "Yes"),
+        row("So far", "500000"),
+        row("This call", "250000"),
+        row("After this call", "750000"),
+        row("Ceiling", "1000000"),
+        row("Preview", "Debit acct_001 -&gt; Credit acct_991"),
+        row(
+            "Preview digest",
+            &sha256(b"Debit acct_001 -> Credit acct_991").to_prefixed(),
+        ),
+        row(
+            "At commit",
+            "Backend does not enforce expected preview digest at commit; changes made after dispatch are not caught.",
+        ),
+        row("Auditor", "auditor_finding:prompt_injection_suspected"),
+        row("Characters replaced for display", "0"),
+        row("Values cut short for display", "0"),
+        cell("destination"),
+        cell("Operating Account"),
+        cell("user_prompt"),
+        cell("Zone 1, Zone 2"),
+        cell("Pasted or unattested"),
+        cell("mcp:web-search"),
+        cell("Zone 3"),
+    ];
+    for expected in &expected {
+        assert!(page.body.contains(expected.as_str()), "missing {expected}");
+    }
+    // The six column heads of the table.
+    assert!(page.body.contains(
+        "<thead><tr><th>Name</th><th>Value</th><th>Record</th><th>Source</th><th>Found in</th><th>Warning</th></tr></thead>"
+    ));
+    // The prompt, the button and the status line a script writes to.
+    for expected in [
+        "<label for=\"entry-code\">Type the code from your notice. Approve only if the notice shows the same request.</label>",
+        "<button id=\"approve\" type=\"button\">Approve with your security key</button>",
+        "<p id=\"status\" role=\"status\"></p>",
+        "<title>Approval request</title>",
+        "<meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        " data-timeout=\"120000\"",
+        " data-rp-id=\"approve.eval.example\"",
+    ] {
+        assert!(page.body.contains(expected), "missing {expected}");
+    }
+    // The ceremony's own members are the ones the script reads, spelled as it reads them.
+    // (The ticket's own address is the page's path, which the script reads
+    // from `location`; its attribute is there for a person looking at the page.)
+    assert!(page.body.contains(" data-ticket=\""));
+    for attribute in [
+        "data-rule",
+        "data-challenge-id",
+        "data-challenge",
+        "data-rp-id",
+        "data-timeout",
+        "data-credentials",
+    ] {
+        assert!(
+            page.body.contains(&format!(" {attribute}=\"")),
+            "{attribute}"
+        );
+        assert!(
+            PAGE_SCRIPT.contains(&format!(
+                "data.{}",
+                attribute
+                    .trim_start_matches("data-")
+                    .split('-')
+                    .enumerate()
+                    .map(|(i, part)| if i == 0 {
+                        part.to_owned()
+                    } else {
+                        part[..1].to_uppercase() + &part[1..]
+                    })
+                    .collect::<String>()
+            )),
+            "{attribute}"
+        );
+    }
+}
+
+#[test]
+fn the_nine_headers_are_these_nine_values() {
+    // The constant is compared with itself elsewhere. Here it is compared
+    // with what each header is meant to say, so a value changed in the
+    // constant is a change in this test as well.
+    let expected: [(&str, &str); 9] = [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        ("cache-control", "no-store"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("cross-origin-embedder-policy", "require-corp"),
+        (
+            "permissions-policy",
+            "publickey-credentials-get=(self), payment=(self), camera=(), geolocation=(), microphone=()",
+        ),
+        (
+            "strict-transport-security",
+            "max-age=63072000; includeSubDomains",
+        ),
+    ];
+    assert_eq!(SECURITY_HEADERS, expected);
+    // And a response carries them with the page's content type.
+    let page = {
+        let mut f = fixture(PLAIN);
+        f.page(&plain_display(), false)
+    };
+    assert_eq!(page.status, 200);
+    assert!(
+        page.headers
+            .iter()
+            .any(|(n, v)| *n == "content-type" && v == "text/html; charset=utf-8")
+    );
+    for response in [
+        refusal_response(RouteRefusal::NotFound),
+        refusal_response(RouteRefusal::MethodNotAllowed { allow: "POST" }),
+        result_response(true),
+        result_response(false),
+    ] {
+        for (name, value) in expected {
+            assert!(
+                response
+                    .headers
+                    .iter()
+                    .any(|(n, v)| *n == name && v == value),
+                "{name}"
+            );
+        }
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(n, v)| *n == "content-security-policy" && *v == content_security_policy())
+        );
+    }
+}
+
+// ------------------------------------------------ the reply and the link (F-10)
+
+#[test]
+fn the_reply_to_the_ceremony_says_only_whether_it_was_recorded() {
+    let recorded = result_response(true);
+    let refused = result_response(false);
+    assert_eq!(
+        (recorded.status, recorded.body.as_str()),
+        (200, "Recorded.\n")
+    );
+    assert_eq!(
+        (refused.status, refused.body.as_str()),
+        (403, "Not recorded.\n")
+    );
+    // The page reads `reply.ok`, so only the one status is a success.
+    for response in [&recorded, &refused] {
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(n, v)| *n == "content-type" && v == "text/plain; charset=utf-8")
+        );
+        assert!(!response.body.contains("apr-"));
+    }
+    assert!(PAGE_SCRIPT.contains("reply.ok"));
+}
+
+#[test]
+fn the_link_a_pause_signal_carries_is_the_page_the_verifier_serves() {
+    let world = TestWorld::new();
+    let mut spec = world.default_spec(vec![common::self_hold(
+        "finance::self",
+        tatarus_approval::CodeMode::Entry,
+    )]);
+    spec.async_ttl = Some(tatarus_approval::MAX_ASYNC_TTL);
+    spec.subject.expires_at = T0.plus(tatarus_approval::MAX_ASYNC_TTL);
+    let ticket = Ticket::register(spec, &world.registry, &ExclusionContext::default()).unwrap();
+    for surface in [
+        ProtocolSurface::Mcp2026_07_28,
+        ProtocolSurface::Mcp2025_11_25,
+        ProtocolSurface::LegacyMcpOrA2a,
+    ] {
+        let url = match pause_signal_for_ticket(&ticket, surface, common::ORIGIN, 5_000).unwrap() {
+            PauseSignal::McpInputRequiredUrlElicitation { approval_url, .. }
+            | PauseSignal::McpUrlElicitationError { approval_url, .. }
+            | PauseSignal::RefusalWithLink { approval_url, .. } => approval_url,
+            PauseSignal::GroupPending { .. } => panic!("a self-approved ticket has a link"),
+        };
+        assert_eq!(
+            url,
+            format!("{}/t/{}", common::ORIGIN, ticket.ticket_id().as_str())
+        );
+        // The path of the link is a path the Verifier answers, for this ticket.
+        let path = url.strip_prefix(common::ORIGIN).unwrap();
+        assert_eq!(
+            route("GET", path),
+            Ok(VerifierRoute::SigningPage {
+                ticket: ticket.ticket_id().clone()
+            })
+        );
+    }
 }

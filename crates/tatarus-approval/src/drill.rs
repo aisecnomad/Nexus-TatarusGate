@@ -10,9 +10,19 @@
 //!
 //! - **It cannot approve anything.** [`DrillTicket`] owns its ticket and
 //!   gives no access to it, so nothing can verify it for the engine or redeem
-//!   it. The ticket must name the deployment's drill backend, which has no
-//!   tool that does anything. The first response voids the ticket, so a
-//!   second signature on it is refused too.
+//!   it. The ticket must name the deployment's drill backend, and
+//!   [`DrillTicket::register`] refuses a backend the Registry does not record
+//!   as a sink: one of its own with at least one tool and every tool read-only
+//!   (a tool with no effect recorded reads as destructive, so it is not
+//!   enough to say nothing). The first response voids the ticket, so a second
+//!   signature on it is refused too.
+//!
+//!   That is the whole of the library's check. A drill and a real ticket for
+//!   the same subject have the same `H`, and nothing in `H` says which is
+//!   which, so the separation holds because a drill is registered only here,
+//!   only for a sink, and only ever handled through this wrapper. A consumer
+//!   that must refuse a drill's assertion on its own needs a purpose in the
+//!   subject, which is a change to `H` and so not this crate's alone.
 //! - **One approver, one response.** Each drill ticket is delivered to one
 //!   approver and answered once.
 //!
@@ -23,9 +33,16 @@
 //! It reports the group's false-accept rate and median time to decide, and
 //! flags a rate above [`PROPOSED_FALSE_ACCEPT_THRESHOLD_BP`].
 //!
+//! A drill the ledger was told nobody answered is counted again, as answered,
+//! if its answer does arrive: silence is never better evidence than an answer,
+//! so a caller that reports silence first cannot make a false accept vanish
+//! from the rate.
+//!
 //! It never ranks people. A response is attributed to a group and nothing
 //! about the person is kept except a digest, used only to count how many
-//! different people answered. A group with fewer than
+//! different people answered. The digest is not keyed, so it is a counter and
+//! not a pseudonym (see "Known limits" in the crate documentation), and it
+//! is kept out of `Debug` output. A group with fewer than
 //! [`MIN_RESPONDERS`] of them, or fewer than [`MIN_DECISIONS`] decisions, gets
 //! no rate: with a handful of people a group's rate is each person's.
 //!
@@ -39,7 +56,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use tatarus_core::{BackendName, GroupName, PersonId, RuleId, Sha256Digest, TicketId, UnixMillis};
+use tatarus_core::{
+    BackendName, Effect, GroupName, PersonId, RuleId, Sha256Digest, TicketId, UnixMillis,
+};
 use tatarus_crypto::{frame_fields, sha256};
 use tatarus_registry::Registry;
 
@@ -98,6 +117,12 @@ pub enum DrillError {
     /// The ticket is not for the deployment's drill backend.
     #[error("a drill ticket must name the drill backend")]
     NotTheDrillBackend,
+    /// The drill backend is not a sink: the Registry has no such backend of
+    /// its own, it has no tool, or a tool of it is not recorded as read-only.
+    #[error(
+        "the drill backend is not recorded in the Registry as a sink with only read-only tools"
+    )]
+    NotASink,
     /// A holding rule is not held by a group, so the drill has no group to
     /// count a response for.
     #[error("every holding rule of a drill must name an approver group")]
@@ -132,13 +157,26 @@ pub enum DrillOutcome {
 /// One approver's answer to one drill, for the ledger. It names the group
 /// and the drill and carries a digest of the person, which only counts
 /// distinct responders.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DrillResponse {
     drill: TicketId,
     group: GroupName,
     responder: Sha256Digest,
     outcome: DrillOutcome,
     took: Duration,
+}
+
+// The responder digest is left out: it stands for a person, and a log line or
+// a failed assertion is not a place for it.
+impl std::fmt::Debug for DrillResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrillResponse")
+            .field("drill", &self.drill)
+            .field("group", &self.group)
+            .field("outcome", &self.outcome)
+            .field("took", &self.took)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DrillResponse {
@@ -190,14 +228,16 @@ impl DrillTicket {
     /// Registers a drill.
     ///
     /// `drill_backend` is the deployment's backend for drills. The ticket
-    /// must name it, so that nothing a drill is approved for exists.
-    /// `entry_key` is the key the ticket's namespace uses for entry codes,
-    /// as for [`crate::render_views`].
+    /// must name it, and `registry` must record it as a sink (a backend of
+    /// its own with at least one tool, every tool of it read-only), so that
+    /// nothing a drill is approved for can do anything. `entry_key` is the key
+    /// the ticket's namespace uses for entry codes, as for
+    /// [`crate::render_views`].
     ///
     /// # Errors
-    /// [`DrillError`] when the ticket is for another backend, a rule has no
-    /// group, the mismatch has no argument to change, or the ticket layer
-    /// refuses the spec.
+    /// [`DrillError`] when the ticket is for another backend, the backend is
+    /// not a sink, a rule has no group, the mismatch has no argument to
+    /// change, or the ticket layer refuses the spec.
     pub fn register(
         spec: TicketSpec,
         mismatch: DrillMismatch,
@@ -208,6 +248,21 @@ impl DrillTicket {
     ) -> Result<Self, DrillError> {
         if &spec.subject.backend != drill_backend {
             return Err(DrillError::NotTheDrillBackend);
+        }
+        // Checked against the Registry the ticket is registered under, so the
+        // answer cannot be about another snapshot. A tool whose effect is not
+        // recorded reads as destructive and so fails here.
+        let is_sink = registry
+            .backend_by_name(drill_backend)
+            .is_some_and(|entry| {
+                !entry.tools.is_empty()
+                    && entry
+                        .tools
+                        .iter()
+                        .all(|tool| tool.effect() == Effect::ReadOnly)
+            });
+        if !is_sink {
+            return Err(DrillError::NotASink);
         }
         let mut groups = BTreeMap::new();
         for hold in &spec.holds {
@@ -411,7 +466,8 @@ fn empty_display() -> DisplayInput {
 }
 
 /// A digest that tells two responses by the same person from two by different
-/// people, and tells nothing else.
+/// people. It is not keyed: whoever holds one and a list of candidate person
+/// ids can test each candidate, so it is a counter and not a pseudonym.
 fn responder_digest(group: &GroupName, person: &PersonId) -> Sha256Digest {
     sha256(&frame_fields(&[
         b"tatarusgate/drill-responder/v1",
@@ -431,13 +487,36 @@ pub enum LedgerError {
     Full,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Tally {
     false_accepts: u32,
     rejected: u32,
     unanswered: u32,
     responders: BTreeSet<Sha256Digest>,
     times: Vec<Duration>,
+}
+
+impl Tally {
+    /// Nothing counted: the group has no drill in it.
+    fn is_empty(&self) -> bool {
+        self.false_accepts == 0
+            && self.rejected == 0
+            && self.unanswered == 0
+            && self.times.is_empty()
+    }
+}
+
+// Counts only. The digests of the people who answered are not printed.
+impl std::fmt::Debug for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tally")
+            .field("false_accepts", &self.false_accepts)
+            .field("rejected", &self.rejected)
+            .field("unanswered", &self.unanswered)
+            .field("responders", &self.responders.len())
+            .field("samples", &self.times.len())
+            .finish()
+    }
 }
 
 /// What the ledger says about one group.
@@ -479,7 +558,11 @@ pub enum RateReport {
 #[derive(Debug, Default)]
 pub struct DrillLedger {
     groups: BTreeMap<GroupName, Tally>,
+    /// Every drill counted, answered or not.
     counted: BTreeSet<TicketId>,
+    /// The drills in `counted` that were counted as unanswered, and the group
+    /// each was counted under. An answer to one of them takes its place.
+    silent: BTreeMap<TicketId, GroupName>,
 }
 
 impl DrillLedger {
@@ -489,18 +572,42 @@ impl DrillLedger {
         Self::default()
     }
 
-    /// Counts an answer.
+    /// Counts an answer. If the drill was counted as unanswered, the answer
+    /// replaces that: the group's unanswered count goes down by one and the
+    /// answer is counted.
     ///
     /// # Errors
-    /// [`LedgerError::Counted`] if the drill was counted, which keeps a
-    /// replayed answer from counting twice, and [`LedgerError::Full`].
+    /// [`LedgerError::Counted`] if the drill was counted as answered, which
+    /// keeps a replayed answer from counting twice, and
+    /// [`LedgerError::Full`]. Nothing changes when it is refused.
     pub fn record(&mut self, response: &DrillResponse) -> Result<(), LedgerError> {
-        self.admit(&response.drill)?;
-        let tally = self.groups.entry(response.group.clone()).or_default();
-        if tally.times.len() >= MAX_SAMPLES_PER_GROUP {
-            self.counted.remove(&response.drill);
+        let silent_under = self.silent.get(&response.drill).cloned();
+        if silent_under.is_none() {
+            self.room_for(&response.drill)?;
+        }
+        if self
+            .groups
+            .get(&response.group)
+            .is_some_and(|tally| tally.times.len() >= MAX_SAMPLES_PER_GROUP)
+        {
             return Err(LedgerError::Full);
         }
+        // Nothing below can fail, so a refusal above has changed nothing.
+        match silent_under {
+            Some(group) => {
+                self.silent.remove(&response.drill);
+                if let Some(tally) = self.groups.get_mut(&group) {
+                    tally.unanswered = tally.unanswered.saturating_sub(1);
+                    if tally.is_empty() {
+                        self.groups.remove(&group);
+                    }
+                }
+            }
+            None => {
+                self.counted.insert(response.drill.clone());
+            }
+        }
+        let tally = self.groups.entry(response.group.clone()).or_default();
         match response.outcome {
             DrillOutcome::FalseAccept => {
                 tally.false_accepts = tally.false_accepts.saturating_add(1);
@@ -512,7 +619,9 @@ impl DrillLedger {
         Ok(())
     }
 
-    /// Counts a drill nobody answered before it expired.
+    /// Counts a drill nobody answered before it expired. The caller says so
+    /// and nothing here proves it; a later [`Self::record`] for the same drill
+    /// replaces this count.
     ///
     /// # Errors
     /// [`LedgerError::Counted`] and [`LedgerError::Full`], as for
@@ -522,20 +631,22 @@ impl DrillLedger {
         drill: &TicketId,
         group: &GroupName,
     ) -> Result<(), LedgerError> {
-        self.admit(drill)?;
+        self.room_for(drill)?;
+        self.counted.insert(drill.clone());
+        self.silent.insert(drill.clone(), group.clone());
         let tally = self.groups.entry(group.clone()).or_default();
         tally.unanswered = tally.unanswered.saturating_add(1);
         Ok(())
     }
 
-    fn admit(&mut self, drill: &TicketId) -> Result<(), LedgerError> {
+    /// Whether `drill` may be counted now.
+    fn room_for(&self, drill: &TicketId) -> Result<(), LedgerError> {
         if self.counted.contains(drill) {
             return Err(LedgerError::Counted);
         }
         if self.counted.len() >= MAX_DRILLS {
             return Err(LedgerError::Full);
         }
-        self.counted.insert(drill.clone());
         Ok(())
     }
 
@@ -890,6 +1001,137 @@ mod tests {
             ledger.report()[0].rejected,
             u32::try_from(MAX_SAMPLES_PER_GROUP).unwrap()
         );
+    }
+
+    #[test]
+    fn an_answer_replaces_a_silence_recorded_before_it() {
+        let finance = group("finance-approvers");
+        let answered = response(
+            1,
+            "finance-approvers",
+            "person:alice",
+            DrillOutcome::FalseAccept,
+            30,
+        );
+        let mut ledger = DrillLedger::new();
+        ledger
+            .record_unanswered(answered.drill(), &finance)
+            .unwrap();
+        assert_eq!(ledger.report()[0].unanswered, 1);
+
+        // The answer was late, or the silence was reported early: either way
+        // the drill was answered, and the false accept is in the rate.
+        assert_eq!(ledger.record(&answered), Ok(()));
+        let report = &ledger.report()[0];
+        assert_eq!(
+            (report.unanswered, report.decided, report.false_accepts),
+            (0, 1, 1)
+        );
+        // It is one drill: neither a second answer nor a second silence counts.
+        assert_eq!(ledger.record(&answered), Err(LedgerError::Counted));
+        assert_eq!(
+            ledger.record_unanswered(answered.drill(), &finance),
+            Err(LedgerError::Counted)
+        );
+        assert_eq!(ledger.report()[0].false_accepts, 1);
+
+        // An answer first, then a report of silence: the answer stands.
+        let other = response(
+            2,
+            "finance-approvers",
+            "person:bob",
+            DrillOutcome::Rejected,
+            5,
+        );
+        ledger.record(&other).unwrap();
+        assert_eq!(
+            ledger.record_unanswered(other.drill(), &finance),
+            Err(LedgerError::Counted)
+        );
+        let report = &ledger.report()[0];
+        assert_eq!((report.unanswered, report.decided), (0, 2));
+    }
+
+    #[test]
+    fn a_silence_under_another_group_leaves_no_empty_group_behind() {
+        let mut ledger = DrillLedger::new();
+        let answered = response(
+            1,
+            "audit-approvers",
+            "person:alice",
+            DrillOutcome::Rejected,
+            5,
+        );
+        ledger
+            .record_unanswered(answered.drill(), &group("finance-approvers"))
+            .unwrap();
+        ledger.record(&answered).unwrap();
+        let reports = ledger.report();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].group, group("audit-approvers"));
+        assert_eq!((reports[0].unanswered, reports[0].decided), (0, 1));
+    }
+
+    #[test]
+    fn a_refused_answer_leaves_the_silence_it_would_have_replaced() {
+        let mut ledger = DrillLedger::new();
+        for i in 0..MAX_SAMPLES_PER_GROUP {
+            let mut bytes = [0u8; 16];
+            bytes[12..].copy_from_slice(&u32::try_from(i).unwrap().to_be_bytes());
+            let mut r = response(
+                0,
+                "finance-approvers",
+                "person:alice",
+                DrillOutcome::Rejected,
+                1,
+            );
+            r.drill = TicketId::from_random(bytes);
+            ledger.record(&r).unwrap();
+        }
+        let mut late = response(
+            0,
+            "finance-approvers",
+            "person:bob",
+            DrillOutcome::FalseAccept,
+            1,
+        );
+        late.drill = TicketId::from_random([0xfe; 16]);
+        ledger
+            .record_unanswered(late.drill(), &group("finance-approvers"))
+            .unwrap();
+        assert_eq!(ledger.record(&late), Err(LedgerError::Full));
+        // Nothing moved: the drill is still counted as unanswered.
+        let report = &ledger.report()[0];
+        assert_eq!(report.unanswered, 1);
+        assert_eq!(report.false_accepts, 0);
+        assert!(ledger.silent.contains_key(late.drill()));
+    }
+
+    #[test]
+    fn debug_output_does_not_include_the_digest_of_a_person() {
+        let answered = response(
+            1,
+            "finance-approvers",
+            "person:alice",
+            DrillOutcome::Rejected,
+            1,
+        );
+        let digest = format!("{:?}", answered.responder);
+        let hex = answered.responder.to_hex();
+        let mut ledger = DrillLedger::new();
+        ledger.record(&answered).unwrap();
+        for shown in [
+            format!("{answered:?}"),
+            format!("{ledger:?}"),
+            format!("{answered:#?}"),
+        ] {
+            assert!(!shown.contains(&digest), "{shown}");
+            assert!(!shown.contains(&hex[..16]), "{shown}");
+        }
+        // What is printed still says which drill, which group and how it went.
+        let shown = format!("{answered:?}");
+        assert!(shown.contains("finance-approvers") && shown.contains("Rejected"));
+        assert!(format!("{ledger:?}").contains("responders: 1"));
     }
 
     #[test]

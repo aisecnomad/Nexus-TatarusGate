@@ -51,15 +51,67 @@
 //!    [`UnixMillis`](tatarus_core::UnixMillis), randomness comes exclusively
 //!    from `tatarus-crypto`, and credentials come from a verified
 //!    [`Registry`](tatarus_registry::Registry).
-//! 2. **Unforgeable verification witnesses.** Only [`webauthn::verify_assertion`]
-//!    can construct a [`VerifiedAssertion`], only [`Ticket::verify_for_engine`]
-//!    and [`Ticket::redeem_at_mint`] construct [`VerifiedApprovals`], and
-//!    [`Ticket::redeem_at_mint`] transitions the ticket to `Redeemed` before
-//!    returning [`Redemption`], making double redemption impossible.
+//! 2. **Verification witnesses.** Only [`webauthn::verify_assertion`] and
+//!    [`payment::verify_payment_assertion`], which share one verification, can
+//!    construct a [`VerifiedAssertion`]; its fields are private. The
+//!    [`VerifiedApprovals`] this crate makes come only from
+//!    [`Ticket::verify_for_engine`] and [`Ticket::redeem_at_mint`], but that
+//!    type belongs to `tatarus-policy`, which gives it a public constructor
+//!    (`from_verified_assertions`) because it carries an obligation on its
+//!    caller and not a proof, so a value of it is evidence only if it came from
+//!    those two. [`Ticket::redeem_at_mint`] transitions the ticket to
+//!    `Redeemed` before returning [`Redemption`], making double redemption
+//!    impossible.
 //! 3. **Refusal vs outage separation.** Capacity exhaustion on an approver
 //!    group queue maps to [`Reason::ApprovalCapacity`] (HTTP 503 with
 //!    `Retry-After`), whereas policy holds, denials, expirations, voids, and
 //!    requester rate caps map to non-503 [`Reason`] codes.
+//! 4. **The signing page does not choose what is required.** Whether an
+//!    approval must be a payment confirmation is fixed when the ticket is
+//!    registered ([`TicketSpec::payment`]) and enforced by
+//!    [`Ticket::record_assertion`], not by the script the page runs. A ticket
+//!    that is not registered with [`PaymentPolicy::Required`] accepts the
+//!    standard ceremony, so for it a lying page can skip the payment dialog:
+//!    see [`payment`] for what protects such a ticket instead.
+//!
+//! # Known limits, open
+//!
+//! Found by an independent review of the payment confirmation, the Verifier
+//! page and the drill tickets, and not fixed here:
+//!
+//! - **The wire format of a payment confirmation is unverified** against a
+//!   response captured from a browser (the member naming the relying party may
+//!   be `rp`, not `rpId`). Until it is, a [`PaymentPolicy::Required`] ticket
+//!   may be impossible to approve in a real browser, and the failure is a
+//!   refusal, never an approval.
+//! - **Whether the browser fetches the instrument icon under the page's
+//!   policy** is unknown, and the route table has no static file to serve one
+//!   (see [`page`]).
+//! - **The drill ledger trusts its caller.** [`DrillLedger::record_unanswered`]
+//!   takes any ticket id and group with no proof the drill went unanswered, so
+//!   invented ids pad the unanswered count. (An answer that does arrive
+//!   replaces a silence recorded before it, so silence cannot hide a false
+//!   accept.) Three wrong codes void a drill with no outcome of its own, so an
+//!   approver who signed three times and typed the wrong code is recorded
+//!   nowhere. A rejection comes in with an unauthenticated person, and the
+//!   Verifier has no route that carries one. The time to decide is measured
+//!   from creation and not from delivery, the false-accept rate is floored to
+//!   basis points, and the responder digest is unkeyed, so guessable person ids
+//!   can be tested against it (it is kept out of `Debug` output). A drill whose
+//!   shown value differs from the page's only by the quotes JSON puts around a
+//!   string registers, and the approver cannot tell it from the request.
+//! - **A drill cannot present the payment dialog**, so a drill is
+//!   distinguishable from a real payment approval and the false-accept rate it
+//!   measures need not carry over to one.
+//! - **`Ticket::register` does not check** the subject, the action classes or
+//!   the effect against the Registry; they are the caller's. `ApprovalSubject`
+//!   has no tenant, and `redeem_at_mint` takes none.
+//! - **The page does not show** `sub`, the actor chain, the expiry, the tool
+//!   pin or the holding rules.
+//! - **A payee is the agent's text.** The plain-name profile ([`payment`])
+//!   removes blank, invisible and look-alike scripts but not free text such as
+//!   a name that reads like an instruction. Showing a label looked up from
+//!   registry data keyed by the account is the structural fix.
 
 pub mod code;
 pub mod digest;
@@ -88,13 +140,13 @@ pub use drill::{
     GroupReport, LedgerError, RateReport,
 };
 pub use page::{
-    AssertionSubmission, CeremonyKind, CeremonyRequest, PageError, PageResponse, RouteRefusal,
-    SECURITY_HEADERS, SubmissionError, VerifierRoute, content_security_policy, escape_html,
-    parse_submission, refusal_response, render_signing_page, route,
+    AssertionSubmission, CeremonyKind, CeremonyRequest, PageError, PageResponse, PaymentCeremony,
+    RouteRefusal, SECURITY_HEADERS, SubmissionError, VerifierRoute, content_security_policy,
+    escape_html, parse_submission, refusal_response, render_signing_page, result_response, route,
 };
 pub use payment::{
-    AmountMember, PaymentAmount, PaymentInstrument, PaymentMembers, PaymentTerms,
-    PaymentTermsError, verify_payment_assertion,
+    AmountMember, CurrencyExponents, PaymentAmount, PaymentInstrument, PaymentMembers,
+    PaymentPolicy, PaymentTerms, PaymentTermsError, verify_payment_assertion,
 };
 pub use tatarus_policy::{ApproverCount, Approvers, CodeMode, Hold, VerifiedApprovals};
 pub use throughput::{
@@ -182,6 +234,14 @@ pub enum ApprovalError {
     /// Entry mode is required, and the typed code is missing or wrong, or no key was supplied.
     #[error("entry confirmation code is missing or invalid")]
     EntryCodeInvalid,
+    /// The ticket requires a payment confirmation and the assertion is not one that checked
+    /// the ticket's own payment terms.
+    #[error("the ticket requires a payment confirmation that shows its own terms")]
+    PaymentConfirmationRequired,
+    /// A ticket that requires a payment confirmation has arguments its payment terms cannot
+    /// be read from.
+    #[error("the ticket's payment terms cannot be read from its arguments: {0}")]
+    PaymentTerms(PaymentTermsError),
     /// Cryptographic key derivation or random number generation failed.
     #[error("cryptographic operation failed")]
     Crypto,
@@ -201,8 +261,11 @@ impl ApprovalError {
             | Self::CallerMismatch
             | Self::ChallengeInvalid
             | Self::EntryCodeInvalid => Reason::ApprovalVoid,
-            Self::NotPending | Self::NotApproved => Reason::ApprovalRequired,
+            Self::NotPending | Self::NotApproved | Self::PaymentConfirmationRequired => {
+                Reason::ApprovalRequired
+            }
             Self::Invalid(_)
+            | Self::PaymentTerms(_)
             | Self::WorkloadCannotSelfApprove
             | Self::UnknownActorInChain
             | Self::UnknownHoldingRule

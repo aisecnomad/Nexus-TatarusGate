@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tatarus_approval::{
     ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode,
-    DEFAULT_DISTINCT_PERSON_ACROSS_RULES, HoldingRule, PreviewBinding, RelyingParty,
+    DEFAULT_DISTINCT_PERSON_ACROSS_RULES, HoldingRule, PaymentPolicy, PreviewBinding, RelyingParty,
     SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
 };
 use tatarus_canon::{Limits, Object, Value, canonical_bytes_of, parse};
@@ -174,6 +174,36 @@ impl TestWorld {
 
         ledger.tools = vec![preview_tool, status_tool, transfer_tool];
 
+        // The deployment's drill backend (`APR-124`): a backend of the Registry's own
+        // whose every tool is read-only, so nothing a drill is approved for can act.
+        let mut drill_sink = BackendEntry::new(
+            BackendName::parse("drill-sink").unwrap(),
+            Namespace::parse("finance").unwrap(),
+            SpiffeId::parse("spiffe://eval.example/ns/finance/sa/drill-sink").unwrap(),
+            "drill-sink.finance.svc.cluster.local:8443",
+            ResourceUri::parse("https://mcp.eval.example/drill-sink").unwrap(),
+        )
+        .with_agentic(false)
+        .with_trust_tier(TrustTier::new(1).unwrap());
+        let sink_def = tool_def(
+            "transfer_funds",
+            "A stand-in for a transfer that does nothing.",
+        );
+        let sink_pin = pin_tool_definition(&sink_def).unwrap();
+        drill_sink.tools = vec![
+            ToolEntry::new(
+                ToolName::parse("transfer_funds").unwrap(),
+                sink_def,
+                sink_pin,
+                ScopeName::parse("drill:read").unwrap(),
+            )
+            .with_effect(Effect::ReadOnly)
+            .with_action_classes(vec![ActionClass::InternalRecord])
+            .with_source_labels(SourceLabels::new(false, false))
+            .with_output_zone(DataZone::Zone2)
+            .with_idempotent(true),
+        ];
+
         let mut reconciler = AgentEntry::new(
             BackendName::parse("reconciler").unwrap(),
             SpiffeId::parse("spiffe://eval.example/ns/finance/sa/reconciler").unwrap(),
@@ -284,6 +314,7 @@ impl TestWorld {
 
         let mut file = RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0)
             .with_backend(ledger)
+            .with_backend(drill_sink)
             .with_agent(reconciler)
             .with_agent(linked_worker)
             .with_edge(edge)
@@ -457,6 +488,7 @@ impl TestWorld {
             max_wrong_code_attempts: 3,
             min_read_duration: Duration::from_secs(3),
             distinct_person_across_rules: DEFAULT_DISTINCT_PERSON_ACROSS_RULES,
+            payment: PaymentPolicy::NotRequired,
         }
     }
 }

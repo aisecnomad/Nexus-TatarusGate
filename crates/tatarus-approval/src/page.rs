@@ -10,14 +10,33 @@
 //!   Everything else is refused without reading a body.
 //! - [`render_signing_page`] writes the one template from a
 //!   [`SigningPageView`]. Every value from the ticket goes through one escaping
-//!   function into element text or a quoted attribute. No value is ever written
-//!   into a script, a URL or a style.
+//!   function into element text or a quoted attribute, and every value shown
+//!   as text sits inside `<bdo dir="ltr">`, so that what the approver reads is
+//!   in the order it was signed in (see below). No value is ever written into
+//!   a script, a URL or a style. The view, the challenge and the payment terms
+//!   arrive as separate arguments, so the function refuses a set that is not
+//!   for one request ([`PageError::ChallengeForAnotherRequest`],
+//!   [`PageError::TermsForAnotherRequest`]).
 //! - [`SECURITY_HEADERS`] and the policy [`content_security_policy`] returns go
 //!   on every response. The policy allows one script, named by its hash, and
 //!   nothing else: no other script, no style, no image, no frame, no form
 //!   target, and connections only back to this origin.
 //! - [`parse_submission`] reads what the page posts back: one strict JSON
 //!   object with a fixed set of members and bounded sizes.
+//!
+//! # Reading order
+//!
+//! A right-to-left letter makes a browser lay the digits and punctuation next
+//! to it out in a different order than the text holds them, with no control
+//! character involved for the display sanitizer to find. In headless Chromium,
+//! on a left-to-right page, the text `12 U+05D0 34 U+05D1 56` is drawn as
+//! `12 56 U+05D1 34 U+05D0`: two digit groups change places. An account number
+//! or a reference the approver compares by eye could then differ from the
+//! value signed. `<bdo dir="ltr">` is an HTML attribute, so it works under a
+//! policy that allows no style, and it makes the browser draw the characters
+//! in the order they are stored. The cost: text in a right-to-left language is
+//! drawn in that order too, which reads backwards to a person who reads it, so
+//! the page says in a row of its own when any value holds right-to-left text.
 //!
 //! # What the page cannot leak
 //!
@@ -37,21 +56,53 @@
 //! Chromium, under the policy and headers this module writes, with the
 //! browser's virtual authenticator answering the standard ceremony: the
 //! script ran from its hash, posted a body with no cookie and no referrer,
-//! and [`parse_submission`] read that body. The `ignored` tests in
-//! `tests/verifier_page.rs` are the two ends of that check. The payment
-//! confirmation path was not run: that browser has no virtual authenticator
-//! for it, and no other browser was tried.
+//! and [`parse_submission`] read that body. The first two `ignored` tests in
+//! `tests/verifier_page.rs` (`dump_a_page_for_a_browser` and
+//! `the_body_a_browser_posted_is_read`) are the two ends of that check. The
+//! payment confirmation path was not run: that browser has no virtual
+//! authenticator for it, and no other browser was tried.
+//!
+//! The script's control flow (which ceremony it runs, when it stops, when it
+//! tells the browser a payment succeeded) is run against stand-ins for the
+//! browser's objects under Node by the `ignored` test
+//! `the_page_script_runs_against_stand_ins_under_node`
+//! (`tests/fixtures/page_script/harness.mjs`). When it was written, each of 14
+//! deliberate changes to the script failed at least one of its checks. That
+//! shows the flow and nothing about a browser's behaviour.
+//!
+//! The reading order above was checked by hand in headless Chromium, the one
+//! engine tried, by `tests/fixtures/page_script/bidi_order.cjs`: five strings
+//! mixing right-to-left letters and digit groups were drawn in stored order
+//! with the element and were reordered without it.
+//!
+//! # Open
+//!
+//! - Whether a browser applies this page's policy to the fetch of the payment
+//!   instrument's icon is not known. The policy allows no image
+//!   (`default-src 'none'`) and the route table has no static file, so there
+//!   is nowhere to serve an icon from yet. A deployment that finds the dialog
+//!   will not show without one must serve the icon from this origin and add
+//!   `img-src 'self'`; [`render_signing_page`] already refuses an icon on any
+//!   other origin.
+//! - The page does not show `sub`, the actor chain, the expiry, the tool pin or
+//!   the holding rules, and a value longer than the display limit is cut with
+//!   only a count to say so.
+//! - Only `GET` of the page and the refusals carry the header set through this
+//!   module. [`result_response`] is the one builder for the reply to the
+//!   ceremony's `POST`; a handler that writes its own reply writes its own
+//!   headers.
 
 use tatarus_canon::{Limits, Value, parse};
-use tatarus_core::{DataZone, RuleId, TicketId};
+use tatarus_core::{DataZone, RuleId, Sha256Digest, TicketId};
 use tatarus_crypto::{b64url_decode_strict, b64url_encode, sha256};
 use tatarus_registry::CredentialId;
 
 use crate::display::{PreviewBanner, SigningPageCode, SigningPageView};
 use crate::payment::PaymentTerms;
-use crate::ticket::ChallengeId;
+use crate::ticket::{ChallengeId, Ticket};
 use crate::webauthn::{
     AssertionResponse, MAX_AUTHENTICATOR_DATA_BYTES, MAX_CLIENT_DATA_BYTES, RelyingParty,
+    encoded_webauthn_challenge,
 };
 
 /// Path prefix of both routes. A ticket's page is `/t/<ticket id>`.
@@ -183,9 +234,49 @@ pub struct CeremonyRequest {
     /// Credentials of the approvers eligible for the rule. Empty lets the
     /// authenticator offer any credential it holds for the relying party.
     pub credentials: Vec<CredentialId>,
-    /// For a payment, what the browser's own dialog must show. `None` runs
-    /// the standard ceremony.
-    pub payment: Option<PaymentTerms>,
+    /// Which ceremony the page runs, and for a payment what the browser's own
+    /// dialog must show.
+    pub payment: PaymentCeremony,
+}
+
+/// Which ceremony a signing page runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PaymentCeremony {
+    /// The standard ceremony only.
+    #[default]
+    Standard,
+    /// The browser's payment dialog where it has one, and the standard
+    /// ceremony where it has none (`APR-077`). The Token Service accepts
+    /// either, so a page that lies can choose the standard one.
+    Offered(PaymentTerms),
+    /// The browser's payment dialog and nothing else: where the browser
+    /// cannot show it, the page stops and says so. For a ticket registered
+    /// with [`crate::PaymentPolicy::Required`].
+    Required(PaymentTerms),
+}
+
+impl PaymentCeremony {
+    /// The ceremony a ticket requires: [`PaymentCeremony::Required`] with the
+    /// ticket's own terms for a ticket registered with
+    /// [`crate::PaymentPolicy::Required`], and [`PaymentCeremony::Standard`]
+    /// for any other. A handler that offers the dialog on a ticket that does
+    /// not require it builds [`PaymentCeremony::Offered`] from
+    /// [`PaymentTerms::from_ticket`] itself.
+    #[must_use]
+    pub fn required_by(ticket: &Ticket) -> Self {
+        ticket
+            .required_payment_terms()
+            .map_or(Self::Standard, |terms| Self::Required(terms.clone()))
+    }
+
+    /// The terms the dialog must show, if the page runs it.
+    #[must_use]
+    pub const fn terms(&self) -> Option<&PaymentTerms> {
+        match self {
+            Self::Standard => None,
+            Self::Offered(terms) | Self::Required(terms) => Some(terms),
+        }
+    }
 }
 
 /// Why a page was not rendered.
@@ -197,6 +288,19 @@ pub enum PageError {
     /// The challenge is not unpadded base64url of 32 bytes.
     #[error("the challenge is not one the Token Service issues")]
     Challenge,
+    /// The view's request digest is not a digest.
+    #[error("the view's request digest is malformed")]
+    ViewDigest,
+    /// The challenge is not the one derived from the challenge identifier and
+    /// the view's request digest: it was issued for another request.
+    #[error("the challenge was issued for another request than the view shows")]
+    ChallengeForAnotherRequest,
+    /// The payment terms were read from another request than the view shows.
+    #[error("the payment terms are for another request than the view shows")]
+    TermsForAnotherRequest,
+    /// The payment instrument's icon is not on this Verifier's origin.
+    #[error("the payment instrument's icon is not on the Verifier's origin")]
+    IconNotOnThisOrigin,
 }
 
 /// One response from the Verifier.
@@ -276,21 +380,33 @@ pub const PAGE_SCRIPT: &str = r#"(function () {
     return request.canMakePayment().then(function (can) {
       if (!can) { return null; }
       return request.show().then(function (response) {
-        return response.complete("success").then(function () {
-          return { ceremony: "payment", credential: response.details };
-        });
+        // The dialog stays up until it is told how the payment went, and what
+        // went is the server's answer, so it is told after the post, not before.
+        return {
+          ceremony: "payment",
+          credential: response.details,
+          finish: function (accepted) { return response.complete(accepted ? "success" : "fail"); }
+        };
       });
     });
   }
 
   function confirm() {
     // The browser's own payment dialog where it has one and the credential
-    // can use it; the standard ceremony only where it cannot be offered.
-    var canPay = data.payee && typeof PaymentRequest === "function" && credentialIds().length > 0;
-    if (!canPay) { return standard(); }
+    // can use it. Without one the standard ceremony runs, unless the ticket
+    // requires the dialog: then there is nothing else to run, and the page
+    // stops. The server enforces that rule too; this only spares the approver
+    // a ceremony that would be refused.
+    var required = data.requirePayment === "true";
+    function otherwise() {
+      return required ? Promise.reject(new Error("payment-required")) : standard();
+    }
+    if (!(data.payee && typeof PaymentRequest === "function" && credentialIds().length > 0)) {
+      return otherwise();
+    }
     var offered;
-    try { offered = payment(); } catch (unsupported) { return standard(); }
-    return offered.then(function (result) { return result || standard(); });
+    try { offered = payment(); } catch (unsupported) { return otherwise(); }
+    return offered.then(function (result) { return result || otherwise(); });
   }
 
   function submit(result) {
@@ -316,13 +432,29 @@ pub const PAGE_SCRIPT: &str = r#"(function () {
     });
   }
 
+  // Tells the browser's dialog how it went. The standard ceremony has no
+  // dialog, and a dialog that cannot be told changes nothing about the result.
+  function finish(result, accepted) {
+    return new Promise(function (resolve) {
+      resolve(result.finish ? result.finish(accepted) : undefined);
+    }).catch(function () {});
+  }
+
   button.addEventListener("click", function () {
     button.disabled = true;
     say("Waiting for your security key.");
-    confirm().then(submit).then(function (reply) {
+    Promise.resolve().then(confirm).then(function (result) {
+      return submit(result).then(function (reply) {
+        return finish(result, reply.ok).then(function () { return reply; });
+      }, function (failure) {
+        return finish(result, false).then(function () { throw failure; });
+      });
+    }).then(function (reply) {
       say(reply.ok ? "Recorded. You can close this page." : "Not recorded. Nothing was approved.");
-    }, function () {
-      say("Not completed. Nothing was approved.");
+    }, function (failure) {
+      say(failure && failure.message === "payment-required"
+        ? "This approval needs a browser that can show the payment dialog. Nothing was approved."
+        : "Not completed. Nothing was approved.");
       button.disabled = false;
     });
   });
@@ -351,9 +483,18 @@ pub fn content_security_policy() -> String {
 /// order. A value from the ticket appears only as element text or inside a
 /// double-quoted attribute, escaped by one function.
 ///
+/// The view, the challenge and the payment terms are three arguments, and
+/// nothing in the page's HTML would show that they are for different tickets:
+/// the table would say one request and the key would sign another. So they
+/// are compared here. The challenge must be the one derived from its
+/// identifier and the view's own `H`, and any payment terms must carry that
+/// `H`.
+///
 /// # Errors
-/// [`PageError`] when `ceremony` holds more credentials than a page takes or
-/// a challenge that is not 32 bytes of base64url.
+/// [`PageError`] when `ceremony` holds more credentials than a page takes, a
+/// challenge that is not 32 bytes of base64url or was issued for another
+/// request than the view shows, payment terms for another request, or an
+/// instrument icon that is not on `rp`'s origin.
 pub fn render_signing_page(
     view: &SigningPageView,
     rp: &RelyingParty,
@@ -365,6 +506,25 @@ pub fn render_signing_page(
     if b64url_decode_strict(&ceremony.challenge).map(|bytes| bytes.len()) != Ok(32) {
         return Err(PageError::Challenge);
     }
+    let h = Sha256Digest::from_prefixed(&view.h_prefixed).map_err(|_| PageError::ViewDigest)?;
+    if ceremony.challenge != encoded_webauthn_challenge(&ceremony.challenge_id, &h) {
+        return Err(PageError::ChallengeForAnotherRequest);
+    }
+    if let Some(terms) = ceremony.payment.terms() {
+        if terms.h() != &h {
+            return Err(PageError::TermsForAnotherRequest);
+        }
+        // The browser fetches the icon for its own dialog. On another origin
+        // that server would see every approval request and choose the picture.
+        let on_this_origin = terms
+            .instrument()
+            .icon()
+            .strip_prefix(rp.origin())
+            .is_some_and(|rest| rest.starts_with('/'));
+        if !on_this_origin {
+            return Err(PageError::IconNotOnThisOrigin);
+        }
+    }
     let credentials: Vec<&str> = ceremony
         .credentials
         .iter()
@@ -373,7 +533,7 @@ pub fn render_signing_page(
 
     let mut page = Html::default();
     page.raw(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+        "<!doctype html>\n<html lang=\"en\" dir=\"ltr\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>Approval request</title>\n</head>\n<body>\n<main id=\"approval\"",
     );
@@ -387,7 +547,10 @@ pub fn render_signing_page(
     page.attribute("data-rp-id", rp.rp_id());
     page.attribute("data-timeout", &CEREMONY_TIMEOUT_MS.to_string());
     page.attribute("data-credentials", &credentials.join(" "));
-    if let Some(terms) = &ceremony.payment {
+    if let Some(terms) = ceremony.payment.terms() {
+        if matches!(ceremony.payment, PaymentCeremony::Required(_)) {
+            page.attribute("data-require-payment", "true");
+        }
         page.attribute("data-payee", terms.payee_name());
         page.attribute("data-currency", terms.currency());
         page.attribute("data-amount", &terms.amount().to_text());
@@ -475,6 +638,14 @@ pub fn render_signing_page(
         "Values cut short for display",
         &view.total_truncated_fields.to_string(),
     );
+    // After every value has been written, so the flag covers them all. Drawn
+    // in the order stored, right-to-left text reads backwards, and the approver
+    // is told that is why.
+    let right_to_left = page.right_to_left;
+    page.row(
+        "Contains right-to-left text (shown in stored order)",
+        yes_no(right_to_left),
+    );
     page.raw("</dl>\n<h2>Confirm</h2>\n");
     match &view.code_widget {
         SigningPageCode::CompareOnly(code) => {
@@ -499,6 +670,29 @@ pub fn render_signing_page(
     page.raw("</script>\n</body>\n</html>\n");
 
     Ok(respond(200, "text/html; charset=utf-8", page.out, None))
+}
+
+/// The reply to the ceremony's `POST`, with the same header set as every other
+/// response. The page's script reads only whether the status is a success, so
+/// one status stands for every refusal: a wrong code, a bad signature and a
+/// malformed body look the same, and the body is fixed text. It echoes nothing.
+#[must_use]
+pub fn result_response(recorded: bool) -> PageResponse {
+    if recorded {
+        respond(
+            200,
+            "text/plain; charset=utf-8",
+            "Recorded.\n".to_owned(),
+            None,
+        )
+    } else {
+        respond(
+            403,
+            "text/plain; charset=utf-8",
+            "Not recorded.\n".to_owned(),
+            None,
+        )
+    }
 }
 
 /// The response for a request [`route`] refused. The body is fixed text; no
@@ -744,6 +938,8 @@ pub fn escape_html(text: &str) -> String {
 #[derive(Default)]
 struct Html {
     out: String,
+    /// Whether any value written as text holds right-to-left characters.
+    right_to_left: bool,
 }
 
 impl Html {
@@ -754,7 +950,16 @@ impl Html {
 
     /// A value as element text.
     fn text(&mut self, value: &str) {
+        self.right_to_left |= has_right_to_left(value);
         self.out.push_str(&escape_html(value));
+    }
+
+    /// A value as element text, drawn in the order it is stored in. See
+    /// "Reading order" in the module documentation.
+    fn isolated(&mut self, value: &str) {
+        self.raw("<bdo dir=\"ltr\">");
+        self.text(value);
+        self.raw("</bdo>");
     }
 
     /// ` name="value"` on the element being opened.
@@ -771,16 +976,28 @@ impl Html {
         self.raw("<dt>");
         self.raw(label);
         self.raw("</dt><dd>");
-        self.text(value);
+        self.isolated(value);
         self.raw("</dd>\n");
     }
 
     /// One table cell.
     fn cell(&mut self, value: &str) {
         self.raw("<td>");
-        self.text(value);
+        self.isolated(value);
         self.raw("</td>");
     }
+}
+
+/// Whether `text` holds a character from a block of right-to-left scripts or
+/// their presentation forms. A block is a wider net than the bidirectional
+/// classes R, AL and AN, which is the safe way to be wrong for a notice.
+fn has_right_to_left(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            u32::from(c),
+            0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
+        )
+    })
 }
 
 const fn zone_label(zone: DataZone) -> &'static str {
@@ -819,5 +1036,46 @@ mod tests {
     #[test]
     fn the_node_limit_is_the_object_and_a_member_and_value_for_each_member() {
         assert_eq!(MAX_SUBMISSION_NODES, 1 + 2 * SUBMISSION_MEMBERS.len());
+    }
+
+    /// The edges of every block the page treats as right to left: the first
+    /// and last code point in it, and the one on each side that is not.
+    #[test]
+    fn right_to_left_text_is_found_at_the_edges_of_every_block() {
+        let blocks: [(u32, u32); 5] = [
+            (0x0590, 0x08FF),
+            (0xFB1D, 0xFDFF),
+            (0xFE70, 0xFEFF),
+            (0x10800, 0x10FFF),
+            (0x1E800, 0x1EFFF),
+        ];
+        let flagged = |code: u32| has_right_to_left(&char::from_u32(code).unwrap().to_string());
+        for (first, last) in blocks {
+            assert!(flagged(first), "{first:#x}");
+            assert!(flagged(last), "{last:#x}");
+            assert!(!flagged(first - 1), "{:#x}", first - 1);
+            assert!(!flagged(last + 1), "{:#x}", last + 1);
+        }
+        // Letters of the scripts that read the other way are in the blocks.
+        for letter in [
+            "\u{05D0}", "\u{0627}", "\u{0710}", "\u{07CA}", "\u{FB2A}", "\u{FE8E}",
+        ] {
+            assert!(has_right_to_left(letter), "{letter:?}");
+        }
+        // Latin, digits, punctuation, the Latin extensions and other scripts
+        // that read left to right are not.
+        for plain in [
+            "acct_991",
+            "0123456789",
+            " .,-_",
+            "\u{00E9}\u{0141}",
+            "\u{0416}\u{03A9}\u{4E2D}",
+            "",
+        ] {
+            assert!(!has_right_to_left(plain), "{plain:?}");
+        }
+        // One character is enough, wherever it is.
+        assert!(has_right_to_left("acct_991 \u{05D0}"));
+        assert!(has_right_to_left("\u{05D0} acct_991"));
     }
 }

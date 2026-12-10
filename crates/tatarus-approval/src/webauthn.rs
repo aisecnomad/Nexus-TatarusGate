@@ -23,6 +23,7 @@ use tatarus_core::{KeyId, PersonId, RuleId, Sha256Digest, UserHandle};
 use tatarus_crypto::{SignatureAlgorithm, b64url_encode, constant_time_eq, sha256};
 use tatarus_registry::{ApproverEntry, Credential, CredentialId};
 
+use crate::payment::PaymentTerms;
 use crate::ticket::ChallengeId;
 
 /// Domain tag for WebAuthn challenge derivation (`ADR 0012`).
@@ -171,7 +172,7 @@ pub struct VerifiedAssertion {
     rule_id: RuleId,
     sign_count: u32,
     backed_up: bool,
-    payment_confirmed: bool,
+    payment: Option<PaymentTerms>,
 }
 
 impl VerifiedAssertion {
@@ -230,12 +231,22 @@ impl VerifiedAssertion {
     }
 
     /// Whether the signed client data was a payment confirmation whose payee and
-    /// amount were checked against the ticket's
+    /// amount were checked against a ticket's terms
     /// ([`crate::payment::verify_payment_assertion`], `APR-070`). `false` for an
     /// assertion from the standard ceremony.
+    ///
+    /// Which terms were checked is [`VerifiedAssertion::payment`];
+    /// [`crate::Ticket::record_assertion`] compares them with the ticket's own.
     #[must_use]
     pub const fn payment_confirmed(&self) -> bool {
-        self.payment_confirmed
+        self.payment.is_some()
+    }
+
+    /// The terms the browser's dialog was checked against, for a payment
+    /// confirmation, and `None` for an assertion from the standard ceremony.
+    #[must_use]
+    pub const fn payment(&self) -> Option<&PaymentTerms> {
+        self.payment.as_ref()
     }
 }
 
@@ -310,6 +321,12 @@ pub enum AssertionError {
     /// deployment passes. Raised only for a validly signed assertion.
     #[error("the instrument the browser showed is not the deployment's")]
     InstrumentMismatch,
+    /// The payment terms were read from another request than the ceremony is
+    /// for: their `H` is not the ceremony's. Raised before any of the response
+    /// is read, because it is a mistake in the caller and not a property of
+    /// the response.
+    #[error("the payment terms are for another request than the ceremony")]
+    PaymentTermsForAnotherRequest,
 }
 
 /// Derives the 32-byte WebAuthn challenge `SHA-256(domain || 0x00 || challenge_id || H)` (`ADR 0012`).
@@ -352,15 +369,15 @@ pub fn verify_assertion(
         ceremony,
         response,
         ASSERTION_CEREMONY_TYPE,
-        |_| Ok(false),
+        |_| Ok(None),
     )
 }
 
 /// The verification both ceremonies share. `ceremony_type` is the one value
 /// `clientDataJSON.type` may have. `after_signature` sees the parsed client data
 /// only once the signature and the counter have been checked, so what it
-/// reports is about a response a registered key really signed; its answer
-/// becomes [`VerifiedAssertion::payment_confirmed`].
+/// reports is about a response a registered key really signed; the terms it
+/// returns, if any, become [`VerifiedAssertion::payment`].
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a separate server-held fact; a struct would only rename them"
@@ -373,7 +390,7 @@ pub(crate) fn verify_signed(
     ceremony: &Ceremony<'_>,
     response: &AssertionResponse<'_>,
     ceremony_type: &'static str,
-    after_signature: impl FnOnce(&Object) -> Result<bool, AssertionError>,
+    after_signature: impl FnOnce(&Object) -> Result<Option<PaymentTerms>, AssertionError>,
 ) -> Result<VerifiedAssertion, AssertionError> {
     if !constant_time_eq(
         response.credential_id.as_bytes(),
@@ -433,7 +450,7 @@ pub(crate) fn verify_signed(
     if (stored_sign_count != 0 || sign_count != 0) && sign_count <= stored_sign_count {
         return Err(AssertionError::ClonedAuthenticator);
     }
-    let payment_confirmed = after_signature(&client_data)?;
+    let payment = after_signature(&client_data)?;
 
     Ok(VerifiedAssertion {
         person: approver.person.clone(),
@@ -445,7 +462,7 @@ pub(crate) fn verify_signed(
         rule_id: ceremony.rule_id.clone(),
         sign_count,
         backed_up: (flags & FLAG_BS) != 0,
-        payment_confirmed,
+        payment,
     })
 }
 

@@ -12,12 +12,13 @@ use serde_json::{Value as Json, json};
 use tatarus_approval::payment::wire;
 use tatarus_approval::{
     AmountMember, ApprovalError, ApproverCount, AssertionError, AssertionResponse, Ceremony,
-    ChallengeId, CodeMode, EntryCodeKey, ExclusionContext, PaymentAmount, PaymentInstrument,
-    PaymentMembers, PaymentTerms, PaymentTermsError, Ticket, TicketProgress, VerifiedAssertion,
+    ChallengeId, CodeMode, CurrencyExponents, EntryCodeKey, ExclusionContext,
+    MAX_WRONG_CODE_ATTEMPTS, PaymentAmount, PaymentInstrument, PaymentMembers, PaymentPolicy,
+    PaymentTerms, PaymentTermsError, Ticket, TicketProgress, TicketState, VerifiedAssertion,
     encoded_webauthn_challenge, verify_assertion, verify_payment_assertion,
 };
 use tatarus_canon::{Limits, parse};
-use tatarus_core::{Namespace, PersonId, RuleId, Sha256Digest};
+use tatarus_core::{Namespace, PersonId, Reason, RuleId, Sha256Digest, TicketId};
 use tatarus_crypto::{Secret, SigningKey, sha256};
 
 use crate::common::{T0, TestWorld, fixed_es256_to_der, group_hold};
@@ -37,9 +38,14 @@ fn members() -> PaymentMembers {
         currency: "currency".to_owned(),
         amount: AmountMember::MinorUnits {
             member: "amount_minor".to_owned(),
-            scale: 2,
+            exponents: exponents(),
         },
     }
+}
+
+/// The currencies the world's transfer tool takes, and how its backend counts each.
+fn exponents() -> CurrencyExponents {
+    CurrencyExponents::new(&[("USD", 2), ("EUR", 2), ("JPY", 0), ("KWD", 3)]).unwrap()
 }
 
 /// A pending ticket for the world's transfer: 250000 cents to `acct_991`.
@@ -623,19 +629,9 @@ fn the_terms_are_read_from_the_tickets_own_arguments_or_not_at_all() {
         ),
         Err(PaymentTermsError::Amount)
     );
-    // A scale no currency has.
-    let wide = PaymentMembers {
-        amount: AmountMember::MinorUnits {
-            member: "amount_minor".to_owned(),
-            scale: 5,
-        },
-        ..members()
-    };
+    // A number of decimal places no amount has cannot be listed.
     assert_eq!(
-        terms(
-            r#"{"amount_minor":1,"currency":"USD","destination":"a"}"#,
-            &wide
-        ),
+        CurrencyExponents::new(&[("USD", 5)]),
         Err(PaymentTermsError::Amount)
     );
 }
@@ -652,6 +648,22 @@ fn an_instrument_is_a_plain_name_and_an_https_icon() {
         ("Approval", "data:image/png;base64,AAAA"),
         ("Approval", "https://approve.eval.example/i .png"),
         ("Approval", "javascript:alert(1)"),
+        // An icon that reads as this origin and is fetched from another host:
+        // the part before an `@` is a user name, and a browser may read a
+        // backslash as a slash.
+        (
+            "Approval",
+            "https://approve.eval.example@attacker.example/i.png",
+        ),
+        (
+            "Approval",
+            "https://approve.eval.example\\@attacker.example/i.png",
+        ),
+        (
+            "Approval",
+            "https://attacker.example\\.approve.eval.example/i.png",
+        ),
+        ("Approval", "https://user:pass@approve.eval.example/i.png"),
     ];
     for (name, icon) in bad {
         assert_eq!(
@@ -666,6 +678,61 @@ fn an_instrument_is_a_plain_name_and_an_https_icon() {
         PaymentInstrument::new("Approval", &long_icon),
         Err(PaymentTermsError::Instrument)
     );
+}
+
+#[test]
+fn an_amount_that_could_not_be_read_back_is_not_made() {
+    // Fifteen integer digits is the most `parse` reads, so it is the most any
+    // amount has, however it was made, and the text of an amount reads back.
+    let biggest = PaymentAmount::parse("999999999999999.9999").unwrap();
+    assert_eq!(PaymentAmount::parse(&biggest.to_text()), Some(biggest));
+    assert_eq!(
+        PaymentAmount::from_minor_units(999_999_999_999_999, 0),
+        PaymentAmount::parse("999999999999999")
+    );
+    for minor in [1_000_000_000_000_000_u64, u64::MAX / 10_000, u64::MAX] {
+        assert_eq!(PaymentAmount::from_minor_units(minor, 0), None, "{minor}");
+    }
+    assert_eq!(
+        PaymentAmount::from_minor_units(10_u64.pow(15), 4)
+            .map(PaymentAmount::to_text)
+            .as_deref(),
+        Some("100000000000")
+    );
+    assert_eq!(PaymentAmount::from_minor_units(1, 5), None);
+    assert_eq!(PaymentAmount::parse("1000000000000000"), None);
+    // The same through the arguments of a ticket.
+    let world = TestWorld::new();
+    // As a JSON number the most that reads is 14 integer digits (a limit of
+    // the number reader, which refuses more rather than round); as text, 15.
+    for (amount, readable) in [
+        ("99999999999999", true),
+        (r#""999999999999999""#, true),
+        ("999999999999999", false),
+        ("1000000000000000", false),
+        (r#""1000000000000000""#, false),
+        (r#""18446744073709551615""#, false),
+    ] {
+        let arguments =
+            format!(r#"{{"amount":{amount},"currency":"USD","destination":"acct_991"}}"#);
+        let held = register(&world, 1, &arguments, PaymentPolicy::NotRequired).unwrap();
+        let decimal = PaymentMembers {
+            amount: AmountMember::Decimal {
+                member: "amount".to_owned(),
+            },
+            ..members()
+        };
+        let terms = PaymentTerms::from_ticket(&held, &decimal, instrument());
+        assert_eq!(terms.is_ok(), readable, "{amount}");
+        if let Ok(terms) = terms {
+            assert_eq!(
+                PaymentAmount::parse(&terms.amount().to_text()),
+                Some(terms.amount())
+            );
+        } else {
+            assert_eq!(terms.map(|_| ()), Err(PaymentTermsError::Amount));
+        }
+    }
 }
 
 #[test]
@@ -761,4 +828,626 @@ proptest! {
         let same = payee == "acct_991" && currency == "USD" && shown == 25_000_000;
         prop_assert_eq!(case.verify(&data).is_ok(), same);
     }
+}
+
+// ------------------------------------------- who may skip the dialog (`APR-070`)
+
+const ARGUMENTS: &str = r#"{"amount_minor":250000,"currency":"USD","destination":"acct_991"}"#;
+const OTHER_ARGUMENTS: &str =
+    r#"{"amount_minor":9900000,"currency":"USD","destination":"acct_evil"}"#;
+
+/// The policy of a ticket that takes only the browser's payment dialog.
+fn required() -> PaymentPolicy {
+    PaymentPolicy::Required {
+        members: members(),
+        instrument: instrument(),
+    }
+}
+
+/// A registration of the world's transfer for `arguments` under `policy`.
+fn register(
+    world: &TestWorld,
+    id: u8,
+    arguments: &str,
+    policy: PaymentPolicy,
+) -> Result<Ticket, ApprovalError> {
+    let mut spec = world.default_spec(vec![group_hold(
+        RULE,
+        "finance-approvers",
+        "finance-oncall",
+        ApproverCount::One,
+    )]);
+    spec.ticket_id = TicketId::from_random([id; 16]);
+    spec.subject.arguments = parse(arguments.as_bytes(), &Limits::DEFAULT).unwrap();
+    spec.payment = policy;
+    Ticket::register(spec, &world.registry, &ExclusionContext::default())
+}
+
+/// What the Token Service makes of a response to the standard ceremony: the
+/// browser showed its own page and no payment dialog.
+fn standard(case: &Case) -> VerifiedAssertion {
+    let mut data = case.honest();
+    data["type"] = json!("webauthn.get");
+    data.as_object_mut().unwrap().remove("payment");
+    let signed = sign(case.world, &case.world.keys.alice_primary, &data);
+    let alice = case
+        .world
+        .registry
+        .approver_by_person(&PersonId::parse("person:alice").unwrap())
+        .unwrap();
+    let credential = &alice.credentials[0];
+    verify_assertion(
+        &case.world.rp,
+        alice,
+        credential,
+        0,
+        &Ceremony {
+            challenge_id: case.challenge_id,
+            h: &case.h,
+            rule_id: &case.rule,
+        },
+        &AssertionResponse {
+            credential_id: credential.credential_id.as_str(),
+            authenticator_data: &signed.auth_data,
+            client_data_json: &signed.client_data_json,
+            signature: &signed.signature,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_ticket_that_requires_the_dialog_takes_only_a_confirmation_of_its_own_terms() {
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let mut held = register(&world, 1, ARGUMENTS, required()).unwrap();
+    // The terms are the ticket's own, read from its arguments when it was registered.
+    let own = held.required_payment_terms().unwrap().clone();
+    assert_eq!(own.h(), held.h());
+    assert_eq!((own.payee_name(), own.currency()), ("acct_991", "USD"));
+    assert_eq!(own.amount().to_text(), "2500");
+    // A ticket that did not ask for it has none.
+    assert!(ticket(&world).required_payment_terms().is_none());
+
+    let key = EntryCodeKey::derive(
+        &Secret::new(&[0x44; 32]),
+        &Namespace::parse("finance").unwrap(),
+        held.created_utc_day(),
+    )
+    .unwrap();
+    let right = key.code_for(held.h()).expose().to_owned();
+    let later = T0.plus(std::time::Duration::from_secs(5));
+
+    // The standard ceremony, signed by a registered key and with the right
+    // code, is not what the ticket asked for. That does not depend on the
+    // code, and it does not count against the ticket however often a page
+    // runs the wrong ceremony.
+    for attempt in 0..=u32::from(MAX_WRONG_CODE_ATTEMPTS) {
+        let case = Case::new(&world, &mut held);
+        let plain = standard(&case);
+        assert!(!plain.payment_confirmed());
+        assert_eq!(plain.payment(), None);
+        let code = if attempt % 2 == 0 {
+            right.as_str()
+        } else {
+            "ZZZZZZZZ"
+        };
+        assert_eq!(
+            held.record_assertion(
+                plain,
+                Some(code),
+                Some(&key),
+                &world.registry,
+                &exclusions,
+                later
+            ),
+            Err(ApprovalError::PaymentConfirmationRequired)
+        );
+        assert_eq!(held.wrong_code_attempts(), 0);
+        assert_eq!(held.state(), &TicketState::Pending);
+    }
+
+    // A confirmation that checked other terms for the same request: the
+    // instrument the dialog named is not the one the ticket requires.
+    let case = Case::new(&world, &mut held);
+    let other_instrument = PaymentInstrument::new("Another approval", ICON).unwrap();
+    let case = Case {
+        terms: PaymentTerms::from_ticket(&held, &members(), other_instrument).unwrap(),
+        ..case
+    };
+    let mut data = case.honest();
+    data["payment"]["instrument"]["displayName"] = json!("Another approval");
+    let confirmed = case.verify(&data).unwrap();
+    assert!(confirmed.payment_confirmed());
+    assert_ne!(confirmed.payment(), Some(&own));
+    assert_eq!(
+        held.record_assertion(
+            confirmed,
+            Some(&right),
+            Some(&key),
+            &world.registry,
+            &exclusions,
+            later
+        ),
+        Err(ApprovalError::PaymentConfirmationRequired)
+    );
+    assert_eq!(held.wrong_code_attempts(), 0);
+
+    // A confirmation of the ticket's own terms passes that gate and is then held
+    // to the code like any other approval: the dialog does not stand in for it.
+    let case = Case::new(&world, &mut held);
+    let confirmed = case.verify(&case.honest()).unwrap();
+    assert_eq!(confirmed.payment(), Some(&own));
+    assert_eq!(
+        held.record_assertion(
+            confirmed,
+            Some("ZZZZZZZZ"),
+            Some(&key),
+            &world.registry,
+            &exclusions,
+            later
+        ),
+        Err(ApprovalError::EntryCodeInvalid)
+    );
+    assert_eq!(held.wrong_code_attempts(), 1);
+    // One challenge, first answered by the standard ceremony and then by the
+    // dialog: the refusal did not use the challenge up, so the approver who
+    // got the wrong ceremony can go on with the right one.
+    let case = Case::new(&world, &mut held);
+    let plain = standard(&case);
+    assert_eq!(
+        held.record_assertion(
+            plain,
+            Some(&right),
+            Some(&key),
+            &world.registry,
+            &exclusions,
+            later
+        ),
+        Err(ApprovalError::PaymentConfirmationRequired)
+    );
+    let confirmed = case.verify(&case.honest()).unwrap();
+    assert_eq!(
+        held.record_assertion(
+            confirmed,
+            Some(&right),
+            Some(&key),
+            &world.registry,
+            &exclusions,
+            later
+        ),
+        Ok(TicketProgress::AllRulesApproved)
+    );
+}
+
+#[test]
+fn a_ticket_that_does_not_require_the_dialog_takes_either_ceremony() {
+    // `APR-077`: where a browser has no dialog the standard ceremony runs. The
+    // price is that a page which lies can choose it; the entry code from the
+    // independent notice is what holds then (see the module documentation).
+    assert_eq!(PaymentPolicy::default(), PaymentPolicy::NotRequired);
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let later = T0.plus(std::time::Duration::from_secs(5));
+    for confirmed in [false, true] {
+        let mut held = register(&world, 1, ARGUMENTS, PaymentPolicy::NotRequired).unwrap();
+        assert!(held.required_payment_terms().is_none());
+        let key = EntryCodeKey::derive(
+            &Secret::new(&[0x44; 32]),
+            &Namespace::parse("finance").unwrap(),
+            held.created_utc_day(),
+        )
+        .unwrap();
+        let code = key.code_for(held.h()).expose().to_owned();
+        let case = Case::new(&world, &mut held);
+        let verified = if confirmed {
+            case.verify(&case.honest()).unwrap()
+        } else {
+            standard(&case)
+        };
+        assert_eq!(verified.payment_confirmed(), confirmed);
+        assert_eq!(
+            held.record_assertion(
+                verified,
+                Some(&code),
+                Some(&key),
+                &world.registry,
+                &exclusions,
+                later
+            ),
+            Ok(TicketProgress::AllRulesApproved)
+        );
+    }
+}
+
+#[test]
+fn a_ticket_that_requires_the_dialog_is_not_registered_when_its_payment_cannot_be_read() {
+    let world = TestWorld::new();
+    let long_payee = "p".repeat(129);
+    let too_long =
+        format!(r#"{{"amount_minor":250000,"currency":"USD","destination":"{long_payee}"}}"#);
+    let cases: [(&str, PaymentTermsError); 11] = [
+        // No payee, and a payee that is not plain text.
+        (
+            r#"{"amount_minor":250000,"currency":"USD"}"#,
+            PaymentTermsError::Payee,
+        ),
+        (
+            r#"{"amount_minor":250000,"currency":"USD","destination":"  "}"#,
+            PaymentTermsError::Payee,
+        ),
+        (
+            concat!(
+                r#"{"amount_minor":250000,"currency":"USD","destination":"acct"#,
+                "\\",
+                r#"u202e199"}"#
+            ),
+            PaymentTermsError::Payee,
+        ),
+        (&too_long, PaymentTermsError::Payee),
+        // A currency that is not a capital three-letter code, and one the tool does not take.
+        (
+            r#"{"amount_minor":250000,"currency":"usd","destination":"acct_991"}"#,
+            PaymentTermsError::Currency,
+        ),
+        (
+            r#"{"amount_minor":250000,"currency":"CHF","destination":"acct_991"}"#,
+            PaymentTermsError::Currency,
+        ),
+        (
+            r#"{"amount_minor":250000,"destination":"acct_991"}"#,
+            PaymentTermsError::Currency,
+        ),
+        // An amount that is not whole minor units, is negative or is missing.
+        (
+            r#"{"amount_minor":10.5,"currency":"USD","destination":"acct_991"}"#,
+            PaymentTermsError::Amount,
+        ),
+        (
+            r#"{"amount_minor":-1,"currency":"USD","destination":"acct_991"}"#,
+            PaymentTermsError::Amount,
+        ),
+        (
+            r#"{"amount_minor":"250000","currency":"USD","destination":"acct_991"}"#,
+            PaymentTermsError::Amount,
+        ),
+        (
+            r#"{"currency":"USD","destination":"acct_991"}"#,
+            PaymentTermsError::Amount,
+        ),
+    ];
+    for (arguments, error) in cases {
+        // The agent chose these arguments. If an unreadable payment let the
+        // page fall back to the standard ceremony, choosing them would be
+        // choosing to skip the dialog.
+        let refused = register(&world, 1, arguments, required()).map(|_| ());
+        assert_eq!(
+            refused,
+            Err(ApprovalError::PaymentTerms(error)),
+            "{arguments}"
+        );
+        // The same arguments register where the dialog is not required.
+        assert!(
+            register(&world, 1, arguments, PaymentPolicy::NotRequired).is_ok(),
+            "{arguments}"
+        );
+    }
+    assert!(register(&world, 1, ARGUMENTS, required()).is_ok());
+    // What a refused registration and a refused approval tell a caller.
+    assert_eq!(
+        ApprovalError::PaymentConfirmationRequired.reason(),
+        Reason::ApprovalRequired
+    );
+    assert_eq!(
+        ApprovalError::PaymentTerms(PaymentTermsError::Payee).reason(),
+        Reason::PolicyError
+    );
+    let shown = format!("{}", ApprovalError::PaymentTerms(PaymentTermsError::Payee));
+    assert!(!shown.contains("acct"), "{shown}");
+}
+
+// ------------------------------------ terms are for one request only (`APR-070`)
+
+#[test]
+fn terms_read_from_another_request_are_not_confirmed() {
+    let world = TestWorld::new();
+    let mut a = register(&world, 1, ARGUMENTS, PaymentPolicy::NotRequired).unwrap();
+    let mut b = register(&world, 2, OTHER_ARGUMENTS, PaymentPolicy::NotRequired).unwrap();
+    assert_ne!(a.h(), b.h());
+    let case_a = Case::new(&world, &mut a);
+    let case_b = Case::new(&world, &mut b);
+    assert_eq!(case_a.terms.h(), a.h());
+    assert_eq!(case_b.terms.h(), b.h());
+    // Control: each ceremony accepts the terms of its own request.
+    assert!(case_a.verify(&case_a.honest()).is_ok());
+
+    // B's terms in A's ceremony. The browser can be made to show B's payee and
+    // amount, and to sign A's challenge: the signature then verifies against
+    // terms that say nothing of the request being approved.
+    let mixed = Case {
+        terms: case_b.terms.clone(),
+        ..case_a
+    };
+    let shown_b = client_data(&world, &mixed.challenge, "acct_evil", "99000.00", "USD");
+    assert_eq!(
+        mixed.verify(&shown_b),
+        Err(AssertionError::PaymentTermsForAnotherRequest)
+    );
+    // Refused before anything signed is read, so the refusal is the same
+    // whatever the browser sent.
+    assert_eq!(
+        mixed.verify(&mixed.honest()),
+        Err(AssertionError::PaymentTermsForAnotherRequest)
+    );
+    assert_eq!(
+        mixed.verify_signed(&Signed {
+            auth_data: Vec::new(),
+            client_data_json: Vec::new(),
+            signature: Vec::new(),
+        }),
+        Err(AssertionError::PaymentTermsForAnotherRequest)
+    );
+
+    // And the other way: A's terms in B's ceremony.
+    let a_terms = Case::new(&world, &mut a).terms;
+    let mixed = Case {
+        terms: a_terms,
+        ..case_b
+    };
+    assert_eq!(
+        mixed.verify(&client_data(
+            &world,
+            &mixed.challenge,
+            "acct_991",
+            "2500.00",
+            "USD"
+        )),
+        Err(AssertionError::PaymentTermsForAnotherRequest)
+    );
+}
+
+// ------------------------------------------------------- names (`APR-070`, F-04)
+
+#[test]
+fn a_name_is_plain_or_the_dialog_is_not_used_for_it() {
+    // A payee is not an identity: it is text the agent chose. What can be
+    // shown in the dialog and compared with what was signed is a plain name,
+    // and anything the eye cannot tell from another name is not one.
+    let accepted = |name: &str| PaymentInstrument::new(name, ICON).is_ok();
+    let mut allowed = Vec::new();
+    for code in 0..=0x0010_FFFF_u32 {
+        let Some(c) = char::from_u32(code) else {
+            continue;
+        };
+        // On its own and between two letters, so an edge position is not what is tested.
+        let alone = accepted(&c.to_string());
+        let inside = accepted(&format!("a{c}b"));
+        // A space is the one character whose place matters: between words only.
+        if c == ' ' {
+            assert!(!alone && inside);
+            continue;
+        }
+        assert_eq!(alone, inside, "{code:#x}");
+        if alone {
+            allowed.push(c);
+        }
+    }
+    // Printable ASCII and the letters of the Latin-1 Supplement and Latin
+    // Extended-A blocks, and nothing else; a space is allowed between words only.
+    assert!(
+        allowed.iter().all(|c| c.is_ascii_graphic()
+            || (('\u{00C0}'..='\u{017F}').contains(c) && c.is_alphabetic()))
+    );
+    assert_eq!(allowed.iter().filter(|c| c.is_ascii_graphic()).count(), 94);
+    assert!(allowed.len() < 94 + 192, "{}", allowed.len());
+    for c in "AZaz09_-./:#&"
+        .chars()
+        .chain("\u{00C0}\u{00E9}\u{0141}\u{017F}".chars())
+    {
+        assert!(accepted(&c.to_string()), "{c:?}");
+    }
+    // Blank, invisible, joining and combining characters; spaces that are not
+    // U+0020; the marks that reorder text; look-alikes from other scripts.
+    for hostile in [
+        "\u{00A0}",
+        "\u{00AD}",
+        "\u{034F}",
+        "\u{061C}",
+        "\u{115F}",
+        "\u{1160}",
+        "\u{1680}",
+        "\u{17B4}",
+        "\u{180E}",
+        "\u{2000}",
+        "\u{200A}",
+        "\u{200B}",
+        "\u{200C}",
+        "\u{200D}",
+        "\u{200E}",
+        "\u{200F}",
+        "\u{2028}",
+        "\u{202A}",
+        "\u{202E}",
+        "\u{202F}",
+        "\u{205F}",
+        "\u{2060}",
+        "\u{2066}",
+        "\u{2069}",
+        "\u{206A}",
+        "\u{2800}",
+        "\u{3000}",
+        "\u{3164}",
+        "\u{FE00}",
+        "\u{FEFF}",
+        "\u{FFA0}",
+        "\u{E0020}",
+        "\u{E0100}",
+        "\u{0301}",
+        "\u{0430}",
+        "\u{03BF}",
+        "\u{FF41}",
+        "\u{05D0}",
+        "\u{0627}",
+        "\u{00D7}",
+        "\u{00F7}",
+        "\t",
+        "\n",
+        "\r",
+        "\u{0000}",
+        "\u{007F}",
+        "\u{0085}",
+    ] {
+        for name in [
+            hostile.to_owned(),
+            format!("a{hostile}b"),
+            format!("a{hostile}"),
+            format!("{hostile}a"),
+        ] {
+            assert!(!accepted(&name), "{name:?}");
+        }
+    }
+    // Spaces: one between words, never at an end and never twice.
+    assert!(accepted("TatarusGate approval"));
+    assert!(accepted("a b c"));
+    for name in ["", " ", "  ", " a", "a ", "a  b", "a   b", " a b", "a b "] {
+        assert!(!accepted(name), "{name:?}");
+    }
+    // The length is counted in characters, at the edge.
+    assert!(accepted(&"n".repeat(64)) && !accepted(&"n".repeat(65)));
+    assert!(accepted(&"\u{00E9}".repeat(64)) && !accepted(&"\u{00E9}".repeat(65)));
+}
+
+#[test]
+fn a_payee_is_held_to_the_same_profile() {
+    let world = TestWorld::new();
+    let terms = |payee: &str| {
+        let arguments = json!({
+            "amount_minor": 250000, "currency": "USD", "destination": payee
+        })
+        .to_string();
+        let held = register(&world, 1, &arguments, PaymentPolicy::NotRequired).unwrap();
+        PaymentTerms::from_ticket(&held, &members(), instrument())
+            .map(|t| t.payee_name().to_owned())
+    };
+    for good in [
+        "acct_991",
+        "Acme GmbH",
+        "Zo\u{00EB} O'Brien",
+        "\u{0141}\u{00F3}d\u{017A} sp. z o.o.",
+        &"p".repeat(128),
+    ] {
+        assert_eq!(terms(good).as_deref(), Ok(good));
+    }
+    for bad in [
+        "",
+        " ",
+        "\u{3164}",
+        "\u{200B}",
+        "\u{2800}",
+        "\u{FFA0}\u{FFA0}",
+        "acct\u{202e}199",
+        "ac\u{0441}t_991",
+        "\u{0430}cme",
+        "acct  991",
+        "acct\u{00A0}991",
+        &"p".repeat(129),
+    ] {
+        assert_eq!(terms(bad), Err(PaymentTermsError::Payee), "{bad:?}");
+    }
+}
+
+// --------------------------------------------- the scale of an amount (F-05)
+
+#[test]
+fn an_amount_is_counted_in_the_places_its_currency_is_listed_with() {
+    let world = TestWorld::new();
+    let read = |currency: &str, listed: &[(&str, u32)]| {
+        let arguments = json!({
+            "amount_minor": 250000, "currency": currency, "destination": "acct_991"
+        })
+        .to_string();
+        let held = register(&world, 1, &arguments, PaymentPolicy::NotRequired).unwrap();
+        let members = PaymentMembers {
+            amount: AmountMember::MinorUnits {
+                member: "amount_minor".to_owned(),
+                exponents: CurrencyExponents::new(listed).unwrap(),
+            },
+            ..members()
+        };
+        PaymentTerms::from_ticket(&held, &members, instrument())
+            .map(|terms| terms.amount().to_text())
+    };
+    let listed = [("USD", 2), ("JPY", 0), ("KWD", 3), ("CLF", 4)];
+    // The same 250000 is 2500.00 of one currency, 250000 of another, and so on:
+    // a single scale would let the agent choose the currency in which the
+    // dialog states an amount a hundredfold or a thousandfold too small.
+    assert_eq!(read("USD", &listed).as_deref(), Ok("2500"));
+    assert_eq!(read("JPY", &listed).as_deref(), Ok("250000"));
+    assert_eq!(read("KWD", &listed).as_deref(), Ok("250"));
+    assert_eq!(read("CLF", &listed).as_deref(), Ok("25"));
+    // The deployment states how its backend counts; a currency it does not list is refused.
+    assert_eq!(read("JPY", &[("JPY", 2)]).as_deref(), Ok("2500"));
+    assert_eq!(read("CHF", &listed), Err(PaymentTermsError::Currency));
+    assert_eq!(read("usd", &listed), Err(PaymentTermsError::Currency));
+}
+
+#[test]
+fn a_list_of_currencies_is_a_list_of_currencies() {
+    let list = CurrencyExponents::new(&[("USD", 2), ("JPY", 0), ("CLF", 4)]).unwrap();
+    assert_eq!(list.exponent("USD"), Some(2));
+    assert_eq!(list.exponent("JPY"), Some(0));
+    assert_eq!(list.exponent("CLF"), Some(4));
+    assert_eq!(list.exponent("EUR"), None);
+    assert_eq!(list.exponent("usd"), None);
+    assert_eq!(list.exponent(""), None);
+    // Not a list, not a code, listed twice, or more places than an amount has.
+    assert_eq!(
+        CurrencyExponents::new(&[]),
+        Err(PaymentTermsError::Currency)
+    );
+    for code in [
+        "",
+        "US",
+        "USDX",
+        "usd",
+        "Usd",
+        "U5D",
+        "US ",
+        "\u{0055}\u{0053}\u{0044}\u{200B}",
+        "€€€",
+    ] {
+        assert_eq!(
+            CurrencyExponents::new(&[(code, 2)]),
+            Err(PaymentTermsError::Currency),
+            "{code:?}"
+        );
+    }
+    assert_eq!(
+        CurrencyExponents::new(&[("USD", 2), ("USD", 3)]),
+        Err(PaymentTermsError::Currency)
+    );
+    assert_eq!(
+        CurrencyExponents::new(&[("USD", 5)]),
+        Err(PaymentTermsError::Amount)
+    );
+    assert_eq!(
+        CurrencyExponents::new(&[("USD", u32::MAX)]),
+        Err(PaymentTermsError::Amount)
+    );
+    assert!(CurrencyExponents::new(&[("USD", 4)]).is_ok());
+    // The most one list holds.
+    let codes: Vec<String> = (0..=CurrencyExponents::MAX_ENTRIES)
+        .map(|n| {
+            let letter = |shift: usize| char::from(b'A' + u8::try_from((n / shift) % 26).unwrap());
+            format!("{}{}{}", letter(676), letter(26), letter(1))
+        })
+        .collect();
+    let entries = |count: usize| -> Vec<(&str, u32)> {
+        codes.iter().take(count).map(|c| (c.as_str(), 2)).collect()
+    };
+    assert!(CurrencyExponents::new(&entries(CurrencyExponents::MAX_ENTRIES)).is_ok());
+    assert_eq!(
+        CurrencyExponents::new(&entries(CurrencyExponents::MAX_ENTRIES + 1)),
+        Err(PaymentTermsError::Currency)
+    );
 }

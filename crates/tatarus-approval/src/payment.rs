@@ -28,27 +28,64 @@
 //! evidence of a lying page, and worth an alert, where a mismatch in unsigned
 //! bytes would be noise anyone could send.
 //!
-//! # What it does not replace
+//! # Who may skip the dialog
 //!
-//! The typed or compared code. A page chooses which ceremony it runs, so a
-//! lying page can avoid this one. A ticket in entry mode still needs its code
-//! with a payment confirmation, exactly as with a standard assertion:
+//! The page chooses which ceremony it runs, and the Token Service cannot see
+//! which browser it ran in. A ticket therefore says, when it is registered,
+//! whether a payment confirmation is required ([`PaymentPolicy`]):
+//!
+//! - [`PaymentPolicy::Required`]: the ticket's terms are read from its own
+//!   arguments at registration, and a registration whose terms cannot be read
+//!   is refused, so the agent that chose the arguments cannot choose to have
+//!   no terms. [`Ticket::record_assertion`] then accepts only an assertion
+//!   that [`verify_payment_assertion`] confirmed against those terms. The
+//!   price is that an approver whose browser has no payment dialog cannot
+//!   approve the ticket at all.
+//! - [`PaymentPolicy::NotRequired`], the default: the standard ceremony is
+//!   accepted as well (`APR-077` falls back to it where the browser has no
+//!   dialog). A lying page can then run the standard ceremony on purpose, so
+//!   for such a ticket the payment dialog is a convenience and not a control.
+//!   What stops a lying page there is the code the approver types from the
+//!   independent notice, exactly as for any other ticket.
+//!
+//! A ticket in entry mode needs its code with a payment confirmation as well:
 //! [`Ticket::record_assertion`] takes the result of either verifier and makes
 //! no exception for this one.
 //!
 //! # Status of the wire format
 //!
-//! The member names in [`wire`] follow the W3C Secure Payment Confirmation
-//! Candidate Recommendation. They have not been compared with client data
-//! captured from a browser: every vector in this crate's tests was written by
-//! hand. Until that comparison is made, treat this path as unproven against a
-//! real browser. A difference fails closed: the response is refused, and the
-//! approver falls back to the standard ceremony.
+//! The member names in [`wire`] were written from memory of the W3C Secure
+//! Payment Confirmation specification, which could not be fetched where this
+//! crate was built, and not compared with client data captured from a
+//! browser: every vector in this crate's tests was written by hand. One name
+//! is doubtful (the member that names the relying party may be `rp`, not
+//! `rpId`). Until the comparison is made, treat this path as unproven against
+//! a real browser. A difference fails closed: the response is refused, so on a
+//! [`PaymentPolicy::Required`] ticket the approver cannot approve until the
+//! names are corrected, and on any other the approver runs the standard
+//! ceremony.
+//!
+//! # Names
+//!
+//! A payee name is text the agent chose, shown in a dialog the page cannot
+//! forge, so it is held to a plain profile ([`PaymentTerms::from_ticket`]): printable
+//! ASCII and the letters of the Latin-1 Supplement and Latin Extended-A
+//! blocks, single spaces between words, and nothing else. That leaves out
+//! every blank, invisible, joining, combining and right-to-left character and
+//! every other script, which is what makes two different payees look alike. A
+//! payee in another script cannot be confirmed in the dialog; on a
+//! [`PaymentPolicy::Required`] ticket the registration is refused. Widening
+//! the profile needs a vetted script table, which is a supply-chain decision.
+//! Free text inside the profile is still the agent's text: the structural fix
+//! is to show a label looked up from registry data keyed by the account.
+
+use std::collections::BTreeMap;
 
 use tatarus_canon::{Decimal4, Object, Value};
+use tatarus_core::Sha256Digest;
 use tatarus_registry::{ApproverEntry, Credential};
 
-use crate::display::sanitize_display_text;
+use crate::digest::ApprovalSubject;
 use crate::ticket::Ticket;
 use crate::webauthn::{
     AssertionError, AssertionResponse, Ceremony, RelyingParty, VerifiedAssertion, verify_signed,
@@ -102,6 +139,12 @@ const MAX_INTEGER_DIGITS: usize = 15;
 /// The most digits after the decimal point of an amount.
 const MAX_FRACTION_DIGITS: usize = 4;
 
+/// The first count of ten-thousandths that has more than fifteen integer
+/// digits, which is more than [`PaymentAmount::parse`] reads. An amount at or
+/// above it is not one, whichever way it was made, so that the text of every
+/// amount reads back as the amount.
+const AMOUNT_LIMIT: u64 = 10_000_000_000_000_000_000;
+
 /// An amount of money that is zero or more, held exactly as a count of
 /// ten-thousandths. Two spellings of one amount, `12.5` and `12.50`, are the
 /// same value.
@@ -146,13 +189,26 @@ impl PaymentAmount {
     /// An amount from whole minor units and the number of decimal places the
     /// currency counts them in: `from_minor_units(250_000, 2)` is 2500.00.
     ///
-    /// `None` when `scale` is more than four or the amount does not fit.
+    /// `None` when `scale` is more than four or the amount has more than
+    /// fifteen integer digits.
     #[must_use]
     pub fn from_minor_units(minor: u64, scale: u32) -> Option<Self> {
         let shift = u32::try_from(MAX_FRACTION_DIGITS)
             .ok()?
             .checked_sub(scale)?;
-        minor.checked_mul(10_u64.checked_pow(shift)?).map(Self)
+        minor
+            .checked_mul(10_u64.checked_pow(shift)?)
+            .and_then(Self::within_limit)
+    }
+
+    /// The amount of `units` ten-thousandths, if it has at most fifteen
+    /// integer digits.
+    const fn within_limit(units: u64) -> Option<Self> {
+        if units < AMOUNT_LIMIT {
+            Some(Self(units))
+        } else {
+            None
+        }
     }
 
     /// Reads an amount from a JSON value: a string as [`PaymentAmount::parse`]
@@ -164,7 +220,9 @@ impl PaymentAmount {
             Value::String(text) => Self::parse(text),
             Value::Number(number) => {
                 let exact = Decimal4::from_number(number).ok()?;
-                u64::try_from(exact.ten_thousandths()).ok().map(Self)
+                u64::try_from(exact.ten_thousandths())
+                    .ok()
+                    .and_then(Self::within_limit)
             }
             Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
         }
@@ -204,18 +262,25 @@ pub struct PaymentInstrument {
 impl PaymentInstrument {
     /// An instrument with the name and icon URL this deployment passes.
     ///
+    /// The icon is fetched by the browser, so it must be on the Verifier's
+    /// own origin: [`crate::render_signing_page`] refuses a page whose icon is
+    /// anywhere else, because a third party's server would see every approval
+    /// request and could choose what the dialog shows.
+    ///
     /// # Errors
-    /// [`PaymentTermsError::Instrument`] when the name is empty, longer than
-    /// [`MAX_INSTRUMENT_NAME_CHARS`] or holds a character
-    /// [`sanitize_display_text`] would replace, and when the icon is not an
-    /// `https://` URL of printable ASCII at most [`MAX_ICON_URL_BYTES`] long.
+    /// [`PaymentTermsError::Instrument`] when the name is not a plain name
+    /// (see the module documentation) of at most [`MAX_INSTRUMENT_NAME_CHARS`]
+    /// characters, and when the icon is not an `https://` URL of printable
+    /// ASCII at most [`MAX_ICON_URL_BYTES`] long with no `@` or `\` in it.
     pub fn new(display_name: &str, icon: &str) -> Result<Self, PaymentTermsError> {
         let icon_ok = icon.len() <= MAX_ICON_URL_BYTES
             && icon
                 .strip_prefix("https://")
                 .is_some_and(|rest| !rest.is_empty())
-            && icon.bytes().all(|b| b.is_ascii_graphic());
-        if !is_display_safe(display_name, MAX_INSTRUMENT_NAME_CHARS) || !icon_ok {
+            && icon
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'@' && b != b'\\');
+        if !is_plain_name(display_name, MAX_INSTRUMENT_NAME_CHARS) || !icon_ok {
             return Err(PaymentTermsError::Instrument);
         }
         Ok(Self {
@@ -262,20 +327,94 @@ pub enum AmountMember {
     MinorUnits {
         /// The argument's name.
         member: String,
-        /// How many decimal places the currency counts minor units in.
-        scale: u32,
+        /// How many decimal places the backend counts each currency's minor
+        /// units in. The scale depends on the currency the same arguments
+        /// name, so it is a function of that currency and not one number.
+        exponents: CurrencyExponents,
+    },
+}
+
+/// How many decimal places a tool's backend counts each currency it takes in.
+///
+/// 250000 minor units are 2500.00 in a currency with two decimal places and
+/// 250000 in one with none. The currency is an argument the agent chose, so a
+/// single scale for the tool would let the agent pick the currency in which
+/// the dialog understates the amount a hundredfold. The deployment lists the
+/// currencies the tool takes with the exponent its backend counts each in
+/// (ISO 4217 and a payment processor can differ for a few currencies, which
+/// is why this crate carries no table of its own). A currency that is not
+/// listed is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrencyExponents(BTreeMap<String, u32>);
+
+impl CurrencyExponents {
+    /// The most currencies one list holds.
+    pub const MAX_ENTRIES: usize = 256;
+
+    /// A list of `(currency, decimal places)` pairs.
+    ///
+    /// # Errors
+    /// [`PaymentTermsError::Currency`] for an empty list, a list longer than
+    /// [`CurrencyExponents::MAX_ENTRIES`], a code that is not three capital
+    /// ASCII letters, or a currency listed twice; and
+    /// [`PaymentTermsError::Amount`] for more than four decimal places.
+    pub fn new(entries: &[(&str, u32)]) -> Result<Self, PaymentTermsError> {
+        if entries.is_empty() || entries.len() > Self::MAX_ENTRIES {
+            return Err(PaymentTermsError::Currency);
+        }
+        let mut map = BTreeMap::new();
+        for (code, places) in entries {
+            if !is_currency_code(code) {
+                return Err(PaymentTermsError::Currency);
+            }
+            if !usize::try_from(*places).is_ok_and(|places| places <= MAX_FRACTION_DIGITS) {
+                return Err(PaymentTermsError::Amount);
+            }
+            if map.insert((*code).to_owned(), *places).is_some() {
+                return Err(PaymentTermsError::Currency);
+            }
+        }
+        Ok(Self(map))
+    }
+
+    /// The decimal places the backend counts `currency` in, if it takes it.
+    #[must_use]
+    pub fn exponent(&self, currency: &str) -> Option<u32> {
+        self.0.get(currency).copied()
+    }
+}
+
+/// Whether a ticket must be confirmed in the browser's own payment dialog.
+/// Fixed when the ticket is registered ([`crate::TicketSpec::payment`]); see
+/// the module documentation for what each choice costs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PaymentPolicy {
+    /// The standard ceremony is accepted, and so is a payment confirmation
+    /// that shows the terms the caller built for the ticket. The page may
+    /// fall back to the standard ceremony where the browser has no dialog.
+    #[default]
+    NotRequired,
+    /// Only a payment confirmation that shows the ticket's own terms is
+    /// accepted. The terms are read from the ticket's arguments when it is
+    /// registered, and a registration whose terms cannot be read is refused.
+    Required {
+        /// Which arguments state the payment.
+        members: PaymentMembers,
+        /// The instrument the dialog names.
+        instrument: PaymentInstrument,
     },
 }
 
 /// Why a ticket's arguments do not give payment terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PaymentTermsError {
-    /// The payee is missing, is not a string, is empty or too long, or holds a
-    /// character that is not safe to show.
+    /// The payee is missing, is not a string, or is not a plain name of at
+    /// most [`MAX_PAYEE_NAME_CHARS`] characters.
     #[error("the payee is missing or is not a name that can be shown")]
     Payee,
-    /// The currency is missing or is not three capital letters.
-    #[error("the currency is missing or is not a three-letter code")]
+    /// The currency is missing, is not three capital letters, or is not one
+    /// the tool's list of currencies has.
+    #[error("the currency is missing, is not a three-letter code, or is not one the tool takes")]
     Currency,
     /// The amount is missing, negative, not exact, or not counted as stated.
     #[error("the amount is missing or is not an exact amount of zero or more")]
@@ -288,8 +427,13 @@ pub enum PaymentTermsError {
 /// The payee, the amount and the instrument a payment confirmation must show:
 /// what the ticket says, against which the signed client data is compared
 /// (`APR-070`).
+///
+/// Terms can be made only from the arguments of one request and carry that
+/// request's `H`, so terms read from one ticket cannot be paired with another
+/// ticket's page or ceremony without being refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaymentTerms {
+    h: Sha256Digest,
     payee_name: String,
     currency: String,
     amount: PaymentAmount,
@@ -297,27 +441,22 @@ pub struct PaymentTerms {
 }
 
 impl PaymentTerms {
-    /// Terms from their parts.
-    ///
-    /// # Errors
-    /// [`PaymentTermsError::Payee`] for a payee name that is empty, longer
-    /// than [`MAX_PAYEE_NAME_CHARS`] or holds a character
-    /// [`sanitize_display_text`] would replace, and
-    /// [`PaymentTermsError::Currency`] for a code that is not three capital
-    /// ASCII letters.
-    pub fn new(
+    /// Terms from their parts, for the request whose digest is `h`.
+    fn new(
+        h: Sha256Digest,
         payee_name: &str,
         currency: &str,
         amount: PaymentAmount,
         instrument: PaymentInstrument,
     ) -> Result<Self, PaymentTermsError> {
-        if !is_display_safe(payee_name, MAX_PAYEE_NAME_CHARS) {
+        if !is_plain_name(payee_name, MAX_PAYEE_NAME_CHARS) {
             return Err(PaymentTermsError::Payee);
         }
-        if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
+        if !is_currency_code(currency) {
             return Err(PaymentTermsError::Currency);
         }
         Ok(Self {
+            h,
             payee_name: payee_name.to_owned(),
             currency: currency.to_owned(),
             amount,
@@ -330,17 +469,32 @@ impl PaymentTerms {
     ///
     /// # Errors
     /// [`PaymentTermsError`] when a named member is missing or is not what
-    /// `members` says it is. A ticket whose
-    /// payment cannot be read gets no payment confirmation; the caller falls
-    /// back to the standard ceremony.
+    /// `members` says it is, when the payee is not a plain name (see the
+    /// module documentation), and when the currency is not one the amount
+    /// member's list takes. For a ticket registered with
+    /// [`PaymentPolicy::NotRequired`], a payment that cannot be read gets no
+    /// payment confirmation and the standard ceremony runs; with
+    /// [`PaymentPolicy::Required`] the same condition refuses the
+    /// registration.
     pub fn from_ticket(
         ticket: &Ticket,
         members: &PaymentMembers,
         instrument: PaymentInstrument,
     ) -> Result<Self, PaymentTermsError> {
-        // A registered ticket's arguments are an object (`Ticket::register`
-        // refuses any other), and a member an object does not have is `None`.
-        let arguments = &ticket.subject().arguments;
+        Self::from_subject(ticket.subject(), ticket.h(), members, instrument)
+    }
+
+    /// The same, from the subject whose digest is `h`; used by registration,
+    /// where there is no ticket yet.
+    pub(crate) fn from_subject(
+        subject: &ApprovalSubject,
+        h: &Sha256Digest,
+        members: &PaymentMembers,
+        instrument: PaymentInstrument,
+    ) -> Result<Self, PaymentTermsError> {
+        // A member an object does not have is `None`, and so is any member of
+        // a value that is not an object.
+        let arguments = &subject.arguments;
         let text = |name: &str| arguments.get(name).and_then(Value::as_str);
         let payee = text(&members.payee).ok_or(PaymentTermsError::Payee)?;
         let currency = text(&members.currency).ok_or(PaymentTermsError::Currency)?;
@@ -348,13 +502,24 @@ impl PaymentTerms {
             AmountMember::Decimal { member } => {
                 arguments.get(member).and_then(PaymentAmount::from_value)
             }
-            AmountMember::MinorUnits { member, scale } => arguments
-                .get(member)
-                .and_then(whole_number)
-                .and_then(|minor| PaymentAmount::from_minor_units(minor, *scale)),
+            AmountMember::MinorUnits { member, exponents } => {
+                let places = exponents
+                    .exponent(currency)
+                    .ok_or(PaymentTermsError::Currency)?;
+                arguments
+                    .get(member)
+                    .and_then(whole_number)
+                    .and_then(|minor| PaymentAmount::from_minor_units(minor, places))
+            }
         }
         .ok_or(PaymentTermsError::Amount)?;
-        Self::new(payee, currency, amount, instrument)
+        Self::new(*h, payee, currency, amount, instrument)
+    }
+
+    /// The digest `H` of the request these terms were read from.
+    #[must_use]
+    pub const fn h(&self) -> &Sha256Digest {
+        &self.h
     }
 
     /// The payee's name.
@@ -443,11 +608,16 @@ impl PaymentTerms {
 /// and instrument are the ones in `terms` (`APR-070`).
 ///
 /// Build `terms` with [`PaymentTerms::from_ticket`] from the ticket the
-/// ceremony is for. The result is recorded with [`Ticket::record_assertion`]
-/// like any other, with the ticket's code where its mode needs one.
+/// ceremony is for, or take them from that ticket if it was registered with
+/// [`PaymentPolicy::Required`] ([`Ticket::required_payment_terms`]). The
+/// result is recorded with [`Ticket::record_assertion`] like any other, with
+/// the ticket's code where its mode needs one.
 ///
 /// # Errors
-/// Every [`AssertionError`] of [`verify_assertion`](crate::verify_assertion),
+/// [`AssertionError::PaymentTermsForAnotherRequest`] when `terms` were read
+/// from a request whose `H` is not the ceremony's, before anything else is
+/// checked. Then every [`AssertionError`] of
+/// [`verify_assertion`](crate::verify_assertion),
 /// with [`AssertionError::WrongCeremonyType`] for client data that is not a
 /// payment confirmation, and after the signature has verified:
 /// [`AssertionError::PaymentData`], [`AssertionError::PaymentRelyingPartyMismatch`],
@@ -462,6 +632,12 @@ pub fn verify_payment_assertion(
     terms: &PaymentTerms,
     response: &AssertionResponse<'_>,
 ) -> Result<VerifiedAssertion, AssertionError> {
+    // Terms and ceremony arrive as separate arguments, so nothing but this
+    // comparison says they are for one request. A mismatch is a mistake in
+    // the caller, not something a response can cause, so it comes first.
+    if terms.h != *ceremony.h {
+        return Err(AssertionError::PaymentTermsForAnotherRequest);
+    }
     verify_signed(
         rp,
         approver,
@@ -470,7 +646,7 @@ pub fn verify_payment_assertion(
         ceremony,
         response,
         wire::CEREMONY_TYPE,
-        |client_data| terms.check(rp, client_data).map(|()| true),
+        |client_data| terms.check(rp, client_data).map(|()| Some(terms.clone())),
     )
 }
 
@@ -479,11 +655,45 @@ fn text<'a>(object: &'a Object, name: &str) -> Option<&'a str> {
     object.get(name).and_then(Value::as_str)
 }
 
-/// Whether `text` can be shown as it is: not empty, at most `max_chars`
-/// characters, and with no character the display sanitizer would replace.
-fn is_display_safe(text: &str, max_chars: usize) -> bool {
-    let shown = sanitize_display_text(text, max_chars);
-    !text.is_empty() && shown.replaced_dangerous_chars() == 0 && !shown.truncated()
+/// Whether `text` is three capital ASCII letters.
+fn is_currency_code(text: &str) -> bool {
+    text.len() == 3 && text.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+/// Whether `text` is a plain name: at most `max_chars` characters, each a
+/// printable ASCII character or a letter of the Latin-1 Supplement or Latin
+/// Extended-A block, with single spaces (U+0020) between words and none at
+/// either end. Nothing else passes: not a blank or invisible character, not a
+/// joiner, a combining mark or a character of any other script, so two names
+/// that differ in what is signed cannot be made to look the same by one of
+/// those. The profile is a positive list on purpose: a deny list is one
+/// forgotten code point from accepting a blank payee.
+fn is_plain_name(text: &str, max_chars: usize) -> bool {
+    let mut chars = 0_usize;
+    let mut after_space = true;
+    for c in text.chars() {
+        chars = chars.saturating_add(1);
+        if chars > max_chars {
+            return false;
+        }
+        if c == ' ' {
+            if after_space {
+                return false;
+            }
+            after_space = true;
+        } else if is_plain_char(c) {
+            after_space = false;
+        } else {
+            return false;
+        }
+    }
+    // Empty text ends "after a space", which is also how a trailing space ends.
+    !after_space
+}
+
+/// A character a plain name may hold apart from the space.
+fn is_plain_char(c: char) -> bool {
+    c.is_ascii_graphic() || (('\u{00C0}'..='\u{017F}').contains(&c) && c.is_alphabetic())
 }
 
 /// A JSON number that is a whole number of zero or more.

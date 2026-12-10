@@ -3126,17 +3126,25 @@ evidence:
   - tatarus-approval::verifier_page::the_verifier_answers_two_requests_and_names_the_ticket_in_each
   - tatarus-approval::verifier_page::each_page_has_one_address_and_each_path_one_method
   - tatarus-approval::verifier_page::nothing_else_is_ever_answered
+  - tatarus-approval::verifier_page::the_link_a_pause_signal_carries_is_the_page_the_verifier_serves
+  - tatarus-approval::verifier_page::the_reply_to_the_ceremony_says_only_whether_it_was_recorded
+  - tatarus-approval::verifier_page::the_nine_headers_are_these_nine_values
   shows: '`route` is the whole routing table of the Verifier: `GET /t/<ticket id>` is the signing page and
-    `POST /t/<ticket id>/assertion` is the ceremony result. Every other method on those two paths, and every
-    other path, is refused, as is any spelling of them with a query, a fragment, a trailing slash, an encoded
-    character, an empty segment, an upper-case or otherwise non-canonical ticket id. Over 2,048 generated requests,
-    one is answered only if it is exactly one of the two with the method that path takes.
+    `POST /t/<ticket id>/assertion` is the ceremony result. Every other method on those two paths, and every other
+    path, is refused, as is any spelling of them with a query, a fragment, a trailing slash, an encoded character,
+    an empty segment, an upper-case or otherwise non-canonical ticket id. Over 2,048 generated requests, one is
+    answered only if it is exactly one of the two with the method that path takes. The link a pause signal carries
+    for a self-approved ticket, on each of the three protocol surfaces, is `<verifier origin>/t/<ticket id>`, and
+    that path is one `route` answers for that ticket. The reply to the ceremony''s `POST` has a builder,
+    `result_response`, which says only whether the answer was recorded (one status for every refusal, fixed text,
+    nothing echoed) and carries the same nine headers and policy as every other response, compared here with their
+    literal values.
 
     '
-  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service
-    path hands it a ticket, and nothing here has run in a cluster. That whatever process hosts the Verifier
-    serves no other path (a health check, a static file, a debug page): this is the table a handler would call,
-    not the handler. That the page reads its ticket from the Token Service.
+  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token
+    Service path hands it a ticket, and nothing here has run in a cluster. That whatever process hosts the
+    Verifier serves no other path (a health check, a static file, a debug page): this is the table a handler would
+    call, not the handler. That the page reads its ticket from the Token Service.
 
     '
 - requirement: APR-016
@@ -3144,16 +3152,25 @@ evidence:
   tests:
   - tatarus-approval::verifier_page::every_ticket_gets_the_same_template
   - tatarus-approval::verifier_page::a_hostile_value_is_text_and_never_markup
-  shows: 'The signing page is one function over a ticket''s view, one fixed template with one script: for tickets
-    with different values the page differs only in the text of its cells and the values of its attributes,
-    never in an element, an attribute name or the script, and no value, hostile or not, adds an element or
-    an attribute to it.
+  - tatarus-approval::verifier_page::every_value_is_drawn_in_the_order_it_is_stored_in
+  - tatarus-approval::verifier_page::right_to_left_text_anywhere_on_the_page_is_said_so
+  - tatarus-approval::lib::page::tests::right_to_left_text_is_found_at_the_edges_of_every_block
+  shows: 'The signing page is one function over a ticket''s view, one fixed template with one script: for
+    tickets with different values the page differs only in the text of its cells and the values of its attributes,
+    never in an element, an attribute name or the script, and no value, hostile or not, adds an element or an
+    attribute to it. Every description and every table cell is exactly one `<bdo dir="ltr">` and nothing else, so
+    no value is laid out by the page''s own direction, and a row of the page says when any value holds
+    right-to-left text (found by Unicode block, at the edge of every block).
 
     '
-  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service
-    path hands it a ticket, and nothing here has run in a cluster. That the Verifier has its own workload identity
-    and origin, or that it completes a ceremony with the Approval Broker stopped: this module takes no input
-    from the Broker, and that is all the tests can say about it.
+  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token
+    Service path hands it a ticket, and nothing here has run in a cluster. That the Verifier has its own workload
+    identity and origin, or that it completes a ceremony with the Approval Broker stopped: this module takes no
+    input from the Broker, and that is all the tests can say about it. That any browser but one draws
+    right-to-left text in stored order: in headless Chromium, by hand, five strings mixing right-to-left letters
+    with digit groups were drawn in stored order with the element and all five were reordered without it
+    (`tests/fixtures/page_script/bidi_order.cjs`); Firefox and Safari were not run. The right-to-left row goes by
+    Unicode block, which is wider than the bidirectional classes and is not a table of them.
 
     '
 - requirement: APR-026
@@ -3164,17 +3181,27 @@ evidence:
   - tatarus-approval::verifier_page::every_ticket_gets_the_same_template
   - tatarus-approval::verifier_page::a_hostile_value_is_text_and_never_markup
   - tatarus-approval::verifier_page::a_plain_page_holds_what_the_view_holds
+  - tatarus-approval::verifier_page::the_page_holds_every_label_and_value_the_view_holds
+  - tatarus-approval::verifier_page::every_value_is_drawn_in_the_order_it_is_stored_in
+  - tatarus-approval::verifier_page::right_to_left_text_anywhere_on_the_page_is_said_so
   shows: '`render_views` builds `SigningPageView` from the stored ticket in a fixed struct layout with the
     sanitised backend, raw tool name, target URI and canonical JSON arguments in deterministic member order,
     recording each argument''s referenced record name, provenance source label and sorted, deduplicated `DataZone`
-    list (defaulting unattributed arguments to `Zone3`), while replacing control, zero-width and Unicode bidirectional-override
-    characters with `U+FFFD`. `render_signing_page` writes those values into one fixed HTML template: a value
-    is element text or a quoted attribute through one escaping function, so a value written as markup is shown
-    as text, and the same template serves every ticket.
+    list (defaulting unattributed arguments to `Zone3`), while replacing control, zero-width and Unicode
+    bidirectional-override characters with `U+FFFD`. `render_signing_page` writes those values into one fixed HTML
+    template: a value is element text or a quoted attribute through one escaping function, so a value written as
+    markup is shown as text, and the same template serves every ticket. For a view with every field filled in, the
+    page holds each label and each value in its own row or cell: the ticket, the full request digest, the backend,
+    the tool, the target, each argument''s record name, source, zones and pasted-or-unattested flag, both taint
+    flags, the cumulative-spend rows, the preview text and digest and the warning that the backend does not
+    enforce it, the auditor label and both counters. A value is drawn in the order it is stored in, and a row says
+    when one holds right-to-left text.
 
     '
-  not_shown: 'A browser laying the page out: no one has looked at the page''s appearance, and the only browser
-    run on it exercised its script, not its table. A deployed server for it, or the upstream Engine populating
+  not_shown: 'A browser laying the page out, beyond one check: headless Chromium drew mixed-direction values
+    in stored order (`tests/fixtures/page_script/bidi_order.cjs`), but no one has looked at the page''s
+    appearance. That the page shows the user in `sub`, the actor chain, the expiry, the tool pin or the holding
+    rules: it does not. A deployed server for it, or the upstream Engine populating
     `DisplayInput.argument_metadata` from live Gate 6 provenance records.
 
     '
@@ -3304,10 +3331,12 @@ evidence:
   - tatarus-approval::digest_and_codes::entry_codes_and_compare_codes_are_domain_separated_redacted_and_normalized
   - tatarus-approval::verifier_page::the_entry_code_is_nowhere_in_the_response
   shows: '`SigningPageCode` has no variant capable of holding `EntryCode`; in entry mode `render_views` sets
-    `SigningPageCode::PromptForEntryCode` on `SigningPageView` and places `EntryCode` only inside `IndependentNoticeView`,
-    with `Debug` output redacted on both `EntryCode` and `IndependentNoticeView`. The whole response of `render_signing_page`
-    for an entry-mode ticket, body and every header, does not contain the code in any of its spellings, and
-    holds an empty box to type it into.
+    `SigningPageCode::PromptForEntryCode` on `SigningPageView` and places `EntryCode` only inside
+    `IndependentNoticeView`, with `Debug` output redacted on both `EntryCode` and `IndependentNoticeView`. The
+    whole response of `render_signing_page` for an entry-mode ticket, body and every header, does not contain the
+    code in any of its spellings, and holds an empty box to type it into. The independent notice does hold the
+    code (the test reads it from the notice before checking that the page does not have it), and the notice does
+    not print it when it is debugged.
 
     '
   not_shown: 'A deployed Verifier process serving that response, and the script''s behaviour in any browser
@@ -3321,19 +3350,24 @@ evidence:
   - tatarus-approval::payment_confirmation::neither_ceremony_accepts_the_others_response
   - tatarus-approval::payment_confirmation::the_payment_must_name_this_relying_party_and_this_page_as_the_top_one
   - tatarus-approval::payment_confirmation::payment_data_that_is_missing_malformed_or_carries_logos_is_refused
-  shows: '`verify_payment_assertion` accepts a response only if its signed client data is of type `payment.get`
-    and carries a payment member that names this relying party and this origin, a payee, a total and an instrument;
-    the standard verifier refuses a payment response, and this one refuses a standard assertion. The signature
-    is checked before the payment member is read.
+  - tatarus-approval::payment_confirmation::a_mismatch_is_reported_only_for_a_response_a_registered_key_signed
+  - tatarus-approval::payment_confirmation::terms_read_from_another_request_are_not_confirmed
+  shows: '`verify_payment_assertion` accepts a response only if its signed client data is of type
+    `payment.get` and carries a payment member that names this relying party and this origin, a payee, a total and
+    an instrument; the standard verifier refuses a payment response, and this one refuses a standard assertion.
+    The signature is checked before the payment member is read. Terms read from another request than the
+    ceremony''s are refused before anything signed is read.
 
     '
-  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service
-    path hands it a ticket, and nothing here has run in a cluster. That any browser shows a native dialog with
-    the payee and the amount: no browser was run for this, and the browser used for the page check has no virtual
-    authenticator for Secure Payment Confirmation. The wire format (member names, value spelling) was written
-    from memory of the W3C Secure Payment Confirmation specification, which could not be fetched from this
+  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token
+    Service path hands it a ticket, and nothing here has run in a cluster. That any browser shows a native dialog
+    with the payee and the amount: no browser was run for this, and the browser used for the page check has no
+    virtual authenticator for Secure Payment Confirmation. The wire format (member names, value spelling) was
+    written from memory of the W3C Secure Payment Confirmation specification, which could not be fetched from this
     environment, and no client data captured from a browser has been checked against it. Where the format differs,
-    a real response is refused, not accepted.
+    a real response is refused, not accepted. The member that names the relying party in the signed payment data
+    may be `rp` and not `rpId`. Whether the browser fetches the instrument''s icon under the page''s policy (the
+    route table has no file to serve one) is unknown.
 
     '
 - requirement: APR-070
@@ -3347,18 +3381,56 @@ evidence:
   - tatarus-approval::payment_confirmation::the_terms_are_read_from_the_tickets_own_arguments_or_not_at_all
   - tatarus-approval::payment_confirmation::an_amount_is_exact_or_it_is_not_an_amount
   - tatarus-approval::payment_confirmation::a_confirmation_is_accepted_exactly_when_it_shows_the_tickets_terms
+  - tatarus-approval::payment_confirmation::a_ticket_that_requires_the_dialog_takes_only_a_confirmation_of_its_own_terms
+  - tatarus-approval::payment_confirmation::a_ticket_that_does_not_require_the_dialog_takes_either_ceremony
+  - tatarus-approval::payment_confirmation::a_ticket_that_requires_the_dialog_is_not_registered_when_its_payment_cannot_be_read
+  - tatarus-approval::payment_confirmation::terms_read_from_another_request_are_not_confirmed
+  - tatarus-approval::payment_confirmation::an_instrument_is_a_plain_name_and_an_https_icon
+  - tatarus-approval::payment_confirmation::a_name_is_plain_or_the_dialog_is_not_used_for_it
+  - tatarus-approval::payment_confirmation::a_payee_is_held_to_the_same_profile
+  - tatarus-approval::payment_confirmation::an_amount_is_counted_in_the_places_its_currency_is_listed_with
+  - tatarus-approval::payment_confirmation::a_list_of_currencies_is_a_list_of_currencies
+  - tatarus-approval::payment_confirmation::an_amount_that_could_not_be_read_back_is_not_made
+  - tatarus-approval::verifier_page::a_page_is_not_rendered_for_a_challenge_or_terms_of_another_request
+  - tatarus-approval::verifier_page::the_icon_the_browser_fetches_is_on_this_verifiers_origin
+  - tatarus-approval::verifier_page::a_page_for_a_ticket_that_requires_the_dialog_says_so_and_no_other_does
   shows: 'The payee and the amount the browser signed are compared with the ticket''s own arguments: another
-    payee, a payee origin, another amount (compared as numbers, never as text), another currency, another instrument
-    and logos are each refused, and a confirmation that shows the ticket''s terms is accepted (512 generated
-    amounts, accepted exactly when equal). The terms are read from the ticket or not made at all. A mismatch
-    is reported only for a response a registered key signed, and a payment confirmation does not stand in for
-    the ticket''s code.
+    payee, a payee origin, another amount (compared as numbers, never as text), another currency, another
+    instrument and logos are each refused, and a confirmation that shows the ticket''s terms is accepted (48
+    generated cases, accepted exactly when the terms are equal). The terms are read from the ticket or not made at
+    all, and they carry the digest of the request they were read from: terms for another request are refused by
+    the verifier before anything signed is read, and by the page renderer, which also refuses a challenge that was
+    not issued for the request the page shows. A mismatch is reported only for a response a registered key signed,
+    and a payment confirmation does not stand in for the ticket''s code. A ticket registered with
+    `PaymentPolicy::Required` takes only a confirmation of its own terms, read from its arguments at registration:
+    a payment that cannot be read refuses the registration, so the agent cannot opt out of the dialog by choosing
+    arguments that cannot be read, and an assertion from the standard ceremony is refused before a code is counted
+    or the challenge is used. A payee and an instrument name must be plain names: over every code point, only
+    printable ASCII and the letters of the Latin-1 Supplement and Latin Extended-A blocks pass, with single spaces
+    between words, so a blank, invisible, joining, combining, right-to-left or look-alike character is refused.
+    The icon must be on the Verifier''s own origin. The amount''s scale is the one the deployment lists for the
+    currency, and a currency that is not listed is refused; an amount has at most fifteen integer digits however
+    it was made, so the text of every amount reads back as that amount. The page carries the flag that tells its
+    script a ticket requires the dialog if and only if the ticket does.
 
     '
-  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service
-    path hands it a ticket, and nothing here has run in a cluster. Which members of a route''s arguments state
-    the payee and the amount: the caller names them, and no route configuration does. The same wire-format
-    caveat as `APR-069`.
+  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token
+    Service path hands it a ticket, and nothing here has run in a cluster. Which members of a route''s arguments
+    state the payee and the amount: the caller names them, and no route configuration does. Where the policy is
+    `NotRequired`, which is the default so that a browser with no payment dialog can fall back to the standard
+    ceremony (`APR-077`), a page that lies can run the standard ceremony and skip the dialog: the dialog is then a
+    convenience, and the entry code from the independent notice is the control. A payee is the agent''s text
+    within the profile, and free text that reads like an instruction is not caught; the structural fix is a label
+    looked up from registry data keyed by the account. The list of currencies and their scales is the
+    deployment''s statement and is not checked against a backend. A payee in another script cannot be confirmed in
+    the dialog. Whether a browser fetches the instrument''s icon under the page''s policy, whether the dialog
+    behaves as the script assumes, and the wire format (the same caveat as `APR-069`): the script was run against
+    stand-ins and never against a browser''s Secure Payment Confirmation, and a `Required` ticket may be
+    impossible to approve in a real browser until the format is compared with a response captured from one. The
+    behaviour of the page''s script is not shown by any test cited here: an ignored test, which CI does not run
+    and the checker therefore refuses to cite, runs it under Node against stand-ins for the browser (19 checks;
+    when it was run by hand, each of 14 deliberate changes to the script failed at least one), and that run is
+    neither repeated nor guarded by CI. A drill cannot present the dialog.
 
     '
 - requirement: APR-079
@@ -3519,21 +3591,34 @@ evidence:
   - tatarus-approval::lib::drill::tests::each_group_is_counted_apart
   - tatarus-approval::lib::drill::tests::the_ledger_remembers_a_bounded_number_of_drills
   - tatarus-approval::lib::drill::tests::the_ledger_refuses_what_it_cannot_keep_and_does_not_count_it
-  shows: 'A drill ticket is a real ticket for the deployment''s drill backend whose notice shows one argument,
-    the target or the tool differently from the page, with the ticket''s own code, so a careless approver can
-    complete it. It cannot approve anything: it gives no access to its ticket and is voided by its first answer.
-    A signature with the code is a false accept, a denial is a rejection, a wrong code is neither, and a second
-    answer is refused. The ledger keeps a tally per group, reports the false-accept rate in basis points and
-    the median time to decide, flags a rate above 5% (a proposal: the specification gives no threshold), counts
-    drills nobody answered apart, counts each drill once, and reports no rate for a group of fewer than five
-    people or ten decisions, so that no person is ranked.
+  - tatarus-approval::drill_tickets::the_drill_backend_must_be_one_the_registry_records_as_having_no_effect
+  - tatarus-approval::lib::drill::tests::an_answer_replaces_a_silence_recorded_before_it
+  - tatarus-approval::lib::drill::tests::a_silence_under_another_group_leaves_no_empty_group_behind
+  - tatarus-approval::lib::drill::tests::a_refused_answer_leaves_the_silence_it_would_have_replaced
+  - tatarus-approval::lib::drill::tests::debug_output_does_not_include_the_digest_of_a_person
+  shows: 'A drill ticket is a real ticket for the deployment''s drill backend, which the Registry must record
+    as a sink (an internal backend with at least one tool, every tool recorded read-only; a tool with nothing
+    recorded reads as destructive, and the ledger backend, an unknown backend and a sink with an additive or
+    destructive tool are refused), whose notice shows one argument, the target or the tool differently from the
+    page, with the ticket''s own code, so a careless approver can complete it. It cannot approve anything: it
+    gives no access to its ticket and is voided by its first answer. A signature with the code is a false accept,
+    a denial is a rejection, a wrong code is neither, and a second answer is refused. The ledger keeps a tally per
+    group, reports the false-accept rate in basis points and the median time to decide, flags a rate above 5% (a
+    proposal: the specification gives no threshold), counts drills nobody answered apart, counts each drill once,
+    and reports no rate for a group of fewer than five people or ten decisions, so that no person is ranked. An
+    answer to a drill replaces a silence recorded before it, so silence cannot hide a false accept, and the
+    digests that stand for people are kept out of `Debug` output.
 
     '
-  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service
-    path hands it a ticket, and nothing here has run in a cluster. A schedule, a sender, or any approver: no
-    drill was delivered to a person, and the rates here come from test fixtures. That a drill backend with
-    no effect exists in a deployment. That the notice an approver would receive is the notice built here: the
-    Token Service sends it.
+  not_shown: '`tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token
+    Service path hands it a ticket, and nothing here has run in a cluster. A schedule, a sender, or any approver:
+    no drill was delivered to a person, and the rates here come from test fixtures. That a drill backend with no
+    effect exists in a deployment. That the notice an approver would receive is the notice built here: the Token
+    Service sends it. That a drill and a real ticket are told apart anywhere but in this wrapper: they have the
+    same `H`. That the ledger''s caller is honest: invented ids pad the unanswered count, three wrong codes void a
+    drill with no outcome of its own, a rejection comes in with an unauthenticated person, the time to decide runs
+    from creation and not from delivery, and the responder digest is unkeyed. A drill cannot present the payment
+    dialog, so the rate it measures need not carry over to a payment approval.
 
     '
 - requirement: MED-026
@@ -6670,16 +6755,20 @@ evidence:
   - tatarus-approval::display_and_throughput::group_pressure_alerts_attribute_dominant_flooder_not_bystander_cca_034
   - tatarus-approval::drill_tickets::an_approver_who_signs_and_types_the_code_has_made_a_false_accept_and_nothing_is_approved
   - tatarus-approval::adversarial_properties::intercepted_assertion_after_wrong_entry_code_cannot_be_replayed_with_guessed_code
+  - tatarus-approval::verifier_page::every_value_is_drawn_in_the_order_it_is_stored_in
+  - tatarus-approval::verifier_page::right_to_left_text_anywhere_on_the_page_is_said_so
+  - tatarus-approval::verifier_page::the_page_holds_every_label_and_value_the_view_holds
   shows: 'Library-level tests exist for the three things the gate names: what the approver is shown (hostile
-    characters neutralised, padding and truncation surfaced, every value escaped into one template, the code
-    absent from the page), what a flood can do (caps, lanes, suppression, attribution of the dominant source)
-    and what a phisher can do (a code guessed after an intercepted assertion, a drill whose displays disagree).
+    characters neutralised, padding and truncation surfaced, every value escaped into one template and drawn in
+    the order it is stored in, right-to-left text flagged, the code absent from the page), what a flood can do
+    (caps, lanes, suppression, attribution of the dominant source) and what a phisher can do (a code guessed after
+    an intercepted assertion, a drill whose displays disagree).
 
     '
   not_shown: 'That the gate is met. It asks for named, passing tests for approval display integrity, approval
-    flooding and approval phishing, run on the Release 1a candidate with none skipped. No candidate exists,
-    none of these tests is named for the gate, no test ran against a deployed Verifier or Broker, no approver
-    took part, and the Release 1a path does not call this crate. The gate stays open.
+    flooding and approval phishing, run on the Release 1a candidate with none skipped. No candidate exists, none
+    of these tests is named for the gate, no test ran against a deployed Verifier or Broker, no approver took
+    part, and the Release 1a path does not call this crate. The gate stays open.
 
     '
 - requirement: RMP-084
