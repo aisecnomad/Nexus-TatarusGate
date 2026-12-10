@@ -1658,6 +1658,22 @@ impl TokenService {
             });
         }
 
+        // Rule 11 (`tatarus_token::exchange`, `DEL-069`): a scope the entry file marks
+        // destructive at a backend is held only by a token that carries an approval, and no
+        // token minted through this service carries one yet. A root is signed here without the
+        // exchange rules, so the rule is applied here too: a destructive scope cannot enter a
+        // tree at its root with no approval and leave as a token no exchange would mint.
+        if let Some(backend) = self.catalog.backend_by_name(&req.target_backend)
+            && req
+                .requested_scopes
+                .iter()
+                .any(|scope| backend.destructive_scopes.contains(scope))
+        {
+            return Err(MintError::CoreMint(CoreMintError::Refused(
+                ExchangeError::ApprovalRequired,
+            )));
+        }
+
         let agent_max_hops = agent.max_hops.unwrap_or(HOPS_DEFAULT);
         if agent_max_hops > HOPS_CEILING {
             return Err(MintError::HopBudgetExhausted);
@@ -2087,11 +2103,19 @@ impl TokenService {
             )),
             proof: actor_proof,
         };
+        // Rule 11 is the exchange's: a scope in this set is minted only to a token that carries
+        // an approval (`DEL-069`). The set is what the entry file marks destructive at the
+        // backend; an agent target marks none.
+        let destructive = self
+            .catalog
+            .backend_by_name(&req.target_backend)
+            .map(|backend| backend.destructive_scopes.clone())
+            .unwrap_or_default();
         let core_target = CoreTarget {
             resource: target_uri.clone(),
             kind: callee_kind,
             policy_max,
-            destructive: BTreeSet::new(),
+            destructive,
             high_assurance: effective_high_assurance,
             external_sink: false,
         };

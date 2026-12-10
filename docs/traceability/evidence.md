@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 627 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 630 named tests.
 
 ## By section
 
@@ -1661,12 +1661,15 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A request whose scope names any of the scopes the Registry marks destructive at the target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's other scopes are minted.
+**Shows.** A request whose scope names any of the scopes the Registry marks destructive at the target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's other scopes are minted. The Token Service gives the exchange the scopes its signed entry file marks destructive at the backend (`MinimalBackendEntry::destructive_scopes`), and applies the same rule to a root mint, so neither path mints such a scope to a token with no approval, and a refused request charges the tree nothing and opens no tree. A file that marks a scope the backend does not accept is refused at load.
 
-**Does not show.** A token that carries an approval and so receives the destructive scope: the `approval` claim is never set. The backend or enforcement point that refuses the tool without the scope. Which scopes are destructive is an input (`Target::destructive`).
+**Does not show.** A token that carries an approval and so receives the destructive scope: the `approval` claim is never set. The backend or enforcement point that refuses the tool without the scope. Which scopes are destructive is the entry file's declaration per backend, not a reading of each tool's effect as the Registry records it; a file that declares none refuses nothing.
 
 Tests:
 - `tatarus-token::exchange_rules::a_destructive_scope_needs_an_approval`
+- `tatarus-token-service::destructive_scopes::an_exchange_for_a_destructive_scope_is_refused_and_the_tree_is_not_charged`
+- `tatarus-token-service::destructive_scopes::a_root_for_a_destructive_scope_is_refused_and_opens_no_tree`
+- `tatarus-token-service::destructive_scopes::a_destructive_scope_the_backend_does_not_accept_is_refused_at_load`
 
 ### DEL-072: Rule 12: scope strings are never compared or copied across audiences
 
