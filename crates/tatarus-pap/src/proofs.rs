@@ -527,21 +527,17 @@ pub fn prove_platform_bundle(
         schema: input.schema,
         policies: input.floor_cedar,
     };
-    let floor = if input.previous_floor.is_some() {
-        let (floor, _) =
-            PlatformFloor::load_tolerating_dead_rules(&floor_source).map_err(|error| {
-                ProofError::EngineLoad {
-                    owner: RuleId::PLATFORM.to_owned(),
-                    error,
-                }
-            })?;
-        floor
-    } else {
-        PlatformFloor::load(&floor_source).map_err(|error| ProofError::EngineLoad {
+    // Every load error but a rule that can never apply refuses the candidate
+    // here, before the proofs. That one is left to the strict load at the end:
+    // the monotonicity proof reads the candidate with such a rule tolerated,
+    // so that a live rule retyped into a scope no request carries is reported
+    // as the weakened rule it is, and not as a load error.
+    PlatformFloor::load_tolerating_dead_rules(&floor_source).map_err(|error| {
+        ProofError::EngineLoad {
             owner: RuleId::PLATFORM.to_owned(),
             error,
-        })?
-    };
+        }
+    })?;
 
     prove_non_skippable_and_value_rules(
         &BundleOwner::Platform,
@@ -586,6 +582,15 @@ pub fn prove_platform_bundle(
         false
     };
 
+    // The store is built from the floor as every receiver loads it
+    // (`PlatformFloor::load`, in the bundle verifier and in the Engine). A
+    // candidate that a receiver would refuse is not published, whatever the
+    // previous floor held: a rule that can never apply is dropped, with the
+    // two-signer exception that its removal needs, not carried forward.
+    let floor = PlatformFloor::load(&floor_source).map_err(|error| ProofError::EngineLoad {
+        owner: RuleId::PLATFORM.to_owned(),
+        error,
+    })?;
     let store = PolicyStore::new(input.trust_domain.clone(), floor, loaded_teams).map_err(|e| {
         ProofError::UninspectablePolicy(format!("store assembly failed after load: {e}"))
     })?;
