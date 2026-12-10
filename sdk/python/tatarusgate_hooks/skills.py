@@ -21,6 +21,7 @@ MAX_FILE_BYTES = 4 << 20
 MAX_SESSION_BYTES = 16 << 20
 MAX_SKILLS = 32
 
+
 class ActivationError(ValueError):
     """The host must refuse session creation or reload."""
 
@@ -34,6 +35,30 @@ def _open_at(parent: int, name: str, flags: int):
         os.close(fd)
 
 
+def _relative_parts(name: str) -> list[str]:
+    if not isinstance(name, str) or len(name) > 4096 or "\x00" in name:
+        raise ActivationError("invalid activation path")
+    parts = name.split("/")
+    if len(parts) > MAX_DEPTH or any(part in ("", ".", "..") for part in parts):
+        raise ActivationError("invalid activation path")
+    return parts
+
+
+def _read_regular(parent: int, name: str, available: int) -> bytes:
+    if not stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+        raise ActivationError("activation input must be a regular file")
+    with _open_at(parent, name, os.O_RDONLY | os.O_NOCTTY) as fd:
+        info = os.fstat(fd)
+        limit = min(available, MAX_FILE_BYTES)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ActivationError("unsupported or oversized activation file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ActivationError("oversized activation file")
+    return data
+
+
 def _load(root: int, approved: Mapping[str, str], available: int) -> dict[str, bytes]:
     if not 1 <= len(approved) <= MAX_ENTRIES or "SKILL.md" not in approved:
         raise ActivationError("missing or oversized skill manifest")
@@ -42,9 +67,7 @@ def _load(root: int, approved: Mapping[str, str], available: int) -> dict[str, b
     for name, digest in pins.items():
         if not isinstance(name, str) or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ActivationError("invalid skill pin")
-        parts = name.split("/")
-        if len(parts) > MAX_DEPTH or len(name) > 4096 or any(p in ("", ".", "..") for p in parts):
-            raise ActivationError("invalid skill path")
+        parts = _relative_parts(name)
         directories.update("/".join(parts[:end]) for end in range(1, len(parts)))
 
     files: dict[str, bytes] = {}
@@ -64,14 +87,8 @@ def _load(root: int, approved: Mapping[str, str], available: int) -> dict[str, b
                     continue
                 if path not in pins or not entry.is_file(follow_symlinks=False):
                     raise ActivationError("unexpected skill entry")
-                with _open_at(fd, entry.name, os.O_RDONLY) as child:
-                    info = os.fstat(child)
-                    limit = min(available, MAX_FILE_BYTES)
-                    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-                        raise ActivationError("unsupported or oversized skill file")
-                    with os.fdopen(child, "rb", closefd=False) as stream:
-                        data = stream.read(limit + 1)
-                if len(data) > limit or hashlib.sha256(data).hexdigest() != pins[path]:
+                data = _read_regular(fd, entry.name, available)
+                if hashlib.sha256(data).hexdigest() != pins[path]:
                     raise ActivationError("skill content differs from approval")
                 available -= len(data)
                 files[path] = data
@@ -88,11 +105,9 @@ def _load(root: int, approved: Mapping[str, str], available: int) -> dict[str, b
     return files
 
 
-def start_session[T](
+def _load_skills(
     skills: Mapping[str, tuple[int, Mapping[str, str]]],
-    start: Callable[[Mapping[str, Mapping[str, bytes]]], T],
-) -> T:
-    """Invoke the host's start/mint callback once, after all startup skills pass."""
+) -> tuple[Mapping[str, Mapping[str, bytes]], int]:
     if len(skills) > MAX_SKILLS:
         raise ActivationError("too many startup skills")
     result = {}
@@ -101,4 +116,13 @@ def start_session[T](
         files = _load(root, pins, remaining)
         remaining -= sum(map(len, files.values()))
         result[name] = MappingProxyType(files)
-    return start(MappingProxyType(result))
+    return MappingProxyType(result), remaining
+
+
+def start_session[T](
+    skills: Mapping[str, tuple[int, Mapping[str, str]]],
+    start: Callable[[Mapping[str, Mapping[str, bytes]]], T],
+) -> T:
+    """Invoke the host's start/mint callback once, after all startup skills pass."""
+    packages, _ = _load_skills(skills)
+    return start(packages)
