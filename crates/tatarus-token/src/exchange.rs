@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tatarus_core::limits::delegation::TOKEN_MAX_TTL;
 use tatarus_core::{
-    BackendName, Jti, PodUid, ResourceUri, ScopeName, SpiffeId, TaintView, UnixMillis,
+    BackendName, Jti, PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, TaintView, UnixMillis,
 };
 
 use crate::signed::{fits, within_bounds};
@@ -169,6 +169,13 @@ pub struct ExchangeContext<'a> {
     /// Whether the revocation list names the tree, its user, the caller or the
     /// target.
     pub revoked: bool,
+    /// The digest `H` of the approval the mint redeemed for this one call, or
+    /// `None` for a mint under no approval. The Token Service sets it only
+    /// once the approval ticket was redeemed for the operation the exchange
+    /// names (`tatarus-approval`, `Ticket::redeem_at_mint`); the core takes
+    /// the digest on trust and writes it into the child's `approval` claim, so
+    /// that a reader can tie the token to the approval record.
+    pub approval: Option<Sha256Digest>,
 }
 
 /// The result of an exchange that every rule allowed.
@@ -316,12 +323,16 @@ pub fn exchange(
         return Err(ExchangeError::ScopeTooWide);
     }
 
-    // Rule 11. Approvals are not built yet, so a mint that needs one is
-    // refused rather than issued without it.
-    if scope.contains_any(&target.destructive) {
+    // Rule 11. A destructive scope or a risky external sink is minted only
+    // under an approval the Token Service redeemed for this call
+    // (`ctx.approval`); without one the mint is refused rather than issued.
+    if scope.contains_any(&target.destructive) && ctx.approval.is_none() {
         return Err(ExchangeError::ApprovalRequired);
     }
-    if target.external_sink && ctx.taint.effective().is_exfiltration_risk() {
+    if target.external_sink
+        && ctx.taint.effective().is_exfiltration_risk()
+        && ctx.approval.is_none()
+    {
         return Err(ExchangeError::ApprovalRequired);
     }
 
@@ -375,7 +386,7 @@ pub fn exchange(
         pod_uid: caller.pod_uid.clone(),
         cnf,
         act: Some(act),
-        approval: None,
+        approval: ctx.approval,
     };
     // Checked before the call is charged: a token that no reader would
     // accept is never minted, so the tree never pays for one.

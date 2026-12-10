@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 use http::Method;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
+use tatarus_approval::{ApprovalError, ApprovalSubject, ExclusionContext, Ticket};
+use tatarus_canon::{Limits as CanonLimits, Object as CanonObject, Value as CanonValue};
 use tatarus_core::limits::delegation::{
     CALLS_PER_TREE, HOPS_CEILING, HOPS_DEFAULT, RENEWAL_WINDOW, TOKEN_MAX_TTL, TREE_DEFAULT_TTL,
     TREE_MAX_TTL,
@@ -48,7 +50,7 @@ use tatarus_idp_session::{
     SessionIdentity, SessionKey, SessionPolicy, TreeRevocationSink, check_session, retry_ending,
 };
 use tatarus_net::{IdentitySource, PeerIdentity};
-use tatarus_registry::StateIsolation;
+use tatarus_registry::{Registry, StateIsolation};
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, IntentField,
@@ -63,7 +65,9 @@ use tatarus_trust::{
 };
 use tatarus_wal::reconcile::Attested;
 use tatarus_wal::server::MAX_STATEMENT_SKEW;
-use tatarus_wal::statement::{DispatchIntent, DispatchOutcome, MintKind, MintRecord, Scopes};
+use tatarus_wal::statement::{
+    ApprovalUse, DispatchIntent, DispatchOutcome, MintKind, MintRecord, Scopes,
+};
 
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
 use crate::entry_file::{MinimalAgentEntry, MinimalBackendEntry, SignedEntryCatalog};
@@ -710,6 +714,68 @@ pub struct MintedToken {
     pub mint_record: MintRecord,
 }
 
+/// The approval an exchange redeems for the one call its operation binding names
+/// (`ADR 0012`): the ticket the approvers signed, the Registry that holds their standing, and
+/// the people the approval excludes. The ticket is spent by [`TokenService::exchange_approved`]
+/// whether or not a token then leaves: an approval is used once.
+pub struct ApprovedCall<'a> {
+    /// The ticket the Engine registered for the call. Its `H` is the digest the dispatch intent
+    /// names ([`DispatchIntent::approval_h`]).
+    pub ticket: &'a mut Ticket,
+    /// The Registry the approvers' credentials, groups and rotas are read from.
+    pub registry: &'a Registry,
+    /// Who may not approve this call, beyond what the Registry says.
+    pub exclusions: &'a ExclusionContext,
+}
+
+impl std::fmt::Debug for ApprovedCall<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovedCall")
+            .field("ticket_id", self.ticket.ticket_id())
+            .field("tenant", self.ticket.tenant())
+            .field("registry_version", &self.registry.version())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A token minted under an approval, with the use of the approval for the Receipt WAL.
+#[derive(Debug, Clone)]
+pub struct ApprovedExchange {
+    /// The token. Its `approval` claim is the ticket's `H`.
+    pub token: MintedToken,
+    /// The use of the approval: which approvers, for which operation. The node that called the
+    /// service signs and writes it, so that the Receipt WAL ties the token to the approval.
+    pub approval_use: ApprovalUse,
+}
+
+/// Why an exchange under an approval minted nothing, and whether the approval was spent.
+///
+/// The ticket is redeemed before the token is minted, since the mint writes the approval's
+/// digest into the token. A mint that then fails leaves the ticket redeemed and no token: the
+/// approval is spent (`approval_use` is `Some`) and the call needs a new one. That is the
+/// fail-closed side of "an approval is used once": a redeemed approval never pays for a
+/// second token, and a token never leaves under an approval that was not redeemed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedExchangeError {
+    /// Why nothing was minted.
+    pub error: MintError,
+    /// The use of the approval, when the ticket was redeemed before the mint failed. Write it
+    /// to the Receipt WAL as a use that minted nothing.
+    pub approval_use: Option<ApprovalUse>,
+}
+
+impl std::fmt::Display for ApprovedExchangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.approval_use.is_some() {
+            write!(f, "{} (the approval was spent)", self.error)
+        } else {
+            write!(f, "{} (the approval was not spent)", self.error)
+        }
+    }
+}
+
+impl std::error::Error for ApprovedExchangeError {}
+
 /// Errors returned by [`TokenService`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MintError {
@@ -849,6 +915,26 @@ pub enum MintError {
     /// request (`RMP-037`). A call whose spend is unknown is never minted for.
     #[error("the amount the call spends could not be read: {0}")]
     Spend(#[from] SpendError),
+    /// The dispatch intent of the operation names an approval and the exchange carries none
+    /// ([`TokenService::exchange_approved`]). A call the Engine held for approval is minted for
+    /// only with the approval redeemed (`ADR 0012`).
+    #[error("the dispatch intent of operation `{0}` names an approval the exchange does not carry")]
+    ApprovalRequired(OperationId),
+    /// The exchange carries an approval and the dispatch intent of the operation names none. An
+    /// approval is redeemed only for the call the Engine required it for.
+    #[error(
+        "the exchange carries an approval the dispatch intent of operation `{0}` does not name"
+    )]
+    ApprovalNotNamed(OperationId),
+    /// The approval ticket is not the one the dispatch intent names, is for another tenant, or
+    /// was registered for another request than the one the exchange carries (another tool,
+    /// pin, target, user, tree, actor chain, arguments or idempotency key). Nothing is redeemed.
+    #[error("the approval ticket is not the one the dispatch intent of operation `{0}` names")]
+    ApprovalMismatch(OperationId),
+    /// The approval could not be redeemed: the ticket is not approved, has expired, was already
+    /// redeemed or voided, or an approver lost standing ([`Ticket::redeem_at_mint`]).
+    #[error("the approval was not redeemed: {0}")]
+    Approval(#[from] ApprovalError),
     /// A user's root mint names an identity provider no [`SessionPolicy`] is configured for
     /// ([`TokenService::set_session_policy`]). Without one the service would not know whether
     /// to poll the provider, so no session of it is taken.
@@ -917,6 +1003,19 @@ struct OfferedIntent {
     record: Sha256Digest,
     /// When the record says it was written.
     written_at: UnixMillis,
+    /// What the Engine's decision was bound to, beyond the fields a mint is held to: the
+    /// approval it required, the tool definition it checked and the request's idempotency key.
+    binding: IntentBinding,
+}
+
+/// The parts of a dispatch intent that bind an approval to the call: the digest `H` of the
+/// approval the Engine required (`None` for a call under none), the pin of the tool definition
+/// the Engine checked, and the digest of the request's idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IntentBinding {
+    approval_h: Option<Sha256Digest>,
+    tool_pin: Sha256Digest,
+    idempotency_key_digest: Option<Sha256Digest>,
 }
 
 /// The first dispatch intent the service read for an operation.
@@ -930,6 +1029,8 @@ struct HeldIntent {
     tool: ToolName,
     /// The digest of the record that carried it.
     record: Sha256Digest,
+    /// The approval, tool pin and idempotency key the Engine's decision was bound to.
+    binding: IntentBinding,
     /// Whether another record was read for the operation. An enforcement point writes one
     /// intent for a call, so once two have been read neither is given to a mint.
     contradicted: bool,
@@ -937,6 +1038,109 @@ struct HeldIntent {
     minted: bool,
     /// When the intent goes off the record.
     forgotten_at: UnixMillis,
+}
+
+/// What the service verified about the call an approval is redeemed for: the fields of the
+/// approval subject that come from the exchange, the parent token and the dispatch intent, and
+/// not from the ticket.
+struct ApprovedSubject<'a> {
+    operation: &'a OperationId,
+    /// The digest the dispatch intent names.
+    named_h: Sha256Digest,
+    /// The namespace of the calling agent, which the ticket's tenant must be.
+    tenant: &'a Namespace,
+    binding: &'a IntentBinding,
+    backend: &'a BackendName,
+    tool: &'a ToolName,
+    target: &'a ResourceUri,
+    parent: &'a DelegationClaims,
+    /// The verified caller: the first actor of the token being minted.
+    actor: &'a SpiffeId,
+    canonical_request: &'a [u8],
+}
+
+/// Redeems the approval of `call` for the call `subject` describes, or says why not.
+///
+/// The ticket is checked against what the service verified before anything is spent: its `H`
+/// is the one the intent names, its tenant is the caller's namespace, the digest of its
+/// idempotency key is the one the intent carries, and the subject recomputed from the
+/// exchange, the parent token and the intent hashes to its `H`. Only the fields the Engine
+/// alone decides (policy version, holding rules, nonce, expiry and preview) are taken from the
+/// ticket. A ticket that fails any of these is left as it was and the exchange is refused with
+/// [`MintError::ApprovalMismatch`]; one that passes is redeemed, and from then on is spent.
+fn redeem_approval(
+    call: &mut ApprovedCall<'_>,
+    subject: ApprovedSubject<'_>,
+    now: UnixMillis,
+) -> Result<tatarus_approval::Redemption, MintError> {
+    let mismatch = || MintError::ApprovalMismatch(subject.operation.clone());
+    let ticket = &mut *call.ticket;
+    if *ticket.h() != subject.named_h || ticket.tenant() != subject.tenant {
+        return Err(mismatch());
+    }
+    let registered = ticket.subject();
+    // The intent records the digest of the request's idempotency key and never the key; the
+    // ticket holds the key the approvers saw. They name the same key, or no key.
+    let key_digest = registered
+        .idempotency_key
+        .as_ref()
+        .map(|key| sha256(key.as_bytes()));
+    if key_digest != subject.binding.idempotency_key_digest {
+        return Err(mismatch());
+    }
+    // The chain of the token being minted: the caller, then the parent's chain, nearest
+    // first, as the token's `act` claim will read.
+    let mut actor_chain = vec![subject.actor.clone()];
+    if let Some(chain) = &subject.parent.act {
+        actor_chain.push(chain.current().clone());
+        actor_chain.extend(chain.earlier().iter().cloned());
+    }
+    let recomputed = ApprovalSubject {
+        backend: subject.backend.clone(),
+        tool: subject.tool.clone(),
+        tool_pin: subject.binding.tool_pin,
+        arguments: request_arguments(subject.canonical_request)?,
+        idempotency_key: registered.idempotency_key.clone(),
+        target: subject.target.clone(),
+        sub: subject.parent.sub.clone(),
+        actor_chain,
+        txn: subject.parent.txn.clone(),
+        policy_version: registered.policy_version.clone(),
+        holding_rules: registered.holding_rules.clone(),
+        ticket_nonce: registered.ticket_nonce,
+        expires_at: registered.expires_at,
+        preview: registered.preview,
+    };
+    // Compared here first: `redeem_at_mint` voids a ticket whose recomputed digest differs,
+    // and a mismatched exchange must not spend the approval of the call it was for.
+    if recomputed.digest()? != *ticket.h() {
+        return Err(mismatch());
+    }
+    Ok(ticket.redeem_at_mint(
+        &recomputed,
+        subject.operation.clone(),
+        call.registry,
+        call.exclusions,
+        now,
+    )?)
+}
+
+/// The `arguments` of the `tools/call` the canonical request carries: the object the approvers
+/// saw. A request without `params.arguments` calls the tool with none, which is the empty
+/// object. Anything else at `params.arguments` is refused: the approval subject takes an object.
+fn request_arguments(canonical_request: &[u8]) -> Result<CanonValue, MintError> {
+    let request = tatarus_canon::parse(canonical_request, &CanonLimits::DEFAULT)
+        .map_err(|_| MintError::InvalidParameter("the canonical request is not canonical JSON"))?;
+    match request
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+    {
+        None => Ok(CanonValue::Object(CanonObject::new())),
+        Some(arguments @ CanonValue::Object(_)) => Ok(arguments.clone()),
+        Some(_) => Err(MintError::InvalidParameter(
+            "the arguments of the canonical request are not an object",
+        )),
+    }
 }
 
 /// Until when an operation is kept on record once a second record has been read for it at
@@ -1046,6 +1250,7 @@ impl TransactionalStore {
             tool,
             record,
             written_at,
+            binding,
         } = offered;
         let expired = intent.call_deadline <= now;
         if let Some(held) = self.intents.get_mut(&intent.operation) {
@@ -1090,6 +1295,7 @@ impl TransactionalStore {
                 backend,
                 tool,
                 record,
+                binding,
                 contradicted: false,
                 minted: false,
                 forgotten_at,
@@ -1910,8 +2116,14 @@ impl TokenService {
     /// exchange that names it is refused with [`MintError::OperationAlreadyMinted`].
     ///
     /// **What does not.** An exchange that names no operation reads no intent, and neither
-    /// does `renew`, which refuses a token minted for an operation. The intent's approval
-    /// digest is not read: no token minted through [`TokenService`] carries an approval.
+    /// does `renew`, which refuses a token minted for an operation or carrying an approval.
+    ///
+    /// **What the approval binds.** An intent that names an approval digest
+    /// ([`DispatchIntent::approval_h`]) is minted for only through
+    /// [`TokenService::exchange_approved`], which redeems the ticket whose `H` is that digest
+    /// for this one call and writes `H` into the token's `approval` claim; `exchange` refuses
+    /// such an operation with [`MintError::ApprovalRequired`]. The intent's tool pin and
+    /// idempotency key digest are held with it, and the ticket is checked against them.
     ///
     /// **What is reserved against it.** Where the entry file puts the tool under a cumulative
     /// limit ([`MinimalBackendEntry::cumulative_limits`], `RMP-037`), the mint reads the
@@ -1990,6 +2202,11 @@ impl TokenService {
             tool: statement.tool.clone(),
             record: intent.digest(),
             written_at: statement.time,
+            binding: IntentBinding {
+                approval_h: statement.approval_h,
+                tool_pin: statement.tool_pin,
+                idempotency_key_digest: statement.idempotency_key_digest,
+            },
         };
         self.store
             .hold_intent(offered, now, self.intent_capacity)
@@ -2656,7 +2873,109 @@ impl TokenService {
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
-        self.exchange_inner(req, roots, revocations, None, now)
+        let mut approval_use = None;
+        self.exchange_inner(req, roots, revocations, None, None, &mut approval_use, now)
+    }
+
+    /// Performs a Token Exchange for a call the Engine held for approval, redeeming the
+    /// approval at the mint (`ADR 0012`, `APR-017`, `APR-036`, `RMP-031`).
+    ///
+    /// The exchange must name the operation ([`ExchangeRequest::operation_binding`]) and carry
+    /// the canonical request ([`ExchangeRequest::canonical_request`]). The dispatch intent on
+    /// record for the operation must name the ticket's `H` ([`DispatchIntent::approval_h`]),
+    /// and the ticket must be for this call: the service recomputes the approval subject from
+    /// what it verified, the backend and tool the exchange names, the tool pin and idempotency
+    /// key digest the intent carries, the target, the tree and user of the parent token, the
+    /// actor chain of the token being minted (the caller first, then the parent's chain), and
+    /// the `arguments` of the canonical request, and redeems the ticket only when that subject
+    /// hashes to `H` ([`Ticket::redeem_at_mint`]). The ticket is redeemed before the token is
+    /// minted and is spent either way: see [`ApprovedExchangeError`]. The minted token carries
+    /// `H` in its `approval` claim and in its mint record, is for that one operation and is
+    /// not renewed ([`MintError::OperationBoundTokenNotRenewable`]).
+    ///
+    /// # Errors
+    /// Returns [`ApprovedExchangeError`], boxed since it carries both the refusal and the
+    /// approval's use, with [`MintError::ApprovalNotNamed`] when the intent
+    /// names no approval, [`MintError::ApprovalMismatch`] when the ticket is not the one the
+    /// intent names or is for another call, [`MintError::Approval`] when the ticket could not
+    /// be redeemed, and any refusal of [`TokenService::exchange`].
+    pub fn exchange_approved(
+        &mut self,
+        req: ExchangeRequest,
+        approval: ApprovedCall<'_>,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        now: UnixMillis,
+    ) -> Result<ApprovedExchange, Box<ApprovedExchangeError>> {
+        let mut approval_use = None;
+        let minted = self.exchange_inner(
+            req,
+            roots,
+            revocations,
+            None,
+            Some(approval),
+            &mut approval_use,
+            now,
+        );
+        Self::approved(minted, approval_use)
+    }
+
+    /// [`TokenService::exchange_approved`] for a forwarded call with an SVID proof
+    /// ([`TokenService::exchange_with_proof`]).
+    ///
+    /// # Errors
+    /// As [`TokenService::exchange_approved`] and [`TokenService::exchange_with_proof`].
+    // The arguments are those of `exchange_with_proof` and the approval: grouping them would
+    // give the two entry points different shapes for the same call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_approved_with_proof(
+        &mut self,
+        req: ExchangeRequest,
+        approval: ApprovedCall<'_>,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        identity_source: &IdentitySource,
+        replay_store: &impl ReplayStore,
+        now: UnixMillis,
+    ) -> Result<ApprovedExchange, Box<ApprovedExchangeError>> {
+        let proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)> =
+            Some((identity_source, &replay_store));
+        let mut approval_use = None;
+        let minted = self.exchange_inner(
+            req,
+            roots,
+            revocations,
+            proof_ctx,
+            Some(approval),
+            &mut approval_use,
+            now,
+        );
+        Self::approved(minted, approval_use)
+    }
+
+    fn approved(
+        minted: Result<MintedToken, MintError>,
+        approval_use: Option<ApprovalUse>,
+    ) -> Result<ApprovedExchange, Box<ApprovedExchangeError>> {
+        match (minted, approval_use) {
+            (Ok(token), Some(approval_use)) => Ok(ApprovedExchange {
+                token,
+                approval_use,
+            }),
+            // Every path that mints under an approval redeems it first, so this is a bug in
+            // the service rather than a state the mint can reach; it is refused rather than
+            // handing out a token whose approval use nobody will write.
+            (Ok(_), None) => Err(Box::new(ApprovedExchangeError {
+                error: MintError::InvalidParameter(
+                    "a token was minted under an approval that was not redeemed",
+                ),
+                approval_use: None,
+            })),
+            (Err(error), approval_use) => Err(Box::new(ApprovedExchangeError {
+                error,
+                approval_use,
+            })),
+        }
     }
 
     /// Performs an RFC 8693 Token Exchange with [`tatarus_exchange_proof`] verification & single-use
@@ -2675,15 +2994,30 @@ impl TokenService {
     ) -> Result<MintedToken, MintError> {
         let proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)> =
             Some((identity_source, &replay_store));
-        self.exchange_inner(req, roots, revocations, proof_ctx, now)
+        let mut approval_use = None;
+        self.exchange_inner(
+            req,
+            roots,
+            revocations,
+            proof_ctx,
+            None,
+            &mut approval_use,
+            now,
+        )
     }
 
+    /// The one exchange, with or without a proof and with or without an approval. When the
+    /// approval is redeemed, its use is left in `approval_use` whether or not the mint then
+    /// succeeds, so the caller can write it.
+    #[allow(clippy::too_many_arguments)]
     fn exchange_inner(
         &mut self,
         req: ExchangeRequest,
         roots: &TrustRoots,
         revocations: &RevocationSet,
         proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)>,
+        mut approval: Option<ApprovedCall<'_>>,
+        approval_use: &mut Option<ApprovalUse>,
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
         if req.requested_scopes.is_empty() {
@@ -3006,7 +3340,7 @@ impl TokenService {
         // and the tool, so the check is made here for every bound exchange. An operation with
         // no intent, with two, or with one for another call mints nothing. Whether the
         // operation already has its token is asked where the token is stored (`commit`).
-        let lifetime = match &req.operation_binding {
+        let (lifetime, approval_h) = match &req.operation_binding {
             Some((operation, request_digest)) => {
                 let held = self
                     .store
@@ -3033,11 +3367,57 @@ impl TokenService {
                 if let Some((_, field)) = holds.into_iter().find(|(holds, _)| !holds) {
                     return Err(MintError::CoreMint(CoreMintError::IntentMismatch(field)));
                 }
+                // The approval the intent names is redeemed for this call, or the call is
+                // refused: a call the Engine held for approval is never minted for without
+                // it, and an approval is never redeemed for a call the Engine did not hold.
+                let approval_h = match (held.binding.approval_h, approval.as_mut()) {
+                    (None, None) => None,
+                    (None, Some(_)) => return Err(MintError::ApprovalNotNamed(operation.clone())),
+                    (Some(_), None) => return Err(MintError::ApprovalRequired(operation.clone())),
+                    (Some(h), Some(call)) => {
+                        let Some(tool) = req.target_tool.as_ref() else {
+                            return Err(MintError::ToolSelectorRequired(
+                                req.target_backend.clone(),
+                            ));
+                        };
+                        let Some(bytes) = canonical_request else {
+                            return Err(MintError::RequestBytesRequired {
+                                backend: req.target_backend.clone(),
+                                tool: tool.clone(),
+                            });
+                        };
+                        let redemption = redeem_approval(
+                            call,
+                            ApprovedSubject {
+                                operation,
+                                named_h: h,
+                                tenant: &caller_agent.namespace,
+                                binding: &held.binding,
+                                backend: &req.target_backend,
+                                tool,
+                                target: &target_uri,
+                                parent,
+                                actor: actor_spiffe,
+                                canonical_request: bytes,
+                            },
+                            now,
+                        )?;
+                        *approval_use = Some(redemption.approval_use);
+                        Some(redemption.h)
+                    }
+                };
                 // The token is for that one call, so it expires no later than the call must
                 // have ended.
-                Some(time_left.min(TOKEN_MAX_TTL))
+                (Some(time_left.min(TOKEN_MAX_TTL)), approval_h)
             }
-            None => None,
+            None => {
+                if approval.is_some() {
+                    return Err(MintError::InvalidParameter(
+                        "an approval is redeemed only for an exchange that names its operation",
+                    ));
+                }
+                (None, None)
+            }
         };
         let lifetime = match session_bound {
             Some(at) => {
@@ -3067,6 +3447,7 @@ impl TokenService {
             revoked: false,
             limits: &limits,
             spend,
+            approval: approval_h,
         };
 
         let certified_working = verify_key_certificate(
@@ -3627,6 +4008,11 @@ mod intent_store_tests {
             tool: ToolName::parse("refund.create").unwrap_or_else(|error| parse(&error)),
             record: Sha256Digest::from_bytes([record; 32]),
             written_at,
+            binding: IntentBinding {
+                approval_h: None,
+                tool_pin: Sha256Digest::from_bytes([50; 32]),
+                idempotency_key_digest: None,
+            },
         }
     }
 

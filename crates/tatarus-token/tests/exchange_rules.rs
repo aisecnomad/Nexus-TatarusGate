@@ -350,6 +350,32 @@ impl World {
         request: &ExchangeRequest,
         now: UnixMillis,
     ) -> Result<Minted, ExchangeError> {
+        self.run_under(caller, parent, lineage, request, None, now)
+    }
+
+    /// Runs one exchange under the approval whose digest is `approval`, as the
+    /// Token Service does once it has redeemed the ticket for the call.
+    fn run_approved(
+        &self,
+        caller: &Caller,
+        parent: &DelegationClaims,
+        request: &ExchangeRequest,
+        approval: Sha256Digest,
+        now: UnixMillis,
+    ) -> Result<Minted, ExchangeError> {
+        let lineage = Lineage::root(parent).unwrap();
+        self.run_under(caller, parent, &lineage, request, Some(approval), now)
+    }
+
+    fn run_under(
+        &self,
+        caller: &Caller,
+        parent: &DelegationClaims,
+        lineage: &Lineage,
+        request: &ExchangeRequest,
+        approval: Option<Sha256Digest>,
+        now: UnixMillis,
+    ) -> Result<Minted, ExchangeError> {
         let target = match request.resources.as_slice() {
             [one] => ResourceUri::parse(one)
                 .ok()
@@ -368,6 +394,7 @@ impl World {
             lineage,
             taint: self.taint,
             revoked: self.revoked,
+            approval,
         };
         exchange(&verified(parent), request, &ctx, now)
     }
@@ -849,6 +876,7 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
         lineage: &lineage,
         taint: world.taint,
         revoked: false,
+        approval: None,
     };
     assert_eq!(
         exchange(&parent, &ask(far.as_str(), "ledger:read"), &ctx, NOW),
@@ -1022,6 +1050,7 @@ fn the_registry_record_must_be_for_the_resource_asked_for() {
         lineage: &lineage,
         taint: world.taint,
         revoked: false,
+        approval: None,
     };
     assert_eq!(
         exchange(
@@ -1364,6 +1393,7 @@ fn a_child_never_takes_its_parents_jti() {
         lineage: &lineage,
         taint: world.taint,
         revoked: false,
+        approval: None,
     };
     let request = ask(RECONCILER, "agent:invoke");
     let error = exchange(&verified(&root), &request, &ctx, NOW).unwrap_err();
@@ -1455,7 +1485,48 @@ fn the_lineage_record_must_be_the_parents() {
 }
 
 // ---------------------------------------------------------------------------
-// Rule 11: approvals are checked at the mint. None can be attached yet.
+// Rule 11: approvals are checked at the mint. A destructive scope is minted
+// only under one, and the token then carries its digest.
+
+#[test]
+fn a_destructive_scope_is_minted_under_an_approval_and_the_token_carries_it() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let h = Sha256Digest::from_bytes([0xA7; 32]);
+    let minted = world
+        .run_approved(
+            &coordinator,
+            &world.root(),
+            &ask(ERP, "ledger:read ledger:delete"),
+            h,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(minted.claims.approval, Some(h));
+    assert!(
+        minted
+            .claims
+            .scope
+            .contains_any(&world.target(ERP).destructive)
+    );
+
+    // The same approval does not lift the other rules: the scope is still
+    // held to the caller's ceiling, and a wider one is refused as before.
+    let error = refused(world.run_approved(
+        &coordinator,
+        &world.root(),
+        &ask(ERP, "ledger:read ledger:delete ledger:admin"),
+        h,
+        NOW,
+    ));
+    assert_eq!(error, ExchangeError::ScopeTooWide);
+
+    // A mint under no approval carries none in its claims.
+    let plain = world
+        .run(&coordinator, &world.root(), &ask(ERP, "ledger:read"), NOW)
+        .unwrap();
+    assert_eq!(plain.claims.approval, None);
+}
 
 #[test]
 fn a_destructive_scope_needs_an_approval() {
@@ -2072,6 +2143,7 @@ fn exchange_and_sign_stop_at_the_same_byte() {
             lineage: &lineage,
             taint: world.taint,
             revoked: false,
+            approval: None,
         };
         match exchange(&parent, &ask(far(n).as_str(), "ledger:read"), &ctx, NOW) {
             Ok(minted) => {

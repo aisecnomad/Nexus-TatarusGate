@@ -8,6 +8,7 @@
     dead_code
 )]
 
+pub(crate) mod approval;
 pub(crate) mod wal;
 
 use std::collections::{BTreeMap, BTreeSet};

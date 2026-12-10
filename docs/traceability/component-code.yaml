@@ -41,6 +41,8 @@ components:
     - tatarus-postgres-replay
     - tatarus-idp-session
     - tatarus-federation
+    - tatarus-approval
+    - tatarus-wal
     note: ADR 0001 places the Token Service in Rust. tatarus-token supplies the transactional exchange
       and mint core (RFC 9068 ES256 profile with certified replica keys, lineage narrowing, hop/call
       budgets, CAS tree/lineage/mint-log transactions, sliding-window cumulative running totals,
@@ -55,8 +57,12 @@ components:
       over tatarus-exchange-proof), PostgreSQL replay store
       (tatarus-postgres-replay), IdP session check and expiry rules (tatarus-idp-session, ADR 0024),
       and Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters (tatarus-federation), reached from
-      the service's federated root mint for three-legged credentials. Live HTTP/mTLS service
-      deployment remains separate.
+      the service's federated root mint for three-legged credentials. The service redeems approval
+      tickets at the mint (tatarus-approval, ADR 0012), so an exchange for an intent that names an
+      approval recomputes the approval subject from what it verified, redeems the ticket, and writes
+      H into the token and its mint record. Its IntentFeed reads a Receipt WAL replica (tatarus-wal)
+      page by page and hands the service every attested intent and outcome. Live HTTP/mTLS service
+      deployment, which hosts the feed's record source, remains separate.
   approval-verifier:
     level: library
     crates:

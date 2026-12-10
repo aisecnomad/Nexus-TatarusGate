@@ -18,6 +18,7 @@
 
 pub mod claims;
 pub mod entry_file;
+pub mod intent_feed;
 pub mod service;
 
 pub use claims::{
@@ -29,13 +30,19 @@ pub use entry_file::{
     CatalogError, MAX_LIMIT_ARGUMENT_BYTES, MIN_ENTRY_REVIEWERS, MinimalAgentEntry,
     MinimalBackendEntry, MinimalEntryCatalogDoc, SignedEntryCatalog, sign_minimal_entry_catalog,
 };
-pub use service::{
-    ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller, ExchangeRequest, FederatedMint,
-    FederatedRootMintRequest, ForwardedProof, HighAssuranceCostSample, IntentRegistration,
-    MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken, OutcomeRegistration,
-    RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE,
-    SessionSweep, StoreSize, TokenService, TxnRecord, measure_assurance_cost,
+pub use intent_feed::{
+    DEFAULT_PAGE_RECORDS, FeedError, FeedReport, FeedUnavailable, IntentFeed, MAX_PAGE_RECORDS,
+    RecordSource,
 };
+pub use service::{
+    ApprovedCall, ApprovedExchange, ApprovedExchangeError, ENDED_SESSION_RETENTION, EdgeSession,
+    ExchangeCaller, ExchangeRequest, FederatedMint, FederatedRootMintRequest, ForwardedProof,
+    HighAssuranceCostSample, IntentRegistration, MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD,
+    MintError, MintedToken, OutcomeRegistration, RenewalRequest, RevocationSelector, RevocationSet,
+    RootMintRequest, SUPERSEDED_KEY_GRACE, SessionSweep, StoreSize, TokenService, TxnRecord,
+    measure_assurance_cost,
+};
+pub use tatarus_approval::{ApprovalError, ExclusionContext, Redemption, Ticket};
 pub use tatarus_federation::{
     AuthFlow, FederatedIdentity, FederationError, FederationRouter, ProviderKind,
 };

@@ -348,6 +348,10 @@ pub struct MintInputs<'a> {
     /// What the call spends. Required, and positive, when `limits` is not
     /// empty.
     pub spend: Option<Spend<'a>>,
+    /// The digest `H` of the approval redeemed for this call, written into the
+    /// child's `approval` claim ([`ExchangeContext::approval`]). `None` for a
+    /// mint under no approval.
+    pub approval: Option<Sha256Digest>,
 }
 
 /// A token that may leave: charged to its tree, reserved against its limits
@@ -558,6 +562,7 @@ pub fn mint<P: MintPorts + ?Sized>(
             lineage: &snapshot.lineage,
             taint: inputs.taint,
             revoked: inputs.revoked,
+            approval: inputs.approval,
         };
         let minted = exchange(parent, request, &ctx, now).map_err(MintError::Refused)?;
         let totals = match &plan {

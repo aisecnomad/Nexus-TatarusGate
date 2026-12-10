@@ -24,6 +24,7 @@ use tatarus_trust::{
 };
 use tatarus_wal::reconcile::{Attested, VerifiedRecords};
 use tatarus_wal::statement::{BundleVersions, DispatchIntent, DispatchOutcome};
+use tatarus_wal::wire::WireRecord;
 use tatarus_wal::{NodeSigner, Statement, StatementKind, UnverifiedRecord, WalAccess};
 
 use super::{DOMAIN, Phase1World, T0, spiffe};
@@ -221,6 +222,30 @@ impl ReceiptWal {
     ) -> (Vec<Attested<DispatchIntent>>, Vec<UnverifiedRecord>) {
         let (sorted, refused) = self.read_statement(node, Statement::Intent(statement));
         (sorted.intents, refused)
+    }
+
+    /// The roots the replica's node chains are certified under: what a reader of the replica
+    /// pins.
+    pub(crate) fn roots(&self) -> TrustRoots {
+        self.roots.clone()
+    }
+
+    /// `statement` as a replica serves it at `position`: signed by a node audit key certified
+    /// for `node`, with the chain it was stored with.
+    pub(crate) fn wire(&self, node: &SpiffeId, statement: &Statement, position: u64) -> WireRecord {
+        let (key, chain) = self.node(node);
+        let at = T0.plus(MINUTE);
+        let signer: Arc<dyn Signer> = key;
+        let clock: &dyn Clock = &ManualClock::new(at);
+        let record = NodeSigner::new(signer, chain.clone(), &self.roots, at)
+            .unwrap()
+            .sign(statement, clock)
+            .unwrap();
+        WireRecord {
+            position,
+            envelope: record.envelope().clone(),
+            node_chain: chain,
+        }
     }
 
     /// Signs `statement` with a node audit key certified for `node`, verifies the record as a

@@ -394,6 +394,7 @@ impl World {
             revoked: false,
             limits: &[],
             spend: None,
+            approval: None,
         };
         mint(parent, &request, &inputs, key, ports, now)
     }

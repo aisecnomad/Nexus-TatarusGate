@@ -665,6 +665,7 @@ impl World {
             revoked: false,
             limits,
             spend,
+            approval: None,
         };
         mint(parent, &request, &inputs, &working_key(), ports, now)
     }
@@ -1320,6 +1321,7 @@ fn a_failure_after_the_check_and_before_the_commit_reserves_nothing() {
             amount: 600,
             request: sha256(&payment(600)),
         }),
+        approval: None,
     };
     let error = mint(&tree.root, &request, &inputs, &key, &mut ports, NOW).unwrap_err();
     assert!(matches!(error, MintError::KeyUnavailable(_)), "{error:?}");
