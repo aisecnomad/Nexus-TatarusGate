@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 627 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 635 named tests.
 
 ## By section
 
@@ -4144,9 +4144,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent` (binding the forward's operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal` replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas, quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`, or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome` in reconciliation until a byte-identical retry on the same node succeeds.
+**Shows.** The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent` (binding the forward's operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal` replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas, quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`, or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome` in reconciliation until a byte-identical retry on the same node succeeds. On the Envoy `ext_proc` request path, run in process through `tatarus_extproc::process_request`, the intent port is the recorder itself (`record_by_digest`): the signed, verified `DispatchIntent` carries the SHA-256 of the body Envoy is given to forward (a digest fixed in the test from `sha256sum`) and a quorum acknowledged it before the token exchange was asked; with no quorum the exchange is never asked and the call ends `503 record_unavailable`; an intent written before a Token Service outage, or one that became durable after the port stopped waiting, gets a signed `not_sent` outcome. On that path a call the recorder's policy would leave unrecorded (a harmless read under `StateChangingOrHighImpact`) is refused with nothing written and no exchange asked, with the replicas down or up; and a `not_sent` close that lost its quorum is handed to the caller whole, and a retry makes it durable.
 
-**Does not show.** A deployed Phase 1 gateway process wiring `DispatchRecorder` into agentgateway or Envoy live traffic, three-zone physical WAL deployment, or continuous production reconciliation.
+**Does not show.** A deployed gateway process wiring `DispatchRecorder` into agentgateway or Envoy live traffic (the Envoy path is exercised in process, with scripted replicas, Engine and Token Service), three-zone physical WAL deployment, or continuous production reconciliation.
 
 Tests:
 - `tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile`
@@ -4158,6 +4158,14 @@ Tests:
 - `tatarus-dispatch-record::dispatch_record::outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_it_and_rejects_other_node`
 - `tatarus-dispatch-record::dispatch_record::state_changing_or_high_impact_policy_skips_harmless_and_records_external_models`
 - `tatarus-dispatch-record::mtls_quorum_e2e::real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_on_quorum_loss`
+- `tatarus-dispatch-record::by_digest::the_signed_intent_carries_the_digest_the_operation_and_the_target_it_was_given`
+- `tatarus-dispatch-record::by_digest::no_quorum_refuses_the_call_and_hands_back_a_close_that_clears_the_minority_intent`
+- `tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential`
+- `tatarus-extproc::wal_intent::a_wal_without_quorum_stops_the_call_and_no_credential_is_asked_for`
+- `tatarus-extproc::wal_intent::a_token_service_outage_after_the_intent_closes_the_intent_as_not_sent`
+- `tatarus-extproc::wal_intent::an_intent_that_becomes_durable_after_the_port_gave_up_is_closed_not_sent`
+- `tatarus-extproc::wal_intent::a_call_the_recorder_policy_would_leave_unrecorded_is_not_forwarded`
+- `tatarus-extproc::wal_intent::a_close_that_lost_its_quorum_is_handed_over_whole_with_the_refusal`
 
 ### RMP-036: Phase 1 delivers the Audit Ledger and checkpoints
 
