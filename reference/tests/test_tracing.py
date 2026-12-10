@@ -79,7 +79,21 @@ class TraceRoute(unittest.TestCase):
     def test_wire_parentage_and_signed_receipts(self):
         incoming = {"TraceParent": PARENT, "baggage": "txn=private-baggage",
                     "tracestate": "vendor=private-state", "X-User": "private-header"}
-        with patch.object(CatalogHandler, "do_POST", autospec=True, side_effect=CatalogHandler.do_POST) as received:
+        # The catalog speaks HTTP/1.1 and keeps the TLS connection, so both
+        # requests are one handler instance. Snapshot the headers before the
+        # next request replaces them (`TG-AUD-085`).
+        snapshots = []
+        original = CatalogHandler.do_POST
+
+        def observe(handler):
+            snapshots.append({
+                "method": handler.headers["Mcp-Method"],
+                "traceparent": handler.headers.get_all("traceparent"),
+                "keys": {name.lower() for name in handler.headers.keys()},
+            })
+            return original(handler)
+
+        with patch.object(CatalogHandler, "do_POST", autospec=True, side_effect=observe) as received:
             status, _, receipt = self.post(incoming)
         self.assertEqual(status, 200)
         gateway, catalog = self.spans()
@@ -104,16 +118,15 @@ class TraceRoute(unittest.TestCase):
         self.assertEqual([event["caller_trace"] for event in records], [{"id": TRACE_ID, "trusted": False}] * 3)
         self.assertEqual(digest(records[-1]), receipt)
 
-        for call, event in zip(received.call_args_list, records[:2], strict=True):
-            headers = call.args[0].headers
-            method = headers["Mcp-Method"]
+        for headers, event in zip(snapshots, records[:2], strict=True):
+            method = headers["method"]
             client, backend = clients[method], downstream[method]
             self.assertEqual(client.parent.span_id, server.context.span_id)
             self.assertEqual(backend.parent.span_id, client.context.span_id)
-            self.assertEqual(headers.get_all("traceparent"),
+            self.assertEqual(headers["traceparent"],
                              [f"00-{TRACE_ID}-{client.context.span_id:016x}-01"])
-            for name in ("baggage", "tracestate", "X-User"):
-                self.assertNotIn(name, headers)
+            for name in ("baggage", "tracestate", "x-user"):
+                self.assertNotIn(name, headers["keys"])
             self.assertEqual(event["method"], method)
             self.assertEqual(client.attributes["tatarus.receipt_hash"], digest(event))
             self.assertEqual(backend.kind, trace.SpanKind.SERVER)
