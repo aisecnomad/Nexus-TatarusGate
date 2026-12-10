@@ -494,11 +494,18 @@ impl<A: Assembly> EnvoyPath<A> {
             stream.observed(),
             &headers,
         );
-        // The names to strip are those of the request as Envoy first saw it
-        // and as it reaches the processor: what was removed in between is
-        // harmless to name again.
-        let Ok(names) = InboundHeaderNames::new(check.headers().names().chain(headers.names()))
-        else {
+        // The names to strip are those the processor is shown. The Check's answer
+        // already had Envoy remove the names the Check saw, so they are not in the
+        // stream, and they are not named again: Envoy's mutation rules refuse the
+        // removal of some names (everything under `x-envoy-`) whether or not the
+        // header is present, and `disallow_is_error`, which the audit requires,
+        // turns that refusal into a 503 for the whole call. Naming them anyway made
+        // every request that carried an `x-envoy-` header fail, and so would every
+        // request through a listener that adds `x-envoy-external-address` itself
+        // (observed against Envoy 1.40.2). A name still in the stream after the
+        // Check's removal is named, so a removal Envoy refuses fails the call
+        // closed instead of letting the header through.
+        let Ok(names) = InboundHeaderNames::new(headers.names()) else {
             self.settle(Some(admitted.abandon()));
             self.conclude(
                 stream,

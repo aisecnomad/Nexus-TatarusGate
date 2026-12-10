@@ -1188,15 +1188,20 @@ async fn a_route_with_no_binding_is_refused_before_the_engine() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_names_to_strip_are_those_of_the_check_and_of_the_stream() {
-    // One name only the Check saw, one only the processor is shown.
+async fn the_stream_names_what_it_shows_and_not_what_the_check_had_removed() {
+    // One name only the Check saw, which Envoy removed on the Check's answer, and
+    // one only the processor is shown, which a filter between the two added.
     let mut rig = Rig::start_with(
         Scenario::new(),
         check_with(&[("x-tatarus-plan", "unmetered")]),
         Duration::from_secs(5),
         true,
     );
-    let (claim, _) = rig.allowed().await;
+    let (claim, check_removals) = rig.allowed().await;
+    assert!(
+        check_removals.iter().any(|name| name == "x-tatarus-plan"),
+        "{check_removals:?}"
+    );
     let mut headers = stream_headers();
     headers.push(("x-tatarus-injected".to_owned(), "by-a-filter".to_owned()));
     let mut wire = rig.connect(claim, &first_from(&headers, false), Duration::from_secs(5));
@@ -1205,11 +1210,14 @@ async fn the_names_to_strip_are_those_of_the_check_and_of_the_stream() {
     let release = wire.answer().await.unwrap();
     let names = removed(common(&release));
     assert!(
-        names.iter().any(|name| name == "x-tatarus-plan"),
+        names.iter().any(|name| name == "x-tatarus-injected"),
         "{names:?}"
     );
+    // Envoy refuses to remove some names whether or not the header is there, and
+    // a refusal fails the whole call, so a name the Check's answer already had
+    // removed is not asked for again.
     assert!(
-        names.iter().any(|name| name == "x-tatarus-injected"),
+        !names.iter().any(|name| name == "x-tatarus-plan"),
         "{names:?}"
     );
     wire.hang_up();

@@ -62,9 +62,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout};
 
 use crate::claims::{ClaimError, ClaimId, ClaimTable, Holder, RegisterError, Registration};
+use crate::echo::{self, Echoes};
 use crate::grpc::{self, Code, MessageReader, ResponseBody, Rpc, RpcMethod, Status};
 use crate::proto::{CheckRequest, CheckResponse};
-use crate::stream::{self, Event, Observed, RequestBody, Stream};
+use crate::stream::{self, Decoded, Event, Observed, RequestBody, Stream};
 use crate::translate::{self, AuthzRequest, CLAIM_KEY};
 
 /// What the enforcement answers a Check with.
@@ -206,6 +207,10 @@ pub enum ConfigError {
     /// The metadata namespace or key is empty.
     #[error("the metadata namespace and claim key must not be empty")]
     EmptyName,
+    /// The platform's random source failed, so the key that authenticates the server's own
+    /// refusals could not be drawn.
+    #[error("the random source failed")]
+    NoRandomness,
 }
 
 /// How the shell is set up.
@@ -298,6 +303,11 @@ struct Inner<E> {
     enforcement: E,
     claims: Arc<ClaimTable<Stream>>,
     permits: Arc<Semaphore>,
+    /// Authenticates the refusals this server gives a Check, so they can come back through
+    /// `ext_proc`.
+    echoes: Echoes,
+    /// How many of those refusals may be coming back at once.
+    echo_permits: Arc<Semaphore>,
 }
 
 /// The future a handler returns, in the form `tatarus_net::serve` takes.
@@ -332,11 +342,14 @@ impl<E: Enforcement> Shell<E> {
     /// allowlist first among them.
     pub fn new(config: ShellConfig, enforcement: E) -> Result<Self, ConfigError> {
         config.validate()?;
+        let echoes = Echoes::new(config.claim_ttl).map_err(|_| ConfigError::NoRandomness)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 peers: config.envoy_peers.iter().cloned().collect(),
                 claims: ClaimTable::new(config.max_in_flight),
                 permits: Arc::new(Semaphore::new(config.max_in_flight)),
+                echoes,
+                echo_permits: Arc::new(Semaphore::new(config.max_in_flight)),
                 enforcement,
                 config,
             }),
@@ -359,6 +372,13 @@ impl<E: Enforcement> Shell<E> {
     #[must_use]
     pub fn pending(&self) -> usize {
         self.inner.claims.len()
+    }
+
+    /// A token for a refusal that no Check made, so that a test can offer the server a shape of
+    /// refusal it would never give (one with no body).
+    #[cfg(test)]
+    pub(crate) fn echo_token(&self, holder: &Holder, status: u16, body: &[u8]) -> String {
+        self.inner.echoes.mint(holder, status, body)
     }
 
     /// Answers one call.
@@ -399,10 +419,12 @@ impl<E: Enforcement> Shell<E> {
             sent.min(config.check_deadline)
         });
 
+        let holder = Holder::of(peer);
+
         // The permit comes before anything is read, so a flood is turned away
         // for the price of a header.
         let Ok(permit) = Arc::clone(&self.inner.permits).try_acquire_owned() else {
-            return check_refusal(Reason::Overloaded, Stage::Admit);
+            return self.refuse(&holder, Reason::Overloaded, Stage::Admit);
         };
 
         let mut reader = MessageReader::new(body, config.max_check_bytes);
@@ -426,16 +448,18 @@ impl<E: Enforcement> Shell<E> {
             Ok(request) => request,
             Err(error) => {
                 tracing::debug!(%error, "a check request was refused as malformed");
-                return check_refusal(Reason::MalformedRequest, Stage::Authenticate);
+                return self.refuse(&holder, Reason::MalformedRequest, Stage::Authenticate);
             }
         };
 
-        let registration = match self.inner.claims.register(Holder::of(peer)) {
+        let registration = match self.inner.claims.register(holder.clone()) {
             Ok(registration) => registration,
-            Err(RegisterError::Full) => return check_refusal(Reason::Overloaded, Stage::Admit),
+            Err(RegisterError::Full) => {
+                return self.refuse(&holder, Reason::Overloaded, Stage::Admit);
+            }
             Err(RegisterError::NoClaim) => {
                 tracing::error!("no claim could be drawn; refusing the request");
-                return check_refusal(Reason::DependencyUnavailable, Stage::Authenticate);
+                return self.refuse(&holder, Reason::DependencyUnavailable, Stage::Authenticate);
             }
         };
         let (verdict_sender, verdict) = oneshot::channel();
@@ -456,14 +480,79 @@ impl<E: Enforcement> Shell<E> {
                 remove_headers,
                 claim,
             })) => translate::check_allow(&remove_headers, claim, &config.claim_key),
-            Ok(Ok(Verdict::Deny(response))) => translate::check_deny(&response),
+            Ok(Ok(Verdict::Deny(response))) => {
+                self.echoable(&holder, translate::check_deny(&response))
+            }
             // The task ended without a verdict, or took too long: either
             // way nothing admitted the request.
-            Ok(Err(_)) | Err(_) => {
-                refusal_answer(Reason::DependencyUnavailable, Stage::Authenticate)
-            }
+            Ok(Err(_)) | Err(_) => self.echoable(
+                &holder,
+                refusal_answer(Reason::DependencyUnavailable, Stage::Authenticate),
+            ),
         };
         check_response(&answer)
+    }
+
+    /// Refuses a Check before the enforcement was involved.
+    fn refuse(&self, holder: &Holder, reason: Reason, stage: Stage) -> Response<ResponseBody> {
+        check_response(&self.echoable(holder, refusal_answer(reason, stage)))
+    }
+
+    /// `answer`, when it refuses the request, with the token that lets the refusal come back
+    /// through `ext_proc`. Envoy makes a local reply of a refusal and runs it through every
+    /// filter, so a refusal arrives at `ext_proc` as a stream of its own: see [`echo`].
+    fn echoable(&self, holder: &Holder, answer: CheckResponse) -> CheckResponse {
+        let Some((status, body)) = translate::denial(&answer) else {
+            return answer;
+        };
+        let token = self.inner.echoes.mint(holder, status, body);
+        translate::with_echo(answer, &self.inner.config.claim_key, &token)
+    }
+
+    // ---- The echo of a refusal -----------------------------------------------------------
+
+    /// A stream that starts with response headers: a refusal of this server's own coming back
+    /// through `ext_proc`, or nothing it will pass. See [`echo`].
+    fn echo(
+        &self,
+        mut reader: MessageReader<RequestBody>,
+        decoded: Decoded,
+        peer: &PeerIdentity,
+        rpc: &Rpc,
+    ) -> Response<ResponseBody> {
+        let config = &self.inner.config;
+        let refused =
+            || grpc::trailers_only(Status::new(Code::PermissionDenied, "permission denied"));
+        let token = decoded
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.string(&config.authz_namespace, &config.claim_key))
+            .and_then(|text| self.inner.echoes.open(text));
+        // Envoy ignores the answers of a filter in observability mode: nothing here would be
+        // enforced.
+        let Some(token) = token.filter(|_| !decoded.observability_mode) else {
+            return refused();
+        };
+        let Ok(permit) = Arc::clone(&self.inner.echo_permits).try_acquire_owned() else {
+            return grpc::trailers_only(Status::new(Code::ResourceExhausted, "resource exhausted"));
+        };
+        // What follows is one body of a refusal's size.
+        reader.lower_cap(echo::MESSAGE_MAX);
+        let lifetime = rpc.timeout.map_or(config.check_deadline, |sent| {
+            sent.min(config.check_deadline)
+        });
+        let deadline = Instant::now()
+            .checked_add(lifetime)
+            .unwrap_or_else(Instant::now);
+        let (response, writer) = grpc::streaming();
+        let observed = Observed::of_first(decoded.observability_mode, decoded.protocol);
+        let stream = Stream::new(reader, decoded.event, observed, writer, deadline);
+        let (shell, holder, peer) = (self.clone(), Holder::of(peer), peer.spiffe_id().clone());
+        tokio::spawn(async move {
+            echo::pass_through(stream, &shell.inner.echoes, &holder, &token, &peer).await;
+            drop(permit);
+        });
+        response
     }
 
     // ---- Process -----------------------------------------------------------------------
@@ -500,6 +589,12 @@ impl<E: Enforcement> Shell<E> {
                 ));
             }
         };
+        // A stream that starts with response headers has no call to join: it is the local reply
+        // of a request Envoy already refused, coming through the filter. Only a refusal this
+        // server made is passed.
+        if matches!(decoded.event, Event::ResponseHeaders { .. }) {
+            return self.echo(reader, decoded, peer, &rpc);
+        }
         let claim = decoded
             .metadata
             .as_ref()
@@ -543,11 +638,6 @@ impl<E: Enforcement> Shell<E> {
             }
         }
     }
-}
-
-/// The answer of a Check refused before the enforcement was involved.
-fn check_refusal(reason: Reason, stage: Stage) -> Response<ResponseBody> {
-    check_response(&refusal_answer(reason, stage))
 }
 
 fn refusal_answer(reason: Reason, stage: Stage) -> CheckResponse {

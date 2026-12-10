@@ -54,6 +54,9 @@ func metadata(namespace, key, value string) *corev3.Metadata {
 
 func main() {
 	const claim = "0123456789abcdef0123456789abcdef"
+	// A token as the server writes one for a refusal: "e1.", the expiry as sixteen hexadecimal
+	// digits, ".", and a 32-byte tag as sixty-four.
+	const echoToken = "e1.0000000000002af8.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 	// The ADR 0015 refusal body for dependency_unavailable at the admit stage: the closed reason,
 	// the stage and the default retry delay, and nothing else.
 	const refusal = `{"reason":"dependency_unavailable","stage":"admit","retry_after_secs":1}`
@@ -121,10 +124,27 @@ func main() {
 		HttpResponse: &authv3.CheckResponse_DeniedResponse{DeniedResponse: &authv3.DeniedHttpResponse{
 			Status: &typev3.HttpStatus{Code: typev3.StatusCode_ServiceUnavailable},
 			Headers: []*corev3.HeaderValueOption{
-				{Header: &corev3.HeaderValue{Key: "content-type", RawValue: []byte("application/json")}, AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
-				{Header: &corev3.HeaderValue{Key: "retry-after", RawValue: []byte("1")}, AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				// ext_authz reads Value and ignores RawValue, so a denial carries text.
+				{Header: &corev3.HeaderValue{Key: "content-type", Value: "application/json"}, AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				{Header: &corev3.HeaderValue{Key: "retry-after", Value: "1"}, AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
 			},
 			Body: refusal,
+		}},
+	})
+
+	// The same refusal with the token that lets it come back through ext_proc.
+	add("check_response_denied_with_echo", &authv3.CheckResponse{
+		Status: &statuspb.Status{Code: 14},
+		HttpResponse: &authv3.CheckResponse_DeniedResponse{DeniedResponse: &authv3.DeniedHttpResponse{
+			Status: &typev3.HttpStatus{Code: typev3.StatusCode_ServiceUnavailable},
+			Headers: []*corev3.HeaderValueOption{
+				{Header: &corev3.HeaderValue{Key: "content-type", Value: "application/json"}, AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				{Header: &corev3.HeaderValue{Key: "retry-after", Value: "1"}, AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			Body: refusal,
+		}},
+		DynamicMetadata: &structpb.Struct{Fields: map[string]*structpb.Value{
+			"tatarus.claim": structpb.NewStringValue(echoToken),
 		}},
 	})
 
@@ -209,6 +229,11 @@ func main() {
 	})
 	add("processing_response_continue_response_headers", &procv3.ProcessingResponse{
 		Response: &procv3.ProcessingResponse_ResponseHeaders{ResponseHeaders: &procv3.HeadersResponse{
+			Response: &procv3.CommonResponse{},
+		}},
+	})
+	add("processing_response_continue_response_body", &procv3.ProcessingResponse{
+		Response: &procv3.ProcessingResponse_ResponseBody{ResponseBody: &procv3.BodyResponse{
 			Response: &procv3.CommonResponse{},
 		}},
 	})

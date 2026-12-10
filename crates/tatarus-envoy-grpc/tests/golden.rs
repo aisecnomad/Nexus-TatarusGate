@@ -118,6 +118,7 @@ fn every_vector_is_used_by_a_test_here() {
         "check_request_header_map",
         "check_request_unknown_fields",
         "check_response_denied",
+        "check_response_denied_with_echo",
         "check_response_ok",
         "processing_request_body",
         "processing_request_headers_end_of_stream",
@@ -129,6 +130,7 @@ fn every_vector_is_used_by_a_test_here() {
         "processing_request_response_headers",
         "processing_request_unknown_fields",
         "processing_response_continue_headers",
+        "processing_response_continue_response_body",
         "processing_response_continue_response_headers",
         "processing_response_deliver_body",
         "processing_response_immediate",
@@ -269,6 +271,49 @@ fn the_denied_answer_the_shell_sends_means_what_go_builds() {
         Some(check_response::HttpResponse::DeniedResponse(_))
     ));
     assert!(from_go.dynamic_metadata.is_none());
+    // `ext_authz` reads a header's text and ignores its bytes, so a refusal's headers are text:
+    // given as bytes, Envoy sets them empty.
+    let Some(check_response::HttpResponse::DeniedResponse(denied)) = from_go.http_response else {
+        panic!("not a refusal");
+    };
+    for option in &denied.headers {
+        let header = option.header.as_ref().unwrap();
+        assert!(!header.value.is_empty(), "{}", header.key);
+        assert!(header.raw_value.is_empty(), "{}", header.key);
+    }
+}
+
+/// A token as the server writes one: the form, not a tag any key made.
+const ECHO_TOKEN: &str =
+    "e1.0000000000002af8.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+#[test]
+fn a_refusal_that_can_come_back_means_what_go_builds() {
+    let ours = translate::with_echo(
+        translate::check_deny(&dependency_unavailable()),
+        translate::CLAIM_KEY,
+        ECHO_TOKEN,
+    );
+    assert_same("check_response_denied_with_echo", &ours);
+    let from_go =
+        CheckResponse::decode(golden("check_response_denied_with_echo").as_slice()).unwrap();
+    // Still a refusal: the token changes nothing Envoy reads to decide.
+    assert_ne!(from_go.status.as_ref().unwrap().code, 0);
+    assert_eq!(
+        from_go
+            .dynamic_metadata
+            .as_ref()
+            .unwrap()
+            .string("tatarus.claim"),
+        Some(ECHO_TOKEN)
+    );
+    // The server reads back the status and body it committed the token to.
+    let (status, body) = translate::denial(&from_go).unwrap();
+    assert_eq!(status, 503);
+    assert!(body.starts_with(br#"{"reason":"dependency_unavailable""#));
+    // An answer that admits has no refusal in it.
+    let admitted = CheckResponse::decode(golden("check_response_ok").as_slice()).unwrap();
+    assert!(translate::denial(&admitted).is_none());
 }
 
 #[test]
@@ -419,6 +464,10 @@ fn the_answers_the_driver_sends_mean_what_go_builds() {
     assert_same(
         "processing_response_continue_response_headers",
         &translate::continue_response_headers(),
+    );
+    assert_same(
+        "processing_response_continue_response_body",
+        &translate::continue_response_body(),
     );
 
     // A released call: the minted credential and the length go with the replacement body, both

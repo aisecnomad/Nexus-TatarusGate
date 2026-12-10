@@ -223,6 +223,12 @@ where
         }
     }
 
+    /// Lowers the largest message this reader accepts, for the messages not yet read. A cap is
+    /// never raised: a larger `max_message_bytes` changes nothing.
+    pub fn lower_cap(&mut self, max_message_bytes: usize) {
+        self.max_message_bytes = self.max_message_bytes.min(max_message_bytes);
+    }
+
     /// The next message, or `None` when the body ended between messages.
     ///
     /// # Errors

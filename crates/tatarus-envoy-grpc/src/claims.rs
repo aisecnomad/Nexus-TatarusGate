@@ -2,7 +2,7 @@
 //! `ext_proc` stream.
 //!
 //! Envoy runs its two filters as two separate gRPC calls, possibly on two
-//! connections, possibly to two replicas of this server. Gates 1 to 3 run in
+//! connections. Gates 1 to 3 run in
 //! the first and gates 4 to 8 in the second, and the second must act on the
 //! call the first admitted: its reservation, its verified token and its
 //! caller. Nothing the caller controls can be the join. A request header,
@@ -26,6 +26,11 @@
 //!   time to live, and a [`Registration`] that is dropped removes its entry,
 //!   so an abandoned call leaves nothing behind;
 //! - **bounded**: the table holds at most `capacity` entries.
+//!
+//! The table is in this process's memory, so the two calls of one request must
+//! reach the same process: run one server per Envoy, or route both of Envoy's
+//! clusters to the same replica. A stream that reaches another process finds
+//! no claim and is refused, which fails closed and costs the caller a `503`.
 //!
 //! A claim is not a credential: it names a pending call and grants nothing
 //! the holder's own mutual-TLS identity does not. It is still kept out of
@@ -73,18 +78,7 @@ impl ClaimId {
     /// hexadecimal characters.
     #[must_use]
     pub fn to_text(&self) -> String {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut text = String::with_capacity(CLAIM_TEXT_LEN);
-        for byte in self.0 {
-            for nibble in [byte >> 4, byte & 0x0f] {
-                // A nibble is below 16, so the lookup always succeeds; the
-                // fallback keeps the function total without a panic path.
-                text.push(char::from(
-                    DIGITS.get(usize::from(nibble)).copied().unwrap_or(b'0'),
-                ));
-            }
-        }
-        text
+        to_hex(&self.0)
     }
 
     /// Reads a claim from its metadata value. Only the exact form
@@ -92,17 +86,40 @@ impl ClaimId {
     /// characters, nothing before, after or between them.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        if text.len() != CLAIM_TEXT_LEN {
-            return None;
-        }
-        let mut bytes = [0_u8; CLAIM_BYTES];
-        // The length is checked above, so nothing is left over.
-        let (pairs, _rest) = text.as_bytes().as_chunks::<2>();
-        for (slot, [high, low]) in bytes.iter_mut().zip(pairs) {
-            *slot = (nibble(*high)? << 4) | nibble(*low)?;
-        }
-        Some(Self(bytes))
+        from_hex(text).map(Self)
     }
+}
+
+/// Lowercase hexadecimal text of `bytes`: two digits for each byte.
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        for nibble in [byte >> 4, byte & 0x0f] {
+            // A nibble is below 16, so the lookup always succeeds; the
+            // fallback keeps the function total without a panic path.
+            text.push(char::from(
+                DIGITS.get(usize::from(nibble)).copied().unwrap_or(b'0'),
+            ));
+        }
+    }
+    text
+}
+
+/// The `N` bytes that `text` spells in lowercase hexadecimal. Only the exact
+/// form [`to_hex`] writes is read: `2 * N` characters, no sign, no space, no
+/// upper case, nothing before, after or between.
+pub(crate) fn from_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != N.checked_mul(2)? {
+        return None;
+    }
+    let mut bytes = [0_u8; N];
+    // The length is checked above, so nothing is left over.
+    let (pairs, _rest) = text.as_bytes().as_chunks::<2>();
+    for (slot, [high, low]) in bytes.iter_mut().zip(pairs) {
+        *slot = (nibble(*high)? << 4) | nibble(*low)?;
+    }
+    Some(bytes)
 }
 
 /// The value of a lowercase hexadecimal digit.
@@ -135,6 +152,19 @@ impl Holder {
             id: peer.spiffe_id().clone(),
             instance: peer.pod_uid().cloned(),
         }
+    }
+
+    /// The holder as the two byte strings an authenticator covers: the SPIFFE
+    /// ID and the pod instance, which is empty for a certificate without one.
+    ///
+    /// The strings are not delimited here. A caller that mixes them into a
+    /// tag must frame each field, so that moving bytes from one to the other
+    /// changes the tag.
+    pub(crate) fn parts(&self) -> (&str, &str) {
+        (
+            self.id.as_str(),
+            self.instance.as_ref().map_or("", PodUid::as_str),
+        )
     }
 
     /// A holder the tests of other modules name directly, which a

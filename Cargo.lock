@@ -2476,6 +2476,7 @@ dependencies = [
  "tatarus-net",
  "tatarus-pep",
  "tatarus-revocation",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",

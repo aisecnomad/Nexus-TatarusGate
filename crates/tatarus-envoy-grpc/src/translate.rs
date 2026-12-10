@@ -474,7 +474,10 @@ pub fn check_deny(response: &EnvoyImmediateResponse) -> CheckResponse {
                 status: Some(HttpStatus {
                     code: i32::from(response.http_status),
                 }),
-                headers: refusal_headers(response),
+                headers: refusal_headers(response)
+                    .iter()
+                    .map(|(name, value)| set_text_header(name, value))
+                    .collect(),
                 // The body is JSON, hence UTF-8; `refusal_body` never
                 // produces anything else, and the fallback is the empty body.
                 body: String::from_utf8(refusal_body(&response.refusal)).unwrap_or_default(),
@@ -484,6 +487,30 @@ pub fn check_deny(response: &EnvoyImmediateResponse) -> CheckResponse {
     }
 }
 
+/// The status and body Envoy will make a refusal's local reply from, or `None` for an answer
+/// that is not a refusal.
+///
+/// The echo token commits to exactly these (see the `echo` module), so it is read back
+/// from the answer that is sent and not rebuilt from the refusal it was made from.
+#[must_use]
+pub fn denial(answer: &CheckResponse) -> Option<(u16, &[u8])> {
+    let Some(check_response::HttpResponse::DeniedResponse(denied)) = &answer.http_response else {
+        return None;
+    };
+    let status = u16::try_from(denied.status.as_ref()?.code).ok()?;
+    Some((status, denied.body.as_bytes()))
+}
+
+/// `answer` with `token` in the dynamic metadata Envoy forwards to `ext_proc`.
+///
+/// Envoy runs a refusal's local reply through `ext_proc`, and the token is how the server
+/// recognises that stream as its own refusal coming back (see the `echo` module).
+#[must_use]
+pub fn with_echo(mut answer: CheckResponse, claim_key: &str, token: &str) -> CheckResponse {
+    answer.dynamic_metadata = Some(Struct::with_string(claim_key, token));
+    answer
+}
+
 /// The refusal as ADR 0015 puts it on the wire.
 fn refusal_body(refusal: &Refusal) -> Vec<u8> {
     // A `Refusal` is plain data and always serializes; the empty body is the
@@ -491,21 +518,38 @@ fn refusal_body(refusal: &Refusal) -> Vec<u8> {
     serde_json::to_vec(refusal).unwrap_or_default()
 }
 
-fn refusal_headers(response: &EnvoyImmediateResponse) -> Vec<HeaderValueOption> {
-    let mut headers = vec![set_header("content-type", b"application/json")];
+/// The headers of a refusal, as name and text. Every value is ASCII.
+fn refusal_headers(response: &EnvoyImmediateResponse) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("content-type", "application/json".to_owned())];
     if let Some(secs) = response.retry_after_secs {
-        headers.push(set_header("retry-after", secs.to_string().as_bytes()));
+        headers.push(("retry-after", secs.to_string()));
     }
     headers
 }
 
-/// A header that replaces any header of that name.
+/// A header that replaces any header of that name, its value in `raw_value`. This is the form
+/// `ext_proc` reads.
 fn set_header(name: &str, value: &[u8]) -> HeaderValueOption {
     HeaderValueOption {
         header: Some(HeaderValue {
             key: name.to_owned(),
             value: String::new(),
             raw_value: value.to_vec(),
+        }),
+        append_action: HeaderAppendAction::OverwriteIfExistsOrAdd as i32,
+        keep_empty_value: false,
+    }
+}
+
+/// A header that replaces any header of that name, its value in `value`. This is the only form
+/// `ext_authz` reads: it ignores `raw_value`, and a header given that way is set empty
+/// (observed with Envoy 1.40.2 by `path/tests/wire/envoy_live.rs`).
+fn set_text_header(name: &str, value: &str) -> HeaderValueOption {
+    HeaderValueOption {
+        header: Some(HeaderValue {
+            key: name.to_owned(),
+            value: value.to_owned(),
+            raw_value: Vec::new(),
         }),
         append_action: HeaderAppendAction::OverwriteIfExistsOrAdd as i32,
         keep_empty_value: false,
@@ -552,6 +596,17 @@ pub fn continue_response_headers() -> ProcessingResponse {
                 response: common(None, None),
             },
         )),
+    }
+}
+
+/// The answer to a response body that changes nothing. Only the refusals this server made
+/// itself are passed on this way: see the `echo` module.
+#[must_use]
+pub fn continue_response_body() -> ProcessingResponse {
+    ProcessingResponse {
+        response: Some(processing_response::Response::ResponseBody(BodyResponse {
+            response: common(None, None),
+        })),
     }
 }
 
@@ -613,7 +668,10 @@ pub fn immediate(response: &EnvoyImmediateResponse) -> ProcessingResponse {
                     code: i32::from(response.http_status),
                 }),
                 headers: Some(WireHeaderMutation {
-                    set_headers: refusal_headers(response),
+                    set_headers: refusal_headers(response)
+                        .iter()
+                        .map(|(name, value)| set_header(name, value.as_bytes()))
+                        .collect(),
                     remove_headers: Vec::new(),
                 }),
                 body: refusal_body(&response.refusal),
@@ -1011,6 +1069,34 @@ mod tests {
             let answer = check_deny(&immediate_of(reason));
             assert_eq!(answer.status.map(|s| s.code), Some(code), "{reason:?}");
             assert_ne!(code, 0, "a refusal must never read as OK");
+        }
+    }
+
+    #[test]
+    fn no_refusal_of_any_reason_reads_as_an_allow() {
+        // Envoy admits a request exactly when the status code is 0, and a response with no
+        // status has the code 0. So every refusal, whatever its reason, must carry a status
+        // that is not 0, a denied response with an HTTP error status, and no claim.
+        for &reason in Reason::ALL {
+            let answer = check_deny(&immediate_of(reason));
+            let code = answer.status.as_ref().map(|status| status.code);
+            assert!(
+                matches!(code, Some(code) if code != 0),
+                "{reason:?}: {code:?}"
+            );
+            let Some(check_response::HttpResponse::DeniedResponse(denied)) = &answer.http_response
+            else {
+                panic!("{reason:?}: not a denied response");
+            };
+            let http = denied.status.as_ref().map(|status| status.code);
+            assert!(
+                matches!(http, Some(code) if (400..=599).contains(&code)),
+                "{reason:?}: {http:?}"
+            );
+            assert!(
+                answer.dynamic_metadata.is_none(),
+                "{reason:?}: hands out metadata"
+            );
         }
     }
 

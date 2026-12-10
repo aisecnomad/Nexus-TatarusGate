@@ -29,12 +29,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::claims::Holder;
 use crate::grpc::{self, CHECK_PATH, PROCESS_PATH};
 use crate::proto::{CheckResponse, Metadata, check_response};
 use crate::shell::{Enforcement, Lane, Shell, ShellConfig};
 use crate::stream::RequestBody;
 use crate::testing::ChannelBody;
-use crate::translate::CLAIM_KEY;
+use crate::translate::{self, CLAIM_KEY};
 
 /// The time every certificate is issued at: the clock of both ends.
 const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
@@ -45,6 +46,9 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// The allowed Envoy, and the server it calls.
 const ENVOY: &str = "ns/edge/sa/envoy";
 const GATE: &str = "ns/tatarus/sa/gate";
+/// The pod the server runs as. Its instance is in the certificate as a DNS name, which is what a
+/// client that checks host names (grpc-go does) verifies the server by.
+const GATE_POD: u8 = 99;
 
 /// The gRPC status codes these tests expect.
 const INVALID_ARGUMENT: i32 = 3;
@@ -68,18 +72,28 @@ fn pod(n: u8) -> PodUid {
 struct Pki {
     ca: DevCa,
     clock: Arc<ManualClock>,
+    /// The instant certificates are issued at, and the clock reads.
+    now: UnixMillis,
 }
 
 impl Pki {
+    /// An authority at the fixed instant the tests use.
     fn new() -> Self {
+        Self::at(NOW)
+    }
+
+    /// An authority at `now`. A client with a clock of its own (Envoy, grpc-go
+    /// when it is not told one) needs certificates that are valid by it.
+    fn at(now: UnixMillis) -> Self {
         Self {
             ca: DevCa::generate(&TrustDomain::parse("corp.example").unwrap()).unwrap(),
-            clock: Arc::new(ManualClock::new(NOW)),
+            clock: Arc::new(ManualClock::new(now)),
+            now,
         }
     }
 
     fn source(&self, id: &SpiffeId, pod: Option<&PodUid>) -> Arc<IdentitySource> {
-        let issued = self.ca.issue_workload(id, pod, HOUR, NOW).unwrap();
+        let issued = self.ca.issue_workload(id, pod, HOUR, self.now).unwrap();
         let identity = WorkloadIdentity::from_pem(
             issued.cert_chain_pem().as_bytes(),
             issued.private_key_pem().as_bytes(),
@@ -98,12 +112,27 @@ struct Server<E: Enforcement = EnvoyPath<Scenario>> {
     log: Log,
     shell: Shell<E>,
     stop: Option<oneshot::Sender<()>>,
-    _task: JoinHandle<ShutdownReport>,
+    task: JoinHandle<ShutdownReport>,
 }
 
 impl Server {
     async fn start(scenario: Scenario) -> Self {
         Self::tuned(scenario, |_| {}).await
+    }
+
+    /// The server over an authority of the caller's, for a client that has to be able to verify
+    /// it by its own clock, and with a shell the caller configures.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code, reason = "only the tests that run Envoy use it")
+    )]
+    async fn start_tuned(
+        pki: Pki,
+        scenario: Scenario,
+        tune: impl FnOnce(&mut ShellConfig),
+    ) -> Self {
+        let log = Arc::clone(&scenario.log);
+        Self::around_with(pki, EnvoyPath::new(scenario), log, tune).await
     }
 
     async fn tuned(scenario: Scenario, tune: impl FnOnce(&mut ShellConfig)) -> Self {
@@ -114,7 +143,15 @@ impl Server {
 
 impl<E: Enforcement> Server<E> {
     async fn around(enforcement: E, log: Log, tune: impl FnOnce(&mut ShellConfig)) -> Self {
-        let pki = Pki::new();
+        Self::around_with(Pki::new(), enforcement, log, tune).await
+    }
+
+    async fn around_with(
+        pki: Pki,
+        enforcement: E,
+        log: Log,
+        tune: impl FnOnce(&mut ShellConfig),
+    ) -> Self {
         let mut config = ShellConfig::new(vec![spiffe(ENVOY)]);
         tune(&mut config);
         let shell = Shell::new(config, enforcement).unwrap();
@@ -125,7 +162,9 @@ impl<E: Enforcement> Server<E> {
                 .collect(),
             require_pod_uid: true,
         };
-        let tls = tatarus_net::server_config(pki.source(&spiffe(GATE), None), policy).unwrap();
+        let tls =
+            tatarus_net::server_config(pki.source(&spiffe(GATE), Some(&pod(GATE_POD))), policy)
+                .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -144,8 +183,23 @@ impl<E: Enforcement> Server<E> {
             log,
             shell,
             stop: Some(stop),
-            _task: task,
+            task,
         }
+    }
+
+    /// Stops the server, and waits until it has ended: its port is closed when this returns.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code, reason = "only the tests that run Envoy use it")
+    )]
+    async fn stop(&mut self) -> ShutdownReport {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+        timeout(PATIENCE, &mut self.task)
+            .await
+            .expect("the server did not end")
+            .unwrap()
     }
 
     /// The TLS identity of a workload with this SPIFFE ID and pod instance.
@@ -1014,6 +1068,525 @@ async fn a_verdict_that_comes_after_its_check_was_answered_is_refused_to_the_enf
     }
 }
 
+// ---- The echo of a refusal ----------------------------------------------------------------
+
+impl Checked {
+    /// The token a refusal carries, so that it can come back through `Process`.
+    fn token(&self) -> String {
+        self.answer
+            .as_ref()
+            .and_then(|answer| answer.dynamic_metadata.as_ref())
+            .and_then(|metadata| metadata.string(CLAIM_KEY))
+            .expect("a refusal carries a token")
+            .to_owned()
+    }
+
+    /// The status and the body Envoy makes its local reply from.
+    fn local_reply(&self) -> (String, Vec<u8>) {
+        let Some(check_response::HttpResponse::DeniedResponse(denied)) = self
+            .answer
+            .as_ref()
+            .and_then(|answer| answer.http_response.as_ref())
+        else {
+            panic!("not a refusal");
+        };
+        (
+            denied.status.as_ref().unwrap().code.to_string(),
+            denied.body.clone().into_bytes(),
+        )
+    }
+}
+
+/// The first message of a stream for a refusal coming back: the headers of Envoy's local reply,
+/// with the token where Envoy forwards the metadata of the call.
+fn echo_first(token: &str, status: &str, end_of_stream: bool) -> ProcessingRequest {
+    ProcessingRequest {
+        metadata_context: Some(Metadata::with_string(
+            ShellConfig::AUTHZ_NAMESPACE,
+            CLAIM_KEY,
+            token,
+        )),
+        protocol_config: Some(buffered_both()),
+        ..response_headers(status, end_of_stream)
+    }
+}
+
+/// A scenario whose route rules refuse every request.
+fn refusing() -> Scenario {
+    let mut scenario = Scenario::new();
+    scenario.route_rules = RouteRules::Fail;
+    scenario
+}
+
+/// How the server answered a refusal's stream.
+struct Echoed {
+    answers: Vec<ProcessingResponse>,
+    /// The gRPC status the stream ended with.
+    status: Option<i32>,
+}
+
+impl Echoed {
+    fn kinds(&self) -> Vec<&'static str> {
+        self.answers.iter().map(kind).collect()
+    }
+}
+
+/// Plays Envoy's side of a local reply: its headers, then, once they are answered, its body,
+/// then, if they are given, bytes more, then the end of its side. It stops at the first answer
+/// the server does not give.
+async fn echoed(
+    link: &mut Link,
+    first: &ProcessingRequest,
+    body: &ProcessingRequest,
+    after: Option<Bytes>,
+) -> Echoed {
+    let mut call = link.process_first(first).await;
+    let mut answers = Vec::new();
+    'play: {
+        let Some(answer) = call.message::<ProcessingResponse>().await else {
+            break 'play;
+        };
+        answers.push(answer);
+        call.send(body);
+        let Some(answer) = call.message::<ProcessingResponse>().await else {
+            break 'play;
+        };
+        answers.push(answer);
+        if let Some(after) = after {
+            call.send_bytes(after);
+        }
+        call.half_close();
+    }
+    let status = call.status().await;
+    Echoed { answers, status }
+}
+
+/// What the server must say to a stream it passes: the headers and the body, each as they are.
+fn passed() -> [ProcessingResponse; 2] {
+    [
+        translate::continue_response_headers(),
+        translate::continue_response_body(),
+    ]
+}
+
+/// Asserts that the refusal in `checked` comes back through `Process` as Envoy plays it, and
+/// returns its HTTP status.
+async fn comes_back<E: Enforcement>(server: &Server<E>, checked: &Checked) -> String {
+    let (status, body) = checked.local_reply();
+    let mut envoy = server.link(&server.envoy(1)).await;
+    let played = echoed(
+        &mut envoy,
+        &echo_first(&checked.token(), &status, false),
+        &response_body(&body, true),
+        None,
+    )
+    .await;
+    assert_eq!(played.answers, passed(), "the {status} did not come back");
+    assert_eq!(played.status, Some(0), "the {status} did not end cleanly");
+    status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_the_server_made_comes_back_through_process_as_it_left() {
+    let server = Server::start(refusing()).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let checked = link.check(&check_wire_with(&[])).await;
+    assert_eq!(checked.denied_with(), Some(403));
+    let (status, body) = checked.local_reply();
+
+    // Envoy makes a local reply of the refusal and runs it through `ext_proc`, on a connection
+    // of its own, as the workload that was refused.
+    let mut envoy = server.link(&server.envoy(1)).await;
+    let played = echoed(
+        &mut envoy,
+        &echo_first(&checked.token(), &status, false),
+        &response_body(&body, true),
+        None,
+    )
+    .await;
+    // Passed on as it is: nothing added, removed or replaced.
+    assert_eq!(played.answers, passed());
+    assert_eq!(played.status, Some(0));
+    assert_eq!(server.shell.pending(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_kind_of_refusal_a_check_can_give_comes_back() {
+    // Refused by a gate.
+    let server = Server::start(refusing()).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let checked = link.check(&check_wire_with(&[])).await;
+    assert_eq!(comes_back(&server, &checked).await, "403");
+
+    // Refused as no request at all.
+    let checked = link.check(&CheckRequest::default()).await;
+    assert_eq!(comes_back(&server, &checked).await, "400");
+
+    // Refused because the enforcement ended without a verdict.
+    let server = Server::around(Scripted(Conduct::Vanish), Log::default(), |_| {}).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let checked = link.check(&check_wire_with(&[])).await;
+    assert_eq!(comes_back(&server, &checked).await, "503");
+
+    // Refused before anything was read, because the server was full.
+    let server = Server::tuned(Scenario::new(), |config| config.max_in_flight = 1).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let _held = link.admitted().await;
+    let checked = link.check(&check_wire_with(&[])).await;
+    assert_eq!(checked.denied_with(), Some(429));
+    assert_eq!(comes_back(&server, &checked).await, "429");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_comes_back_only_for_the_workload_that_was_refused() {
+    let server = Server::start(refusing()).await;
+    let mut refused = server.link(&server.envoy(1)).await;
+    let checked = refused.check(&check_wire_with(&[])).await;
+    let (status, body) = checked.local_reply();
+    let first = echo_first(&checked.token(), &status, false);
+    let second = response_body(&body, true);
+
+    // Another replica of the same service.
+    let mut sibling = server.link(&server.envoy(2)).await;
+    let played = echoed(&mut sibling, &first, &second, None).await;
+    // The headers cannot be judged until the body is seen, so they are answered. The body is
+    // what is refused, and Envoy, failing closed, replaces what it held.
+    assert_eq!(played.kinds(), ["response_headers"]);
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+
+    // Nothing was spent by the attempt: the workload it was made for still gets its refusal.
+    let mut again = server.link(&server.envoy(1)).await;
+    let played = echoed(&mut again, &first, &second, None).await;
+    assert_eq!(played.answers, passed());
+    assert_eq!(played.status, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_but_the_refusal_itself_comes_back() {
+    let server = Server::start(refusing()).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let checked = link.check(&check_wire_with(&[])).await;
+    let (status, body) = checked.local_reply();
+    let token = checked.token();
+
+    let mut longer = body.clone();
+    longer.push(b' ');
+    let mut other = body.clone();
+    other.reverse();
+    // What a backend's response, or a refusal changed on its way, would look like.
+    let cases: [(&str, String, Vec<u8>); 6] = [
+        (
+            "a backend's response",
+            status.clone(),
+            BACKEND_BODY.to_vec(),
+        ),
+        ("another status", "200".to_owned(), body.clone()),
+        ("a longer body", status.clone(), longer),
+        ("another body of the same length", status.clone(), other),
+        ("no body", status.clone(), Vec::new()),
+        (
+            "a status that is not a number",
+            "abc".to_owned(),
+            body.clone(),
+        ),
+    ];
+    for (what, shown, sent) in cases {
+        let played = echoed(
+            &mut link,
+            &echo_first(&token, &shown, false),
+            &response_body(&sent, true),
+            None,
+        )
+        .await;
+        assert_eq!(played.status, Some(PERMISSION_DENIED), "{what}");
+        assert!(
+            !played.kinds().contains(&"response_body"),
+            "{what} was passed: {:?}",
+            played.kinds()
+        );
+    }
+
+    // A reply that is only headers is not the refusal, which had a body.
+    let played = echoed(
+        &mut link,
+        &echo_first(&token, &status, true),
+        &response_body(&[], true),
+        None,
+    )
+    .await;
+    assert!(played.answers.is_empty());
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+
+    // And the refusal is still good for what it was made for.
+    let played = echoed(
+        &mut link,
+        &echo_first(&token, &status, false),
+        &response_body(&body, true),
+        None,
+    )
+    .await;
+    assert_eq!(played.answers, passed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_response_with_no_token_of_this_servers_is_not_passed() {
+    let server = Server::start(Scenario::new()).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let body = response_body(BACKEND_BODY, true);
+
+    // What a backend's response looks like on a stream that has no claim.
+    let bare = ProcessingRequest {
+        protocol_config: Some(buffered_both()),
+        ..response_headers("200", false)
+    };
+    let played = echoed(&mut link, &bare, &body, None).await;
+    assert!(played.answers.is_empty());
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+
+    // Strings in the token's place that are not a token.
+    for text in [
+        "",
+        "e1.",
+        "e1.zz.zz",
+        "0123456789abcdef0123456789abcdef",
+        "e1.0000000000000000.0000000000000000000000000000000000000000000000000000000000000000",
+    ] {
+        let played = echoed(&mut link, &echo_first(text, "200", false), &body, None).await;
+        assert!(played.answers.is_empty(), "{text}");
+        assert_eq!(played.status, Some(PERMISSION_DENIED), "{text}");
+    }
+
+    // A token made by another server, for a refusal it did make.
+    let other = Server::start(refusing()).await;
+    let mut theirs = other.link(&other.envoy(1)).await;
+    let checked = theirs.check(&check_wire_with(&[])).await;
+    let (status, refusal) = checked.local_reply();
+    let played = echoed(
+        &mut link,
+        &echo_first(&checked.token(), &status, false),
+        &response_body(&refusal, true),
+        None,
+    )
+    .await;
+    // Its expiry may fall in this server's window by chance, so its form can be read, but it
+    // covers nothing here: the body is what is refused.
+    assert!(
+        !played.kinds().contains(&"response_body"),
+        "{:?}",
+        played.kinds()
+    );
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_shown_on_a_response_is_refused_and_not_spent() {
+    let server = Server::start(Scenario::new()).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let claim = link.admitted().await;
+
+    let played = echoed(
+        &mut link,
+        &echo_first(&claim, "200", false),
+        &response_body(BACKEND_BODY, true),
+        None,
+    )
+    .await;
+    assert!(played.answers.is_empty());
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+
+    // The request the claim was given for has lost nothing: its stream opens.
+    let mut call = link.process(&claim).await;
+    let answer: ProcessingResponse = call.message().await.unwrap();
+    assert_eq!(kind(&answer), "request_headers");
+    call.half_close();
+    server
+        .eventually("the reservation was given back", |record| {
+            record.settled.len() == 1
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_waited_too_long_does_not_come_back() {
+    let server = Server::tuned(refusing(), |config| {
+        config.claim_ttl = Duration::from_millis(200);
+    })
+    .await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let checked = link.check(&check_wire_with(&[])).await;
+    let (status, body) = checked.local_reply();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let played = echoed(
+        &mut link,
+        &echo_first(&checked.token(), &status, false),
+        &response_body(&body, true),
+        None,
+    )
+    .await;
+    assert!(played.answers.is_empty());
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_for_a_refusal_carries_that_refusal_and_nothing_more() {
+    let server = Server::start(refusing()).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let checked = link.check(&check_wire_with(&[])).await;
+    let (status, body) = checked.local_reply();
+    let first = echo_first(&checked.token(), &status, false);
+    let second = response_body(&body, true);
+
+    // A second body, trailers, and a frame that is not a message: none is part of a refusal.
+    let more = framed(&response_body(b"more", true));
+    let trailers = framed(&trailers_of(Part::ResponseTrailers));
+    let garbled = Bytes::from_static(&[1, 0, 0, 0, 0]);
+    for after in [more, trailers, garbled] {
+        let played = echoed(&mut link, &first, &second, Some(after)).await;
+        assert_eq!(played.kinds(), ["response_headers", "response_body"]);
+        assert_eq!(played.status, Some(PERMISSION_DENIED));
+    }
+
+    // A body that is not the last one is not a whole refusal, whatever it holds.
+    let part = response_body(&body, false);
+    let played = echoed(&mut link, &first, &part, None).await;
+    assert_eq!(played.kinds(), ["response_headers"]);
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+
+    // A body over the cap a refusal is read under is refused before it is read, even when it is
+    // the very body a token covers. (The server gives no such refusal, so the tokens are made
+    // for the test.)
+    let holder = Holder::named(spiffe(ENVOY), Some(pod(1)));
+    let big = vec![b'x'; 20 * 1024];
+    let token = server.shell.echo_token(&holder, 403, &big);
+    let played = echoed(
+        &mut link,
+        &echo_first(&token, "403", false),
+        &response_body(&big, true),
+        None,
+    )
+    .await;
+    assert_eq!(played.kinds(), ["response_headers"]);
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+    // One that fits under it is passed.
+    let fits = vec![b'x'; 15 * 1024];
+    let token = server.shell.echo_token(&holder, 403, &fits);
+    let played = echoed(
+        &mut link,
+        &echo_first(&token, "403", false),
+        &response_body(&fits, true),
+        None,
+    )
+    .await;
+    assert_eq!(played.answers, passed());
+    assert_eq!(played.status, Some(0));
+
+    // A filter in observability mode is not enforcing anything, and nothing passes for it.
+    let observing = ProcessingRequest {
+        observability_mode: true,
+        ..first.clone()
+    };
+    let played = echoed(&mut link, &observing, &second, None).await;
+    assert!(played.answers.is_empty());
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_for_a_refusal_that_stops_is_ended_at_the_deadline() {
+    let server = Server::tuned(refusing(), |config| {
+        config.check_deadline = Duration::from_millis(300);
+    })
+    .await;
+    let mut link = server.link(&server.envoy(1)).await;
+    let checked = link.check(&check_wire_with(&[])).await;
+    let (status, _body) = checked.local_reply();
+
+    // Envoy asks for an hour, and the server's own deadline is what holds. Its headers are
+    // answered, and its body never comes.
+    let first = echo_first(&checked.token(), &status, false);
+    let mut call = link
+        .open(
+            PROCESS_PATH,
+            &[("grpc-timeout", "3600S")],
+            Some(framed(&first)),
+        )
+        .await;
+    let answer: ProcessingResponse = call.message().await.unwrap();
+    assert_eq!(kind(&answer), "response_headers");
+    let started = tokio::time::Instant::now();
+    assert_eq!(call.status().await, Some(PERMISSION_DENIED));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusals_coming_back_are_capped_apart_from_checks() {
+    let server = Server::tuned(Scenario::new(), |config| config.max_in_flight = 1).await;
+    let mut link = server.link(&server.envoy(1)).await;
+    // Two refusals of requests that were no request: nothing reserved, nothing left held.
+    let one = link.check(&CheckRequest::default()).await;
+    let two = link.check(&CheckRequest::default()).await;
+    let (status, body) = one.local_reply();
+
+    // The only place for a refusal to come back is held by a stream whose body has not come.
+    let mut held = link
+        .process_first(&echo_first(&one.token(), &status, false))
+        .await;
+    let answer: ProcessingResponse = held.message().await.unwrap();
+    assert_eq!(kind(&answer), "response_headers");
+    let mut shed = link
+        .process_first(&echo_first(&two.token(), &status, false))
+        .await;
+    assert_eq!(shed.status().await, Some(RESOURCE_EXHAUSTED));
+
+    // Checks have places of their own: a flood of refusals does not shut real calls out.
+    let checked = link.check(&check_wire_with(&[])).await;
+    assert_eq!(checked.denied_with(), None);
+
+    // When the held stream is done, its place is free.
+    held.send(&response_body(&body, true));
+    let answer: ProcessingResponse = held.message().await.unwrap();
+    assert_eq!(kind(&answer), "response_body");
+    held.half_close();
+    assert_eq!(held.status().await, Some(0));
+    let deadline = tokio::time::Instant::now().checked_add(PATIENCE).unwrap();
+    loop {
+        let mut retry = link
+            .process_first(&echo_first(&two.token(), &status, false))
+            .await;
+        if let Some(answer) = retry.message::<ProcessingResponse>().await {
+            assert_eq!(kind(&answer), "response_headers");
+            break;
+        }
+        assert_eq!(retry.status().await, Some(RESOURCE_EXHAUSTED));
+        assert!(tokio::time::Instant::now() < deadline, "never recovered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_with_no_body_comes_back_on_its_headers_alone() {
+    let server = Server::start(Scenario::new()).await;
+    // The server never gives such a refusal, so one is made for the test.
+    let holder = Holder::named(spiffe(ENVOY), Some(pod(1)));
+    let token = server.shell.echo_token(&holder, 403, b"");
+    let mut link = server.link(&server.envoy(1)).await;
+
+    let mut call = link.process_first(&echo_first(&token, "403", true)).await;
+    let answer: ProcessingResponse = call.message().await.unwrap();
+    assert_eq!(answer, translate::continue_response_headers());
+    call.half_close();
+    assert_eq!(call.status().await, Some(0));
+
+    // The same token does not pass a reply that has a body.
+    let played = echoed(
+        &mut link,
+        &echo_first(&token, "403", false),
+        &response_body(b"{}", true),
+        None,
+    )
+    .await;
+    assert_eq!(played.status, Some(PERMISSION_DENIED));
+}
+
 // ---- Streams that end early ---------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1115,3 +1688,9 @@ async fn the_deadline_envoy_sends_is_kept_and_the_servers_own_is_a_cap() {
     let answer: ProcessingResponse = call.message().await.unwrap();
     assert_eq!(reason_of(&answer), "backend_unavailable");
 }
+
+mod interop;
+
+// The stock Envoy executable the tests run is for Linux on x86-64.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod envoy_live;
