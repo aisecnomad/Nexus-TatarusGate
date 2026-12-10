@@ -5,12 +5,19 @@ use tatarus_core::{Namespace, ScopeName, SpiffeId, UnixMillis};
 use tokio::time::timeout;
 use tokio_postgres::{Client, Row, Transaction};
 
-use super::{Discovery, HOLD_LIFETIME, Hold, Mode, Response, Snapshot, VerifiedReport};
+use super::{Discovery, HOLD_LIFETIME, Hold, Mode, Response, Snapshot, VerifiedReport, fresh};
 use crate::EvidenceError;
 
 /// Schema for controller-owned scanner scopes and discovery holds. Apply this
 /// migration as a separate database role. A scanner never connects to this DB.
-pub const POSTGRES_SCHEMA: &str = include_str!("../../sql/discovery.sql");
+pub const POSTGRES_SCHEMA: &str = concat!(
+    include_str!("../../sql/discovery.sql"),
+    include_str!("../../sql/discovery-complete-generation.sql")
+);
+/// Upgrade existing scope records without treating historical replay timestamps
+/// as proof of a complete scan. Apply before deploying updated readers and writers.
+pub const POSTGRES_PROMOTION_MIGRATION: &str =
+    include_str!("../../sql/discovery-complete-generation.sql");
 
 const DEADLINE: Duration = Duration::from_millis(250);
 // Six disjoint ten-minute windows at most three automatic holds per window.
@@ -109,7 +116,8 @@ impl PostgresAdmission {
         if identity.namespace().as_ref() != Some(tenant) {
             return Err(EvidenceError::Scope.into());
         }
-        const QUERY: &str = "SELECT state.last_seen, state.frozen, held.issued_at, held.expires_at
+        const QUERY: &str = "SELECT state.last_seen, state.frozen, held.issued_at, held.expires_at,
+                state.mode = 'enforce' AND COALESCE(state.complete_generation = state.generation, false)
             FROM tatarus_discovery.scope state LEFT JOIN LATERAL (
                 SELECT h.issued_at, h.expires_at
                 FROM tatarus_discovery.hold h
@@ -161,7 +169,7 @@ impl PostgresAdmission {
         };
         Ok(AdmissionState {
             held,
-            promotions_open: last_seen.is_some() && !frozen,
+            promotions_open: get::<bool>(row, 4)? && !frozen,
         })
     }
 }
@@ -185,6 +193,7 @@ impl PostgresLedger {
             AND NOT has_table_privilege(current_user, 'tatarus_discovery.scope', 'INSERT,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_table_privilege(current_user, 'tatarus_discovery.hold', 'DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_discovery.hold', 'UPDATE')
+            AND has_column_privilege(current_user, 'tatarus_discovery.scope', 'complete_generation', 'UPDATE')
             AND NOT has_column_privilege(current_user, 'tatarus_discovery.scope', 'scanner', 'UPDATE')
             AND NOT has_column_privilege(current_user, 'tatarus_discovery.scope', 'mode', 'UPDATE')
             AND NOT has_column_privilege(current_user, 'tatarus_discovery.scope', 'generation', 'UPDATE')
@@ -302,7 +311,7 @@ async fn write_report(
     now: UnixMillis,
 ) -> Result<AppliedReport, LedgerError> {
     const STATE: &str =
-        "SELECT scanner, mode, generation, backend_count, last_sequence, last_seen, frozen
+        "SELECT scanner, mode, generation, backend_count, last_sequence, last_seen, frozen, complete_generation
         FROM tatarus_discovery.scope WHERE tenant = $1 AND scope = $2 FOR UPDATE";
     let tenant = view.tenant.as_str();
     let scope = view.scope.as_str();
@@ -337,6 +346,15 @@ async fn write_report(
         last_time: get::<Option<i64>>(&row, 5)?.map(UnixMillis),
         issued: decode_holds(&holds, view.tenant, &report.scanner, now)?,
     };
+    let complete = mode == Mode::Enforce
+        && matches!(report.report.exit_code, 0 | 2)
+        && report.report.inventory_generation == generation
+        && fresh(view.mesh_sampled_at, now);
+    let complete_generation = if complete {
+        Some(i64::try_from(generation).map_err(|_| EvidenceError::Scope)?)
+    } else {
+        get::<Option<i64>>(&row, 7)?
+    };
     let response = state.apply(report, view, mode, now)?;
     let sequence = i64::try_from(state.last_sequence).map_err(|_| EvidenceError::Format)?;
     let promotions_frozen =
@@ -347,7 +365,8 @@ async fn write_report(
             .await.map_err(|_| LedgerError::Unavailable)?;
     }
     tx.execute(
-        "UPDATE tatarus_discovery.scope SET last_sequence = $3, last_seen = $4, frozen = $5
+        "UPDATE tatarus_discovery.scope SET last_sequence = $3, last_seen = $4, frozen = $5,
+            complete_generation = $6
         WHERE tenant = $1 AND scope = $2",
         &[
             &tenant,
@@ -355,6 +374,7 @@ async fn write_report(
             &sequence,
             &now.as_millis(),
             &promotions_frozen,
+            &complete_generation,
         ],
     )
     .await

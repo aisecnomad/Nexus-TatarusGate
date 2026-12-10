@@ -17,7 +17,7 @@ use crate::{EvidenceError, MAX_ENVELOPE};
 
 use super::{LedgerError, PostgresLedger, ScannerPin, Snapshot, verify};
 
-const PATH: &str = "/findings";
+const PATH: &str = "/v1/findings";
 const DEADLINE: Duration = Duration::from_millis(750);
 
 /// Current state from the controller's independent mesh and Registry sources.

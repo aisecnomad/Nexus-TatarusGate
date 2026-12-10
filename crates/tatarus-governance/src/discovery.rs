@@ -12,7 +12,8 @@ use crate::{EvidenceError, SigningPin, verify_envelope};
 mod postgres;
 pub mod webhook;
 pub use postgres::{
-    AdmissionState, AppliedReport, LedgerError, POSTGRES_SCHEMA, PostgresAdmission, PostgresLedger,
+    AdmissionState, AppliedReport, LedgerError, POSTGRES_PROMOTION_MIGRATION, POSTGRES_SCHEMA,
+    PostgresAdmission, PostgresLedger,
 };
 
 /// Signed findings media type for the gateway's findings endpoint.

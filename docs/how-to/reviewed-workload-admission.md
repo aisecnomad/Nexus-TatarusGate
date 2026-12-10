@@ -29,7 +29,7 @@ the pinned writable primary. On each decision the reader checks the exact
 tenant and inventory generation in one statement. Serve
 `discovery::webhook::Findings::handle` on a separate scanner ingress using
 its dedicated PostgreSQL writer. Pin an exact scanner SPIFFE identity and
-signing key per tenant and scope. Send the DSSE envelope to `POST /findings`
+signing key per tenant and scope. Send the DSSE envelope to `POST /v1/findings`
 as `application/json`. A `204` means the replay watermark and response state
 committed. A `503` may include an ambiguous commit. Resolve that state through
 the durable scope before replaying an operation. Supply `MeshSource` from the
@@ -38,6 +38,8 @@ cannot select the scope or alter the reviewed catalog.
 
 An unexpired discovery hold denies creation or update for that workload.
 An incomplete scan freezes catalog promotion through `promotions_open`.
+Promotion also requires a complete scan of the active enforced generation.
+Apply the discovery completion migration before upgrading the reader or writer.
 Operators can use the last configured reviewed Pod while the freeze is active.
 For running workloads the gateway can consume the same typed hold state at
 dispatch. Keep promotion and dispatch consumers bound to the same generation.

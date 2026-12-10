@@ -290,7 +290,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     database.sql(DATABASE, POSTGRES_SCHEMA);
     database.sql(DATABASE, "GRANT USAGE ON SCHEMA tatarus_discovery TO tatarus_writer;
         GRANT SELECT ON tatarus_discovery.scope TO tatarus_writer;
-        GRANT UPDATE (last_sequence, last_seen, frozen) ON tatarus_discovery.scope TO tatarus_writer;
+        GRANT UPDATE (last_sequence, last_seen, frozen, complete_generation) ON tatarus_discovery.scope TO tatarus_writer;
         GRANT SELECT, INSERT ON tatarus_discovery.hold TO tatarus_writer;
         INSERT INTO tatarus_discovery.scope (tenant, scope, scanner, generation, backend_count, mode)
         VALUES ('finance', 'cluster:north', 'spiffe://discovery.test/ns/finance/sa/scanner', 1, 100, 'enforce')");
@@ -350,40 +350,61 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     ));
     let good = Client::new(m_tls(&ca, &identity("scanner"), now));
     let wrong = Client::new(m_tls(&ca, &identity("wrong-scanner"), now));
+    let path = "/v1/findings";
     let report = sign(
         discovery::PAYLOAD_TYPE,
-        &scanner_report(1, 2, now, "alpha"),
+        &scanner_report(3, 2, now, "alpha"),
         &signer,
     );
     assert_eq!(
-        post(&wrong, &findings, "/findings", report.clone()).await.0,
+        post(&wrong, &findings, path, report.clone()).await.0,
         StatusCode::FORBIDDEN
     );
-    let unsigned = canonical_bytes_of(&scanner_report(1, 2, now, "alpha")).unwrap();
+    let unsigned = canonical_bytes_of(&scanner_report(3, 2, now, "alpha")).unwrap();
     assert_eq!(
-        post(&good, &findings, "/findings", unsigned).await.0,
+        post(&good, &findings, path, unsigned).await.0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        post(&good, &findings, "/findings", report.clone()).await.0,
+        post(&good, &findings, path, report.clone()).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     unavailable.store(false, Ordering::SeqCst);
+    for (sequence, exit_code, generation) in [(1, 1, 1), (2, 0, 2)] {
+        let mut observed = scanner_report(sequence, exit_code, now, "alpha");
+        observed.findings.clear();
+        observed.inventory_generation = generation;
+        let signed = sign(discovery::PAYLOAD_TYPE, &observed, &signer);
+        assert_eq!(
+            post(&good, &findings, path, signed).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let unopened = database.sql(
+            DATABASE,
+            "SELECT complete_generation IS NULL FROM tatarus_discovery.scope WHERE generation = 1",
+        );
+        assert_eq!(unopened.trim(), "t");
+    }
     assert_eq!(
-        post(&good, &findings, "/findings", report.clone()).await.0,
+        post(&good, &findings, path, report.clone()).await.0,
         StatusCode::NO_CONTENT
     );
+    let complete = database.sql(
+        DATABASE,
+        "SELECT complete_generation FROM tatarus_discovery.scope WHERE generation = 1",
+    );
+    assert_eq!(complete.trim(), "1");
     assert_eq!(
-        post(&good, &findings, "/findings", report).await.0,
+        post(&good, &findings, path, report).await.0,
         StatusCode::FORBIDDEN
     );
     let incomplete = sign(
         discovery::PAYLOAD_TYPE,
-        &scanner_report(2, 3, now, "delta"),
+        &scanner_report(4, 3, now, "delta"),
         &signer,
     );
     assert_eq!(
-        post(&good, &findings, "/findings", incomplete).await.0,
+        post(&good, &findings, path, incomplete).await.0,
         StatusCode::NO_CONTENT
     );
     stop.send(()).unwrap();
@@ -393,7 +414,7 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     // after replacing its writer grants with the production reader grants.
     database.sql(
         DATABASE,
-        "REVOKE UPDATE (last_sequence, last_seen, frozen)
+        "REVOKE UPDATE (last_sequence, last_seen, frozen, complete_generation)
         ON tatarus_discovery.scope FROM tatarus_writer;
         REVOKE INSERT ON tatarus_discovery.hold FROM tatarus_writer;
         ALTER ROLE tatarus_writer SET default_transaction_read_only = on",
