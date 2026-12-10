@@ -9,6 +9,7 @@ mod kubernetes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -21,17 +22,19 @@ use tatarus_core::{Clock, Namespace, ScopeName, SpiffeId, SystemClock, TrustDoma
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, dsse, sha256};
 use tatarus_devpki::{DevCa, LeafTemplate};
 use tatarus_governance::admission::{Rule, Webhook};
+use tatarus_governance::discovery::webhook::{Findings, MeshEvidence, MeshSource};
 use tatarus_governance::discovery::{
-    self, Finding, POSTGRES_SCHEMA, PostgresAdmission, PostgresLedger, Report, ScannerPin, Snapshot,
+    self, Finding, LedgerError, POSTGRES_SCHEMA, PostgresAdmission, PostgresLedger, Report,
+    ScannerPin,
 };
 use tatarus_governance::provenance::{BuildLevel, BuilderPin};
 use tatarus_governance::{SigningPin, inventory};
 use tatarus_net::{
     Client, Destination, ExpectedServer, IdentitySource, ServerLimits, ServerTlsPolicy,
-    WorkloadIdentity, client_config, empty_response, read_limited, serve, server_config,
+    WorkloadIdentity, client_config, read_limited, serve, server_config,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 use tokio_postgres::{Config, NoTls, config::SslMode};
 
 const TTL: Duration = Duration::from_secs(180);
@@ -239,6 +242,35 @@ fn scanner_report(sequence: u64, exit_code: u8, now: UnixMillis, name: &str) -> 
     }
 }
 
+struct TestMesh {
+    sampled_at: UnixMillis,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl MeshSource for TestMesh {
+    async fn load(
+        &self,
+        tenant: &Namespace,
+        scope: &ScopeName,
+    ) -> Result<MeshEvidence, LedgerError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(LedgerError::Unavailable);
+        }
+        assert_eq!(tenant.as_str(), "finance");
+        assert_eq!(scope, &discovery_scope());
+        Ok(MeshEvidence {
+            tenant: tenant.clone(),
+            scope: scope.clone(),
+            generation: 1,
+            sampled_at: self.sampled_at,
+            approved: BTreeMap::new(),
+            platform: BTreeSet::new(),
+            mesh: BTreeSet::from([identity("alpha"), identity("delta")]),
+            backend_count: 100,
+        })
+    }
+}
+
 fn tls_policy() -> ServerTlsPolicy {
     ServerTlsPolicy {
         allowed_trust_domains: BTreeSet::from([trust_domain()]),
@@ -279,13 +311,24 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
     .unwrap();
 
     let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-    let pin = Arc::new(ScannerPin {
+    let pin = ScannerPin {
         identity: identity("scanner"),
         scope: discovery_scope(),
         signer: signing_pin(&signer, now),
-    });
-    let mesh = Arc::new(BTreeSet::from([identity("alpha"), identity("delta")]));
-    let ledger = Arc::new(Mutex::new(writer));
+    };
+    let unavailable = Arc::new(AtomicBool::new(true));
+    let ingress = Arc::new(
+        Findings::new(
+            writer,
+            pin,
+            TestMesh {
+                sampled_at: now,
+                unavailable: unavailable.clone(),
+            },
+            SystemClock,
+        )
+        .unwrap(),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let findings = Destination {
         address: listener.local_addr().unwrap().into(),
@@ -298,30 +341,8 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         tls,
         ServerLimits::default(),
         move |request, peer| {
-            let (ledger, pin, mesh) = (ledger.clone(), pin.clone(), mesh.clone());
-            async move {
-                let body = read_limited(request.into_body(), 64 * 1024).await.unwrap();
-                let view = Snapshot {
-                    tenant: &tenant(),
-                    scope: &pin.scope,
-                    generation: 1,
-                    mesh_sampled_at: now,
-                    approved: &BTreeMap::new(),
-                    platform: &BTreeSet::new(),
-                    mesh: &mesh,
-                    backend_count: 100,
-                };
-                let result = ledger
-                    .lock()
-                    .await
-                    .ingest(&peer, &body, &pin, &view, SystemClock.now())
-                    .await;
-                empty_response(if result.is_ok() {
-                    StatusCode::NO_CONTENT
-                } else {
-                    StatusCode::FORBIDDEN
-                })
-            }
+            let ingress = ingress.clone();
+            async move { ingress.handle(request, &peer).await }
         },
         async {
             let _shutdown = shutdown.await;
@@ -338,9 +359,23 @@ async fn signed_discovery_changes_admission_over_mtls_without_holding_incomplete
         post(&wrong, &findings, "/findings", report.clone()).await.0,
         StatusCode::FORBIDDEN
     );
+    let unsigned = canonical_bytes_of(&scanner_report(1, 2, now, "alpha")).unwrap();
+    assert_eq!(
+        post(&good, &findings, "/findings", unsigned).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&good, &findings, "/findings", report.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(
+        post(&good, &findings, "/findings", report.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(
         post(&good, &findings, "/findings", report).await.0,
-        StatusCode::NO_CONTENT
+        StatusCode::FORBIDDEN
     );
     let incomplete = sign(
         discovery::PAYLOAD_TYPE,

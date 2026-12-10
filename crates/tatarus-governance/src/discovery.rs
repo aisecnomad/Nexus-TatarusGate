@@ -10,6 +10,7 @@ use tatarus_core::{Namespace, ScopeName, SpiffeId, TrustTier, UnixMillis};
 use crate::{EvidenceError, SigningPin, verify_envelope};
 
 mod postgres;
+pub mod webhook;
 pub use postgres::{
     AdmissionState, AppliedReport, LedgerError, POSTGRES_SCHEMA, PostgresAdmission, PostgresLedger,
 };
