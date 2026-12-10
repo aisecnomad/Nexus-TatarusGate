@@ -44,7 +44,7 @@ class LaneMarkers(unittest.TestCase):
             "reference": ["reference/tests", "tests/fixtures/contracts/symbiote-tool-pins"],
             "contracts": ["tests/fixtures/contracts", "tests/check_contracts.py"],
             "conformance": ["conformance/package.json"],
-            "sidecar": ["deploy/sidecar", ".github/workflows/sidecar-admission.yml"],
+            "sidecar": ["deploy/sidecar"],
             "traceability": ["docs/traceability/requirements", "tools/traceability"],
         })
 

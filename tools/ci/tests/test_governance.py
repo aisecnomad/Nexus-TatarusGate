@@ -801,14 +801,14 @@ class TheGatesRunWhole(unittest.TestCase):
         self.assertEqual(conditions, expected)
 
     def test_sidecar_lane_calls_the_api_and_packet_rehearsal(self):
-        self.assertEqual(job_lines(self.code, "sidecar"), [
+        header, steps = job_parts(self.code, "sidecar")
+        self.assertEqual(header, [
+            "    name: Sidecar namespace admission and packet isolation",
             "    needs: inventory",
             "    if: needs.inventory.outputs.has_sidecar == 'true'",
-            "    uses: ./.github/workflows/sidecar-admission.yml",
+            "    runs-on: ubuntu-24.04",
+            "    timeout-minutes: 15",
         ])
-        called = code_lines((VERIFIED_CI.parent / "sidecar-admission.yml").read_text())
-        self.assertIn("  workflow_call:", called)
-        _, steps = job_parts(called, "admission")
         for script in ("check_admission.py", "check_traffic.py"):
             self.assertIn(f'          python3 -I deploy/sidecar/{script} "$config" "kind-$name"', steps[-1])
 
