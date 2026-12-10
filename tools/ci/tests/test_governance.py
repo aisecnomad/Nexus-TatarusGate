@@ -531,6 +531,7 @@ CONTRACTS_GATES = [
         '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r "$source_tree/requirements-action.lock"',
         '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
         '          "$peer/bin/python" -I tests/replay_symbiote.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+        '          "$peer/bin/python" -I -m unittest discover -s tools/agentbom -v',
     ],
 ]
 
@@ -876,6 +877,7 @@ class TheGatesRunWhole(unittest.TestCase):
             '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r "$source_tree/requirements-action.lock"',
             '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
             '          "$peer/bin/python" -I tests/replay_symbiote.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+            '          "$peer/bin/python" -I -m unittest discover -s tools/agentbom -v',
         ]
         self.assertIn((checkout, replay), list(zip(steps, steps[1:])))
 
