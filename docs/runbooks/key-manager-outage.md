@@ -183,34 +183,33 @@ heartbeats.
    - `the caller may not use this key` or
      `the caller may not use this signing key` (`AccessDenied`): the key
      manager answered and refused the caller, so the key's policy or the
-     service's identity has changed, and either is a security event. Keep
-     the custodians and page the platform security on-call. Before anyone
-     restores the policy or fails over, the custodians export the key's
-     current policy and the module's log entries for the change, which hold
-     no key material, record each file's SHA-256 (`sha256sum`) at export,
-     and send the digests by a channel other than the files'. The platform
-     on-call saves the files in `$EVIDENCE_DIR`, checks that the digests
-     match, and records both in the incident record: the custodians work
-     from their own machines and have no `$EVIDENCE_DIR`. Compare the policy with
-     the last known-good one, the deployment's recorded access policy, and
-     read the module's log for who changed it. For a key scheduled for
-     deletion, record when the deletion completes: after that it cannot be
-     undone, and a destroyed key-encryption key leaves its tenant's content
-     unreadable for good
+     service's identity has changed, and either is a security event. Keep the
+     custodians and page the platform security on-call. Before anyone restores
+     the policy or fails over, the custodians export the key's current policy
+     and the module's log entries for the change, which hold no key material,
+     record each file's SHA-256 (`sha256sum`) at export, and send the digests
+     by a channel other than the files'. The platform on-call saves the files
+     in `$EVIDENCE_DIR`, checks that the digests match, and records both in
+     the incident record: the custodians work from their own machines and have
+     no `$EVIDENCE_DIR`. Compare the policy with the last known-good one, the
+     deployment's recorded access policy, and read the module's log for who
+     changed it. For a key scheduled for deletion, record when the deletion
+     completes: after that it cannot be undone, and a destroyed key-encryption
+     key leaves its tenant's content unreadable for good
      ([Encryption at rest](../spec/architecture.md#encryption-at-rest)).
-     Before then, platform security decides whether it is an intended
-     erasure, at least an hour before the deletion completes so the quorum
-     can act. If it is not, or no decision comes by then, the custodians
-     cancel the deletion under the quorum, once the evidence is saved: a
-     cancelled deletion can be scheduled again. In many products a
-     cancelled deletion leaves the key disabled; enabling it again is
-     platform security's decision, as for any disabled key. Fail over only if platform
-     security decides to. If the change let another identity use the key,
-     treat what it could sign, derive or unwrap as exposed: platform
-     security starts [Emergency issuer re-key](emergency-issuer-re-key.md)
-     for the issuer key and [Tenant re-key](tenant-re-key.md) for a
-     key-encryption key, and decides for any other key from the
-     specification's [Key classes](../spec/architecture.md#key-classes).
+     Before then, platform security decides whether it is an intended erasure,
+     at least an hour before the deletion completes so the quorum can act. If
+     it is not, or no decision comes by then, the custodians cancel the
+     deletion under the quorum, once the evidence is saved: a cancelled
+     deletion can be scheduled again. In many products a cancelled deletion
+     leaves the key disabled; enabling it again is platform security's
+     decision, as for any disabled key. Fail over only if platform security
+     decides to. If the change let another identity use the key, treat what it
+     could sign, derive or unwrap as exposed: platform security starts
+     [Emergency issuer re-key](emergency-issuer-re-key.md) for the issuer key
+     and [Tenant re-key](tenant-re-key.md) for a key-encryption key, and
+     decides for any other key from the specification's
+     [Key classes](../spec/architecture.md#key-classes).
    - `the key manager is unavailable` or `the signing key is unavailable`
      (`Unavailable`): check the key manager provider's status page and
      whether it serves other callers. If it serves them but not this key,
@@ -239,18 +238,18 @@ heartbeats.
      platform on-call repairs it, with no failover.
 
    Manual: whatever the error, and before step 6 fails any key over, the
-   custodians read the state of each key it would fail over: each key in
-   the deployment's recorded access policy and each key-encryption key.
-   They read it on the primary where it can be read, and otherwise from a
-   copy of the module's log kept apart from it, such as the provider's
-   audit trail, for a disable, a scheduled deletion or a policy change
-   since the last known-good record. A key found disabled, scheduled for
-   deletion or with a changed policy is handled as `AccessDenied` above,
-   whatever error the service saw: how a disabled key surfaces is up to
-   the product and its adapter, and it can be `Failed`. Where neither the primary's state nor its log can be read,
-   record that, and fail that key over only if platform security accepts
-   it. A replica can keep its own state, so a failover can bring back a key
-   that the primary disabled to contain a fault.
+   custodians read the state of each key it would fail over: each key in the
+   deployment's recorded access policy and each key-encryption key. They read
+   it on the primary where it can be read, and otherwise from a copy of the
+   module's log kept apart from it, such as the provider's audit trail, for a
+   disable, a scheduled deletion or a policy change since the last known-good
+   record. A key found disabled, scheduled for deletion or with a changed
+   policy is handled as `AccessDenied` above, whatever error the service saw:
+   how a disabled key surfaces is up to the product and its adapter, and it
+   can be `Failed`. Where neither the primary's state nor its log can be read,
+   record that, and fail that key over only if platform security accepts it. A
+   replica can keep its own state, so a failover can bring back a key that the
+   primary disabled to contain a fault.
 
    The failover is decided per key, but re-pointing in step 6 is per
    service: once a service uses the replica, it uses every key of its own
@@ -376,19 +375,19 @@ heartbeats.
    new master would give every derived key a different value with no error,
    and a policy widened in haste would let another workload use the key.
 
-   A tenant whose data may be processed only in the first region has its
-   data keys unwrapped in the second only if the processing-domain matrix
-   allows it ([Disaster recovery](../spec/architecture.md#disaster-recovery)).
-   The matrix arrives in Release 2; until it exists, the tenant's contract
-   or residency record decides, and the incident record names which was
-   read. Re-pointing a store is not per tenant: once a vault or content store uses
-   the replica, it unwraps through the replica every tenant's data keys
-   whose key-encryption key the replica holds. So where the matrix does not
-   allow it, before any store is re-pointed, the custodians disable that
-   tenant's key-encryption key on the replica under the quorum, a change
-   they can undo, or confirm that the replica holds no copy of it, and
-   record which. Only then tell that tenant that its vault releases and
-   stored-content reads wait for the first region.
+   A tenant whose data may be processed only in the first region has its data
+   keys unwrapped in the second only if the processing-domain matrix allows it
+   ([Disaster recovery](../spec/architecture.md#disaster-recovery)). The
+   matrix arrives in Release 2; until it exists, the tenant's contract or
+   residency record decides, and the incident record names which was read.
+   Re-pointing a store is not per tenant: once a vault or content store uses
+   the replica, it unwraps through the replica every tenant's data keys whose
+   key-encryption key the replica holds. So where the matrix does not allow
+   it, before any store is re-pointed, the custodians disable that tenant's
+   key-encryption key on the replica under the quorum, a change they can undo,
+   or confirm that the replica holds no copy of it, and record which. Only
+   then tell that tenant that its vault releases and stored-content reads wait
+   for the first region.
 
    Then the platform on-call points each service that uses the key manager
    at the replica, by the deployment's own configuration. Before re-pointing
@@ -403,31 +402,31 @@ heartbeats.
    the replica yet.
 
    A configuration change restarts a service in most deployments, and a
-   service that restarts without a key manager that answers it signs
-   nothing (What stops while it runs). So first confirm that the service can
-   reach the replica's endpoint from where it runs. Then re-point one
-   instance, and the rest only once the replica's log shows that one served
-   under the service's identity; the instances not yet re-pointed keep the
-   keys they hold. Where one configuration object drives every instance, a
-   change to it reaches them all: a change to a Kubernetes Deployment's pod
-   template replaces every pod, moving on as each new one reports ready.
-   There, re-point a one-instance copy of the service first, with a name of
-   its own and labels the Deployment's selector does not match, keeping the
-   service account and the labels the SPIRE registration selects on, so it
-   has the same workload identity. If the registration selects on a label
-   that the Deployment's selector also matches, the copy cannot keep both:
-   first have the SPIRE administrators add an entry with the same SPIFFE ID
-   that selects the copy by a label of its own, and record it, so it can be
-   removed once the incident closes. If the Deployment's strategy is
-   `Recreate`, which stops every pod before it starts any new one, no
-   setting below protects the old pods: once the copy serves, scale the copy
-   to carry the service's load, and only then change the Deployment. A
-   rollout stops by itself only where a pod that cannot get a certified key
-   or an unwrap fails its readiness check, and even then the default rolling
-   update (`maxUnavailable` of 25%) stops up to a quarter of the old pods,
-   which hold working keys, before it stalls. So when you change the Deployment itself, first set its
-   `maxUnavailable` to 0, with `maxSurge` above 0 as Kubernetes requires: a
-   change to the strategy replaces no pod.
+   service that restarts without a key manager that answers it signs nothing
+   (What stops while it runs). So first confirm that the service can reach the
+   replica's endpoint from where it runs. Then re-point one instance, and the
+   rest only once the replica's log shows that one served under the service's
+   identity; the instances not yet re-pointed keep the keys they hold. Where
+   one configuration object drives every instance, a change to it reaches them
+   all: a change to a Kubernetes Deployment's pod template replaces every pod,
+   moving on as each new one reports ready. There, re-point a one-instance
+   copy of the service first, with a name of its own and labels the
+   Deployment's selector does not match, keeping the service account and the
+   labels the SPIRE registration selects on, so it has the same workload
+   identity. If the registration selects on a label that the Deployment's
+   selector also matches, the copy cannot keep both: first have the SPIRE
+   administrators add an entry with the same SPIFFE ID that selects the copy
+   by a label of its own, and record it, so it can be removed once the
+   incident closes. If the Deployment's strategy is `Recreate`, which stops
+   every pod before it starts any new one, no setting below protects the old
+   pods: once the copy serves, scale the copy to carry the service's load, and
+   only then change the Deployment. A rollout stops by itself only where a pod
+   that cannot get a certified key or an unwrap fails its readiness check, and
+   even then the default rolling update (`maxUnavailable` of 25%) stops up to
+   a quarter of the old pods, which hold working keys, before it stalls. So
+   when you change the Deployment itself, first set its `maxUnavailable` to 0,
+   with `maxSurge` above 0 as Kubernetes requires: a change to the strategy
+   replaces no pod.
 
    Record the time of each action, which custodians approved each in the key
    manager, and the key manager's own log entries for them. If the key

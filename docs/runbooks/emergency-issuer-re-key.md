@@ -462,13 +462,14 @@ each verifier are then refused from the restarts until that verifier changes.
      | jq -r '"pods left: \(.items | length)", (.items[] | .metadata.name)'
    ```
 
-   If the saved Deployment already shows 0 replicas, because the Token
-   Service was stopped under step 2, the block prints `false` and scales
-   nothing. Then write the time of that stop, from the incident record, to
-   `replicas-stopped-at` yourself (`echo <time> >> "$EVIDENCE_DIR/replicas-stopped-at"`),
-   and set the count it ran before the stop, from the same record, in
-   `TS_REPLICAS`, which the second cutover block then uses:
-   `export TS_REPLICAS=<count>`. Never edit the saved file.
+   If the saved Deployment already shows 0 replicas, because the Token Service
+   was stopped under step 2, the block prints `false` and scales nothing. Then
+   write the time of that stop, from the incident record, to
+   `replicas-stopped-at` yourself
+   (`echo <time> >> "$EVIDENCE_DIR/replicas-stopped-at"`), and set the count
+   it ran before the stop, from the same record, in `TS_REPLICAS`, which the
+   second cutover block then uses: `export TS_REPLICAS=<count>`. Never edit
+   the saved file.
 
    Manual: while no replica runs, and recording the time of each, apply
    what step 6 prepared. In the key manager, move the subject-map and
@@ -565,13 +566,13 @@ each verifier are then refused from the restarts until that verifier changes.
     records of steps 3 and 8, counting each restart that its own
     `restartCount` shows, not a sidecar's
     (`.status.containerStatuses[] | select(.name == env.TS_CONTAINER)`),
-    accounts for exactly one signature, and each renewal of a working key, which a replica makes
-    before its 12 hours run out, for one. List every signature left over,
-    with its time and caller, because it certified a key someone else may
-    hold. The log must show the certificates of the replicas that step 8
-    started. If it does not, it does not record these signatures, or has not
-    caught up yet, and the review waits until it does. A copy of the key used
-    outside the key manager leaves no record there.
+    accounts for exactly one signature, and each renewal of a working key,
+    which a replica makes before its 12 hours run out, for one. List every
+    signature left over, with its time and caller, because it certified a key
+    someone else may hold. The log must show the certificates of the replicas
+    that step 8 started. If it does not, it does not record these signatures,
+    or has not caught up yet, and the review waits until it does. A copy of
+    the key used outside the key manager leaves no record there.
 
     Not yet available: listing the calls made with a token the Token Service
     never minted, which is how a forged token shows.

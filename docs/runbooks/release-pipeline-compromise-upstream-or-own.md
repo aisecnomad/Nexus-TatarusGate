@@ -81,7 +81,7 @@ known-good.
    gh api repos/aisecnomad/Nexus-TatarusGate/actions/workflows/slsa-provenance.yml --jq .state > "${EVIDENCE_DIR:?}/freeze-state" \
      && grep -x disabled_manually "$EVIDENCE_DIR/freeze-state" || echo "NOT FROZEN: the release workflow is not disabled" >&2
    gh run list --workflow slsa-provenance.yml --all --limit 100 --repo aisecnomad/Nexus-TatarusGate \
-     --json databaseId,status,conclusion,event,headBranch,headSha,createdAt,url > "${EVIDENCE_DIR:?}/release-runs.json.part" \
+     --json databaseId,attempt,status,conclusion,event,headBranch,headSha,createdAt,url > "${EVIDENCE_DIR:?}/release-runs.json.part" \
      && mv "$EVIDENCE_DIR/release-runs.json.part" "$EVIDENCE_DIR/release-runs.json" \
      && jq -r '"\(length) runs listed, the oldest created \(map(.createdAt) | min)"' "$EVIDENCE_DIR/release-runs.json" \
      && { jq -r '.[] | select(.status != "completed") | .databaseId' "$EVIDENCE_DIR/release-runs.json" \
@@ -90,27 +90,35 @@ known-good.
    ```
 
    The second command must print `disabled_manually`. The third prints how
-   many runs it listed and when the oldest was created, then cancels from
-   that listing; `gh` reports a cancel that fails. If the oldest run is not
-   earlier than the earliest time the compromise could have begun, raise
-   `--limit` and run the block again. `--all` makes `gh` include disabled
-   workflows when it looks one up by name; here the workflow is named by its
-   file, and the flag does no harm.
+   many runs it listed and when the oldest was created, then cancels from that
+   listing; `gh` reports a cancel that fails. If it listed as many runs as
+   `--limit` allows, 100 in the block, and the oldest is not earlier than the
+   earliest time the compromise could have begun, raise `--limit` and run the
+   block again. If it listed fewer, it listed every run. `--all` makes `gh`
+   include disabled workflows when it looks one up by name; here the workflow
+   is named by its file, and the flag does no harm.
 
    Save each run's archive and attestation now. The generator keeps a run's
    attestation for 5 days, and the workflow keeps its archive for 7, or less
    where the repository keeps artifacts for less, so some may expire while
    steps 3 and 4 run. The block below saves both for every run of the last
    8 days, each in an `artifacts-` directory named for the run; run again,
-   it skips the runs it has saved. A run reported as not saved has none
-   left, or the download failed: `gh`'s error above the report says which.
+   it skips the runs it has saved. It saves a run only once GitHub reports
+   it finished, because a run still in progress can have uploaded its
+   archive and not yet its attestation, and a saved run is never fetched
+   again. A run the cancels above have not stopped yet is reported as not
+   finished: run the block again once it has. A run reported as not saved
+   has none left, or the download failed: `gh`'s error above the report
+   says which.
 
    ```bash
    jq -r --arg since "$(date -u -d '8 days ago' +%Y-%m-%dT%H:%M:%SZ)" '.[] | select(.createdAt >= $since) | .databaseId' "${EVIDENCE_DIR:?}/release-runs.json" \
      | while read -r id; do
          [ -d "$EVIDENCE_DIR/artifacts-$id" ] && continue
+         [ "$(gh run view "$id" --repo aisecnomad/Nexus-TatarusGate --json status --jq .status)" = completed ] \
+           || { echo "ARTIFACTS NOT SAVED: run $id is not reported as finished" >&2; continue; }
          part=$(mktemp -d "$EVIDENCE_DIR/artifacts-$id.part-XXXXXX") \
-           && gh run download "$id" --repo aisecnomad/Nexus-TatarusGate --dir "$part" \
+           && { gh run download "$id" --repo aisecnomad/Nexus-TatarusGate --dir "$part" || { rmdir "$part" 2> /dev/null; false; }; } \
            && mv "$part" "$EVIDENCE_DIR/artifacts-$id" \
            || echo "ARTIFACTS NOT SAVED: run $id" >&2
        done
@@ -186,32 +194,97 @@ known-good.
 
    Manual: decide with platform security whether each container in
    `unknown-containers.tsv` is safe, and record why when it is. For one that
-   is not, have its image copied, by the digest in `unknown-containers.tsv`,
-   to a registry the attacker cannot write: once nothing runs the image, a
-   node may delete its copy, and an attacker who can write the registry can
-   delete that one. Stopping its workload deletes its pods, with their files
-   and memory. Where platform security wants those, isolate the pod first, as
-   step 3 of
-   [Suspected compromise of an enforcement point](suspected-compromise-of-an-enforcement-point.md#steps)
-   isolates a node: that takes the pod out of its workload, so it keeps
-   running for examination after the workload stops.
+   is not, before its workload is stopped, have its image copied to a
+   registry the attacker cannot write, by the full image ID in column 7 of
+   `unknown-containers.tsv` (`repository@sha256:...`): once nothing runs the
+   image, a node may delete its copy, and an attacker who can write the
+   registry may already have deleted that one. If the copy fails, or no
+   registry holds the image, such as one loaded on a host by hand, export it
+   on the node with the container runtime's own tool, such as
+   `ctr --namespace k8s.io images export FILE IMAGE` on a containerd host.
+   An image can carry secrets baked into it, so the export goes to the
+   platform's restricted forensic store, never into `$EVIDENCE_DIR`, which
+   records only its SHA-256. An export from a host whose runtime answer
+   differed (below) is evidence, not a trusted copy: snapshot that host's
+   disk as well.
+
+   Stopping its workload deletes its pods, with their files and memory.
+   Where platform security wants those, isolate a pod only for as long as
+   the capture takes, under all the conditions of step 3 of
+   [Suspected compromise of an enforcement point](suspected-compromise-of-an-enforcement-point.md#steps):
+   cordon its host first, and taint it as that step does if the pod belongs
+   to a DaemonSet, whose replacement would otherwise start on the same host;
+   apply the isolating policy before the pod gives up its labels; and
+   confirm the isolation from outside the pod, an outbound connection to an
+   internet address included, from a pod that carries only the isolated
+   label. The checks open new connections only, and many network plugins
+   let a connection that was open before a policy carry on, so unless you
+   know that yours cuts them, the isolation is not confirmed. Then, or when
+   any check fails, snapshot the cordoned host's disk, which holds the
+   container's writable layer and its `emptyDir` volumes, and its memory
+   where the platform allows, into the forensic store, delete the pod with
+   platform security's approval, and record what was lost with it. Removing
+   its labels takes the pod out of its workload, which starts a replacement
+   from the same image, so stop the workload right after, with the block
+   below. Record each isolated pod in `isolated.tsv`, one line each,
+   separated by tabs: the time, the cluster's context, the namespace, the
+   pod, its UID from `pods.json`, the digest, how its isolation was
+   confirmed from outside, and how connections open before it were handled.
+
+   Every isolated pod is deleted once its capture is done, and before step
+   5: a running pod still receives new values without the network (step 5).
+   Delete it with the line below, which records the deletion in
+   `stopped.tsv` like any other stop, so that the exit check wants a listing
+   taken after it:
+
+   ```bash
+   export STOP_CONTEXT=CONTEXT-OF-THE-LISTING STOP_NAMESPACE=NAMESPACE-FROM-THE-LISTING ISOLATED_POD=POD-FROM-ISOLATED-TSV
+   awk -F '\t' -v c="${STOP_CONTEXT:?}" -v n="${STOP_NAMESPACE:?}" -v p="${ISOLATED_POD:?}" '$2 == c && $3 == n && $4 == p { f = 1 } END { exit !f }' "${EVIDENCE_DIR:?}/isolated.tsv" \
+     && kubectl delete pod "$ISOLATED_POD" --namespace "$STOP_NAMESPACE" --context "$STOP_CONTEXT" \
+     && printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$STOP_CONTEXT" "$STOP_NAMESPACE" "pod/$ISOLATED_POD" "$EVIDENCE_DIR/isolated.tsv" | tee -a "$EVIDENCE_DIR/stopped.tsv" \
+     || echo "NOT DELETED: $ISOLATED_POD in $STOP_NAMESPACE on $STOP_CONTEXT, or not in isolated.tsv" >&2
+   ```
 
    Stop a workload by scaling it to zero with the block below, which saves
    its definition first and records the stop in `stopped.tsv`; scaling it up
-   again undoes it. `pods.json` names only a pod's immediate owner. For a
-   ReplicaSet, stop the Deployment that owns it, because the Deployment would
-   scale the ReplicaSet up again;
-   `kubectl get replicaset NAME --namespace NS --context "$KUBE_CONTEXT" --output jsonpath='{.metadata.ownerReferences[*].name}'`
-   names it.
+   again undoes it. The decision to stop comes after every cluster is
+   listed, and another cluster can run a healthy workload of the same name,
+   so the block names the cluster again, in `STOP_CONTEXT`. It takes that
+   cluster's last listing from `fleet-check.log`, and stops nothing unless
+   the context still reaches the API server that the listing recorded, and
+   the workload owns a pod of that listing that runs a container that is not
+   known-good. `pods.json` names only a pod's immediate owner, so for a
+   ReplicaSet the block asks the cluster for the Deployment that owns it,
+   which would scale the ReplicaSet up again. The example values name
+   nothing, so the block stops nothing if pasted unedited.
 
    ```bash
-   export STOP_NAMESPACE=shop                 # the namespace of a workload that runs a container found not safe
-   export STOP_WORKLOAD=deployment/checkout   # that workload, as deployment/NAME or statefulset/NAME
-   f=$(mktemp "${FLEET_DIR:?run the listing above first}/workload-XXXXXX") \
-     && kubectl get "${STOP_WORKLOAD:?}" --namespace "${STOP_NAMESPACE:?}" --context "${KUBE_CONTEXT:?}" --output yaml > "$f" \
-     && kubectl scale "$STOP_WORKLOAD" --namespace "$STOP_NAMESPACE" --context "$KUBE_CONTEXT" --replicas=0 \
-     && printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$KUBE_CONTEXT" "$STOP_NAMESPACE" "$STOP_WORKLOAD" "$f" | tee -a "$EVIDENCE_DIR/stopped.tsv" \
-     || echo "NOT STOPPED: $STOP_WORKLOAD in $STOP_NAMESPACE" >&2
+   export STOP_CONTEXT=CONTEXT-OF-THE-LISTING             # the cluster's kubectl context, as in fleet-check.log
+   export STOP_NAMESPACE=NAMESPACE-FROM-THE-LISTING       # the namespace of a workload that runs a container found not safe
+   export STOP_WORKLOAD=deployment/NAME-FROM-THE-LISTING  # that workload, as deployment/NAME or statefulset/NAME
+   FLEET_DIR=$(grep -F " context ${STOP_CONTEXT:?}, server " "${EVIDENCE_DIR:?}/fleet-check.log" | tail -n 1 | sed 's/.*, in //')
+   if ! { [ -n "$FLEET_DIR" ] && grep -qxF -- "$STOP_CONTEXT" "$FLEET_DIR/context" \
+          && [ "$(kubectl config view --minify --context "$STOP_CONTEXT" --output jsonpath='{.clusters[0].cluster.server}')" = "$(cat "$FLEET_DIR/server")" ]; }; then
+     echo "NOT STOPPED: no listing of $STOP_CONTEXT in fleet-check.log, or the context now reaches another API server" >&2
+   elif ! awk -F '\t' -v n="${STOP_NAMESPACE:?}" '$1 == n { print $2 }' "$FLEET_DIR/unknown-containers.tsv" \
+          | jq -R -r -s --arg ns "$STOP_NAMESPACE" --slurpfile pods "$FLEET_DIR/pods.json" \
+              '(split("\n") - [""]) as $names | $pods[0].items[] | select(.metadata.namespace == $ns and (.metadata.name as $n | any($names[]; . == $n))) | .metadata.ownerReferences[]? | select(.controller) | "\(.kind | ascii_downcase)/\(.name)"' \
+          | sort -u | while read -r owner; do
+              case $owner in
+                replicaset/*) kubectl get "$owner" --namespace "$STOP_NAMESPACE" --context "$STOP_CONTEXT" \
+                                --output jsonpath='{range .metadata.ownerReferences[?(@.controller==true)]}{.kind}/{.name}{"\n"}{end}' \
+                                | tr '[:upper:]' '[:lower:]';;
+                *) echo "$owner";;
+              esac
+            done | grep -qxF -- "${STOP_WORKLOAD:?}"; then
+     echo "NOT STOPPED: $STOP_WORKLOAD owns no pod in $FLEET_DIR that runs a container that is not known-good in $STOP_NAMESPACE" >&2
+   else
+     f=$(mktemp "$FLEET_DIR/workload-XXXXXX") \
+       && kubectl get "$STOP_WORKLOAD" --namespace "$STOP_NAMESPACE" --context "$STOP_CONTEXT" --output yaml > "$f" \
+       && kubectl scale "$STOP_WORKLOAD" --namespace "$STOP_NAMESPACE" --context "$STOP_CONTEXT" --replicas=0 \
+       && printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$STOP_CONTEXT" "$STOP_NAMESPACE" "$STOP_WORKLOAD" "$f" | tee -a "$EVIDENCE_DIR/stopped.tsv" \
+       || echo "NOT STOPPED: $STOP_WORKLOAD in $STOP_NAMESPACE on $STOP_CONTEXT" >&2
+   fi
    ```
 
    Manual: stop any other kind of workload by hand, after saving its
@@ -227,14 +300,19 @@ known-good.
    recorded and escalated to that component's owner instead, because
    stopping it can take the cluster down; if its owner does not find it safe,
    the incident commander decides how to contain it, such as by isolating its
-   hosts as below. Then run the listing again: what you stopped must be gone
-   from it.
+   hosts as below. Then run the listing again, with that cluster's context:
+   what you stopped, and every isolated pod, must be gone from it. That
+   shows that the unsafe pods are gone, not that nothing else was stopped:
+   `stopped.tsv` records what was.
 
    A compromised host's kubelet can misreport what it runs. Manual: on a
    sample of hosts, and on every host named in `unknown-containers.tsv`, list
-   the image digest of each running container with the container runtime's
-   own tool, such as `crictl ps` and `crictl inspect` on a containerd host,
-   and compare them with the known-good list. That check goes around the
+   the image digest of each running container with the container runtime's own
+   tool, such as `crictl ps` and `crictl inspect` on a containerd host, and
+   compare them with the known-good list. Record each host checked in
+   `host-check.tsv`, one line each, separated by tabs: the time, the cluster's
+   context, the host, whether its answer matched the cluster's, and for one
+   that did not, what was done with it, as below. That check goes around the
    kubelet but not around a compromised runtime, so treat a host whose answer
    differs from the cluster's as compromised. Cordon it, cut it off at the
    network layer (its cloud security group or a host firewall), snapshot its
@@ -274,25 +352,30 @@ known-good.
    Run it on the machine that ran step 2, which saved the archive and the
    attestation it checks, from the root of a fresh clone of the repository,
    made for this step, whose `origin` is the repository itself, not a fork.
-   The host needs Linux x86_64, `bash`, `git`, `gh`, `jq`, `curl`,
-   `sha256sum`, `tar` and `python3`, and outbound HTTPS to GitHub, including
-   `api.github.com` and the hosts it sends downloads to, and to the public
-   Sigstore services that `slsa-verifier` contacts to check the signature.
-   Where outbound traffic is restricted, try steps 2 and 4 from that host in
-   a drill before an incident needs them. The block runs in a subshell, so
-   your shell keeps its variables. The subshell stops at the first preparing
-   command that fails, so nothing runs after a failed fetch or a download
-   whose hash does not match; then all three checks run, and each records
-   its result. It fetches the clone's full history, so the release condition
-   does not misread a shallow clone. It copies `tools/ci` out of the trusted
-   commit with `git archive`, which reads the commit from Git's object store,
-   so edits in your working copy cannot change what runs. A clone's own
-   settings can still change what Git reads, through replacement refs and
-   attribute files: that is why the clone is fresh, and the block also turns
-   replacement refs off. It takes the release's tag and commit from the run's
+   The host needs Linux x86_64, `bash`, `git` 2.32 or later, `gh`, `jq`,
+   `curl`, `sha256sum`, `tar` and `python3`, and outbound HTTPS to GitHub,
+   including `api.github.com` and the hosts it sends downloads to, and to the
+   public Sigstore services that `slsa-verifier` contacts to check the
+   signature. Where outbound traffic is restricted, try steps 2 and 4 from
+   that host in a drill before an incident needs them. The block runs in a
+   subshell, so your shell keeps its variables. The subshell stops at the
+   first preparing command that fails, so nothing runs after a failed fetch or
+   a download whose hash does not match; then all three checks run, and each
+   records its result. It fetches the clone's full history, so the release
+   condition does not misread a shallow clone. It copies `tools/ci` out of the
+   trusted commit with `git archive`, which reads the commit from Git's object
+   store, so edits in your working copy cannot change what runs. Git's
+   settings can still change what `git archive` writes: the clone's own,
+   through replacement refs and attribute files, and your account's and the
+   system's, through attribute files and filter drivers. The control is the
+   last check: the block compares each file it wrote with the hash the trusted
+   commit records, and stops on one that differs. To remove the usual causes
+   of such a stop, the clone is fresh, and the block turns replacement refs
+   off and runs `git archive` without your account's and the system's settings
+   and attribute files. It takes the release's tag and commit from the run's
    record, never from the attestation, and checks the copies that step 2
-   saved. Each run writes a new `release-check-*` directory, with the
-   verifier downloaded into it afresh.
+   saved. Each run writes a new `release-check-*` directory, with the verifier
+   downloaded into it afresh.
 
    ```bash
    export RUN_ID=12345678901                                         # a suspect run's databaseId, from release-runs.json
@@ -304,8 +387,7 @@ known-good.
        || stop "RUN_ID must be a run's number, and VERIFIER_COMMIT a full 40-hex commit"
      repo=aisecnomad/Nexus-TatarusGate
      saved="${EVIDENCE_DIR:?run the setup in README.md first}/artifacts-$RUN_ID"
-     out="$EVIDENCE_DIR/release-check-$RUN_ID-$(date -u +%Y%m%dT%H%M%SZ)"
-     mkdir "$out"
+     out=$(mktemp -d "$EVIDENCE_DIR/release-check-$RUN_ID-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
      gh run view "$RUN_ID" --repo "$repo" --json databaseId,event,headBranch,headSha,status,conclusion,createdAt,url > "$out/run.json"
      event=$(jq -r .event "$out/run.json")
      tag=$(jq -r .headBranch "$out/run.json")
@@ -322,7 +404,13 @@ known-good.
      git merge-base --is-ancestor "$VERIFIER_COMMIT" origin/main || stop "VERIFIER_COMMIT is not on main"
      git merge-base --is-ancestor b09899f05e2510b60fee72e8e065fedbd9436fb5 "$VERIFIER_COMMIT" \
        || stop "VERIFIER_COMMIT does not contain b09899f, so its release_gate.py cannot take --commit"
-     git archive "$VERIFIER_COMMIT" tools/ci | tar -x -C "$out"
+     printf '%s\n' 2.32 "$(git version | awk '{ print $3 }')" | sort -V -C || stop "git is older than 2.32, which ignores GIT_CONFIG_GLOBAL"
+     GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.attributesFile=/dev/null archive "$VERIFIER_COMMIT" tools/ci | tar -x -C "$out"
+     git ls-tree -r "$VERIFIER_COMMIT" tools/ci > "$out/tools-ci.tree"
+     while read -r mode type hash path; do
+       [ "$type" = blob ] && [ "$(git hash-object --no-filters "$out/$path")" = "$hash" ] \
+         || stop "$path as extracted is not the file $VERIFIER_COMMIT records (mode $mode)"
+     done < "$out/tools-ci.tree"
      "$out/tools/ci/fetch_slsa_verifier.sh" "$out/bin"
      source "$out/tools/ci/read_lock.sh"
      read_lock "$out/tools/ci/release.lock" RELEASE_
@@ -350,14 +438,19 @@ known-good.
    `slsa-verifier`, read the reason before you call a failure a refusal: a
    network error or an unreachable Sigstore service means it could not run.
    The release condition needs the release's commit. When main, fetched in
-   full, does not contain it and origin no longer serves it, the commit is
-   not on main, so `results.txt` records the release condition's refusal
-   without running the script. If the block stops, nothing was checked:
-   `step 4 complete` is its last line only when every check has a result.
-   Two stops are outcomes to record rather than causes to fix: a run that is
-   not a tag push is not a release, and a release whose archive or
-   attestation step 2 could not save is not verifiable, whether they expired
-   or the run never made them; `run.json` gives the run's conclusion.
+   full, does not contain it and origin no longer serves it, the commit is not
+   on main, so `results.txt` records the release condition's refusal without
+   running the script. If the block stops, nothing was checked:
+   `step 4 complete` is its last line only when every check has a result. A
+   stop because an extracted file is not the one the trusted commit records
+   means that something on this host changes what Git writes: record it, and
+   look for an attributes file or a wrapper around `git` on this host. Only if
+   none explains it, run step 4 on another host, with a copy of step 2's
+   `artifacts-` directories. Two stops are outcomes to record rather than
+   causes to fix: a run that is not a tag push is not a release, and a release
+   whose archive or attestation step 2 could not save is not verifiable,
+   whether they expired or the run never made them; `run.json` gives the run's
+   conclusion.
 
    A pass shows that the release came from the pinned builder, repository
    and tag, at a commit main contains. It does not clear a release built in
@@ -379,19 +472,44 @@ known-good.
    by hand: the secrets its workflows and pods are given, the tokens its
    service accounts can obtain, and anything it could read on its hosts.
    Rotate them once step 2 is done, the identity the compromise used has
-   lost its access, and every workload that step 3 found not safe is
-   stopped, so that no new value reaches the attacker or an affected
-   artifact: a Secret mounted as a volume is updated in pods that still run.
-   For each one, issue a new value and record its issue time, which must be
-   later than the start of this runbook. Once everything that uses it has the
-   new value, revoke or disable the previous value, which cannot be undone,
-   with platform security's approval. For a credential known to have been
-   used or copied by the attacker, platform security can approve revoking
-   the previous value at once, before everything has the new one, and
-   accept the outage that causes. Keep proof in `$EVIDENCE_DIR` that the
-   previous value is refused: the refused response with the credential's
-   identifier or fingerprint, never its value, or the issuer's record that it
-   is revoked.
+   lost its access, every workload that step 3 found not safe is stopped,
+   and every pod that step 3 isolated is deleted, so that no new value
+   reaches the attacker or an affected artifact. A running pod receives new
+   values without the network, so an isolated pod that still runs is not
+   enough: the kubelet updates a Secret mounted as a volume, a controller
+   that fills Secrets from an external store (External Secrets Operator, a
+   Vault or cloud secret-manager sync) rewrites one under its old name, a
+   CSI secret driver with rotation writes into the mount, and the kubelet
+   renews the pod's service-account token whenever an account of that name
+   exists, `default` included, which Kubernetes recreates within seconds.
+   Deleting the pod also ends the API server's acceptance of every token
+   bound to it.
+
+   A token the pod held for another audience, such as a cloud provider's, is
+   checked only against the cluster's signing keys, and a copy of it stays
+   valid until it expires, the pod deleted or not. For each such token, record
+   its expiry from the projected volume's `expirationSeconds` in the listing's
+   `pods.json`, and remove at the cloud side the trust for its subject, such
+   as the IAM role's trust for `system:serviceaccount:NS:NAME` or the Workload
+   Identity binding, or wait for it to expire. Issue no new value that cloud
+   identity can read until then, and keep the trust change as the proof that
+   the token is refused.
+
+   For each credential, issue a new value and record its issue time. It
+   must be later than the time in `started-at` and later than every stop in
+   `stopped.tsv` of a workload or pod that could read the credential; the
+   latest is the last line that
+   `cut -f 1 "$EVIDENCE_DIR/stopped.tsv" | sort | tail -n 1` prints. Once
+   everything that uses it has the new value, revoke or disable the
+   previous value, which cannot be undone, with platform security's
+   approval. Revoking a credential known to have been used or copied by the
+   attacker does not wait for the conditions above, because revoking issues
+   no new value: with platform security's approval, revoke its previous
+   value as soon as it is identified, before everything has the new one,
+   and accept the outage that causes; issue its new value once the
+   conditions hold. Keep proof in `$EVIDENCE_DIR` that the previous value is
+   refused: the refused response with the credential's identifier or
+   fingerprint, never its value, or the issuer's record that it is revoked.
 
 6. Manual: once the exit check passes, unfreeze: release engineering and
    platform security both agree, record both names, and re-enable the
@@ -401,8 +519,9 @@ known-good.
 ## Exit check
 
 The exit check reads what every step wrote. If step 3 ran on another
-machine than steps 2 and 4, copy `fleet-check.log`, `stopped.tsv` and each
-`fleet-*` directory into this `EVIDENCE_DIR` first.
+machine than steps 2 and 4, copy `fleet-check.log`, `stopped.tsv`,
+`isolated.tsv`, `host-check.tsv` and each `fleet-*` directory into this
+`EVIDENCE_DIR` first.
 
 - For every cluster in the fleet, its last line in `fleet-check.log` was
   written after the last stop that `stopped.tsv` records for that cluster's
@@ -410,14 +529,29 @@ machine than steps 2 and 4, copy `fleet-check.log`, `stopped.tsv` and each
   `unknown-digests.txt` is recorded as safe, by platform security or, for a
   platform component, by its owner; or, for a platform component its owner
   did not find safe, as contained in the way the incident commander decided.
+  Every pod in `isolated.tsv` has a `pod/` line in `stopped.tsv`: it was
+  deleted once its capture was done.
+- For every cluster, `host-check.tsv` records the runtime check of step 3
+  on a sample of its hosts and on every host named in one of its
+  `unknown-containers.tsv` files. Every host whose answer differed is
+  recorded as cordoned, cut off and snapshotted, with platform security's
+  decision on draining and rebuilding it.
 - Every component outside Kubernetes has a recorded digest check.
 - The block below, run now, prints `FROZEN`: the release workflow is
-  disabled and no run of it is unfinished. It also lists the runs created
-  since step 2's listing. If there are any, run step 2 again, so that its
-  listing and saved files include them, and check each with step 4.
+  disabled, no run of it is unfinished, and no run was created or re-run
+  since step 2's listing. Otherwise it lists each run whose number is new,
+  or whose attempt is not the one step 2 listed. A disabled workflow starts
+  no run, so such a run means that the workflow was enabled, or a run
+  re-run, during the incident, or that a tag push just before the disable
+  created it after step 2's listing: GitHub's audit log says which. Treat
+  it as part of the compromise until it is explained. Then run step 2
+  again, so that its listing and saved files include the run, and check it
+  with step 4.
 - Every credential on the list from step 5 has an issue time later than the
-  time in `started-at`, and its previous value is refused, with the proof
-  kept.
+  time in `started-at` and than every stop in `stopped.tsv` of a workload or
+  pod that could read it, no new value was issued that a cloud identity
+  could read while a token for it from step 5 was still trusted, and its
+  previous value is refused, with the proof kept.
 - For the project's own pipeline, each suspect release passed every check in
   step 4 or was refused by at least one, with each check's output kept in its
   `release-check-*` directory; a check that could not run was fixed and run
@@ -429,11 +563,12 @@ machine than steps 2 and 4, copy `fleet-check.log`, `stopped.tsv` and each
 d=$(mktemp -d "${EVIDENCE_DIR:?}/exit-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX") \
   && gh api repos/aisecnomad/Nexus-TatarusGate/actions/workflows/slsa-provenance.yml --jq .state > "$d/freeze-state" \
   && gh run list --workflow slsa-provenance.yml --all --limit 100 --repo aisecnomad/Nexus-TatarusGate \
-       --json databaseId,status,conclusion,event,headBranch,headSha,createdAt,url > "$d/release-runs.json" \
+       --json databaseId,attempt,status,conclusion,event,headBranch,headSha,createdAt,url > "$d/release-runs.json" \
   && grep -qx disabled_manually "$d/freeze-state" \
   && jq -e 'length > 0 and all(.status == "completed")' "$d/release-runs.json" > /dev/null \
-  && jq -r --slurpfile listed "$EVIDENCE_DIR/release-runs.json" '[.[].databaseId] - [$listed[0][].databaseId] | "runs created since step 2: \(length) \(map(tostring) | join(" "))"' "$d/release-runs.json" \
-  && echo "FROZEN: the release workflow is disabled and no run of it is unfinished, in $d" \
+  && jq -r --slurpfile listed "$EVIDENCE_DIR/release-runs.json" '([.[] | {databaseId, attempt}] - [$listed[0][] | {databaseId, attempt}])[] | "\(.databaseId) attempt \(.attempt)"' "$d/release-runs.json" > "$d/new-runs.txt" \
+  && { [ ! -s "$d/new-runs.txt" ] || { echo "runs created or re-run since step 2: $(paste -s -d ',' "$d/new-runs.txt")" >&2; false; }; } \
+  && echo "FROZEN: the release workflow is disabled, no run of it is unfinished, and none was created or re-run since step 2, in $d" \
   || echo "NOT SHOWN FROZEN: read the files in $d" >&2
 ```
 
