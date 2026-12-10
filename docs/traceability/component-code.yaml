@@ -134,10 +134,16 @@ components:
     level: library
     crates:
     - tatarus-inspection
+    - tatarus-inspection-service
     note: Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed
       window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data
       zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking.
-      No GPU/ONNX classifier inference or cloud guardrail HTTP connectors yet.
+      tatarus-inspection-service adds the Engine's side of the service as a sans-I/O library with no
+      transport and no caller yet. It has a strictly parsed request and reply bound to the request and the
+      detector pin, the 250 ms deadline of each direction, the circuit breaker, what a miss does to a call
+      (six always-503 classes, an unset route refuses, pass_tainted taints a clean tree) and the bounded
+      sample of low-risk calls for the deep path with its miss measurement and Wilson interval. No
+      fast-path service process, GPU/ONNX classifier inference or cloud guardrail HTTP connectors yet.
   deep-path:
     level: primitives
     crates:

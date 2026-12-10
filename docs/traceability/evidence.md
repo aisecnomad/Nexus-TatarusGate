@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 393 of 3,889 requirements have an entry (350 of 2,757 security-critical): 4 full and 389 partial, over 828 named tests.
+Branch `main`. 400 of 3,889 requirements have an entry (354 of 2,757 security-critical): 4 full and 396 partial, over 917 named tests.
 
 ## By section
 
@@ -25,7 +25,7 @@ Branch `main`. 393 of 3,889 requirements have an entry (350 of 2,757 security-cr
 | Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 25 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
-| Inspection | INS | 248 | 0 | 12 |
+| Inspection | INS | 248 | 0 | 13 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 37 |
@@ -34,11 +34,11 @@ Branch `main`. 393 of 3,889 requirements have an entry (350 of 2,757 security-cr
 | Key management | KEY | 146 | 0 | 9 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 27 |
-| Deployment, availability and performance | DEP | 310 | 0 | 34 |
+| Deployment, availability and performance | DEP | 310 | 0 | 39 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 41 |
+| Roadmap | RMP | 171 | 0 | 42 |
 
 ## The entries
 
@@ -2908,6 +2908,46 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-inspection::lib::router::tests::fast_only_is_forbidden_on_code_execution_and_financial_routes`
 
+### INS-139: A sample of low-risk traffic goes to the deep path off the request path
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** A sample of the calls the fast path passed on a route that uses the deep path on risk is picked by a keyed hash of the call's digest, so the agent cannot tell which calls are sampled and a call is picked or not the same way every time. A route set to `fast_only` or `deep_always`, a call the router escalated and a call the fast path restricted are never in the sample. The sample is queued after the call has been decided, in a bounded queue that never blocks: a full queue, a tenant over its share, a call that waited too long and a call a worker never answered are dropped and counted, and every selected call is accounted for. The verdict a worker returns is counted and has no way back to the call: a test drives a sampled call to a verdict that disagrees with the fast path and the call's outcome, receipt fields and taint are unchanged, and a `compile_fail` doctest in `sample.rs` shows that an `AuditVerdict` cannot be turned into an `InspectionAction`. The report gives the share of audited calls the auditor found not aligned or was unsure of, with the sample size and a 95% Wilson interval checked against a floating-point reference, and it says these are disagreements with the auditor and not proven misses.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. That the latency of a sampled call does not differ from an unsampled one is not shown: no call was timed, and the property to measure is that of the Engine that enqueues, which does not exist here. No deep path, auditor or worker exists: verdicts are given to the queue by the test. The specification names no rate (`INS-Q5`) and the crate has no default. The sample is only as unbiased as the draw and as complete as the queue lets it be, and the report counts what was shed; it is held in memory and is lost on restart. A sampled audit has no `EscalationTrigger` variant on `main` to name it. The auditor is a model with its own error rate, so a disagreement is a lead and not a proven miss. Where the specification is silent the crate chose, and the choices are in its crate documentation: an open breaker is a miss; a miss on a tree that is not known to be clean is refused even on a `pass_tainted` route; an unset `inspection.fastPathOnMiss` is read as "refuse" (`DEP-Q17`); the breaker needs ten calls in the window and stays open for five seconds; the sample rate has no default (`INS-Q5`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-inspection-service::suite::sample::a_rate_is_from_one_to_ten_thousand_basis_points`
+- `tatarus-inspection-service::suite::sample::only_calls_the_router_kept_and_the_fast_path_passed_on_a_deep_on_risk_route_are_eligible`
+- `tatarus-inspection-service::suite::sample::a_selected_call_is_known_by_the_digest_of_the_call`
+- `tatarus-inspection-service::suite::sample::a_rate_of_ten_thousand_selects_every_eligible_call`
+- `tatarus-inspection-service::suite::sample::the_share_selected_matches_the_rate`
+- `tatarus-inspection-service::suite::sample::a_rate_of_one_in_ten_thousand_selects_few`
+- `tatarus-inspection-service::suite::sample::a_call_selected_at_a_rate_is_selected_at_every_higher_rate`
+- `tatarus-inspection-service::suite::sample::the_choice_for_a_call_is_the_same_every_time`
+- `tatarus-inspection-service::suite::sample::the_choice_depends_on_the_key`
+- `tatarus-inspection-service::suite::sample::a_full_queue_drops_the_new_call_and_counts_it`
+- `tatarus-inspection-service::suite::sample::one_tenant_cannot_take_more_than_its_share`
+- `tatarus-inspection-service::suite::sample::workers_may_hold_only_so_many_calls_at_once`
+- `tatarus-inspection-service::suite::sample::a_result_is_counted_once_and_only_for_a_call_a_worker_has`
+- `tatarus-inspection-service::suite::sample::a_call_waiting_past_the_age_limit_is_given_up_on`
+- `tatarus-inspection-service::suite::sample::a_call_a_worker_never_answers_is_counted_unanswered_and_frees_the_worker`
+- `tatarus-inspection-service::suite::sample::the_report_counts_what_became_of_every_selected_call`
+- `tatarus-inspection-service::suite::sample::a_clock_that_runs_backwards_does_not_age_a_call_early`
+- `tatarus-inspection-service::lib::sample::tests::the_draw_spans_zero_to_9999`
+- `tatarus-inspection-service::lib::sample::tests::a_call_is_selected_when_its_draw_is_below_the_rate_and_not_when_it_equals_it`
+- `tatarus-inspection-service::lib::sample::tests::the_draw_is_the_keyed_hash_of_the_domain_and_the_call`
+- `tatarus-inspection-service::lib::sample::tests::a_tenant_with_nothing_queued_is_not_remembered`
+- `tatarus-inspection-service::suite::properties::every_selected_call_is_accounted_for_and_the_bounds_hold`
+- `tatarus-inspection-service::suite::properties::what_is_dropped_is_never_audited`
+- `tatarus-inspection-service::suite::properties::the_sample_at_a_lower_rate_is_inside_the_sample_at_a_higher_one`
+- `tatarus-inspection-service::suite::measure::the_interval_matches_a_floating_point_reference_within_a_basis_point`
+- `tatarus-inspection-service::suite::measure::the_interval_is_never_narrower_than_the_true_one_for_any_small_sample`
+- `tatarus-inspection-service::suite::measure::the_point_estimate_is_rounded_to_the_nearest_basis_point`
+- `tatarus-inspection-service::suite::measure::ten_calls_with_no_disagreement_cannot_rule_out_a_quarter`
+- `tatarus-inspection-service::suite::measure::an_empty_measurement_reports_zeros_and_no_rate`
+- `tatarus-inspection-service::suite::scenario::a_sampled_verdict_is_measured_and_changes_nothing_about_the_call`
+
 ### INS-153: The auditor is from a different model family from the agent's
 
 Partial; security-critical; components at level library, primitives.
@@ -4453,6 +4493,114 @@ Tests:
 - `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
 - `tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds`
 
+### DEP-133: The fast-path service's deadline is 250 ms in each direction
+
+Partial; not security-critical; components at level library.
+
+**Shows.** The deadline of a fast-path check is 250 ms for the request and 250 ms for the response, each tunable and never zero. A check answered 240 ms after it began is used and one answered 260 ms after is a miss, in each direction, and an answer at exactly the deadline is late. A late reply is not read even when it is valid, and a clock that runs backwards makes the check late. The miss is then refused at gate 6 for the request and at gate 8 for the response.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. The delays are times handed to the function, so no check really waited 240 ms or 260 ms; the timer that fires at the deadline is the Engine's and is not here. The 250 ms was not measured against a service, and the 100 ms exit-gate figures are not measured.
+
+Tests:
+- `tatarus-inspection-service::suite::deadline::the_specified_deadline_is_250_ms_in_each_direction`
+- `tatarus-inspection-service::suite::deadline::an_answer_at_240_ms_is_in_time_and_one_at_260_ms_is_late_in_each_direction`
+- `tatarus-inspection-service::suite::deadline::the_deadline_itself_is_late`
+- `tatarus-inspection-service::suite::deadline::an_answer_with_no_delay_is_in_time`
+- `tatarus-inspection-service::suite::deadline::each_direction_keeps_its_own_deadline`
+- `tatarus-inspection-service::suite::deadline::a_deadline_of_no_length_is_refused_in_either_direction`
+- `tatarus-inspection-service::suite::client::an_answer_at_240_ms_is_used_and_one_at_260_ms_is_a_miss_in_each_direction`
+- `tatarus-inspection-service::suite::client::the_deadline_is_applied_at_the_millisecond`
+- `tatarus-inspection-service::suite::client::each_direction_uses_its_own_deadline`
+- `tatarus-inspection-service::suite::client::a_late_reply_is_not_read_even_when_it_is_valid`
+- `tatarus-inspection-service::suite::client::a_clock_that_runs_backwards_makes_the_check_late`
+- `tatarus-inspection-service::suite::scenario::a_slow_service_is_refused_at_the_gate_that_asked_in_each_direction`
+
+### DEP-134: A fast-path miss gives 503 on high-impact, egress, model, memory-write, tier 2 or 3 and MNPI routes
+
+Partial; security-critical; components at level library.
+
+**Shows.** When a fast-path check misses (the service is down, it answered late, its reply was refused, or the breaker was open and nothing was sent), a call in any of the six classes (a high-impact action, external egress, a model route, a memory write, a destination of trust tier 2 or 3, an MNPI-governed route) is refused with the core `DependencyUnavailable` reason, a 503 with `Retry-After`, whatever the route sets: the same on a route that sets `pass_tainted` with a clean tree and on a route that sets nothing. A destination with no recorded tier is read as untrusted. A call in several classes names all of them. The tree is not tainted in place of the refusal. The rules agree with a separate plain statement of them over every combination of facts, route setting and tree taint.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. That no content reaches a model, a tool or a memory store is the pipeline's to enforce from the outcome; this crate only decides it. The facts about a call (high-impact, egress, tier, MNPI) are supplied by the caller from the Registry and the route, and are not derived or checked here. In the response direction the call has usually run already, so a 503 that invites a retry is the pipeline's idempotency problem. Where the specification is silent the crate chose, and the choices are in its crate documentation: an open breaker is a miss; a miss on a tree that is not known to be clean is refused even on a `pass_tainted` route; an unset `inspection.fastPathOnMiss` is read as "refuse" (`DEP-Q17`); the breaker needs ten calls in the window and stays open for five seconds; the sample rate has no default (`INS-Q5`). None of these is a maintainer decision yet.
+
+Tests:
+- `tatarus-inspection-service::suite::miss::the_benign_call_is_in_none_of_the_six_classes`
+- `tatarus-inspection-service::suite::miss::each_of_the_six_classes_is_refused_on_a_route_that_passes_on_a_miss`
+- `tatarus-inspection-service::suite::miss::each_of_the_six_classes_is_refused_on_a_route_that_sets_nothing`
+- `tatarus-inspection-service::suite::miss::the_six_classes_are_the_six_the_specification_names`
+- `tatarus-inspection-service::suite::miss::a_refusal_is_a_503_with_retry_after_at_the_gate_that_asked`
+- `tatarus-inspection-service::suite::miss::a_call_that_is_in_several_classes_names_all_of_them`
+- `tatarus-inspection-service::suite::miss::a_destination_is_strict_from_tier_2_and_a_missing_tier_is_untrusted`
+- `tatarus-inspection-service::suite::miss::the_rules_agree_with_a_plain_statement_of_them_for_every_combination`
+- `tatarus-inspection-service::suite::scenario::a_service_that_is_down_refuses_the_six_classes_and_recovers`
+- `tatarus-inspection-service::suite::scenario::a_slow_service_is_refused_at_the_gate_that_asked_in_each_direction`
+- `tatarus-inspection-service::suite::client::an_open_breaker_sends_nothing_and_a_probe_that_succeeds_ends_the_outage`
+
+### DEP-135: A fast-path miss gives 503 on every other route unless the route sets pass_tainted
+
+Partial; security-critical; components at level library.
+
+**Shows.** A call in none of the six classes is refused on a miss when the route does not set `inspection.fastPathOnMiss`. Only the exact text `pass_tainted` is read as a setting: any other text, including a different case, surrounding whitespace and the empty string, is an error to be refused when the bundle loads and never a guess.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. The specification names one value and no default (`DEP-Q17`); this crate reads "unset" as "refuse", the stricter of the two readings. The bundle loader that would call `FastPathOnMiss::from_setting` is not here, so no real route configuration was read.
+
+Tests:
+- `tatarus-inspection-service::suite::miss::a_call_in_no_class_on_an_unset_route_is_refused`
+- `tatarus-inspection-service::suite::miss::only_pass_tainted_is_read_from_the_setting`
+- `tatarus-inspection-service::suite::miss::any_other_text_is_an_unknown_setting_never_a_guess`
+- `tatarus-inspection-service::suite::miss::the_rules_agree_with_a_plain_statement_of_them_for_every_combination`
+- `tatarus-inspection-service::suite::scenario::a_service_that_is_down_refuses_the_six_classes_and_recovers`
+
+### DEP-136: With pass_tainted, uninspected content passes on a clean tree and the tree takes both taint flags
+
+Partial; security-critical; components at level library.
+
+**Shows.** On a route that sets `pass_tainted`, a call in none of the six classes passes uninspected on a miss when the tree is known to be clean, the outcome carries both taint flags (`untrusted_content` and `sensitive_data`) and no refusal, and the next miss on the tree that took those flags is refused. A tree whose taint is assumed or unknown is not known to be clean and is refused.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. The receipt that must say the content was not inspected, and the write of the taint to the state store, are the caller's: nothing here writes either, so the tree was never really tainted, only the outcome says so. What a tainted tree gets is unstated (`DEP-Q17`); this crate refuses.
+
+Tests:
+- `tatarus-inspection-service::suite::miss::a_call_on_a_pass_tainted_route_with_a_clean_tree_passes_and_takes_both_flags`
+- `tatarus-inspection-service::suite::miss::a_tree_that_is_not_known_to_be_clean_is_refused_on_a_pass_tainted_route`
+- `tatarus-inspection-service::suite::miss::a_pass_has_no_refusal`
+- `tatarus-inspection-service::suite::miss::the_rules_agree_with_a_plain_statement_of_them_for_every_combination`
+- `tatarus-inspection-service::suite::scenario::pass_tainted_lets_one_uninspected_call_through_and_then_the_tree_is_tainted`
+
+### DEP-137: The fast-path circuit breaker opens at 50% failures over 10 seconds
+
+Partial; not security-critical; components at level library.
+
+**Shows.** Calls that miss 40% of the time over ten seconds leave the breaker closed, and calls that miss 50% of the time over ten seconds open it; the threshold itself opens it and one failure fewer does not. Once open it admits nothing until its cool-down has passed, then one probe at a time; a probe that succeeds closes it with a clean window and one that fails or is never reported opens it again. A call stops counting after ten seconds. A late, unreadable, mismatched or missing reply is a failure of the service and a valid reply that says `block` is a success.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. No traffic ran for ten real seconds: the times are handed to the breaker. The specification says what opens the breaker and nothing else (`DEP-Q17`): which calls it covers, what a failure is, how it closes and what a call gets while it is open are this crate's choices, as are the ten-call minimum, the five-second cool-down and the one-probe half-open state. The window is ten buckets, so a call counts for between nine and ten seconds.
+
+Tests:
+- `tatarus-inspection-service::suite::breaker::the_defaults_are_the_specified_window_and_threshold`
+- `tatarus-inspection-service::suite::breaker::a_configuration_that_could_not_work_is_refused`
+- `tatarus-inspection-service::suite::breaker::forty_percent_failures_over_ten_seconds_leave_the_breaker_closed`
+- `tatarus-inspection-service::suite::breaker::fifty_percent_failures_over_ten_seconds_open_the_breaker`
+- `tatarus-inspection-service::suite::breaker::the_threshold_itself_opens_the_breaker_and_one_failure_less_does_not`
+- `tatarus-inspection-service::suite::breaker::another_threshold_is_applied_as_given`
+- `tatarus-inspection-service::suite::breaker::the_breaker_waits_for_the_minimum_number_of_calls`
+- `tatarus-inspection-service::suite::breaker::successes_never_open_the_breaker`
+- `tatarus-inspection-service::suite::breaker::an_open_breaker_admits_nothing_until_the_cool_down_has_passed`
+- `tatarus-inspection-service::suite::breaker::only_one_probe_goes_at_a_time`
+- `tatarus-inspection-service::suite::breaker::a_probe_that_succeeds_closes_the_breaker_with_a_clean_window`
+- `tatarus-inspection-service::suite::breaker::a_probe_that_fails_opens_the_breaker_for_another_cool_down`
+- `tatarus-inspection-service::suite::breaker::a_probe_that_is_never_reported_is_given_up_on_after_the_cool_down`
+- `tatarus-inspection-service::suite::breaker::a_call_ages_out_of_the_window_after_ten_seconds`
+- `tatarus-inspection-service::suite::breaker::failures_older_than_the_window_do_not_open_the_breaker`
+- `tatarus-inspection-service::suite::breaker::a_bucket_is_reused_after_a_full_window`
+- `tatarus-inspection-service::suite::breaker::a_clock_that_runs_backwards_does_not_end_a_cool_down_early`
+- `tatarus-inspection-service::suite::breaker::a_probe_given_up_on_cannot_decide_the_next_probe`
+- `tatarus-inspection-service::suite::breaker::a_time_too_large_to_count_in_milliseconds_is_the_far_future_not_the_start`
+- `tatarus-inspection-service::suite::properties::an_open_breaker_admits_nothing_before_its_cool_down_and_one_probe_at_a_time`
+- `tatarus-inspection-service::suite::properties::a_breaker_that_only_sees_successes_never_opens`
+- `tatarus-inspection-service::suite::client::every_kind_of_miss_is_a_failure_of_the_service`
+- `tatarus-inspection-service::suite::client::a_reply_that_says_block_is_a_healthy_service`
+- `tatarus-inspection-service::suite::client::an_open_breaker_sends_nothing_and_a_probe_that_succeeds_ends_the_outage`
+- `tatarus-inspection-service::suite::client::a_probe_that_misses_keeps_the_breaker_open`
+
 ### DEP-153: The Valkey security instance's deadline is 10 ms
 
 Partial; not security-critical; components at level library, primitives.
@@ -5239,6 +5387,22 @@ Tests:
 - `tatarus-approval::display_and_throughput::group_pressure_alerts_attribute_dominant_flooder_not_bystander_cca_034`
 - `tatarus-approval::drill_tickets::an_approver_who_signs_and_types_the_code_has_made_a_false_accept_and_nothing_is_approved`
 - `tatarus-approval::adversarial_properties::intercepted_assertion_after_wrong_entry_code_cannot_be_replayed_with_guessed_code`
+
+### RMP-084: Phase 3b delivers the fast-path service with its content cache
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Engine-side contract for the fast-path service exists as a library: the request and the strictly parsed, bound reply, the deadline, the circuit breaker, the miss rules and the sample of low-risk calls (see `DEP-133` to `DEP-137` and `INS-139`). The reply carries how many windows were scanned and how many came from the content cache, refuses a reply that claims more cached than scanned, and a second scan of the same content with a shared cache is answered from the cache and reads the same as the first.
+
+**Does not show.** `tatarus-inspection-service` is a library that nothing calls: there is no fast-path service process, no socket, no timer, no model and no GPU behind it, and no Engine, gateway or state store uses it. What was run is its rules over times, replies and facts that a test hands it, with the real `screen_fast_path` scanner standing in for the service where a reply is needed. The fast-path service is not delivered: there is no process, no transport and no deployment, and the content cache is the `WindowCache` of `tatarus-inspection`, which a service would have to own across requests; here a test holds one. The 15-minute lifetime of a cached verdict and the cache's eviction are the library's and are not exercised by this crate.
+
+Tests:
+- `tatarus-inspection-service::suite::scenario::the_second_check_of_the_same_content_is_answered_from_the_cache_and_reads_the_same`
+- `tatarus-inspection-service::suite::contract::what_the_scanner_finds_is_what_the_engine_reads`
+- `tatarus-inspection-service::suite::contract::every_field_of_a_result_reaches_the_engine_unchanged`
+- `tatarus-inspection-service::suite::contract::a_pinned_system_prompt_request_keeps_its_flag_through_json`
+- `tatarus-inspection-service::suite::contract::cached_windows_cannot_outnumber_windows`
+- `tatarus-inspection-service::suite::contract::a_window_count_too_large_for_the_wire_is_capped`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

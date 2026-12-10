@@ -1,0 +1,25 @@
+[package]
+name = "tatarus-inspection-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "The Engine's side of the fast-path service for Nexus TatarusGate: the request and reply contract, the 250 ms deadline, what a miss does for each route, the circuit breaker, and the sample of low-risk traffic for the deep path with its miss measurement."
+
+[lints]
+workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-inspection = { path = "../tatarus-inspection", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
