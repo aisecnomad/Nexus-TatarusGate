@@ -45,9 +45,12 @@ components:
       and mint core (RFC 9068 ES256 profile with certified replica keys, lineage narrowing, hop/call
       budgets, CAS tree/lineage/mint-log transactions, sliding-window cumulative running totals,
       and ToolLimit dispatch-intent checks) composed with tatarus-token-service (minimal two-reviewer
-      signed entry catalog, seven-selector synchronous revocation and IdP session-cutoff set, per-pod
-      state isolation, 15-minute renewal window, separate forwarding-gateway egress binding, and
-      SVID-bound high-assurance exchange over tatarus-exchange-proof), PostgreSQL replay store
+      signed entry catalog with per-tool cumulative limits and high-impact markers, the exchange path
+      that reads a call's amount from its canonical request and reserves it against the user's and
+      the agent's running totals, dispatch-outcome release of reservations, seven-selector
+      synchronous revocation and IdP session-cutoff set, per-pod state isolation, 15-minute renewal
+      window, separate forwarding-gateway egress binding, and SVID-bound high-assurance exchange
+      over tatarus-exchange-proof), PostgreSQL replay store
       (tatarus-postgres-replay), IdP session check and expiry rules (tatarus-idp-session, ADR 0024),
       and Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters (tatarus-federation). Live HTTP/mTLS
       service deployment remains separate.

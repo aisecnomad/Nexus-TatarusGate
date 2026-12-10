@@ -195,6 +195,8 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
             agentic: Some(false), // Deterministic tool server -> spends 0 hops!
             supported_scopes: BTreeSet::from([refund_scope.clone()]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
         };
 
         let ledger_mcp = MinimalBackendEntry {
@@ -204,6 +206,8 @@ impl Phase1World {
             resource_uri: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
             agentic: Some(false),
             supported_scopes: BTreeSet::from([ledger_read.clone()]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
         };
 
         let specialist_agent = MinimalAgentEntry {

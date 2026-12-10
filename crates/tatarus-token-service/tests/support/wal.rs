@@ -23,7 +23,7 @@ use tatarus_trust::{
     TrustRootsDocument, WorkingKeyClass, issue_key_certificate, issue_node_certificate,
 };
 use tatarus_wal::reconcile::{Attested, VerifiedRecords};
-use tatarus_wal::statement::{BundleVersions, DispatchIntent};
+use tatarus_wal::statement::{BundleVersions, DispatchIntent, DispatchOutcome};
 use tatarus_wal::{NodeSigner, Statement, StatementKind, UnverifiedRecord, WalAccess};
 
 use super::{DOMAIN, Phase1World, T0, spiffe};
@@ -36,9 +36,15 @@ pub(crate) fn engine() -> SpiffeId {
     spiffe("gateway", "engine")
 }
 
-/// The Receipt WAL's grants: the engine writes intents, and nobody else does.
+/// The Receipt WAL's grants: the engine writes intents and outcomes, and nobody else does.
 pub(crate) fn grants() -> WalAccess {
-    WalAccess::new().allow_writer(engine(), [StatementKind::DispatchIntent])
+    WalAccess::new().allow_writer(
+        engine(),
+        [
+            StatementKind::DispatchIntent,
+            StatementKind::DispatchOutcome,
+        ],
+    )
 }
 
 pub(crate) fn op(n: u8) -> OperationId {
@@ -196,6 +202,15 @@ impl ReceiptWal {
         intents.remove(0)
     }
 
+    /// `outcome` as the Token Service is given it: signed by the engine's node audit key and
+    /// kept by the reader.
+    pub(crate) fn attest_outcome(&self, outcome: DispatchOutcome) -> Attested<DispatchOutcome> {
+        let (mut sorted, refused) = self.read_statement(&engine(), Statement::Outcome(outcome));
+        assert!(refused.is_empty(), "the reader refused: {refused:?}");
+        assert_eq!(sorted.outcomes.len(), 1);
+        sorted.outcomes.remove(0)
+    }
+
     /// Signs `statement` with a node audit key certified for `node`, verifies the record as a
     /// reader of the Receipt WAL does, and sorts it under the WAL's grants: the intents that
     /// may be given to the Token Service, and the records the reader refused.
@@ -204,17 +219,27 @@ impl ReceiptWal {
         node: &SpiffeId,
         statement: DispatchIntent,
     ) -> (Vec<Attested<DispatchIntent>>, Vec<UnverifiedRecord>) {
+        let (sorted, refused) = self.read_statement(node, Statement::Intent(statement));
+        (sorted.intents, refused)
+    }
+
+    /// Signs `statement` with a node audit key certified for `node`, verifies the record as a
+    /// reader of the Receipt WAL does, and sorts it under the WAL's grants.
+    pub(crate) fn read_statement(
+        &self,
+        node: &SpiffeId,
+        statement: Statement,
+    ) -> (VerifiedRecords, Vec<UnverifiedRecord>) {
         let (key, chain) = self.node(node);
         let at = T0.plus(MINUTE);
         let signer: Arc<dyn Signer> = key;
         let clock: &dyn Clock = &ManualClock::new(at);
         let record = NodeSigner::new(signer, chain.clone(), &self.roots, at)
             .unwrap()
-            .sign(&Statement::Intent(statement), clock)
+            .sign(&statement, clock)
             .unwrap();
         let verified = record.verify_with_chain(&chain, &self.roots, at).unwrap();
-        let (sorted, refused) = VerifiedRecords::from_verified([verified], &grants());
-        (sorted.intents, refused)
+        VerifiedRecords::from_verified([verified], &grants())
     }
 }
 

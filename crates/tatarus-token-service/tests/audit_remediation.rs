@@ -10,6 +10,7 @@
 
 mod support;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use support::wal::{attested_intent, engine, intent};
@@ -50,6 +51,7 @@ fn exchange_to(
         target_tool: None,
         requested_scopes: scopes(scope),
         operation_binding: None,
+        canonical_request: None,
     }
 }
 
@@ -272,6 +274,8 @@ fn a_large_catalog_does_not_stop_root_mints() {
             .unwrap(),
             agentic: Some(false),
             supported_scopes: scopes(&["bulk:read"]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
         });
     }
     svc.update_catalog(world.sign_and_load_catalog(&doc).1)
@@ -551,6 +555,8 @@ fn an_entry_agent_reaching_too_many_targets_is_refused_by_name() {
             .unwrap(),
             agentic: Some(false),
             supported_scopes: scopes(&["bulk:read"]),
+            cumulative_limits: BTreeMap::new(),
+            high_impact_tools: BTreeSet::new(),
         });
         doc.agents
             .iter_mut()

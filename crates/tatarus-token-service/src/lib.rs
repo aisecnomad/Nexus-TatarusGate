@@ -26,13 +26,14 @@ pub use claims::{
     VerifiedAccessToken, pin_certified_issuer_keys, verify_token_cryptography_and_profile,
 };
 pub use entry_file::{
-    CatalogError, MIN_ENTRY_REVIEWERS, MinimalAgentEntry, MinimalBackendEntry,
-    MinimalEntryCatalogDoc, SignedEntryCatalog, sign_minimal_entry_catalog,
+    CatalogError, MAX_LIMIT_ARGUMENT_BYTES, MIN_ENTRY_REVIEWERS, MinimalAgentEntry,
+    MinimalBackendEntry, MinimalEntryCatalogDoc, SignedEntryCatalog, sign_minimal_entry_catalog,
 };
 pub use service::{
     ExchangeCaller, ExchangeRequest, ForwardedProof, HighAssuranceCostSample, IntentRegistration,
-    MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken, RenewalRequest,
-    RevocationSelector, RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE, StoreSize,
-    TokenService, TxnRecord, measure_assurance_cost,
+    MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken, OutcomeRegistration,
+    RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE,
+    StoreSize, TokenService, TxnRecord, measure_assurance_cost,
 };
+pub use tatarus_registry::CumulativeLimit;
 pub use tatarus_token::{ActorChain, Confirmation, IssuerKeys, Scope, VerifiedToken, WorkingKey};

@@ -10,15 +10,18 @@
 //!   (spends a hop).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{
-    BackendName, Namespace, ResourceUri, ScopeName, Sha256Digest, SpiffeId, TrustDomain, UnixMillis,
+    BackendName, Namespace, ResourceUri, ScopeName, Sha256Digest, SpiffeId, ToolName, TrustDomain,
+    UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{Signer, sha256};
-use tatarus_registry::StateIsolation;
+use tatarus_registry::{CumulativeLimit, StateIsolation};
+use tatarus_token::ToolLimit;
 use tatarus_trust::{
     PayloadError, Role, StatementError, TrustRoots, payload_type, sign_statement, verify_and_parse,
 };
@@ -31,7 +34,18 @@ use tatarus_trust::{
 /// scope toward an agent, the agent declared none, and a reader that does not know the
 /// member cannot read a file that carries it. Sign the file again as `v2`, with the scopes
 /// each called agent accepts.
+///
+/// A backend's [`cumulative_limits`](MinimalBackendEntry::cumulative_limits) and
+/// [`high_impact_tools`](MinimalBackendEntry::high_impact_tools) are `v2` members that may be
+/// left out. A `v2` file without them means what it meant before they existed: no tool of
+/// the backend is under a limit or marked high-impact. A reader from before they existed
+/// refuses a file that carries them (every entry type denies unknown members), which fails
+/// closed: such a reader could not keep the limits the file sets.
 pub const MINIMAL_ENTRY_SCHEMA: &str = "tatarusgate/minimal-entry-catalog/v2";
+
+/// The most bytes in the argument name of a cumulative limit: the Registry's bound on a
+/// name (`MAX_NAME_BYTES` in `tatarus-registry`).
+pub const MAX_LIMIT_ARGUMENT_BYTES: usize = 256;
 
 /// The fewest registry reviewers whose signatures an entry file needs.
 ///
@@ -96,6 +110,23 @@ pub struct MinimalBackendEntry {
     pub agentic: Option<bool>,
     /// Scopes this backend defines and accepts.
     pub supported_scopes: BTreeSet<ScopeName>,
+    /// The tools of this backend that are under a cumulative limit, by name (`RMP-037`;
+    /// Architecture specification, "High-impact actions", "Limits are cumulative").
+    ///
+    /// The Token Service keeps a running total of the limit's argument for the user and for
+    /// the agent of each call, over the limit's window, and refuses a mint that would take
+    /// either total over the ceiling. A tool under a limit is high-impact: an exchange toward
+    /// it names its operation and carries the canonical bytes of its request, and the amount
+    /// is read from those bytes and from nothing else.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cumulative_limits: BTreeMap<ToolName, CumulativeLimit>,
+    /// The tools of this backend that are high-impact without a cumulative limit.
+    ///
+    /// An exchange toward one of them names its operation, so that its token is held to the
+    /// dispatch intent on record for the call, and an exchange toward this backend that names
+    /// no tool is refused: a token for every tool would reach these under no intent.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub high_impact_tools: BTreeSet<ToolName>,
 }
 
 impl MinimalBackendEntry {
@@ -103,6 +134,67 @@ impl MinimalBackendEntry {
     #[must_use]
     pub fn is_agentic(&self) -> bool {
         self.agentic.unwrap_or(true)
+    }
+
+    /// The cumulative limit on `tool`, where the entry sets one (`RMP-037`).
+    #[must_use]
+    pub fn cumulative_limit(&self, tool: &ToolName) -> Option<&CumulativeLimit> {
+        self.cumulative_limits.get(tool)
+    }
+
+    /// Whether a call of `tool` is high-impact by this entry: marked so, or under a cumulative
+    /// limit.
+    #[must_use]
+    pub fn is_high_impact(&self, tool: &ToolName) -> bool {
+        self.high_impact_tools.contains(tool) || self.cumulative_limits.contains_key(tool)
+    }
+
+    /// Whether any tool of this backend is high-impact by this entry.
+    #[must_use]
+    pub fn has_high_impact_tools(&self) -> bool {
+        !self.high_impact_tools.is_empty() || !self.cumulative_limits.is_empty()
+    }
+
+    /// The limit on `tool` as the mint keeps it, where the entry sets one.
+    #[must_use]
+    pub fn tool_limit<'a>(&'a self, tool: &'a ToolName) -> Option<ToolLimit<'a>> {
+        self.cumulative_limits.get(tool).map(|limit| ToolLimit {
+            namespace: &self.namespace,
+            backend: &self.name,
+            tool,
+            argument: &limit.argument,
+            ceiling: limit.max_minor_units,
+            window: Duration::from_secs(limit.window_secs),
+        })
+    }
+}
+
+/// Checks that the Token Service can keep `limit` on `tool` of `backend`: an argument name
+/// that is printable ASCII of one to [`MAX_LIMIT_ARGUMENT_BYTES`] bytes, as the Registry
+/// requires of a name, a window of some length, and a limit name that fits
+/// [`tatarus_token::MAX_LIMIT_ID_LEN`].
+///
+/// The checks are made once, when the file is loaded, so that no exchange meets a limit it
+/// cannot keep: a limit that fails here fails the file.
+fn check_cumulative_limit(
+    backend: &MinimalBackendEntry,
+    tool: &ToolName,
+    limit: &CumulativeLimit,
+) -> Result<(), CatalogError> {
+    let argument = limit.argument.as_str();
+    let acceptable_argument = !argument.is_empty()
+        && argument.len() <= MAX_LIMIT_ARGUMENT_BYTES
+        && argument.bytes().all(|byte| byte.is_ascii_graphic());
+    let keepable = backend
+        .tool_limit(tool)
+        .is_some_and(|tool_limit| tool_limit.limits().is_ok());
+    if acceptable_argument && keepable {
+        Ok(())
+    } else {
+        Err(CatalogError::InvalidCumulativeLimit {
+            backend: backend.name.clone(),
+            tool: tool.clone(),
+        })
     }
 }
 
@@ -157,6 +249,16 @@ pub enum CatalogError {
         agent: BackendName,
         /// Referenced target backend.
         backend: BackendName,
+    },
+    /// A backend entry puts a tool under a cumulative limit the Token Service cannot keep: an
+    /// argument name that is empty, longer than [`MAX_LIMIT_ARGUMENT_BYTES`] or not printable
+    /// ASCII, a window of no length, or a limit whose name is too long (`RMP-037`).
+    #[error("backend `{backend}` puts tool `{tool}` under a cumulative limit that cannot be kept")]
+    InvalidCumulativeLimit {
+        /// Backend entry name.
+        backend: BackendName,
+        /// The tool under the limit.
+        tool: ToolName,
     },
     /// DSSE envelope is malformed, tampered, or lacks required `Role::RegistryReviewer` signatures (`RMP-043`).
     #[error("signed entry file verification failed: {0}")]
@@ -335,6 +437,9 @@ impl SignedEntryCatalog {
             if !claimed_uris.insert(backend.resource_uri.clone()) {
                 return Err(CatalogError::DuplicateResourceUri(backend.resource_uri));
             }
+            for (tool, limit) in &backend.cumulative_limits {
+                check_cumulative_limit(&backend, tool, limit)?;
+            }
             backends_by_uri.insert(backend.resource_uri.clone(), backend.clone());
             backends_by_name.insert(backend.name.clone(), backend);
         }
@@ -487,6 +592,28 @@ impl SignedEntryCatalog {
     #[must_use]
     pub fn backend_by_name(&self, name: &BackendName) -> Option<&MinimalBackendEntry> {
         self.backends_by_name.get(name)
+    }
+
+    /// The cumulative limit on `tool` of backend `backend`, where the file sets one
+    /// (`RMP-037`). An agent entry has no tools, so a target that is an agent has none.
+    #[must_use]
+    pub fn cumulative_limit(
+        &self,
+        backend: &BackendName,
+        tool: &ToolName,
+    ) -> Option<&CumulativeLimit> {
+        self.backends_by_name
+            .get(backend)
+            .and_then(|entry| entry.cumulative_limit(tool))
+    }
+
+    /// Whether a call of `tool` at backend `backend` is high-impact by the file: marked so, or
+    /// under a cumulative limit.
+    #[must_use]
+    pub fn is_high_impact_tool(&self, backend: &BackendName, tool: &ToolName) -> bool {
+        self.backends_by_name
+            .get(backend)
+            .is_some_and(|entry| entry.is_high_impact(tool))
     }
 
     /// Resolves the workload [`SpiffeId`] owning `uri` across registered backends and A2A agents.

@@ -25,6 +25,7 @@ use tatarus_core::limits::delegation::{
     TREE_MAX_TTL,
 };
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
+use tatarus_core::limits::size::MCP_REQUEST_MAX;
 use tatarus_core::{
     BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
     SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
@@ -33,7 +34,7 @@ use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
 use tatarus_crypto::{
     DerivationMaster, KeyManager, KeyManagerError, RandomError, RootKeyClass, SignatureAlgorithm,
-    SigningKey,
+    SigningKey, sha256,
 };
 use tatarus_exchange_proof::{
     ExchangeRequest as ProofExchangeRequest, ProofError, ReplayStore, verify_and_consume,
@@ -45,8 +46,8 @@ use tatarus_token::{
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, IntentField,
     Limit, Lineage, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TARGETS, MintEntry,
     MintError as CoreMintError, MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend,
-    Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError, TreeRecord,
-    TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
+    SpendError, Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError,
+    TreeRecord, TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
 };
 use tatarus_trust::{
     CertificateError, CertificateRequest, TrustRoots, WorkingKeyClass, issue_key_certificate,
@@ -54,10 +55,10 @@ use tatarus_trust::{
 };
 use tatarus_wal::reconcile::Attested;
 use tatarus_wal::server::MAX_STATEMENT_SKEW;
-use tatarus_wal::statement::{DispatchIntent, MintKind, MintRecord, Scopes};
+use tatarus_wal::statement::{DispatchIntent, DispatchOutcome, MintKind, MintRecord, Scopes};
 
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
-use crate::entry_file::{MinimalAgentEntry, SignedEntryCatalog};
+use crate::entry_file::{MinimalAgentEntry, MinimalBackendEntry, SignedEntryCatalog};
 
 const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 
@@ -476,7 +477,10 @@ fn peer_pod(peer: &PeerIdentity, now: UnixMillis) -> Result<&PodUid, MintError> 
 }
 
 /// RFC 8693 Token Exchange request from an acting agent to call a downstream backend or agent (`RMP-031`, `RMP-045`).
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts the subject token, which is a credential, and shows the canonical request
+/// by its length, since a request body may carry what its backend holds in confidence.
+#[derive(Clone)]
 pub struct ExchangeRequest {
     /// Subject token (`urn:ietf:params:oauth:token-type:access_token`) held by the calling agent.
     pub subject_token: String,
@@ -491,12 +495,39 @@ pub struct ExchangeRequest {
     pub requested_scopes: BTreeSet<ScopeName>,
     /// Optional `(OperationId, request_digest)` for high-impact calls. The exchange is then
     /// held to the dispatch intent on record for the operation, and mints its one token
-    /// ([`TokenService::register_durable_intent`]).
+    /// ([`TokenService::register_durable_intent`]). Required for a tool the entry file marks
+    /// as high-impact or puts under a cumulative limit ([`MintError::OperationRequired`]).
     pub operation_binding: Option<(OperationId, Sha256Digest)>,
+    /// The canonical bytes of the call's `tools/call` request: the bytes that will be
+    /// forwarded, whose digest is the one in `operation_binding`. Required for a tool under a
+    /// cumulative limit (`RMP-037`): the amount the call spends is read from them by
+    /// [`tatarus_token::ToolLimit::spend`], and from nothing the caller says. Bytes that do
+    /// not hash to the bound digest are refused ([`MintError::RequestDigestMismatch`]), and
+    /// bytes with no operation binding are refused as a malformed request.
+    pub canonical_request: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ExchangeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeRequest")
+            .field("subject_token", &"<redacted>")
+            .field("caller", &self.caller)
+            .field("target_backend", &self.target_backend)
+            .field("target_tool", &self.target_tool)
+            .field("requested_scopes", &self.requested_scopes)
+            .field("operation_binding", &self.operation_binding)
+            .field(
+                "canonical_request",
+                &self.canonical_request.as_ref().map(Vec::len),
+            )
+            .finish()
+    }
 }
 
 /// Token renewal request within a tree's 15-minute [`RENEWAL_WINDOW`] (`RMP-031`).
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts the token, which is a credential.
+#[derive(Clone)]
 pub struct RenewalRequest {
     /// Original compact access token. Its signature, issuer, and lifetime are verified on every renewal.
     pub current_token: String,
@@ -504,6 +535,16 @@ pub struct RenewalRequest {
     pub target_backend: BackendName,
     /// Verified mTLS peer on the renewal request connection.
     pub caller: PeerIdentity,
+}
+
+impl std::fmt::Debug for RenewalRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenewalRequest")
+            .field("current_token", &"<redacted>")
+            .field("target_backend", &self.target_backend)
+            .field("caller", &self.caller)
+            .finish()
+    }
 }
 
 /// Output of a successful mint, exchange, or renewal: the compact JWS plus its [`MintRecord`] for the Receipt WAL.
@@ -620,6 +661,42 @@ pub enum MintError {
     /// with a dispatch intent of its own.
     #[error("a token was already minted for operation `{0}`")]
     OperationAlreadyMinted(OperationId),
+    /// The exchange names a tool the entry file marks as high-impact, or puts under a
+    /// cumulative limit, and names no operation. A call of such a tool is dispatched under a
+    /// dispatch intent, and its token is minted for that one operation, so the exchange names
+    /// it ([`ExchangeRequest::operation_binding`]).
+    #[error("an exchange toward high-impact tool `{tool}` of `{backend}` must name its operation")]
+    OperationRequired {
+        /// The backend entry.
+        backend: BackendName,
+        /// The high-impact tool.
+        tool: ToolName,
+    },
+    /// The exchange names no tool toward a backend whose entry marks tools as high-impact or
+    /// puts them under a cumulative limit. A token for every tool of the backend would reach
+    /// those tools under no intent, so the exchange names the tool it is for.
+    #[error("an exchange toward `{0}`, which has high-impact tools, must name the tool it is for")]
+    ToolSelectorRequired(BackendName),
+    /// The tool is under a cumulative limit and the exchange carries no canonical request to
+    /// read the amount from ([`ExchangeRequest::canonical_request`], `RMP-037`).
+    #[error(
+        "a call of `{tool}` of `{backend}` is under a cumulative limit and the exchange carries no canonical request"
+    )]
+    RequestBytesRequired {
+        /// The backend entry.
+        backend: BackendName,
+        /// The tool under the limit.
+        tool: ToolName,
+    },
+    /// The canonical request the exchange carries does not hash to the request digest its
+    /// operation binding names. The amount would be read from bytes other than the ones the
+    /// enforcement point decided on, so nothing is read.
+    #[error("the canonical request of operation `{0}` is not the one its binding names")]
+    RequestDigestMismatch(OperationId),
+    /// The amount a call under a cumulative limit spends could not be read from its canonical
+    /// request (`RMP-037`). A call whose spend is unknown is never minted for.
+    #[error("the amount the call spends could not be read: {0}")]
+    Spend(#[from] SpendError),
     /// Invalid `client_id` or tree TTL parameter.
     #[error("invalid mint request parameter: {0}")]
     InvalidParameter(&'static str),
@@ -692,7 +769,10 @@ struct TransactionalStore {
     /// reading every intent.
     intents_forgotten_at: BTreeSet<(UnixMillis, OperationId)>,
     totals: BTreeMap<TotalKey, (Vec<Reservation>, Version)>,
-    reserved_ops: BTreeSet<OperationId>,
+    /// The operations that reserved, each with the totals it reserved under, so that an
+    /// outcome finds its reservations without reading every total. An operation stays here
+    /// once it has reserved, released or not: one operation reserves once.
+    reserved_ops: BTreeMap<OperationId, Vec<TotalKey>>,
 }
 
 impl TransactionalStore {
@@ -933,7 +1013,7 @@ impl MintPorts for ActiveMintSession<'_> {
             return Ok(Committed::JtiTaken);
         }
         if let Some(res) = &commit.reserve {
-            if self.store.reserved_ops.contains(res.operation) {
+            if self.store.reserved_ops.contains_key(res.operation) {
                 return Ok(Committed::OperationTaken);
             }
             for (key, expected_ver) in res.totals {
@@ -971,7 +1051,10 @@ impl MintPorts for ActiveMintSession<'_> {
         }
 
         if let Some(res) = &commit.reserve {
-            self.store.reserved_ops.insert(res.operation.clone());
+            self.store.reserved_ops.insert(
+                res.operation.clone(),
+                res.totals.iter().map(|(key, _)| key.clone()).collect(),
+            );
             for (key, _) in res.totals {
                 let entry = self
                     .store
@@ -1062,6 +1145,24 @@ enum IntentRefused {
     Full,
 }
 
+/// What became of a dispatch outcome offered to [`TokenService::register_durable_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeRegistration {
+    /// The operation's reservations now stand as the outcome says. `counts` is whether they
+    /// still count toward their running totals: a committed or unknown call counts, a
+    /// rejected or unsent one is released.
+    Applied {
+        /// Whether the reservations still count.
+        counts: bool,
+    },
+    /// The operation reserved nothing: its call was under no cumulative limit, or no token
+    /// was minted for it.
+    NoReservation,
+    /// The outcome contradicts what is recorded for the operation. Nothing changed: the
+    /// reservations count where either record says the call spent.
+    Contradicted,
+}
+
 /// How much the service holds in memory: for an operator's gauge, and to show what is dropped.
 ///
 /// A mint record is not held: each mint hands its record to the caller in
@@ -1080,6 +1181,12 @@ pub struct StoreSize {
     /// Pods bound to a tree or to a user. A binding is kept for the life of the process:
     /// dropping one would let a pod that held one tree's state serve another.
     pub pod_bindings: usize,
+    /// Reservations against running totals that still count: each call under a cumulative
+    /// limit reserves once under its user's total and once under its agent's, and a
+    /// reservation is dropped when the call's outcome releases it
+    /// ([`TokenService::register_durable_outcome`]). One that is never released is kept for
+    /// the life of the process.
+    pub reservations: usize,
 }
 
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
@@ -1298,6 +1405,12 @@ impl TokenService {
             lineages: self.store.lineages.len(),
             intents: self.store.intents.len(),
             pod_bindings: self.pod_isolation.len(),
+            reservations: self
+                .store
+                .totals
+                .values()
+                .map(|(reservations, _)| reservations.len())
+                .sum(),
         }
     }
 
@@ -1333,9 +1446,15 @@ impl TokenService {
     ///
     /// **What does not.** An exchange that names no operation reads no intent, and neither
     /// does `renew`, which refuses a token minted for an operation. The intent's approval
-    /// digest is not read: no token minted through [`TokenService`] carries an approval. No
-    /// mint through [`TokenService`] is under cumulative limits yet: its entry catalog
-    /// carries none, so no running total is reserved against the intent.
+    /// digest is not read: no token minted through [`TokenService`] carries an approval.
+    ///
+    /// **What is reserved against it.** Where the entry file puts the tool under a cumulative
+    /// limit ([`MinimalBackendEntry::cumulative_limits`], `RMP-037`), the mint reads the
+    /// amount from the canonical request the exchange carries, checks that the intent names
+    /// those bytes, and reserves the amount under the user's and the agent's running totals
+    /// in the commit that charges the tree, or refuses with [`CoreMintError::OverLimit`]. The
+    /// outcome that closes the intent moves the reservation
+    /// ([`TokenService::register_durable_outcome`]).
     ///
     /// **Which intent is held.** The first record read for an operation. The same record
     /// again changes nothing. Any other record for the operation is refused, also one that
@@ -1414,6 +1533,63 @@ impl TokenService {
                 IntentRefused::OutsideCallWindow => MintError::IntentOutsideCallWindow(operation()),
                 IntentRefused::Full => MintError::TooManyIntents(operation()),
             })
+    }
+
+    /// Records what became of a call under cumulative limits: the outcome that closed its
+    /// dispatch intent moves the standing of the reservations its mint made
+    /// ([`Standing::after`]), so that a call that was rejected or never sent stops counting
+    /// toward its running totals, and one the backend confirmed counts for good (`RMP-037`).
+    ///
+    /// Only an [`Attested`] statement is taken, for the reason [`register_durable_intent`]
+    /// gives: its reader verified the record and the writer's grant, which for an outcome is
+    /// the enforcement point that dispatched the call or, for a person's decision, a
+    /// resolver. A caller cannot release a reservation with a statement nobody signed.
+    ///
+    /// An outcome that contradicts what is recorded (a committed call reported rejected, a
+    /// released one reported committed) changes nothing: the reservations stand as they
+    /// were, and count where either record says the call spent. An outcome for an operation
+    /// that reserved nothing changes nothing either. Repeating an outcome is idempotent.
+    ///
+    /// [`register_durable_intent`]: TokenService::register_durable_intent
+    pub fn register_durable_outcome(
+        &mut self,
+        outcome: &Attested<DispatchOutcome>,
+    ) -> OutcomeRegistration {
+        let statement = outcome.statement();
+        let operation = &statement.operation_id;
+        let Some(keys) = self.store.reserved_ops.get(operation) else {
+            return OutcomeRegistration::NoReservation;
+        };
+        // Every reservation an operation made stands the same way: they are made together,
+        // in one commit, and moved together here. The first found says where they stand; a
+        // released one was dropped, so none found means the call spent nothing.
+        let standing = keys
+            .iter()
+            .filter_map(|key| self.store.totals.get(key))
+            .flat_map(|(reservations, _)| reservations.iter())
+            .find(|reservation| reservation.operation == *operation)
+            .map(|reservation| reservation.standing)
+            .unwrap_or(Standing::Released);
+        let Some(next) = standing.after(statement.outcome) else {
+            return OutcomeRegistration::Contradicted;
+        };
+        for key in keys {
+            if let Some((reservations, _)) = self.store.totals.get_mut(key) {
+                if next.counts() {
+                    for reservation in reservations
+                        .iter_mut()
+                        .filter(|reservation| reservation.operation == *operation)
+                    {
+                        reservation.standing = next;
+                    }
+                } else {
+                    reservations.retain(|reservation| reservation.operation != *operation);
+                }
+            }
+        }
+        OutcomeRegistration::Applied {
+            counts: next.counts(),
+        }
     }
 
     /// Derives an opaque, pseudonymous [`UserHandle`] (`usr_<16hex>`) via [`KeyManager::derive`]
@@ -2057,6 +2233,83 @@ impl TokenService {
         })?;
         revocations.check_actor_chain(parent.act.as_ref())?;
 
+        // `RMP-037`, `TS2`: a tool the entry file marks as high-impact, or puts under a
+        // cumulative limit, is called under a dispatch intent, so an exchange toward it names
+        // its operation. An exchange toward a backend with such tools names the tool it is
+        // for, else its token would reach them under no intent. A call under a limit also
+        // carries the canonical bytes of its request: the amount is read from them here, and
+        // from nothing the caller says, and they must be the bytes the binding names, which
+        // the intent on record names too.
+        let backend_entry = self.catalog.backend_by_name(&req.target_backend);
+        match &req.target_tool {
+            Some(tool) => {
+                if req.operation_binding.is_none()
+                    && backend_entry.is_some_and(|entry| entry.is_high_impact(tool))
+                {
+                    return Err(MintError::OperationRequired {
+                        backend: req.target_backend.clone(),
+                        tool: tool.clone(),
+                    });
+                }
+            }
+            None => {
+                if backend_entry.is_some_and(MinimalBackendEntry::has_high_impact_tools) {
+                    return Err(MintError::ToolSelectorRequired(req.target_backend.clone()));
+                }
+            }
+        }
+        let canonical_request: Option<&[u8]> =
+            match (&req.canonical_request, &req.operation_binding) {
+                (None, _) => None,
+                (Some(_), None) => {
+                    return Err(MintError::InvalidParameter(
+                        "a canonical request is carried only with an operation binding",
+                    ));
+                }
+                (Some(bytes), Some((operation, request_digest))) => {
+                    if bytes.len() > MCP_REQUEST_MAX {
+                        return Err(MintError::InvalidParameter(
+                            "the canonical request is larger than an MCP request may be",
+                        ));
+                    }
+                    if sha256(bytes) != *request_digest {
+                        return Err(MintError::RequestDigestMismatch(operation.clone()));
+                    }
+                    Some(bytes.as_slice())
+                }
+            };
+        let tool_limit = req
+            .target_tool
+            .as_ref()
+            .zip(backend_entry)
+            .and_then(|(tool, entry)| entry.tool_limit(tool));
+        let (limits, spend): (Vec<Limit>, Option<Spend<'_>>) = match (tool_limit, &req.target_tool)
+        {
+            (Some(tool_limit), Some(tool)) => {
+                // A limited tool is high-impact, so the binding was required above.
+                let Some((operation, _)) = &req.operation_binding else {
+                    return Err(MintError::OperationRequired {
+                        backend: req.target_backend.clone(),
+                        tool: tool.clone(),
+                    });
+                };
+                let Some(bytes) = canonical_request else {
+                    return Err(MintError::RequestBytesRequired {
+                        backend: req.target_backend.clone(),
+                        tool: tool.clone(),
+                    });
+                };
+                // The file was checked when it was loaded, so this does not fail; if it did,
+                // the call would be refused rather than minted for under no limit.
+                let limits = tool_limit.limits().map_err(|_| {
+                    MintError::InvalidParameter("the entry file's cumulative limit cannot be kept")
+                })?;
+                let spend = tool_limit.spend(operation, bytes)?;
+                (limits.to_vec(), Some(spend))
+            }
+            (Some(_), None) | (None, _) => (Vec::new(), None),
+        };
+
         let caller_isolation = caller_agent.effective_isolation();
         self.enforce_pod_state_isolation(
             actor_spiffe,
@@ -2098,12 +2351,11 @@ impl TokenService {
         // F118-1: an exchange that names an operation is for a high-impact call, so it is
         // held to the dispatch intent on record for that operation: field by field as
         // `Plan::bind` (`tatarus-token/src/mint.rs`) holds a mint under cumulative limits,
-        // and to the Registry entry and the tool the intent names. The core mint below
-        // cannot do it: it reads an intent only for a call under limits, and `MintInputs`
-        // carries none, because the request carries no canonical bytes to read an amount
-        // from and the catalog carries no cumulative limit. An operation with no intent,
-        // with two, or with one for another call mints nothing. Whether the operation
-        // already has its token is asked where the token is stored (`commit`).
+        // and to the Registry entry and the tool the intent names. The core mint below reads
+        // the intent only for a call under limits, and checks the resource and not the entry
+        // and the tool, so the check is made here for every bound exchange. An operation with
+        // no intent, with two, or with one for another call mints nothing. Whether the
+        // operation already has its token is asked where the token is stored (`commit`).
         let lifetime = match &req.operation_binding {
             Some((operation, request_digest)) => {
                 let held = self
@@ -2146,7 +2398,6 @@ impl TokenService {
             scope: Some(requested_scope.to_claim()),
             lifetime,
         };
-        let limits: [Limit; 0] = [];
         let inputs = MintInputs {
             issuer: &self.issuer_uri,
             caller: &core_caller,
@@ -2155,7 +2406,7 @@ impl TokenService {
             taint: TaintView::Known(TaintFlags::default()),
             revoked: false,
             limits: &limits,
-            spend: None::<Spend<'_>>,
+            spend,
         };
 
         let certified_working = verify_key_certificate(
@@ -2176,10 +2427,10 @@ impl TokenService {
         };
         let pending_meta = IssuedTokenMeta {
             actor_spiffe: actor_spiffe.clone(),
-            target_backend: req.target_backend,
-            target_tool: req.target_tool,
+            target_backend: req.target_backend.clone(),
+            target_tool: req.target_tool.clone(),
             forwarder,
-            operation_binding: req.operation_binding,
+            operation_binding: req.operation_binding.clone(),
             window_anchor: next_window_anchor,
             renewed: false,
         };

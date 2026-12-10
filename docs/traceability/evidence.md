@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 647 named tests.
 
 ## By section
 
@@ -4189,12 +4189,18 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Concurrent spending from two worker threads sums atomically in FencedTokenDatabase and refuses calls exceeding the high-impact limit.
+**Shows.** Concurrent spending from two worker threads sums atomically in FencedTokenDatabase and refuses calls exceeding the high-impact limit. Through `TokenService`, a tool the signed entry file puts under a `CumulativeLimit` is exchanged for only under an operation and with the canonical bytes of its request: the amount is read from those bytes alone (a request with no amount, one that is not canonical, one for another tool, and one that names the amount twice to a case-folding reader are each refused), the bytes must hash to the bound digest and to the intent's, two calls that fit alone but not together never both mint, the totals are the user's and the agent's across trees and slide with the window, the attested dispatch outcome releases a rejected call's reservation and keeps a committed or unknown one, and a limit the service cannot keep fails the file at load.
 
-**Does not show.** Live multi-node Token Service cluster connected to PostgreSQL.
+**Does not show.** Live multi-node Token Service cluster connected to PostgreSQL; on `main` the running totals live in the service's memory.
 
 Tests:
 - `tatarus-state-store::state_store_security::concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limit`
+- `tatarus-token-service::cumulative_limits::two_calls_that_fit_alone_but_not_together_never_both_mint`
+- `tatarus-token-service::cumulative_limits::the_amount_is_read_from_the_canonical_request`
+- `tatarus-token-service::cumulative_limits::the_request_is_the_one_the_binding_and_the_intent_name`
+- `tatarus-token-service::cumulative_limits::the_totals_span_trees_and_slide_with_the_window`
+- `tatarus-token-service::cumulative_limits::the_outcome_of_the_call_moves_its_reservation`
+- `tatarus-token-service::cumulative_limits::a_limit_that_cannot_be_kept_fails_the_file`
 
 ### RMP-038: Phase 1 delivers a fenced failover
 
