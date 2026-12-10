@@ -224,6 +224,7 @@ class EngineClient:
             "openai_agents",
             "pydantic_ai",
             "strands",
+            "google_adk",
         ) or not _text(txn):
             raise ValueError("invalid_registration")
         started = time.monotonic()

@@ -579,12 +579,15 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/framework-env"
           "$RUNNER_TEMP/framework-env/bin/python" -m pip install --only-binary=:all: --require-hashes -r sdk/python/framework_tests/requirements.txt
+          python -m venv "$RUNNER_TEMP/adk-env"
+          "$RUNNER_TEMP/adk-env/bin/python" -m pip install --only-binary=:all: --require-hashes -r sdk/python/adk_tests/requirements.txt
       - name: Cooperative client and native framework tests
         env:
           PYTHONPATH: sdk/python:sdk/python/tests
         run: |
           python -W error::ResourceWarning -m unittest discover -s sdk/python/tests -p 'test_middleware*.py' -v
           "$RUNNER_TEMP/framework-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/framework_tests -v
+          "$RUNNER_TEMP/adk-env/bin/python" -W error::ResourceWarning -m unittest discover -s sdk/python/adk_tests -v
 
   msrv:
     name: Builds on the declared rust-version

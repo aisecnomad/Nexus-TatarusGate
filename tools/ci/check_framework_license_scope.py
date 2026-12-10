@@ -1,4 +1,4 @@
-"""Constrain two approved MPL exceptions to the native framework CI manifest.
+"""Constrain two approved MPL exceptions to isolated native framework CI.
 
 Reads the pinned dependency-review action's *unfiltered* dependency-changes
 output. An absent, truncated or malformed report fails closed. The action still
@@ -15,6 +15,10 @@ import sys
 from pathlib import Path
 
 MANIFEST = "sdk/python/framework_tests/requirements.txt"
+MANIFEST_GRANTS = {
+    MANIFEST: {"certifi", "orjson"},
+    "sdk/python/adk_tests/requirements.txt": {"certifi"},
+}
 APPROVED = {
     "certifi": (
         "2026.11.20",
@@ -67,14 +71,19 @@ def check_changes(raw: str) -> None:
                 or change["version"] != version
                 or change["package_url"] != f"pkg:pypi/{package}@{version}"
                 or change["ecosystem"] != "pip"
-                or change["manifest"] != MANIFEST
+                or package not in MANIFEST_GRANTS.get(change["manifest"], set())
             ):
                 raise ValueError("MPL exception used outside the approved CI grant")
 
 
 def check_lock(root: Path) -> None:
-    """Bind the approved versions to reviewed wheel hashes in the one manifest."""
-    path = root / MANIFEST
+    """Bind each manifest's grants to reviewed versions and wheel hashes."""
+    for manifest, grants in MANIFEST_GRANTS.items():
+        _check_manifest(root, manifest, grants)
+
+
+def _check_manifest(root: Path, manifest: str, grants: set[str]) -> None:
+    path = root / manifest
     if path.is_symlink() or not path.is_file():
         raise ValueError("framework lock must be a regular file")
     content = path.read_text(encoding="utf-8")
@@ -94,9 +103,11 @@ def check_lock(root: Path) -> None:
         if name in found:
             raise ValueError("duplicate framework dependency")
         found[name] = line
-        if name in APPROVED and (match[2], match[3]) != APPROVED[name]:
-            raise ValueError("MPL exception version or wheel hash changed")
-    if not APPROVED.keys() <= found.keys():
+        if name in APPROVED and (
+            name not in grants or (match[2], match[3]) != APPROVED[name]
+        ):
+            raise ValueError("MPL exception scope, version or wheel hash changed")
+    if not grants <= found.keys():
         raise ValueError(
             "unused MPL exception; remove it with the corresponding dependency"
         )
@@ -113,7 +124,9 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print("Exact-version MPL exceptions are confined to the framework CI manifest.")
+    print(
+        "Exact-version MPL exceptions are confined to isolated framework CI manifests."
+    )
     return 0
 
 
