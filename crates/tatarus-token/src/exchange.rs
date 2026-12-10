@@ -376,6 +376,9 @@ pub fn exchange(
         cnf,
         act: Some(act),
         approval: None,
+        // The tree's ceiling does not change below the root, so every child
+        // names the one its parent named.
+        ceiling: parent.ceiling,
     };
     // Checked before the call is charged: a token that no reader would
     // accept is never minted, so the tree never pays for one.
@@ -487,6 +490,7 @@ mod tests {
             cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
             act: None,
             approval: None,
+            ceiling: None,
         }
     }
 

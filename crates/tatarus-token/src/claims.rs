@@ -136,6 +136,13 @@ pub struct DelegationClaims {
     /// `approval`: the digest H an approver signed, on a token minted for an
     /// approved call. This crate never sets it yet.
     pub approval: Option<Sha256Digest>,
+    /// `ceiling`: the digest of the tree's ceiling as the Token Service
+    /// opened the tree ([`crate::TreeCeiling::digest`]): every audience the
+    /// tree may reach, with the most scope at each. Set at the root mint and
+    /// copied unchanged down the tree. A token that names one may be
+    /// attenuated offline within it (ADR 0029); a token that names none may
+    /// not be attenuated at all.
+    pub ceiling: Option<Sha256Digest>,
 }
 
 #[cfg(test)]

@@ -160,3 +160,58 @@ in-memory `TransactionalStore`, and a restart lost every one of them.
   stream, passed to every mint; only the tree-ending effect of a `txn`,
   subject or session-cutoff selector, once the host applies it, is part of
   the journal.
+
+## Amendment (2026-12-09): the journal names the working key, and a restart takes only that one
+
+An adversarial review found that `TokenService::resume` brought back any
+working key whose certificate still verified, including one the service had
+rotated away from or retired because it leaked: the journal recorded no
+rotation, so a host (or an attacker who could hand the host old key
+material) could resume a service under a key the operator had withdrawn,
+and every token it signed from then on verified for the rest of that key's
+certificate. This section amends items 3, 4 and 6 of the amendment above.
+
+### Decision
+
+1. **Key activations and early retirements are journaled, by thumbprint.**
+   Two record kinds join the set: `key_activated` (`{at, key}`: the service
+   signs under the key with that RFC 7638 thumbprint from `at`, and the key
+   it signed under before is superseded on record) and `keys_retired`
+   (`{at, keys}`: superseded keys withdrawn before their grace ended). The
+   journal still holds no key material, only thumbprints.
+2. **Who writes them.** `TokenService::with_store` journals its fresh key's
+   activation before handing the service back; `activate_prepared_working_key`
+   (and so `rotate_working_key`) journals the activation before the key
+   signs anything, and keeps the key prepared if the store does not make it
+   durable; `retire_superseded_working_keys(now)` journals the retirement of
+   the keys still in their grace before it stops publishing their
+   certificates. Each is one append, refused as `Unavailable(Step::Commit)`
+   like a mint when the store does not acknowledge it.
+3. **A restart takes only the key last activated.** `TokenService::resume`
+   refuses, as `KeyManagement`, material whose key the journal records as
+   retired, as superseded, or does not know while it names another key. A
+   journal that names no key yet (an empty one, or one written before this
+   change) takes the key it is resumed with and journals its activation.
+   A host therefore exports the material again after every activation; one
+   that lost the last key's material starts over with `with_store`, under
+   which no earlier token verifies, which is the safe direction.
+4. **Replay is strict about keys too.** A key activated twice (the key in
+   use, or one superseded on record), a retirement of a key that is not
+   superseded on record or is retired already, and a retirement that names
+   no key refuse the open (`Fault::KeyRecord`). A snapshot carries the key
+   in use and the superseded keys, so a checkpoint keeps the record. A
+   superseded key is kept on record for `WORKING_KEY_TTL` past its
+   supersession, after which no certificate of it can be in force; a resume
+   under it is then refused as a key the journal does not know.
+5. **`EphemeralStore` is unchanged in kind.** It applies the same records in
+   memory and forgets them with everything else; a service built over it is
+   for tests and evaluation, as before.
+
+### What this does not change
+
+- The host still owns the key's custody: the exported material is a signing
+  credential, and nothing here protects a copy of the current key that an
+  attacker already holds. What the journal adds is that a withdrawn key
+  stays withdrawn across a restart.
+- The journal is still trusted as local disk and is not signed: an attacker
+  who can rewrite it can rewrite the key record too.

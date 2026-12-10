@@ -176,9 +176,10 @@ mod wire;
 pub use attenuate::{
     ATTENUATION_RECORD_SCHEMA, AllowedAttenuators, AttenuateError, Attenuated, AttenuatedToken,
     AttenuationContext, AttenuationError, AttenuationRecord, AttenuationRequest, AttenuationSigner,
-    AttenuatorKeys, BLOCK_SEPARATOR, BLOCK_TYPE, BlockClaims, EffectiveClaims, Listing,
-    MAX_ATTENUATED_LEN, MAX_ATTENUATOR_KEYS, MAX_BLOCKS, MemorySeenBlocks, RevocationView, Seen,
-    SeenBlocks, SeenUnavailable, VerifiedAttenuated, VerifiedBlock, attenuate, verify_attenuated,
+    AttenuatorKeys, AudienceGrants, BLOCK_SEPARATOR, BLOCK_TYPE, BlockClaims, EffectiveClaims,
+    Listing, MAX_ATTENUATED_LEN, MAX_ATTENUATOR_KEYS, MAX_BLOCKS, MemorySeenBlocks, Possession,
+    PossessionCheck, Presentation, RevocationView, Seen, SeenBlocks, SeenUnavailable,
+    VerifiedAttenuated, VerifiedBlock, attenuate, verify_attenuated,
 };
 pub use binding::Confirmation;
 pub use claims::{ActorChain, DelegationClaims, MAX_ACTOR_DEPTH};
@@ -201,5 +202,5 @@ pub use signed::{
     TokenError, VerifiedToken, WorkingKey, sign, verify,
 };
 pub use spend::{SpendError, ToolLimit};
-pub use tree::{MAX_TARGETS, TreeError, TreeRecord, TreeSpec};
+pub use tree::{MAX_TARGETS, TreeCeiling, TreeError, TreeRecord, TreeSpec};
 pub use wire::ClaimsError;

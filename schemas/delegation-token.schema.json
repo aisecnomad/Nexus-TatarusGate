@@ -97,6 +97,11 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
       "description": "SHA-256 digest H of the approved subject, present only on an approved mint."
+    },
+    "ceiling": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 digest of the tree's ceiling (domain tatarusgate/token/tree-ceiling/v1): the audiences and the scope at each that the tree's root allows. The Token Service signs it into every root; exchange and renewal copy it. A root without it cannot be attenuated offline (ADR 0029, amendment of 2026-12-09)."
     }
   },
   "$defs": {

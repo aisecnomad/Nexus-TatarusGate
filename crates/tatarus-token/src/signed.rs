@@ -807,6 +807,7 @@ mod tests {
             cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
             act: None,
             approval: None,
+            ceiling: None,
         }
     }
 

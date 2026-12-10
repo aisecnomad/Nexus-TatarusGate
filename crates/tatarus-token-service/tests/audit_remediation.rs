@@ -22,7 +22,7 @@ use support::{
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::limits::delegation::TOKENS_PER_SECOND_PER_CALLER;
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
-use tatarus_core::{KeyId, ResourceUri, Subject, TaintFlags, TaintView, ToolName, UnixMillis};
+use tatarus_core::{KeyId, ResourceUri, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{SignatureAlgorithm, Signer, sha256};
 use tatarus_net::PeerIdentity;
@@ -701,7 +701,7 @@ fn a_superseded_working_key_is_retired() {
         rotated_at,
     )
     .unwrap();
-    svc.retire_superseded_working_keys();
+    svc.retire_superseded_working_keys(rotated_at).unwrap();
     assert_eq!(
         svc.published_working_certificates(),
         std::slice::from_ref(svc.active_working_certificate())
@@ -1479,7 +1479,9 @@ fn a_caller_at_its_rate_limit_is_admitted_and_over_it_refused_until_the_second_p
         support::mint_root(&mut svc, &world, root(82), &rev, far_ahead).unwrap_err(),
         MintError::RateLimited
     );
-    assert_eq!(svc.store_size().rate_limit_entries, (1, 0));
+    // A root mint is counted against its user, not the edge that asked.
+    assert_eq!(svc.store_size().rate_limit_entries, (0, 0));
+    assert_eq!(svc.store_size().user_rate_limit_entries, 1);
     clock.advance(Duration::from_millis(999));
     assert_eq!(
         support::mint_root(&mut svc, &world, root(82), &rev, T0).unwrap_err(),
@@ -1580,7 +1582,8 @@ fn a_root_at_its_hourly_limit_is_admitted_and_over_it_refused_until_the_hour_pas
         "the refused mint was not charged"
     );
     downstream(&mut svc, &world, &tree_b, &specialist).unwrap();
-    assert_eq!(svc.store_size().rate_limit_entries, (2, 2));
+    // Callers: the specialist. Roots: two trees.
+    assert_eq!(svc.store_size().rate_limit_entries, (1, 2));
 
     clock.advance(Duration::from_secs(60 * 60));
     downstream(&mut svc, &world, &tree_a, &specialist).unwrap();
@@ -1610,42 +1613,49 @@ fn a_full_rate_limit_table_refuses_what_it_cannot_count() {
         &spiffe("finance", "sub-specialist"),
         &pod(45),
     );
+    let auditor = tls_peer(&world.transport_ca, &spiffe("finance", "auditor"), &pod(46));
     let tree_a = root_for_specialist(&mut svc, &world, 92);
     let tree_b = root_for_specialist(&mut svc, &world, 93);
     let tree_c = root_for_specialist(&mut svc, &world, 94);
-    assert_eq!(svc.store_size().rate_limit_entries, (1, 0));
+    // The three roots are their user's: no caller and no root is counted yet.
+    assert_eq!(svc.store_size().rate_limit_entries, (0, 0));
+    assert_eq!(svc.store_size().user_rate_limit_entries, 1);
 
     downstream(&mut svc, &world, &tree_a, &specialist).unwrap();
     downstream(&mut svc, &world, &tree_b, &specialist).unwrap();
-    // Callers: the edge and the specialist. Roots: two trees. A third of either is refused.
+    // Roots: two trees. A third is refused.
     assert_eq!(
         downstream(&mut svc, &world, &tree_c, &specialist).unwrap_err(),
         MintError::RateLimiterFull
     );
-    assert_eq!(
+    // Callers: the specialist and the sub-specialist, which is counted and refused for what it
+    // asks. A third caller is refused.
+    let renew_as = |svc: &mut TokenService, peer: &PeerIdentity| {
         svc.renew(
-            renewal(&tree_a.compact_jws, "specialist-agent", &sub_specialist),
+            renewal(&tree_a.compact_jws, "specialist-agent", peer),
             &world.roots,
             &rev,
             T0,
         )
-        .unwrap_err(),
+    };
+    assert!(matches!(
+        renew_as(&mut svc, &sub_specialist),
+        Err(MintError::ConfusedDeputy { .. })
+    ));
+    assert_eq!(svc.store_size().rate_limit_entries, (2, 2));
+    assert_eq!(
+        renew_as(&mut svc, &auditor).unwrap_err(),
         MintError::RateLimiterFull
     );
     assert_eq!(svc.store_size().rate_limit_entries, (2, 2));
     // Those counted are still served.
     downstream(&mut svc, &world, &tree_a, &specialist).unwrap();
 
-    // A second on, the callers' windows have passed: the sub-specialist is counted and gets the
+    // A second on, the callers' windows have passed: the auditor is counted and gets the
     // answer its request earns, while the roots' hour has not passed.
     clock.advance(Duration::from_secs(1));
     assert!(matches!(
-        svc.renew(
-            renewal(&tree_a.compact_jws, "specialist-agent", &sub_specialist),
-            &world.roots,
-            &rev,
-            T0,
-        ),
+        renew_as(&mut svc, &auditor),
         Err(MintError::ConfusedDeputy { .. })
     ));
     assert_eq!(svc.store_size().rate_limit_entries, (1, 2));
@@ -1657,6 +1667,272 @@ fn a_full_rate_limit_table_refuses_what_it_cannot_count() {
     clock.advance(Duration::from_secs(60 * 60));
     downstream(&mut svc, &world, &tree_c, &specialist).unwrap();
     assert_eq!(svc.store_size().rate_limit_entries, (1, 1));
+}
+
+/// Review finding 1: a tree's hourly count is spent only by requests that show they are the
+/// token's to use. A non-agentic tool and an agent that is not the token's audience, each
+/// holding a copy of a root, are refused as often as they ask, and the root's holder is then
+/// served as if they had not asked. On the code the finding was raised against the refusals
+/// were charged to the tree, and its holder was refused for the hour.
+#[test]
+fn a_workload_that_may_not_use_a_token_does_not_spend_its_trees_hour() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    ManualMonotonic::drive(&mut svc);
+    svc.set_rate_limits(RateLimits {
+        delegations_per_hour_per_root: 2,
+        ..RateLimits::PLATFORM
+    });
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(42),
+    );
+    let tool = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "ledger-mcp"),
+        &pod(47),
+    );
+    let other_agent = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "sub-specialist"),
+        &pod(48),
+    );
+    let tree = root_for_specialist(&mut svc, &world, 95);
+
+    for _ in 0..5 {
+        assert_eq!(
+            downstream(&mut svc, &world, &tree, &tool).unwrap_err(),
+            MintError::NonAgenticCaller(spiffe("finance", "ledger-mcp"))
+        );
+        assert!(matches!(
+            downstream(&mut svc, &world, &tree, &other_agent),
+            Err(MintError::ConfusedDeputy { .. })
+        ));
+        assert!(matches!(
+            svc.renew(
+                renewal(&tree.compact_jws, "specialist-agent", &other_agent),
+                &world.roots,
+                &RevocationSet::new(),
+                T0,
+            ),
+            Err(MintError::ConfusedDeputy { .. })
+        ));
+    }
+    assert_eq!(
+        svc.store_size().rate_limit_entries.1,
+        0,
+        "no root was counted"
+    );
+
+    downstream(&mut svc, &world, &tree, &specialist).unwrap();
+    downstream(&mut svc, &world, &tree, &specialist).unwrap();
+    // The holder's own requests are what the hour bounds.
+    assert_eq!(
+        downstream(&mut svc, &world, &tree, &specialist).unwrap_err(),
+        MintError::RateLimited
+    );
+}
+
+/// Review finding 1: a mint refused because the tree-state lookup did not answer gives the
+/// tree's hourly count back, so a holder retrying through an outage is served once the lookup
+/// answers again. On the code the finding was raised against the retries used up the hour.
+#[test]
+fn a_tree_state_outage_does_not_spend_the_trees_hour() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    ManualMonotonic::drive(&mut svc);
+    let lookup = ScriptedTreeState::clean();
+    svc.set_tree_state_lookup(lookup.clone());
+    svc.set_rate_limits(RateLimits {
+        delegations_per_hour_per_root: 2,
+        ..RateLimits::PLATFORM
+    });
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(42),
+    );
+    let tree = root_for_specialist(&mut svc, &world, 96);
+
+    lookup.set(Err(TreeStateUnavailable));
+    for _ in 0..5 {
+        let refused = downstream(&mut svc, &world, &tree, &specialist).unwrap_err();
+        assert_eq!(
+            refused,
+            MintError::CoreMint(CoreMintError::Unavailable(Step::Read))
+        );
+        assert!(refused.is_outage());
+    }
+    let child = {
+        lookup.set(Ok(clean_tree()));
+        downstream(&mut svc, &world, &tree, &specialist).unwrap()
+    };
+    // A renewal through the same outage is given its count back too.
+    lookup.set(Err(TreeStateUnavailable));
+    let renew = |svc: &mut TokenService| {
+        svc.renew(
+            renewal(&child.compact_jws, "payments-mcp", &specialist),
+            &world.roots,
+            &RevocationSet::new(),
+            T0,
+        )
+    };
+    for _ in 0..5 {
+        assert!(renew(&mut svc).unwrap_err().is_outage());
+    }
+    lookup.set(Ok(clean_tree()));
+    renew(&mut svc).unwrap();
+    assert_eq!(
+        downstream(&mut svc, &world, &tree, &specialist).unwrap_err(),
+        MintError::RateLimited
+    );
+}
+
+/// Review finding 2: a request that names a workload as the actor a gateway speaks for spends
+/// that workload's share only once the peer is shown to be a gateway. A peer that is not one is
+/// counted itself, and refused; the workload it named is then served as if it had not been
+/// named. On the code the finding was raised against the named workload was refused instead.
+#[test]
+fn a_request_that_names_another_workload_spends_none_of_its_share() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    ManualMonotonic::drive(&mut svc);
+    svc.set_rate_limits(RateLimits {
+        tokens_per_second_per_caller: 2,
+        ..RateLimits::PLATFORM
+    });
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(42),
+    );
+    let attacker = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "attacker"),
+        &pod(49),
+    );
+    let tree = root_for_specialist(&mut svc, &world, 97);
+
+    let named = |svc: &mut TokenService| {
+        svc.exchange(
+            exchange_to(
+                "not-a-token",
+                ExchangeCaller::Gateway {
+                    peer: attacker.clone(),
+                    actor: specialist.clone(),
+                },
+                "payments-mcp",
+                &["payments:refund"],
+            ),
+            &world.roots,
+            &RevocationSet::new(),
+            T0,
+        )
+    };
+    // The attacker's own share is spent, and then it is over its limit.
+    for _ in 0..2 {
+        assert_eq!(
+            named(&mut svc).unwrap_err(),
+            MintError::UnregisteredEntry(spiffe("finance", "attacker").as_str().to_owned())
+        );
+    }
+    for _ in 0..3 {
+        assert_eq!(named(&mut svc).unwrap_err(), MintError::RateLimited);
+    }
+    // The specialist's share is whole.
+    downstream(&mut svc, &world, &tree, &specialist).unwrap();
+    downstream(&mut svc, &world, &tree, &specialist).unwrap();
+    assert_eq!(
+        downstream(&mut svc, &world, &tree, &specialist).unwrap_err(),
+        MintError::RateLimited
+    );
+}
+
+/// Review finding 4: the Token Service signs the ceiling the tree was opened with into the
+/// root, every token of the tree names it unchanged, and the service gives a verifier the
+/// ceiling to bound an offline attenuation by. Without the claim a root cannot be attenuated
+/// at all (`tatarus_token::verify_attenuated`).
+#[test]
+fn every_token_of_a_tree_names_the_ceiling_the_tree_was_opened_with() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let specialist = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod(42),
+    );
+    let tree = root_for_specialist(&mut svc, &world, 98);
+    let ceiling = svc.tree_ceiling(&tree.claims.txn).unwrap();
+    assert_eq!(tree.claims.ceiling, Some(ceiling.digest()));
+    assert!(
+        ceiling
+            .at(&tree.claims.aud)
+            .is_some_and(|most| tree.claims.scope.is_within(most))
+    );
+
+    let child = downstream(&mut svc, &world, &tree, &specialist).unwrap();
+    assert_eq!(child.claims.ceiling, tree.claims.ceiling);
+    assert!(
+        ceiling
+            .at(&child.claims.aud)
+            .is_some_and(|most| child.claims.scope.is_within(most))
+    );
+    let renewed = svc
+        .renew(
+            renewal(&child.compact_jws, "payments-mcp", &specialist),
+            &world.roots,
+            &RevocationSet::new(),
+            T0,
+        )
+        .unwrap();
+    assert_eq!(renewed.claims.ceiling, tree.claims.ceiling);
+
+    // Another tree has its own record; one the service does not hold has none.
+    let other = root_for_specialist(&mut svc, &world, 99);
+    assert_eq!(
+        svc.tree_ceiling(&other.claims.txn).map(|c| c.digest()),
+        other.claims.ceiling
+    );
+    assert_eq!(
+        svc.tree_ceiling(&Txn::parse("del-00000000-0000-4000-8000-000000000000").unwrap()),
+        None
+    );
+}
+
+/// A root mint is counted against its user, not the edge that asks for it: one user at its
+/// limit leaves the next user of the same edge served. On the code before, every user of an
+/// edge shared the edge's one count, a cap for the platform.
+#[test]
+fn root_mints_are_counted_per_user_not_per_edge() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    ManualMonotonic::drive(&mut svc);
+    let rev = RevocationSet::new();
+    svc.set_rate_limits(RateLimits {
+        tokens_per_second_per_caller: 2,
+        ..RateLimits::PLATFORM
+    });
+    let root = |n: u32, user: &str| RootMintRequest {
+        sub: Subject::Service(spiffe("finance", user)),
+        ..service_root(
+            &world,
+            "planner-agent",
+            &pod(n),
+            cnf_for(&n.to_be_bytes()),
+            "ledger-mcp",
+            &["ledger:read"],
+        )
+    };
+    support::mint_root(&mut svc, &world, root(100, "scheduler"), &rev, T0).unwrap();
+    support::mint_root(&mut svc, &world, root(101, "scheduler"), &rev, T0).unwrap();
+    assert_eq!(
+        support::mint_root(&mut svc, &world, root(102, "scheduler"), &rev, T0).unwrap_err(),
+        MintError::RateLimited
+    );
+    support::mint_root(&mut svc, &world, root(103, "payroll"), &rev, T0).unwrap();
+    assert_eq!(svc.store_size().user_rate_limit_entries, 2);
+    assert_eq!(svc.store_size().rate_limit_entries, (0, 0));
 }
 
 // ============================================================================
@@ -1928,7 +2204,7 @@ fn activation_needs_a_prepared_key_whose_certificate_is_in_force() {
             second(4),
         )
         .unwrap();
-    svc.retire_superseded_working_keys();
+    svc.retire_superseded_working_keys(second(4)).unwrap();
     assert_eq!(
         svc.published_working_certificates(),
         [rotated.clone(), prepared.clone()]

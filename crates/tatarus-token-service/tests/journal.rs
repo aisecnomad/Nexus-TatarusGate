@@ -22,7 +22,7 @@ use support::wal::{ReceiptWal, engine, intent};
 use support::{Phase1World, T0, cnf_for, name, pod, scopes, service_root, spiffe, tls_peer};
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{Sha256Digest, UnixMillis};
-use tatarus_crypto::{SignatureAlgorithm, sha256};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_registry::StateIsolation;
 use tatarus_token::{MintError as CoreMintError, Step};
@@ -266,7 +266,10 @@ fn a_restarted_service_still_mints_in_every_live_tree_and_has_lost_the_ended_one
     let material = j.crash();
     let later = T0.plus(MINUTE.saturating_mul(2));
     let report = j.reopen(material, later);
-    assert_eq!(report.records, 4, "two roots, one exchange, one renewal");
+    assert_eq!(
+        report.records, 5,
+        "the key's activation, two roots, one exchange, one renewal"
+    );
     assert!(report.torn_tail.is_none());
     assert_eq!((report.trees, report.lineages), (2, 4));
 
@@ -372,6 +375,249 @@ fn resume_refuses_a_certificate_that_does_not_certify_the_key() {
 }
 
 // ============================================================================================
+// Which key a journal belongs to: every activation and every early retirement is journaled by
+// thumbprint, and a restart takes only the key last activated.
+// ============================================================================================
+
+/// The RFC 7638 thumbprint of `material`'s key, as the journal names it.
+fn thumbprint(material: &WorkingKeyMaterial) -> String {
+    SigningKey::from_pkcs8(SignatureAlgorithm::Es256, &material.pkcs8)
+        .unwrap()
+        .key_id()
+        .as_str()
+        .to_owned()
+}
+
+/// A copy of `material`, which the host keeps while handing the other to a restart.
+fn kept(material: &WorkingKeyMaterial) -> WorkingKeyMaterial {
+    WorkingKeyMaterial {
+        pkcs8: material.pkcs8.clone(),
+        certificate: material.certificate.clone(),
+    }
+}
+
+impl Journaled {
+    /// The process starts again over the same directory with `material`, and is refused.
+    fn reopen_refused(&self, material: WorkingKeyMaterial, now: UnixMillis) -> MintError {
+        let (store, _) = JournaledStore::open(&self.path()).unwrap();
+        let (_, catalog) = self
+            .world
+            .sign_and_load_catalog(&self.world.default_catalog_doc());
+        TokenService::resume(
+            self.world.token_svc_spiffe.clone(),
+            self.world.issuer_uri.clone(),
+            material,
+            &self.world.roots,
+            catalog,
+            Box::new(store),
+            now,
+        )
+        .err()
+        .expect("the resumption was refused")
+    }
+
+    fn rotate(&mut self, now: UnixMillis) {
+        let (keys, roots) = (&self.world.keys, &self.world.roots);
+        self.svc
+            .as_mut()
+            .unwrap()
+            .rotate_working_key(SignatureAlgorithm::Es256, keys, roots, now)
+            .unwrap();
+    }
+}
+
+/// Another working key certified for the service in `world`, by a service that never wrote to
+/// the journal.
+fn another_key(world: &Phase1World, now: UnixMillis) -> WorkingKeyMaterial {
+    let (_, catalog) = world.sign_and_load_catalog(&world.default_catalog_doc());
+    TokenService::new(
+        world.token_svc_spiffe.clone(),
+        world.issuer_uri.clone(),
+        SignatureAlgorithm::Es256,
+        &world.keys,
+        &world.roots,
+        catalog,
+        now,
+    )
+    .unwrap()
+    .export_working_key()
+    .unwrap()
+}
+
+fn key_management(error: &MintError) -> &str {
+    let MintError::KeyManagement(why) = error else {
+        panic!("refused for another reason: {error:?}");
+    };
+    why
+}
+
+/// A key rotated away from does not come back by being handed to a restart, though its
+/// certificate is in force for hours yet: the journal names its successor.
+#[test]
+fn a_restart_takes_only_the_key_the_journal_last_activated() {
+    let mut j = Journaled::new();
+    j.root(1, None, T0);
+    let first = j.svc().export_working_key().unwrap();
+    let rotated_at = T0.plus(SECOND);
+    j.rotate(rotated_at);
+    let second = j.crash();
+    assert_ne!(thumbprint(&first), thumbprint(&second));
+    let frames = frames_of(&j.path());
+    let text = String::from_utf8(frames.last().unwrap().clone()).unwrap();
+    assert!(text.contains("\"kind\":\"key_activated\""), "{text}");
+    assert!(text.contains(&thumbprint(&second)), "{text}");
+
+    let later = rotated_at.plus(SECOND);
+    let refused = j.reopen_refused(kept(&first), later);
+    assert_eq!(
+        key_management(&refused),
+        "the working key was superseded on record"
+    );
+    // The key last activated resumes, and resuming journals nothing: the journal names it.
+    let report = j.reopen(kept(&second), later);
+    assert_eq!(report.records, 3, "two activations and a root");
+    let material = j.crash();
+    assert_eq!(frames_of(&j.path()).len(), 3);
+    // Still the one key, as often as the host restarts.
+    j.reopen(material, later);
+    assert!(j.try_root(2, None, later).is_ok());
+
+    // A key the journal never named, certified for this service all the same, is no better.
+    let foreign = another_key(&j.world, later);
+    drop(j.crash());
+    let refused = j.reopen_refused(foreign, later);
+    assert_eq!(
+        key_management(&refused),
+        "the journal names another working key"
+    );
+}
+
+/// The remedy for a leaked key: rotate, then retire. The retirement is on record by
+/// thumbprint, survives a checkpoint, and the leaked key is refused at every restart after it.
+#[test]
+fn a_key_retired_on_record_is_refused_at_every_restart() {
+    let mut j = Journaled::new();
+    let leaked = j.svc().export_working_key().unwrap();
+    let rotated_at = T0.plus(SECOND);
+    j.rotate(rotated_at);
+    j.svc().retire_superseded_working_keys(rotated_at).unwrap();
+    // Nothing is left to retire: a second call writes nothing.
+    j.svc().retire_superseded_working_keys(rotated_at).unwrap();
+    let current = j.crash();
+    let frames = frames_of(&j.path());
+    assert_eq!(frames.len(), 3, "two activations and one retirement");
+    let text = String::from_utf8(frames[2].clone()).unwrap();
+    assert!(text.contains("\"kind\":\"keys_retired\""), "{text}");
+    assert!(text.contains(&thumbprint(&leaked)), "{text}");
+
+    let later = rotated_at.plus(SECOND);
+    let refused = j.reopen_refused(kept(&leaked), later);
+    assert_eq!(
+        key_management(&refused),
+        "the working key was retired on record"
+    );
+
+    // A checkpoint carries the keys on record in its snapshot.
+    j.reopen(kept(&current), later);
+    j.svc().checkpoint(later).unwrap();
+    let material = j.crash();
+    assert_eq!(frames_of(&j.path()).len(), 1);
+    let refused = j.reopen_refused(kept(&leaked), later);
+    assert_eq!(
+        key_management(&refused),
+        "the working key was retired on record"
+    );
+    j.reopen(material, later);
+    assert!(j.try_root(1, None, later).is_ok());
+}
+
+/// A journal that names no key yet, as one written before keys were journaled does, takes the
+/// key it is resumed with, and journals it: from then on that key is the journal's.
+#[test]
+fn a_journal_that_names_no_key_takes_the_first_it_is_resumed_with() {
+    let mut j = Journaled::new();
+    let theirs = j.crash();
+    let material = another_key(&j.world, T0);
+    j.dir = TempDir::new().unwrap();
+    let report = j.reopen(kept(&material), T0);
+    assert_eq!(report.records, 0);
+    drop(j.crash());
+    let frames = frames_of(&j.path());
+    assert_eq!(frames.len(), 1);
+    let text = String::from_utf8(frames[0].clone()).unwrap();
+    assert!(text.contains("\"kind\":\"key_activated\""), "{text}");
+    assert!(text.contains(&thumbprint(&material)), "{text}");
+    let refused = j.reopen_refused(theirs, T0);
+    assert_eq!(
+        key_management(&refused),
+        "the journal names another working key"
+    );
+    j.reopen(material, T0);
+}
+
+/// Replay holds key records to what the record says: a key activated twice, a retirement of
+/// the key in use, a key retired twice and a retirement that names no key each refuse the open.
+#[test]
+fn a_key_record_that_does_not_fit_the_keys_on_record_refuses_the_open() {
+    let mut j = Journaled::new();
+    let first = j.svc().export_working_key().unwrap();
+    let rotated_at = T0.plus(SECOND);
+    j.rotate(rotated_at);
+    j.svc().retire_superseded_working_keys(rotated_at).unwrap();
+    let second = j.crash();
+    let frames = frames_of(&j.path());
+    assert_eq!(frames.len(), 3);
+    let (a, b) = (thumbprint(&first), thumbprint(&second));
+
+    // The second activation names the first key again.
+    assert_refused(
+        &[frames[0].clone(), edited(&frames[1], &b, &a)],
+        2,
+        Fault::KeyRecord,
+    );
+    // The retirement names the key in use.
+    assert_refused(
+        &[
+            frames[0].clone(),
+            frames[1].clone(),
+            edited(&frames[2], &a, &b),
+        ],
+        3,
+        Fault::KeyRecord,
+    );
+    // The retirement again, numbered and chained as the fourth record.
+    let again = edited(
+        &edited(
+            &frames[2],
+            &digest_text(&sha256(&frames[1])),
+            &digest_text(&sha256(&frames[2])),
+        ),
+        "\"seq\":3",
+        "\"seq\":4",
+    );
+    assert_refused(
+        &[
+            frames[0].clone(),
+            frames[1].clone(),
+            frames[2].clone(),
+            again,
+        ],
+        4,
+        Fault::KeyRecord,
+    );
+    // A retirement of no key.
+    assert_refused(
+        &[
+            frames[0].clone(),
+            frames[1].clone(),
+            edited(&frames[2], &format!("[\"{a}\"]"), "[]"),
+        ],
+        3,
+        Fault::KeyRecord,
+    );
+}
+
+// ============================================================================================
 // (e) a torn tail is repaired and the mint it belonged to is absent; damage before a good
 // record refuses to open.
 // ============================================================================================
@@ -389,7 +635,10 @@ fn a_torn_tail_is_repaired_and_the_unacknowledged_mint_is_absent() {
     // Killed after the sync: everything is there.
     let material = j.crash();
     let report = j.reopen(material, T0.plus(SECOND));
-    assert_eq!(report.records, 3);
+    assert_eq!(
+        report.records, 4,
+        "the key's activation, two roots, one exchange"
+    );
     assert!(report.torn_tail.is_none());
     assert!(j.svc().txn_record(&last.claims.txn).is_some());
 
@@ -402,7 +651,7 @@ fn a_torn_tail_is_repaired_and_the_unacknowledged_mint_is_absent() {
     truncated.set_len(intact.saturating_sub(10)).unwrap();
     drop(truncated);
     let report = j.reopen(material, T0.plus(SECOND));
-    assert_eq!(report.records, 2);
+    assert_eq!(report.records, 3);
     let torn = report.torn_tail.unwrap();
     assert_eq!(
         torn.bytes,
@@ -428,7 +677,8 @@ fn damage_before_a_good_record_refuses_to_open() {
     j.exchange(&root.compact_jws, T0).unwrap();
     drop(j.crash());
 
-    // One bit in the body of the first record, with the second record whole after it.
+    // One bit in the body of the first record, the key's activation, with the others whole
+    // after it.
     let file = segment_file(&j.path());
     let mut bytes = fs::read(&file).unwrap();
     let at = FRAME_HEADER_LEN + 5;
@@ -443,7 +693,7 @@ fn damage_before_a_good_record_refuses_to_open() {
     bytes[at] ^= 0x01;
     fs::write(&file, &bytes).unwrap();
     let (store, report) = JournaledStore::open(&j.path()).unwrap();
-    assert_eq!((report.records, report.trees, report.lineages), (2, 1, 2));
+    assert_eq!((report.records, report.trees, report.lineages), (3, 1, 2));
     drop(store);
 }
 
@@ -486,13 +736,17 @@ fn a_record_out_of_order_off_the_chain_or_of_an_unknown_kind_refuses_the_open() 
     j.root(2, None, T0);
     drop(j.crash());
     let frames = frames_of(&j.path());
-    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames.len(),
+        4,
+        "the key's activation, a root, an exchange, a root"
+    );
 
     // The same records in the same order open.
     let same = TempDir::new().unwrap();
     journal_of(&journal_in(&same), &frames);
     let (store, report) = JournaledStore::open(&journal_in(&same)).unwrap();
-    assert_eq!((report.records, report.trees), (3, 2));
+    assert_eq!((report.records, report.trees), (4, 2));
     drop(store);
 
     // A gap: the third record where the second should be.
@@ -519,19 +773,19 @@ fn a_record_out_of_order_off_the_chain_or_of_an_unknown_kind_refuses_the_open() 
     // chained as a first record is.
     let orphan = edited(
         &edited(
-            &frames[1],
-            &prev,
+            &frames[2],
+            &digest_text(&sha256(&frames[1])),
             &digest_text(&Sha256Digest::from_bytes([0; 32])),
         ),
-        "\"seq\":2",
+        "\"seq\":3",
         "\"seq\":1",
     );
     assert_refused(&[orphan], 1, Fault::UnknownTree);
     // A transition kind this build does not know.
     let unknown_kind = edited(
         &frames[0],
-        "\"kind\":\"tree_opened\"",
-        "\"kind\":\"tree_grown\"",
+        "\"kind\":\"key_activated\"",
+        "\"kind\":\"key_borrowed\"",
     );
     assert_refused(&[unknown_kind], 1, Fault::Unreadable);
     // A record format this build does not read.
@@ -696,6 +950,16 @@ fn disk_failure(mode: u8, ghost: bool) {
     );
     assert_eq!(svc.drop_ended_trees(T0.plus(MINUTE.saturating_mul(20))), 0);
     assert_eq!(svc.checkpoint(T0).unwrap_err(), unavailable_commit());
+    // A rotation is refused at its activation, which the journal must name before the key
+    // signs: the active key keeps signing, and the new one stays prepared, signing nothing.
+    let active = svc.active_working_certificate().clone();
+    assert_eq!(
+        svc.rotate_working_key(SignatureAlgorithm::Es256, &world.keys, &world.roots, T0)
+            .unwrap_err(),
+        unavailable_commit()
+    );
+    assert_eq!(svc.active_working_certificate(), &active);
+    assert!(svc.prepared_working_certificate().is_some());
     let material = svc.export_working_key().unwrap();
     drop(svc);
 
@@ -939,7 +1203,10 @@ fn intents_on_record_survive_a_restart_and_aged_ones_do_not() {
 
     let material = j.crash();
     let report = j.reopen(material, aged);
-    assert_eq!(report.records, 4, "a root, two intents, one compaction");
+    assert_eq!(
+        report.records, 5,
+        "the key's activation, a root, two intents, one compaction"
+    );
     assert_eq!(report.intents, 1);
     // The early intent is gone: an exchange for its operation finds none.
     let bound = |j: &mut Journaled, statement: &DispatchIntent, now: UnixMillis| {
@@ -996,8 +1263,8 @@ fn every_mint_is_one_append_and_a_root_compacts_in_its_own_record() {
     let material = j.crash();
     let report = j.reopen(material, after);
     assert_eq!(
-        report.records, 5,
-        "two roots, an exchange, a renewal and a root that compacted"
+        report.records, 6,
+        "the key's activation, two roots, an exchange, a renewal and a root that compacted"
     );
     assert_eq!((report.trees, report.lineages), (2, 4));
     assert!(j.svc().txn_record(&ending.claims.txn).is_none());
@@ -1038,8 +1305,8 @@ fn a_revoked_tree_mints_nothing_across_a_restart_whatever_set_a_mint_is_given() 
     let material = j.crash();
     let report = j.reopen(material, T0);
     assert_eq!(
-        report.records, 5,
-        "two roots, two exchanges and one revocation"
+        report.records, 6,
+        "the key's activation, two roots, two exchanges and one revocation"
     );
     assert_eq!(
         j.exchange(&revoked.compact_jws, T0.plus(SECOND))

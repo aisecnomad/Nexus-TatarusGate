@@ -6,12 +6,17 @@ use std::time::Duration;
 use tatarus_core::limits::delegation::{
     CALLS_PER_TREE, HOPS_CEILING, HOPS_DEFAULT, RENEWAL_WINDOW, TREE_DEFAULT_TTL, TREE_MAX_TTL,
 };
-use tatarus_core::{ResourceUri, Subject, Txn, UnixMillis};
+use tatarus_core::{ResourceUri, Sha256Digest, Subject, Txn, UnixMillis};
+use tatarus_crypto::{frame_fields, sha256};
 
 use crate::Scope;
 
 /// The most targets one tree may name.
 pub const MAX_TARGETS: usize = 64;
+
+/// The domain of a ceiling digest, so that it is not the digest of anything
+/// else this workspace hashes.
+const CEILING_DIGEST_DOMAIN: &[u8] = b"tatarusgate/token/tree-ceiling/v1";
 
 /// What a tree is opened with.
 #[derive(Debug, Clone)]
@@ -269,6 +274,79 @@ impl TreeRecord {
     }
 }
 
+/// What a tree may reach as the Token Service opened it: every audience,
+/// with the most scope at each.
+///
+/// The root token names its [`TreeCeiling::digest`] as the `ceiling` claim,
+/// and every child copies it. A verifier that holds the ceiling, from the
+/// Token Service's record of the tree or from the Registry, checks it
+/// against that digest before it bounds an attenuation block by it
+/// (ADR 0029). The ceiling is the one the tree was opened with: a tree whose
+/// targets were narrowed since has another, and its tokens can no longer be
+/// attenuated against the old one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeCeiling {
+    targets: BTreeMap<ResourceUri, Scope>,
+}
+
+impl TreeCeiling {
+    /// The ceiling of `targets`.
+    ///
+    /// # Errors
+    /// [`TreeError::NoTargets`] for none and [`TreeError::TooManyTargets`]
+    /// for more than [`MAX_TARGETS`], as [`TreeRecord::open`] refuses them.
+    pub fn new(targets: BTreeMap<ResourceUri, Scope>) -> Result<Self, TreeError> {
+        if targets.is_empty() {
+            return Err(TreeError::NoTargets);
+        }
+        if targets.len() > MAX_TARGETS {
+            return Err(TreeError::TooManyTargets);
+        }
+        Ok(Self { targets })
+    }
+
+    /// The ceiling `record` holds now: what it was opened with, less any
+    /// target narrowed since.
+    #[must_use]
+    pub fn of(record: &TreeRecord) -> Self {
+        Self {
+            targets: record.targets.clone(),
+        }
+    }
+
+    /// The most scope the tree may hold at `audience`, or `None` when the
+    /// tree may not reach it.
+    #[must_use]
+    pub fn at(&self, audience: &ResourceUri) -> Option<&Scope> {
+        self.targets.get(audience)
+    }
+
+    /// The audiences, each with its scope, in a fixed order.
+    pub fn targets(&self) -> impl Iterator<Item = (&ResourceUri, &Scope)> {
+        self.targets.iter()
+    }
+
+    /// SHA-256 over the ceiling domain, then each audience and its scope
+    /// claim in the map's order, each framed by its length. Two ceilings
+    /// share a digest only if they are the same map.
+    #[must_use]
+    pub fn digest(&self) -> Sha256Digest {
+        let claims: Vec<(&str, String)> = self
+            .targets
+            .iter()
+            .map(|(audience, scope)| (audience.as_str(), scope.to_claim()))
+            .collect();
+        let mut fields: Vec<&[u8]> =
+            Vec::with_capacity(claims.len().saturating_mul(2).saturating_add(1));
+        fields.push(CEILING_DIGEST_DOMAIN);
+        for (audience, scope) in &claims {
+            fields.push(audience.as_bytes());
+            fields.push(scope.as_bytes());
+        }
+        sha256(&frame_fields(&fields))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tatarus_core::{SpiffeId, UserHandle};
@@ -288,6 +366,49 @@ mod tests {
             hop_budget: None,
             call_budget: None,
         }
+    }
+
+    #[test]
+    fn a_ceiling_digest_names_one_map() {
+        let tree = TreeRecord::open(spec(), NOW).unwrap();
+        let ceiling = TreeCeiling::of(&tree);
+        let same = TreeCeiling::new(spec().targets).unwrap();
+        assert_eq!(ceiling, same);
+        assert_eq!(ceiling.digest(), same.digest());
+
+        // Another scope at the same audience, another audience with the same
+        // scope, and one more audience each give another digest.
+        let target = spec().targets.keys().next().unwrap().clone();
+        let other = ResourceUri::parse("https://ledger.tools.corp.example/mcp").unwrap();
+        let wider = TreeCeiling::new(BTreeMap::from([(
+            target.clone(),
+            Scope::parse("ledger:read ledger:write").unwrap(),
+        )]))
+        .unwrap();
+        let moved = TreeCeiling::new(BTreeMap::from([(
+            other.clone(),
+            Scope::parse("ledger:read").unwrap(),
+        )]))
+        .unwrap();
+        let more = TreeCeiling::new(BTreeMap::from([
+            (target, Scope::parse("ledger:read").unwrap()),
+            (other, Scope::parse("ledger:read").unwrap()),
+        ]))
+        .unwrap();
+        for different in [&wider, &moved, &more] {
+            assert_ne!(different.digest(), ceiling.digest(), "{different:?}");
+        }
+
+        assert_eq!(TreeCeiling::new(BTreeMap::new()), Err(TreeError::NoTargets));
+        let too_many: BTreeMap<_, _> = (0..=MAX_TARGETS)
+            .map(|n| {
+                (
+                    ResourceUri::parse(&format!("https://t{n}.tools.corp.example/mcp")).unwrap(),
+                    Scope::parse("ledger:read").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(TreeCeiling::new(too_many), Err(TreeError::TooManyTargets));
     }
 
     #[test]

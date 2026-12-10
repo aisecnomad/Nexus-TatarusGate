@@ -18,6 +18,7 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,9 +32,10 @@ use tatarus_crypto::{
 };
 use tatarus_token::{
     AllowedAttenuators, AttenuateError, AttenuationContext, AttenuationError, AttenuationRequest,
-    AttenuationSigner, AttenuatorKeys, Confirmation, DelegationClaims, IssuerKeys, Listing,
-    MemorySeenBlocks, PinError, RevocationView, Scope, TokenError, VerifiedAttenuated, WorkingKey,
-    attenuate, sign, verify_attenuated,
+    AttenuationSigner, AttenuatorKeys, AudienceGrants, BLOCK_SEPARATOR, Confirmation,
+    DelegationClaims, IssuerKeys, Listing, MemorySeenBlocks, PinError, Possession, Presentation,
+    RevocationView, Scope, TokenError, TreeCeiling, VerifiedAttenuated, WorkingKey, attenuate,
+    sign, verify_attenuated,
 };
 use tatarus_trust::{
     CertificateRequest, CertifiedKey, TrustRoot, TrustRoots, TrustRootsDocument, WorkingKeyClass,
@@ -212,6 +214,8 @@ struct Deployment {
     attenuator_keys: AttenuatorKeys,
     allowed: AllowedAttenuators,
     seen: MemorySeenBlocks,
+    ceiling: TreeCeiling,
+    grants: AudienceGrants,
 }
 
 impl Deployment {
@@ -250,6 +254,12 @@ impl Deployment {
             attenuator_keys,
             allowed,
             seen: MemorySeenBlocks::new(64),
+            ceiling: tree_ceiling(),
+            grants: AudienceGrants::new([(
+                uri(COORDINATOR_AUD),
+                uri(RECONCILER_AUD),
+                Scope::parse("agent:invoke").unwrap(),
+            )]),
         }
     }
 
@@ -267,6 +277,10 @@ impl Deployment {
         self.gateway_with(Some(self.gateway_certificate.clone()))
     }
 
+    /// `wire` presented to the audience it is for by a presenter that holds
+    /// every key the tokens here bind: the reconciler for a chain with a
+    /// block, every block here being for it, and the coordinator for the
+    /// root alone.
     fn verify(&self, wire: &str, now: UnixMillis) -> Result<VerifiedAttenuated, AttenuationError> {
         let ctx = AttenuationContext {
             issuer_keys: &self.issuer_keys,
@@ -276,8 +290,20 @@ impl Deployment {
             seen: &self.seen,
             root_lineage: None,
             root_calls: 10,
+            ceiling: Some(&self.ceiling),
+            grants: &self.grants,
         };
-        verify_attenuated(wire, &ctx, now)
+        let audience = if wire.contains(BLOCK_SEPARATOR) {
+            uri(RECONCILER_AUD)
+        } else {
+            uri(COORDINATOR_AUD)
+        };
+        let holder = |_: &Confirmation| Possession::Proven;
+        let presentation = Presentation {
+            audience: &audience,
+            possession: &holder,
+        };
+        verify_attenuated(wire, &ctx, &presentation, now)
     }
 
     /// A root token for the coordinator issued at `iat`, signed by the
@@ -298,12 +324,25 @@ impl Deployment {
             cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0x11; 32])),
             act: None,
             approval: None,
+            ceiling: Some(tree_ceiling().digest()),
         };
         let working =
             WorkingKey::certified(&self.replica, &self.replica_certificate, &token_service())
                 .unwrap();
         sign(&claims, &uri(ISSUER), &working).unwrap()
     }
+}
+
+/// What the tree may reach: the coordinator and the reconciler.
+fn tree_ceiling() -> TreeCeiling {
+    TreeCeiling::new(BTreeMap::from([
+        (
+            uri(COORDINATOR_AUD),
+            Scope::parse("agent:invoke erp:read").unwrap(),
+        ),
+        (uri(RECONCILER_AUD), Scope::parse("agent:invoke").unwrap()),
+    ]))
+    .unwrap()
 }
 
 fn request(lifetime: Duration) -> AttenuationRequest {

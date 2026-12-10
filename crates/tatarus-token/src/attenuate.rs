@@ -4,10 +4,12 @@
 //! The Token Service mints every root token and serves every high-assurance
 //! hop. For a default-mode hop the gateway that forwards the call appends an
 //! *attenuation block* to the token it holds instead of asking the Token
-//! Service for a child. A block can only take authority away. It names a
-//! scope whose every name the parent held, exactly one audience, one hop
-//! fewer than the parent, a call slice smaller than the parent's, an expiry
-//! no later than the parent's and a new key binding for the callee. It is
+//! Service for a child. A block can only take authority away. It names
+//! exactly one audience, which the tree's ceiling names and the Registry
+//! grants the parent's audience, a scope there within the ceiling, the grant
+//! and what the lineage held, one hop fewer than the parent, a call slice
+//! smaller than the parent's, an expiry no later than the parent's and a new
+//! key binding for the callee. It is
 //! signed with ES256 by the gateway's own key, it names the gateway's SPIFFE
 //! ID as its attenuator, and it is chained to its parent by the parent's
 //! `jti` and a digest of the parent's signed bytes.
@@ -47,7 +49,11 @@
 //!    chain. For a root that has one, the caller supplies the record the
 //!    Token Service stored for it, which is checked as [`crate::exchange()`]
 //!    checks a parent's.
-//! 5. For each block in order: its `kid` names a key pinned in the
+//! 5. The tree's ceiling ([`TreeCeiling`]) the caller supplies, if any, has
+//!    the digest the root names as its `ceiling` claim. A token with a block
+//!    needs both: a root that names no ceiling cannot be attenuated, and a
+//!    verifier that holds none cannot bound a block.
+//! 6. For each block in order: its `kid` names a key pinned in the
 //!    [`AttenuatorKeys`] and not a key pinned for the issuer; the signature
 //!    verifies under that key; the authenticated header is exactly `ES256`,
 //!    that `kid` and `att+jwt`; the claims parse and are canonical; `att` is
@@ -56,31 +62,38 @@
 //!    key; `txn` is the root's; `parent_jti` and `parent_digest` are the
 //!    parent's; the block's `jti` is not one already used in the chain; the
 //!    attenuator is allowed for the parent's audience
-//!    ([`AllowedAttenuators`]); every scope name was the parent's;
-//!    `hops_left` is exactly one below the parent's; `calls_left` is below
-//!    the parent's; `exp` is no later than the parent's; `iat` is no earlier
-//!    than the parent's and before `exp`; the scope is within what the
-//!    lineage held at the block's audience; the effective actor chain, the
-//!    root's with each attenuator nested in front, stays within
-//!    [`MAX_ACTOR_DEPTH`](crate::MAX_ACTOR_DEPTH); and `iat` is not ahead of
-//!    the clock.
-//! 6. The last block is current: the clock is before its `exp`.
-//! 7. The last block is recorded in the caller's seen-set ([`SeenBlocks`])
+//!    ([`AllowedAttenuators`]); `hops_left` is exactly one below the
+//!    parent's; `calls_left` is below the parent's; `exp` is no later than
+//!    the parent's; `iat` is no earlier than the parent's and before `exp`;
+//!    the block's audience is one the ceiling names and the Registry grants
+//!    the parent's audience ([`AudienceGrants`]); the scope is within the
+//!    ceiling there, the grant, and what the lineage held there; the
+//!    effective actor chain, the root's with each attenuator nested in
+//!    front, stays within [`MAX_ACTOR_DEPTH`](crate::MAX_ACTOR_DEPTH); and
+//!    `iat` is not ahead of the clock. The block's scope is never compared
+//!    with its parent's, which is for another audience (exchange rule 12).
+//! 7. The last block is current: the clock is before its `exp`.
+//! 8. The token was presented to its audience by the holder of its key: the
+//!    effective audience is the receiver's own ([`Presentation::audience`]),
+//!    and the receiver's check ([`PossessionCheck`]) says the presenter
+//!    proved the effective `cnf`. A check that cannot answer is a dependency
+//!    failure.
+//! 9. The last block is recorded in the caller's seen-set ([`SeenBlocks`])
 //!    under the root's `jti` and its own until its `exp`. One seen before is
 //!    a replay, and a seen-set that cannot answer is a dependency failure.
+//!    Recorded only after every other check, so bytes copied off the wire
+//!    and presented by someone without the key spend nothing.
 //!
 //! The result is a [`VerifiedAttenuated`], which nothing else constructs.
-//!
-//! What it does not check, because it needs the request: that the effective
-//! audience is the receiver and that the presenter proves the effective
-//! `cnf`. Gate 2 checks those with [`VerifiedAttenuated::effective`].
 //!
 //! # What [`attenuate`] refuses
 //!
 //! Whatever [`verify_attenuated`] would refuse that the gateway can see: a
 //! block past [`MAX_BLOCKS`], a parent with no hop or no call left, a call
-//! slice that does not shrink, a scope name the parent did not hold or wider
-//! than the lineage held at the audience, an actor chain past
+//! slice that does not shrink, a parent whose root names no ceiling or that
+//! was verified without it, an audience outside the ceiling or not granted
+//! to the parent's audience, a scope wider than the ceiling, the grant or
+//! what the lineage held at the audience, an actor chain past
 //! [`MAX_ACTOR_DEPTH`](crate::MAX_ACTOR_DEPTH), a `jti` already in the chain, a lifetime under two
 //! seconds, a parent with less than a second left, a block longer than
 //! [`MAX_TOKEN_LEN`] or a token longer than [`MAX_ATTENUATED_LEN`], and a
@@ -93,11 +106,13 @@
 //! # What is the caller's
 //!
 //! The revocation view ([`RevocationView`]), the Registry's allowed
-//! attenuators ([`AllowedAttenuators`]), the certificates of the attenuator
-//! keys ([`AttenuatorKeys::certified`]), the seen-set ([`SeenBlocks`]), the
-//! root's lineage record when the root carries an actor chain, and the call
-//! slice reserved for the root ([`AttenuationContext::root_calls`]). This
-//! module reads no clock, file or network.
+//! attenuators ([`AllowedAttenuators`]) and grants ([`AudienceGrants`]), the
+//! certificates of the attenuator keys ([`AttenuatorKeys::certified`]), the
+//! seen-set ([`SeenBlocks`]), the tree's ceiling, the root's lineage record
+//! when the root carries an actor chain, the call slice reserved for the
+//! root ([`AttenuationContext::root_calls`]), and for each request the
+//! receiver's audience and proof-of-possession check ([`Presentation`]).
+//! This module reads no clock, file or network.
 //!
 //! # The call slice bounds a chain, not its fan-out
 //!
@@ -130,7 +145,7 @@ use crate::signed::{ALG, HeaderIn, Window, compact_len, header_json};
 use crate::wire::{ConfirmationIn, ConfirmationOut, confirmation, parsed, seconds};
 use crate::{
     ActorChain, ClaimsError, Confirmation, DelegationClaims, IssuerKeys, Lineage, MAX_TOKEN_LEN,
-    PinError, Scope, TokenError, VerifiedToken, verify,
+    PinError, Scope, TokenError, TreeCeiling, VerifiedToken, verify,
 };
 
 /// The `typ` header of every attenuation block.
@@ -195,6 +210,18 @@ pub enum AttenuationError {
     /// given for a root that carries an actor chain.
     #[error("the lineage record is not the root token's")]
     LineageMismatch,
+    /// The ceiling the verifier was given is not the one the root names: its
+    /// digest differs, or the root names none.
+    #[error("the ceiling is not the root token's")]
+    CeilingMismatch,
+    /// The token carries a block and its root names no ceiling: a tree the
+    /// Token Service did not bound for offline hops cannot be attenuated.
+    #[error("the root token cannot be attenuated")]
+    NotAttenuable,
+    /// The token carries a block and the verifier was given no ceiling for a
+    /// root that names one. The verifier's configuration is at fault.
+    #[error("no ceiling was given for the root token")]
+    CeilingUnknown,
     /// A block is longer than [`MAX_TOKEN_LEN`] or not canonical compact JWS.
     #[error("a block is not a well-formed compact JWS")]
     BlockMalformed,
@@ -226,6 +253,13 @@ pub enum AttenuationError {
     /// audience.
     #[error("an attenuator is not allowed for the previous audience")]
     AttenuatorNotAllowed,
+    /// A block's audience is not one the tree's ceiling names.
+    #[error("a block's audience is outside the tree")]
+    AudienceOutsideTree,
+    /// The Registry grants the previous audience nothing at the block's
+    /// audience.
+    #[error("the previous audience is not granted the block's audience")]
+    AudienceNotGranted,
     /// A block's `txn` is not the root's.
     #[error("a block is not of the root's tree")]
     WrongTree,
@@ -240,8 +274,9 @@ pub enum AttenuationError {
     /// A block's `jti` is the root's or an earlier block's.
     #[error("a block reuses a jti of its chain")]
     JtiReused,
-    /// A block names a scope that is not within its parent's, or not within
-    /// what the lineage held at the block's audience.
+    /// A block names a scope that is not within the tree's ceiling at its
+    /// audience, the Registry's grant of the previous audience there, or what
+    /// the lineage held there.
     #[error("a block widens the scope")]
     ScopeWidened,
     /// A block's `hops_left` is not exactly one below its parent's. A parent
@@ -268,6 +303,16 @@ pub enum AttenuationError {
     /// The last block has expired.
     #[error("the attenuated token has expired")]
     Expired,
+    /// The token was presented to another audience than the one it leaves
+    /// its holder.
+    #[error("the token is for another audience")]
+    WrongAudience,
+    /// The presenter did not prove the key the token binds.
+    #[error("the presenter did not prove the token's key")]
+    PossessionNotProven,
+    /// The proof-of-possession check could not answer.
+    #[error("the proof-of-possession check could not answer")]
+    PossessionUnavailable,
     /// The seen-set has seen the last block before.
     #[error("the last block was presented before")]
     Replayed,
@@ -285,12 +330,16 @@ impl AttenuationError {
     pub const fn reason(self) -> Reason {
         match self {
             Self::Revoked | Self::AttenuatorRevoked => Reason::Revoked,
-            Self::RevocationUnavailable | Self::SeenUnavailable => Reason::DependencyUnavailable,
-            Self::RootCallsOutOfBounds => Reason::PolicyError,
+            Self::RevocationUnavailable | Self::SeenUnavailable | Self::PossessionUnavailable => {
+                Reason::DependencyUnavailable
+            }
+            Self::RootCallsOutOfBounds | Self::CeilingUnknown => Reason::PolicyError,
             Self::Malformed
             | Self::TooManyBlocks
             | Self::Root(_)
             | Self::LineageMismatch
+            | Self::CeilingMismatch
+            | Self::NotAttenuable
             | Self::BlockMalformed
             | Self::BlockHeader
             | Self::UnknownAttenuatorKey
@@ -299,6 +348,8 @@ impl AttenuationError {
             | Self::AttenuatorMismatch
             | Self::KeyNotInForce
             | Self::AttenuatorNotAllowed
+            | Self::AudienceOutsideTree
+            | Self::AudienceNotGranted
             | Self::WrongTree
             | Self::ParentMismatch
             | Self::ParentDigestMismatch
@@ -311,16 +362,22 @@ impl AttenuationError {
             | Self::ChainTooDeep
             | Self::NotYetValid
             | Self::Expired
+            | Self::WrongAudience
+            | Self::PossessionNotProven
             | Self::Replayed => Reason::InvalidToken,
         }
     }
 
     /// Whether the failure is of a dependency rather than of the token: the
-    /// revocation view or the seen-set could not answer. The call may be
-    /// tried again; anything else is final for this token.
+    /// revocation view, the proof-of-possession check or the seen-set could
+    /// not answer. The call may be tried again; anything else is final for
+    /// this token.
     #[must_use]
     pub const fn is_dependency_failure(self) -> bool {
-        matches!(self, Self::RevocationUnavailable | Self::SeenUnavailable)
+        matches!(
+            self,
+            Self::RevocationUnavailable | Self::PossessionUnavailable | Self::SeenUnavailable
+        )
     }
 
     /// The refusal an enforcement point returns at `stage`.
@@ -352,6 +409,21 @@ pub enum AttenuateError {
     /// another key.
     #[error("the certificate is not the attenuator's")]
     Certificate,
+    /// The parent's root names no ceiling: the Token Service did not bound
+    /// the tree for offline hops.
+    #[error("the parent cannot be attenuated")]
+    NotAttenuable,
+    /// The parent was verified without the ceiling its root names, so there
+    /// is nothing to bound the block by.
+    #[error("the parent was verified without its ceiling")]
+    CeilingUnknown,
+    /// The audience asked for is not one the tree's ceiling names.
+    #[error("the audience is outside the tree")]
+    AudienceOutsideTree,
+    /// The Registry grants the parent's audience nothing at the audience
+    /// asked for.
+    #[error("the parent's audience is not granted the audience")]
+    AudienceNotGranted,
     /// The parent has no hop left.
     #[error("the parent has no hop left")]
     HopBudgetExhausted,
@@ -361,9 +433,10 @@ pub enum AttenuateError {
     /// The call slice asked for is not below the parent's.
     #[error("the call slice does not shrink")]
     CallsNotDecreased,
-    /// The scope asked for holds a name the parent did not, or is wider than
-    /// what the lineage held at the audience.
-    #[error("the scope is wider than the parent's")]
+    /// The scope asked for is wider than the tree's ceiling at the audience,
+    /// the Registry's grant of the parent's audience there, or what the
+    /// lineage held there.
+    #[error("the scope is wider than the tree allows")]
     ScopeWidened,
     /// The effective actor chain would be longer than any token may carry.
     #[error("the actor chain is too deep")]
@@ -399,12 +472,18 @@ impl AttenuateError {
     #[must_use]
     pub const fn reason(self) -> Reason {
         match self {
-            Self::TooManyBlocks | Self::ChainTooDeep | Self::TooLong => Reason::PolicyDenied,
+            Self::TooManyBlocks
+            | Self::ChainTooDeep
+            | Self::TooLong
+            | Self::NotAttenuable
+            | Self::AudienceNotGranted => Reason::PolicyDenied,
             Self::WrongAlgorithm
             | Self::KeyId
             | Self::Certificate
             | Self::JtiReused
+            | Self::CeilingUnknown
             | Self::Encoding => Reason::PolicyError,
+            Self::AudienceOutsideTree => Reason::InvalidTarget,
             Self::HopBudgetExhausted => Reason::HopBudgetExhausted,
             Self::CallBudgetExhausted => Reason::CallBudgetExhausted,
             Self::CallsNotDecreased | Self::MalformedLifetime => Reason::MalformedRequest,
@@ -849,6 +928,56 @@ impl AllowedAttenuators {
     }
 }
 
+/// What the Registry grants each audience at each other: for an agent's
+/// audience, the audiences it may call and the most scope at each, as the
+/// verifier holds them.
+///
+/// A block is for a call the agent at its parent's audience makes, so the
+/// block's audience must be one that agent is granted, and its scope within
+/// the grant. That is the offline form of the policy maximum
+/// [`crate::exchange()`] holds a child to (`ExchangeContext::policy_max`).
+/// An audience with no entry is granted nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudienceGrants {
+    by_caller: BTreeMap<ResourceUri, BTreeMap<ResourceUri, Scope>>,
+}
+
+impl AudienceGrants {
+    /// The set of (caller, target, scope) grants given, a later grant for one
+    /// pair in place of an earlier one.
+    #[must_use]
+    pub fn new(grants: impl IntoIterator<Item = (ResourceUri, ResourceUri, Scope)>) -> Self {
+        let mut table = Self::default();
+        for (caller, target, scope) in grants {
+            table.grant(caller, target, scope);
+        }
+        table
+    }
+
+    /// Grants the agent at `caller` `scope` at `target`, in place of any
+    /// earlier grant for that pair.
+    pub fn grant(&mut self, caller: ResourceUri, target: ResourceUri, scope: Scope) {
+        self.by_caller
+            .entry(caller)
+            .or_default()
+            .insert(target, scope);
+    }
+
+    /// The most scope the agent at `caller` may hold at `target`, or `None`
+    /// when it is granted nothing there.
+    #[must_use]
+    pub fn granted(&self, caller: &ResourceUri, target: &ResourceUri) -> Option<&Scope> {
+        self.by_caller
+            .get(caller)
+            .and_then(|targets| targets.get(target))
+    }
+
+    /// Every grant of the agent at `caller`, by target.
+    fn of(&self, caller: &ResourceUri) -> BTreeMap<ResourceUri, Scope> {
+        self.by_caller.get(caller).cloned().unwrap_or_default()
+    }
+}
+
 /// What the verifier's copy of the revocation list says about one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Listing {
@@ -910,6 +1039,59 @@ pub trait SeenBlocks {
         until: UnixMillis,
         now: UnixMillis,
     ) -> Result<Seen, SeenUnavailable>;
+}
+
+/// What the receiver found when it asked whether the presenter holds the key
+/// a token binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Possession {
+    /// The presenter proved the key, for this request: the mutual-TLS peer's
+    /// certificate has the `x5t#S256` thumbprint, or a DPoP proof for this
+    /// request verifies under the `jkt` key.
+    Proven,
+    /// The presenter did not prove it: no proof, a proof of another key, or
+    /// one that does not verify.
+    NotProven,
+    /// The check could not be made, for want of something it depends on.
+    /// Refused as a dependency failure.
+    Unknown,
+}
+
+/// The receiver's proof-of-possession check for the key a token binds.
+///
+/// [`verify_attenuated`] asks it about the effective `cnf` only after
+/// everything else about the token holds, and records the last block in the
+/// seen-set only once it answers [`Possession::Proven`]: bytes taken from the
+/// wire, presented without the key, are refused without spending the block.
+/// A closure from [`Confirmation`] to [`Possession`] is one.
+pub trait PossessionCheck {
+    /// Whether whoever presented the token proved the key `cnf` names.
+    fn possession(&self, cnf: &Confirmation) -> Possession;
+}
+
+impl<F: Fn(&Confirmation) -> Possession> PossessionCheck for F {
+    fn possession(&self, cnf: &Confirmation) -> Possession {
+        self(cnf)
+    }
+}
+
+/// How a token reached the verifier: whose audience it was presented to, and
+/// how its presenter proves the key it binds. Built for each request.
+#[derive(Clone, Copy)]
+pub struct Presentation<'a> {
+    /// The receiver's own canonical resource URI. The token's effective
+    /// audience must be it.
+    pub audience: &'a ResourceUri,
+    /// The receiver's check of the presenter's key.
+    pub possession: &'a dyn PossessionCheck,
+}
+
+impl fmt::Debug for Presentation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Presentation")
+            .field("audience", self.audience)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A [`SeenBlocks`] in this process's memory, for a single-process verifier
@@ -991,6 +1173,13 @@ pub struct AttenuationContext<'a> {
     /// The call slice the root mint reserved for the root's holder: the
     /// slice the first block must shrink. At most [`CALLS_PER_TREE`].
     pub root_calls: u32,
+    /// The tree's ceiling, from the Token Service's record of the tree or
+    /// the Registry, or `None` when the verifier holds none. When given it
+    /// must be the one whose digest the root names as `ceiling`. A token that
+    /// carries a block is refused without it.
+    pub ceiling: Option<&'a TreeCeiling>,
+    /// What the Registry grants each audience at each other.
+    pub grants: &'a AudienceGrants,
 }
 
 impl fmt::Debug for AttenuationContext<'_> {
@@ -1001,6 +1190,8 @@ impl fmt::Debug for AttenuationContext<'_> {
             .field("allowed", self.allowed)
             .field("root_lineage", &self.root_lineage)
             .field("root_calls", &self.root_calls)
+            .field("ceiling", &self.ceiling)
+            .field("grants", self.grants)
             .finish_non_exhaustive()
     }
 }
@@ -1016,12 +1207,14 @@ pub struct EffectiveClaims {
     pub txn: Txn,
     /// The `jti` of the last block, or of the root when there is none.
     pub jti: Jti,
-    /// The last block's audience.
+    /// The last block's audience, or the root's.
     pub aud: ResourceUri,
-    /// The intersection of the root's scope and every block's: the last
-    /// block's scope, since each block names only names its parent held,
-    /// computed as the intersection so that the result does not rest on that
-    /// check alone.
+    /// The last block's scope, or the root's. It is what the holder may do
+    /// at [`EffectiveClaims::aud`] and nowhere else: a scope belongs to its
+    /// audience, so no scope of an earlier token of the chain, which was for
+    /// another audience, is compared with it or folded into it (exchange
+    /// rule 12). Every block's scope was checked against the tree's ceiling,
+    /// the Registry's grant and the lineage at its own audience.
     pub scope: Scope,
     /// The last block's `hops_left`.
     pub hops_left: u8,
@@ -1079,9 +1272,10 @@ impl VerifiedBlock {
 ///
 /// A value of this type exists only as the result of [`verify_attenuated`],
 /// so code that holds one knows the root and every block are authentic, that
-/// every block narrowed its parent, and that the chain was current and new
-/// to the verifier's seen-set when it was checked. [`attenuate`] takes the
-/// parent only as one.
+/// every block stayed within the tree and narrowed its parent, that the
+/// chain was current, presented to its audience by the holder of its key
+/// and new to the verifier's seen-set when it was checked. [`attenuate`]
+/// takes the parent only as one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAttenuated {
     token: AttenuatedToken,
@@ -1091,6 +1285,11 @@ pub struct VerifiedAttenuated {
     effective: EffectiveClaims,
     lineage: Lineage,
     custody: KeyCustody,
+    /// The ceiling the root names, when the verifier was given it.
+    ceiling: Option<TreeCeiling>,
+    /// The Registry's grants of the effective audience, which a child block
+    /// is for a call of.
+    grants: BTreeMap<ResourceUri, Scope>,
 }
 
 impl VerifiedAttenuated {
@@ -1131,6 +1330,12 @@ impl VerifiedAttenuated {
     #[must_use]
     pub fn custody(&self) -> KeyCustody {
         self.custody
+    }
+
+    /// The tree's ceiling the root names, when the verifier was given it.
+    #[must_use]
+    pub fn ceiling(&self) -> Option<&TreeCeiling> {
+        self.ceiling.as_ref()
     }
 
     /// One record for each block, in order, as [`attenuate`] returned it to
@@ -1314,8 +1519,8 @@ pub struct Attenuated {
 ///
 /// `parent` is a [`VerifiedAttenuated`], which only [`verify_attenuated`]
 /// makes: the chain the gateway is asked to forward, as its own verification
-/// accepted it. A chain of no block is a root token, verified with no
-/// seen-set entry. Every check is made before the signer is asked to sign.
+/// accepted it, ceiling and grants included. A chain of no block is a root
+/// token, verified with no seen-set entry. Every check is made before the signer is asked to sign.
 /// See the module documentation for what is refused.
 ///
 /// # Errors
@@ -1334,8 +1539,7 @@ pub fn attenuate(
     let (key_id, window) = attenuator_key(signer)?;
     let tip = &parent.effective;
 
-    // Narrowing: one hop fewer, a smaller slice, names the parent held and
-    // no more than the lineage held at the audience.
+    // Narrowing: one hop fewer and a smaller slice.
     let hops_left = tip
         .hops_left
         .checked_sub(1)
@@ -1346,11 +1550,29 @@ pub fn attenuate(
     if request.calls_left >= tip.calls_left {
         return Err(AttenuateError::CallsNotDecreased);
     }
+    // The tree: an audience its ceiling names and the parent's audience is
+    // granted, and no more scope there than the ceiling, the grant or the
+    // lineage holds. The parent's scope is for another audience and is not
+    // compared with the block's (exchange rule 12).
+    if parent.root.claims().ceiling.is_none() {
+        return Err(AttenuateError::NotAttenuable);
+    }
+    let ceiling = parent
+        .ceiling
+        .as_ref()
+        .ok_or(AttenuateError::CeilingUnknown)?;
+    let most = ceiling
+        .at(&request.audience)
+        .ok_or(AttenuateError::AudienceOutsideTree)?;
+    let granted = parent
+        .grants
+        .get(&request.audience)
+        .ok_or(AttenuateError::AudienceNotGranted)?;
     let within_lineage = parent
         .lineage
         .scope_at(&request.audience)
         .is_none_or(|earlier| request.scope.is_within(earlier));
-    if !request.scope.is_within(&tip.scope) || !within_lineage {
+    if !request.scope.is_within(most) || !request.scope.is_within(granted) || !within_lineage {
         return Err(AttenuateError::ScopeWidened);
     }
     if nest(tip.act.as_ref(), signer.attenuator()).is_none() {
@@ -1457,8 +1679,8 @@ fn attenuator_key(
     Ok((key_id, window))
 }
 
-/// Verifies an attenuated token at `now`. See the module documentation for
-/// every check, in order.
+/// Verifies an attenuated token presented as `presentation` describes, at
+/// `now`. See the module documentation for every check, in order.
 ///
 /// # Errors
 /// [`AttenuationError`]. Only its [`AttenuationError::reason`] may reach the
@@ -1466,6 +1688,7 @@ fn attenuator_key(
 pub fn verify_attenuated(
     token: &str,
     ctx: &AttenuationContext<'_>,
+    presentation: &Presentation<'_>,
     now: UnixMillis,
 ) -> Result<VerifiedAttenuated, AttenuationError> {
     // 1. The wire form.
@@ -1494,7 +1717,14 @@ pub fn verify_attenuated(
     // 4. The root's lineage record.
     let mut lineage = root_lineage(root_claims, ctx.root_lineage)?;
 
-    // 5. Each block, against its parent.
+    // 5. The tree's ceiling: the one the root names, and one is needed for
+    //    any block.
+    let ceiling = checked_ceiling(root_claims, ctx.ceiling)?;
+    if !wire.blocks.is_empty() {
+        block_ceiling(root_claims, ceiling)?;
+    }
+
+    // 6. Each block, against its parent and the tree.
     let mut parent = Link {
         aud: root_claims.aud.clone(),
         scope: root_claims.scope.clone(),
@@ -1505,7 +1735,6 @@ pub fn verify_attenuated(
         jti: root_claims.jti.clone(),
         digest: root_digest,
     };
-    let mut scope = root_claims.scope.clone();
     let mut act = root_claims.act.clone();
     let mut cnf = root_claims.cnf;
     let mut custody = root.custody();
@@ -1532,19 +1761,19 @@ pub fn verify_attenuated(
             return Err(AttenuationError::AttenuatorNotAllowed);
         }
         narrows(claims, &parent)?;
-        if !lineage
-            .scope_at(&claims.aud)
-            .is_none_or(|earlier| claims.scope.is_within(earlier))
-        {
-            return Err(AttenuationError::ScopeWidened);
-        }
+        within_tree(
+            claims,
+            &parent.aud,
+            block_ceiling(root_claims, ceiling)?,
+            ctx.grants,
+            &lineage,
+        )?;
         act = Some(nest(act.as_ref(), &claims.att).ok_or(AttenuationError::ChainTooDeep)?);
         if FreshnessPolicy::DEFAULT.is_not_yet_valid(UnixMillis::from_secs(claims.iat), now) {
             return Err(AttenuationError::NotYetValid);
         }
 
         // The chain so far is sound: carry it to the next block.
-        scope = intersection(&scope, &claims.scope).ok_or(AttenuationError::ScopeWidened)?;
         lineage = lineage.child(claims.jti.clone(), claims.aud.clone(), claims.scope.clone());
         cnf = claims.cnf;
         custody = custody.weakest(block.custody);
@@ -1561,13 +1790,25 @@ pub fn verify_attenuated(
         blocks.push(block);
     }
 
-    // 6. The chain is current. The root was checked by `verify`, and every
+    // 7. The chain is current. The root was checked by `verify`, and every
     //    block expires no later than its parent, so the last decides.
     if FreshnessPolicy::DEFAULT.is_expired(UnixMillis::from_secs(parent.exp), now) {
         return Err(AttenuationError::Expired);
     }
 
-    // 7. The last block is new to this verifier. Recorded last, so a chain
+    // 8. It was presented to its audience by the holder of its key. Asked
+    //    before the seen-set, so bytes taken off the wire and presented
+    //    elsewhere or without the key spend nothing.
+    if parent.aud != *presentation.audience {
+        return Err(AttenuationError::WrongAudience);
+    }
+    match presentation.possession.possession(&cnf) {
+        Possession::Proven => {}
+        Possession::NotProven => return Err(AttenuationError::PossessionNotProven),
+        Possession::Unknown => return Err(AttenuationError::PossessionUnavailable),
+    }
+
+    // 9. The last block is new to this verifier. Recorded last, so a chain
     //    refused for any other reason leaves no entry.
     if let Some(last) = blocks.last() {
         let until = UnixMillis::from_secs(last.claims.exp);
@@ -1581,12 +1822,13 @@ pub fn verify_attenuated(
         }
     }
 
+    let grants = ctx.grants.of(&parent.aud);
     let effective = EffectiveClaims {
         sub: root_claims.sub.clone(),
         txn: root_claims.txn.clone(),
         jti: parent.jti,
         aud: parent.aud,
-        scope,
+        scope: parent.scope,
         hops_left: parent.hops_left,
         calls_left: parent.calls_left,
         iat: parent.iat,
@@ -1602,6 +1844,8 @@ pub fn verify_attenuated(
         effective,
         lineage,
         custody,
+        ceiling: ceiling.cloned(),
+        grants,
     })
 }
 
@@ -1677,13 +1921,11 @@ fn verify_block(
     })
 }
 
-/// The narrowing rules of one block against its parent: names the parent
-/// held, exactly one hop fewer, a smaller slice, and a lifetime inside the
-/// parent's.
+/// The narrowing rules of one block against its parent: exactly one hop
+/// fewer, a smaller slice, and a lifetime inside the parent's. The parent's
+/// scope is for another audience and is not compared with the block's
+/// (exchange rule 12): [`within_tree`] bounds the scope.
 fn narrows(block: &BlockClaims, parent: &Link) -> Result<(), AttenuationError> {
-    if !block.scope.is_within(&parent.scope) {
-        return Err(AttenuationError::ScopeWidened);
-    }
     if parent.hops_left.checked_sub(1) != Some(block.hops_left) || block.hops_left > HOPS_CEILING {
         return Err(AttenuationError::HopsNotDecreased);
     }
@@ -1697,6 +1939,58 @@ fn narrows(block: &BlockClaims, parent: &Link) -> Result<(), AttenuationError> {
         return Err(AttenuationError::LifetimeOutOfBounds);
     }
     Ok(())
+}
+
+/// The bounds the tree sets a block at its own audience, as
+/// [`crate::exchange()`] bounds a child at its target: the audience is one the
+/// tree's ceiling names and the Registry grants the parent's audience, and
+/// the scope is within the ceiling there, the grant, and what the lineage
+/// held there.
+fn within_tree(
+    block: &BlockClaims,
+    parent_aud: &ResourceUri,
+    ceiling: &TreeCeiling,
+    grants: &AudienceGrants,
+    lineage: &Lineage,
+) -> Result<(), AttenuationError> {
+    let most = ceiling
+        .at(&block.aud)
+        .ok_or(AttenuationError::AudienceOutsideTree)?;
+    let granted = grants
+        .granted(parent_aud, &block.aud)
+        .ok_or(AttenuationError::AudienceNotGranted)?;
+    let within_lineage = lineage
+        .scope_at(&block.aud)
+        .is_none_or(|earlier| block.scope.is_within(earlier));
+    if !block.scope.is_within(most) || !block.scope.is_within(granted) || !within_lineage {
+        return Err(AttenuationError::ScopeWidened);
+    }
+    Ok(())
+}
+
+/// The ceiling the verifier was given, when the root names it. A root that
+/// names none leaves the verifier's ceiling unused: no block may follow it.
+fn checked_ceiling<'c>(
+    root: &DelegationClaims,
+    supplied: Option<&'c TreeCeiling>,
+) -> Result<Option<&'c TreeCeiling>, AttenuationError> {
+    match (root.ceiling, supplied) {
+        (None, _) | (_, None) => Ok(None),
+        (Some(named), Some(ceiling)) if ceiling.digest() == named => Ok(Some(ceiling)),
+        (Some(_), Some(_)) => Err(AttenuationError::CeilingMismatch),
+    }
+}
+
+/// The ceiling a block is bounded by: refused for a root that names none, and
+/// for a verifier that holds none.
+fn block_ceiling<'c>(
+    root: &DelegationClaims,
+    ceiling: Option<&'c TreeCeiling>,
+) -> Result<&'c TreeCeiling, AttenuationError> {
+    if root.ceiling.is_none() {
+        return Err(AttenuationError::NotAttenuable);
+    }
+    ceiling.ok_or(AttenuationError::CeilingUnknown)
 }
 
 /// The root's lineage record: the one given, checked as [`crate::exchange()`]
@@ -1727,11 +2021,6 @@ fn nest(chain: Option<&ActorChain>, attenuator: &SpiffeId) -> Option<ActorChain>
         Some(chain) => chain.nest_under(attenuator.clone()),
         None => Some(ActorChain::new(attenuator.clone())),
     }
-}
-
-/// The names in both scopes, or `None` when they share none.
-fn intersection(left: &Scope, right: &Scope) -> Option<Scope> {
-    Scope::from_names(left.names().filter(|name| right.contains(name)).cloned()).ok()
 }
 
 /// The digest a child names as `parent_digest` for the compact JWS `compact`:
@@ -1839,5 +2128,71 @@ mod tests {
         assert!(AttenuateError::Signer.is_dependency_failure());
         assert!(AttenuateError::KeyNotInForce.is_dependency_failure());
         assert!(!AttenuateError::HopBudgetExhausted.is_dependency_failure());
+    }
+
+    #[test]
+    fn the_tree_and_presentation_refusals_map_to_reasons_from_the_fixed_list() {
+        for invalid in [
+            AttenuationError::CeilingMismatch,
+            AttenuationError::NotAttenuable,
+            AttenuationError::AudienceOutsideTree,
+            AttenuationError::AudienceNotGranted,
+            AttenuationError::WrongAudience,
+            AttenuationError::PossessionNotProven,
+        ] {
+            assert_eq!(invalid.reason(), Reason::InvalidToken, "{invalid:?}");
+            assert!(!invalid.is_dependency_failure(), "{invalid:?}");
+        }
+        assert_eq!(
+            AttenuationError::CeilingUnknown.reason(),
+            Reason::PolicyError
+        );
+        assert!(!AttenuationError::CeilingUnknown.is_dependency_failure());
+        assert_eq!(
+            AttenuationError::PossessionUnavailable.reason(),
+            Reason::DependencyUnavailable
+        );
+        assert!(AttenuationError::PossessionUnavailable.is_dependency_failure());
+        assert_eq!(
+            AttenuateError::AudienceOutsideTree.reason(),
+            Reason::InvalidTarget
+        );
+        assert_eq!(
+            AttenuateError::AudienceNotGranted.reason(),
+            Reason::PolicyDenied
+        );
+        assert_eq!(AttenuateError::NotAttenuable.reason(), Reason::PolicyDenied);
+        assert_eq!(AttenuateError::CeilingUnknown.reason(), Reason::PolicyError);
+        for not_a_dependency in [
+            AttenuateError::NotAttenuable,
+            AttenuateError::CeilingUnknown,
+            AttenuateError::AudienceOutsideTree,
+            AttenuateError::AudienceNotGranted,
+        ] {
+            assert!(!not_a_dependency.is_dependency_failure());
+        }
+    }
+
+    #[test]
+    fn audience_grants_answer_per_pair_and_a_later_grant_replaces_an_earlier() {
+        let uri = |host: &str| ResourceUri::parse(&format!("https://{host}/mcp")).unwrap();
+        let grants = AudienceGrants::new([
+            (
+                uri("a.example"),
+                uri("b.example"),
+                Scope::parse("x").unwrap(),
+            ),
+            (
+                uri("a.example"),
+                uri("b.example"),
+                Scope::parse("y").unwrap(),
+            ),
+        ]);
+        assert_eq!(
+            grants.granted(&uri("a.example"), &uri("b.example")),
+            Some(&Scope::parse("y").unwrap())
+        );
+        assert_eq!(grants.granted(&uri("b.example"), &uri("a.example")), None);
+        assert_eq!(grants.of(&uri("c.example")), BTreeMap::new());
     }
 }

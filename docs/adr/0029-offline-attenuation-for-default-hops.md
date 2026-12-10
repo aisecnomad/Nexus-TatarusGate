@@ -50,8 +50,11 @@ The Token Service still mints every root token (approval, taint read,
 budget reservation, dispatch intent) and still serves every high-assurance
 hop. For a default-mode hop the gateway that forwards the call appends an
 *attenuation block* to the token it received instead of calling the Token
-Service. A block can only remove authority: it names a scope whose every
-name its parent held, exactly one audience, exactly one fewer hop, a call
+Service. A block can only remove authority: it names exactly one audience,
+which the tree reaches and the Registry grants the parent's audience, a
+scope there within the tree's ceiling, the grant and what the lineage held
+(amended 2026-12-09; it first said "a scope whose every name its parent
+held"), exactly one fewer hop, a call
 slice smaller than its parent's, an expiry no later than its parent's and
 a new key binding for the callee. It is signed ES256 by the gateway's own
 certified key, it names the gateway's SPIFFE ID as attenuator, and it is
@@ -115,8 +118,8 @@ so a block has one spelling. Every member is required.
 | Claim | Meaning | Rule the verifier applies |
 |---|---|---|
 | `att` | The attenuator: the gateway's SPIFFE ID | The identity the block's key is pinned for (its certificate's subject); not revoked; allowed by the Registry for the parent's audience |
-| `aud` | Exactly one audience, as a canonical resource URI; a JSON string, never an array | The callee the block is for |
-| `scope` | What the callee may do at `aud` | Every name was the parent's, and within what the lineage held at `aud` |
+| `aud` | Exactly one audience, as a canonical resource URI; a JSON string, never an array | The callee the block is for; one the tree's ceiling names and the Registry grants the parent's audience (amended 2026-12-09) |
+| `scope` | What the callee may do at `aud` | Within the tree's ceiling at `aud`, the Registry's grant from the parent's audience to `aud`, and what the lineage held at `aud`; never compared with the parent's scope, which is for another audience (amended 2026-12-09; see the Amendment) |
 | `hops_left` | Delegations to an agent still allowed | Exactly one below the parent's, so a parent with none left cannot be attenuated; never above `HOPS_CEILING` |
 | `calls_left` | The call slice the holder may spend (section 4) | Strictly below the parent's (the root's is the verifier's `root_calls`, at most `CALLS_PER_TREE`) |
 | `iat` | Whole seconds | Not before the parent's `iat`; before `exp`; not more than one second ahead of the verifier's clock |
@@ -131,15 +134,17 @@ The parent digest covers the bytes the parent's signature covers and not
 the signature, since an ES256 signature has two valid forms; a block
 therefore chains to its parent's claims, not to one spelling of them.
 
-Scope is checked by name against the parent's names, which is stricter
-than `exchange`. The Token Service compares a child with the tree's
-ceiling and the policy maximum at the target, which it reads from its
-record and the Registry; a gateway has neither offline. The only ceiling an
-offline hop can be held to without trusting the attenuator is what the
-parent itself held, so a block hands down names the parent held and
-nothing else, and never more than an earlier token of the lineage held at
-the same audience. A default-mode hop that needs a name the parent lacks is
-not an attenuation and goes to the Token Service, as every hop does today.
+*Superseded 2026-12-09 (see the Amendment).* This paragraph said that
+scope was checked by name against the parent's names and that this was
+stricter than `exchange`. It was not stricter, and it was not a bound: a
+scope name means something only at the audience it was granted for
+(exchange rule 12, DEL-072), so comparing a block's names with its
+parent's, which are for another audience, neither keeps the block inside
+what the tree allows at the new audience nor follows the rule `exchange`
+follows; and nothing bounded the block's audience at all, so an attenuator
+could name any audience whose scope strings happened to match. The block is
+now bounded by the tree's ceiling, which the Token Service signs into the
+root, and by the Registry's grant, as `exchange` bounds a child.
 
 ### 3. The verifier's rule (`verify_attenuated`)
 
@@ -171,14 +176,18 @@ bound, `InvalidToken` for everything else):
    the block's `jti` is not one already in the chain; the attenuator is
    allowed for the parent's audience (`AllowedAttenuators`), asked only of
    a block shown to be that parent's child; `scope` names only the
-   parent's names; `hops_left` is exactly one below the parent's;
+   parent's names *(replaced 2026-12-09: the audience and scope are held to
+   the tree's ceiling and the Registry's grant; see the Amendment)*;
+   `hops_left` is exactly one below the parent's;
    `calls_left` is below the parent's; `exp` is no later than the parent's;
    `iat` is no earlier than the parent's and before `exp`; `scope` is
    within what the lineage held at `aud`; the effective actor chain (the
    root's with each attenuator nested in front) stays within
    `MAX_ACTOR_DEPTH`; `iat` is not ahead of the clock.
 6. The chain is current: the clock is before the last block's `exp`.
-7. The last block is recorded in the seen-set under (root `jti`, block
+7. *(Amended 2026-12-09: the receiver's audience and the presenter's proof
+   of possession are checked first; see the Amendment.)* The last block is
+   recorded in the seen-set under (root `jti`, block
    `jti`) until its `exp`; one seen before is a replay and a seen-set that
    cannot answer is a dependency failure, both refused. A chain refused for
    any other reason leaves no entry, and a root with no block is not
@@ -188,7 +197,8 @@ The result is a `VerifiedAttenuated`, which nothing else constructs: the
 root as `verify` accepted it, every block's claims with its key and
 digest, the effective claims (the last block's audience, scope, hops,
 calls, expiry and binding, the scope computed as the intersection of every
-scope in the chain, the effective actor chain), the lineage record of the
+scope in the chain *(amended 2026-12-09: the last block's scope, which is
+the one for its audience)*, the effective actor chain), the lineage record of the
 last token, the weakest custody of every key in the chain, and one
 `AttenuationRecord` per block (`records`). `attenuate` takes its parent
 only as one, so a gateway attenuates nothing it has not verified.
@@ -286,8 +296,11 @@ block that lies inside the certificate.
   is for every other check at gate 2. A kill of the tree or of a gateway
   takes effect on the next verification, which is bounded by the freshness
   ladder and the sixty-second token life, not by the Token Service's mint.
-- Scope at a new audience is bounded by the parent's names, not by the
-  tree's ceiling there. A hop that needs more goes to the Token Service.
+- *(Amended 2026-12-09.)* Scope at a new audience is bounded by the tree's
+  ceiling there, the Registry's grant from the parent's audience and what
+  the lineage held there, as `exchange` bounds a child, and never by the
+  parent's names, which are for another audience. A hop the ceiling or the
+  grant does not allow goes to the Token Service, which refuses it too.
 - `exchange` refuses an endpoint-vouched exchange whose parent carries an
   actor chain (the agent's own proof is required for an agent another agent
   delegated to). `verify_attenuated` accepts up to `MAX_BLOCKS` default-mode
@@ -320,3 +333,91 @@ block that lies inside the certificate.
 - **A `hops_left` that may fall by more than one.** It would let a gateway
   spend the tree's hops faster than it delegates, and the verifier could
   not tell a skipped hop from a forged one. Rejected: exactly one per block.
+
+## Amendment (2026-12-09): blocks are bounded by the tree, and a token is spent only by its holder
+
+An adversarial review of this record found two defects in the library as
+first built. Both are fixed on this branch in `tatarus-token`; the body
+above is kept, with the passages these decisions replace marked.
+
+**Finding: a block's audience and scope were bounded by nothing the tree
+allows.** A block named any audience the attenuator chose, and its scope
+was checked only by name against its parent's scope, which is for the
+parent's audience. That broke exchange rule 12 (scope strings are never
+compared or copied across audiences): a gateway allowed to attenuate for an
+agent could address a block to a backend outside the tree, or to one inside
+it with any names that happened to be spelled like the parent's, and the
+verifier accepted it. The claim in section 2 that the name check was
+"stricter than `exchange`" was wrong.
+
+### Decision
+
+1. **The root names its tree's ceiling.** The Token Service writes a
+   `ceiling` claim into every root and copies it unchanged into every child
+   and renewal: the SHA-256, under the domain
+   `tatarusgate/token/tree-ceiling/v1`, of the tree's ceiling as the tree
+   was opened (`TreeCeiling`: each reachable target with the most it may be
+   granted there, framed by length, in target order). The claim is a digest,
+   not the map, so a root stays within `MAX_TOKEN_LEN` whatever the tree
+   reaches. `TokenService::tree_ceiling(txn)` gives the map the digest names.
+2. **The verifier is given the ceiling and checks it against the root.**
+   `AttenuationContext::ceiling` is the map; a map whose digest is not the
+   root's is refused (`CeilingMismatch`). A root with no `ceiling` claim
+   cannot be attenuated (`NotAttenuable`), and a verifier that holds no
+   ceiling refuses every block (`CeilingUnknown`, a `PolicyError`, so that
+   a misconfigured verifier is not mistaken for a forged token). This fails
+   closed: a root minted before this change, which names no ceiling, is
+   served by the Token Service only.
+3. **Each block is bounded as `exchange` bounds a child.** Its audience is
+   one the ceiling names (`AudienceOutsideTree`, `InvalidTarget` at the
+   gateway) and one the Registry grants the parent's audience
+   (`AudienceGrants`, the offline copy of the Registry's caller→target
+   grants; `AudienceNotGranted`). Its scope is within the ceiling at that
+   audience, the grant, and what the lineage held there (`ScopeWidened`).
+   Its scope is never compared with its parent's: the parent's is for
+   another audience. The effective scope of a chain is the last block's, not
+   an intersection across audiences. `attenuate` refuses what the verifier
+   would, with the same bounds.
+
+**Finding: a replay entry was spent before the presenter proved
+possession.** `verify_attenuated` recorded the last block in the seen-set
+before anyone checked that the presenter held the block's `cnf` key, or
+that the token was addressed to the receiver. Bytes copied off the wire and
+presented first by someone without the key, or to another audience, spent
+the block, and the legitimate holder's call was then refused as a replay.
+
+4. **The receiver says who it is and how possession is proven.**
+   `verify_attenuated` takes a `Presentation`: the receiver's own audience
+   and a `PossessionCheck` over the effective `cnf` (the mutual-TLS
+   certificate thumbprint or the DPoP key the receiver verified). The
+   effective audience must be the receiver's (`WrongAudience`), and the
+   check must answer `Proven` (`PossessionNotProven`; `Unknown` is
+   `PossessionUnavailable`, a dependency failure). Both are checked after
+   every signature, chain, tree and expiry check and **before** the
+   seen-set, which now records only a block that would otherwise be
+   accepted. A refusal for any reason leaves no entry.
+
+### Reasons
+
+`CeilingMismatch`, `NotAttenuable`, `AudienceOutsideTree`,
+`AudienceNotGranted`, `WrongAudience` and `PossessionNotProven` are
+`InvalidToken` at the verifier; `CeilingUnknown` is `PolicyError`;
+`PossessionUnavailable` is `DependencyUnavailable`. At the gateway,
+`attenuate` refuses `NotAttenuable` and `AudienceNotGranted` as
+`PolicyDenied`, `CeilingUnknown` as `PolicyError` and `AudienceOutsideTree`
+as `InvalidTarget`.
+
+### Consequences
+
+- An attenuated token can reach no audience the tree does not reach and
+  carry no more there than the Token Service would grant in an exchange,
+  whichever gateway signs it.
+- The verifier needs two more inputs, the tree's ceiling and the Registry's
+  grants, besides those listed in `TOK1` and `TOK2`. Shipping them is part
+  of the same wiring and is listed there; until it exists, nothing can be
+  attenuated, which is the safe direction.
+- The `ceiling` claim adds 77 bytes of JSON, about 100 bytes of the
+  compact form, to every delegation token the service mints. Verifiers that
+  do not attenuate ignore it.
+- `TOK4` (sibling fan-out) is unchanged: possession is proven per
+  presentation, and siblings are still not counted against each other.

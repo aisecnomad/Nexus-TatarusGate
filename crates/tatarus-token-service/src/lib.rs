@@ -22,6 +22,9 @@
 //! - **Self-Protection ([`RateLimits`]):** `TOKENS_PER_SECOND_PER_CALLER` and
 //!   `DELEGATIONS_PER_HOUR_PER_ROOT` are enforced on every mint, exchange and renewal, on the
 //!   process's monotonic clock, in tables of bounded size that refuse what they cannot count.
+//!   Only an authenticated workload's share is spent (a root mint's user's, an exchange's peer
+//!   or the actor an admitted gateway speaks for), and a tree's hour only by callers shown to
+//!   be its token's to use, with a mint refused for an outage given its count back.
 //! - **Durable State ([`TreeStore`], ADR 0017):** every tree, lineage record, dispatch intent,
 //!   pod binding and reservation lives behind a store port. [`EphemeralStore`] keeps them in
 //!   memory, for tests and evaluation, and is what [`TokenService::new`] builds;
@@ -34,7 +37,9 @@
 //!   ([`TokenService::prepare_next_working_key`]) before it signs
 //!   ([`TokenService::activate_prepared_working_key`]); [`TokenService::rotation_due`] says when,
 //!   and a superseded key stays verifiable for [`DEFAULT_SUPERSEDED_KEY_GRACE`] unless the
-//!   service was built with another grace.
+//!   service was built with another grace. Every activation and every early retirement is
+//!   journaled by the key's thumbprint, and [`TokenService::resume`] takes only the key the
+//!   journal last activated.
 
 pub mod claims;
 pub mod entry_file;

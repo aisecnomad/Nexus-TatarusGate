@@ -31,8 +31,8 @@ use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller, Confirmation, DelegationClaims, ExchangeContext,
     ExchangeError, ExchangeRequest, IssuerKeys, Lineage, MAX_ACTOR_DEPTH, MAX_TOKEN_LEN, Minted,
-    Scope, SigningError, Target, TokenError, TreeRecord, TreeSpec, VerifiedToken, WorkingKey,
-    exchange, verify,
+    Scope, SigningError, Target, TokenError, TreeCeiling, TreeRecord, TreeSpec, VerifiedToken,
+    WorkingKey, exchange, verify,
 };
 
 /// The example token's `iat`.
@@ -312,6 +312,7 @@ impl World {
             cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
             act: None,
             approval: None,
+            ceiling: Some(TreeCeiling::of(&self.tree).digest()),
         }
     }
 
@@ -458,6 +459,9 @@ fn the_specifications_example_chain_is_minted() {
         ]
     );
     assert_eq!(claims.approval, None);
+    // The tree's ceiling is the root's, copied down unchanged.
+    assert_eq!(claims.ceiling, world.root().ceiling);
+    assert!(claims.ceiling.is_some());
     assert_eq!(second.tree.calls_made(), 2);
 }
 
@@ -1928,6 +1932,7 @@ proptest! {
             prop_assert_eq!(act_member(child), Some(expected));
             prop_assert_eq!(Some(child.cnf), caller.key);
             prop_assert_eq!(child.approval, None);
+            prop_assert_eq!(child.ceiling, root.ceiling);
             prop_assert_eq!(minted.tree.calls_made(), world.tree.calls_made() + 1);
 
             history.push(minted.claims.clone());

@@ -91,6 +91,7 @@ fn example() -> DelegationClaims {
             spiffe("finops-coordinator"),
         ]),
         approval: None,
+        ceiling: None,
     }
 }
 
@@ -176,11 +177,16 @@ fn absent_claims_are_left_out_and_the_rest_round_trip() {
     claims.act = None;
     claims.cnf = Confirmation::DpopThumbprint(Sha256Digest::from_bytes([9; 32]));
     claims.approval = Some(Sha256Digest::from_bytes([0xab; 32]));
+    claims.ceiling = Some(Sha256Digest::from_bytes([0xcd; 32]));
     let text = payload_text(&claims);
     assert!(!text.contains("\"act\""), "{text}");
     assert!(!text.contains("null"), "{text}");
     assert!(text.contains(&format!(r#""cnf":{{"jkt":"{}"}}"#, b64url_encode(&[9; 32]))));
-    assert!(text.ends_with(&format!(r#""approval":"{}"}}"#, "ab".repeat(32))));
+    assert!(text.ends_with(&format!(
+        r#""approval":"{}","ceiling":"{}"}}"#,
+        "ab".repeat(32),
+        "cd".repeat(32)
+    )));
     assert_eq!(
         DelegationClaims::from_json(text.as_bytes()).unwrap(),
         claims
@@ -387,6 +393,15 @@ fn the_decoder_refuses_every_other_shape() {
                 &format!(r#""approval":"sha256:{}","hops_left":1,"#, "ab".repeat(32)),
             ),
             ClaimsError::Malformed("approval"),
+        ),
+        (
+            "a ceiling digest in upper case",
+            replace_once(
+                &good,
+                r#""hops_left":1,"#,
+                &format!(r#""ceiling":"{}","hops_left":1,"#, "AB".repeat(32)),
+            ),
+            ClaimsError::Malformed("ceiling"),
         ),
     ];
     for (name, payload, expected) in cases {
@@ -1137,6 +1152,7 @@ prop_compose! {
         dpop in any::<bool>(),
         thumbprint in any::<[u8; 32]>(),
         approval in any::<Option<[u8; 32]>>(),
+        ceiling in any::<Option<[u8; 32]>>(),
     ) -> DelegationClaims {
         let names: Vec<&str> = SCOPES
             .iter()
@@ -1173,6 +1189,7 @@ prop_compose! {
                 actors.iter().map(|n| spiffe(&format!("agent-{n}"))).collect(),
             ),
             approval: approval.map(Sha256Digest::from_bytes),
+            ceiling: ceiling.map(Sha256Digest::from_bytes),
         }
     }
 }
@@ -1282,4 +1299,65 @@ fn verify_reads_exactly_the_limit() {
         verify(&over, &pinned(&[key]), NOW).err(),
         Some(TokenError::Malformed)
     );
+}
+
+// ---------------------------------------------------------------------------
+// The published schema
+// ---------------------------------------------------------------------------
+
+/// The repository's published JSON schema for the token, which other
+/// implementations validate against.
+const SCHEMA: &str = include_str!("../../../schemas/delegation-token.schema.json");
+
+/// The schema names exactly the claims this crate writes: a token with every
+/// optional claim present has no member the schema lacks, carries every claim
+/// the schema requires, and the schema lists no claim this crate cannot
+/// write. A claim added to one and not the other fails here.
+#[test]
+fn the_published_schema_names_exactly_the_claims_a_token_carries() {
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+    assert_eq!(schema["additionalProperties"], Value::Bool(false));
+    let listed: std::collections::BTreeSet<&str> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let required: std::collections::BTreeSet<&str> = schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+
+    let mut every_claim = example();
+    every_claim.approval = Some(Sha256Digest::from_bytes([0xab; 32]));
+    every_claim.ceiling = Some(Sha256Digest::from_bytes([0xcd; 32]));
+    let payload: Value = serde_json::from_str(&payload_text(&every_claim)).unwrap();
+    let written: std::collections::BTreeSet<&str> = payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(written, listed, "the schema and the encoder disagree");
+    assert!(required.is_subset(&written));
+    for optional in ["approval", "ceiling", "act"] {
+        assert!(!required.contains(optional), "{optional} is optional");
+    }
+
+    // The digest claims are written in the spelling the schema's pattern
+    // accepts: 64 lower-case hexadecimal digits.
+    for digest in ["approval", "ceiling"] {
+        assert_eq!(
+            schema["properties"][digest]["pattern"],
+            Value::String("^[0-9a-f]{64}$".to_owned())
+        );
+        let text = payload[digest].as_str().unwrap();
+        assert_eq!(text.len(), 64);
+        assert!(
+            text.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
 }

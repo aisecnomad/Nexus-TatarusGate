@@ -43,7 +43,7 @@ use tatarus_core::limits::delegation::{
 };
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
 use tatarus_core::{
-    BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
+    BackendName, Jti, KeyId, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
     SpiffeId, Subject, TaintView, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::dsse::Envelope;
@@ -62,8 +62,9 @@ use tatarus_token::{
     DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, IntentField,
     Limit, Lineage, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TARGETS, MintEntry,
     MintError as CoreMintError, MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend,
-    Standing, Step, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead, TreeError,
-    TreeRecord, TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint, sign as core_sign,
+    Standing, Step, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead, TreeCeiling,
+    TreeError, TreeRecord, TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint,
+    sign as core_sign,
 };
 use tatarus_trust::{
     CertificateError, CertificateRequest, TrustRoots, WorkingKeyClass, issue_key_certificate,
@@ -76,9 +77,9 @@ use tatarus_wal::statement::{DispatchIntent, MintKind, MintRecord, Scopes};
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
 use crate::entry_file::{MinimalAgentEntry, SignedEntryCatalog};
 use crate::store::{
-    Change, EphemeralStore, IssuedToken, IssuedTokenMeta, OfferedIntent, PodBindingState, PodUse,
-    ReservationMade, StoreHealth, StoreUnavailable, Transition, TreeEntry, TreeOpening, TreeStore,
-    hold_intent, scope_claims,
+    Change, EphemeralStore, IssuedToken, IssuedTokenMeta, KeyStanding, OfferedIntent,
+    PodBindingState, PodUse, ReservationMade, StoreHealth, StoreUnavailable, Transition, TreeEntry,
+    TreeOpening, TreeStore, hold_intent, scope_claims,
 };
 
 const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
@@ -113,12 +114,14 @@ pub const SUPERSEDED_KEY_GRACE: Duration = Duration::from_secs(
 /// suspect.
 pub const DEFAULT_SUPERSEDED_KEY_GRACE: Duration = Duration::from_secs(15 * 60);
 
-/// The most callers, and separately the most roots, the service keeps a rate-limit count for at
-/// once (proposed). A deployment may keep fewer ([`RateLimits::tracked_entries`]), never more.
+/// The most callers, separately the most users, and separately the most roots, the service keeps
+/// a rate-limit count for at once (proposed). A deployment may keep fewer
+/// ([`RateLimits::tracked_entries`]), never more.
 ///
-/// A count is kept from a caller's or root's first request until its window has passed with no
-/// other: one second for a caller, one hour for a root. At this count a caller or root with no
-/// count is refused ([`MintError::RateLimiterFull`]) rather than let through uncounted.
+/// A count is kept from a caller's, user's or root's first request until its window has passed
+/// with no other: one second for a caller or a user, one hour for a root. At this count a caller,
+/// user or root with no count is refused ([`MintError::RateLimiterFull`]) rather than let through
+/// uncounted.
 pub const MAX_RATE_LIMIT_ENTRIES: usize = 262_144;
 
 /// The share of a working key's certificate window after which its rotation is due: two
@@ -664,11 +667,12 @@ pub enum MintError {
     /// with a dispatch intent of its own.
     #[error("a token was already minted for operation `{0}`")]
     OperationAlreadyMinted(OperationId),
-    /// The caller has asked for as many tokens this second as one caller may
-    /// ([`TOKENS_PER_SECOND_PER_CALLER`]), or as many tokens have been minted under the
-    /// token's root this hour as may be ([`DELEGATIONS_PER_HOUR_PER_ROOT`]). The request was
-    /// counted and nothing was read for it. The variant carries nothing: which limit, and how
-    /// far over, would tell a caller about the others.
+    /// The caller, or for a root mint its user, has asked for as many tokens this second as one
+    /// may ([`TOKENS_PER_SECOND_PER_CALLER`]), and nothing was read for the request; or as many
+    /// tokens have been asked for under the token's root this hour as may be
+    /// ([`DELEGATIONS_PER_HOUR_PER_ROOT`]) by callers shown to be the token's to use
+    /// ([`RateLimits`]). The request was counted. The variant carries nothing: which limit, and
+    /// how far over, would tell a caller about the others.
     #[error("the caller or its delegation tree is over its rate limit")]
     RateLimited,
     /// The service keeps a count for as many callers, or for as many roots, as it tracks at once
@@ -685,6 +689,43 @@ pub enum MintError {
     /// CSPRNG failure.
     #[error("CSPRNG failure: {0}")]
     Random(#[from] RandomError),
+}
+
+impl MintError {
+    /// Whether the request failed for want of a dependency rather than for anything about it:
+    /// the store, the tree-state lookup, the key manager or the random source did not answer,
+    /// or the transactional core reports an outage ([`CoreMintError::is_outage`]). The caller
+    /// may try the same request again. `false` for every decision.
+    #[must_use]
+    pub fn is_outage(&self) -> bool {
+        match self {
+            Self::CoreMint(refused) => refused.is_outage(),
+            Self::KeyManagement(_) | Self::Random(_) => true,
+            Self::UnauthorizedEdgeInitiator(_)
+            | Self::UnregisteredEntry(_)
+            | Self::InvalidSubjectToken(_)
+            | Self::ConfusedDeputy { .. }
+            | Self::NonAgenticCaller(_)
+            | Self::UnauthorizedScopes { .. }
+            | Self::HopBudgetExhausted
+            | Self::TreeExpiredOrExhausted
+            | Self::RenewalWindowExpired
+            | Self::TokenAlreadyRenewed
+            | Self::OperationBoundTokenNotRenewable
+            | Self::TooManyReachableTargets(_)
+            | Self::HighAssuranceRequiresFreshPop
+            | Self::InvalidActorProof(_)
+            | Self::StateIsolationViolation { .. }
+            | Self::Revoked { .. }
+            | Self::ConflictingIntent(_)
+            | Self::IntentOutsideCallWindow(_)
+            | Self::TooManyIntents(_)
+            | Self::OperationAlreadyMinted(_)
+            | Self::RateLimited
+            | Self::RateLimiterFull
+            | Self::InvalidParameter(_) => false,
+        }
+    }
 }
 
 /// Until when an operation is kept on record once a second record has been read for it at
@@ -916,6 +957,9 @@ pub struct StoreSize {
     /// Callers with a rate-limit count in the current second, and roots with one in the current
     /// hour. Each is at most [`RateLimits::tracked_entries`].
     pub rate_limit_entries: (usize, usize),
+    /// Users with a rate-limit count for root mints in the current second. At most
+    /// [`RateLimits::tracked_entries`].
+    pub user_rate_limit_entries: usize,
 }
 
 /// What the service asks about a tree before it mints in it: the question put to a
@@ -995,22 +1039,32 @@ pub trait TreeStateLookup: Send + Sync {
 /// services protect themselves).
 ///
 /// Each is at most the platform's value and may be moved down, never up:
-/// [`TokenService::set_rate_limits`] clamps what it is given. A request is counted when it is
-/// made, refused or not, so a caller that is refused for another reason still spends its share.
+/// [`TokenService::set_rate_limits`] clamps what it is given.
+///
+/// **Who is counted, and when.** A caller is counted when it asks, refused or not, so a caller
+/// that is refused for another reason still spends its own share; only an authenticated
+/// workload's share is spent, never one a request merely names. A root is counted only for a
+/// request that shows it is the token's to use: the parent has verified, the caller is its
+/// audience, and the sender constraint holds. A refusal before that point costs the tree
+/// nothing, so a workload that holds a copy of a token but is not its audience cannot run the
+/// tree's count up. A request refused after it, for a dependency that did not answer, is given
+/// its count back, so an outage does not use up the tree's hour while its holder retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimits {
-    /// How many times a second one caller may ask for a token, by any of `mint_root`,
-    /// `exchange` and `renew`: at most [`TOKENS_PER_SECOND_PER_CALLER`], at least one. The
-    /// caller is the workload the token is minted for: the edge initiator of a root, the actor
-    /// of an exchange (the one a gateway vouches for or proves, not the gateway), and the peer
-    /// that asks for a renewal.
+    /// How many times a second one caller may ask for a token: at most
+    /// [`TOKENS_PER_SECOND_PER_CALLER`], at least one. For a root mint the count is the user's
+    /// (`sub`), once the edge initiator is shown to be one, so that one edge's users do not
+    /// share one count. For an exchange it is the actor's: the peer on a direct connection, and
+    /// through a gateway the actor the gateway vouches for or proves, counted only once the
+    /// gateway is admitted; a peer that is not an admitted gateway is counted itself. For a
+    /// renewal it is the peer that asks.
     pub tokens_per_second_per_caller: u32,
     /// How many tokens an hour may be minted under one root after the root itself, by exchange
     /// or renewal: at most [`DELEGATIONS_PER_HOUR_PER_ROOT`], at least one. The root is the
     /// delegation tree (`txn`).
     pub delegations_per_hour_per_root: u32,
-    /// How many callers, and separately how many roots, the service keeps a count for at once:
-    /// at most [`MAX_RATE_LIMIT_ENTRIES`], at least one.
+    /// How many callers, separately how many users, and separately how many roots, the service
+    /// keeps a count for at once: at most [`MAX_RATE_LIMIT_ENTRIES`], at least one.
     pub tracked_entries: usize,
 }
 
@@ -1128,6 +1182,15 @@ impl<K: Ord + Clone> RateTable<K> {
         }
     }
 
+    /// Gives back one request `key` was counted for and admitted: the request failed for want
+    /// of a dependency, not for anything about it. The key keeps its window, and its entry,
+    /// until the window passes.
+    fn forgive(&mut self, key: &K) {
+        if let Some(asked) = self.counts.get_mut(key) {
+            *asked = asked.saturating_sub(1);
+        }
+    }
+
     fn len(&self) -> usize {
         self.counts.len()
     }
@@ -1175,8 +1238,9 @@ pub struct TokenService {
     /// Certificates verifiers accept: the superseded ones still in their grace, then the active,
     /// then the prepared one where there is one.
     published_certs: Vec<Envelope>,
-    /// When each superseded certificate in `published_certs` stops being published, in order.
-    superseded_until: Vec<UnixMillis>,
+    /// When each superseded certificate in `published_certs` stops being published, in order,
+    /// and the thumbprint of the key it certifies, which a retirement journals.
+    superseded: Vec<(UnixMillis, KeyId)>,
     /// How long a superseded certificate stays published.
     superseded_key_grace: Duration,
     catalog: SignedEntryCatalog,
@@ -1190,9 +1254,12 @@ pub struct TokenService {
     rate_limits: RateLimits,
     /// Requests this second, by caller.
     callers: RateTable<SpiffeId>,
+    /// Root mints this second, by user. Apart from the callers, so that one edge's users cannot
+    /// fill the table the agents are counted in.
+    users: RateTable<Subject>,
     /// Tokens this hour, by root.
     roots: RateTable<Txn>,
-    /// The clock the two tables count by.
+    /// The clock the three tables count by.
     monotonic: MonotonicClock,
 }
 
@@ -1288,8 +1355,15 @@ impl TokenService {
     /// signed their tokens: under a fresh key those tokens verify no more, and their trees
     /// mint nothing until they end.
     ///
+    /// The fresh key's activation is journaled (`key_activated`, by thumbprint) before the
+    /// service is handed back, so a journal never holds a mint under a key it does not name, and
+    /// the key the journal named before, if any, is superseded on record: a later
+    /// [`TokenService::resume`] refuses it.
+    ///
     /// # Errors
-    /// Returns [`MintError`] if key generation or Key-Manager certification fails.
+    /// Returns [`MintError`] if key generation or Key-Manager certification fails, and
+    /// [`MintError::CoreMint`] of [`CoreMintError::Unavailable`]`(`[`Step::Commit`]`)` when the
+    /// store does not make the activation durable.
     // The service's identity, its key handle and the pinned roots are separate inputs: the
     // handle is checked against the identity, and the roots are the deployment's, not the
     // Key Manager's.
@@ -1306,7 +1380,7 @@ impl TokenService {
     ) -> Result<Self, MintError> {
         let (working_key, working_cert, working_window) =
             Self::certify_working_key(keys, roots, &service_spiffe, alg, now)?;
-        Ok(Self::assemble(
+        let mut service = Self::assemble(
             service_spiffe,
             issuer_uri,
             working_key,
@@ -1314,7 +1388,10 @@ impl TokenService {
             working_window,
             catalog,
             store,
-        ))
+        );
+        let key = service.working_key.key_id();
+        service.commit(Change::KeyActivated { at: now, key })?;
+        Ok(service)
     }
 
     /// Resumes a service after a restart: over `store`, which a deployment opened from its
@@ -1327,9 +1404,23 @@ impl TokenService {
     /// prepared key are not part of what is resumed: a token signed under a key superseded
     /// before the restart verifies no more, and its holder exchanges or renews again.
     ///
+    /// **Only the key the journal names.** Every activation is journaled by the key's
+    /// thumbprint ([`TokenService::with_store`],
+    /// [`activate_prepared_working_key`](Self::activate_prepared_working_key)), so the store
+    /// knows which key the service last signed under. `material` must be that key: a key that
+    /// was rotated away from, or retired because it leaked
+    /// ([`retire_superseded_working_keys`](Self::retire_superseded_working_keys)), is refused,
+    /// however valid its certificate still is. A host exports the material again after every
+    /// activation; one that lost the last key's material starts over with
+    /// [`TokenService::with_store`], under which every tree's tokens verify no more. A store
+    /// that names no key yet (a journal written before keys were journaled, or an empty one)
+    /// takes `material`'s, and the resumption journals it.
+    ///
     /// # Errors
-    /// Returns [`MintError::KeyManagement`] when the key does not parse or the certificate does
-    /// not verify for it under `roots`.
+    /// Returns [`MintError::KeyManagement`] when the key does not parse, the certificate does
+    /// not verify for it under `roots`, or the store names another working key; and
+    /// [`MintError::CoreMint`] of [`CoreMintError::Unavailable`]`(`[`Step::Commit`]`)` when the
+    /// store names no key and does not make the activation durable.
     pub fn resume(
         service_spiffe: SpiffeId,
         issuer_uri: ResourceUri,
@@ -1356,8 +1447,21 @@ impl TokenService {
         // What every mint asks of the pair, asked once here.
         WorkingKey::certified(&working_key, &certified, &service_spiffe)
             .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        let key = working_key.key_id();
+        let refused = |why: &str| Err(MintError::KeyManagement(why.to_owned()));
+        let record = match store.state().key_standing(&key) {
+            KeyStanding::Working => None,
+            KeyStanding::NoneOnRecord => Some(Change::KeyActivated { at: now, key }),
+            KeyStanding::Retired => return refused("the working key was retired on record"),
+            KeyStanding::Superseded => {
+                return refused("the working key was superseded on record");
+            }
+            KeyStanding::Unknown => {
+                return refused("the journal names another working key");
+            }
+        };
         let working_window = (certified.not_before(), certified.not_after());
-        Ok(Self::assemble(
+        let mut service = Self::assemble(
             service_spiffe,
             issuer_uri,
             working_key,
@@ -1365,7 +1469,11 @@ impl TokenService {
             working_window,
             catalog,
             store,
-        ))
+        );
+        if let Some(change) = record {
+            service.commit(change)?;
+        }
+        Ok(service)
     }
 
     /// A service over `store` signing with `working_key`, holding its callers to the platform's
@@ -1387,7 +1495,7 @@ impl TokenService {
             working_cert,
             working_window,
             prepared: None,
-            superseded_until: Vec::new(),
+            superseded: Vec::new(),
             superseded_key_grace: DEFAULT_SUPERSEDED_KEY_GRACE,
             catalog,
             store,
@@ -1395,6 +1503,7 @@ impl TokenService {
             tree_state: None,
             rate_limits: RateLimits::PLATFORM,
             callers: RateTable::new(Duration::from_secs(1)),
+            users: RateTable::new(Duration::from_secs(1)),
             roots: RateTable::new(Duration::from_secs(60 * 60)),
             monotonic: Box::new(Instant::now),
         }
@@ -1422,7 +1531,9 @@ impl TokenService {
     ///
     /// The key is a signing credential: it is handed out zeroizing, and a host that writes it to
     /// disk owns its custody as it owns the journal's (ADR 0017). It is not written to the
-    /// journal, which is state and not a key store.
+    /// journal, which is state and not a key store; the journal names it by thumbprint, and
+    /// [`TokenService::resume`] takes only the key it last activated, so the host exports the
+    /// material again after every activation and keeps only the latest.
     ///
     /// # Errors
     /// Returns [`MintError::KeyManagement`] when the key cannot be encoded.
@@ -1523,7 +1634,10 @@ impl TokenService {
     /// # Errors
     /// Returns [`MintError`] if `alg != Es256`, if key generation or Key-Manager certification
     /// fails, or if verifiers would be handed more certificates than they pin
-    /// ([`MAX_PINNED_KEYS`]). A refused rotation changes nothing.
+    /// ([`MAX_PINNED_KEYS`]), in which case nothing changes; or as
+    /// [`activate_prepared_working_key`](Self::activate_prepared_working_key) when the store
+    /// does not make the activation durable, in which case the new key stays prepared, signing
+    /// nothing, and the active key keeps signing.
     pub fn rotate_working_key(
         &mut self,
         alg: SignatureAlgorithm,
@@ -1591,11 +1705,18 @@ impl TokenService {
     /// longer. The published certificates do not change: the prepared one was already among
     /// them, which is the point of preparing.
     ///
+    /// The activation is journaled (`key_activated`, by thumbprint) before the service signs
+    /// anything under the key, so from then on [`TokenService::resume`] takes this key and
+    /// refuses the one it replaces. The host exports the material again
+    /// ([`export_working_key`](Self::export_working_key)) for the next restart.
+    ///
     /// # Errors
     /// Returns [`MintError::InvalidParameter`] when no key is prepared, or when the prepared
     /// certificate is not in force at `now`: not yet, for a clock that ran back since the
-    /// preparation, or no longer, for a key prepared a whole certificate window ago. The
-    /// prepared key is kept in that case; preparing again replaces it.
+    /// preparation, or no longer, for a key prepared a whole certificate window ago; and
+    /// [`MintError::CoreMint`] of [`CoreMintError::Unavailable`]`(`[`Step::Commit`]`)` when the
+    /// store does not make the activation durable. The prepared key is kept in every case;
+    /// preparing again replaces it.
     pub fn activate_prepared_working_key(
         &mut self,
         now: UnixMillis,
@@ -1613,14 +1734,18 @@ impl TokenService {
             }
             Some(true) => {}
         }
+        if let Some(prepared) = &self.prepared {
+            let key = prepared.key.key_id();
+            self.commit(Change::KeyActivated { at: now, key })?;
+        }
         let Some(PreparedKey { key, cert, window }) = self.prepared.take() else {
             return Err(MintError::InvalidParameter("no working key is prepared"));
         };
-        self.working_key = key;
+        let superseded = std::mem::replace(&mut self.working_key, key);
         self.working_cert = cert.clone();
         self.working_window = window;
-        self.superseded_until
-            .push(now.plus(self.superseded_key_grace));
+        self.superseded
+            .push((now.plus(self.superseded_key_grace), superseded.key_id()));
         Ok(cert)
     }
 
@@ -1663,11 +1788,11 @@ impl TokenService {
     /// and renewal does this first, so a superseded key verifies nothing here after its grace.
     pub fn prune_working_certificates(&mut self, now: UnixMillis) {
         let ended = self
-            .superseded_until
+            .superseded
             .iter()
-            .take_while(|until| **until <= now)
+            .take_while(|(until, _)| *until <= now)
             .count();
-        self.superseded_until.drain(..ended);
+        self.superseded.drain(..ended);
         self.published_certs.drain(..ended);
     }
 
@@ -1676,11 +1801,29 @@ impl TokenService {
     ///
     /// For a working key that is known or suspected to have leaked: rotate, then call this.
     /// Tokens the superseded keys signed stop verifying immediately; their holders exchange or
-    /// renew again.
-    pub fn retire_superseded_working_keys(&mut self) {
-        let superseded = self.superseded_until.len();
-        self.superseded_until.clear();
+    /// renew again. The certificates whose grace has ended by `now` go as
+    /// [`prune_working_certificates`](Self::prune_working_certificates) drops them; the keys
+    /// of the rest are retired on record (`keys_retired`, by thumbprint) before they stop
+    /// being published. [`TokenService::resume`] refuses a superseded key whether or not it was
+    /// retired; the record of the retirement is what tells an operator reading the journal that
+    /// the key was withdrawn early.
+    ///
+    /// # Errors
+    /// [`MintError::CoreMint`] of [`CoreMintError::Unavailable`]`(`[`Step::Commit`]`)` when the
+    /// store does not make the retirement durable. The certificates are then still published:
+    /// call again once the store serves, or restart over the journal, which publishes no
+    /// superseded certificate at all.
+    pub fn retire_superseded_working_keys(&mut self, now: UnixMillis) -> Result<(), MintError> {
+        self.prune_working_certificates(now);
+        if self.superseded.is_empty() {
+            return Ok(());
+        }
+        let keys = self.superseded.iter().map(|(_, key)| key.clone()).collect();
+        self.commit(Change::KeysRetired { at: now, keys })?;
+        let superseded = self.superseded.len();
+        self.superseded.clear();
         self.published_certs.drain(..superseded);
+        Ok(())
     }
 
     /// Returns the currently active `WorkingKeyClass::TokenSigning` certificate envelope.
@@ -1741,6 +1884,19 @@ impl TokenService {
             .map_err(map_rate_refused)
     }
 
+    /// Counts one root mint for `user` this second and says whether it is admitted.
+    fn admit_user(&mut self, user: &Subject) -> Result<(), MintError> {
+        let now = (self.monotonic)();
+        self.users
+            .ask(
+                user,
+                self.rate_limits.tokens_per_second_per_caller,
+                self.rate_limits.tracked_entries,
+                now,
+            )
+            .map_err(map_rate_refused)
+    }
+
     /// Counts one token under `root` this hour and says whether it is admitted.
     fn admit_root(&mut self, root: &Txn) -> Result<(), MintError> {
         let now = (self.monotonic)();
@@ -1752,6 +1908,23 @@ impl TokenService {
                 now,
             )
             .map_err(map_rate_refused)
+    }
+
+    /// Counts one token under `root` this hour, then runs `mint`, the rest of a mint whose
+    /// caller has been shown to be the token's to use. A mint refused for want of a dependency
+    /// ([`MintError::is_outage`]) is given its count back: the tree's hour is spent on what its
+    /// holders ask for, not on what the service could not answer.
+    fn charged_to_root<T>(
+        &mut self,
+        root: &Txn,
+        mint: impl FnOnce(&mut Self) -> Result<T, MintError>,
+    ) -> Result<T, MintError> {
+        self.admit_root(root)?;
+        let outcome = mint(self);
+        if outcome.as_ref().is_err_and(MintError::is_outage) {
+            self.roots.forgive(root);
+        }
+        outcome
     }
 
     /// Reads the state of the tree a mint is in through the configured lookup, or says why the
@@ -1876,6 +2049,7 @@ impl TokenService {
             intents: state.intents.len(),
             pod_bindings: state.pod_bindings(),
             rate_limit_entries: (self.callers.len(), self.roots.len()),
+            user_rate_limit_entries: self.users.len(),
         }
     }
 
@@ -1884,6 +2058,22 @@ impl TokenService {
     #[must_use]
     pub fn txn_record(&self, txn: &Txn) -> Option<&TxnRecord> {
         self.store.state().tree(txn).map(|entry| &entry.record)
+    }
+
+    /// The ceiling the tree `txn` was opened with: every audience it may reach, with the most
+    /// scope at each. Its digest is the `ceiling` claim of every token of the tree, and a
+    /// verifier of an attenuated token is given it to bound each block by (ADR 0029). `None`
+    /// for a tree that ended and was dropped, or is not known here.
+    #[must_use]
+    pub fn tree_ceiling(&self, txn: &Txn) -> Option<TreeCeiling> {
+        let entry = self.store.state().tree(txn)?;
+        let targets = entry
+            .opening
+            .targets
+            .iter()
+            .map(|(uri, claim)| Scope::parse(claim).ok().map(|scope| (uri.clone(), scope)))
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        TreeCeiling::new(targets).ok()
     }
 
     /// Holds a dispatch intent read from the Receipt WAL, so that a mint for its operation is
@@ -2236,9 +2426,10 @@ impl TokenService {
     /// ungranted scopes, invalid `client_id`/TTL/hops, a missing or ended session, a working
     /// certificate the roots do not vouch for, active revocation, or state-isolation conflict.
     /// A request that names an operation is refused with [`CoreMintError::NoIntent`]: see
-    /// [`RootMintRequest::operation_binding`]. An edge initiator that has asked for as many
-    /// tokens this second as one caller may is refused with [`MintError::RateLimited`], and one
-    /// the service cannot keep a count for with [`MintError::RateLimiterFull`]. A store that did
+    /// [`RootMintRequest::operation_binding`]. A request for a user that has asked for as many
+    /// roots this second as one caller may is refused with [`MintError::RateLimited`], and one
+    /// for a user the service cannot keep a count for with [`MintError::RateLimiterFull`]: the
+    /// count is the user's (`sub`), not the edge's ([`RateLimits`]). A store that did
     /// not make the tree durable refuses with [`CoreMintError::Unavailable`]`(`[`Step::Commit`]`)`,
     /// and no token is given out.
     pub fn mint_root(
@@ -2251,9 +2442,10 @@ impl TokenService {
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
-        // One caller asks for so many tokens a second, by whichever path. The request is
-        // counted here, whether or not it is admitted below.
-        self.admit_caller(&req.edge_caller)?;
+        // One user starts so many trees a second. The request is counted here, against the
+        // user the edge names and not the edge, whether or not it is admitted below: an edge
+        // serves every user, and one count for all of them would be one cap for the platform.
+        self.admit_user(&req.sub)?;
         // A revoked edge workload, or one in a revoked tenant, starts no tree (`REV-016`, `REV-020`).
         revocations.check_workload(&req.edge_caller)?;
         // A token for one operation is the token of a high-impact call, and is minted only
@@ -2403,6 +2595,9 @@ impl TokenService {
             cnf: req.agent_cnf,
             act,
             approval: None,
+            // The tree's ceiling as it is opened, which every token of the tree names and an
+            // offline attenuation is bounded by (ADR 0029).
+            ceiling: Some(TreeCeiling::of(&tree).digest()),
         };
         let compact_jws = self.sign(&claims, roots, now)?;
         let mint_record = mint_record_for(
@@ -2511,37 +2706,34 @@ impl TokenService {
                 "requested_scopes must be non-empty",
             ));
         }
-        // The caller is the actor the token is minted for, as the connection or the gateway
-        // names it. It is counted before the parent is verified, so that a caller over its limit
-        // costs the service no signature check; whether the gateway may speak for the actor is
-        // asked below, as before.
-        let stated_actor = match &req.caller {
-            ExchangeCaller::Direct(peer) => peer.spiffe_id(),
-            ExchangeCaller::Gateway { actor, .. }
-            | ExchangeCaller::GatewayWithProof { actor, .. } => actor.spiffe_id(),
+        // The caller is counted before the parent is verified, so that a caller over its limit
+        // costs the service no signature check. It is the authenticated peer, or the actor an
+        // admitted gateway speaks for: the gateway is admitted first, and a peer that is not one
+        // is counted itself and refused, so that no request spends the share of a workload it
+        // merely names.
+        let (egress_peer, actor_peer, gateway_pod) = match &req.caller {
+            ExchangeCaller::Direct(peer) => {
+                self.admit_caller(peer.spiffe_id())?;
+                (peer, peer, None)
+            }
+            ExchangeCaller::Gateway { peer, actor }
+            | ExchangeCaller::GatewayWithProof { peer, actor, .. } => {
+                let admitted = self.admit_gateway(peer, revocations, now);
+                let counted = if admitted.is_ok() { actor } else { peer };
+                self.admit_caller(counted.spiffe_id())?;
+                (peer, actor, Some(admitted?))
+            }
         };
-        self.admit_caller(stated_actor)?;
         self.prune_working_certificates(now);
         let requested_scope = scope_from_set(&req.requested_scopes)?;
         let verified_parent = self.verify_presented(&req.subject_token, roots, now)?;
         let parent = verified_parent.claims();
-        // So many tokens an hour descend from one root. The parent names the root, and the
-        // parent has verified, so the count is one a caller with a token of the tree can run up.
-        self.admit_root(&parent.txn)?;
 
-        let (egress_peer, actor_peer, forwarder, actor_proof) = match &req.caller {
-            ExchangeCaller::Direct(peer) => (peer, peer, None, ActorProof::AgentProven),
-            ExchangeCaller::Gateway { peer, actor } => {
-                let gateway_pod = self.admit_gateway(peer, revocations, now)?;
-                (
-                    peer,
-                    actor,
-                    Some((peer.spiffe_id().clone(), gateway_pod)),
-                    ActorProof::EndpointVouched,
-                )
-            }
-            ExchangeCaller::GatewayWithProof { peer, actor, proof } => {
-                let gateway_pod = self.admit_gateway(peer, revocations, now)?;
+        let forwarder = gateway_pod.map(|pod| (egress_peer.spiffe_id().clone(), pod));
+        let actor_proof = match &req.caller {
+            ExchangeCaller::Direct(_) => ActorProof::AgentProven,
+            ExchangeCaller::Gateway { .. } => ActorProof::EndpointVouched,
+            ExchangeCaller::GatewayWithProof { actor, proof, .. } => {
                 let Some((source, store)) = proof_ctx else {
                     return Err(MintError::HighAssuranceRequiresFreshPop);
                 };
@@ -2564,12 +2756,7 @@ impl TokenService {
                         &proof_req,
                     )
                     .map_err(|e| MintError::InvalidActorProof(e.to_string()))?;
-                (
-                    peer,
-                    actor,
-                    Some((peer.spiffe_id().clone(), gateway_pod)),
-                    ActorProof::AgentProven,
-                )
+                ActorProof::AgentProven
             }
         };
 
@@ -2620,224 +2807,231 @@ impl TokenService {
             ));
         }
 
-        let txn_snapshot = self.live_tree(&parent.txn, now)?.record.clone();
+        // So many tokens an hour descend from one root. The caller has been shown to be the
+        // parent's audience and, for a token it holds itself, its holder: only now is the
+        // tree's count spent, so that a workload holding a copy of a token it may not use
+        // cannot run it up, and a mint refused for want of a dependency gives its count back.
+        let root = parent.txn.clone();
+        self.charged_to_root(&root, |service| {
+            let txn_snapshot = service.live_tree(&parent.txn, now)?.record.clone();
 
-        let effective_high_assurance =
-            txn_snapshot.high_assurance || req.operation_binding.is_some();
-        if actor_proof == ActorProof::EndpointVouched && effective_high_assurance {
-            return Err(MintError::HighAssuranceRequiresFreshPop);
-        }
-        // Derive proof freshness from the actor's SVID validity window: an expired or future-skewed
-        // SVID was already rejected by `peer_pod`, and an EndpointVouched gateway call beyond the
-        // branch's 15-minute `window_anchor` is refused.
-        if actor_proof == ActorProof::EndpointVouched
-            && now.since(parent_meta.window_anchor) > RENEWAL_WINDOW
-        {
-            return Err(MintError::RenewalWindowExpired);
-        }
+            let effective_high_assurance =
+                txn_snapshot.high_assurance || req.operation_binding.is_some();
+            if actor_proof == ActorProof::EndpointVouched && effective_high_assurance {
+                return Err(MintError::HighAssuranceRequiresFreshPop);
+            }
+            // Derive proof freshness from the actor's SVID validity window: an expired or future-skewed
+            // SVID was already rejected by `peer_pod`, and an EndpointVouched gateway call beyond the
+            // branch's 15-minute `window_anchor` is refused.
+            if actor_proof == ActorProof::EndpointVouched
+                && now.since(parent_meta.window_anchor) > RENEWAL_WINDOW
+            {
+                return Err(MintError::RenewalWindowExpired);
+            }
 
-        let target = self.resolve_target(&req.target_backend)?;
-        let allowed_scopes = grant_at(
-            &caller_agent,
-            &req.target_backend,
-            req.requested_scopes.iter(),
-        )?;
-        let policy_max = scope_from_set(allowed_scopes)?;
+            let target = service.resolve_target(&req.target_backend)?;
+            let allowed_scopes = grant_at(
+                &caller_agent,
+                &req.target_backend,
+                req.requested_scopes.iter(),
+            )?;
+            let policy_max = scope_from_set(allowed_scopes)?;
 
-        check_revocations(
-            revocations,
-            &RevocationQuery {
+            check_revocations(
+                revocations,
+                &RevocationQuery {
+                    txn: &parent.txn,
+                    sub: &parent.sub,
+                    session_started_at: txn_snapshot.session_started_at,
+                    actor_spiffe,
+                    actor_ns: &caller_agent.namespace,
+                    actor_pod,
+                    target_backend: &req.target_backend,
+                    target_spiffe: &target.spiffe_id,
+                    target_ns: &target.namespace,
+                    target_tool: req.target_tool.as_ref(),
+                    advisory_label: txn_snapshot.advisory_label.as_deref(),
+                },
+                parent.act.as_ref(),
+            )?;
+
+            // The tree's own state, read where the host keeps it: its taint record, its durable
+            // revocation standing, and what the Registry says of the callee. Read before the pod is
+            // checked below, so that a lookup that does not answer binds nothing, and given to the
+            // exchange rules as read: they refuse a revoked tree, a destructive scope, and an
+            // external sink for a tree that holds both untrusted content and sensitive data.
+            let tree_state = service.read_tree_state(&TreeStateQuery {
                 txn: &parent.txn,
+                token: &parent.jti,
                 sub: &parent.sub,
-                session_started_at: txn_snapshot.session_started_at,
+                caller: actor_spiffe,
+                callee: &req.target_backend,
+                callee_uri: &target.uri,
+                tool: req.target_tool.as_ref(),
+                now,
+            })?;
+
+            // Checked here and bound with the mint's own transition, so that a refused mint binds
+            // nothing.
+            let caller_isolation = caller_agent.effective_isolation();
+            let pod = service.pod_use(
                 actor_spiffe,
-                actor_ns: &caller_agent.namespace,
                 actor_pod,
-                target_backend: &req.target_backend,
-                target_spiffe: &target.spiffe_id,
-                target_ns: &target.namespace,
-                target_tool: req.target_tool.as_ref(),
-                advisory_label: txn_snapshot.advisory_label.as_deref(),
-            },
-            parent.act.as_ref(),
-        )?;
+                caller_isolation,
+                &parent.txn,
+                &parent.sub,
+                None,
+            )?;
 
-        // The tree's own state, read where the host keeps it: its taint record, its durable
-        // revocation standing, and what the Registry says of the callee. Read before the pod is
-        // checked below, so that a lookup that does not answer binds nothing, and given to the
-        // exchange rules as read: they refuse a revoked tree, a destructive scope, and an
-        // external sink for a tree that holds both untrusted content and sensitive data.
-        let tree_state = self.read_tree_state(&TreeStateQuery {
-            txn: &parent.txn,
-            token: &parent.jti,
-            sub: &parent.sub,
-            caller: actor_spiffe,
-            callee: &req.target_backend,
-            callee_uri: &target.uri,
-            tool: req.target_tool.as_ref(),
-            now,
-        })?;
-
-        // Checked here and bound with the mint's own transition, so that a refused mint binds
-        // nothing.
-        let caller_isolation = caller_agent.effective_isolation();
-        let pod = self.pod_use(
-            actor_spiffe,
-            actor_pod,
-            caller_isolation,
-            &parent.txn,
-            &parent.sub,
-            None,
-        )?;
-
-        // If `parent` already had `act.is_some()` (e.g., `mint_root` minted `planner -> specialist`),
-        // `tatarus_token::exchange` requires `ActorProof::AgentProven` on multi-hop delegations;
-        // `actor_proof` is passed exactly so `tatarus_token::mint` enforces that invariant natively.
-        let callee_kind = if self.catalog.agent_by_name(&req.target_backend).is_some() {
-            CalleeKind::Agent
-        } else {
-            CalleeKind::tool_server(Some(target.agentic))
-        };
-
-        let core_caller = CoreCaller {
-            spiffe_id: actor_spiffe.clone(),
-            entry: Some(caller_agent.name),
-            pod_uid: actor_pod.clone(),
-            key: Some(Confirmation::SvidThumbprint(
-                *egress_peer.certificate_thumbprint(),
-            )),
-            proof: actor_proof,
-        };
-        let core_target = CoreTarget {
-            resource: target.uri.clone(),
-            kind: callee_kind,
-            policy_max,
-            destructive: tree_state.destructive,
-            high_assurance: effective_high_assurance,
-            external_sink: tree_state.external_sink,
-        };
-        // F118-1: an exchange that names an operation is for a high-impact call, so it is
-        // held to the dispatch intent on record for that operation: field by field as
-        // `Plan::bind` (`tatarus-token/src/mint.rs`) holds a mint under cumulative limits,
-        // and to the Registry entry and the tool the intent names. The core mint below
-        // cannot do it: it reads an intent only for a call under limits, and `MintInputs`
-        // carries none, because the request carries no canonical bytes to read an amount
-        // from and the catalog carries no cumulative limit. An operation with no intent,
-        // with two, or with one for another call mints nothing. Whether the operation
-        // already has its token is asked where the token is stored (`commit`).
-        let lifetime = match &req.operation_binding {
-            Some((operation, request_digest)) => {
-                let held = self
-                    .store
-                    .state()
-                    .intent_for(operation)
-                    .ok_or(MintError::CoreMint(CoreMintError::NoIntent))?;
-                let intent = &held.intent;
-                let time_left = intent.call_deadline.since(now);
-                // The tool is the one the revocation check above was asked about.
-                let same_target = intent.target == target.uri
-                    && held.backend == req.target_backend
-                    && req.target_tool.as_ref() == Some(&held.tool);
-                let holds = [
-                    (intent.txn == parent.txn, IntentField::Txn),
-                    (intent.sub == parent.sub, IntentField::Sub),
-                    (intent.actor == *actor_spiffe, IntentField::Actor),
-                    (same_target, IntentField::Target),
-                    (intent.request == *request_digest, IntentField::Request),
-                    (intent.high_impact, IntentField::HighImpact),
-                    (
-                        time_left >= MIN_TIME_BEFORE_CALL_DEADLINE,
-                        IntentField::Deadline,
-                    ),
-                ];
-                if let Some((_, field)) = holds.into_iter().find(|(holds, _)| !holds) {
-                    return Err(MintError::CoreMint(CoreMintError::IntentMismatch(field)));
-                }
-                // The token is for that one call, so it expires no later than the call must
-                // have ended.
-                Some(time_left.min(TOKEN_MAX_TTL))
-            }
-            None => None,
-        };
-        let bound_operation = req
-            .operation_binding
-            .as_ref()
-            .map(|(operation, _)| operation.clone());
-        let core_req = CoreExchangeRequest {
-            resources: vec![target.uri.as_str().to_owned()],
-            scope: Some(requested_scope.to_claim()),
-            lifetime,
-        };
-        let limits: [Limit; 0] = [];
-        let inputs = MintInputs {
-            issuer: &self.issuer_uri,
-            caller: &core_caller,
-            audience_identity: audience_spiffe.as_ref(),
-            target: Some(&core_target),
-            taint: tree_state.taint,
-            revoked: tree_state.revoked,
-            limits: &limits,
-            spend: None::<Spend<'_>>,
-        };
-
-        // The key is borrowed from its own fields, since the session below borrows the store.
-        let working_key = working_key_of(
-            &self.working_key,
-            &self.working_cert,
-            &self.service_spiffe,
-            roots,
-            now,
-        )?;
-
-        let agent_proven = actor_proof == ActorProof::AgentProven;
-        let pending_meta = IssuedTokenMeta {
-            actor_spiffe: actor_spiffe.clone(),
-            target_backend: req.target_backend,
-            target_tool: req.target_tool,
-            forwarder,
-            operation_binding: req.operation_binding,
-            window_anchor: if agent_proven {
-                now
+            // If `parent` already had `act.is_some()` (e.g., `mint_root` minted `planner -> specialist`),
+            // `tatarus_token::exchange` requires `ActorProof::AgentProven` on multi-hop delegations;
+            // `actor_proof` is passed exactly so `tatarus_token::mint` enforces that invariant natively.
+            let callee_kind = if service.catalog.agent_by_name(&req.target_backend).is_some() {
+                CalleeKind::Agent
             } else {
-                parent_meta.window_anchor
-            },
-            renewed: false,
-        };
+                CalleeKind::tool_server(Some(target.agentic))
+            };
 
-        let mut session = ActiveMintSession {
-            store: &mut *self.store,
-            service_spiffe: &self.service_spiffe,
-            pending_meta,
-            caller_isolation,
-            agent_proven,
-            pod,
-            now,
-            recorded: None,
-        };
+            let core_caller = CoreCaller {
+                spiffe_id: actor_spiffe.clone(),
+                entry: Some(caller_agent.name),
+                pod_uid: actor_pod.clone(),
+                key: Some(Confirmation::SvidThumbprint(
+                    *egress_peer.certificate_thumbprint(),
+                )),
+                proof: actor_proof,
+            };
+            let core_target = CoreTarget {
+                resource: target.uri.clone(),
+                kind: callee_kind,
+                policy_max,
+                destructive: tree_state.destructive,
+                high_assurance: effective_high_assurance,
+                external_sink: tree_state.external_sink,
+            };
+            // F118-1: an exchange that names an operation is for a high-impact call, so it is
+            // held to the dispatch intent on record for that operation: field by field as
+            // `Plan::bind` (`tatarus-token/src/mint.rs`) holds a mint under cumulative limits,
+            // and to the Registry entry and the tool the intent names. The core mint below
+            // cannot do it: it reads an intent only for a call under limits, and `MintInputs`
+            // carries none, because the request carries no canonical bytes to read an amount
+            // from and the catalog carries no cumulative limit. An operation with no intent,
+            // with two, or with one for another call mints nothing. Whether the operation
+            // already has its token is asked where the token is stored (`commit`).
+            let lifetime = match &req.operation_binding {
+                Some((operation, request_digest)) => {
+                    let held = service
+                        .store
+                        .state()
+                        .intent_for(operation)
+                        .ok_or(MintError::CoreMint(CoreMintError::NoIntent))?;
+                    let intent = &held.intent;
+                    let time_left = intent.call_deadline.since(now);
+                    // The tool is the one the revocation check above was asked about.
+                    let same_target = intent.target == target.uri
+                        && held.backend == req.target_backend
+                        && req.target_tool.as_ref() == Some(&held.tool);
+                    let holds = [
+                        (intent.txn == parent.txn, IntentField::Txn),
+                        (intent.sub == parent.sub, IntentField::Sub),
+                        (intent.actor == *actor_spiffe, IntentField::Actor),
+                        (same_target, IntentField::Target),
+                        (intent.request == *request_digest, IntentField::Request),
+                        (intent.high_impact, IntentField::HighImpact),
+                        (
+                            time_left >= MIN_TIME_BEFORE_CALL_DEADLINE,
+                            IntentField::Deadline,
+                        ),
+                    ];
+                    if let Some((_, field)) = holds.into_iter().find(|(holds, _)| !holds) {
+                        return Err(MintError::CoreMint(CoreMintError::IntentMismatch(field)));
+                    }
+                    // The token is for that one call, so it expires no later than the call must
+                    // have ended.
+                    Some(time_left.min(TOKEN_MAX_TTL))
+                }
+                None => None,
+            };
+            let bound_operation = req
+                .operation_binding
+                .as_ref()
+                .map(|(operation, _)| operation.clone());
+            let core_req = CoreExchangeRequest {
+                resources: vec![target.uri.as_str().to_owned()],
+                scope: Some(requested_scope.to_claim()),
+                lifetime,
+            };
+            let limits: [Limit; 0] = [];
+            let inputs = MintInputs {
+                issuer: &service.issuer_uri,
+                caller: &core_caller,
+                audience_identity: audience_spiffe.as_ref(),
+                target: Some(&core_target),
+                taint: tree_state.taint,
+                revoked: tree_state.revoked,
+                limits: &limits,
+                spend: None::<Spend<'_>>,
+            };
 
-        let issued = core_mint(
-            &verified_parent,
-            &core_req,
-            &inputs,
-            &working_key,
-            &mut session,
-            now,
-        )
-        .map_err(|refused| match bound_operation {
-            Some(operation) if refused == CoreMintError::OperationReused => {
-                MintError::OperationAlreadyMinted(operation)
-            }
-            Some(_) | None => map_core_mint_error(refused),
-        })?;
+            // The key is borrowed from its own fields, since the session below borrows the store.
+            let working_key = working_key_of(
+                &service.working_key,
+                &service.working_cert,
+                &service.service_spiffe,
+                roots,
+                now,
+            )?;
 
-        let mint_record = session
-            .recorded
-            .ok_or(MintError::InvalidParameter("missing recorded mint entry"))?;
+            let agent_proven = actor_proof == ActorProof::AgentProven;
+            let pending_meta = IssuedTokenMeta {
+                actor_spiffe: actor_spiffe.clone(),
+                target_backend: req.target_backend,
+                target_tool: req.target_tool,
+                forwarder,
+                operation_binding: req.operation_binding,
+                window_anchor: if agent_proven {
+                    now
+                } else {
+                    parent_meta.window_anchor
+                },
+                renewed: false,
+            };
 
-        Ok(MintedToken {
-            compact_jws: issued.token,
-            claims: issued.claims,
-            mint_record,
+            let mut session = ActiveMintSession {
+                store: &mut *service.store,
+                service_spiffe: &service.service_spiffe,
+                pending_meta,
+                caller_isolation,
+                agent_proven,
+                pod,
+                now,
+                recorded: None,
+            };
+
+            let issued = core_mint(
+                &verified_parent,
+                &core_req,
+                &inputs,
+                &working_key,
+                &mut session,
+                now,
+            )
+            .map_err(|refused| match bound_operation {
+                Some(operation) if refused == CoreMintError::OperationReused => {
+                    MintError::OperationAlreadyMinted(operation)
+                }
+                Some(_) | None => map_core_mint_error(refused),
+            })?;
+
+            let mint_record = session
+                .recorded
+                .ok_or(MintError::InvalidParameter("missing recorded mint entry"))?;
+
+            Ok(MintedToken {
+                compact_jws: issued.token,
+                claims: issued.claims,
+                mint_record,
+            })
         })
     }
 
@@ -2864,8 +3058,9 @@ impl TokenService {
     /// (`RMP-031`, `REV-013`).
     ///
     /// A renewal is a mint in the token's tree toward the token's own audience, with the
-    /// token's own claims: it goes through the steps an exchange goes through (the caller and
-    /// the root are counted, the token verifies against the published certificates, the tree is
+    /// token's own claims: it goes through the steps an exchange goes through (the caller is
+    /// counted, the token verifies against the published certificates, the root is counted once
+    /// the caller is shown to be one that may renew it ([`RateLimits`]), the tree is
     /// live with calls to spare, the target is resolved and the grant checked, the revocation
     /// set and the tree's state are read, the pod's isolation is checked) and is recorded as the
     /// same `token_issued` transition of the store ([`crate::store`]), which charges the tree's
@@ -2896,8 +3091,6 @@ impl TokenService {
         self.admit_caller(req.caller.spiffe_id())?;
         let verified = self.verify_presented(&req.current_token, roots, now)?;
         let prev = verified.claims().clone();
-        // A renewal mints a token under the root as an exchange does, and is counted with them.
-        self.admit_root(&prev.txn)?;
 
         let (prev_lineage, prev_meta) = self.issued_token(&prev.jti)?;
 
@@ -2944,174 +3137,181 @@ impl TokenService {
             });
         }
 
-        let target = self.resolve_target(&req.target_backend)?;
-        if target.uri != prev.aud || req.target_backend != prev_meta.target_backend {
-            return Err(MintError::InvalidParameter(
-                "target_backend mismatch on renewal",
-            ));
-        }
+        // A renewal mints a token under the root as an exchange does, and is counted with them,
+        // once the caller is shown to be one that may renew the token: a refusal above costs
+        // the tree nothing, and one for want of a dependency below gives its count back.
+        let root = prev.txn.clone();
+        self.charged_to_root(&root, |service| {
+            let target = service.resolve_target(&req.target_backend)?;
+            if target.uri != prev.aud || req.target_backend != prev_meta.target_backend {
+                return Err(MintError::InvalidParameter(
+                    "target_backend mismatch on renewal",
+                ));
+            }
 
-        let is_self_entry = prev.act.is_none() && req.target_backend == actor_agent.name;
-        if !is_self_entry {
-            grant_at(&actor_agent, &req.target_backend, prev.scope.names())?;
-        }
+            let is_self_entry = prev.act.is_none() && req.target_backend == actor_agent.name;
+            if !is_self_entry {
+                grant_at(&actor_agent, &req.target_backend, prev.scope.names())?;
+            }
 
-        let tree_entry = self.live_tree(&prev.txn, now)?;
-        let txn_rec = tree_entry.record.clone();
-        // The tree's ceiling at the audience is fixed when the tree opens and only shrinks. A
-        // renewal re-issues the token's scope, so it is held to the ceiling as it stands now and
-        // not to the catalog alone, which may have changed since.
-        let within_ceiling = tree_entry
-            .tree
-            .as_ref()
-            .and_then(|tree| tree.ceiling(&prev.aud))
-            .is_some_and(|ceiling| prev.scope.is_within(ceiling));
-        if !within_ceiling {
-            return Err(MintError::UnauthorizedScopes {
-                agent: actor_agent.name,
-                target: req.target_backend,
-            });
-        }
+            let tree_entry = service.live_tree(&prev.txn, now)?;
+            let txn_rec = tree_entry.record.clone();
+            // The tree's ceiling at the audience is fixed when the tree opens and only shrinks. A
+            // renewal re-issues the token's scope, so it is held to the ceiling as it stands now and
+            // not to the catalog alone, which may have changed since.
+            let within_ceiling = tree_entry
+                .tree
+                .as_ref()
+                .and_then(|tree| tree.ceiling(&prev.aud))
+                .is_some_and(|ceiling| prev.scope.is_within(ceiling));
+            if !within_ceiling {
+                return Err(MintError::UnauthorizedScopes {
+                    agent: actor_agent.name,
+                    target: req.target_backend,
+                });
+            }
 
-        // Checked here and bound with the renewal's own transition.
-        let actor_isolation = actor_agent.effective_isolation();
-        let pod_use = self.pod_use(
-            &prev_meta.actor_spiffe,
-            &prev.pod_uid,
-            actor_isolation,
-            &prev.txn,
-            &prev.sub,
-            None,
-        )?;
+            // Checked here and bound with the renewal's own transition.
+            let actor_isolation = actor_agent.effective_isolation();
+            let pod_use = service.pod_use(
+                &prev_meta.actor_spiffe,
+                &prev.pod_uid,
+                actor_isolation,
+                &prev.txn,
+                &prev.sub,
+                None,
+            )?;
 
-        if txn_rec.high_assurance && !is_actor_itself {
-            return Err(MintError::HighAssuranceRequiresFreshPop);
-        }
-        if !is_actor_itself && now.since(prev_meta.window_anchor) > RENEWAL_WINDOW {
-            return Err(MintError::RenewalWindowExpired);
-        }
+            if txn_rec.high_assurance && !is_actor_itself {
+                return Err(MintError::HighAssuranceRequiresFreshPop);
+            }
+            if !is_actor_itself && now.since(prev_meta.window_anchor) > RENEWAL_WINDOW {
+                return Err(MintError::RenewalWindowExpired);
+            }
 
-        // Preserve `prev_meta.target_tool` so tool-level revocations apply on every renewal!
-        check_revocations(
-            revocations,
-            &RevocationQuery {
+            // Preserve `prev_meta.target_tool` so tool-level revocations apply on every renewal!
+            check_revocations(
+                revocations,
+                &RevocationQuery {
+                    txn: &prev.txn,
+                    sub: &prev.sub,
+                    session_started_at: txn_rec.session_started_at,
+                    actor_spiffe: &prev_meta.actor_spiffe,
+                    actor_ns: &actor_agent.namespace,
+                    actor_pod: &prev.pod_uid,
+                    target_backend: &req.target_backend,
+                    target_spiffe: &target.spiffe_id,
+                    target_ns: &target.namespace,
+                    target_tool: prev_meta.target_tool.as_ref(),
+                    advisory_label: txn_rec.advisory_label.as_deref(),
+                },
+                prev.act.as_ref(),
+            )?;
+
+            // The tree's own state, as every exchange reads it. A renewal re-issues the token's scope
+            // toward the same callee, so it is held to what an exchange is: a revoked tree renews
+            // nothing, and a scope the Registry has since marked destructive, or an external sink for
+            // a tree that has since taken in both untrusted content and sensitive data, needs an
+            // approval no renewal carries (exchange rule 11).
+            let tree_state = service.read_tree_state(&TreeStateQuery {
                 txn: &prev.txn,
+                token: &prev.jti,
                 sub: &prev.sub,
-                session_started_at: txn_rec.session_started_at,
-                actor_spiffe: &prev_meta.actor_spiffe,
-                actor_ns: &actor_agent.namespace,
-                actor_pod: &prev.pod_uid,
-                target_backend: &req.target_backend,
-                target_spiffe: &target.spiffe_id,
-                target_ns: &target.namespace,
-                target_tool: prev_meta.target_tool.as_ref(),
-                advisory_label: txn_rec.advisory_label.as_deref(),
-            },
-            prev.act.as_ref(),
-        )?;
+                caller: &prev_meta.actor_spiffe,
+                callee: &req.target_backend,
+                callee_uri: &target.uri,
+                tool: prev_meta.target_tool.as_ref(),
+                now,
+            })?;
+            if tree_state.revoked {
+                return Err(MintError::Revoked {
+                    kind: "tree_state",
+                    advisory: false,
+                });
+            }
+            if prev.scope.contains_any(&tree_state.destructive)
+                || (tree_state.external_sink && tree_state.taint.effective().is_exfiltration_risk())
+            {
+                return Err(MintError::CoreMint(CoreMintError::Refused(
+                    ExchangeError::ApprovalRequired,
+                )));
+            }
 
-        // The tree's own state, as every exchange reads it. A renewal re-issues the token's scope
-        // toward the same callee, so it is held to what an exchange is: a revoked tree renews
-        // nothing, and a scope the Registry has since marked destructive, or an external sink for
-        // a tree that has since taken in both untrusted content and sensitive data, needs an
-        // approval no renewal carries (exchange rule 11).
-        let tree_state = self.read_tree_state(&TreeStateQuery {
-            txn: &prev.txn,
-            token: &prev.jti,
-            sub: &prev.sub,
-            caller: &prev_meta.actor_spiffe,
-            callee: &req.target_backend,
-            callee_uri: &target.uri,
-            tool: prev_meta.target_tool.as_ref(),
-            now,
-        })?;
-        if tree_state.revoked {
-            return Err(MintError::Revoked {
-                kind: "tree_state",
-                advisory: false,
-            });
-        }
-        if prev.scope.contains_any(&tree_state.destructive)
-            || (tree_state.external_sink && tree_state.taint.effective().is_exfiltration_risk())
-        {
-            return Err(MintError::CoreMint(CoreMintError::Refused(
-                ExchangeError::ApprovalRequired,
-            )));
-        }
+            // A token minted for one operation, or carrying an approval, stands for that one call.
+            // Renewing it would put a second token behind the same operation and approval.
+            if prev_meta.operation_binding.is_some() || prev.approval.is_some() {
+                return Err(MintError::OperationBoundTokenNotRenewable);
+            }
+            // A renewal replaces its token: the chain of successors never branches. The renewed
+            // token stays exchangeable until it expires, since its audience may still be acting on a
+            // request that carried it.
+            if prev_meta.renewed {
+                return Err(MintError::TokenAlreadyRenewed);
+            }
 
-        // A token minted for one operation, or carrying an approval, stands for that one call.
-        // Renewing it would put a second token behind the same operation and approval.
-        if prev_meta.operation_binding.is_some() || prev.approval.is_some() {
-            return Err(MintError::OperationBoundTokenNotRenewable);
-        }
-        // A renewal replaces its token: the chain of successors never branches. The renewed
-        // token stays exchangeable until it expires, since its audience may still be acting on a
-        // request that carried it.
-        if prev_meta.renewed {
-            return Err(MintError::TokenAlreadyRenewed);
-        }
+            let exp = token_expiry(now, txn_rec.expires_at)?;
+            let jti = Jti::from_random(random_array::<16>()?);
+            let claims = DelegationClaims {
+                iss: service.issuer_uri.clone(),
+                sub: prev.sub.clone(),
+                client_id: prev.client_id,
+                aud: prev.aud.clone(),
+                iat: now.as_secs(),
+                exp,
+                jti: jti.clone(),
+                txn: prev.txn.clone(),
+                scope: prev.scope.clone(),
+                hops_left: prev.hops_left,
+                pod_uid: prev.pod_uid,
+                cnf: prev.cnf,
+                act: prev.act,
+                approval: prev.approval,
+                ceiling: prev.ceiling,
+            };
+            let compact_jws = service.sign(&claims, roots, now)?;
+            let mint_record = mint_record_for(
+                &service.service_spiffe,
+                &claims,
+                MintKind::Renewal,
+                actor_agent.spiffe_id,
+                now,
+                // A token minted for an operation was refused above: a renewal is for none.
+                None,
+            )?;
 
-        let exp = token_expiry(now, txn_rec.expires_at)?;
-        let jti = Jti::from_random(random_array::<16>()?);
-        let claims = DelegationClaims {
-            iss: self.issuer_uri.clone(),
-            sub: prev.sub.clone(),
-            client_id: prev.client_id,
-            aud: prev.aud.clone(),
-            iat: now.as_secs(),
-            exp,
-            jti: jti.clone(),
-            txn: prev.txn.clone(),
-            scope: prev.scope.clone(),
-            hops_left: prev.hops_left,
-            pod_uid: prev.pod_uid,
-            cnf: prev.cnf,
-            act: prev.act,
-            approval: prev.approval,
-        };
-        let compact_jws = self.sign(&claims, roots, now)?;
-        let mint_record = mint_record_for(
-            &self.service_spiffe,
-            &claims,
-            MintKind::Renewal,
-            actor_agent.spiffe_id,
-            now,
-            // A token minted for an operation was refused above: a renewal is for none.
-            None,
-        )?;
+            let mut next_entries: BTreeMap<ResourceUri, Scope> = prev_lineage
+                .entries()
+                .map(|(u, s)| (u.clone(), s.clone()))
+                .collect();
+            next_entries.insert(claims.aud.clone(), claims.scope.clone());
+            let next_lineage = Lineage::new(jti, next_entries)
+                .map_err(|_| MintError::InvalidParameter("lineage capacity exceeded"))?;
+            let next_meta = IssuedTokenMeta {
+                window_anchor: if is_actor_itself {
+                    now
+                } else {
+                    prev_meta.window_anchor
+                },
+                ..prev_meta
+            };
 
-        let mut next_entries: BTreeMap<ResourceUri, Scope> = prev_lineage
-            .entries()
-            .map(|(u, s)| (u.clone(), s.clone()))
-            .collect();
-        next_entries.insert(claims.aud.clone(), claims.scope.clone());
-        let next_lineage = Lineage::new(jti, next_entries)
-            .map_err(|_| MintError::InvalidParameter("lineage capacity exceeded"))?;
-        let next_meta = IssuedTokenMeta {
-            window_anchor: if is_actor_itself {
-                now
-            } else {
-                prev_meta.window_anchor
-            },
-            ..prev_meta
-        };
+            // Every refusal is above this line: from here the renewal is one durable transition.
+            service.commit(Change::TokenIssued {
+                at: now,
+                txn: prev.txn,
+                token: IssuedToken::new(&next_lineage, next_meta),
+                renews: Some(prev.jti),
+                agent_proven: is_actor_itself,
+                isolation: actor_isolation,
+                pod: pod_use,
+                reservation: None,
+            })?;
 
-        // Every refusal is above this line: from here the renewal is one durable transition.
-        self.commit(Change::TokenIssued {
-            at: now,
-            txn: prev.txn,
-            token: IssuedToken::new(&next_lineage, next_meta),
-            renews: Some(prev.jti),
-            agent_proven: is_actor_itself,
-            isolation: actor_isolation,
-            pod: pod_use,
-            reservation: None,
-        })?;
-
-        Ok(MintedToken {
-            compact_jws,
-            claims,
-            mint_record,
+            Ok(MintedToken {
+                compact_jws,
+                claims,
+                mint_record,
+            })
         })
     }
 }
@@ -3727,6 +3927,27 @@ mod rate_table_tests {
         assert_eq!(table.ask(&"a", 1, 8, start), Err(RateRefused::OverLimit));
         assert_eq!(table.counts.get(&"a"), Some(&2));
         assert_eq!(table.ask(&"a", 1, 8, at(start, SECOND)), Ok(()));
+    }
+
+    /// A request given back no longer counts against its key's limit, and the key keeps its
+    /// window: forgiving does not open a new one.
+    #[test]
+    fn a_forgiven_request_no_longer_counts_and_the_window_is_kept() {
+        let mut table = RateTable::new(SECOND);
+        let start = Instant::now();
+        assert_eq!(table.ask(&"a", 1, 8, start), Ok(()));
+        table.forgive(&"a");
+        assert_eq!(table.counts.get(&"a"), Some(&0));
+        assert_eq!(table.ask(&"a", 1, 8, start), Ok(()));
+        assert_eq!(table.ask(&"a", 1, 8, start), Err(RateRefused::OverLimit));
+        // A key with no count, or one already at none, is left as it is.
+        table.forgive(&"b");
+        assert_eq!(table.len(), 1);
+        table.forgive(&"a");
+        table.forgive(&"a");
+        table.forgive(&"a");
+        assert_eq!(table.counts.get(&"a"), Some(&0));
+        assert_eq!(table.ends.len(), 1);
     }
 
     #[test]

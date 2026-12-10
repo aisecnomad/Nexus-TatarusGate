@@ -177,6 +177,14 @@ class SignedTokenProfile(unittest.TestCase):
         self.assertIsNotNone(client_pat.fullmatch("catalog-reader"))
         self.assertIsNone(client_pat.fullmatch(""))
 
+        # `ceiling` (the tree's signed ceiling, ADR 0029) is an optional lower-case
+        # SHA-256 hex digest, like `approval`.
+        self.assertNotIn("ceiling", schema["required"])
+        ceiling_pat = re.compile(props["ceiling"]["pattern"])
+        self.assertIsNotNone(ceiling_pat.fullmatch("0" * 64))
+        self.assertIsNone(ceiling_pat.fullmatch("A" * 64))
+        self.assertIsNone(ceiling_pat.fullmatch("0" * 63))
+
         # `act` chain is statically bounded to MAX_ACTOR_DEPTH = 8 (actor1..actor8).
         defs = schema["$defs"]
         for i in range(1, 9):

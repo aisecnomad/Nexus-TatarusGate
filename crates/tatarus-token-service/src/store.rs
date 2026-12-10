@@ -33,15 +33,25 @@
 //! | `trees_revoked` | a revocation that ends trees was applied (`TokenService::apply_revocation`): the trees it names are marked revoked, with the selector kind that revoked them, and mint nothing until they end |
 //! | `compacted` | `drop_ended_trees` was called: every tree that had ended by the time named goes, with its lineage records, and the pod bindings its tokens held are released |
 //! | `intents_forgotten` | an intent was offered that changed nothing, while intents were due off the record: those go. With `intent_held` and `intent_contradicted`, which drop them first, every registration leaves no intent past its time on record |
+//! | `key_activated` | the service began signing under a working key, named by its RFC 7638 thumbprint: it was built over the store with a fresh key, resumed over a store that named no key yet, or activated a prepared key. The key it replaces is superseded on record |
+//! | `keys_retired` | superseded working keys were retired before their grace ended (`TokenService::retire_superseded_working_keys`), by thumbprint |
 //! | `snapshot` | the whole state, as [`JournaledStore::write_snapshot`] writes it in place of the log it compacts; it is the first record of a log or the log is refused |
 //!
 //! **Replay rule.** Records are applied in the order the log acknowledged them. Each must carry
 //! the sequence number the log gives it and the digest of the record before it; a record that
 //! does not parse, names a format or a transition kind this build does not know, is out of
 //! order, breaks the chain, or cannot be applied (a token for a tree that was never opened, a
-//! snapshot after the first record) refuses the open with [`JournalError::Record`]. Nothing is
+//! snapshot after the first record, a key activated twice, a key retired that is not superseded
+//! on record) refuses the open with [`JournalError::Record`]. Nothing is
 //! skipped, repaired or guessed: the log's own recovery cuts a torn tail, which is the one
 //! unacknowledged write a crash can leave, and anything else is damage the operator sees.
+//!
+//! **Which key the journal belongs to.** The journal names the working key last activated and the
+//! keys it superseded, by thumbprint, never the key itself: it is state and not a key store.
+//! [`TokenService::resume`](crate::TokenService::resume) refuses any key but the one last
+//! activated on record, so a key that was rotated away from, or retired because it leaked, does
+//! not come back by being handed to a restart. A superseded key is kept on record for
+//! [`WORKING_KEY_TTL`] past its supersession, after which no certificate of it can be in force.
 //!
 //! **What a replayed tree is.** The exchange rules read a tree through
 //! [`tatarus_token::TreeRecord`], which this crate cannot build in an arbitrary state. The
@@ -65,9 +75,10 @@ use std::thread::{self, Thread};
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::limits::delegation::CALLS_PER_TREE;
+use tatarus_core::limits::keys::WORKING_KEY_TTL;
 use tatarus_core::{
-    BackendName, Jti, OperationId, PodUid, ResourceUri, Sha256Digest, SpiffeId, Subject, ToolName,
-    Txn, UnixMillis,
+    BackendName, Jti, KeyId, OperationId, PodUid, ResourceUri, Sha256Digest, SpiffeId, Subject,
+    ToolName, Txn, UnixMillis,
 };
 use tatarus_crypto::sha256;
 use tatarus_registry::StateIsolation;
@@ -521,6 +532,23 @@ struct PodSnapshot {
     holders: Vec<Txn>,
 }
 
+/// One superseded working key in a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupersededSnapshot {
+    key: KeyId,
+    superseded_at: UnixMillis,
+    retired_at: Option<UnixMillis>,
+}
+
+/// The working keys on record in a snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeysSnapshot {
+    working: Option<KeyId>,
+    superseded: Vec<SupersededSnapshot>,
+}
+
 /// The whole state, as a snapshot record carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -530,6 +558,9 @@ pub(crate) struct SnapshotState {
     totals: Vec<TotalSnapshot>,
     reserved_ops: Vec<OperationId>,
     pods: Vec<PodSnapshot>,
+    /// Absent from a snapshot written before keys were journaled, which names none.
+    #[serde(default)]
+    keys: KeysSnapshot,
 }
 
 /// One state transition: what a record of the journal carries, and what the reducer applies.
@@ -585,6 +616,11 @@ pub(crate) enum Change {
     Compacted { at: UnixMillis },
     /// Every intent due off the record by `at` is dropped.
     IntentsForgotten { at: UnixMillis },
+    /// The service signs under `key` from `at`; the key it signed under before, if any, is
+    /// superseded. Superseded keys whose certificates cannot be in force any more go first.
+    KeyActivated { at: UnixMillis, key: KeyId },
+    /// Each of `keys`, superseded and not yet retired, is retired.
+    KeysRetired { at: UnixMillis, keys: Vec<KeyId> },
     /// The whole state, in place of the records that built it.
     Snapshot {
         at: UnixMillis,
@@ -665,6 +701,10 @@ pub enum Fault {
     /// A tree's record cannot be derived from what was journaled.
     #[error("a tree's record cannot be derived")]
     BadTree,
+    /// A working key was activated that is already on record, a key was retired that is not
+    /// superseded on record or is retired already, or a retirement names no key.
+    #[error("a working key record does not fit the keys on record")]
+    KeyRecord,
 }
 
 /// A tree as held: its record, what it was opened with, and the record the rules read.
@@ -752,6 +792,32 @@ pub struct StoreState {
     pod_isolation: BTreeMap<(SpiffeId, PodUid), PodHold>,
     /// The bindings each tree's tokens use, so that they are released when the tree ends.
     tree_pods: BTreeMap<Txn, BTreeSet<(SpiffeId, PodUid)>>,
+    /// The working key last activated, by thumbprint.
+    working_key: Option<KeyId>,
+    /// The keys superseded on record: when each was, and when it was retired if it was.
+    superseded_keys: BTreeMap<KeyId, SupersededKey>,
+}
+
+/// A working key superseded on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SupersededKey {
+    superseded_at: UnixMillis,
+    retired_at: Option<UnixMillis>,
+}
+
+/// What the record says of a working key ([`StoreState::key_standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyStanding {
+    /// The record names no working key: a store that has never been given one.
+    NoneOnRecord,
+    /// The key is the one last activated.
+    Working,
+    /// The key was superseded on record and not retired.
+    Superseded,
+    /// The key was retired on record.
+    Retired,
+    /// The record names another working key and does not know this one.
+    Unknown,
 }
 
 impl StoreState {
@@ -859,6 +925,17 @@ impl StoreState {
         self.intents.len().saturating_sub(aged)
     }
 
+    /// What the record says of the working key `key`.
+    pub(crate) fn key_standing(&self, key: &KeyId) -> KeyStanding {
+        match (&self.working_key, self.superseded_keys.get(key)) {
+            (None, _) => KeyStanding::NoneOnRecord,
+            (Some(working), _) if working == key => KeyStanding::Working,
+            (Some(_), Some(superseded)) if superseded.retired_at.is_some() => KeyStanding::Retired,
+            (Some(_), Some(_)) => KeyStanding::Superseded,
+            (Some(_), None) => KeyStanding::Unknown,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.trees.is_empty()
             && self.lineages.is_empty()
@@ -866,6 +943,8 @@ impl StoreState {
             && self.totals.is_empty()
             && self.reserved_ops.is_empty()
             && self.pod_isolation.is_empty()
+            && self.working_key.is_none()
+            && self.superseded_keys.is_empty()
     }
 
     /// Applies one transition. The reducer every store runs, live and at replay.
@@ -1020,8 +1099,47 @@ impl StoreState {
                 self.drop_aged_intents(*at);
                 Ok(())
             }
+            Change::KeyActivated { at, key } => {
+                self.drop_aged_keys(*at);
+                if self.working_key.as_ref() == Some(key) || self.superseded_keys.contains_key(key)
+                {
+                    return Err(Fault::KeyRecord);
+                }
+                if let Some(previous) = self.working_key.replace(key.clone()) {
+                    self.superseded_keys.insert(
+                        previous,
+                        SupersededKey {
+                            superseded_at: *at,
+                            retired_at: None,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Change::KeysRetired { at, keys } => {
+                self.drop_aged_keys(*at);
+                if keys.is_empty() {
+                    return Err(Fault::KeyRecord);
+                }
+                for key in keys {
+                    let superseded = self.superseded_keys.get_mut(key).ok_or(Fault::KeyRecord)?;
+                    if superseded.retired_at.is_some() {
+                        return Err(Fault::KeyRecord);
+                    }
+                    superseded.retired_at = Some(*at);
+                }
+                Ok(())
+            }
             Change::Snapshot { at: _, state } => self.load(state),
         }
+    }
+
+    /// Drops the superseded keys whose certificates cannot be in force at `now`: a key's
+    /// certificate was issued before the key was activated, so it ends at most
+    /// [`WORKING_KEY_TTL`] after the key was superseded.
+    fn drop_aged_keys(&mut self, now: UnixMillis) {
+        self.superseded_keys
+            .retain(|_, superseded| superseded.superseded_at.plus(WORKING_KEY_TTL) > now);
     }
 
     /// Records that a token of `txn` uses the pod binding `pod` describes, binding the pod
@@ -1164,12 +1282,25 @@ impl StoreState {
                 holders: hold.holders.iter().cloned().collect(),
             })
             .collect();
+        let keys = KeysSnapshot {
+            working: self.working_key.clone(),
+            superseded: self
+                .superseded_keys
+                .iter()
+                .map(|(key, superseded)| SupersededSnapshot {
+                    key: key.clone(),
+                    superseded_at: superseded.superseded_at,
+                    retired_at: superseded.retired_at,
+                })
+                .collect(),
+        };
         SnapshotState {
             trees,
             intents,
             totals,
             reserved_ops: self.reserved_ops.iter().cloned().collect(),
             pods,
+            keys,
         }
     }
 
@@ -1228,6 +1359,22 @@ impl StoreState {
             for txn in &pod.holders {
                 self.use_pod(txn, &pod.binding)?;
             }
+        }
+        // A key is superseded only by another, and on record once.
+        self.working_key.clone_from(&snapshot.keys.working);
+        for superseded in &snapshot.keys.superseded {
+            let duplicate = self.working_key.as_ref() == Some(&superseded.key)
+                || self.superseded_keys.contains_key(&superseded.key);
+            if duplicate || self.working_key.is_none() {
+                return Err(Fault::KeyRecord);
+            }
+            self.superseded_keys.insert(
+                superseded.key.clone(),
+                SupersededKey {
+                    superseded_at: superseded.superseded_at,
+                    retired_at: superseded.retired_at,
+                },
+            );
         }
         Ok(())
     }
