@@ -19,8 +19,8 @@ use common::{
 };
 use tatarus_core::{ActionClass, Effect, EnforcementMode, KeyCustody, TaintFlags, TaintView};
 use tatarus_policy::{
-    BASE_SCHEMA, BundleOwner, DecisionInput, DenialDetail, PlatformFloor, PolicySchema,
-    RELEASE_1A_FLOOR, evaluate, lint,
+    ApproverCount, Approvers, BASE_SCHEMA, BundleOwner, CodeMode, DecisionInput, DenialDetail,
+    PlatformFloor, PolicySchema, RELEASE_1A_FLOOR, evaluate, lint,
 };
 
 /// The floor with a team that permits the refund tool, so a call the floor
@@ -268,6 +268,46 @@ fn a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content() {
             ["platform::tainted-sink-needs-approval"],
             "{view:?}"
         );
+    }
+}
+
+#[test]
+fn every_hold_asks_the_user_alone_in_entry_mode() {
+    // The approval contract of each shipped hold, as the evaluator reads it
+    // from the rule's annotations: the user in `sub` approves, one approver,
+    // and the code is entered rather than compared. A rule whose
+    // `@approvers` or `@code_mode` annotation is dropped or changed fails
+    // here, not only in the text check above.
+    let financial = qualified();
+
+    let mut destructive = qualified();
+    destructive.resource.classes = classes(&[ActionClass::InternalRecord]);
+    destructive.resource.effect = Effect::Destructive;
+
+    let mut production_write = qualified();
+    production_write.resource.classes = classes(&[ActionClass::ProductionDatabase]);
+    production_write.resource.effect = Effect::Additive;
+
+    let mut tainted_sink = qualified();
+    tainted_sink.resource.classes = classes(&[ActionClass::ExternalSink]);
+    tainted_sink.context.tree = TaintView::Known(TaintFlags::ALL);
+
+    for (call, id) in [
+        (financial, "platform::financial-transaction-needs-approval"),
+        (destructive, "platform::destructive-needs-approval"),
+        (
+            production_write,
+            "platform::production-write-needs-approval",
+        ),
+        (tainted_sink, "platform::tainted-sink-needs-approval"),
+    ] {
+        let holds = expect_holds(evaluate(&finance_store(), &call));
+        assert_eq!(holds.count(), 1, "{id}");
+        let hold = holds.first();
+        assert_eq!(hold.rule(), &rule(id));
+        assert_eq!(hold.approvers(), &Approvers::SelfUser, "{id}");
+        assert_eq!(hold.approver_count(), ApproverCount::One, "{id}");
+        assert_eq!(hold.code_mode(), CodeMode::Entry, "{id}");
     }
 }
 
