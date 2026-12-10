@@ -17,7 +17,13 @@
 //!   statement it signs are checked against that one identity at start, so a misconfiguration
 //!   fails at start and not on the first mint.
 //! - **Key files**: read only when owned by the account and not writable by others
-//!   ([`local_file::open_trusted_read`]), and held in zeroizing buffers.
+//!   ([`local_file::open_trusted_read`]), and held in zeroizing buffers. A secret key, the Receipt
+//!   WAL node key, is also refused when group or other can read it
+//!   ([`local_file::open_private_read`]).
+//! - **The Workload API**: the process takes its identity, and the trust bundle it verifies every
+//!   peer against, from whoever listens on the agent's socket. The kernel's record of that
+//!   listener's account is the only check on it, so `spire_agent_uid` is required and a
+//!   configuration without it is refused, not run unchecked.
 //!
 //! Every struct refuses unknown members: a misspelt setting is an error and not a default.
 
@@ -99,10 +105,35 @@ impl From<PemFiles> for IdentityPaths {
 struct WorkloadFiles {
     workload_api_socket: PathBuf,
     spiffe_id: SpiffeId,
+    /// The account the SPIRE agent runs as. Required: see [`WorkloadFiles::peer_policy`].
     #[serde(default)]
     spire_agent_uid: Option<u32>,
+    /// The group the agent must run as as well. It narrows `spire_agent_uid` and cannot stand
+    /// in for it.
     #[serde(default)]
     spire_agent_gid: Option<u32>,
+}
+
+impl WorkloadFiles {
+    /// Who the SPIRE agent must be.
+    ///
+    /// The agent hands this process its private key, its certificate and the trust bundle that
+    /// every peer is verified against. Whatever listens on the socket can therefore make the
+    /// process anyone, and make it believe anyone, so the account of the listener is checked
+    /// against the kernel's record of it before a byte is read. A policy with no account is an
+    /// unchecked listener, and so is a group alone: both are refused here, and the check cannot
+    /// be left off by leaving a setting out.
+    fn peer_policy(&self) -> Result<tatarus_net::PeerCredPolicy> {
+        let uid = self.spire_agent_uid.context(
+            "identity.spire_agent_uid is required with workload_api_socket: it is the account \
+             the SPIRE agent runs as, and the process takes its identity and trust bundle from \
+             whatever listens on that socket (spire_agent_gid alone does not restrict it)",
+        )?;
+        Ok(tatarus_net::PeerCredPolicy {
+            uid,
+            gid: self.spire_agent_gid,
+        })
+    }
 }
 
 /// Where the process gets its workload identity: the SPIRE Workload API, or PEM files that a
@@ -115,22 +146,25 @@ enum IdentityFiles {
 }
 
 impl IdentityFiles {
+    /// What the configuration must say before anything is opened.
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Workload(files) => files.peer_policy().map(drop),
+            Self::Pem(_) => Ok(()),
+        }
+    }
+
     async fn load(self) -> Result<Arc<IdentitySource>> {
         let clock = Arc::new(SystemClock);
         match self {
             Self::Workload(files) => {
-                let policy = files
-                    .spire_agent_uid
-                    .map(|uid| tatarus_net::PeerCredPolicy {
-                        uid,
-                        gid: files.spire_agent_gid,
-                    });
+                let policy = files.peer_policy()?;
                 Ok(IdentitySource::from_workload_api_with_peer_policy(
                     files.workload_api_socket,
                     files.spiffe_id,
                     clock,
                     WORKLOAD_BOOTSTRAP_TIMEOUT,
-                    policy,
+                    Some(policy),
                 )
                 .await?)
             }
@@ -404,6 +438,7 @@ impl Config {
             (1..=MAX_REQUEST_TIMEOUT_MS).contains(&timeout),
             "request_timeout_ms must be between 1 and {MAX_REQUEST_TIMEOUT_MS}"
         );
+        self.identity.validate()?;
         ensure!(
             !self.receipt_wal.replicas.is_empty(),
             "receipt_wal needs at least one replica"
@@ -706,11 +741,15 @@ fn read_policy_file(path: &Path, what: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A secret key: a file that only this account can read or write.
 fn read_secret_file(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let file = local_file::open_private_read(path).with_context(|| format!("open the {what}"))?;
+    read_key_bytes(file, what)
+}
+
+fn read_key_bytes(file: std::fs::File, what: &str) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
-    local_file::open_trusted_read(path)
-        .with_context(|| format!("open the {what}"))?
-        .take(MAX_KEY_FILE_BYTES.saturating_add(1))
+    file.take(MAX_KEY_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("read the {what}"))?;
     ensure!(
@@ -720,8 +759,10 @@ fn read_secret_file(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+/// A public key: it may be published, and what matters is that no other account can replace it.
 fn read_public_key(path: &Path) -> Result<PublicKey> {
-    let bytes = read_secret_file(path, "public key")?;
+    let file = local_file::open_trusted_read(path).context("open the public key")?;
+    let bytes = read_key_bytes(file, "public key")?;
     ensure!(
         bytes.len() == 32,
         "a public key file holds exactly 32 bytes"
@@ -795,6 +836,76 @@ mod tests {
             default.max_concurrent_streams
         );
         assert!(limits.request_timeout < default.request_timeout);
+    }
+
+    /// The account and group this process runs as, as the kernel reports them to a peer.
+    fn own_account() -> (u32, u32) {
+        let (stream, _other) = tokio::net::UnixStream::pair().unwrap();
+        let credentials = stream.peer_cred().unwrap();
+        (credentials.uid(), credentials.gid())
+    }
+
+    /// Loads the identity from an agent that is this process's own account: it accepts a
+    /// connection, says nothing and hangs up. What the result shows is whether the check on its
+    /// account passed, which is decided before the agent is asked for anything.
+    async fn load_from_a_silent_agent(uid: Option<u32>, gid: Option<u32>) -> anyhow::Error {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let agent = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let files: WorkloadFiles = serde_json::from_value(json!({
+            "workload_api_socket": socket,
+            "spiffe_id": "spiffe://prod.example/ns/tatarus-system/sa/token-service",
+            "spire_agent_uid": uid,
+            "spire_agent_gid": gid,
+        }))
+        .unwrap();
+        let error = IdentityFiles::Workload(files).load().await.err().unwrap();
+        agent.abort();
+        error
+    }
+
+    fn refused_by_policy(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<tatarus_net::workload::WorkloadApiError>(),
+            Some(tatarus_net::workload::WorkloadApiError::PeerCredentials)
+        )
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_is_not_the_configured_account_is_refused_before_it_is_asked_anything() {
+        let (uid, gid) = own_account();
+        // Another account: whatever it would have said is not read.
+        let error = load_from_a_silent_agent(Some(uid.wrapping_add(1)), None).await;
+        assert!(refused_by_policy(&error), "{error:#}");
+        // The right account and another group.
+        let error = load_from_a_silent_agent(Some(uid), Some(gid.wrapping_add(1))).await;
+        assert!(refused_by_policy(&error), "{error:#}");
+        // The right account, with or without its group, passes the check: what fails after it is
+        // the agent that says nothing, and that is a different error.
+        for group in [None, Some(gid)] {
+            let error = load_from_a_silent_agent(Some(uid), group).await;
+            assert!(!refused_by_policy(&error), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_account_is_a_refusal_and_not_an_unchecked_agent() {
+        let (_, gid) = own_account();
+        // `load` is only reached by a configuration that `validate` let through, but it does not
+        // rely on that: with no account it refuses and never connects.
+        for group in [None, Some(gid)] {
+            let error = load_from_a_silent_agent(None, group).await;
+            assert!(
+                format!("{error:#}").contains("spire_agent_uid is required"),
+                "{error:#}"
+            );
+            assert!(!refused_by_policy(&error));
+        }
     }
 
     #[test]

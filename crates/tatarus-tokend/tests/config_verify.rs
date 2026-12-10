@@ -251,6 +251,7 @@ impl Deployment {
             "identity": {
                 "workload_api_socket": self.path("agent.sock"),
                 "spiffe_id": self.service,
+                "spire_agent_uid": 4242,
             },
             "trust_roots": self.path("trust-roots.json"),
             "trust_roots_sha256": sha256(&self.roots_bytes),
@@ -400,6 +401,52 @@ fn a_setting_the_process_does_not_know_is_an_error_and_not_ignored() {
     let mut nested = deployment.config();
     nested["revocation"]["clustr"] = json!("cluster-a");
     assert!(deployment.load(&nested).is_err());
+}
+
+#[test]
+fn the_workload_api_needs_the_account_the_agent_runs_as_and_is_never_left_unchecked() {
+    let deployment = Deployment::new();
+    let with_identity = |identity: Value| {
+        let mut config = deployment.config();
+        config["identity"] = identity;
+        deployment.load(&config)
+    };
+    let socket = deployment.path("agent.sock");
+    let id = &deployment.service;
+
+    // The account, alone or with a group, is accepted.
+    for identity in [
+        json!({"workload_api_socket": socket, "spiffe_id": id, "spire_agent_uid": 0}),
+        json!({"workload_api_socket": socket, "spiffe_id": id,
+               "spire_agent_uid": 4242, "spire_agent_gid": 4242}),
+    ] {
+        assert!(with_identity(identity.clone()).is_ok(), "{identity}");
+    }
+
+    // Left out, the process would take its identity and its trust bundle from whatever listens
+    // on the socket. A group does not take the account's place: it was ignored, silently, and an
+    // operator who set only it believed the agent was checked.
+    for identity in [
+        json!({"workload_api_socket": socket, "spiffe_id": id}),
+        json!({"workload_api_socket": socket, "spiffe_id": id, "spire_agent_uid": null}),
+        json!({"workload_api_socket": socket, "spiffe_id": id, "spire_agent_gid": 4242}),
+    ] {
+        let error = with_identity(identity.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{identity} was accepted"));
+        let message = format!("{error:#}");
+        assert!(message.contains("spire_agent_uid is required"), "{message}");
+    }
+
+    // Files that a sidecar rotates have no agent to check, and are as they were.
+    assert!(
+        with_identity(json!({
+            "certificate_chain": deployment.path("chain.pem"),
+            "private_key": deployment.path("key.pem"),
+            "trust_bundle": deployment.path("bundle.pem"),
+        }))
+        .is_ok()
+    );
 }
 
 #[test]
@@ -581,6 +628,35 @@ fn a_file_that_others_can_write_is_not_read() {
             .verify()
             .is_ok()
     );
+}
+
+#[test]
+fn a_node_key_that_others_can_read_is_refused_and_a_public_file_that_they_can_read_is_not() {
+    let deployment = Deployment::new();
+    let load = || deployment.load(&deployment.config()).unwrap().verify();
+
+    // The audit key signs the record of every mint: a copy another account can read is a key it
+    // can sign with.
+    let key = deployment.path("node.key");
+    for mode in [0o640, 0o604, 0o644, 0o440] {
+        fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+        let message = format!("{:#}", load().err().unwrap());
+        assert!(message.contains("node key"), "mode {mode:o}: {message}");
+    }
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(load().is_ok());
+
+    // What is published may be read by anyone: the check on it is who can write it.
+    for file in [
+        "trust-roots.json",
+        "entry-catalog.json",
+        "node-chain.json",
+        "entry.pub",
+    ] {
+        let path = deployment.path(file);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(load().is_ok());
 }
 
 #[test]

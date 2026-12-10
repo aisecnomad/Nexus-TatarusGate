@@ -2575,6 +2575,7 @@ dependencies = [
  "hyper-util",
  "proptest",
  "prost",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -2868,6 +2869,7 @@ name = "tatarus-trust"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tatarus-canon",
