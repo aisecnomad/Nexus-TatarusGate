@@ -71,6 +71,27 @@ pub struct Tool {
     pub agentic: bool,
 }
 
+/// An explicit bounded grant from a trusted workflow.
+///
+/// A task grant constrains the operations, resources, and limits a delegation
+/// tree may exercise during this task. The model may propose an action inside
+/// the grant; a new destination or operation requires new authority even when
+/// every classifier says the request is safe.
+///
+/// Example: "refund order 184, to its original payment method, up to $50
+/// total, until 17:00 UTC."
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskGrant {
+    /// The operations this grant permits (e.g. `["refund"]`).
+    pub operations: BTreeSet<String>,
+    /// The resources this grant is scoped to (e.g. `["order:184"]`).
+    pub resources: BTreeSet<String>,
+    /// An optional cumulative monetary limit in minor units (cents).
+    pub limit_minor_units: Option<u64>,
+    /// The grant expires at this time; no action may be dispatched after it.
+    pub expires_at: Option<tatarus_core::UnixMillis>,
+}
+
 /// The facts about one request that policy may read.
 ///
 /// The `Debug` output names the arguments and their types and never shows a
@@ -111,6 +132,11 @@ pub struct CallContext {
     pub key_custody: KeyCustody,
     /// The rules for which a verified approval of this exact request exists.
     pub approved_rules: VerifiedApprovals,
+    /// An explicit bounded grant from a trusted workflow. When present, the
+    /// decision checks that the requested operation and resource fall within
+    /// the grant's scope. A request outside the grant is denied even when
+    /// policy would otherwise permit it.
+    pub task_grant: Option<TaskGrant>,
 }
 
 /// The most argument names that `Debug` output lists, and the longest name it
@@ -133,6 +159,7 @@ impl fmt::Debug for CallContext {
             .field("hops_left", &self.hops_left)
             .field("key_custody", &self.key_custody)
             .field("approved_rules", &self.approved_rules)
+            .field("task_grant", &self.task_grant)
             .finish()
     }
 }
@@ -579,6 +606,7 @@ mod tests {
             hops_left: 2,
             key_custody: KeyCustody::Hardware,
             approved_rules: VerifiedApprovals::none(),
+            task_grant: None,
         }
     }
 

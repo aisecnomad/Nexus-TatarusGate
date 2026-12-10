@@ -652,6 +652,7 @@ impl World {
             resources: vec![resource.to_owned()],
             scope: Some(scope.to_owned()),
             lifetime: None,
+            approval_h: None,
         };
         let inputs = MintInputs {
             issuer: &self.issuer,
@@ -699,6 +700,7 @@ impl World {
             request: sha256(request),
             high_impact: true,
             call_deadline: now.plus(Duration::from_secs(30)),
+            approval_h: None,
         }
     }
 
@@ -1304,6 +1306,7 @@ fn a_failure_after_the_check_and_before_the_commit_reserves_nothing() {
         resources: vec![ERP.to_owned()],
         scope: Some("ledger:write".to_owned()),
         lifetime: None,
+        approval_h: None,
     };
     let coordinator = world.caller(COORDINATOR);
     world.write(world.intent(ALICE_1, Agent::Coordinator, &op(1), &payment(600), NOW));
@@ -1809,6 +1812,7 @@ fn an_intent_for_another_call_is_refused_before_any_other_read() {
         (
             Intent {
                 call_deadline: NOW,
+                approval_h: None,
                 ..written.clone()
             },
             IntentField::Deadline,
@@ -1816,6 +1820,7 @@ fn an_intent_for_another_call_is_refused_before_any_other_read() {
         (
             Intent {
                 call_deadline: at(-1),
+                approval_h: None,
                 ..written.clone()
             },
             IntentField::Deadline,

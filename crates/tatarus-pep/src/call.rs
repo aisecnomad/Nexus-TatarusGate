@@ -5,7 +5,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tatarus_core::{ActionClasses, Effect, PodUid, RouteId, SpiffeId, Subject, TraceId};
+use tatarus_core::{
+    ActionClasses, Effect, OperationId, PodUid, ResourceUri, RouteId, Sha256Digest, SpiffeId,
+    Subject, TraceId,
+};
 
 /// Names one call among the calls this process is handling.
 ///
@@ -240,6 +243,90 @@ impl Target {
     #[must_use]
     pub fn is_high_impact(&self) -> bool {
         self.classes.is_high_impact()
+    }
+}
+
+/// An opaque authorization binding that ties the Engine's allow decision to
+/// the final dispatch: the authorized payload bytes, the destination identity
+/// (audience), the operation, and the policy version under which the decision
+/// was made.
+///
+/// The transport receives one `AuthorizedDispatch` and no separate body or
+/// destination parameter. A property this important — that the bytes sent are
+/// the bytes the Engine authorized, to the audience the Registry binds — is
+/// enforced by the interface, not by each adapter following a documented rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedDispatch {
+    /// The operation the Engine authorized.
+    operation: OperationId,
+    /// The final bytes the Engine authorized for dispatch.
+    payload_digest: Sha256Digest,
+    /// The destination identity (audience) from the Registry, not from the
+    /// request's headers.
+    audience: ResourceUri,
+    /// The resolved PEP target the Engine decided on.
+    target: Target,
+    /// The version of the policy bundle the Engine evaluated.
+    policy_version: u64,
+    /// The version of the Registry entry the Engine resolved.
+    registry_version: u64,
+}
+
+impl AuthorizedDispatch {
+    /// Construct a new authorized dispatch binding.
+    #[must_use]
+    pub fn new(
+        operation: OperationId,
+        payload_digest: Sha256Digest,
+        audience: ResourceUri,
+        target: Target,
+        policy_version: u64,
+        registry_version: u64,
+    ) -> Self {
+        Self {
+            operation,
+            payload_digest,
+            audience,
+            target,
+            policy_version,
+            registry_version,
+        }
+    }
+
+    /// The operation this dispatch is for.
+    #[must_use]
+    pub fn operation(&self) -> &OperationId {
+        &self.operation
+    }
+
+    /// The digest of the authorized payload.
+    #[must_use]
+    pub fn payload_digest(&self) -> &Sha256Digest {
+        &self.payload_digest
+    }
+
+    /// The audience the Engine resolved from the Registry.
+    #[must_use]
+    pub fn audience(&self) -> &ResourceUri {
+        &self.audience
+    }
+
+    /// The resolved target.
+    #[must_use]
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// The policy version under which the decision was made.
+    #[must_use]
+    pub fn policy_version(&self) -> u64 {
+        self.policy_version
+    }
+
+    /// The Registry version under which the decision was made.
+    #[must_use]
+    pub fn registry_version(&self) -> u64 {
+        self.registry_version
     }
 }
 

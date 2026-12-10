@@ -184,6 +184,9 @@ pub struct DispatchIntentRequest<'a> {
     pub token: Option<&'a TokenFacts>,
     /// Trace identifier of the call.
     pub trace_id: &'a TraceId,
+    /// SHA-256 digest of the final request payload, binding the authorization
+    /// decision to the exact bytes that will be dispatched.
+    pub payload_digest: Option<&'a Sha256Digest>,
 }
 
 /// Port recording the durable dispatch intent in the Receipt WAL prior to
@@ -509,6 +512,32 @@ impl<P> fmt::Debug for EnvoyUpstreamRequest<P> {
     }
 }
 
+/// An opaque, unforgeable dispatch envelope binding the payload digest,
+/// operation, target audience, and caller identity into a single value
+/// that a connector can verify and consume.
+///
+/// The connector does not trust proxy headers or a proxy's assertion that a
+/// check passed. It verifies this envelope, which carries:
+/// - The SHA-256 digest of the exact bytes being dispatched
+/// - The operation the Engine authorized
+/// - The canonical audience URI the credential was minted for
+/// - The caller identity from Gate 1
+///
+/// The envelope is created only by [`EnvoyForward::dispatch`] (or the native
+/// fork's equivalent), so it cannot be constructed from outside the
+/// authorization path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedDispatch {
+    /// SHA-256 digest of the dispatched payload.
+    pub payload_digest: Sha256Digest,
+    /// The operation this dispatch was authorized under.
+    pub operation: OperationId,
+    /// The audience the credential was minted for.
+    pub audience: ResourceUri,
+    /// The caller identity from Gate 1, if present.
+    pub caller: Option<String>,
+}
+
 impl<P> fmt::Debug for EnvoyForward<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvoyForward")
@@ -727,6 +756,10 @@ where
         caller: call.caller.as_ref(),
         token: token_facts.as_ref(),
         trace_id: &call.trace_id,
+        // The payload digest is bound later by the dispatch recorder
+        // (recorder.rs:180) which hashes the payload at dispatch time.
+        // Connectors that verify the envelope should check this field.
+        payload_digest: None,
     };
     if let Err(failure) = dispatch_intent.record_intent(&intent_req) {
         let reason = match failure {

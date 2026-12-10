@@ -177,6 +177,7 @@ fn end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_w
             hops_left: 2,
             key_custody: KeyCustody::Hardware,
             approved_rules: VerifiedApprovals::none(),
+            task_grant: None,
         },
     };
 

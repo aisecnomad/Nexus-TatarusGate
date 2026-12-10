@@ -24,12 +24,13 @@ For evaluation only, a software key store can replace the HSM. It is labelled no
 Install the enforcement point and Engine. The Helm chart deploys both in a single release.
 
 ```bash
-# No Helm chart has been published yet. When one is, its repository URL will be
-# announced in this repository's releases. Do not add a chart repository from any other source.
-helm repo add tatarusgate <chart-repository-url>
-helm repo update
+# [future] No Helm chart has been published yet. When one is, its repository
+# URL will be announced in this repository's releases. Do not add a chart
+# repository from any other source.
+helm repo add tatarusgate <chart-repository-url>   # [future]
+helm repo update                                    # [future]
 
-# Install with a minimal values file
+# Install with a minimal values file [future]
 helm install tatarusgate tatarusgate/tatarusgate \
   --namespace tatarusgate-system \
   --create-namespace \
@@ -73,7 +74,7 @@ tatarusctl health --namespace tatarusgate-system
 ### Register the enforcement point with SPIRE
 
 ```bash
-# Create a SPIRE registration for the gateway
+# Create a SPIRE registration for the gateway [future]
 spire-server entry create \
   -spiffeID spiffe://example.org/tatarusgate/gateway \
   -parentID spiffe://example.org/nodes/k8s \
@@ -169,7 +170,7 @@ Policy changes deploy through shadow evaluation first: the new bundle evaluates 
 An AgentBOM declares what an agent is — its tools, models, prompts, egress domains, and requested trust tier. It is a CycloneDX 1.7 JSON document inside a signed DSSE envelope.
 
 ```bash
-# Generate an AgentBOM from your agent's manifest
+# Generate an AgentBOM from your agent's manifest [future]
 nexus-symbiote scan \
   --manifest agent-manifest.yaml \
   --sign-with ci-key.pem \
@@ -179,14 +180,14 @@ nexus-symbiote scan \
 ### Register with the gateway **[future — `tatarusctl registry` CLI planned; library implemented in `tatarus-registry`]**
 
 ```bash
-# Submit the AgentBOM for review
+# Submit the AgentBOM for review [future]
 tatarusctl registry submit agentbom.json --namespace my-team
 
 # A security reviewer grants trust tier, autonomy level, and action classes
 # (requires two reviewers for high-impact grants). Action classes are
 # code_execution, financial_transaction, production_filesystem,
 # production_database, external_sink and internal_record; read-only, additive
-# and destructive are a tool's effect, not classes.
+# and destructive are a tool's effect, not classes. [future]
 tatarusctl registry approve assistant-v1 \
   --trust-tier 1 \
   --autonomy-level L3 \

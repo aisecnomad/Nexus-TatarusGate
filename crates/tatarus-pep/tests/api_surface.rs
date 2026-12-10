@@ -319,6 +319,13 @@ fn the_sources_are_exactly_these_files_and_hold_nothing_this_test_cannot_read() 
 #[test]
 fn the_public_functions_are_exactly_these() {
     let expected = [
+        "call::AuthorizedDispatch::audience",
+        "call::AuthorizedDispatch::new",
+        "call::AuthorizedDispatch::operation",
+        "call::AuthorizedDispatch::payload_digest",
+        "call::AuthorizedDispatch::policy_version",
+        "call::AuthorizedDispatch::registry_version",
+        "call::AuthorizedDispatch::target",
         "call::CallTag::wire",
         "call::EchoedTag::from_wire",
         "call::PresentedToken::expose",
@@ -499,6 +506,7 @@ fn nothing_outside_the_crate_can_build_or_open_a_value_that_carries_a_guarantee(
     // No field of these is public, so none can be built with a struct
     // literal, changed in place, or read except through its methods.
     let sealed = [
+        ("AuthorizedDispatch", 6),
         ("CallTag", 2),
         ("Authenticated", 3),
         ("TokenChecked", 3),
@@ -543,6 +551,7 @@ fn nothing_outside_the_crate_can_build_or_open_a_value_that_carries_a_guarantee(
     assert_eq!(
         makers,
         [
+            "call::AuthorizedDispatch::new",
             "call::EchoedTag::from_wire",
             "call::PresentedToken::new",
             "ports::TokenFacts::new",

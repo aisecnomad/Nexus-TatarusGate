@@ -2471,6 +2471,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             request: digest,
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval_h: None,
         },
     );
     let minted = exchange(&world, &mut svc, &root.compact_jws).unwrap();
@@ -2522,6 +2523,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
             request: sha256(b"a different request"),
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval_h: None,
         },
     );
     assert!(matches!(
@@ -2649,6 +2651,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             request: digest,
             high_impact: true,
             call_deadline: T0.plus(Duration::from_secs(3_600)),
+            approval_h: None,
         };
         mutate(&mut intent);
         register_attested(&world, &mut svc, &intent);

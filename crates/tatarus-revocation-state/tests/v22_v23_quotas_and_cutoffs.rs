@@ -361,3 +361,179 @@ fn v23_rejects_session_cutoff_on_non_user_selectors_and_invalid_timestamps() -> 
     assert!(authority.kill(huge_cutoff).is_err());
     Ok(())
 }
+
+#[test]
+fn v22_fairness_rule_prevents_heavy_tenant_from_starving_light_ones() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+
+    // 10 total slots: 4 reserved for operators, 6 automated pool, max 5 automated per tenant.
+    // The per-tenant cap (5) exceeds the pool (6), so fairness is what stops a single tenant
+    // from consuming the entire pool.
+    let cap = AuthorityCapacity::new(10, 4, 5)?;
+    assert_eq!(cap.automated_pool_limit(), 6);
+
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+
+    // The pool gauge starts at 6.
+    assert_eq!(authority.remaining_automated_pool_slots(), 6);
+
+    // Tenant "heavy" writes 3 automated kills.  Pool: 6 → 3.
+    for i in 1..=3 {
+        authority.kill(Kill::automated(
+            user_selector("heavy", &format!("u{i}")),
+            "idp:okta",
+            "idp_user_disabled",
+        ))?;
+    }
+    assert_eq!(authority.remaining_automated_pool_slots(), 3);
+    // Fairness: heavy holds 3, pool has 3 free → tenant_used (3) is NOT < pool_free (3).
+    assert_eq!(authority.remaining_automated_slots_for_tenant("heavy"), 0);
+    assert!(
+        authority
+            .kill(Kill::automated(
+                user_selector("heavy", "u4"),
+                "idp:okta",
+                "idp_user_disabled",
+            ))
+            .is_err()
+    );
+
+    // A light tenant that holds 0 entries can still use slots.
+    assert!(authority.remaining_automated_slots_for_tenant("light") > 0);
+    authority.kill(Kill::automated(
+        user_selector("light", "u1"),
+        "idp:entra",
+        "idp_user_disabled",
+    ))?;
+    assert_eq!(authority.remaining_automated_pool_slots(), 2);
+
+    // Another light tenant also succeeds.
+    authority.kill(Kill::automated(
+        user_selector("other", "u1"),
+        "idp:keycloak",
+        "idp_user_disabled",
+    ))?;
+    assert_eq!(authority.remaining_automated_pool_slots(), 1);
+
+    // "light" now holds 1 and pool has 1 free → 1 is NOT < 1, so light is also capped.
+    assert_eq!(authority.remaining_automated_slots_for_tenant("light"), 0);
+    assert!(
+        authority
+            .kill(Kill::automated(
+                user_selector("light", "u2"),
+                "idp:entra",
+                "idp_user_disabled",
+            ))
+            .is_err()
+    );
+
+    // Operator kills from the reserve still work.
+    let op = authority.kill(Kill::operator(
+        workload_selector("heavy", "agent-1"),
+        "oncall-operator",
+        "emergency_kill",
+    ))?;
+    assert_eq!(op.body.payload.origin, KillOrigin::Operator);
+
+    Ok(())
+}
+
+#[test]
+fn v22_fairness_rule_holds_regardless_of_write_order() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+
+    // 8 total, 2 reserved, 6 pool, max 4 per tenant.
+    let cap = AuthorityCapacity::new(8, 2, 4)?;
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+
+    // Interleave writes from 3 tenants: A, B, C.
+    // After A(1) B(1) C(1) → pool=3, each holds 1 → fairness allows all.
+    authority.kill(Kill::automated(
+        user_selector("A", "u1"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    authority.kill(Kill::automated(
+        user_selector("B", "u1"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    authority.kill(Kill::automated(
+        user_selector("C", "u1"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    assert_eq!(authority.remaining_automated_pool_slots(), 3);
+
+    // A gets a second kill → A holds 2, pool=2. 2 < 2 is false → A is capped.
+    authority.kill(Kill::automated(
+        user_selector("A", "u2"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    assert_eq!(authority.remaining_automated_pool_slots(), 2);
+    assert_eq!(authority.remaining_automated_slots_for_tenant("A"), 0);
+
+    // B still holds 1, pool=2 → 1 < 2 → B can write.
+    assert!(authority.remaining_automated_slots_for_tenant("B") > 0);
+    authority.kill(Kill::automated(
+        user_selector("B", "u2"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    // Pool=1, B holds 2 → 2 < 1 is false → B capped. C holds 1 → 1 < 1 is false → C capped.
+    assert_eq!(authority.remaining_automated_slots_for_tenant("B"), 0);
+    assert_eq!(authority.remaining_automated_slots_for_tenant("C"), 0);
+
+    // A fresh tenant "D" holds 0 → 0 < 1 → D can still use the last slot.
+    assert!(authority.remaining_automated_slots_for_tenant("D") > 0);
+    authority.kill(Kill::automated(
+        user_selector("D", "u1"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    assert_eq!(authority.remaining_automated_pool_slots(), 0);
+
+    Ok(())
+}
+
+#[test]
+fn v22_pool_gauge_method_matches_admission_check() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+
+    let cap = AuthorityCapacity::new(6, 2, 2)?;
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+
+    // Pool = 4.  Gauge should track it exactly.
+    assert_eq!(authority.remaining_automated_pool_slots(), 4);
+
+    authority.kill(Kill::automated(
+        user_selector("t1", "u1"),
+        "idp:okta",
+        "disabled",
+    ))?;
+    assert_eq!(authority.remaining_automated_pool_slots(), 3);
+
+    authority.kill(Kill::automated(
+        user_selector("t2", "u1"),
+        "idp:okta",
+        "disabled",
+    ))?;
+    assert_eq!(authority.remaining_automated_pool_slots(), 2);
+
+    // Operator kills do NOT decrement the automated pool gauge.
+    authority.kill(Kill::operator(
+        workload_selector("t1", "agent-1"),
+        "oncall",
+        "emergency",
+    ))?;
+    assert_eq!(authority.remaining_automated_pool_slots(), 2);
+
+    Ok(())
+}

@@ -1,6 +1,6 @@
 # 0016. The licence is MIT
 
-Status: Accepted, pending the maintainer's confirmation
+Status: Accepted
 
 ## Context
 
@@ -18,6 +18,11 @@ Third-party crates are accepted only under the permissive allowlist enforced in
 `deny.toml`: Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CC0-1.0,
 ISC, MIT, MIT-0, Unicode-3.0, Unlicense, or Zlib. Test vectors copied from other
 projects keep their own licence files next to them.
+
+The maintainer confirmed that the licence is MIT and that the Apache-2.0
+reference in the specification was an error. The patent-grant question
+remains open: the maintainer may dual-license under MIT OR Apache-2.0
+before the first release while there is a single copyright holder.
 
 ## Consequences
 

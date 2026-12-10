@@ -517,6 +517,7 @@ impl DecisionEngine {
                 hops_left: req.hops_left,
                 key_custody: req.key_custody,
                 approved_rules: req.approved_rules.clone(),
+                task_grant: None,
             },
         };
 

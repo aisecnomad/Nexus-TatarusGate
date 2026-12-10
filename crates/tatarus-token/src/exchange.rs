@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tatarus_core::limits::delegation::TOKEN_MAX_TTL;
 use tatarus_core::{
-    BackendName, Jti, PodUid, ResourceUri, ScopeName, SpiffeId, TaintView, UnixMillis,
+    BackendName, Jti, PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, TaintView, UnixMillis,
 };
 
 use crate::signed::{fits, within_bounds};
@@ -94,6 +94,10 @@ pub struct ExchangeRequest {
     /// The lifetime asked for. Sixty seconds unless shorter; a longer request
     /// gets sixty seconds.
     pub lifetime: Option<Duration>,
+    /// The approval digest from the dispatch intent, if the call was approved.
+    /// Carried through to the minted token so the backend can verify the
+    /// approved version at commit time.
+    pub approval_h: Option<Sha256Digest>,
 }
 
 /// The workload asking for the token, as the Token Service verified it.
@@ -375,7 +379,7 @@ pub fn exchange(
         pod_uid: caller.pod_uid.clone(),
         cnf,
         act: Some(act),
-        approval: None,
+        approval: request.approval_h,
     };
     // Checked before the call is charged: a token that no reader would
     // accept is never minted, so the tree never pays for one.

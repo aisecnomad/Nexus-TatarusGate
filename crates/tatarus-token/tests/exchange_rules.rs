@@ -385,6 +385,7 @@ fn ask(resource: &str, scope: &str) -> ExchangeRequest {
         resources: vec![resource.to_owned()],
         scope: Some(scope.to_owned()),
         lifetime: None,
+        approval_h: None,
     }
 }
 
@@ -982,6 +983,7 @@ fn exactly_one_canonical_resource_the_tree_may_reach() {
         resources: resources.iter().map(|&r| r.to_owned()).collect(),
         scope: Some("agent:invoke".to_owned()),
         lifetime: None,
+        approval_h: None,
     };
     let bad: [&[&str]; 6] = [
         &[],
@@ -1875,6 +1877,7 @@ proptest! {
                 resources: vec![resource.to_owned()],
                 scope: Some(names.join(" ")),
                 lifetime: Some(secs(lifetime)),
+                approval_h: None,
             };
             let proof = if proven { ActorProof::AgentProven } else { ActorProof::EndpointVouched };
             let caller_resource = parent.aud.as_str().to_owned();

@@ -381,6 +381,7 @@ impl World {
             resources: vec![resource.to_owned()],
             scope: Some(scope.to_owned()),
             lifetime: None,
+            approval_h: None,
         };
         let inputs = MintInputs {
             issuer: &self.issuer,

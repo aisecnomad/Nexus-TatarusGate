@@ -1332,10 +1332,14 @@ impl TokenService {
     /// exchange that names it is refused with [`MintError::OperationAlreadyMinted`].
     ///
     /// **What does not.** An exchange that names no operation reads no intent, and neither
-    /// does `renew`, which refuses a token minted for an operation. The intent's approval
-    /// digest is not read: no token minted through [`TokenService`] carries an approval. No
-    /// mint through [`TokenService`] is under cumulative limits yet: its entry catalog
-    /// carries none, so no running total is reserved against the intent.
+    /// does `renew`, which refuses a token minted for an operation.
+    ///
+    /// **Approval digest.** When the intent carries an approval digest (from a human's
+    /// WebAuthn signature over the previewed state), the minted token binds that digest in
+    /// its claims so the backend can verify the approved version at commit time. A token
+    /// whose intent has no approval digest omits the claim. No mint through
+    /// [`TokenService`] is under cumulative limits yet: its entry catalog carries none, so
+    /// no running total is reserved against the intent.
     ///
     /// **Which intent is held.** The first record read for an operation. The same record
     /// again changes nothing. Any other record for the operation is refused, also one that
@@ -1401,6 +1405,7 @@ impl TokenService {
                 request: statement.request_digest,
                 high_impact: statement.high_impact,
                 call_deadline: statement.call_deadline,
+                approval_h: statement.approval_h,
             },
             backend: statement.backend.clone(),
             tool: statement.tool.clone(),
@@ -2104,7 +2109,7 @@ impl TokenService {
         // from and the catalog carries no cumulative limit. An operation with no intent,
         // with two, or with one for another call mints nothing. Whether the operation
         // already has its token is asked where the token is stored (`commit`).
-        let lifetime = match &req.operation_binding {
+        let (lifetime, intent_approval_h) = match &req.operation_binding {
             Some((operation, request_digest)) => {
                 let held = self
                     .store
@@ -2133,9 +2138,9 @@ impl TokenService {
                 }
                 // The token is for that one call, so it expires no later than the call must
                 // have ended.
-                Some(time_left.min(TOKEN_MAX_TTL))
+                (Some(time_left.min(TOKEN_MAX_TTL)), intent.approval_h)
             }
-            None => None,
+            None => (None, None),
         };
         let bound_operation = req
             .operation_binding
@@ -2145,6 +2150,7 @@ impl TokenService {
             resources: vec![target_uri.as_str().to_owned()],
             scope: Some(requested_scope.to_claim()),
             lifetime,
+            approval_h: intent_approval_h,
         };
         let limits: [Limit; 0] = [];
         let inputs = MintInputs {
@@ -2708,6 +2714,7 @@ mod intent_store_tests {
                 request: Sha256Digest::from_bytes([n; 32]),
                 high_impact: true,
                 call_deadline: deadline,
+                approval_h: None,
             },
             backend: BackendName::parse("payments-mcp").unwrap_or_else(|error| parse(&error)),
             tool: ToolName::parse("refund.create").unwrap_or_else(|error| parse(&error)),

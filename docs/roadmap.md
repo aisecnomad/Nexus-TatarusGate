@@ -268,6 +268,12 @@ Knowing what a release lacks matters as much as knowing what it delivers.
 
 ### Release 1a (after Phase 3a)
 
+Release 1a is one defensible end-to-end path: one cluster, one trust domain, one stock Envoy deployment, buffered MCP `tools/call`, and a first-party connector offering one internal read and one reversible write. The connector alone holds the narrowly scoped backend credential, and the backend is unreachable directly from the agent or proxy. Fork, streaming, arbitrary tools, provider-hosted tools, and extra enforcement modes stay outside the pilot.
+
+**Qualification gate.** Before Release 1a ships, one complete production path must be qualified end-to-end: one cluster, one proxy (Envoy or agentgateway), one MCP write tool (a real state-changing operation), and one signed policy floor (shipped, not fixture-installed). The second proxy, hosted tools, and deep inspection remain experimental until that path earns its claim. Each new dimension adds to the validation matrix; depth on one path is worth more than breadth across unqualified ones.
+
+**Limitations:**
+
 - **No content inspection.** No classifiers, no spotlighting, no deep path
 - **No PII/secret detection or redaction.** Policy should limit external model routes to data the organisation already accepts sending
 - **No taint tracking beyond the static floor.** An agent whose tools combine a sensitive source, an external sink, and a Zone 3 source needs approval on its sinks for every tree

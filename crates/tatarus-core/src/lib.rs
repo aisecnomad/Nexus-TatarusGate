@@ -44,7 +44,7 @@ pub use ids::{
     BackendName, GroupName, IdError, Jti, KeyId, Namespace, OperationId, PersonId, PodUid,
     ResourceUri, RouteId, RuleId, ScopeName, Subject, TicketId, ToolName, TraceId, Txn, UserHandle,
 };
-pub use mode::{Assurance, EnforcementMode};
+pub use mode::{Assurance, AssuranceLevel, EnforcementMode};
 pub use outcome::Outcome;
 pub use reason::{
     JSONRPC_HEADER_BODY_MISMATCH, JSONRPC_REFUSAL, JSONRPC_URL_ELICITATION_REQUIRED, Reason,
@@ -53,8 +53,8 @@ pub use reason::{
 pub use refusal::Refusal;
 pub use spiffe::{SpiffeId, SpiffeIdError, TrustDomain};
 pub use taint::{
-    Declassification, DeclassificationRule, ScopedTaint, TaintCategory, TaintFlags, TaintLabel,
-    TaintView,
+    Declassification, DeclassificationRule, ScopedTaint, TaintAuthority, TaintCategory, TaintFlags,
+    TaintLabel, TaintView,
 };
 pub use time::{Clock, ManualClock, SystemClock, UnixMillis};
 pub use zone::DataZone;

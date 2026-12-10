@@ -584,13 +584,19 @@ func TestNumberSpellingAndNodeCountBounds(t *testing.T) {
 }
 
 func TestSharedVectors(t *testing.T) {
-	for _, vecPath := range []string{
-		filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json"),
-		filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json"),
-	} {
-		raw, err := os.ReadFile(vecPath)
+	type canonVecFile struct {
+		path     string
+		minCount int
+	}
+	canonFiles := []canonVecFile{
+		{filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "jcs", "vectors.json"), 60},
+		{filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json"), 40},
+	}
+	totalReplayed := 0
+	for _, f := range canonFiles {
+		raw, err := os.ReadFile(f.path)
 		if err != nil {
-			t.Fatalf("read shared vectors (%s): %v", vecPath, err)
+			t.Fatalf("read shared vectors (%s): %v", f.path, err)
 		}
 		var doc struct {
 			Vectors []struct {
@@ -600,23 +606,129 @@ func TestSharedVectors(t *testing.T) {
 			} `json:"vectors"`
 		}
 		if err := json.Unmarshal(raw, &doc); err != nil {
-			t.Fatalf("unmarshal shared vectors (%s): %v", vecPath, err)
+			t.Fatalf("unmarshal shared vectors (%s): %v", f.path, err)
 		}
-		if len(doc.Vectors) == 0 {
-			t.Fatalf("expected non-empty shared vectors list (%s)", vecPath)
+		if len(doc.Vectors) < f.minCount {
+			t.Fatalf("expected >= %d vectors in %s, got %d", f.minCount, f.path, len(doc.Vectors))
 		}
 		for i, vec := range doc.Vectors {
 			out, err := jcs.CanonicalizeJSON([]byte(vec.Input), jcs.ParseOptions{MaxBytes: 1 << 20})
 			if vec.Accepted {
 				if err != nil {
-					t.Errorf("%s vector[%d] %s: expected acceptance %q, got err=%v", vecPath, i, vec.Input, vec.Canonical, err)
-				} else if string(out) != vec.Canonical {
-					t.Errorf("%s vector[%d] %s: got %q, want %q", vecPath, i, vec.Input, string(out), vec.Canonical)
+					t.Errorf("%s vector[%d] %s: expected acceptance %q, got err=%v", f.path, i, vec.Input, vec.Canonical, err)
+					continue
+				}
+				if string(out) != vec.Canonical {
+					t.Errorf("%s vector[%d] %s: got %q, want %q", f.path, i, vec.Input, string(out), vec.Canonical)
+					continue
+				}
+				again, err := jcs.CanonicalizeJSON(out, jcs.ParseOptions{MaxBytes: 1 << 20})
+				if err != nil || string(again) != string(out) {
+					t.Errorf("%s vector[%d] %s: canonical output is not a fixed point: again=%q err=%v", f.path, i, vec.Input, string(again), err)
 				}
 			} else if err == nil {
-				t.Errorf("%s vector[%d] %s: expected refusal, got %q", vecPath, i, vec.Input, string(out))
+				t.Errorf("%s vector[%d] %s: expected refusal, got %q", f.path, i, vec.Input, string(out))
 			}
 		}
+		totalReplayed += len(doc.Vectors)
+	}
+
+	// Replay symbiote tool-pin vectors (descriptor+pin format).
+	toolPinPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "symbiote-tool-pins", "vectors.json")
+	raw, err := os.ReadFile(toolPinPath)
+	if err != nil {
+		t.Fatalf("read tool-pin vectors: %v", err)
+	}
+	var pinDoc struct {
+		Vectors []struct {
+			ID         string         `json:"id"`
+			Descriptor map[string]any `json:"descriptor"`
+			Pin        string         `json:"pin"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &pinDoc); err != nil {
+		t.Fatalf("unmarshal tool-pin vectors: %v", err)
+	}
+	if len(pinDoc.Vectors) < 25 {
+		t.Fatalf("expected >= 25 tool-pin vectors, got %d", len(pinDoc.Vectors))
+	}
+	for _, vec := range pinDoc.Vectors {
+		if vec.Pin == "" {
+			// Refusal vector: both profiles must refuse it.
+			if _, pin, err := jcs.HashToolDefinition(vec.Descriptor); err == nil {
+				t.Errorf("tool-pin %s: expected live-profile refusal, got pin=%s", vec.ID, pin)
+			}
+			if _, pin, err := jcs.InventoryFingerprint(vec.Descriptor); err == nil {
+				t.Errorf("tool-pin %s: expected inventory-profile refusal, got pin=%s", vec.ID, pin)
+			}
+			continue
+		}
+		// Try the live profile first; fall back to the inventory profile
+		// (which is more lenient with null descriptions).
+		canonical, pin, err := jcs.HashToolDefinition(vec.Descriptor)
+		if err != nil {
+			canonical, pin, err = jcs.InventoryFingerprint(vec.Descriptor)
+		}
+		if err != nil {
+			t.Errorf("tool-pin %s: both profiles refused: %v", vec.ID, err)
+			continue
+		}
+		if pin != vec.Pin {
+			t.Errorf("tool-pin %s: pin mismatch: got %s, want %s", vec.ID, pin, vec.Pin)
+		}
+		again, err := jcs.CanonicalizeJSON(canonical, jcs.ParseOptions{MaxBytes: 1 << 20})
+		if err != nil || string(again) != string(canonical) {
+			t.Errorf("tool-pin %s: canonical output is not a fixed point: again=%q err=%v", vec.ID, string(again), err)
+		}
+	}
+	totalReplayed += len(pinDoc.Vectors)
+
+	// Replay symbiote golden tool-definition vectors (canonical+digest format).
+	goldenPath := filepath.Join("..", "..", "..", "tests", "fixtures", "contracts", "symbiote", "tool-definition-rfc8785-jcs-v2.json")
+	goldenRaw, err := os.ReadFile(goldenPath)
+	if err != nil {
+		t.Fatalf("read golden vectors: %v", err)
+	}
+	parsed, err := jcs.ParseStrict(goldenRaw, jcs.ParseOptions{MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("strict parse golden vectors: %v", err)
+	}
+	root := parsed.(map[string]any)
+	vectors := root["vectors"].([]any)
+	if len(vectors) < 10 {
+		t.Fatalf("expected >= 10 golden vectors, got %d", len(vectors))
+	}
+	for _, entry := range vectors {
+		vec := entry.(map[string]any)
+		id := vec["id"].(string)
+		wantCanonical := vec["canonical"].(string)
+		wantDigest := vec["digest"].(string)
+		desc := make(map[string]any)
+		for _, k := range []string{"name", "description", "inputSchema", "annotations", "title", "outputSchema", "_meta"} {
+			if val, ok := vec[k]; ok {
+				desc[k] = val
+			}
+		}
+		gotCanonical, gotDigest, err := jcs.HashToolDefinition(desc)
+		if err != nil {
+			t.Errorf("golden %s: HashToolDefinition error: %v", id, err)
+			continue
+		}
+		if string(gotCanonical) != wantCanonical {
+			t.Errorf("golden %s canonical mismatch:\n got: %s\nwant: %s", id, string(gotCanonical), wantCanonical)
+		}
+		if gotDigest != wantDigest {
+			t.Errorf("golden %s digest mismatch:\n got: %s\nwant: %s", id, gotDigest, wantDigest)
+		}
+		again, err := jcs.CanonicalizeJSON(gotCanonical, jcs.ParseOptions{MaxBytes: 1 << 20})
+		if err != nil || string(again) != string(gotCanonical) {
+			t.Errorf("golden %s: canonical output is not a fixed point: again=%q err=%v", id, string(again), err)
+		}
+	}
+	totalReplayed += len(vectors)
+
+	if totalReplayed < 135 {
+		t.Fatalf("expected >= 135 total shared vectors replayed across all files, got %d", totalReplayed)
 	}
 }
 

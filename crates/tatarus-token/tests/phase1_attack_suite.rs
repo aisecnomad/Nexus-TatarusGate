@@ -195,6 +195,7 @@ fn exchange_erp(
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -246,6 +247,7 @@ fn confused_deputy() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -279,6 +281,7 @@ fn confused_deputy() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read erp:write".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -313,6 +316,7 @@ fn confused_deputy() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -370,6 +374,7 @@ fn audience_replay() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -411,6 +416,7 @@ fn audience_replay() {
             resources: vec![PAYMENTS_AUD.to_owned()],
             scope: Some("payments:read".to_owned()),
             lifetime: Some(Duration::from_secs(20)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -435,6 +441,7 @@ fn audience_replay() {
             resources: vec![ERP_AUD.to_owned(), PAYMENTS_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -460,6 +467,7 @@ fn audience_replay() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -516,6 +524,7 @@ fn registration_spoofing() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -549,6 +558,7 @@ fn registration_spoofing() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -657,6 +667,7 @@ fn idp_termination() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -685,6 +696,7 @@ fn idp_termination() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(60)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -708,6 +720,7 @@ fn idp_termination() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -804,6 +817,7 @@ fn idp_termination() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -865,6 +879,7 @@ fn state_isolation() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -894,6 +909,7 @@ fn state_isolation() {
             resources: vec![ERP_AUD.to_owned()],
             scope: Some("erp:read".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -926,6 +942,7 @@ fn state_isolation() {
                 resources: vec![EXTERNAL_SINK_AUD.to_owned()],
                 scope: Some("webhook:send".to_owned()),
                 lifetime: Some(Duration::from_secs(30)),
+                approval_h: None,
             },
             &ExchangeContext {
                 issuer: &issuer,
@@ -1050,6 +1067,7 @@ fn hop() {
             resources: vec![RECONCILER_AUD.to_owned()],
             scope: Some("agent:invoke".to_owned()),
             lifetime: Some(Duration::from_secs(30)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -1106,6 +1124,7 @@ fn hop() {
                 resources: vec![agentic_target.resource.as_str().to_owned()],
                 scope: Some(req_scope.to_owned()),
                 lifetime: Some(Duration::from_secs(20)),
+                approval_h: None,
             },
             &ExchangeContext {
                 issuer: &issuer,
@@ -1133,6 +1152,7 @@ fn hop() {
             resources: vec![MODEL_AUD.to_owned()],
             scope: Some("model:infer".to_owned()),
             lifetime: Some(Duration::from_secs(20)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,
@@ -1163,6 +1183,7 @@ fn hop() {
             resources: vec![MODEL_AUD.to_owned()],
             scope: Some("model:infer".to_owned()),
             lifetime: Some(Duration::from_secs(20)),
+            approval_h: None,
         },
         &ExchangeContext {
             issuer: &issuer,

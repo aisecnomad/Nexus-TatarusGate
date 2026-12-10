@@ -93,12 +93,32 @@ impl KillSwitchSignal {
         buf.extend_from_slice(self.sequence.to_be_bytes().as_slice());
         buf.extend_from_slice(&self.nonce);
         buf.extend_from_slice(self.issued_at.as_millis().to_be_bytes().as_slice());
-        let state_tag: u8 = match &self.state {
-            KillSwitchState::Armed => 0,
-            KillSwitchState::Tripped { .. } => 1,
-            KillSwitchState::Disarmed => 2,
+        match &self.state {
+            KillSwitchState::Armed => buf.push(0),
+            KillSwitchState::Tripped {
+                reason,
+                tripped_at,
+                tripped_by,
+            } => {
+                buf.push(1);
+                let reason_bytes = reason.as_bytes();
+                buf.extend_from_slice(
+                    &u32::try_from(reason_bytes.len())
+                        .unwrap_or(u32::MAX)
+                        .to_be_bytes(),
+                );
+                buf.extend_from_slice(reason_bytes);
+                buf.extend_from_slice(tripped_at.as_millis().to_be_bytes().as_slice());
+                let by_bytes = tripped_by.as_bytes();
+                buf.extend_from_slice(
+                    &u32::try_from(by_bytes.len())
+                        .unwrap_or(u32::MAX)
+                        .to_be_bytes(),
+                );
+                buf.extend_from_slice(by_bytes);
+            }
+            KillSwitchState::Disarmed => buf.push(2),
         };
-        buf.push(state_tag);
         let channel_tag: u8 = match self.channel {
             KillSwitchChannel::OutOfBand => 0,
             KillSwitchChannel::InBand => 1,
@@ -409,5 +429,63 @@ mod tests {
         policy.accept(&arm, UnixMillis(2000), ok_verifier).unwrap();
         assert!(!policy.is_tripped());
         assert!(matches!(policy.current_state(), KillSwitchState::Armed));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #246: Kill-bound measurement categories as product-contract types
+// ---------------------------------------------------------------------------
+
+/// A measured kill-bound: how long after a kill signal is issued before a
+/// specific effect stops.
+///
+/// The kill drill specification distinguishes several measurement points.
+/// This type promotes those categories from internal metrics to
+/// product-contract guarantees with separate SLOs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillBoundKind {
+    /// Time from kill signal to last new token minted for affected workloads.
+    LastMint,
+    /// Time from kill signal to last dispatch intent written for affected
+    /// workloads.
+    DispatchIntent,
+    /// Time from kill signal to backend receiving the last request for
+    /// affected workloads (connected node, p99).
+    BackendArrivalConnected,
+    /// Maximum window for a disconnected node to admit a new effect after the
+    /// kill (worst case, not p99).
+    BackendArrivalDisconnected,
+}
+
+/// A single kill-bound measurement from a drill or production incident.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillBoundMeasurement {
+    /// Which bound was measured.
+    pub kind: KillBoundKind,
+    /// The measured duration.
+    pub duration: Duration,
+    /// Whether the node was connected at the time of measurement.
+    pub connected: bool,
+}
+
+/// Policy for pilot writes: refuse dispatch when revocation freshness cannot
+/// be established, with no partition override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshnessRequirement {
+    /// Maximum acceptable age of the last revocation heartbeat before a
+    /// pilot write is refused.
+    pub max_heartbeat_age: Duration,
+    /// Whether to refuse (true) or warn (false) when freshness cannot be
+    /// established. For pilot writes this should always be `true`.
+    pub refuse_on_stale: bool,
+}
+
+impl Default for FreshnessRequirement {
+    fn default() -> Self {
+        Self {
+            max_heartbeat_age: Duration::from_secs(30),
+            refuse_on_stale: true,
+        }
     }
 }

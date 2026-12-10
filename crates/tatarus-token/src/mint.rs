@@ -229,6 +229,10 @@ pub struct Intent {
     pub high_impact: bool,
     /// When the call must have ended.
     pub call_deadline: UnixMillis,
+    /// The digest of the approved request, if the call was approved by a human.
+    /// Carried through to the minted token so the backend can verify the approved
+    /// version at commit time.
+    pub approval_h: Option<Sha256Digest>,
 }
 
 /// What a call's dispatch intent says that the call being minted does not.

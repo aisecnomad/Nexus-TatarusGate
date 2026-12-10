@@ -65,6 +65,53 @@ pub enum Assurance {
     LowerAssurance,
 }
 
+/// The assurance level of a route or tool registration, controlling what
+/// additional evidence the backend requires before committing an effect.
+///
+/// The highest level (`BackendVerified`) requires the backend to independently
+/// verify both the sender-bound token and transaction authorization, check the
+/// approved resource version, and record the operation atomically with the
+/// effect. Irreversible operations under this level are refused when the
+/// backend cannot enforce commit-time checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssuranceLevel {
+    /// Standard assurance: the gateway enforces the token and the backend
+    /// trusts the gateway's decision. Suitable for read-only or reversible
+    /// operations.
+    Standard,
+    /// High assurance: the gateway requires proof of possession and the
+    /// Token Service keeps the mint open until the outcome is reported.
+    /// The current `high_assurance: bool` maps to this level.
+    High,
+    /// Highest assurance: the backend independently verifies authorization
+    /// (not just the token) and checks the approved resource version at
+    /// commit time. Required for irreversible operations under the highest
+    /// assurance profile.
+    BackendVerified,
+}
+
+impl AssuranceLevel {
+    /// Whether this level requires the backend to perform independent
+    /// authorization verification beyond trusting the gateway's token.
+    #[must_use]
+    pub const fn requires_backend_verification(self) -> bool {
+        matches!(self, Self::BackendVerified)
+    }
+
+    /// Whether this level requires proof of possession (PoP) from the actor.
+    #[must_use]
+    pub const fn requires_pop(self) -> bool {
+        matches!(self, Self::High | Self::BackendVerified)
+    }
+}
+
+impl Default for AssuranceLevel {
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

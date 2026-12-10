@@ -20,9 +20,9 @@ The guarantees below hold for traffic that crosses an enforcement point on a con
 |---|---|---|
 | A hijacked agent cannot exceed policy | Cedar policy evaluated outside the model, with a platform floor that team policy cannot weaken | Any evaluation error is a deny |
 | Authority only narrows | A new single-audience, key-bound token at every hop | Token lifetime of 60 s at most |
-| Untrusted content cannot instruct | Data zones, spotlighting, taint rules, and inspection that can only restrict | Fast path under 100 ms |
+| Untrusted content cannot grant authority | Data zones, spotlighting, taint rules with an authority ceiling that taint can tighten but never widen, and inspection that can only restrict. The deterministic boundary must hold even when every model and auditor is wrong | Fast path under 100 ms |
 | A human approves what policy holds | WebAuthn signature over a digest of the exact request, on a display the approval broker cannot alter | Single use, challenge fresh for 5 minutes |
-| Anything can be stopped | Kill switch pushed to gateways and checked again at every token mint | Under 1 s p99 in the cluster, 5 s across clusters with the global tier, 60 s worst case |
+| Any new effect can be stopped, with a bound at the resource | Kill switch pushed to gateways and checked at every token mint. Connected-node p99 and disconnected-node maximum are separate published figures. Pilot writes are refused when freshness cannot be established. Token expiry bounds new issuance; it does not undo a committed effect or cancel work a backend already accepted | In-cluster: under 1 s p99. Cross-cluster: within 5 s. Mint bound: 60 s. Disconnected node: freshness ladder. At the resource: deployment record states per backend whether accepted work can be cancelled |
 | Everything can be proved | A signed receipt per decision.  A high-impact action has a durable intent before dispatch and a recorded outcome after it | No record, no action |
 
 
@@ -697,7 +697,7 @@ Approval facts enter the context only from an assertion the Engine has verified.
 
 ### What is proved before a bundle is signed
 
-Cedar policies can be analysed mechanically, which is the reason the floor is written in Cedar. The policy administration point runs Cedar's open-source analysis tooling, which rests on an SMT solver, and refuses to sign a bundle unless three properties hold.
+Cedar policies can be analysed mechanically, which is the reason the floor is written in Cedar. The policy administration point runs two verification layers — behavioural probes (Layer A) and conservative structural subsumption (Layer B) — and refuses to sign a bundle unless three properties hold. Layer B uses `policy_subsumes`, which checks structural subsumption of principal, action, and resource constraints. This is sound (if it says the relationship holds, it does) but incomplete (it may reject a change that a full SMT analysis would accept). The release contract promises exactly what ships: conservative structural subsumption, not general SMT analysis.
 
 
 | Property | What it rules out |
@@ -844,7 +844,8 @@ The Engine holds no database or host credentials, so it cannot look at rows or f
 
 - The preview is bound into H. It returns the matched record identifiers, the resolved canonical paths and the current version of each row or file.
 - The preview is checked again at dispatch. The gateway re-runs it and compares digests.
-- The backend closes the last gap. The call carries the digest in _meta.tatarus.expectedPreviewDigest and X-Tatarus-Expected-Preview-Digest, and the backend must commit with optimistic concurrency, so a change between the check and the commit fails the write. Each tool's entry records whether its backend enforces that header at commit. Where it does not, the signing page says that a change made after dispatch is not caught.
+- Approval evidence is carried through the token. When a human approves, the approval digest is bound into the minted token's claims so the backend can verify the approved version at commit time. A stale approval cannot drive a dispatch: the backend refuses a write whose approval digest does not match the resource's current version.
+- The backend closes the last gap. The call carries the digest in _meta.tatarus.expectedPreviewDigest and X-Tatarus-Expected-Preview-Digest, and the backend must commit with optimistic concurrency, so a change between the check and the commit fails the write. Each tool's entry records whether its backend enforces that header at commit. For irreversible operations under the highest assurance profile, enforcement is required, not optional: the write is refused rather than warned.
 - No preview is stated, never implied. A backend without one declares previewSupported: false. The signing page then says that no live preview exists for this change.
 
 ### Clocks
@@ -1834,6 +1835,8 @@ An AI gateway holds provider keys, cloud credentials and a view of every prompt,
 | The scanner or CI | The ability to submit AgentBOMs and findings | AgentBOM signatures are checked against pinned roots, per namespace, with the source repository pinned. Findings only propose, and automation has a budget |
 | A tenant | Its own namespace | Namespace-scoped policy, per-tenant budgets, caches, taint, keys and vault entries, platform forbid policies |
 | An administrator | The admin API | Phishing-resistant sign-in, separate roles, two people for anything that widens access, receipts in object-lock storage under another administrative domain |
+
+Independent backend authorization for irreversible effects. Under the highest assurance profile, a backend that executes an irreversible operation must: (1) verify both the sender-bound token and transaction authorization the token issuer cannot fabricate on its own, (2) check the approved resource version matches the version the human approved, and (3) record the operation ID atomically with the effect. A backend that cannot enforce commit-time checks is supported, but not for irreversible operations under the highest assurance profile. This is stated here rather than left implicit.
 
 Two failures at once. The table takes one compromise at a time, with the agent always assumed hijacked. The pairing that matters most is a hijacked agent behind a compromised enforcement point. Three things still hold. A destructive tool needs a token that carries an approval, which the Token Service verifies for itself and the backend can check. The node can obtain tokens only for the namespaces, actors and audiences assigned to it, and on high-assurance routes only with the agent's own proof. And the mint log, which the node cannot alter, records every token it obtained. What does not hold is any check that the node alone performs: a call that policy would have held or refused on that node can pass until the node is noticed. Mint-log reconciliation and the node's attestation are what notice it. A compromised Token Service is not contained at all, only detected, which is why it runs apart from traffic with its root keys in the key manager.
 

@@ -390,6 +390,16 @@ impl ScopedTaint {
         self.effective_flags(now).is_tainted()
     }
 
+    /// Whether the given taint-derived authority permits the operation.
+    ///
+    /// A benign classifier verdict never widens the authority: the effective
+    /// flags are always at least as restrictive as the granted ceiling.
+    #[must_use]
+    pub fn permits(&self, authority: &TaintAuthority, now: UnixMillis) -> bool {
+        let effective = self.effective_flags(now);
+        authority.permits(effective)
+    }
+
     /// Lattice join: merges another scope's labels into this one.
     pub fn join(&mut self, other: &Self) {
         for label in &other.tree_labels {
@@ -401,6 +411,72 @@ impl ScopedTaint {
                 entry.insert(label.clone());
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #247: Authority, not instruction — taint can tighten, never widen
+// ---------------------------------------------------------------------------
+
+/// Explicit authority ceiling for a task.
+///
+/// A `TaintAuthority` bounds what a task may do regardless of what any model
+/// or classifier concludes. A benign inspection verdict cannot widen these
+/// bounds: a task that holds `allow_untrusted_content: false` cannot perform
+/// operations on untrusted data even if every classifier says the content is
+/// safe. Taint can only tighten the authority (by raising flags that make the
+/// effective permissions a subset of the ceiling); it can never widen it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TaintAuthority {
+    /// Whether operations on trees with `untrusted_content` are permitted.
+    pub allow_untrusted_content: bool,
+    /// Whether operations on trees with `sensitive_data` are permitted.
+    pub allow_sensitive_data: bool,
+}
+
+impl TaintAuthority {
+    /// A fully restricted authority: no operations on tainted data.
+    pub const RESTRICTED: Self = Self {
+        allow_untrusted_content: false,
+        allow_sensitive_data: false,
+    };
+
+    /// A fully permissive ceiling (operations on any taint state allowed).
+    pub const PERMISSIVE: Self = Self {
+        allow_untrusted_content: true,
+        allow_sensitive_data: true,
+    };
+
+    /// Whether the given effective taint flags are within this authority.
+    ///
+    /// Returns `false` when the tree has taint that this authority does not
+    /// allow. A benign classifier verdict does not change the flags (taint
+    /// only rises), so it can never cause this to return `true` when it
+    /// previously returned `false`.
+    #[must_use]
+    pub const fn permits(self, flags: TaintFlags) -> bool {
+        (self.allow_untrusted_content || !flags.untrusted_content)
+            && (self.allow_sensitive_data || !flags.sensitive_data)
+    }
+
+    /// Tighten this authority by intersecting it with another.
+    ///
+    /// The result permits only what both authorities permit. This is the
+    /// mechanism by which taint-derived restrictions flow: an inspection
+    /// outcome tightens the authority, never widens it.
+    #[must_use]
+    pub const fn tighten(self, restriction: Self) -> Self {
+        Self {
+            allow_untrusted_content: self.allow_untrusted_content
+                && restriction.allow_untrusted_content,
+            allow_sensitive_data: self.allow_sensitive_data && restriction.allow_sensitive_data,
+        }
+    }
+}
+
+impl Default for TaintAuthority {
+    fn default() -> Self {
+        Self::RESTRICTED
     }
 }
 
@@ -656,5 +732,94 @@ mod tests {
         let json = serde_json::to_string(&rule).unwrap();
         let back: DeclassificationRule = serde_json::from_str(&json).unwrap();
         assert_eq!(rule, back);
+    }
+
+    // --- Issue #247: TaintAuthority tests ---
+
+    #[test]
+    fn restricted_authority_denies_all_taint() {
+        let auth = TaintAuthority::RESTRICTED;
+        assert!(auth.permits(TaintFlags::CLEAN));
+        assert!(!auth.permits(TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false,
+        }));
+        assert!(!auth.permits(TaintFlags {
+            untrusted_content: false,
+            sensitive_data: true,
+        }));
+        assert!(!auth.permits(TaintFlags::ALL));
+    }
+
+    #[test]
+    fn permissive_authority_allows_all_taint() {
+        let auth = TaintAuthority::PERMISSIVE;
+        for flags in ALL_STATES {
+            assert!(auth.permits(flags));
+        }
+    }
+
+    #[test]
+    fn tighten_never_widens() {
+        let wide = TaintAuthority::PERMISSIVE;
+        let narrow = TaintAuthority {
+            allow_untrusted_content: false,
+            allow_sensitive_data: true,
+        };
+        let tightened = wide.tighten(narrow);
+        assert!(!tightened.allow_untrusted_content);
+        assert!(tightened.allow_sensitive_data);
+
+        let tighter = tightened.tighten(TaintAuthority::RESTRICTED);
+        assert_eq!(tighter, TaintAuthority::RESTRICTED);
+    }
+
+    #[test]
+    fn tighten_is_monotonic() {
+        for &a_uc in &[true, false] {
+            for &a_sd in &[true, false] {
+                let a = TaintAuthority {
+                    allow_untrusted_content: a_uc,
+                    allow_sensitive_data: a_sd,
+                };
+                for &b_uc in &[true, false] {
+                    for &b_sd in &[true, false] {
+                        let b = TaintAuthority {
+                            allow_untrusted_content: b_uc,
+                            allow_sensitive_data: b_sd,
+                        };
+                        let t = a.tighten(b);
+                        for flags in ALL_STATES {
+                            if t.permits(flags) {
+                                assert!(a.permits(flags), "tighten widened for {flags:?}");
+                                assert!(b.permits(flags), "tighten widened for {flags:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_authority_is_restricted() {
+        assert_eq!(TaintAuthority::default(), TaintAuthority::RESTRICTED);
+    }
+
+    #[test]
+    fn scoped_taint_permits_checks_authority() {
+        let now = UnixMillis(10_000);
+        let mut st = ScopedTaint::default();
+        let auth = TaintAuthority {
+            allow_untrusted_content: true,
+            allow_sensitive_data: false,
+        };
+        assert!(st.permits(&auth, now));
+
+        st.apply_tree_label(label(TaintCategory::UntrustedContent, 1_000, None));
+        assert!(st.permits(&auth, now));
+
+        st.apply_tree_label(label(TaintCategory::Pii, 2_000, None));
+        assert!(!st.permits(&auth, now));
     }
 }

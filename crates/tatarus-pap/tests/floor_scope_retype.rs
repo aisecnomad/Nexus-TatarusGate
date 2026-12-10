@@ -65,6 +65,7 @@ fn high_impact_call_with_an_evaluation_key() -> DecisionInput {
             hops_left: 2,
             key_custody: KeyCustody::Evaluation,
             approved_rules: VerifiedApprovals::none(),
+            task_grant: None,
         },
     }
 }

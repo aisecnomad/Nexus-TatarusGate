@@ -159,6 +159,7 @@ fn base_finance_input(
             hops_left: 1,
             key_custody: KeyCustody::Hardware,
             approved_rules: VerifiedApprovals::none(),
+            task_grant: None,
         },
     })
 }

@@ -667,20 +667,36 @@ impl Authority {
         self.capacity.max_entries.saturating_sub(self.entries.len())
     }
 
-    /// Return remaining automated slots available to `tenant` under V22 pool and per-tenant caps.
+    /// Return the number of free slots in the automated pool (the gauge to alert on).
+    ///
+    /// No tenant is refused while this is above the per-tenant cap; below it,
+    /// the tenants that hold the most entries are refused first.
+    #[must_use]
+    pub fn remaining_automated_pool_slots(&self) -> usize {
+        self.capacity
+            .automated_pool_limit()
+            .saturating_sub(self.automated_total)
+    }
+
+    /// Return remaining automated slots available to `tenant` under V22 pool,
+    /// per-tenant cap, and the fairness rule (a tenant is admitted only while
+    /// it holds fewer automated entries than the pool has free).
     #[must_use]
     pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
         let total_remaining = self.capacity.max_entries.saturating_sub(self.entries.len());
-        let pool_remaining = self
-            .capacity
-            .automated_pool_limit()
-            .saturating_sub(self.automated_total);
+        let pool_free = self.remaining_automated_pool_slots();
         let tenant_used = self.automated_by_tenant.get(tenant).copied().unwrap_or(0);
         let tenant_remaining = self
             .capacity
             .per_tenant_automated_cap
             .saturating_sub(tenant_used);
-        total_remaining.min(pool_remaining).min(tenant_remaining)
+        // Fairness rule: the tenant is admitted only while it holds fewer
+        // automated entries than the pool has free.
+        let fair_remaining = pool_free.saturating_sub(tenant_used);
+        total_remaining
+            .min(pool_free)
+            .min(tenant_remaining)
+            .min(fair_remaining)
     }
 
     fn check_admission(&self, kill: &Kill) -> Result<()> {
@@ -691,8 +707,9 @@ impl Authority {
         match kill.origin {
             KillOrigin::Operator => Ok(()),
             KillOrigin::Automated => {
+                let pool_free = self.remaining_automated_pool_slots();
                 ensure!(
-                    self.automated_total < self.capacity.automated_pool_limit(),
+                    pool_free > 0,
                     "automated revocation pool exhausted; remaining capacity reserved for operator kills"
                 );
                 let tenant_used = self
@@ -703,6 +720,11 @@ impl Authority {
                 ensure!(
                     tenant_used < self.capacity.per_tenant_automated_cap,
                     "per-tenant automated revocation capacity exhausted"
+                );
+                ensure!(
+                    tenant_used < pool_free,
+                    "tenant holds {tenant_used} automated entries but only {pool_free} pool slots are free; \
+                     remaining slots reserved for tenants that hold fewer entries"
                 );
                 Ok(())
             }

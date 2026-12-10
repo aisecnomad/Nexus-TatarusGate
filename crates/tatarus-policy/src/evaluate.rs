@@ -664,6 +664,7 @@ mod tests {
                 hops_left: 2,
                 key_custody: KeyCustody::Hardware,
                 approved_rules: VerifiedApprovals::none(),
+                task_grant: None,
             },
         }
     }

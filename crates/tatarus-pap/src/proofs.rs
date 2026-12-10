@@ -14,6 +14,16 @@
 //!   forbid guards every optional attribute it reads without `||` bypasses, never
 //!   compares an unqualified `amount` without testing an ISO 4217 `currency` code,
 //!   and pairs financial per-call thresholds with Registry velocity limits.
+//!
+//! # What ships vs. what the general tooling can do
+//!
+//! The floor checker uses **structural subsumption** (`policy_subsumes`) — a
+//! conservative comparison of principal, action and resource constraints — not
+//! general SMT analysis via Cedar's `is_authorized_partial` or similar. This
+//! is sound: when subsumption says yes, the relationship holds. It is
+//! incomplete: it may say no when a full SMT check would say yes. The release
+//! contract should state this precisely, promising what the deployed code
+//! delivers rather than what the general Cedar analysis tooling is capable of.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2254,8 +2264,11 @@ pub(crate) fn prove_floor_monotonicity(
         }
     }
 
-    // Layer B: Sound canonical subsumption check over every non-excepted rule of `prev_floor`,
-    // catching rules whose narrow string literals were not hit by synthetic probes.
+    // Layer B: Conservative structural subsumption check over every non-excepted rule of
+    // `prev_floor`, catching rules whose narrow string literals were not hit by synthetic
+    // probes. This is sound (if it says yes, the relationship holds) but incomplete (it
+    // may say no when a full analysis would say yes). The release contract promises exactly
+    // what ships: structural subsumption, not general SMT analysis.
     let prev_set = PolicySet::from_str_with_depth_limit(&prev_non_excepted_cedar, MAX_POLICY_DEPTH)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
     let cand_set = PolicySet::from_str_with_depth_limit(candidate_floor_cedar, MAX_POLICY_DEPTH)
@@ -3207,6 +3220,7 @@ fn build_probe_decision_input(
             hops_left: 2,
             key_custody: KeyCustody::Hardware,
             approved_rules: VerifiedApprovals::none(),
+            task_grant: None,
         },
     })
 }

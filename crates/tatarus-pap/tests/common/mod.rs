@@ -191,6 +191,7 @@ pub(crate) fn make_refund_input(amount_decimal: &str) -> DecisionInput {
             hops_left: 2,
             key_custody: KeyCustody::Hardware,
             approved_rules: VerifiedApprovals::none(),
+            task_grant: None,
         },
     }
 }
