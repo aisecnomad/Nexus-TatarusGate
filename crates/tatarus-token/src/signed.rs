@@ -16,7 +16,10 @@
 //!    unauthenticated header is read for this and for nothing else.
 //! 3. The signature verifies under that key with the key's own algorithm,
 //!    ES256. The header never chooses the algorithm, so `none`, a MAC or
-//!    another algorithm cannot pass.
+//!    another algorithm cannot pass. The signature carries the low-S
+//!    spelling that [`sign`] writes: the other spelling of an ECDSA
+//!    signature, `(r, n - s)`, is refused, so a product token has one text
+//!    (known limit C1).
 //! 4. The authenticated header is exactly `alg` `ES256`, that `kid` and `typ`
 //!    `at+jwt`: no other member, none twice, no `crit`. RFC 9068 requires a
 //!    resource server to check `typ`, so a JWT of another kind cannot pass as
@@ -73,10 +76,12 @@
 //!
 //! # Nothing is keyed on a token's text
 //!
-//! An ECDSA signature has a second valid form (`s` and `n - s`), so anyone who
-//! holds a token can write a second string that [`verify`] accepts with the
-//! same claims. A revocation list, a replay cache or a log that needs to name
-//! a token uses its `jti`, its `txn` or the `kid` of the key that signed it,
+//! An ECDSA signature has a second valid form (`s` and `n - s`). [`sign`]
+//! writes the low-S form and [`verify`] refuses the other, so anyone who holds
+//! a product token cannot write a second string that these readers accept.
+//! Readers of third-party tokens stay lenient, so the rule stands for every
+//! consumer: a revocation list, a replay cache or a log that needs to name a
+//! token uses its `jti`, its `txn` or the `kid` of the key that signed it,
 //! never the text.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,7 +90,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tatarus_core::limits::delegation::{HOPS_CEILING, TOKEN_MAX_TTL};
 use tatarus_core::{KeyCustody, KeyId, Reason, Refusal, ResourceUri, SpiffeId, Stage, UnixMillis};
-use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned};
+use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned_low_s};
 use tatarus_crypto::{PublicKey, SignatureAlgorithm, Signer};
 use tatarus_trust::{CertifiedKey, WorkingKeyClass};
 
@@ -635,15 +640,16 @@ pub fn verify(
     // The unauthenticated header chooses the key and nothing else.
     let chosen = HeaderIn::parse(parts.unverified_header())?;
     let pinned = keys.keys.get(&chosen.kid).ok_or(TokenError::UnknownKey)?;
-    let verified = verify_compact_pinned(&parts, &pinned.key).map_err(|error| match error {
-        JwsError::Signature(_) | JwsError::Sign(_) => TokenError::Signature,
-        JwsError::Header | JwsError::AlgMismatch | JwsError::Critical => TokenError::Header,
-        JwsError::TooLong
-        | JwsError::SegmentCount
-        | JwsError::EmptySegment
-        | JwsError::Encoding => TokenError::Malformed,
-    })?;
-    // The same bytes, now authenticated. `verify_compact_pinned` has already
+    let verified =
+        verify_compact_pinned_low_s(&parts, &pinned.key).map_err(|error| match error {
+            JwsError::Signature(_) | JwsError::Sign(_) => TokenError::Signature,
+            JwsError::Header | JwsError::AlgMismatch | JwsError::Critical => TokenError::Header,
+            JwsError::TooLong
+            | JwsError::SegmentCount
+            | JwsError::EmptySegment
+            | JwsError::Encoding => TokenError::Malformed,
+        })?;
+    // The same bytes, now authenticated. `verify_compact_pinned_low_s` has already
     // matched `alg` to the key; it is checked here as well so that this
     // profile's rule does not rest on that function's list of spellings.
     let header = HeaderIn::parse(verified.header())?;
@@ -765,7 +771,8 @@ struct HeaderWire {
 #[cfg(test)]
 mod tests {
     use tatarus_core::{BackendName, Jti, PodUid, Sha256Digest, Subject, Txn, UserHandle};
-    use tatarus_crypto::SigningKey;
+    use tatarus_crypto::jws::verify_compact_pinned;
+    use tatarus_crypto::{SigningKey, b64url_decode_strict, b64url_encode};
 
     use super::*;
     use crate::{Confirmation, Scope};
@@ -806,6 +813,66 @@ mod tests {
         let header = header_json(key.key_id().as_str()).unwrap();
         let payload = claims.to_json().unwrap();
         assert_eq!(compact_len(header.len(), payload.len()), Some(token.len()));
+    }
+
+    /// The P-256 group order `n`, big-endian: `(r, n - s)` is the other
+    /// spelling of a signature `(r, s)`.
+    const P256_ORDER: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63,
+        0x25, 0x51,
+    ];
+
+    /// The other spelling of an ES256 token: the same signed bytes with `s`
+    /// replaced by `n - s`, which a lenient verifier accepts under the same
+    /// key. Written from the definition and without the key, as anyone who
+    /// holds the token could write it.
+    fn other_spelling(token: &str) -> String {
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let mut sig = b64url_decode_strict(signature).unwrap();
+        assert_eq!(sig.len(), 64);
+        let mut borrow: u16 = 0;
+        for (n, s) in P256_ORDER.iter().rev().zip(sig[32..].iter_mut().rev()) {
+            let n = u16::from(*n);
+            let s_val = u16::from(*s).saturating_add(borrow);
+            if n >= s_val {
+                *s = u8::try_from(n.wrapping_sub(s_val)).unwrap();
+                borrow = 0;
+            } else {
+                *s = u8::try_from(n.wrapping_add(256).wrapping_sub(s_val)).unwrap();
+                borrow = 1;
+            }
+        }
+        format!("{signed}.{}", b64url_encode(&sig))
+    }
+
+    /// `sign` writes the low-S spelling and `verify` takes only that one
+    /// (known limit C1): the other spelling of a product token, which anyone
+    /// who holds the token can write without the key, is refused as a bad
+    /// signature, so a product token has one text.
+    #[test]
+    fn the_other_spelling_of_a_product_token_is_refused() {
+        let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        let claims = claims();
+        let token = sign(
+            &claims,
+            &claims.iss,
+            &WorkingKey::uncertified(&key).unwrap(),
+        )
+        .unwrap();
+        let keys = IssuerKeys::uncertified(claims.iss.clone(), [(key.key_id(), key.public_key())])
+            .unwrap();
+        let now = UnixMillis(claims.iat.saturating_mul(1000).saturating_add(1));
+        assert!(verify(&token, &keys, now).is_ok());
+
+        let twin = other_spelling(&token);
+        assert_ne!(twin, token);
+        // The lenient verifier that readers of third-party tokens use still
+        // accepts the twin: it is a valid signature, only not the one the
+        // product writes. The product's own reader refuses it.
+        let parts = split_compact(&twin, MAX_TOKEN_LEN).unwrap();
+        verify_compact_pinned(&parts, &key.public_key()).unwrap();
+        assert_eq!(verify(&twin, &keys, now), Err(TokenError::Signature));
     }
 
     /// A token lies inside its key's certificate from the second the

@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from opentelemetry.trace import SpanKind
 
-from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, thumbprint
+from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, low_s, thumbprint
 from .protocol import (CATALOG, MAX_BODY, TOOL, VERSION, Refusal, admission_pin,
                        parse, read_rpc)
 from .transport import TLSServer, traced_request
@@ -45,8 +45,8 @@ class Egress:
                   "jti": str(uuid.uuid4()), "pod_uid": "reference-gateway-1", "client_id": "gateway",
                   "hops_left": 0, "act": {"sub": EGRESS, "act": parent["act"]},
                   "cnf": {"x5t#S256": self.binding}}
-        return jwt.encode(claims, self.signer, algorithm="ES256",
-                          headers={"typ": "at+jwt", "kid": "reference-exchange"})
+        return low_s(jwt.encode(claims, self.signer, algorithm="ES256",
+                                headers={"typ": "at+jwt", "kid": "reference-exchange"}))
 
     def send(self, request, mint):
         with self.tracing.http_span(SpanKind.CLIENT) as span:

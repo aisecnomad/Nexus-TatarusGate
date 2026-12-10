@@ -10,6 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from tatarusgate import identity
 from tatarusgate.protocol import Refusal
@@ -40,6 +42,9 @@ CASE_CHANGES = {
     "wrong-pod-uid": ({}, {"pod_uid": "reference-reader-other"}),
     "alg-none": ({"alg": "none"}, {}),
     "hs256-alg-confusion": ({"alg": "HS256"}, {}),
+    # The accepted token with the other spelling of its signature, (r, n - s):
+    # valid under the issuer's key, but not the spelling the issuer writes.
+    "high-s-spelling": ({}, {}),
 }
 
 
@@ -146,6 +151,47 @@ class SignedTokenProfile(unittest.TestCase):
                             identity.authenticate(authorization, certificate, key)
                         self.assertEqual((refusal.exception.status, refusal.exception.reason),
                                          (401, "invalid_token"))
+
+    def test_every_es256_vector_carries_the_low_s_spelling(self):
+        profile = json.loads(FIXTURE.read_bytes())
+        vectors = {vector["id"]: vector for vector in profile["vectors"]}
+        valid = vectors[VALID_CASE]
+        twin = vectors["high-s-spelling"]
+        for case, vector in vectors.items():
+            with self.subTest(case=case):
+                header = jwt.get_unverified_header(compact_jws(vector))
+                signature = base64.urlsafe_b64decode(
+                    vector["jws"]["signature"] + "=" * (-len(vector["jws"]["signature"]) % 4))
+                if header["alg"] == "ES256":
+                    self.assertEqual(identity.is_low_s(signature), case != "high-s-spelling")
+                else:
+                    self.assertFalse(identity.is_low_s(signature))
+        # The twin is the accepted token's text with s replaced by n - s and
+        # nothing else: normalising it gives the accepted token back.
+        self.assertEqual((twin["jws"]["protected"], twin["jws"]["payload"]),
+                         (valid["jws"]["protected"], valid["jws"]["payload"]))
+        self.assertNotEqual(twin["jws"]["signature"], valid["jws"]["signature"])
+        self.assertEqual(identity.low_s(compact_jws(twin)), compact_jws(valid))
+
+    def test_the_issuer_writes_one_spelling_and_the_reader_takes_only_that_one(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        pem = key.public_key().public_bytes(serialization.Encoding.PEM,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo)
+        # ECDSA signing is randomised, so a run of signatures has both
+        # spellings; every one normalises to a low-S token that still verifies.
+        spellings = set()
+        for _ in range(16):
+            token = jwt.encode({"sub": "x"}, key, algorithm="ES256")
+            raw = base64.urlsafe_b64decode(token.rsplit(".", 1)[1] + "==")
+            spellings.add(identity.is_low_s(raw))
+            normalised = identity.low_s(token)
+            self.assertTrue(identity.is_low_s(base64.urlsafe_b64decode(normalised.rsplit(".", 1)[1] + "==")))
+            self.assertEqual(identity.low_s(normalised), normalised)
+            self.assertEqual(jwt.decode(normalised, pem, algorithms=["ES256"]), {"sub": "x"})
+            self.assertEqual(normalised.rsplit(".", 1)[0], token.rsplit(".", 1)[0])
+        self.assertEqual(spellings, {True, False}, "sixteen random signatures should show both spellings")
+        with self.assertRaises(ValueError):
+            identity.low_s("a.b.c")
 
     def test_delegation_token_schema_matches_wire_invariants(self):
         import re
