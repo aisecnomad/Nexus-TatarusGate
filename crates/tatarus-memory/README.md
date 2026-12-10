@@ -26,7 +26,8 @@ caller. Promotion leaves that source intact and never extends its retention.
 `PostgresStore::connect` opens direct TLS to a pinned PostgreSQL 17+ SPIFFE
 identity. Apply `sql/memory.sql`, `sql/erasure.sql` and `sql/promotion.sql` in that
 order to the dedicated database through a migration role. Apply only the last
-migration to an existing database with erasure installed. Grant the writer `USAGE` on the schema,
+migration to an existing database with erasure installed. Budget for its table
+lock when scheduling the migration. Grant the writer `USAGE` on the schema,
 `SELECT` on `entry` and `tombstone`, and `EXECUTE` on `tatarus_memory.put`.
 Grant `EXECUTE` on `tatarus_memory.promote` only to the identity serving the
 signed promotion route. Release that route after all readers and erasers

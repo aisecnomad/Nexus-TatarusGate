@@ -35,9 +35,9 @@ use tatarus_memory::erasure::{
     Authorize, Journal, Outcome, Plan, PostgresErasure, Preparation, Selector, Target, erase,
 };
 use tatarus_memory::{
-    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MemoryKeys, Owner,
-    POSTGRES_SCHEMA, Partition, PartitionTrust, PersonalPromotion, PostgresStore, PromotionBinding,
-    Provenance, Record, Session, Source, Store, Unavailable,
+    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MemoryKeys, Owner, Partition,
+    PartitionTrust, PersonalPromotion, PostgresStore, PromotionBinding, Provenance, Record,
+    Session, Source, Store, Unavailable,
 };
 use tatarus_net::{ExpectedServer, IdentitySource, WorkloadIdentity, client_config};
 use tokio::net::TcpStream;
@@ -140,14 +140,13 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     let server_cert = server_ca.issue_workload(&server, None, ttl, now).unwrap();
     let client_cert = client_ca.issue_workload(&client, None, ttl, now).unwrap();
     let db = Database::start(&server_cert, &server_ca, &client_ca);
-    db.sql(DATABASE, POSTGRES_SCHEMA);
+    db.sql(DATABASE, include_str!("../sql/memory.sql"));
+    db.sql(DATABASE, include_str!("../sql/erasure.sql"));
     db.sql(
         DATABASE,
         "GRANT USAGE ON SCHEMA tatarus_memory TO tatarus_writer;
         GRANT SELECT ON tatarus_memory.entry, tatarus_memory.tombstone TO tatarus_writer;
-        GRANT EXECUTE ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea),
-            tatarus_memory.promote(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint)
-        TO tatarus_writer",
+        GRANT EXECUTE ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea) TO tatarus_writer",
     );
     let identity = WorkloadIdentity::from_pem(
         client_cert.cert_chain_pem().as_bytes(),
@@ -233,6 +232,48 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         },
         text: Zeroizing::new(bytes.to_owned()),
     };
+    let intact_key = EntryKey {
+        id: OperationId::from_random([6; 16]),
+        ..key.clone()
+    };
+    let intact_record = Record {
+        provenance: Provenance {
+            key: intact_key.clone(),
+            ..record.provenance.clone()
+        },
+        text: record.text.clone(),
+    };
+    assert!(matches!(
+        writer.insert(&intact_record).await.unwrap(),
+        Insert::Written
+    ));
+    db.sql(DATABASE, include_str!("../sql/promotion.sql"));
+    assert_eq!(
+        writer
+            .get(&intact_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .text
+            .as_str(),
+        bytes
+    );
+    assert_eq!(
+        db.sql(
+            DATABASE,
+            "SELECT has_function_privilege('tatarus_writer',
+        'tatarus_memory.promote(text,text,bytea,bytea,text,bytea,bytea,bytea,text,bytea,bigint)',
+        'EXECUTE')"
+        )
+        .trim(),
+        "f"
+    );
+    db.sql(
+        DATABASE,
+        "GRANT EXECUTE ON FUNCTION
+        tatarus_memory.promote(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint)
+        TO tatarus_writer",
+    );
     let (first, second) = tokio::join!(writer.insert(&record), another.insert(&record));
     assert!(matches!(
         (first.unwrap(), second.unwrap()),
@@ -250,21 +291,6 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         bytes
     );
 
-    let intact_key = EntryKey {
-        id: OperationId::from_random([6; 16]),
-        ..key.clone()
-    };
-    let intact_record = Record {
-        provenance: Provenance {
-            key: intact_key.clone(),
-            ..record.provenance.clone()
-        },
-        text: record.text.clone(),
-    };
-    assert!(matches!(
-        writer.insert(&intact_record).await.unwrap(),
-        Insert::Written
-    ));
     let corrupted_address = sha256(&canonical_bytes_of(&key).unwrap()).to_hex();
     db.sql(DATABASE, &format!(
         "UPDATE tatarus_memory.entry SET ciphertext = set_byte(ciphertext, 0, get_byte(ciphertext, 0) # 1)
