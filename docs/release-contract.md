@@ -115,8 +115,10 @@ made on.
   `tests/ext_proc_contract.rs` hold the server to what each of Envoy's clients does with its
   replies: the call tag in the header field Envoy's authorizer reads, `Check` as one message,
   every `ext_proc` message answered in its own kind and a buffered body as soon as it arrives,
-  every trailer removed in both directions, a stream whose bodies are not buffered refused
-  before the Engine, and a sent call's outcome recorded however its stream ends.
+  every trailer removed in both directions (a trailer Envoy keeps from a processor, which it
+  would fail the call on, refuses the call or withholds the response instead), a stream whose
+  bodies are not buffered refused before the Engine, and a sent call's outcome recorded however
+  its stream ends.
   In `crates/tatarus-extproc-server/tests/deployment_path.rs`
   the same client runs against the server's `deployment` module, which binds the ports to a signed
   Registry, the Token Service's resource-server verifier over its published working certificates,

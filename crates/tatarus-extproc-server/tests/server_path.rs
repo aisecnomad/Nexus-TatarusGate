@@ -1140,3 +1140,106 @@ async fn a_check_with_its_headers_as_a_map_is_refused() {
     assert!(harness.gateway.seen().settled.is_empty());
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_callers_x_envoy_header_is_removed_at_check_and_not_named_again_on_the_stream() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let mut headers = caller_headers();
+    headers.push(("x-envoy-retry-on", "5xx"));
+    let check = envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &headers,
+        ))
+        .await;
+    let response = check.message.expect("a CheckResponse");
+    let Some(HttpResponse::OkResponse(ok)) = &response.http_response else {
+        panic!("not allowed: {response:?}");
+    };
+    // Envoy's authorizer removes what `Check` names, `x-envoy` names
+    // included.
+    assert!(
+        ok.headers_to_remove.iter().any(|h| h == "x-envoy-retry-on"),
+        "{:?}",
+        ok.headers_to_remove
+    );
+    let tag = tag_of(&response);
+    let mut stream = envoy.process().await;
+    // The stream has none: the authorizer removed it.
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    let _continue = stream.next().await.unwrap();
+    stream.send(&request_body(CALLER_BODY)).await;
+    let mutation = forwarded_mutation(&stream.next().await.expect("a body response"));
+    // Envoy keeps `x-envoy` names from a processor. Named again here,
+    // under the audited `disallow_is_error`, Envoy would fail the call
+    // with its bare 503 and close the stream.
+    assert!(
+        !mutation
+            .remove_headers
+            .iter()
+            .any(|h| h == "x-envoy-retry-on"),
+        "{:?}",
+        mutation.remove_headers
+    );
+    assert!(
+        mutation
+            .remove_headers
+            .iter()
+            .any(|h| h == "x-forwarded-for"),
+        "the other removals stand: {:?}",
+        mutation.remove_headers
+    );
+    assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_x_envoy_header_still_on_the_stream_after_check_named_it_is_refused_before_the_engine() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let mut headers = caller_headers();
+    headers.push(("x-envoy-retry-on", "5xx"));
+    let check = envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &headers,
+        ))
+        .await;
+    let tag = tag_of(&check.message.unwrap());
+    let mut stream = envoy.process().await;
+    // Envoy's authorizer did not remove it, or something wrote it again
+    // after Check answered. The processor cannot remove it: Envoy keeps
+    // `x-envoy` names from one. Forwarded, it would cross to the backend.
+    stream
+        .send(&request_headers_with(
+            &tag,
+            "/mcp",
+            &[("x-envoy-retry-on", "5xx")],
+        ))
+        .await;
+    let _continue = stream.next().await.unwrap();
+    stream.send(&request_body(CALLER_BODY)).await;
+    let (status, body) = immediate_status(&stream.next().await.expect("an immediate response"));
+    assert_eq!(status, 403);
+    assert!(
+        body.windows(14).any(|w| w == b"\"policy_error\""),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(stream.finish().await, 0);
+    {
+        let seen = harness.gateway.seen();
+        assert!(
+            seen.request_headers.is_empty(),
+            "the ports never saw the request"
+        );
+        assert_eq!(seen.exchanges, 0, "no credential was minted");
+        assert_eq!(seen.settled.len(), 1, "the reservation came back");
+    }
+    let sorted = harness.gateway.replicas.sorted(&harness.gateway.pki.roots);
+    assert!(sorted.intents.is_empty(), "no intent was recorded");
+    harness.stop().await;
+}
