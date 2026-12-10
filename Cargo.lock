@@ -2327,6 +2327,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-connector"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-mcp",
+ "tatarus-net",
+ "tatarus-registry",
+ "tatarus-token",
+ "tatarus-token-service",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-core"
 version = "0.1.0"
 dependencies = [
