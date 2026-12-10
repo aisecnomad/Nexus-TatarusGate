@@ -564,7 +564,9 @@ pub struct EngineCallRequest<'a> {
     /// not an option on purpose: a request cannot be built without one, so there is no
     /// default zone to fall back to.
     pub zone_index: &'a ArgZoneIndex,
-    /// The keyed-digest key under which `zone_index` was built.
+    /// The keyed-digest key under which `zone_index` was built. The index must be
+    /// bound to [`txn`](Self::txn) and this key
+    /// ([`ArgZoneIndex::is_bound_to`]), or the call is refused `policy_error`.
     pub zone_key: &'a HmacKey,
     /// Zones the caller asserts on top of the derived ones, as a JSON object from
     /// argument name to zone number (`{"arg": 1|2|3}`), or `None` to let the derived
@@ -866,6 +868,14 @@ impl DecisionEngine {
         };
 
         let projected_json = projected.into_json();
+
+        // The zone index must be the one built for this call's tree under this call's
+        // key: sightings of another tree say nothing about this one, and a key mix-up
+        // would make every lookup miss. An adapter that presents any other index has
+        // been wired wrongly, so the decision cannot be computed: a deny.
+        if !req.zone_index.is_bound_to(req.txn, req.zone_key) {
+            return deny_at_validate(req, action_classes, effect, Reason::PolicyError);
+        }
 
         // Gate 4, continued (`CR-08`): every top-level member must be one the schema
         // declares, and `context.arg_zones` is derived here from the tree's zone index.

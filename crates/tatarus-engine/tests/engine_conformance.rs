@@ -5,8 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use serde_json::json;
 use tatarus_core::{
@@ -124,14 +124,21 @@ fn single_class(class: ActionClass) -> ActionClasses {
     ActionClasses::from_recorded(Some(&[class]))
 }
 
-/// An empty ephemeral-workload zone index and its key, borrowed for `'static` by
-/// `make_request`. Nothing is indexed, so every argument derives Zone 2 (the
-/// unmatched zone of an ephemeral tree that has only read Zone 1 or Zone 2).
-fn default_zones() -> &'static (ArgZoneIndex, HmacKey) {
-    static ZONES: OnceLock<(ArgZoneIndex, HmacKey)> = OnceLock::new();
-    ZONES.get_or_init(|| {
+/// An empty ephemeral-workload zone index for `txn` and its key, borrowed for
+/// `'static` by `make_request`; one per txn, since an index is bound to its
+/// tree. Nothing is indexed, so every argument derives Zone 2 (the unmatched
+/// zone of an ephemeral tree that has only read Zone 1 or Zone 2).
+fn default_zones(txn: &Txn) -> &'static (ArgZoneIndex, HmacKey) {
+    type Zones = &'static (ArgZoneIndex, HmacKey);
+    static ZONES: OnceLock<Mutex<BTreeMap<Txn, Zones>>> = OnceLock::new();
+    let mut zones = ZONES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    zones.entry(txn.clone()).or_insert_with(|| {
         let key = HmacKey::from_secret(&Secret::new(&[0x42; 32]));
-        (ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64), key)
+        let index = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, txn.clone(), &key);
+        Box::leak(Box::new((index, key)))
     })
 }
 
@@ -171,8 +178,8 @@ fn make_request<'a>(
         },
         schema,
         raw_arguments_json: raw_args,
-        zone_index: &default_zones().0,
-        zone_key: &default_zones().1,
+        zone_index: &default_zones(txn).0,
+        zone_key: &default_zones(txn).1,
         narrowed_arg_zones: None,
         provenance: ProvenanceRules::default(),
         sub: Subject::parse(sub).unwrap(),

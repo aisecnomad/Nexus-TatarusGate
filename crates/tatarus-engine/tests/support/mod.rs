@@ -9,8 +9,8 @@
     clippy::too_many_arguments
 )]
 
-use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tatarus_core::{
     ActionClass, ActionClasses, AutonomyLevel, BackendName, DataZone, Effect, EnforcementMode,
@@ -131,12 +131,12 @@ pub(crate) fn zone_key() -> HmacKey {
     HmacKey::from_secret(&Secret::new(&[0x42; 32]))
 }
 
-/// An ephemeral-workload zone index keyed with `key` that has seen
+/// An ephemeral-workload zone index for `txn`, keyed with `key`, that has seen
 /// [`TRUSTED_MEMO`] as Zone 2 and, when `with_untrusted` is set,
 /// [`UNTRUSTED_MEMO`] as Zone 3. With no Zone 3 sighting the index gives an
 /// unmatched value Zone 2; with one, it gives Zone 3.
-pub(crate) fn zone_index(key: &HmacKey, with_untrusted: bool) -> ArgZoneIndex {
-    let mut index = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+pub(crate) fn zone_index(key: &HmacKey, txn: &Txn, with_untrusted: bool) -> ArgZoneIndex {
+    let mut index = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, txn.clone(), key);
     index.index_value(
         key,
         TRUSTED_MEMO,
@@ -156,16 +156,23 @@ pub(crate) fn zone_index(key: &HmacKey, with_untrusted: bool) -> ArgZoneIndex {
     index
 }
 
-/// The zone index and key that [`make_request`] borrows for `'static`, so that
-/// a request can be built from borrowed schema, trace and txn alone. Tests that
-/// need a different index build one with [`zone_index`] and set
+/// The zone index of `txn` and its key, which [`make_request`] borrows for
+/// `'static`, so that a request can be built from borrowed schema, trace and
+/// txn alone. An index is bound to its tree, so there is one per txn, made on
+/// first use and kept for the rest of the test run. Tests that need a
+/// different index build one with [`zone_index`] and set
 /// `EngineCallRequest::zone_index` / `zone_key` on the returned request.
-pub(crate) fn default_zones() -> &'static (ArgZoneIndex, HmacKey) {
-    static ZONES: OnceLock<(ArgZoneIndex, HmacKey)> = OnceLock::new();
-    ZONES.get_or_init(|| {
+pub(crate) fn default_zones(txn: &Txn) -> &'static (ArgZoneIndex, HmacKey) {
+    type Zones = &'static (ArgZoneIndex, HmacKey);
+    static ZONES: OnceLock<Mutex<BTreeMap<Txn, Zones>>> = OnceLock::new();
+    let mut zones = ZONES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    zones.entry(txn.clone()).or_insert_with(|| {
         let key = zone_key();
-        let index = zone_index(&key, false);
-        (index, key)
+        let index = zone_index(&key, txn, false);
+        Box::leak(Box::new((index, key)))
     })
 }
 
@@ -204,8 +211,8 @@ pub(crate) fn make_request<'a>(
         },
         schema,
         raw_arguments_json: raw_args,
-        zone_index: &default_zones().0,
-        zone_key: &default_zones().1,
+        zone_index: &default_zones(txn).0,
+        zone_key: &default_zones(txn).1,
         narrowed_arg_zones: None,
         provenance: ProvenanceRules::default(),
         sub: Subject::parse(sub).unwrap(),

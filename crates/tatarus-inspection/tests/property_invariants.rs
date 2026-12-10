@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;
-use tatarus_core::{DataZone, TaintFlags};
+use tatarus_core::{DataZone, TaintFlags, Txn};
 use tatarus_crypto::{HmacKey, Secret};
 use tatarus_inspection::{
     ArgZoneIndex, BlockProvenanceTracker, DEFAULT_MAX_BUFFERED_RESPONSE_BYTES, InspectionAction,
@@ -136,7 +136,12 @@ proptest! {
         prop_assert_eq!(attr.zone, z1.combine(z2));
 
         // In ArgZoneIndex, unmatched values on SingleUser/SharedMutable are ALWAYS Zone 3.
-        let mut idx = ArgZoneIndex::new(WorkloadIsolation::SingleUser, 32);
+        let mut idx = ArgZoneIndex::new(
+            WorkloadIsolation::SingleUser,
+            32,
+            Txn::parse("del-00000000-0000-4000-8000-000000000033").unwrap(),
+            &key,
+        );
         idx.observe_tree_zone(z1);
         let res = idx.resolve(&key, &content, ValueKind::Generic);
         prop_assert_eq!(res.effective_zone, DataZone::Zone3);

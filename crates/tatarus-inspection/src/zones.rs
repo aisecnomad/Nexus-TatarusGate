@@ -23,8 +23,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tatarus_core::provenance::{Origin, Provenance};
-use tatarus_core::{DataZone, Sha256Digest, TaintFlags};
-use tatarus_crypto::{HmacKey, hmac_sha256_fields};
+use tatarus_core::{DataZone, Sha256Digest, TaintFlags, Txn};
+use tatarus_crypto::{HmacKey, constant_time_eq, hmac_sha256_fields};
 
 use crate::normalize::{
     MAX_NORMALIZE_BYTES, has_stealth_chars, normalize_for_block_provenance,
@@ -488,12 +488,42 @@ impl IndexedEntry {
     }
 }
 
+/// Domain of the digest that names the key an [`ArgZoneIndex`] was built
+/// under. The digest is keyed, so it says nothing about the key to anyone who
+/// does not hold it.
+const INDEX_KEY_DOMAIN: &[u8] = b"tatarusgate/inspection/arg-zone-index/key/v1";
+
+/// The digest that names `key` in an [`ArgZoneIndex`].
+fn index_key_fingerprint(key: &HmacKey) -> [u8; 32] {
+    hmac_sha256_fields(key, &[INDEX_KEY_DOMAIN])
+}
+
 /// Keyed-HMAC argument-origin index for one delegation tree (`INS-077..095`).
 ///
 /// Stores only 32-byte HMAC-SHA-256 digests of normalised values — never
 /// plaintext values (`INS-088`) — and enforces all anti-laundering,
 /// confusable-spoof detection, and bounded-capacity invariants.
+///
+/// # Bound to one tree and one key
+///
+/// An index is built for one delegation tree ([`ArgZoneIndex::tree`]) under
+/// one keyed-digest key, both fixed by [`ArgZoneIndex::new`]. Sightings of one
+/// tree say nothing about the values of another, and digests made under one
+/// key match nothing made under another, so a mix-up must not pass silently:
+///
+/// - a registration or sighting under any other key is not recorded, and it
+///   spoils the index for good: from then on [`ArgZoneIndex::is_bound_to`] is
+///   `false` for every tree and key, and the Engine refuses every call that
+///   presents the index;
+/// - [`ArgZoneIndex::resolve`] under any other key, or on a spoiled index,
+///   answers Zone 3 with no origin, whatever was indexed.
+///
+/// The Engine checks [`ArgZoneIndex::is_bound_to`] against the call's own
+/// tree and key before it reads the index.
 pub struct ArgZoneIndex {
+    tree: Txn,
+    key_fingerprint: [u8; 32],
+    spoiled: bool,
     isolation: WorkloadIsolation,
     max_entries: usize,
     least_trusted_tree_zone: DataZone,
@@ -507,6 +537,8 @@ pub struct ArgZoneIndex {
 impl fmt::Debug for ArgZoneIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ArgZoneIndex")
+            .field("tree", &self.tree)
+            .field("spoiled", &self.spoiled)
             .field("isolation", &self.isolation)
             .field("max_entries", &self.max_entries)
             .field("least_trusted_tree_zone", &self.least_trusted_tree_zone)
@@ -519,10 +551,15 @@ impl fmt::Debug for ArgZoneIndex {
 }
 
 impl ArgZoneIndex {
-    /// Creates an empty index for a delegation tree.
+    /// Creates an empty index for the delegation tree `tree`, whose digests
+    /// are made under `key`. Every later call that takes a key must pass this
+    /// one; see the type's documentation for what happens otherwise.
     #[must_use]
-    pub fn new(isolation: WorkloadIsolation, max_entries: usize) -> Self {
+    pub fn new(isolation: WorkloadIsolation, max_entries: usize, tree: Txn, key: &HmacKey) -> Self {
         Self {
+            tree,
+            key_fingerprint: index_key_fingerprint(key),
+            spoiled: false,
             isolation,
             max_entries,
             least_trusted_tree_zone: DataZone::Zone1,
@@ -532,6 +569,35 @@ impl ArgZoneIndex {
             schema_or_prompt_literals: HashSet::new(),
             tenant_forced_zone3: HashSet::new(),
         }
+    }
+
+    /// The delegation tree this index was built for.
+    #[must_use]
+    pub const fn tree(&self) -> &Txn {
+        &self.tree
+    }
+
+    /// Whether this index may be read for a call of `tree` whose digests are
+    /// made under `key`: it was built for that tree under that key, and no
+    /// registration or sighting under another key has spoiled it.
+    #[must_use]
+    pub fn is_bound_to(&self, tree: &Txn, key: &HmacKey) -> bool {
+        !self.spoiled && self.tree == *tree && self.holds_key(key)
+    }
+
+    /// Whether `key` is the key this index was built under.
+    fn holds_key(&self, key: &HmacKey) -> bool {
+        constant_time_eq(&index_key_fingerprint(key), &self.key_fingerprint)
+    }
+
+    /// Admits a registration or sighting under `key`: `true` when `key` is the
+    /// index's own; otherwise the index is spoiled and nothing is recorded.
+    fn admit(&mut self, key: &HmacKey) -> bool {
+        if self.holds_key(key) {
+            return true;
+        }
+        self.spoiled = true;
+        false
     }
 
     /// Number of keyed identifier digests currently indexed.
@@ -555,6 +621,9 @@ impl ArgZoneIndex {
     /// description/schema so that matching it (or any confusable/case variant)
     /// can NEVER confer Zone 1 or Zone 2 standing (`INS-094`).
     pub fn register_schema_or_prompt_literal(&mut self, key: &HmacKey, raw: &str, kind: ValueKind) {
+        if !self.admit(key) {
+            return;
+        }
         if let Some(strict) = normalize_for_trust_index(raw, kind)
             && !strict.is_empty()
         {
@@ -573,6 +642,9 @@ impl ArgZoneIndex {
     /// Indexes both the strict canonical form and the confusable-folded skeleton
     /// so homoglyph, case, or stealth-char variants cannot evade forced Zone 3.
     pub fn register_tenant_forced_zone3(&mut self, key: &HmacKey, raw: &str, kind: ValueKind) {
+        if !self.admit(key) {
+            return;
+        }
         if let Some(strict) = normalize_for_trust_index(raw, kind)
             && !strict.is_empty()
         {
@@ -590,7 +662,8 @@ impl ArgZoneIndex {
     ///
     /// Returns `false` if the index is already at `max_entries` and `raw` is a
     /// new value (which is dropped and will count as unmatched on resolution),
-    /// or if `raw` fails strict canonicalisation for `Zone1`/`Zone2`.
+    /// if `raw` fails strict canonicalisation for `Zone1`/`Zone2`, or if `key`
+    /// is not the index's own (which spoils the index).
     ///
     /// A Zone 2 or Zone 3 sighting is labelled by its zone alone, with no
     /// origin ([`Provenance::from_zone`]). A label with no origin is never
@@ -630,6 +703,9 @@ impl ArgZoneIndex {
         label: &Provenance,
         from_pasted_or_unattested: bool,
     ) -> bool {
+        if !self.admit(key) {
+            return false;
+        }
         let zone = label.zone();
         self.observe_tree_zone(zone);
         if raw.len() > MAX_NORMALIZE_BYTES {
@@ -695,8 +771,22 @@ impl ArgZoneIndex {
     }
 
     /// Resolves the [`ArgZoneResolution`] of a tool-call argument (`INS-078..095`).
+    ///
+    /// Under a key that is not the index's own, or on a spoiled index, every
+    /// value resolves to Zone 3 with no origin.
     #[must_use]
     pub fn resolve(&self, key: &HmacKey, raw: &str, kind: ValueKind) -> ArgZoneResolution {
+        if self.spoiled || !self.holds_key(key) {
+            return ArgZoneResolution {
+                effective_zone: DataZone::Zone3,
+                all_seen_zones: BTreeSet::new(),
+                from_pasted_or_unattested: false,
+                forced_zone3: false,
+                ineligible_for_trust_inheritance: true,
+                confusable_of_trusted_value: false,
+                provenance: Provenance::from_zone(DataZone::Zone3),
+            };
+        }
         let strict_norm = normalize_for_trust_index(raw, kind);
         let skel = normalize_for_skeleton(raw, kind);
         let skel_digest = (!skel.is_empty()).then(|| keyed_arg_digest(key, &skel));
@@ -970,6 +1060,113 @@ mod tests {
         HmacKey::from_secret(&Secret::new(&[0x42; 32]))
     }
 
+    fn test_tree() -> Txn {
+        Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap()
+    }
+
+    fn other_tree() -> Txn {
+        Txn::parse("del-00000000-0000-4000-8000-000000000002").unwrap()
+    }
+
+    fn other_key() -> HmacKey {
+        HmacKey::from_secret(&Secret::new(&[0x43; 32]))
+    }
+
+    /// An index holding `value` as a Zone 2 sighting and `forced` on the
+    /// tenant's forced-Zone-3 list, for the binding tests.
+    fn bound_index(value: &str, forced: &str) -> ArgZoneIndex {
+        let key = test_key();
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, test_tree(), &key);
+        assert!(idx.index_value(&key, value, ValueKind::Identifier, DataZone::Zone2, false));
+        idx.register_tenant_forced_zone3(&key, forced, ValueKind::Identifier);
+        idx
+    }
+
+    #[test]
+    fn an_index_is_bound_to_the_tree_and_key_it_was_built_for() {
+        let idx = bound_index("billing@acme.com", "attacker@evil.example");
+        assert_eq!(idx.tree(), &test_tree());
+        assert!(idx.is_bound_to(&test_tree(), &test_key()));
+        assert!(!idx.is_bound_to(&other_tree(), &test_key()));
+        assert!(!idx.is_bound_to(&test_tree(), &other_key()));
+        assert!(!idx.is_bound_to(&other_tree(), &other_key()));
+        // The binding is not in the debug form beyond the tree.
+        assert!(!format!("{idx:?}").contains("fingerprint"));
+    }
+
+    #[test]
+    fn resolving_under_another_key_answers_zone_3_with_no_origin() {
+        let idx = bound_index("billing@acme.com", "attacker@evil.example");
+        let own = idx.resolve(&test_key(), "billing@acme.com", ValueKind::Identifier);
+        assert_eq!(own.effective_zone, DataZone::Zone2);
+        let foreign = idx.resolve(&other_key(), "billing@acme.com", ValueKind::Identifier);
+        assert_eq!(foreign.effective_zone, DataZone::Zone3);
+        assert!(foreign.provenance.origins().is_empty());
+        assert_eq!(foreign.provenance.zone(), DataZone::Zone3);
+        assert!(foreign.all_seen_zones.is_empty());
+        assert!(foreign.ineligible_for_trust_inheritance);
+    }
+
+    #[test]
+    fn a_registration_under_another_key_is_not_recorded_and_spoils_the_index() {
+        // A forced-Zone-3 entry made under the wrong key would match nothing the
+        // Engine looks up, so a value the tenant distrusts would keep the zone
+        // of its sightings. Instead the index refuses the entry and is spoiled.
+        let key = test_key();
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, test_tree(), &key);
+        assert!(idx.index_value(
+            &key,
+            "billing@acme.com",
+            ValueKind::Identifier,
+            DataZone::Zone2,
+            false
+        ));
+        idx.register_tenant_forced_zone3(&other_key(), "billing@acme.com", ValueKind::Identifier);
+        assert!(!idx.is_bound_to(&test_tree(), &key));
+        let spoiled = idx.resolve(&key, "billing@acme.com", ValueKind::Identifier);
+        assert_eq!(spoiled.effective_zone, DataZone::Zone3);
+        assert!(!spoiled.forced_zone3, "the foreign entry was not recorded");
+
+        // Every keyed mutation spoils it the same way, and records nothing.
+        for spoil in [
+            (|idx: &mut ArgZoneIndex| {
+                idx.register_schema_or_prompt_literal(
+                    &other_key(),
+                    "x-literal",
+                    ValueKind::Generic,
+                );
+            }) as fn(&mut ArgZoneIndex),
+            |idx| {
+                assert!(!idx.index_value(
+                    &other_key(),
+                    "other@acme.com",
+                    ValueKind::Identifier,
+                    DataZone::Zone1,
+                    false
+                ));
+            },
+            |idx| {
+                assert!(!idx.index_labeled(
+                    &other_key(),
+                    "other@acme.com",
+                    ValueKind::Identifier,
+                    &Provenance::from_zone(DataZone::Zone2),
+                    false
+                ));
+            },
+        ] {
+            let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, test_tree(), &key);
+            spoil(&mut idx);
+            assert!(!idx.is_bound_to(&test_tree(), &key));
+            assert!(idx.is_empty());
+            assert_eq!(
+                idx.resolve(&key, "other@acme.com", ValueKind::Identifier)
+                    .effective_zone,
+                DataZone::Zone3
+            );
+        }
+    }
+
     #[test]
     fn block_attribution_defaults_to_zone3_on_alteration_or_unknown() {
         let key = test_key();
@@ -1056,7 +1253,7 @@ mod tests {
     #[test]
     fn arg_zone_index_enforces_normalization_anti_laundering_and_forced_zone3() {
         let key = test_key();
-        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 2_000);
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 2_000, test_tree(), &key);
         idx.observe_tree_zone(DataZone::Zone3);
 
         // Index formatted IBAN in Zone 2 and also seen in Zone 3.
@@ -1131,7 +1328,7 @@ mod tests {
         use tatarus_core::{OperationId, ToolName};
 
         let key = test_key();
-        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 2_000);
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 2_000, test_tree(), &key);
         let page = Origin::ToolResult {
             tool: ToolName::parse("fetch_page").unwrap(),
             call: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
@@ -1233,7 +1430,7 @@ mod tests {
         // A label with no origin is never Zone 1, so `index_value` names the one
         // origin Zone 1 content has; the label and the zone still agree.
         let key = test_key();
-        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, test_tree(), &key);
         assert!(idx.index_value(
             &key,
             "billing@acme.com",
@@ -1251,7 +1448,7 @@ mod tests {
 
         // Zone 2 and Zone 3 sightings by zone alone still name no origin.
         for zone in [DataZone::Zone2, DataZone::Zone3] {
-            let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+            let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, test_tree(), &key);
             assert!(idx.index_value(&key, "billing@acme.com", ValueKind::Identifier, zone, false));
             let res = idx.resolve(&key, "billing@acme.com", ValueKind::Identifier);
             assert_eq!(res.effective_zone, zone);
@@ -1261,7 +1458,7 @@ mod tests {
 
         // An origin-less Zone 1 label cannot be made to claim Zone 1 through
         // `index_labeled` either: it arrives as Zone 2.
-        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, test_tree(), &key);
         assert!(idx.index_labeled(
             &key,
             "billing@acme.com",

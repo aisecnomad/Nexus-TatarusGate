@@ -407,7 +407,9 @@ fn drive_call(call: &Call<'_>, slice: &mut Slice<'_>, expect: Expect) {
 fn slice<'a>(schema: &'a CompiledSchema, arguments: &'a [u8]) -> Slice<'a> {
     let secret = tatarus_crypto::Secret::new(&[0x42; 32]);
     let zone_key = HmacKey::from_secret(&secret);
-    let mut zone_index = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000010").unwrap();
+    let mut zone_index =
+        ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, txn.clone(), &zone_key);
     zone_index.index_value(
         &zone_key,
         "approved-customer-ticket-88412",
@@ -422,7 +424,7 @@ fn slice<'a>(schema: &'a CompiledSchema, arguments: &'a [u8]) -> Slice<'a> {
         ),
         schema,
         trace: TraceId::parse("0123456789abcdef0123456789abcdef").unwrap(),
-        txn: Txn::parse("del-00000000-0000-4000-8000-000000000010").unwrap(),
+        txn,
         arguments,
         zone_index,
         zone_key,

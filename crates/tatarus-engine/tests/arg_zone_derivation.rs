@@ -18,15 +18,15 @@ use support::{
     zone_index, zone_key,
 };
 use tatarus_core::{
-    ActionClass, Effect, Namespace, OperationId, Reason, Stage, Subject, TraceId, TrustDomain, Txn,
-    UnixMillis,
+    ActionClass, DataZone, Effect, Namespace, OperationId, Reason, Stage, Subject, TraceId,
+    TrustDomain, Txn, UnixMillis,
 };
 use tatarus_crypto::HmacKey;
 use tatarus_engine::{
     BudgetKey, BudgetLedger, DecisionEngine, EngineAllowed, EngineDecision, EvaluationOutput,
     NoOpAdvisor, RecordedOutcome, derive_arg_zones,
 };
-use tatarus_inspection::ArgZoneIndex;
+use tatarus_inspection::{ArgZoneIndex, ValueKind};
 use tatarus_policy::{
     ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleSource, BundleVersion, PlatformFloor, PolicySchema,
     PolicyStore, TeamPolicy,
@@ -148,12 +148,13 @@ impl Fixture {
 
     fn with(schema: CompiledSchema, engine: DecisionEngine, with_untrusted: bool) -> Self {
         let key = zone_key();
-        let index = zone_index(&key, with_untrusted);
+        let txn = Txn::parse("del-00000000-0000-4000-8000-000000000201").unwrap();
+        let index = zone_index(&key, &txn, with_untrusted);
         Self {
             schema,
             engine,
             trace: TraceId::parse("0123456789abcdef0123456789abcdef").unwrap(),
-            txn: Txn::parse("del-00000000-0000-4000-8000-000000000201").unwrap(),
+            txn,
             zones: (index, key),
             calls: 0,
         }
@@ -594,10 +595,15 @@ fn the_name_of_a_nested_member_the_schema_does_not_declare_is_labelled() {
 
     // The preview has no schema: every nested name is data.
     let key = zone_key();
-    let index = zone_index(&key, false);
+    let index = zone_index(&key, &preview_tree(), false);
     let preview = format!(r#"{{"d": {{"{UNTRUSTED_MEMO}": "{TRUSTED_MEMO}"}}}}"#);
     assert_eq!(
-        derive_arg_zones(preview.as_bytes(), &zone_index(&key, true), &key).unwrap(),
+        derive_arg_zones(
+            preview.as_bytes(),
+            &zone_index(&key, &preview_tree(), true),
+            &key
+        )
+        .unwrap(),
         json!({"d": 3})
     );
     let preview = format!(r#"{{"d": {{"{TRUSTED_MEMO}": "{TRUSTED_MEMO}"}}}}"#);
@@ -622,7 +628,7 @@ fn closed_schema_refuses_undeclared_arguments_through_gate_4_validation() {
 #[test]
 fn derive_arg_zones_preview_covers_every_member_and_refuses_non_objects() {
     let key = zone_key();
-    let index = zone_index(&key, true);
+    let index = zone_index(&key, &preview_tree(), true);
     let arguments = format!(
         r#"{{"a": "{TRUSTED_MEMO}", "b": "{UNTRUSTED_MEMO}", "c": 7, "d": {{"e": ["{TRUSTED_MEMO}", "{UNTRUSTED_MEMO}"]}}, "undeclared": "{TRUSTED_MEMO}"}}"#
     );
@@ -642,4 +648,48 @@ fn derive_arg_zones_preview_covers_every_member_and_refuses_non_objects() {
         derive_arg_zones(b"{", &index, &key),
         Err(Reason::InvalidArguments)
     );
+}
+
+/// The tree the preview tests build their zone indexes for. The preview reads
+/// an index directly and takes no tree, so any tree will do.
+fn preview_tree() -> Txn {
+    Txn::parse("del-00000000-0000-4000-8000-000000000299").unwrap()
+}
+
+/// A zone index built for another tree, under another key, or spoiled by a
+/// registration under another key is refused `policy_error` at Validate
+/// before anything is read from it, and an index bound to the call's own tree
+/// and key is read as before.
+#[test]
+fn a_zone_index_of_another_tree_or_key_refuses_the_call() {
+    let mut fx = Fixture::open(false);
+    let own_tree = fx.txn.clone();
+    let other_tree = Txn::parse("del-00000000-0000-4000-8000-000000000298").unwrap();
+    let other_key = || HmacKey::from_secret(&tatarus_crypto::Secret::new(&[0x43; 32]));
+
+    expect_allow(fx.call(&trusted_memo_args(), None));
+
+    // Another tree's index, with the right key.
+    fx.zones = (zone_index(&zone_key(), &other_tree, false), zone_key());
+    expect_validate_refusal(&fx.call(&trusted_memo_args(), None), Reason::PolicyError);
+
+    // This tree's index, presented with another key.
+    fx.zones = (zone_index(&zone_key(), &own_tree, false), other_key());
+    expect_validate_refusal(&fx.call(&trusted_memo_args(), None), Reason::PolicyError);
+
+    // This tree's index and key, after a sighting under another key spoiled it.
+    let mut spoiled = zone_index(&zone_key(), &own_tree, false);
+    spoiled.index_value(
+        &other_key(),
+        UNTRUSTED_MEMO,
+        ValueKind::Generic,
+        DataZone::Zone3,
+        false,
+    );
+    fx.zones = (spoiled, zone_key());
+    expect_validate_refusal(&fx.call(&trusted_memo_args(), None), Reason::PolicyError);
+
+    // And the bound index again: allowed.
+    fx.zones = (zone_index(&zone_key(), &own_tree, false), zone_key());
+    expect_allow(fx.call(&trusted_memo_args(), None));
 }

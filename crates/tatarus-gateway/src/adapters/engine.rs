@@ -140,12 +140,15 @@ pub struct PrincipalDefaults {
     pub key_custody: KeyCustody,
 }
 
+/// Entries of the per-call zone index. It holds no sighting today (see
+/// `decide`), so the bound only matters once tool results are ingested.
+const ZONE_INDEX_CAPACITY: usize = 64;
+
 /// What the engine adapter keeps per tool: its compiled input schema.
 type Schemas = BTreeMap<(BackendName, ToolName), CompiledSchema>;
 
 struct State {
     engine: DecisionEngine,
-    zone_index: ArgZoneIndex,
 }
 
 /// The [`PolicyEngine`] over a [`DecisionEngine`].
@@ -193,7 +196,6 @@ impl EnginePolicy {
         Ok(Self {
             state: Mutex::new(State {
                 engine: DecisionEngine::new(store, BudgetLedger::new(BudgetPolicy::default())),
-                zone_index: ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64),
             }),
             catalog,
             schemas,
@@ -256,8 +258,20 @@ impl PolicyEngine for EnginePolicy {
         };
         let operation_id = random_id(OperationId::from_random)?;
         let hold_ticket_id = random_id(TicketId::from_random)?;
+        // The gateway ingests no tool result yet, so no tree has sightings to
+        // index: each call gets an empty index bound to its own tree, and every
+        // value it carries is unmatched (Zone 3 here, since the tree's taint is
+        // Unknown). One index shared by every tree would let one tree's
+        // sightings vouch for another's values once ingestion is wired; the
+        // Engine refuses an index bound to any other tree or key.
+        let zone_index = ArgZoneIndex::new(
+            WorkloadIsolation::Ephemeral,
+            ZONE_INDEX_CAPACITY,
+            token.txn.clone(),
+            &self.zone_key,
+        );
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let State { engine, zone_index } = &mut *state;
+        let State { engine } = &mut *state;
         let call = EngineCallRequest {
             tenant_id: &self.tenant,
             trace_id: request.trace_id,
@@ -280,7 +294,7 @@ impl PolicyEngine for EnginePolicy {
             },
             schema,
             raw_arguments_json: request.arguments_json,
-            zone_index,
+            zone_index: &zone_index,
             zone_key: &self.zone_key,
             narrowed_arg_zones: None,
             provenance: ProvenanceRules::default(),

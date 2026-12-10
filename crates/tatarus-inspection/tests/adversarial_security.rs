@@ -41,6 +41,11 @@ fn hmac_key(seed: u8) -> HmacKey {
     HmacKey::from_secret(&Secret::new(&[seed; 32]))
 }
 
+/// The delegation tree the zone indexes of these tests are built for.
+fn tree() -> Txn {
+    Txn::parse("del-00000000-0000-4000-8000-000000000051").unwrap()
+}
+
 fn default_pin() -> DetectorPin {
     DetectorPin::new("local-detectors", "1.0.0", "norm-v1", 5_000, 8_000).unwrap()
 }
@@ -192,7 +197,7 @@ fn pasted_demotion_demotes_pasted_and_unattested_while_preserving_typed_zone2() 
 #[test]
 fn arg_zones_blocks_laundering_via_short_values_padded_scalars_schema_literals_and_overflow() {
     let key = hmac_key(3);
-    let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 4);
+    let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 4, tree(), &key);
     idx.observe_tree_zone(DataZone::Zone3);
 
     // Normalised URL and path match across reformatting.
@@ -246,7 +251,7 @@ fn arg_zones_blocks_laundering_via_short_values_padded_scalars_schema_literals_a
     assert!(overflowed.all_seen_zones.is_empty());
 
     // Schema literal exclusion prevents laundering.
-    let mut idx2 = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+    let mut idx2 = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, tree(), &key);
     idx2.observe_tree_zone(DataZone::Zone3);
     idx2.register_schema_or_prompt_literal(&key, "EXAMPLE-ACCOUNT-123456", ValueKind::Identifier);
     idx2.index_value(
@@ -1046,7 +1051,7 @@ fn auditor_response_truncates_multibyte_short_reason_by_utf8_bytes() {
 fn confusable_case_and_stealth_variants_never_inherit_zone1_or_zone2_trust() {
     // TG-AUD-001, AG-AUD-010, #87-L1, NTG-SWARM-042
     let key = hmac_key(0x51);
-    let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+    let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, tree(), &key);
 
     assert!(idx.index_value(
         &key,
@@ -1116,7 +1121,7 @@ fn confusable_case_and_stealth_variants_never_inherit_zone1_or_zone2_trust() {
 fn fresh_index_ineligible_and_unmatched_arguments_never_promote_to_zone1() {
     // #87-M1: Fresh ArgZoneIndex before any Zone 3 observation.
     let key = hmac_key(0x52);
-    let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+    let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64, tree(), &key);
     idx.register_schema_or_prompt_literal(&key, "DEFAULT_ACCOUNT_ID", ValueKind::Identifier);
 
     // Short (<4 chars), low-entropy boolean/digit, schema literal, and oversized values MUST be Zone 3.

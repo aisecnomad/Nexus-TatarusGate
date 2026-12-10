@@ -276,12 +276,13 @@ impl Fixture {
     fn with(schema: CompiledSchema, store: PolicyStore, with_untrusted: bool) -> Self {
         let engine = DecisionEngine::new(store, BudgetLedger::default());
         let key = zone_key();
-        let index = zone_index(&key, with_untrusted);
+        let txn = Txn::parse("del-00000000-0000-4000-8000-000000000301").unwrap();
+        let index = zone_index(&key, &txn, with_untrusted);
         Self {
             schema,
             engine,
             trace: TraceId::parse("0123456789abcdef0123456789abcdef").unwrap(),
-            txn: Txn::parse("del-00000000-0000-4000-8000-000000000301").unwrap(),
+            txn,
             index,
             key,
             calls: 0,
