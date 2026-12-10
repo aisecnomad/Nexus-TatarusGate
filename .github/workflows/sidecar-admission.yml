@@ -38,3 +38,4 @@ jobs:
           kubectl --kubeconfig "$config" --context "kind-$name" --namespace tatarus-sidecar-pilot \
             wait --for=create serviceaccount/default --timeout=45s
           python3 -I deploy/sidecar/check_admission.py "$config" "kind-$name"
+          python3 -I deploy/sidecar/check_traffic.py "$config" "kind-$name"

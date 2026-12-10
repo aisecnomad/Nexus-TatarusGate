@@ -24,8 +24,11 @@ unrestricted pod egress.
 
 The admission rehearsal runs on a fresh kind cluster. It checks a permitted
 pod and five refused configurations through the API server, confirms the stored
-policy, and checks that the dry runs created zero pods. It does not measure
-packet enforcement. Record a separate run on each supported CNI, including
+policy, and checks that the dry runs created zero pods. The traffic rehearsal then uses disposable non-root pods and the cluster's
+kindnet CNI. It compares eight control connections with one permitted connection
+and three denied connections from the pilot (wrong port, pod label or namespace).
+It records the CNI image and exercises IPv4 pod IPs. Service VIPs, IPv6 and
+production CNI configurations need their own evidence. Also record
 destination mTLS checks, sidecar-only identity and sockets, separate OS users,
 redirection before startup, and traffic observed at the enforcement point.
 Until that evidence exists the sidecar remains cooperative.
