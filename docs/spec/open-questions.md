@@ -40,6 +40,10 @@ The specification depends on material it names and does not contain, and it leav
 
 **C-17. Where the Engine runs.** The source says the Engine is a separate process on a local socket with a peer-credential check. Subsequent session vote `V7` (`Library`) and [ADR 0018](../adr/0018-the-decision-path-is-a-library.md) ([Deviations D1–D2](../kernel/deviations.md)) settled that the decision path is built as a shared Rust library (`tatarus-pep`/`tatarus-engine`), while whether production deployments isolate the Engine behind a local socket or link it in process for Standalone remains a deployment/specification choice.
 
+## Amended by a decision record
+
+**C-18. Two guarantees.** The source's guarantee table reads "Untrusted content cannot instruct" and "Anything can be stopped". The first depends on detection, which the source itself says is not the security boundary. The second has a bound at the resource that the source states only in its kill-drill section. [ADR 0027](../adr/0027-release-1a-is-one-qualified-path.md) rewords them as "Untrusted content cannot grant authority" and "New authority can be stopped, and an effect is bounded at the resource". Rows 3 and 5 of the published table carry that wording, and the line under the table gives the source's. No other sentence of the specification was changed for this. C-8 stays open.
+
 ## Owner decisions that are not specification defects
 
 These are not gaps in a sentence. They are choices only the maintainer can make.

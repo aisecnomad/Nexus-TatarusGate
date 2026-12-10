@@ -278,6 +278,91 @@ fn a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage() {
     }
 }
 
+/// An additive internal write: the one call the specification's ladder still
+/// runs on a live tree while the node is partitioned.
+fn internal_note() -> Target {
+    Target {
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+        effect: Effect::Additive,
+    }
+}
+
+#[test]
+fn a_node_with_a_stale_heartbeat_writes_nothing_however_small() {
+    let writer = call(Some(workload()), true, internal_note());
+    for stale in [
+        Freshness::Restricted,
+        Freshness::SustainedPartition,
+        Freshness::Contained,
+    ] {
+        // The ladder would let this write run until the node is contained.
+        // The path refuses it at gate 2, as an outage, and asks nobody else.
+        let script = Script {
+            revocation: copy_in(stale),
+            at_dispatch: copy_in(stale),
+            engine: Ok(allow(internal_note())),
+            ..Script::allowing()
+        };
+        let seen = refused(&writer, script);
+        assert_eq!(
+            seen,
+            local(
+                Reason::StaleFreshness,
+                Stage::VerifyTokens,
+                Budget::Untouched,
+                2
+            ),
+            "{stale:?}"
+        );
+        assert_eq!(seen.reason.http_status(), 503);
+
+        // The heartbeat went stale while the Engine worked: the write it
+        // allowed is not dispatched, and the Engine hears it was not sent.
+        let script = Script {
+            revocation: copy_in(Freshness::Fresh),
+            at_dispatch: copy_in(stale),
+            engine: Ok(allow(internal_note())),
+            ..Script::allowing()
+        };
+        assert_eq!(
+            refused(&writer, script),
+            Seen {
+                operation: Some(operation()),
+                ..after_engine(Reason::StaleFreshness, Stage::Dispatch)
+            },
+            "{stale:?}"
+        );
+
+        // A read on a live tree still runs.
+        let script = Script {
+            revocation: copy_in(stale),
+            at_dispatch: copy_in(stale),
+            ..Script::allowing()
+        };
+        let (verdict, _) = run(&ordinary_call(), script);
+        let Verdict::Forward(forward) = verdict else {
+            panic!("{stale:?}: {verdict:?}");
+        };
+        let _closed = forward.dispatch().1.not_sent();
+    }
+    // With a heartbeat inside the budget the same write is forwarded.
+    for fresh in [Freshness::Fresh, Freshness::Warning] {
+        let script = Script {
+            revocation: copy_in(fresh),
+            at_dispatch: copy_in(fresh),
+            engine: Ok(allow(internal_note())),
+            ..Script::allowing()
+        };
+        let (verdict, _) = run(&writer, script);
+        let Verdict::Forward(forward) = verdict else {
+            panic!("{fresh:?}: {verdict:?}");
+        };
+        assert_eq!(forward.target(), &internal_note());
+        let _closed = forward.dispatch().1.not_sent();
+    }
+}
+
 #[test]
 fn every_answer_of_admission_but_admitted_refuses_and_reserves_nothing() {
     let cases = [
@@ -406,7 +491,7 @@ fn an_allow_for_a_target_the_ladder_refuses_is_not_forwarded() {
     // gate 2 let the call through on a stale node. The Engine then resolved
     // a different one.
     for freshness in ALL_STATES {
-        if !the_table_says_it_runs(freshness, &harmless_tool(), true) {
+        if !the_path_lets_it_run(freshness, &harmless_tool(), true) {
             // Gate 2 already refuses the target the adapter read.
             let script = Script {
                 revocation: copy_in(freshness),
@@ -432,7 +517,7 @@ fn an_allow_for_a_target_the_ladder_refuses_is_not_forwarded() {
                 ..Script::allowing()
             };
             let (verdict, _) = run(&ordinary_call(), script.clone());
-            if the_table_says_it_runs(freshness, &resolved, true) {
+            if the_path_lets_it_run(freshness, &resolved, true) {
                 let Verdict::Forward(forward) = verdict else {
                     panic!("{freshness:?} {resolved:?}: {verdict:?}");
                 };
@@ -470,8 +555,8 @@ fn a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_re
                 };
                 // Each state is asked on its own: the call runs only if the
                 // table lets it run in both.
-                let runs = the_table_says_it_runs(at_gate_2, &resolved, true)
-                    && the_table_says_it_runs(now, &resolved, true);
+                let runs = the_path_lets_it_run(at_gate_2, &resolved, true)
+                    && the_path_lets_it_run(now, &resolved, true);
                 let (verdict, _) = run(&ordinary_call(), script.clone());
                 if runs {
                     let Verdict::Forward(forward) = verdict else {
@@ -1210,6 +1295,15 @@ fn the_table_says_it_runs(state: Freshness, target: &Target, tree_live: bool) ->
     }
 }
 
+/// What the enforcement point lets through: the table above, less every
+/// write on a node whose heartbeat is stale. The path has no partition mode
+/// (ADR 0027, decision 5), so a node that cannot see a kill writes nothing.
+fn the_path_lets_it_run(state: Freshness, target: &Target, tree_live: bool) -> bool {
+    the_table_says_it_runs(state, target, tree_live)
+        && (matches!(state, Freshness::Fresh | Freshness::Warning)
+            || target.effect == Effect::ReadOnly)
+}
+
 #[test]
 fn the_ladder_permits_exactly_what_the_specification_lists() {
     let mut checked = 0_u32;
@@ -1532,13 +1626,13 @@ fn every_step_allows(call: &Call<'_>, script: &Script) -> bool {
             let dispatch_tree_live = tree_live && current.tree_predates_heartbeat;
             script.echo
                 && !current.listed
-                && the_table_says_it_runs(view.freshness, &allowed.target, dispatch_tree_live)
-                && the_table_says_it_runs(current.freshness, &allowed.target, dispatch_tree_live)
+                && the_path_lets_it_run(view.freshness, &allowed.target, dispatch_tree_live)
+                && the_path_lets_it_run(current.freshness, &allowed.target, dispatch_tree_live)
         }
         Ok(EngineAnswer::Refuse(_) | EngineAnswer::Pause(_)) | Err(_) => false,
     };
     !view.listed
-        && the_table_says_it_runs(view.freshness, &call.target, tree_live)
+        && the_path_lets_it_run(view.freshness, &call.target, tree_live)
         && matches!(script.admission, Ok(AdmissionAnswer::Admitted(_)))
         && matches!(script.rules, Ok(RouteRules::Pass))
         && allowed_by_engine

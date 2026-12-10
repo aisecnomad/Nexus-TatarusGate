@@ -10,6 +10,8 @@ Every new tunable control ships off, runs in audit mode for two weeks, then enfo
 
 ## Current Status (`main@202b2b2`)
 
+> **These figures are not progress toward a release.** They count libraries merged, and a merged library is not a control. Per [ADR 0027](adr/0027-release-1a-is-one-qualified-path.md), progress toward Release 1a is the number of claims in the [release contract](release-contract.md) that have been shown on the deployed path. That number is 0 of 10. The phases below remain the build order.
+
 > Per Coordination Merge Ledger Rule 5, **code/library delivery** on `main` is tracked separately from **operational exit gates** (live 8-vCPU/3-AZ rigs, clusters, and independent reviews). See [`docs/traceability/coverage.md`](traceability/coverage.md) (`58.8%` component-level upper bound across 3,889 requirements) and [`docs/traceability/evidence.md`](traceability/evidence.md) (`342` requirements with test-backed entries).
 
 | Phase | Code / Library Status on `main` | Operational Exit Gate | Detailed Ledger |
@@ -268,10 +270,13 @@ Knowing what a release lacks matters as much as knowing what it delivers.
 
 ### Release 1a (after Phase 3a)
 
+Release 1a is one qualified path ([ADR 0027](adr/0027-release-1a-is-one-qualified-path.md)): one cluster, one trust domain, stock Envoy, buffered MCP `tools/call`, and a first-party connector with one internal read and one reversible write. What it promises is the [release contract](release-contract.md).
+
 - **No content inspection.** No classifiers, no spotlighting, no deep path
 - **No PII/secret detection or redaction.** Policy should limit external model routes to data the organisation already accepts sending
 - **No taint tracking beyond the static floor.** An agent whose tools combine a sensitive source, an external sink, and a Zone 3 source needs approval on its sinks for every tree
-- **Gateway mode only.** Fork and plain Envoy; no sidecar, middleware, or hook enforcement
+- **Gateway mode only, on stock Envoy.** The agentgateway fork is experimental until the path is qualified; no streaming, no arbitrary or provider-hosted tools, no sidecar, middleware, or hook enforcement
+- **No partition mode.** A write is refused once the node has lost its heartbeat for 5 seconds, with no override
 - **Restore-based recovery only.** No cross-region failover; a lost region is recovered by restore
 
 ### Release 1b (after Phase 3b)
