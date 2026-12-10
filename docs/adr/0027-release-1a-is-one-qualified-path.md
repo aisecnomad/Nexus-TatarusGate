@@ -78,10 +78,12 @@ Two rows of the guarantee table promise more than any mechanism delivers:
 ## Consequences
 
 - Nothing on `main` meets Decision 1 yet. The contract page says so claim by claim.
-- Decision 5 is not what the code does today. `Freshness::permits` in
-  `crates/tatarus-revocation/src/lib.rs` lets an additive internal write on a live tree run until
-  the node is `Contained`, 15 minutes after its last heartbeat. Until that changes, the contract
-  states the 15-minute figure.
+- Decision 5 is applied at the enforcement point. `tatarus-pep` uses
+  `Freshness::permits_without_stale_writes` at both of its revocation reads, so a write is refused
+  with 503 once the node is `Restricted`. `Freshness::permits` stays the specification's ladder,
+  under which an additive internal write on a live tree runs until the node is `Contained`, and
+  `tatarus-revocation-state` and the global tier still use it. That difference from the
+  specification is deviation D16.
 - Work on a second proxy, hosted tools or deep inspection does not move a contract claim. It can
   continue, marked experimental.
 - `docs/roadmap.md` keeps its phases as the build order. Its percentages are not progress toward

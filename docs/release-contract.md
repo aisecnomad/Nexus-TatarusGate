@@ -112,20 +112,20 @@ claimed.
 |---|---|---|
 | Last mint | After the kill is durable, no token is minted for the killed identity in the cluster where it was issued | A token minted for that identity after the commit |
 | Last dispatch, connected node | Under 1 s at the 99th percentile from the commit to the last dispatch intent, over every pair of drill and gateway in a rolling 30 days, with the slowest gateway published beside it | A drill pair outside the figure that was dropped, or a percentile over the bound |
-| Longest window, disconnected node | A node that has lost its heartbeat admits no high-impact call after 5 s, no write of any kind after 15 minutes, and nothing once its list cannot be verified | A new effect admitted by a disconnected node after the bound for its class |
+| Longest window, disconnected node | A node whose last heartbeat is 5 s old admits no write of any kind, no high-impact call and no new delegation, and starts no new tree. A read on a tree that was live before the heartbeat was lost continues. A node that has never verified a heartbeat admits nothing | A write, a high-impact call or a new tree admitted by a node whose last heartbeat is 5 s old or more |
 | At the resource | Nothing arrives at the backend later than the last dispatch above | A request counted by the fixture backend after that time |
 
 - Outside every figure: work the backend accepted before the kill. Token expiry does not undo a
   committed effect. The deployment record states, for the connector's backend, whether an accepted
   call can be cancelled.
-- Today: the freshness ladder is pinned by `crates/tatarus-revocation/tests/freshness.rs`. The
-  drills under `examples/` run on one machine and are rehearsals. No 30-day figure exists.
-- The 15-minute figure is what the code does, and is longer than the path should allow. ADR 0027
-  decides that a pilot write is refused as soon as the node is `Restricted`, 5 s after its last
-  heartbeat, with no partition mode and no override. `Freshness::permits` still lets an additive
-  internal write on a live tree run until the node is `Contained`. When that changes, the 15
-  minutes in the table becomes 5 s.
-- State: **Shown in a library** for the ladder. **Not met** for every measured figure.
+- Today: the 5 s rule is applied by `tatarus-pep` at both of its revocation reads and pinned by
+  `a_node_with_a_stale_heartbeat_writes_nothing_however_small` in
+  `crates/tatarus-pep/tests/fail_closed.rs`. The specification's ladder, which lets an additive
+  internal write on a live tree continue for 15 minutes, is kept as `Freshness::permits` and is
+  not what the path applies ([deviation D16](kernel/deviations.md)). It is pinned by
+  `crates/tatarus-revocation/tests/freshness.rs`. The drills under `examples/` run on one machine
+  and are rehearsals. No 30-day figure exists.
+- State: **Shown in a library** for the disconnected-node rule. **Not met** for every measured figure.
 
 ### RC-7. No record, no action
 

@@ -20,7 +20,7 @@ remain open (see [Phase 0](../phase-0.md), [Phase 1](../phase-1.md), and
 [Phase 2](../phase-2.md)).
 
 In the table below, historical ADR deviations are retained with their original
-decision records (`D1`–`D15`); see [traceability coverage](../traceability/coverage.md)
+decision records (`D1`–`D16`); see [traceability coverage](../traceability/coverage.md)
 and [evidence](../traceability/evidence.md) for current requirement-level scope.
 
 ## Where the implementation differs
@@ -42,6 +42,7 @@ and [evidence](../traceability/evidence.md) for current requirement-level scope.
 | D13 | Publish-time proofs by a solver. | `tatarus-pap` (merged in PR `#105`) implements publish-time Proofs 1–3 built directly on `tatarus-policy::evaluate`, plus floor forbid-only enforcement on load; full SMT solver verification remains future work. | Deterministic engine-backed proofs run in CI without an external solver dependency. | [0008](../adr/0008-policy-evaluation.md) |
 | D14 | JSON-RPC error `-32080` for refusals. | Emitted, from one constant. MCP 2026-07-28 reserves that range. | The product specification is the contract. | [0013](../adr/0013-mcp-mediation.md) |
 | D15 | The Core licence is MIT (capability table) and Apache-2.0 (licences section). | MIT. | The repository's `LICENSE` file (MIT; ADR 0016 pending maintainer confirmation). | [0016](../adr/0016-licence.md) |
+| D16 | At 5 s a Restricted gateway still serves additive internal writes on live trees, until it is Contained at 15 minutes (`REV-065`). | `tatarus-pep` forwards no write of any kind once the heartbeat is stale: a Restricted, sustained-partition or Contained node serves only internal reads on live trees (`Freshness::permits_without_stale_writes`, applied at both revocation reads). `Freshness::permits` is still the specification's ladder, and `tatarus-revocation-state` and the global tier still use it. | A node that cannot see a kill must not make an effect the kill was meant to stop. The Release 1a path has no partition mode and no override. | [0027](../adr/0027-release-1a-is-one-qualified-path.md) |
 
 ## What the specification asks for that is not built
 
