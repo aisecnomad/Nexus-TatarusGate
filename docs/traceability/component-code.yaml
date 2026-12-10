@@ -191,7 +191,14 @@ components:
       Registry admission & quarantine, policy canary rollback & Engine convergence). Held at
       level: none in this Rust crate map until coverage.py indexes Go packages alongside crates.'
   sandbox:
-    level: none
+    level: library
+    crates: [tatarus-sandbox]
+    note: 'Domain types and decision logic: profiles (runtime class, quotas, deadline,
+      propagation mode), egress rules (default-deny destination allowlist, DNS resolution
+      control), operation templates (method/host/path-prefix matching for outbound
+      requests), and pod lifecycle state machine (Pending->Running->Terminated, no restart).
+      24 tests. Deployment-level requirements (Kata/gVisor pods, network policies, SPIFFE
+      registration, image verification) need the sandbox controller and sidecar.'
   shim:
     level: none
   hook-daemon:
@@ -237,7 +244,11 @@ components:
   sdk:
     level: none
   behaviour-detector:
-    level: none
+    level: library
+    crates: [tatarus-behaviour-detector]
+    note: 'Fixed-threshold anomaly detection: step budget, call frequency, tool repetition,
+      loop detection, concurrency. Profile with conservative Release 1a defaults (200
+      calls/tree, 20/window, 10s window). Hourly control canary with 5 probes. 6 tests.'
   state-store:
     level: library
     crates:
