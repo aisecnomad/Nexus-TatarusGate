@@ -1,14 +1,7 @@
 name: Sidecar namespace admission
 on:
-  pull_request:
-    paths:
-      - 'deploy/sidecar/**'
-      - '.github/workflows/sidecar-admission.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'deploy/sidecar/**'
-      - '.github/workflows/sidecar-admission.yml'
+  workflow_call:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

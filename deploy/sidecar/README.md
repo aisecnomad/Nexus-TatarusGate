@@ -25,7 +25,7 @@ across matching policies. Before rollback, stop admission of new workloads
 and drain running workloads. Removing the last isolating policy can restore
 unrestricted pod egress.
 
-The admission rehearsal runs on a fresh kind cluster. It checks a permitted
+Verified CI runs the admission and traffic rehearsal on a fresh kind cluster. It checks a permitted
 pod and five refused configurations through the API server, confirms the stored
 policy, and checks that the dry runs created zero pods. The traffic rehearsal
 uses disposable non-root pods and the cluster's kindnet CNI. It tests both
