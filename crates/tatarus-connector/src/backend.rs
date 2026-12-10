@@ -115,7 +115,10 @@ impl MemoryBackend {
         record.check_bounds()?;
         let mut state = self.lock();
         let max_note = record.notes.iter().map(|n| n.id.0).max().unwrap_or(0);
-        state.next_note = state.next_note.max(max_note.saturating_add(1));
+        let next_note = max_note
+            .checked_add(1)
+            .ok_or(RecordError::NoteIdExhausted)?;
+        state.next_note = state.next_note.max(next_note);
         state.records.insert(record.id.clone(), record);
         Ok(())
     }
@@ -203,20 +206,27 @@ impl MemoryBackend {
             return Err(BackendError::Full);
         }
         let note_id = NoteId(state.next_note);
-        state.next_note = state.next_note.saturating_add(1);
         let note = Note {
             id: note_id,
             text,
             key,
         };
+        // Check the complete candidate before changing the record or journal.
+        // The stored body can expand sixfold when the socket serialises it.
+        let mut updated = state
+            .records
+            .get(id)
+            .cloned()
+            .ok_or(BackendError::NotFound)?;
+        updated.notes.push(note.clone());
+        updated.check_bounds().map_err(|_| BackendError::Full)?;
+        state.next_note = state.next_note.checked_add(1).ok_or(BackendError::Full)?;
         state.journal.push(JournalEntry {
             record: id.clone(),
             note: note.clone(),
             retracted: false,
         });
-        if let Some(record) = state.records.get_mut(id) {
-            record.notes.push(note);
-        }
+        state.records.insert(id.clone(), updated);
         Ok(Annotation {
             record: id.clone(),
             note: note_id,
@@ -337,6 +347,75 @@ mod tests {
             backend.annotate_now(&id("nope"), text("x"), key("k")),
             Err(BackendError::NotFound)
         );
+        assert!(backend.journal().is_empty());
+    }
+
+    #[test]
+    fn an_append_that_exceeds_the_wire_limit_changes_neither_record_nor_journal() {
+        let backend = MemoryBackend::new();
+        let record_id = id("control-heavy");
+        backend
+            .seed(Record {
+                id: record_id.clone(),
+                body: "\0".repeat(crate::record::MAX_RECORD_BODY_BYTES),
+                notes: Vec::new(),
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        let escaped = text(&"\t".repeat(crate::record::MAX_NOTE_BYTES));
+        backend
+            .annotate_now(&record_id, escaped.clone(), key("first"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let before = backend
+            .read_now(&record_id)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let journal = backend.journal();
+        let next_note = backend.lock().next_note;
+
+        assert_eq!(
+            backend.annotate_now(&record_id, escaped, key("overflow")),
+            Err(BackendError::Full)
+        );
+        assert_eq!(backend.read_now(&record_id), Ok(before.clone()));
+        assert_eq!(backend.journal(), journal);
+        assert_eq!(backend.lock().next_note, next_note);
+        assert!(
+            serde_json::to_vec(&before)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .len()
+                <= crate::uds::MAX_BODY_BYTES
+        );
+    }
+
+    #[test]
+    fn exhausted_seed_note_identifiers_cannot_be_reused() {
+        let backend = backend();
+        let record = |note_id| Record {
+            id: id("last-identifier"),
+            body: "record".to_owned(),
+            notes: vec![Note {
+                id: NoteId(note_id),
+                text: text("seed"),
+                key: key("seed"),
+            }],
+        };
+        let before = backend.lock().next_note;
+        assert_eq!(
+            backend.seed(record(u64::MAX)),
+            Err(RecordError::NoteIdExhausted)
+        );
+        assert_eq!(backend.lock().next_note, before);
+        assert_eq!(
+            backend.read_now(&id("last-identifier")),
+            Err(BackendError::NotFound)
+        );
+
+        let last = record(u64::MAX - 1);
+        backend.seed(last.clone()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            backend.annotate_now(&last.id, text("another"), key("another")),
+            Err(BackendError::Full)
+        );
+        assert_eq!(backend.read_now(&last.id), Ok(last));
         assert!(backend.journal().is_empty());
     }
 }

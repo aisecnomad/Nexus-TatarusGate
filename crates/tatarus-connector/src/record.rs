@@ -36,6 +36,9 @@ pub enum RecordError {
     /// More notes than a record holds.
     #[error("more notes than a record holds")]
     TooManyNotes,
+    /// A seed note identifier leaves no following identifier available.
+    #[error("the note identifier space is exhausted")]
+    NoteIdExhausted,
     /// A character outside the allowed set.
     #[error("a character outside the allowed set")]
     Character,
@@ -196,8 +199,9 @@ pub struct Record {
 }
 
 impl Record {
-    /// Checks the bounds a stored record keeps: the body within
-    /// [`MAX_RECORD_BODY_BYTES`] and at most [`MAX_NOTES_PER_RECORD`] notes.
+    /// Checks the body and note counts and the encoded response size against
+    /// the backend socket's read bound. Control characters in the body may
+    /// expand sixfold in JSON.
     /// The notes' own texts and keys were bounded when they were parsed.
     ///
     /// # Errors
@@ -208,6 +212,10 @@ impl Record {
         }
         if self.notes.len() > MAX_NOTES_PER_RECORD {
             return Err(RecordError::TooManyNotes);
+        }
+        let wire = serde_json::to_vec(self).map_err(|_| RecordError::TooLong)?;
+        if wire.len() > crate::uds::MAX_BODY_BYTES {
+            return Err(RecordError::TooLong);
         }
         Ok(())
     }
@@ -262,6 +270,26 @@ mod tests {
         let mut long = record;
         long.body.push('x');
         assert_eq!(long.check_bounds(), Err(RecordError::TooLong));
+    }
+
+    #[test]
+    fn a_record_with_sixfold_json_expansion_is_refused_if_it_exceeds_the_wire_limit() {
+        let record = Record {
+            id: RecordId::parse("control-heavy").unwrap_or_else(|e| panic!("{e}")),
+            body: "\0".repeat(MAX_RECORD_BODY_BYTES),
+            notes: (0..MAX_NOTES_PER_RECORD)
+                .map(|n| Note {
+                    id: NoteId(n as u64),
+                    text: NoteText::parse(&"\t".repeat(MAX_NOTE_BYTES))
+                        .unwrap_or_else(|e| panic!("{e}")),
+                    key: IdempotencyKey::parse(&format!("key-{n}"))
+                        .unwrap_or_else(|e| panic!("{e}")),
+                })
+                .collect(),
+        };
+        let wire = serde_json::to_vec(&record).unwrap_or_else(|e| panic!("{e}"));
+        assert!(wire.len() > crate::uds::MAX_BODY_BYTES);
+        assert_eq!(record.check_bounds(), Err(RecordError::TooLong));
     }
 
     #[test]
