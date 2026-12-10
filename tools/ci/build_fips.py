@@ -125,14 +125,13 @@ def verify_artifact(binary: Path, environment: dict[str, str]) -> None:
     if any(re.match(r"aws_lc_(?:fips_)?\d+_\d+_\d+_", symbol) for symbol in symbols):
         raise SystemExit("The binary links an additional AWS-LC implementation")
     startup = subprocess.run(
-        [str(binary), "--version"], env=environment, capture_output=True, text=True, check=False
+        [str(binary), "fips-status"], env=environment, capture_output=True, text=True, check=False
     )
     if startup.returncode:
         raise SystemExit(startup.stderr.strip() or f"FIPS startup exited {startup.returncode}")
-    if STARTUP_EVIDENCE not in startup.stderr.splitlines():
-        raise SystemExit("The binary did not report verified FIPS startup")
+    if startup.stderr or startup.stdout.splitlines() != [STARTUP_EVIDENCE]:
+        raise SystemExit("The binary did not report verified FIPS startup cleanly")
     print(startup.stdout.strip())
-    print(STARTUP_EVIDENCE)
 
 
 def module_environment(target: str) -> dict[str, str]:

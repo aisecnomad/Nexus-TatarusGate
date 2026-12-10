@@ -69,9 +69,9 @@ python3 -B tools/ci/build_fips.py --regression
 The builder stages the commit with the pinned FIPS dependency profile and
 checks the Rust binding checksums. It verifies the AWS-LC 4.0.0 source
 archive against the certificate's security policy before compiling the
-static module and generating bindings from the installed headers. The CLI verifies
-module mode, version, self-test and its
-rustls provider before handling a command.
+static module and generating bindings from the installed headers. The CLI checks
+module mode, version, self-test and its rustls provider before handling every
+command. Use `tatarusctl fips-status` to print the result for this build.
 
 The **Linux FIPS candidate** workflow records hosted build and regression
 evidence. Release 2 qualification also needs the deployment operating

@@ -40,6 +40,9 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the verified AWS-LC module version and startup self-test status.
+    #[cfg(feature = "fips")]
+    FipsStatus,
     /// Generate a local Ed25519 keypair without overwriting files.
     InitKey {
         #[arg(long)]
@@ -294,12 +297,15 @@ async fn main() -> Result<()> {
             tatarus_net::tls::fips_provider_enabled(),
             "TatarusGate TLS provider did not start in FIPS mode"
         );
-        eprintln!(
-            "AWS-LC FIPS {} startup checks passed",
-            tatarus_crypto::fips::MODULE_VERSION
-        );
     }
     match Args::parse().command {
+        #[cfg(feature = "fips")]
+        Command::FipsStatus => {
+            println!(
+                "AWS-LC FIPS {} startup checks passed",
+                tatarus_crypto::fips::MODULE_VERSION
+            );
+        }
         Command::InitKey { secret, public } => {
             ensure!(
                 !secret.exists() && !public.exists() && secret != public,
