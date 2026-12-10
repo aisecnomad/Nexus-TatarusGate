@@ -24,7 +24,11 @@ watermark in one transaction. Read `active_holds` after a lost acknowledgement.
 Apply `sql/discovery.sql` as the migration owner. The controller sets scanner,
 generation, backend count and mode. Give the mTLS writer `USAGE` on the schema,
 `SELECT` on both tables, `INSERT` on `hold`, and column-level `UPDATE` on only
-`scope.last_sequence`, `scope.last_seen` and `scope.frozen`.
+`scope.last_sequence`, `scope.last_seen`, `scope.frozen` and
+`scope.complete_generation`. When upgrading an existing ledger, apply
+`sql/discovery-complete-generation.sql` before the code rollout and grant the
+writer the new column. Existing scopes keep their sequence and holds. Each
+needs a complete scan for its current generation before promotion is enabled.
 
 ```sh
 cargo test --locked -p tatarus-governance
