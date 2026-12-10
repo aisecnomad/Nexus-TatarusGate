@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 use tatarus_revocation_state::revocation::{
-    Authority, AuthorityCapacity, Block, Kill, KillOrigin, KillRequest, Kind, Operation, Replica,
-    Selector,
+    Authority, AuthorityCapacity, Block, Kill, KillOrigin, KillRequest, Kind, MAX_TREE_LIFE_MS,
+    Operation, Replica, Selector, unix_ms,
 };
 use tatarus_revocation_state::signing_key_from_seed;
 use tempfile::tempdir;
@@ -513,5 +513,122 @@ fn the_reserve_is_the_operator_kills_a_journal_is_sure_to_take() -> Result<()> {
         authority.kill(operator(n))?;
     }
     assert!(authority.kill(operator(20)).is_err());
+    Ok(())
+}
+
+/// Repeated logouts for one user must not spend the tenant's automated cap.
+#[test]
+fn logout_churn_for_one_user_uses_one_automated_slot() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+    let cap = AuthorityCapacity::new(8, 3, 2)?;
+    {
+        let (mut authority, _, _) = open_with_cap(&path, cap)?;
+        let now = unix_ms()?;
+        for step in 1..=3 {
+            authority.kill(Kill::session_cutoff(
+                "tenant-a",
+                "alice",
+                "idp:okta",
+                "idp_session_revoked",
+                now.saturating_add(step * 1_000),
+            ))?;
+        }
+        assert_eq!(
+            authority.remaining_automated_slots_for_tenant("tenant-a"),
+            1,
+            "three cutoffs for one user occupy one slot"
+        );
+        authority.kill(Kill::automated(
+            user_selector("tenant-a", "bob"),
+            "idp:okta",
+            "idp_user_disabled",
+        ))?;
+        assert_eq!(
+            authority.remaining_automated_slots_for_tenant("tenant-a"),
+            0
+        );
+        assert!(
+            authority
+                .kill(Kill::automated(
+                    user_selector("tenant-a", "carol"),
+                    "idp:okta",
+                    "idp_user_disabled",
+                ))
+                .is_err()
+        );
+    }
+
+    let (reopened, _, _) = open_with_cap(&path, cap)?;
+    assert_eq!(reopened.remaining_automated_slots_for_tenant("tenant-a"), 0);
+    Ok(())
+}
+
+/// A cutoff that can no longer cover a live tree leaves the automated quota.
+#[test]
+fn a_cutoff_older_than_the_longest_tree_leaves_the_automated_quota() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+    let cap = AuthorityCapacity::new(6, 1, 2)?;
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+    let now = unix_ms()?;
+    let expired = now
+        .saturating_sub(MAX_TREE_LIFE_MS.saturating_add(1))
+        .max(1);
+    authority.kill(Kill::session_cutoff(
+        "tenant-a",
+        "alice",
+        "idp:okta",
+        "idp_session_revoked",
+        expired,
+    ))?;
+    assert_eq!(
+        authority.remaining_automated_slots_for_tenant("tenant-a"),
+        2
+    );
+    authority.kill(Kill::automated(
+        user_selector("tenant-a", "bob"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    authority.kill(Kill::automated(
+        user_selector("tenant-a", "carol"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    assert_eq!(
+        authority.remaining_automated_slots_for_tenant("tenant-a"),
+        0
+    );
+    // The cap is full, which is past the 80% alert.
+    assert!(authority.automated_quota_alert());
+    Ok(())
+}
+
+/// Crossing 80% of a tenant cap raises the quota alert.
+#[test]
+fn automated_quota_alerts_at_eighty_percent_of_a_tenant_cap() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.jsonl");
+    Authority::initialize(&path)?;
+    // Pool of 8, per-tenant cap of 5: four of five is 80%, three of five is not.
+    let cap = AuthorityCapacity::new(10, 2, 5)?;
+    let (mut authority, _, _) = open_with_cap(&path, cap)?;
+    for user in ["u1", "u2", "u3"] {
+        authority.kill(Kill::automated(
+            user_selector("tenant-a", user),
+            "idp:okta",
+            "idp_user_disabled",
+        ))?;
+    }
+    assert!(!authority.automated_quota_alert());
+    authority.kill(Kill::automated(
+        user_selector("tenant-a", "u4"),
+        "idp:okta",
+        "idp_user_disabled",
+    ))?;
+    assert!(authority.automated_quota_alert());
     Ok(())
 }
