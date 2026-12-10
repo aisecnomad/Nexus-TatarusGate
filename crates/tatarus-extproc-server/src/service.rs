@@ -298,10 +298,13 @@ fn check_response(outcome: CheckOutcome) -> CheckResponse {
                 code: rpc_code::OK,
                 message: String::new(),
             }),
+            // Envoy's ext_authz client copies the string `value` of these
+            // headers and never `raw_value`: a tag in `raw_value` arrives
+            // empty and every admitted call is then refused as untagged.
             http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
-                headers: vec![HeaderValueOption::overwrite(
+                headers: vec![HeaderValueOption::overwrite_text(
                     CallTag::HEADER,
-                    tag.to_hex().as_bytes(),
+                    &tag.to_hex(),
                 )],
                 headers_to_remove: remove_headers
                     .into_iter()
@@ -321,9 +324,15 @@ fn check_response(outcome: CheckOutcome) -> CheckResponse {
                     status: Some(HttpStatus {
                         code: i32::from(status.as_u16()),
                     }),
+                    // The refusal's headers are ASCII the MCP reply wrote
+                    // (`retry-after`, the content type); `value` is a string.
                     headers: headers
                         .iter()
-                        .map(|(k, v)| HeaderValueOption::overwrite(k.as_str(), v.as_bytes()))
+                        .filter_map(|(k, v)| {
+                            v.to_str()
+                                .ok()
+                                .map(|v| HeaderValueOption::overwrite_text(k.as_str(), v))
+                        })
                         .collect(),
                     body: String::new(),
                 })),
