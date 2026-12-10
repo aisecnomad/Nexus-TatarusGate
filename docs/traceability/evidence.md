@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-critical): 4 full and 342 partial, over 641 named tests.
+Branch `main`. 351 of 3,889 requirements have an entry (312 of 2,757 security-critical): 4 full and 347 partial, over 663 named tests.
 
 ## By section
 
@@ -33,12 +33,12 @@ Branch `main`. 346 of 3,889 requirements have an entry (307 of 2,757 security-cr
 | Revocation and kill switch | REV | 151 | 0 | 17 |
 | Key management | KEY | 146 | 0 | 9 |
 | Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 27 |
+| Observability and audit | OBS | 171 | 0 | 31 |
 | Deployment, availability and performance | DEP | 310 | 0 | 33 |
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 39 |
+| Roadmap | RMP | 171 | 0 | 40 |
 
 ## The entries
 
@@ -3526,6 +3526,73 @@ Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
 - `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
 
+### OBS-107: Receipts are kept 400 days by default
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Audit Ledger's retention decision (`LegalHolds::disposition` with `RetentionPeriods::DEFAULT`) keeps a receipt for 400 days, counted from the time the ledger stored it. A receipt stored exactly 400 days before the run is kept, with the last instant of its period named, and one a millisecond older may be deleted. A receipt stored after the run time is kept. The period can be set from 183 days to 100 years; a shorter or longer one is refused, naming the record class.
+
+**Does not show.** A store that deletes. The function decides, and nothing in the workspace calls it or removes a receipt. The period has no configuration key and no loader. Whether the default may be set below six months is open (`OBS-Q16`); the code refuses it.
+
+Tests:
+- `tatarus-audit-ledger::retention::a_record_is_kept_through_the_last_instant_of_its_period_and_not_after`
+- `tatarus-audit-ledger::retention::a_record_stored_after_the_run_time_is_kept`
+- `tatarus-audit-ledger::retention::evidence_cannot_be_set_to_expire_before_six_months`
+
+### OBS-108: Approvals and approval assertions are kept 400 days by default
+
+Partial; security-critical; components at level library.
+
+**Shows.** The same decision keeps an approval and an approval assertion for 400 days by default, to the millisecond on both sides of the edge. Assertions share the approvals' period, which is set apart from the receipts' period and under the same bounds of 183 days and 100 years.
+
+**Does not show.** The Token Service's side of the requirement and any store of approvals or assertions: nothing in the workspace asks this function about an approval record or deletes one.
+
+Tests:
+- `tatarus-audit-ledger::retention::a_record_is_kept_through_the_last_instant_of_its_period_and_not_after`
+- `tatarus-audit-ledger::retention::evidence_cannot_be_set_to_expire_before_six_months`
+
+### OBS-110: A legal hold suspends deletion for the subjects or trees it names
+
+Partial; security-critical; components at level library.
+
+**Shows.** A record whose subject or delegation tree a hold names is kept however far past its period it is, and the answer names the hold: the first by identifier when several apply. A record the hold does not name still expires. A record named by two holds is kept until both are lifted. A decision to delete carries the head of the hold statements it was made under, and a hold placed before the deletion is carried out withdraws it. A hold is not lifted when the Key Manager cannot sign the statement that lifts it. An order with a malformed identifier, a matter outside printable ASCII, an empty scope or more than 256 names is refused, as is a hold beyond 4,096 in force. A property test of 96 cases runs random sequences of placing and lifting against a plain model and checks which records are held after every step.
+
+**Does not show.** A retention run. No store asks this function before it deletes, so no deletion is suspended in a running ledger. Who may place or lift a hold: the specification names no role (`OBS-Q16`), the function records the operator the caller gives it and authorises no one. The suspension of a subject's erasure from memory, which the memory component owns. Persistence of the holds and the anchoring of their head outside the statements' store. The clock: the caller passes the time of the run, and a clock set forward makes records look older.
+
+Tests:
+- `tatarus-audit-ledger::retention::a_hold_keeps_the_subject_and_the_tree_it_names_and_lifting_releases_them`
+- `tatarus-audit-ledger::retention::a_record_named_by_two_holds_stays_held_until_both_are_lifted`
+- `tatarus-audit-ledger::retention::the_hold_named_is_the_first_by_identifier`
+- `tatarus-audit-ledger::retention::a_hold_placed_after_a_deletion_was_decided_stops_it`
+- `tatarus-audit-ledger::retention::a_record_with_no_subject_and_no_tree_is_decided_by_age_alone`
+- `tatarus-audit-ledger::retention::nothing_changes_when_the_key_manager_cannot_sign`
+- `tatarus-audit-ledger::retention::a_malformed_order_is_refused_and_leaves_no_statement`
+- `tatarus-audit-ledger::retention::the_number_of_holds_in_force_is_bounded`
+- `tatarus-audit-ledger::retention::holds_match_a_plain_model_and_replay_from_their_statements`
+- `tatarus-audit-ledger::lib::retention::tests::lifting_the_last_hold_on_a_name_drops_its_index_entry`
+
+### OBS-111: Placing or lifting a legal hold is receipted
+
+Partial; security-critical; components at level library.
+
+**Shows.** Placing a hold and lifting one each return a DSSE statement signed with the ledger's checkpoint root key under its own payload type, and neither takes effect unless the statement was signed. With the Key Manager unavailable, or failing or refusing the signature after it answered for the key, nothing is placed and nothing is lifted, and the caller is told which. The statement names the hold, its matter, the subjects and trees, the operator, the time, its position and the digest of the statement before it. A statement of exactly 47 KiB signs and one byte more is refused. The holds in force are rebuilt from the statements alone and equal the live set. Replay refuses a statement of another type, one signed by a key that is not a pinned ledger root or was not in force at its time, a payload not in canonical form, another ledger's statement, a gap, a reordering, a repeat, a lift of a hold not in force or described differently from its placing, a placing beyond 4,096 holds in force, and a chain that does not end at the head the caller anchored.
+
+**Does not show.** The statements are not appended to the receipt chain, stored or covered by a checkpoint: the function returns them to a caller that does not yet exist. The head is not anchored anywhere, so the refusal of a chain cut short is shown only against a head the test supplies. The statement has no schema file under `schemas/` and no reader outside this crate.
+
+Tests:
+- `tatarus-audit-ledger::retention::placing_and_lifting_each_leave_a_statement_signed_by_the_ledger`
+- `tatarus-audit-ledger::retention::nothing_changes_when_the_key_manager_cannot_sign`
+- `tatarus-audit-ledger::retention::a_signature_the_key_manager_fails_or_refuses_changes_nothing`
+- `tatarus-audit-ledger::retention::a_hold_too_large_to_attest_is_refused`
+- `tatarus-audit-ledger::retention::a_statement_exactly_at_the_size_bound_signs`
+- `tatarus-audit-ledger::retention::the_number_of_holds_in_force_is_bounded`
+- `tatarus-audit-ledger::retention::the_holds_in_force_are_rebuilt_from_the_statements`
+- `tatarus-audit-ledger::retention::a_chain_that_does_not_end_at_the_anchor_is_refused`
+- `tatarus-audit-ledger::retention::a_chain_with_a_statement_removed_reordered_or_repeated_is_refused`
+- `tatarus-audit-ledger::retention::a_signed_statement_that_does_not_follow_is_refused`
+- `tatarus-audit-ledger::retention::a_statement_the_ledger_did_not_sign_is_refused`
+- `tatarus-audit-ledger::retention::holds_match_a_plain_model_and_replay_from_their_statements`
+
 ### OBS-126: Trace baggage is never forwarded to an external destination
 
 Partial; security-critical; components at level library, primitives.
@@ -4529,6 +4596,19 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
+
+### RMP-075: Phase 3a delivers legal holds
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The Audit Ledger crate has legal holds as a library: a hold names subjects and delegation trees, suspends the deletion decision for their records, and is placed and lifted only with a signed statement from which the holds in force can be rebuilt.
+
+**Does not show.** Delivery. No service, console action or command places a hold, no store honours one, and the operations side of the requirement (who may order a hold, and the procedure) is not written. The memory component's suspension of erasure is separate work.
+
+Tests:
+- `tatarus-audit-ledger::retention::a_hold_keeps_the_subject_and_the_tree_it_names_and_lifting_releases_them`
+- `tatarus-audit-ledger::retention::placing_and_lifting_each_leave_a_statement_signed_by_the_ledger`
+- `tatarus-audit-ledger::retention::the_holds_in_force_are_rebuilt_from_the_statements`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

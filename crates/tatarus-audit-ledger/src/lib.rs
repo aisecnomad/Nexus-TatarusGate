@@ -35,6 +35,11 @@
 //!    under a ledger-signed statement that records who ordered it and when, keeping them as
 //!    evidence in the [`EvidencePack`] while the chain goes on.
 //!
+//! 7. **Decides what a retention run may delete, and keeps what a legal hold names**
+//!    ([`retention`], `OBS-107`, `OBS-108`, `OBS-110`, `OBS-111`): a hold is placed or lifted
+//!    only under a ledger-signed statement, the statements form a chain the holds are rebuilt
+//!    from, and a decision to delete names the hold history it was made under.
+//!
 //! # Security Invariants
 //!
 //! - **No `unsafe`, no panics, no lossy casts.** Enforced by workspace clippy/rust lints.
@@ -48,6 +53,7 @@ pub mod enrolment;
 pub mod integrity;
 pub mod merkle;
 pub mod reconcile_bridge;
+pub mod retention;
 
 pub use chain::{
     AuditLedger, CHECKPOINT_SCHEMA, ChainGap, CheckpointPayload, CheckpointStatus,
@@ -69,4 +75,11 @@ pub use merkle::{
 };
 pub use reconcile_bridge::{
     AuditAlert, AuditAlertKind, LedgerReconciliationReport, reconcile_ledger_and_wal,
+};
+pub use retention::{
+    ActiveHold, DeletionWarrant, Disposition, HoldAction, HoldError, HoldHead, HoldId, HoldOrder,
+    HoldScope, LEGAL_HOLD_PAYLOAD_TYPE, LEGAL_HOLD_SCHEMA, LegalHoldPayload, LegalHolds,
+    MAX_ACTIVE_HOLDS, MAX_HOLD_ID_LEN, MAX_HOLD_NAMES, MAX_HOLD_STATEMENT_PAYLOAD_BYTES,
+    MAX_MATTER_LEN, MAX_RETENTION, MIN_EVIDENCE_RETENTION, PeriodError, RecordClass,
+    RetentionPeriods, StoredRecord,
 };
