@@ -371,6 +371,9 @@ fn the_public_functions_are_exactly_these() {
         "verdict::Dispatched::operation",
         "verdict::Forward::dispatch",
         "verdict::Forward::operation",
+        // Reads the payload's SHA-256 and nothing else: the payload itself
+        // still leaves only through `dispatch`.
+        "verdict::Forward::payload_digest",
         "verdict::Forward::target",
         "verdict::Forward::watched",
         "verdict::Paused::refusal",

@@ -427,6 +427,7 @@ evidence:
   - tatarus-envoy::differential_replay::each_filter_strips_the_inbound_header_names_and_ext_proc_records_the_intent
   - tatarus-envoy::differential_replay::a_hop_budget_the_engine_target_cannot_spend_is_refused_before_the_intent
   - tatarus-envoy::differential_replay::a_binding_for_another_backend_is_refused_before_the_intent_and_the_exchange
+  - tatarus-envoy::differential_replay::the_intent_and_the_exchange_name_the_bytes_that_are_sent
   - tatarus-envoy::lib::headers::tests::credential_rejects_crlf_and_redacts_in_debug
   - tatarus-envoy::property_invariants::credential_rejects_control_or_whitespace_and_never_leaks_in_debug
   shows: 'After `Cleared::revocation` succeeds, `process_ext_proc_request` calls `TokenExchangePort` for
@@ -443,11 +444,15 @@ evidence:
     `process_ext_proc_request`. A call the Engine resolved to an agent with `hops_left` zero is refused
     `403 HopBudgetExhausted`, and any `hops_left` above the platform ceiling `403 PolicyError`, before the
     intent or the exchange, by the Engine''s target and not the adapter''s. `ExchangedCredential` is not `Clone`
-    (a `compile_fail` doctest) and has no equality.
+    (a `compile_fail` doctest) and has no equality. The intent and the exchange request both carry `request_digest`,
+    the SHA-256 of the body still sealed in the `Forward` (`Forward::payload_digest`), and it is the digest
+    of the body `EnvoyForward::dispatch` then hands over, through both entry points.
 
     '
   not_shown: 'Calling the production Token Service over mTLS and forwarding the mutated request through
-    a live Envoy proxy to a backend fixture. The binding''s audience is compared with the Registry audience
+    a live Envoy proxy to a backend fixture. No implementation of `DispatchIntentPort` or `TokenExchangePort`
+    in this repository writes `request_digest` to a signed record or hands it to the Token Service as
+    the operation binding; only test doubles implement the two ports. The binding''s audience is compared with the Registry audience
     the adapter''s `RouteAudiencePort` gives the call''s route, not with the Engine''s decision, because `tatarus_pep::Target`
     carries no audience; a lookup that itself answers the wrong audience is not caught. `hops_left` is the
     adapter''s and is not compared with the token, because `TokenFacts` carries no hop claim (the token exchange

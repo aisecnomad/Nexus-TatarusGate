@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use tatarus_core::{OperationId, Outcome, Reason, Refusal, Stage, TicketId, TraceId};
+use tatarus_core::{OperationId, Outcome, Reason, Refusal, Sha256Digest, Stage, TicketId, TraceId};
 
 use crate::call::{CallTag, Target};
 use crate::obligation::{Debt, Debtor, Duty, Handoff, Orphan, OrphanSink};
@@ -507,6 +507,27 @@ impl<P> Forward<P> {
         } = self;
         flight.obligation.payload_taken();
         (payload, Dispatched { flight })
+    }
+}
+
+impl<P: AsRef<[u8]>> Forward<P> {
+    /// The SHA-256 of the bytes [`Forward::dispatch`] will hand over.
+    ///
+    /// The durable dispatch intent and the request for the backend
+    /// credential are both written before the payload is taken. They name
+    /// the payload by this digest, so that a record or a credential made for
+    /// one body cannot be followed by the send of another: between this call
+    /// and [`Forward::dispatch`] nothing outside this crate can reach the
+    /// payload to change it. That holds for a `P` whose bytes do not change
+    /// behind a shared reference; a payload type with interior mutability
+    /// gives it up.
+    ///
+    /// The digest says nothing about the payload to a holder who cannot
+    /// guess it, and it does not release it: the call still has to be
+    /// dispatched and ended.
+    #[must_use]
+    pub fn payload_digest(&self) -> Sha256Digest {
+        tatarus_crypto::sha256(self.payload.as_ref())
     }
 }
 

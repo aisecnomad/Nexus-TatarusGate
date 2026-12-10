@@ -62,7 +62,10 @@
 //!    stale while the Engine worked, cannot carry a call past a stale node.
 //! 5. **This crate hands nothing over around a gate.** The payload leaves a
 //!    [`Forward`] only through [`Forward::dispatch`], with a [`Dispatched`]
-//!    value that must say how the send went. A [`Delivery`] is created only
+//!    value that must say how the send went. Before that a `Forward` gives
+//!    out only the payload's SHA-256 ([`Forward::payload_digest`]), which is
+//!    what a dispatch intent and a credential request are written with, so
+//!    that they name the bytes that are then sent. A [`Delivery`] is created only
 //!    by an explicit release at gate 8. The adapter itself built the payload
 //!    from the Engine's reply and holds the backend's raw response, so it
 //!    can still send or return either without this crate. What the types

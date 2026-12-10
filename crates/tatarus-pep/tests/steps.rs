@@ -19,7 +19,9 @@ use common::{
     copy_in, dangerous_tool, echo, edge_user, engine_then, facts, harmless_tool, operation,
     ordinary_call, trace, workload,
 };
-use tatarus_core::{ActionClass, ActionClasses, Effect, Outcome, Reason, Refusal, Stage};
+use tatarus_core::{
+    ActionClass, ActionClasses, Effect, Outcome, Reason, Refusal, Sha256Digest, Stage,
+};
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Answered, Authenticated, Budget, Cleared, Completion, Decider,
     Delivery, Dispatched, EchoedTag, EngineReply, Forward, Freshness, Orphan, Paused, PortFailure,
@@ -261,6 +263,33 @@ fn an_allow_with_the_calls_own_tag_is_forwarded() {
     let Verdict::Forward(forward) = engine_then(step, reply, copy_in(Freshness::Fresh)) else {
         panic!("not forwarded");
     };
+    let (payload, dispatched) = forward.dispatch();
+    assert_eq!(payload, PAYLOAD);
+    let _closed = dispatched.not_sent();
+}
+
+#[test]
+fn a_forward_names_its_payload_by_digest_without_handing_it_over() {
+    // Issue 244. The digest is what a dispatch intent and a credential
+    // request are written with before the payload is taken. The expected
+    // value is the payload's SHA-256 as `sha256sum` prints it, so that it
+    // does not come from the function under test.
+    let expected =
+        Sha256Digest::from_hex("1139f34bb188e9b0e4cd9c0eb496cef6201347593de3d7d8cd2de95ca2587b4e")
+            .unwrap();
+    let call = ordinary_call();
+    let step = admitted(&call);
+    let reply = Ok(EngineReply {
+        tag: echo(step.tag()),
+        answer: allow(harmless_tool()),
+    });
+    let Verdict::Forward(forward) = engine_then(step, reply, copy_in(Freshness::Fresh)) else {
+        panic!("not forwarded");
+    };
+    assert_eq!(forward.payload_digest(), expected);
+    // Asking twice changes nothing, and the forward is still whole: the
+    // payload it hands over is the one the digest was taken over.
+    assert_eq!(forward.payload_digest(), expected);
     let (payload, dispatched) = forward.dispatch();
     assert_eq!(payload, PAYLOAD);
     let _closed = dispatched.not_sent();

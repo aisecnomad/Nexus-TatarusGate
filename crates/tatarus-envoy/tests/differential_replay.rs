@@ -1721,3 +1721,103 @@ fn separator_and_cgi_spellings_are_stripped_by_both_filters_and_the_runner() {
     let (_reply, dispatched) = fwd.dispatch();
     assert!(dispatched.not_sent().take_debt().is_some());
 }
+
+/// Issue 244: the dispatch intent and the credential request both name the
+/// bytes that are then sent. The digest is taken from the sealed `Forward`,
+/// so no step between the Engine's allow and the dispatch can record one
+/// body and send another, through either entry point that runs `ext_proc`.
+#[test]
+fn the_intent_and_the_exchange_name_the_bytes_that_are_sent() {
+    struct RecordingIntent(Vec<Sha256Digest>);
+
+    impl DispatchIntentPort for RecordingIntent {
+        fn record_intent(&mut self, request: &DispatchIntentRequest<'_>) -> Port<()> {
+            self.0.push(request.request_digest);
+            Ok(())
+        }
+    }
+
+    struct RecordingExchange {
+        seen: Vec<Sha256Digest>,
+        inner: CountingExchange,
+    }
+
+    impl TokenExchangePort for RecordingExchange {
+        fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
+            self.seen.push(request.request_digest);
+            self.inner.exchange(request)
+        }
+    }
+
+    // Each body with its SHA-256 as `sha256sum` prints it, so that the
+    // expected value does not come from the function under test.
+    let other_body: &[u8] = br#"{"jsonrpc":"2.0","method":"tools/call","id":2}"#;
+    let cases = [
+        (
+            CANONICAL_BODY,
+            "3f3dca55529983621da877754735bb77fbab7a9862c9f1a0fc2f2bc4854089b1",
+        ),
+        (
+            other_body,
+            "c7b22d0d085c8302ef5270673c075e875641f43e95b5e3a0660b55232628aac6",
+        ),
+    ];
+    for (body, hex) in cases {
+        let expected = Sha256Digest::from_hex(hex).unwrap();
+        for split_filters in [false, true] {
+            let case = format!("body digest {hex}, split filters {split_filters}");
+            let call = sample_call(Some("tok"), true, true);
+            let mut ports = base_ports(true);
+            ports.engine = Ok(EngineOutcome::Allow {
+                operation: OperationId::from_random([0x33; 16]),
+                target: sample_target(true),
+                payload: body.to_vec(),
+                wrong_tag: false,
+            });
+            let mut intent = RecordingIntent(Vec::new());
+            let mut exchange = RecordingExchange {
+                seen: Vec::new(),
+                inner: CountingExchange::ok("digest-jwt"),
+            };
+            let outcome = if split_filters {
+                let ExtAuthzOutcome::Allow { admitted, .. } =
+                    check_ext_authz::<Vec<u8>, _>(&call, &inbound_headers(), &mut ports)
+                else {
+                    panic!("{case}: expected ext_authz to allow the call");
+                };
+                process_ext_proc_request(
+                    &call,
+                    admitted,
+                    &inbound_headers(),
+                    &valid_stream_settings(),
+                    &sample_binding(),
+                    &mut ports,
+                    &mut intent,
+                    &mut exchange,
+                )
+            } else {
+                run_envoy_request_path(
+                    &call,
+                    &inbound_headers(),
+                    &valid_stream_settings(),
+                    &sample_binding(),
+                    &mut ports,
+                    &mut intent,
+                    &mut exchange,
+                )
+            };
+            let ExtProcRequestOutcome::Forward(fwd) = outcome else {
+                panic!("{case}: expected the call to be forwarded");
+            };
+            assert_eq!(intent.0, [expected], "{case}: dispatch intent");
+            assert_eq!(exchange.seen, [expected], "{case}: token exchange");
+            let (reply, dispatched) = fwd.dispatch();
+            assert_eq!(
+                reply.body_replacement().as_slice(),
+                body,
+                "{case}: the body sent is the one the digest was taken over"
+            );
+            assert!(dispatched.not_sent().take_debt().is_some(), "{case}");
+        }
+    }
+}

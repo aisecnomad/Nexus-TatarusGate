@@ -131,6 +131,13 @@ pub struct TokenExchangeRequest<'a> {
     pub sender_cnf_thumbprint: &'a Sha256Digest,
     /// Remaining hop budget from the parent token.
     pub hops_left: u8,
+    /// SHA-256 of the body that will be sent upstream, the same value the
+    /// dispatch intent was recorded with
+    /// ([`DispatchIntentRequest::request_digest`]). An implementation hands
+    /// it to the Token Service with `operation`, which mints only for the
+    /// pair its durable intent holds, so a credential cannot be obtained for
+    /// a body other than the recorded one.
+    pub request_digest: Sha256Digest,
     /// Trace identifier of the call.
     pub trace_id: &'a TraceId,
 }
@@ -182,6 +189,11 @@ pub struct DispatchIntentRequest<'a> {
     pub caller: Option<&'a Caller>,
     /// Verified caller token facts (`txn` + `subject`), if any.
     pub token: Option<&'a TokenFacts>,
+    /// SHA-256 of the body that will be sent upstream if the call goes on,
+    /// taken from the sealed [`Forward`] ([`Forward::payload_digest`]): the
+    /// intent record's `request_digest`. It is the digest of the Engine's
+    /// payload as this adapter holds it, not of anything the caller sent.
+    pub request_digest: Sha256Digest,
     /// Trace identifier of the call.
     pub trace_id: &'a TraceId,
 }
@@ -628,6 +640,9 @@ fn hop_budget_refusal(target: &Target, hops_left: u8) -> Option<Reason> {
 ///   credentials are injected, and the Gate 3 reservation is released cleanly.
 /// * Otherwise drives `Admitted::engine` -> `Cleared::revocation` ->
 ///   `DispatchIntentPort::record_intent` -> `TokenExchangePort::exchange`.
+///   Both requests carry `request_digest`, the SHA-256 of the payload still
+///   sealed in the `Forward`, which is the body [`EnvoyForward::dispatch`]
+///   then hands to Envoy.
 /// * Before the intent is recorded, refuses with `Reason::PolicyError` a
 ///   `binding.audience` that is not [`RouteAudiencePort::route_audience`]
 ///   for `call.route`, or a route with no registered audience (`CCA-011`).
@@ -654,6 +669,7 @@ pub fn process_ext_proc_request<P, D, I, T>(
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
 where
+    P: AsRef<[u8]>,
     D: Ports<P> + RouteAudiencePort,
     I: DispatchIntentPort,
     T: TokenExchangePort,
@@ -720,12 +736,18 @@ where
     // INV-03 & TG-AUD-070: commit durable dispatch intent to the Receipt WAL
     // strictly BEFORE calling the Token Service to mint an operation-bound
     // token (`F118-1`) or forwarding the payload.
+    // The intent and the credential request name the payload by the digest of
+    // the bytes still sealed in `forward`, which are the bytes
+    // `EnvoyForward::dispatch` hands to Envoy. Neither is told a digest the
+    // caller or the binding supplied.
+    let request_digest = forward.payload_digest();
     let intent_req = DispatchIntentRequest {
         operation: forward.operation(),
         target: forward.target(),
         audience: &binding.audience,
         caller: call.caller.as_ref(),
         token: token_facts.as_ref(),
+        request_digest,
         trace_id: &call.trace_id,
     };
     if let Err(failure) = dispatch_intent.record_intent(&intent_req) {
@@ -749,6 +771,7 @@ where
         token: token_facts.as_ref(),
         sender_cnf_thumbprint: &binding.sender_cnf_thumbprint,
         hops_left: binding.hops_left,
+        request_digest,
         trace_id: &call.trace_id,
     };
     match token_exchange.exchange(&exchange_req) {
@@ -831,6 +854,7 @@ pub fn run_envoy_request_path<P, D, I, T>(
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
 where
+    P: AsRef<[u8]>,
     D: Ports<P> + RouteAudiencePort,
     I: DispatchIntentPort,
     T: TokenExchangePort,
