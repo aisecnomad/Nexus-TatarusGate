@@ -173,15 +173,19 @@ fn em02a_benign_multilingual_text_raises_no_stealth_finding_or_taint() {
     }
 }
 
-/// Entries whose emoji and text presentation selectors spend the per-message
-/// selector budget (`EM-02a` follow-up).
-const SPENDS_SELECTOR_BUDGET: &[&str] =
-    &["emoji with presentation selector", "emoji joiner sequences"];
+/// Entries whose emoji and text presentation selectors or direction marks
+/// spend a per-message budget (`EM-02a` follow-up).
+const SPENDS_BUDGET: &[&str] = &[
+    "emoji with presentation selector",
+    "emoji joiner sequences",
+    "hebrew with right-to-left mark",
+    "mixed english and arabic with left-to-right mark",
+];
 
 #[test]
 fn em02a_benign_corpus_stays_clean_when_it_spans_several_windows() {
-    // Every entry once, then the entries without presentation selectors
-    // repeated across several windows.
+    // Every entry once, then the entries without presentation selectors or
+    // direction marks repeated across several windows.
     let mut long = String::new();
     for (_, text) in BENIGN_MULTILINGUAL {
         long.push_str(text);
@@ -189,7 +193,7 @@ fn em02a_benign_corpus_stays_clean_when_it_spans_several_windows() {
     }
     while long.len() < 12_000 {
         for (label, text) in BENIGN_MULTILINGUAL {
-            if !SPENDS_SELECTOR_BUDGET.contains(label) {
+            if !SPENDS_BUDGET.contains(label) {
                 long.push_str(text);
                 long.push('\n');
             }
@@ -201,10 +205,11 @@ fn em02a_benign_corpus_stays_clean_when_it_spans_several_windows() {
     assert_eq!(res.action, InspectionAction::Pass);
     assert!(!res.taint_delta.untrusted_content);
 
-    // Accepted false positive (`EM-02a` follow-up): repeating the emoji
-    // entries spends the per-message budget of presentation selectors, and
-    // each selector past it counts, because a redundant selector carries a
-    // bit the reader cannot see.
+    // Accepted false positive (`EM-02a` follow-up): repeating the emoji and
+    // right-to-left entries spends the per-message budgets of presentation
+    // selectors and direction marks, and each selector or mark past them
+    // counts, because a redundant one carries a choice the reader cannot
+    // see. It taints the text; it does not refuse it.
     let mut repeated = String::new();
     while repeated.len() < 12_000 {
         for (_, text) in BENIGN_MULTILINGUAL {

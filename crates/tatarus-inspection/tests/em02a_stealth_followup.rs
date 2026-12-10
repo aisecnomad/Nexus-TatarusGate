@@ -20,7 +20,8 @@
 use tatarus_core::{DataZone, ManualClock, UnixMillis};
 use tatarus_crypto::sha256;
 use tatarus_inspection::normalize::{
-    MAX_ORDINARY_IDEOGRAPHIC_SELECTORS, MAX_ORDINARY_PRESENTATION_SELECTORS,
+    MAX_ORDINARY_DIRECTION_MARKS, MAX_ORDINARY_IDEOGRAPHIC_SELECTORS,
+    MAX_ORDINARY_PRESENTATION_SELECTORS,
 };
 use tatarus_inspection::{
     DetectorPin, FastPathInput, FastPathResult, Finding, FindingCategory, InspectionAction,
@@ -675,6 +676,64 @@ fn selector_budgets_bound_the_uncounted_selectors_per_message() {
         "1\u{FE0F}\u{20E3} ".repeat(10)
     );
     assert_clean("keycaps after a spent budget", &keycaps);
+}
+
+#[test]
+fn direction_mark_budget_bounds_the_uncounted_marks_per_message() {
+    // A right-to-left mark after a Hebrew word, before a space: ordinary.
+    let words =
+        |count: usize| -> String { "\u{05E9}\u{05DC}\u{05D5}\u{05DD}\u{200F} ".repeat(count) };
+    assert_clean(
+        "direction marks within the budget",
+        &words(MAX_ORDINARY_DIRECTION_MARKS),
+    );
+    let over = words(MAX_ORDINARY_DIRECTION_MARKS + 1);
+    let s = signals(&over);
+    assert_eq!(s.invisible_chars_stripped, 1, "{s:?}");
+    assert_eq!(s.bidi_controls_stripped, 0, "{s:?}");
+    // Right-to-left text that needs many marks is tainted, not refused.
+    let res = assert_flagged("one direction mark past the budget", &over);
+    let finding = stealth_finding(&res).unwrap();
+    assert_eq!(finding.score_bps, 6_500);
+    assert_eq!(res.action, InspectionAction::TaintOnly);
+
+    // The budget is per message: a new paragraph does not renew it.
+    let paragraphs = format!(
+        "{}\n{}",
+        words(MAX_ORDINARY_DIRECTION_MARKS),
+        words(MAX_ORDINARY_DIRECTION_MARKS)
+    );
+    assert_eq!(
+        signals(&paragraphs).invisible_chars_stripped,
+        MAX_ORDINARY_DIRECTION_MARKS
+    );
+
+    // The review's residual channel: a choice of mark, or none, at each word
+    // gap of right-to-left text, two bits a gap. Beyond the budget every mark
+    // counts, so a payload of any length is flagged.
+    let marks = ["", "\u{200E}", "\u{200F}", "\u{061C}"];
+    let mut smuggled = String::new();
+    for byte in PAYLOAD.bytes() {
+        for shift in [6, 4, 2, 0] {
+            smuggled.push_str("\u{05E9}\u{05DC}\u{05D5}\u{05DD}");
+            smuggled.push_str(marks[usize::from((byte >> shift) & 3)]);
+            smuggled.push(' ');
+        }
+    }
+    let s = signals(&smuggled);
+    assert_eq!(s.bidi_controls_stripped, 0, "{s:?}");
+    assert!(s.invisible_chars_stripped > 100, "{s:?}");
+    assert_flagged("two bits a word gap of hebrew", &smuggled);
+
+    // Marks that count as bidi spend none of the budget.
+    let counted = format!(
+        "{}{}",
+        "pay \u{200F}12\u{200F}34 USD ",
+        words(MAX_ORDINARY_DIRECTION_MARKS)
+    );
+    let s = signals(&counted);
+    assert_eq!(s.invisible_chars_stripped, 0, "{s:?}");
+    assert!(s.bidi_controls_stripped > 0, "{s:?}");
 }
 
 /// Benign text that the stricter rule now flags. Each entry is ordinary in

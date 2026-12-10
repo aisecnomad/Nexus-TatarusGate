@@ -87,9 +87,10 @@ pub enum NormalizeError {
 /// * up to [`MAX_ORDINARY_IDEOGRAPHIC_SELECTORS`] ideographic variation
 ///   selectors `U+E0100..=U+E010F` per message, each directly after a Han
 ///   ideograph;
-/// * a direction mark whose nearest strong character on one side or the
-///   other is a right-to-left letter, unless it follows another direction
-///   mark or sits between two letters or digits;
+/// * up to [`MAX_ORDINARY_DIRECTION_MARKS`] direction marks per message,
+///   each with a right-to-left letter as the nearest strong character on one
+///   side or the other, unless it follows another direction mark or sits
+///   between two letters or digits;
 /// * the tag characters of the three RGI subdivision flags (England,
 ///   Scotland, Wales), and a byte-order mark at the start of the text.
 ///
@@ -101,7 +102,8 @@ pub struct NormalizationSignals {
     /// Count of invisible, zero-width, format and default-ignorable
     /// characters removed that the rules above do not account for: zero-width
     /// characters inside words, selectors on a base that takes none, in runs
-    /// or beyond the per-message budgets, joiners outside a conjunct, a
+    /// or beyond the per-message budgets, direction marks beyond theirs,
+    /// joiners outside a conjunct, a
     /// cursive join or an RGI emoji sequence, other format and control
     /// characters, and combining marks that render nothing, have no visible
     /// base or stack beyond their script's height.
@@ -156,6 +158,19 @@ pub const MAX_ORDINARY_IDEOGRAPHIC_SELECTORS: usize = 4;
 /// this budget counts in [`NormalizationSignals::invisible_chars_stripped`].
 /// The `U+FE0F` of a keycap sequence is forced and spends none of it.
 pub const MAX_ORDINARY_PRESENTATION_SELECTORS: usize = 8;
+
+/// Most direction marks (`U+200E`, `U+200F`, `U+061C`) one message carries
+/// without being counted (`EM-02a`).
+///
+/// A mark beside right-to-left text can be one the text needs or one that
+/// changes nothing on screen, and telling the two apart needs the full
+/// bidirectional algorithm. Whether a word gap holds a mark, and which, is
+/// then a choice the reader cannot see: two hidden bits a gap. Each ordinary
+/// mark past this budget counts in
+/// [`NormalizationSignals::invisible_chars_stripped`], which taints the text
+/// rather than refusing it, since a long right-to-left document can need
+/// more. Marks that count as bidi controls spend none of the budget.
+pub const MAX_ORDINARY_DIRECTION_MARKS: usize = 8;
 
 /// Result of normalising text for screening or block hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -967,6 +982,8 @@ struct StealthAccounting<'a> {
     ideographic_selectors_left: usize,
     /// What remains of [`MAX_ORDINARY_PRESENTATION_SELECTORS`].
     presentation_selectors_left: usize,
+    /// What remains of [`MAX_ORDINARY_DIRECTION_MARKS`].
+    direction_marks_left: usize,
     /// Tag characters still due to the RGI subdivision flag just read.
     flag_tags_left: usize,
     /// The emoji ZWJ sequence being read.
@@ -985,6 +1002,7 @@ impl<'a> StealthAccounting<'a> {
             strong_ahead: None,
             ideographic_selectors_left: MAX_ORDINARY_IDEOGRAPHIC_SELECTORS,
             presentation_selectors_left: MAX_ORDINARY_PRESENTATION_SELECTORS,
+            direction_marks_left: MAX_ORDINARY_DIRECTION_MARKS,
             flag_tags_left: 0,
             emoji_sequence: EmojiSequence::default(),
         }
@@ -1015,10 +1033,17 @@ impl<'a> StealthAccounting<'a> {
         }
         self.flag_tags_left = 0;
         if is_bidi_control(ch) {
-            // Overrides and isolates always count.
+            // Overrides and isolates always count; an ordinary direction
+            // mark spends the per-message budget, and past it counts as
+            // invisible.
             let mark = is_direction_mark(ch);
             if !(mark && self.direction_mark_is_ordinary(at.saturating_add(ch.len_utf8()), next)) {
                 signals.bidi_controls_stripped = signals.bidi_controls_stripped.saturating_add(1);
+            } else if self.direction_marks_left > 0 {
+                self.direction_marks_left = self.direction_marks_left.saturating_sub(1);
+            } else {
+                signals.invisible_chars_stripped =
+                    signals.invisible_chars_stripped.saturating_add(1);
             }
             self.end_emoji_sequence(signals);
             self.preceding = if mark {
