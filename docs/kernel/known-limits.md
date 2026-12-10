@@ -170,6 +170,18 @@ them.
 | --- | --- | --- | --- | --- |
 | D-ROLL-1 | Medium | DORMANT (2026-12-07, M-140-1): the rollout Controller has no production caller — no Go file imports `controller/pkg/rollout`, and `controller/pkg/reconcile` runs its own unrelated policy-version rollout. RMP-002 is scaffolding, not a live control. | Do not rely on it as an enforcement control until it is wired into an enforcement path. | Wire `NewController` into the enforcement path. (M-140-2 fixed 2026-12-07: the audit window is now measured on the Controller's own monotonic clock, not caller-supplied wall clock.) |
 
+## Library claims that are not a live control (TG-AUD-077)
+
+These are implemented as libraries or as rehearsal tests. Nothing on `main` wires them into a request a deployment serves. `docs/traceability/evidence.yaml` is edited by several open pull requests, so this page is the statement that wins until that register is regenerated.
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| DOC-1 | Low | `tatarus-inspection` has no crate depending on it. INS evidence rows describe tests of that library. No gate runs the fast path, the deep path or the spotlight stripper. | Do not treat an INS row as a control on a request. | Call the library from the processing server's gates 6 and 8, and name that binary in the evidence row. |
+| DOC-2 | Low | `tatarus-dataplane-diff` replays `tatarus-pep` against the same PEP arranged as Envoy's filters. It does not start Envoy. The stock binary rehearsal is `examples/envoy-baseline`, and that template is not a governed route. | Do not cite the differential suite as Envoy conformance. | Replay the same vectors through the pinned Envoy binary and compare backend observations. |
+| DOC-3 | Low | The approval kernel's `Ticket::redeem_at_mint` is a field on one in-memory ticket. `VerifiedAssertion.sign_count` is returned and not stored. Open pull requests #258 and #264 redeem a ticket inside one Token Service process and record that this is not one store transaction and not cross-replica. On `main` those pulls are not merged. | Do not claim exactly-once approval across replicas. | A conditional update on the fenced store in the mint's transaction, and a monotonic `sign_count` in that store. |
+| DOC-4 | Low | `RMP-045`'s six-attack suite is `tatarus-token`'s and `tatarus-token-service`'s library tests. `docs/phase-1.md` already leaves the live-rig replay open. The suite is not a deployed identity service. | Read the open column of that row, not the merged column, before calling the attacks enforced in a deployment. | Run the six cases through the deployed edge and Token Service. |
+| DOC-5 | Info | Reference export now requires `--head` unless `--allow-unanchored` is set (`TG-AUD-014`). Gateway startup still verifies `head.anchor.json` with the node key that signs receipts. | Retain the head outside the node directory and pass it to export. Do not treat startup as proof against someone who has `audit.key`. | A witness public key whose private key is not on the node. |
+
 ## The workspace as a whole
 
 From the [security review](security-review.md), which has the evidence and the
