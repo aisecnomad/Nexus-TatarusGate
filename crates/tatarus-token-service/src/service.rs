@@ -584,7 +584,11 @@ pub struct FederatedMint {
 }
 
 /// Request-bound SVID proof bundle verified via [`tatarus_exchange_proof::verify_and_consume`] (`ADR 0006`).
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts the proof, which was signed for one request, and shows the request body by its
+/// length, since a body may carry what its backend holds in confidence. An
+/// [`ExchangeRequest`] prints this too, so what it hides is hidden there.
+#[derive(Clone)]
 pub struct ForwardedProof {
     /// DER X.509-SVID chain of the upstream acting agent.
     pub chain: Vec<CertificateDer<'static>>,
@@ -594,6 +598,17 @@ pub struct ForwardedProof {
     pub method: Method,
     /// Outbound canonical body bytes hashed in the proof (`body_hash`).
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for ForwardedProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardedProof")
+            .field("chain_len", &self.chain.len())
+            .field("compact_proof", &"<redacted>")
+            .field("method", &self.method)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// Authentication context delivered by the service's trusted TLS adapter.
@@ -704,7 +719,10 @@ impl std::fmt::Debug for RenewalRequest {
 }
 
 /// Output of a successful mint, exchange, or renewal: the compact JWS plus its [`MintRecord`] for the Receipt WAL.
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts the compact JWS, which is a bearer credential: whoever reads a log line that
+/// held it could present it until it expires. The claims it carries are shown.
+#[derive(Clone)]
 pub struct MintedToken {
     /// Compact JWS (`typ: "at+jwt"`, `alg: "ES256"`).
     pub compact_jws: String,
@@ -712,6 +730,16 @@ pub struct MintedToken {
     pub claims: DelegationClaims,
     /// Ready-to-persist [`MintRecord`] for the Receipt WAL (`OBS-007`, `OBS-048`, `OBS-076`).
     pub mint_record: MintRecord,
+}
+
+impl std::fmt::Debug for MintedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedToken")
+            .field("compact_jws", &"<redacted>")
+            .field("claims", &self.claims)
+            .field("mint_record", &self.mint_record)
+            .finish()
+    }
 }
 
 /// The approval an exchange redeems for the one call its operation binding names
@@ -1616,6 +1644,33 @@ pub struct StoreSize {
     pub sessions: usize,
 }
 
+/// The longest advisory agent label a tree may carry.
+pub const ADVISORY_LABEL_MAX: usize = 256;
+
+/// Whether `label` may be recorded as the advisory label of a tree: 1 to [`ADVISORY_LABEL_MAX`]
+/// bytes of ASCII letters, digits and `._:/-`.
+///
+/// This is the rule a revocation entry's selector follows, so a label a tree carries is one a
+/// kill can name, and a request cannot make the service keep a string of the size and spelling
+/// the caller chose.
+#[must_use]
+pub fn valid_advisory_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= ADVISORY_LABEL_MAX
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
+fn check_advisory_label(label: Option<&str>) -> Result<(), MintError> {
+    match label {
+        Some(label) if !valid_advisory_label(label) => {
+            Err(MintError::InvalidParameter("invalid advisory_label"))
+        }
+        Some(_) | None => Ok(()),
+    }
+}
+
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
 pub struct TokenService {
     service_spiffe: SpiffeId,
@@ -2460,6 +2515,7 @@ impl TokenService {
         }
         let client_id = BackendName::parse(&req.client_id)
             .map_err(|_| MintError::InvalidParameter("invalid client_id"))?;
+        check_advisory_label(req.advisory_label.as_deref())?;
         if req.requested_scopes.is_empty() {
             return Err(MintError::InvalidParameter(
                 "requested_scopes must be non-empty",
@@ -2756,6 +2812,8 @@ impl TokenService {
             .federation
             .as_ref()
             .ok_or(MintError::FederationNotConfigured)?;
+        // Before the credential is handed to a provider's adapter, which may call out.
+        check_advisory_label(req.advisory_label.as_deref())?;
         let agent_namespace = self
             .catalog
             .agent_by_name(&req.entry_agent)

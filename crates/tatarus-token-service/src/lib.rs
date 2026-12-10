@@ -35,12 +35,12 @@ pub use intent_feed::{
     RecordSource,
 };
 pub use service::{
-    ApprovedCall, ApprovedExchange, ApprovedExchangeError, ENDED_SESSION_RETENTION, EdgeSession,
-    ExchangeCaller, ExchangeRequest, FederatedMint, FederatedRootMintRequest, ForwardedProof,
-    HighAssuranceCostSample, IntentRegistration, MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD,
-    MintError, MintedToken, OutcomeRegistration, RenewalRequest, RevocationSelector, RevocationSet,
-    RootMintRequest, SUPERSEDED_KEY_GRACE, SessionSweep, StoreSize, TokenService, TxnRecord,
-    measure_assurance_cost,
+    ADVISORY_LABEL_MAX, ApprovedCall, ApprovedExchange, ApprovedExchangeError,
+    ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller, ExchangeRequest, FederatedMint,
+    FederatedRootMintRequest, ForwardedProof, HighAssuranceCostSample, IntentRegistration,
+    MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError, MintedToken, OutcomeRegistration,
+    RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest, SUPERSEDED_KEY_GRACE,
+    SessionSweep, StoreSize, TokenService, TxnRecord, measure_assurance_cost, valid_advisory_label,
 };
 pub use tatarus_approval::{ApprovalError, ExclusionContext, Redemption, Ticket};
 pub use tatarus_federation::{

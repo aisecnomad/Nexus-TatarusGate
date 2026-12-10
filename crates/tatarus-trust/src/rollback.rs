@@ -370,6 +370,85 @@ struct Inner {
     failed: bool,
 }
 
+/// What [`VersionGuard::accept`] decides about a document, given what has been accepted and
+/// before anything is written. The one place the rules are, for the guard that records and the
+/// observer that does not.
+fn decide(
+    entries: &Entries,
+    kind: &str,
+    scope: &str,
+    version: u64,
+    content_digest: &Sha256Digest,
+) -> Result<Accepted, RollbackError> {
+    check_name(kind)?;
+    check_name(scope)?;
+    if version > MAX_VERSION {
+        return Err(RollbackError::VersionOutOfRange);
+    }
+    match entries.get(&(kind.to_owned(), scope.to_owned())) {
+        Some(current) if version < current.version => Err(RollbackError::Rollback {
+            presented: version,
+            highest: current.version,
+        }),
+        Some(current) if version == current.version => {
+            if current.digest == *content_digest {
+                Ok(Accepted::Reload)
+            } else {
+                Err(RollbackError::ConflictingDigest { version })
+            }
+        }
+        Some(current) => Ok(Accepted::Advanced {
+            previous: Some(current.version),
+        }),
+        None if entries.len() >= MAX_ENTRIES => Err(RollbackError::TooManyEntries),
+        None => Ok(Accepted::Advanced { previous: None }),
+    }
+}
+
+/// What a guard's state file said when it was read, for a check that must not change it.
+///
+/// See [`VersionGuard::observe`].
+#[derive(Debug, Clone)]
+pub struct ObservedVersions {
+    entries: Entries,
+}
+
+impl ObservedVersions {
+    /// What [`VersionGuard::accept`] would answer for this document, were the guard to see it
+    /// now. Nothing is recorded.
+    ///
+    /// # Errors
+    /// The same [`RollbackError`] that `accept` returns for it, which is every one that depends
+    /// on the document and on what was accepted before.
+    pub fn would_accept(
+        &self,
+        kind: &str,
+        scope: &str,
+        version: u64,
+        content_digest: &Sha256Digest,
+    ) -> Result<Accepted, RollbackError> {
+        decide(&self.entries, kind, scope, version, content_digest)
+    }
+
+    /// The highest version accepted for `kind` and `scope`, and the digest it was accepted
+    /// with, or `None` when nothing was.
+    ///
+    /// # Errors
+    /// [`RollbackError::InvalidName`].
+    pub fn highest(
+        &self,
+        kind: &str,
+        scope: &str,
+    ) -> Result<Option<(u64, Sha256Digest)>, RollbackError> {
+        check_name(kind)?;
+        check_name(scope)?;
+        Ok(self
+            .entries
+            .get(&(kind.to_owned(), scope.to_owned()))
+            .map(|entry| (entry.version, entry.digest)))
+    }
+}
+
 /// A durable record of the highest version accepted for each kind of signed
 /// document and scope.
 ///
@@ -557,6 +636,25 @@ impl VersionGuard {
         })
     }
 
+    /// Reads the state file at `path` as it is, for a check that must not change it.
+    ///
+    /// It takes no lock and creates and writes nothing, so it can run beside the process that
+    /// holds the guard. That process replaces the file whole (see [`VersionGuard::accept`]), so a
+    /// reader sees all of the old state or all of the new. The file is read as strictly as
+    /// [`VersionGuard::open`] reads it. What it returns can be out of date by the time it is
+    /// used: it is for a pre-flight, and the decision is still `accept`'s.
+    ///
+    /// # Errors
+    /// [`RollbackError`] when the file exists and cannot be read or is not a well-formed state
+    /// file. A file that is not there is a first start.
+    pub fn observe(path: &Path) -> Result<ObservedVersions, RollbackError> {
+        // The same checks on the path as `open` makes, so a path `open` would refuse is refused.
+        sibling(path, ".lock")?;
+        Ok(ObservedVersions {
+            entries: load(path)?,
+        })
+    }
+
     /// Decides whether a document of `kind` and `scope` with this `version`
     /// and `content_digest` may be acted on, and records the decision.
     ///
@@ -581,42 +679,17 @@ impl VersionGuard {
         version: u64,
         content_digest: &Sha256Digest,
     ) -> Result<Accepted, RollbackError> {
-        check_name(kind)?;
-        check_name(scope)?;
-        if version > MAX_VERSION {
-            return Err(RollbackError::VersionOutOfRange);
-        }
         let mut inner = self.inner.lock().map_err(|_| RollbackError::Unusable)?;
         if inner.failed {
             return Err(RollbackError::Unusable);
         }
 
-        let key = (kind.to_owned(), scope.to_owned());
-        let previous = match inner.entries.get(&key) {
-            Some(current) => {
-                if version < current.version {
-                    return Err(RollbackError::Rollback {
-                        presented: version,
-                        highest: current.version,
-                    });
-                }
-                if version == current.version {
-                    return if current.digest == *content_digest {
-                        Ok(Accepted::Reload)
-                    } else {
-                        Err(RollbackError::ConflictingDigest { version })
-                    };
-                }
-                Some(current.version)
-            }
-            None => {
-                if inner.entries.len() >= MAX_ENTRIES {
-                    return Err(RollbackError::TooManyEntries);
-                }
-                None
-            }
-        };
+        let decision = decide(&inner.entries, kind, scope, version, content_digest)?;
+        if decision == Accepted::Reload {
+            return Ok(decision);
+        }
 
+        let key = (kind.to_owned(), scope.to_owned());
         // The new state goes to disk first. The in-memory state follows only
         // when the write is durable, so the guard never says "accepted" about
         // a version a restart would forget.
@@ -633,7 +706,7 @@ impl VersionGuard {
             return Err(error);
         }
         inner.entries = next;
-        Ok(Accepted::Advanced { previous })
+        Ok(decision)
     }
 
     /// The highest version accepted for `kind` and `scope` and the digest it
@@ -744,6 +817,101 @@ mod tests {
             guard.highest("policy-bundle", "platform").unwrap(),
             Some((5, digest("a")))
         );
+    }
+
+    fn directory_listing(dir: &TempDir) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn observing_takes_no_lock_writes_nothing_and_judges_as_accept_does() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("policy-bundle", "platform", 3, &digest("a"))
+            .unwrap();
+        let before = fs::read(state_path(&dir)).unwrap();
+        let listing = directory_listing(&dir);
+
+        // The guard is held, and an observer reads beside it.
+        let observed = VersionGuard::observe(&state_path(&dir)).unwrap();
+        assert_eq!(
+            observed.highest("policy-bundle", "platform").unwrap(),
+            Some((3, digest("a")))
+        );
+        // The same answers `accept` gives, with nothing recorded.
+        assert!(matches!(
+            observed.would_accept("policy-bundle", "platform", 2, &digest("a")),
+            Err(RollbackError::Rollback {
+                presented: 2,
+                highest: 3
+            })
+        ));
+        assert!(matches!(
+            observed.would_accept("policy-bundle", "platform", 3, &digest("b")),
+            Err(RollbackError::ConflictingDigest { version: 3 })
+        ));
+        assert_eq!(
+            observed
+                .would_accept("policy-bundle", "platform", 3, &digest("a"))
+                .unwrap(),
+            Accepted::Reload
+        );
+        assert_eq!(
+            observed
+                .would_accept("policy-bundle", "platform", 4, &digest("c"))
+                .unwrap(),
+            Accepted::Advanced { previous: Some(3) }
+        );
+        assert_eq!(
+            guard.highest("policy-bundle", "platform").unwrap(),
+            Some((3, digest("a"))),
+            "a pre-flight advanced the guard"
+        );
+        assert_eq!(fs::read(state_path(&dir)).unwrap(), before);
+        assert_eq!(directory_listing(&dir), listing);
+    }
+
+    #[test]
+    fn observing_a_first_start_creates_nothing() {
+        let dir = TempDir::new().unwrap();
+        let observed = VersionGuard::observe(&state_path(&dir)).unwrap();
+        assert_eq!(observed.highest("policy-bundle", "platform").unwrap(), None);
+        assert_eq!(
+            observed
+                .would_accept("policy-bundle", "platform", 1, &digest("a"))
+                .unwrap(),
+            Accepted::Advanced { previous: None }
+        );
+        assert!(directory_listing(&dir).is_empty());
+    }
+
+    #[test]
+    fn observing_reads_as_strictly_as_opening() {
+        let dir = TempDir::new().unwrap();
+        fs::write(state_path(&dir), b"{\"not\": \"a state\"}").unwrap();
+        assert!(matches!(
+            VersionGuard::observe(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+        // A link planted at the path is not followed.
+        let target = dir.path().join("elsewhere.json");
+        fs::write(&target, b"{}").unwrap();
+        fs::remove_file(state_path(&dir)).unwrap();
+        symlink(&target, state_path(&dir)).unwrap();
+        assert!(matches!(
+            VersionGuard::observe(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
     }
 
     #[test]
