@@ -53,7 +53,9 @@ def check(kubeconfig, context):
         probe = copy.deepcopy(base)
         probe["spec"][field] = value
         submit(probe, False)
-    for fields in ({"privileged": True}, {"capabilities": {"drop": ["ALL"], "add": ["NET_ADMIN"]}},
+    # Kubernetes schema validation rejects privileged=true with escalation disabled.
+    # Submit a valid pod so the test exercises the namespace admission rule.
+    for fields in ({"privileged": True, "allowPrivilegeEscalation": True}, {"capabilities": {"drop": ["ALL"], "add": ["NET_ADMIN"]}},
                    {"capabilities": {"drop": ["ALL"], "add": ["NET_RAW"]}}):
         probe = copy.deepcopy(base)
         probe["spec"]["containers"][0]["securityContext"].update(fields)
