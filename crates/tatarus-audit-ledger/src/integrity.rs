@@ -197,9 +197,13 @@ pub fn verify_append_only(entries: &[AuditEntry]) -> TamperEvidence {
     }
 }
 
-/// Builds an [`AppendOnlyProof`] from clean evidence.
+/// Builds an [`AppendOnlyProof`] from clean evidence of `entries`.
 ///
-/// Returns `None` if the evidence contains violations or covers no entries.
+/// Returns `None` if the evidence contains violations or covers no entries,
+/// if it is not the evidence of these entries (their count or their first or
+/// last sequence differ), or if the entries do not pass
+/// [`verify_append_only`] on their own. A clean result for another range, or
+/// for an earlier copy of this one, certifies nothing here.
 #[must_use]
 pub fn proof_from_evidence(
     evidence: &TamperEvidence,
@@ -210,6 +214,14 @@ pub fn proof_from_evidence(
     }
     let first = entries.first()?;
     let last = entries.last()?;
+    let entries_len = u64::try_from(entries.len()).ok()?;
+    if evidence.entries_checked != entries_len
+        || evidence.first_sequence != Some(first.sequence)
+        || evidence.last_sequence != Some(last.sequence)
+        || !verify_append_only(entries).is_clean()
+    {
+        return None;
+    }
     Some(AppendOnlyProof {
         first_sequence: first.sequence,
         last_sequence: last.sequence,
@@ -229,6 +241,10 @@ pub struct AirGappedVerifier {
     last_hash: Option<[u8; 32]>,
     last_sequence: Option<u64>,
     last_timestamp: Option<i64>,
+    /// The sequence of the first entry this verifier saw, recorded rather
+    /// than computed from the last one, since a range with a gap has fewer
+    /// entries than its sequence span.
+    first_sequence: Option<u64>,
     entries_verified: u64,
     violations: Vec<IntegrityViolation>,
 }
@@ -241,6 +257,7 @@ impl AirGappedVerifier {
             last_hash: None,
             last_sequence: None,
             last_timestamp: None,
+            first_sequence: None,
             entries_verified: 0,
             violations: Vec::new(),
         }
@@ -256,6 +273,7 @@ impl AirGappedVerifier {
             last_hash: Some(last_hash),
             last_sequence: Some(last_sequence),
             last_timestamp: Some(last_timestamp),
+            first_sequence: None,
             entries_verified: 0,
             violations: Vec::new(),
         }
@@ -313,6 +331,9 @@ impl AirGappedVerifier {
         self.last_hash = Some(entry.entry_hash);
         self.last_sequence = Some(entry.sequence);
         self.last_timestamp = Some(entry.timestamp_ms);
+        if self.first_sequence.is_none() {
+            self.first_sequence = Some(entry.sequence);
+        }
         self.entries_verified = self.entries_verified.saturating_add(1);
     }
 
@@ -326,17 +347,10 @@ impl AirGappedVerifier {
     /// Consumes the verifier and returns the accumulated evidence.
     #[must_use]
     pub fn finish(self) -> TamperEvidence {
-        let first_seq = if self.entries_verified > 0 {
-            self.last_sequence
-                .and_then(|last| last.checked_sub(self.entries_verified.saturating_sub(1)))
-        } else {
-            None
-        };
-
         TamperEvidence {
             violations: self.violations,
             entries_checked: self.entries_verified,
-            first_sequence: first_seq,
+            first_sequence: self.first_sequence,
             last_sequence: self.last_sequence,
         }
     }
@@ -506,6 +520,44 @@ mod tests {
         entries[2].prev_hash = Some([0xFF; 32]);
         let evidence = verify_append_only(&entries);
         assert!(proof_from_evidence(&evidence, &entries).is_none());
+    }
+
+    /// A proof certifies the entries it is built from, not the evidence it is
+    /// handed: clean evidence of another range, or of an earlier copy of this
+    /// one, yields no proof.
+    #[test]
+    fn a_proof_needs_the_evidence_of_these_entries() {
+        let clean = chain(1, 5);
+        let evidence = verify_append_only(&clean);
+        assert!(proof_from_evidence(&evidence, &clean).is_some());
+
+        let mut tampered = clean.clone();
+        tampered[2].prev_hash = Some([0xFF; 32]);
+        assert!(proof_from_evidence(&evidence, &tampered).is_none());
+
+        let mut reordered = clean.clone();
+        reordered.swap(1, 2);
+        assert!(proof_from_evidence(&evidence, &reordered).is_none());
+
+        assert!(proof_from_evidence(&evidence, &chain(1, 4)).is_none());
+        assert!(proof_from_evidence(&evidence, &chain(2, 5)).is_none());
+        assert!(proof_from_evidence(&evidence, &chain(1, 6)).is_none());
+    }
+
+    /// The evidence names the first sequence the verifier saw. Across a gap,
+    /// `last - (verified - 1)` names an entry that was never seen.
+    #[test]
+    fn evidence_names_the_first_sequence_seen_across_a_gap() {
+        let mut entries = chain(1, 5);
+        entries.remove(2);
+        let mut verifier = AirGappedVerifier::new();
+        verifier.verify_batch(&entries);
+        let evidence = verifier.finish();
+        assert!(!evidence.is_clean());
+        assert_eq!(evidence.entries_checked, 4);
+        assert_eq!(evidence.first_sequence, Some(1));
+        assert_eq!(evidence.last_sequence, Some(5));
+        assert_eq!(evidence, verify_append_only(&entries));
     }
 
     #[test]
