@@ -1,19 +1,21 @@
-//! The five warnings of `lint`: each fires on the combination it is about, stays quiet
+//! The six warnings of `lint`: each fires on the combination it is about, stays quiet
 //! on the nearest combination that is fine, and the result is a function of the file.
 
 use std::time::Duration;
 
 use proptest::prelude::*;
 use tatarus_canon::{from_value, to_value};
-use tatarus_core::{ActionClass, AutonomyLevel, Effect, TrustTier, UnixMillis};
+use tatarus_core::{
+    ActionClass, AutonomyLevel, Effect, PostKillExecution, RevocationCheck, TrustTier, UnixMillis,
+};
 use tatarus_registry::{
-    AgentEntry, Finding, FindingCode, Grant, GroupEntry, ROTA_LOOKAHEAD, RegistryFile, RotaEntry,
-    RotaSchedule, Shift, SourceLabels, lint,
+    AgentEntry, BackendEntry, Finding, FindingCode, Grant, GroupEntry, ROTA_LOOKAHEAD,
+    RegistryFile, RemoteSaasMcpEntry, RotaEntry, RotaSchedule, Shift, SourceLabels, lint,
 };
 
 use crate::common::{
-    HOUR, T0, agent_mut, backend_mut, backend_name, bare_tool, group, person, read_tool, scope,
-    tool_mut, valid_file,
+    HOUR, T0, agent_mut, backend_mut, backend_name, bare_tool, group, namespace, person, read_tool,
+    resource, scope, tool_mut, valid_file,
 };
 
 const MILLISECOND: Duration = Duration::from_millis(1);
@@ -457,10 +459,123 @@ fn a_backend_that_records_no_tier_is_tier_three_for_this_warning() {
     );
 }
 
+// A tool that writes may not take effect after a kill, and nothing stops it.
+
+/// The ledger backend as a file whose author left the revocation check out.
+fn without_a_recorded_check(backend: &BackendEntry) -> BackendEntry {
+    let mut value = to_value(backend).unwrap();
+    assert!(
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("revocation_check")
+            .is_some()
+    );
+    from_value(&value).unwrap()
+}
+
+#[test]
+fn a_writing_tool_that_may_not_run_after_a_kill_warns_when_its_backend_orders_no_check() {
+    let mut file = valid_file();
+    assert_none(&file, FindingCode::EffectOutlivesKill);
+    *backend_mut(&mut file, "ledger") = without_a_recorded_check(&file.backends[0]);
+    // The two tools that write warn; the three that read have no effect to outlive a kill.
+    assert_eq!(
+        only(&file, FindingCode::EffectOutlivesKill),
+        ["ledger/add_note", "ledger/transfer_funds"]
+    );
+    // Declaring the backend's check not ordered says the same as leaving it out.
+    *backend_mut(&mut file, "ledger") = file.backends[0]
+        .clone()
+        .with_revocation_check(RevocationCheck::NotOrdered);
+    assert_eq!(
+        only(&file, FindingCode::EffectOutlivesKill),
+        ["ledger/add_note", "ledger/transfer_funds"]
+    );
+}
+
+#[test]
+fn the_warning_is_quiet_when_the_reviewers_accept_the_effect_or_the_backend_orders_the_check() {
+    let mut file = valid_file();
+    *backend_mut(&mut file, "ledger") = without_a_recorded_check(&file.backends[0]);
+    // The reviewers accept that a note added after a kill stays added.
+    *tool_mut(&mut file, "ledger", "add_note") = tool_mut(&mut file, "ledger", "add_note")
+        .clone()
+        .with_post_kill_execution(PostKillExecution::Acceptable);
+    assert_eq!(
+        only(&file, FindingCode::EffectOutlivesKill),
+        ["ledger/transfer_funds"]
+    );
+    // Saying so about the transfer silences it too, whatever its effect.
+    *tool_mut(&mut file, "ledger", "transfer_funds") =
+        tool_mut(&mut file, "ledger", "transfer_funds")
+            .clone()
+            .with_post_kill_execution(PostKillExecution::Acceptable);
+    assert_none(&file, FindingCode::EffectOutlivesKill);
+
+    // With the check ordered, a tool may say its effect must not outlive a kill: the
+    // backend stops it, so there is nothing to warn about.
+    let mut file = valid_file();
+    *tool_mut(&mut file, "ledger", "transfer_funds") =
+        tool_mut(&mut file, "ledger", "transfer_funds")
+            .clone()
+            .with_post_kill_execution(PostKillExecution::Unacceptable);
+    assert_none(&file, FindingCode::EffectOutlivesKill);
+}
+
+#[test]
+fn a_read_only_tool_has_no_effect_to_outlive_a_kill() {
+    let mut file = valid_file();
+    *backend_mut(&mut file, "web-search") = file.backends[1]
+        .clone()
+        .with_revocation_check(RevocationCheck::NotOrdered);
+    *tool_mut(&mut file, "web-search", "search") = read_tool("search", "search:read")
+        .with_source_labels(SourceLabels::new(true, false))
+        .with_post_kill_execution(PostKillExecution::Unacceptable);
+    assert_none(&file, FindingCode::EffectOutlivesKill);
+    // A tool that records no effect writes, and warns.
+    *tool_mut(&mut file, "web-search", "search") =
+        bare_tool("search", "search:read").with_source_labels(SourceLabels::new(true, false));
+    assert_eq!(
+        only(&file, FindingCode::EffectOutlivesKill),
+        ["web-search/search"]
+    );
+}
+
+#[test]
+fn a_hosted_server_is_held_to_the_same_rule() {
+    let mut file = valid_file();
+    let mut remote = RemoteSaasMcpEntry::new(
+        backend_name("crm-saas"),
+        namespace("tenant-a"),
+        "https://crm.example.com",
+        resource("https://crm.example.com"),
+    )
+    .with_trust_tier(TrustTier::new(2).unwrap());
+    remote.tools = vec![
+        bare_tool("update_contact", "crm:write")
+            .with_effect(Effect::Additive)
+            .with_source_labels(SourceLabels::new(true, true)),
+    ];
+    file.remote_saas_mcp = vec![remote.clone()];
+    assert_eq!(
+        only(&file, FindingCode::EffectOutlivesKill),
+        ["crm-saas/update_contact"]
+    );
+    file.remote_saas_mcp = vec![remote.with_revocation_check(RevocationCheck::OrderedWithCommit)];
+    assert_none(&file, FindingCode::EffectOutlivesKill);
+}
+
 // What the result is.
 
 fn file_with_every_warning() -> RegistryFile {
     let mut file = valid_file();
+    // The ledger's check is left out, and the reviewers accept the note's effect, so the
+    // transfer alone can outlive a kill with nothing to stop it.
+    *backend_mut(&mut file, "ledger") = without_a_recorded_check(&file.backends[0]);
+    *tool_mut(&mut file, "ledger", "add_note") = tool_mut(&mut file, "ledger", "add_note")
+        .clone()
+        .with_post_kill_execution(PostKillExecution::Acceptable);
     agent_mut(&mut file, "summariser").grants[0]
         .scopes
         .push(scope("ledger:write"));
@@ -477,7 +592,7 @@ fn file_with_every_warning() -> RegistryFile {
 }
 
 #[test]
-fn each_of_the_five_codes_is_reported_once_for_a_file_that_has_all_five() {
+fn each_of_the_six_codes_is_reported_once_for_a_file_that_has_all_six() {
     let found = lint(&file_with_every_warning(), T0);
     let codes: Vec<FindingCode> = found.iter().map(|f| f.code).collect();
     assert_eq!(
@@ -488,6 +603,7 @@ fn each_of_the_five_codes_is_reported_once_for_a_file_that_has_all_five() {
             FindingCode::SmallApproverGroup,
             FindingCode::RotaGap,
             FindingCode::UntrustedSourceUnlabelled,
+            FindingCode::EffectOutlivesKill,
         ]
     );
 }
@@ -537,6 +653,7 @@ fn every_code_has_a_distinct_stable_name_and_a_sentence() {
         FindingCode::SmallApproverGroup,
         FindingCode::RotaGap,
         FindingCode::UntrustedSourceUnlabelled,
+        FindingCode::EffectOutlivesKill,
     ];
     let names: std::collections::BTreeSet<&str> = codes.iter().map(|c| c.as_str()).collect();
     assert_eq!(names.len(), codes.len());

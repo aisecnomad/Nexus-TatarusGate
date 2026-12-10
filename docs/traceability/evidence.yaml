@@ -2601,6 +2601,19 @@ evidence:
   not_shown: 'Renewal, which is not built. Only the exchange path is shown.
 
     '
+- requirement: POL-007
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_call_outside_gateway_mode_is_forbidden_before_anything_else
+  - tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved
+  - tatarus-policy::shipped_floor::a_financial_transaction_is_held_for_the_user_until_approved
+  - tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it
+  shows: 'The shipped Release 1a floor (`RELEASE_1A_FLOOR`, read from `crates/tatarus-policy/floor/release-1a.cedar`) is loaded through `PlatformFloor::load` and evaluated with a team bundle that permits the call: a plain floor forbid (mode outside the gateway, a code-execution tool) is a deny whose deciding rule is the floor rule, and a floor hold (`platform::financial-transaction-needs-approval`) is `RequireApproval` under a team permit as wide as a team can write. The hold is released only by an approval that names that floor rule.
+
+    '
+  not_shown: 'The Engine daemon and the order of its stages in a receipt. The floor is evaluated in the library with no advisor stage.
+
+    '
 - requirement: POL-009
   covers: partial
   tests:
@@ -2750,6 +2763,41 @@ evidence:
   not_shown: 'Ticket creation in the Token Service from the resulting `HeldCall`.
 
     '
+- requirement: POL-039
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::text_carries_forbids_and_holds_only
+  - tatarus-policy::shipped_floor::loads_strictly_on_the_base_schema_and_on_a_deployment_schema
+  - tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend
+  shows: 'The shipped floor text carries no permit, loads strictly as a floor on the base schema and on a schema generated from a Registry backend, and is proved and signed by two policy signers. The loader''s refusal of a permit in a floor is shown by the existing `errors_deny` and `proofs_and_lint` tests.
+
+    '
+  not_shown: 'Nothing beyond the one shipped text: a floor submitted at run time is not in these tests.
+
+    '
+- requirement: POL-040
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_call_outside_gateway_mode_is_forbidden_before_anything_else
+  - tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved
+  - tatarus-policy::shipped_floor::a_high_impact_call_on_evaluation_keys_is_forbidden
+  - tatarus-policy::shipped_floor::a_high_impact_call_without_the_high_assurance_proof_is_forbidden
+  shows: 'Each plain forbid of the shipped floor denies with a team permit covering the same call, and the code-execution forbid denies even when the context carries approvals for every floor hold. The denial''s deciding rule is the floor rule and its detail is `Forbidden`.
+
+    '
+  not_shown: 'An advisor that answers allow: the advisor stage is in `tatarus-pap` and is not part of this evaluation.
+
+    '
+- requirement: POL-041
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::without_a_team_permit_nothing_is_allowed
+  shows: 'Under the shipped floor, a call that passes every floor rule and matches no team permit is denied with no deciding rule.
+
+    '
+  not_shown: 'The Engine daemon''s receipt for such a denial.
+
+    '
 - requirement: POL-043
   covers: partial
   tests:
@@ -2766,6 +2814,8 @@ evidence:
   covers: partial
   tests:
   - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  - tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together
+  - tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it
   shows: '`evaluate_with_advisor` collects the sorted union `R` of Cedar holds (`platform::floor-hold-over-500`)
     and advisor holds (`rego::cfo-review`) and rejects colliding rule IDs.
 
@@ -2849,6 +2899,7 @@ evidence:
   covers: partial
   tests:
   - tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions
+  - tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused
   shows: 'Removing a floor forbid or weakening `@approver_count("2")` to `"1"` fails `sign_platform_bundle`
     with `FloorMonotonicityViolation`; naming the exception with one person (even with two keys) fails;
     naming the exception with two distinct `Role::PolicySigner` people succeeds.
@@ -2874,6 +2925,7 @@ evidence:
   tests:
   - tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample
   - tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions
+  - tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend
   shows: '`prove_team_bundle` runs Proofs 1 and 3 (`ProofReport`), and `prove_platform_bundle` with `previous_floor:
     Some(...)` runs Proofs 1, 2, and 3 before signing.
 
@@ -2921,6 +2973,16 @@ evidence:
     policy does with a tier is not shown here (the policy crate''s use of it was not read for this entry).
 
     '
+- requirement: POL-079
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved
+  shows: 'Release 1a ships no sandbox, and the shipped floor refuses every tool in the `code_execution` class outright (`platform::no-code-execution`), whatever approvals the context carries: through this floor no code-execution call is dispatched anywhere. This is the stand that ADR 0027 takes for the release, not the sandbox dispatch the requirement describes.
+
+    '
+  not_shown: 'A sandbox, dispatch to a sandbox pod, or a route configured to dispatch directly being overridden: none exists in Release 1a.
+
+    '
 - requirement: POL-084
   covers: partial
   tests:
@@ -2965,6 +3027,40 @@ evidence:
     as the per-call limit, which is policy''s, at gate 5, and is not here. The store that keeps the totals
     is the test''s; the PostgreSQL adapter and the receipt path that settles outcomes through `Standing::after`
     are not built.
+
+    '
+- requirement: POL-101
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content
+  - tatarus-policy::shipped_floor::every_rule_is_named_and_every_hold_names_itself_in_its_unless
+  shows: 'In the shipped floor the only rule that names the `external_sink` class is the approval trigger (`platform::tainted-sink-needs-approval`), and a sink call from a clean, known tree is allowed by the floor. The list of rule ids in the text is pinned, so an added unconditional sink rule changes a test.
+
+    '
+  not_shown: 'Nothing: the claim is about the shipped text, and the text is the thing read.
+
+    '
+- requirement: POL-102
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_sink_call_is_held_on_a_sensitive_tree_with_untrusted_or_assumed_content
+  - tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together
+  shows: 'Through the shipped floor, a call to an `external_sink` tool is allowed from a known tree with neither flag, with only untrusted content, and with only sensitive data, and is held (`platform::tainted-sink-needs-approval`) when the tree has both. An assumed or unknown tree view, which Release 1a has for every tree because it carries no live taint, is held. Dropping `sensitive_data` from the rule fails the test.
+
+    '
+  not_shown: 'The Approval Verifier opening the approval, and the live taint that would make the view known in a later release.
+
+    '
+- requirement: POL-120
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it
+  - tatarus-policy::shipped_floor::code_execution_is_forbidden_even_when_approved
+  - tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused
+  shows: 'A team permit as wide as the loader accepts does not lift a shipped-floor hold, and a team hold stacks with the floor''s. Removing a rule from the shipped floor without a named exception is refused by the publish-time monotonicity proof.
+
+    '
+  not_shown: 'CEL require rules: the floor is Cedar only. The gateway-level lock of the floor''s deployment.
 
     '
 - requirement: POL-123
@@ -3931,6 +4027,51 @@ evidence:
     Every refusal caused by `RevocationSelector::AdvisoryAgentLabel` returns `MintError::Revoked { kind: "agent_label", advisory: true }`, explicitly marking the label kill as advisory in contrast to workload kills (`advisory: false`).
   not_shown: |
     Console/CLI operator response formatting and operator runbook inspection.
+- requirement: REV-111
+  covers: partial
+  tests:
+  - tatarus-registry::suite::lint::a_writing_tool_that_may_not_run_after_a_kill_warns_when_its_backend_orders_no_check
+  - tatarus-registry::suite::lint::the_warning_is_quiet_when_the_reviewers_accept_the_effect_or_the_backend_orders_the_check
+  - tatarus-registry::suite::lint::a_read_only_tool_has_no_effect_to_outlive_a_kill
+  - tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule
+  - tatarus-registry::suite::defaults::a_tool_entry_with_no_action_classes_no_effect_and_no_idempotent_member_reads_as_the_most_dangerous
+  - tatarus-core::lib::action::tests::unknown_effect_is_destructive_and_unknown_agent_is_powerless
+  shows: 'The exclusion is made visible per tool rather than claimed away. A Registry tool entry records
+    whether a call the backend accepted before a kill may take effect after it (`post_kill_execution`),
+    and a backend or hosted server records whether it checks the revocation list in order with its commit
+    (`revocation_check`). A tool that records nothing may not run after a kill, and a server that records
+    nothing orders no check. `lint` warns `effect_outlives_kill` for every tool that writes, may not run
+    after a kill, and sits at a server that orders no check, naming `backend/tool`, so a reviewer signing
+    the file and an operator reading it are told exactly which effects a kill does not reach. The warning
+    is quiet when the reviewers accept the effect, when the server orders the check, and for a read-only
+    tool, which has no effect to outlive a kill.
+
+    '
+  not_shown: 'The published figures and the operator documentation that state the exclusion, and the drill
+    report that excludes calls whose intent precedes the commit: not read for this entry. The enforcement
+    half (issue 241): no enforcement point refuses a call to a tool that may not run after a kill at a
+    server that orders no check, and the ordered check itself is a backend protocol with no specification
+    section yet. The declaration and the lint are read by no live path, so they do not close the issue.
+
+    '
+- requirement: REV-112
+  covers: partial
+  tests:
+  - tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three
+  - tatarus-registry::suite::defaults::a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default
+  - tatarus-registry::suite::lint::a_hosted_server_is_held_to_the_same_rule
+  shows: 'The signed Registry file is where a backend states, in a form policy and tooling read, whether
+    it checks the revocation list in order with its commit and so can stop an accepted call from taking
+    effect after a kill (`revocation_check`: `not_ordered` or `ordered_with_commit`, per backend and per
+    hosted server). An entry that records nothing orders no check, a recorded value is read as recorded,
+    and a value outside the two names is an error and never a default.
+
+    '
+  not_shown: 'The deployment record itself, per provider, and whether a call a provider has accepted can be
+    cancelled: the Registry records the backend''s check, not a provider''s cancellation. What the
+    reviewers accepted as "ordered with the commit" is their judgement; nothing here tests the backend.
+
+    '
 - requirement: REV-134
   covers: partial
   tests:
@@ -4025,6 +4166,17 @@ evidence:
 
     '
   not_shown: 'As for IDN-149, the ceiling is the library''s answer, not a refused request to a Token Service.
+
+    '
+- requirement: KEY-013
+  covers: partial
+  tests:
+  - tatarus-policy::shipped_floor::a_high_impact_call_on_evaluation_keys_is_forbidden
+  - tatarus-policy::shipped_floor::an_internal_record_write_needs_neither_hardware_keys_nor_the_proof
+  shows: 'Through the shipped floor, a high-impact call with `key_custody` other than `hardware` is denied by `platform::high-impact-needs-hardware-keys`, and an `internal_record` write on evaluation keys is allowed by the team permit.
+
+    '
+  not_shown: 'The platform reading the key manager''s label and placing it in the context; the status code and reason string of the refusal, which the specification leaves open.
 
     '
 - requirement: KEY-018

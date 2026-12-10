@@ -10,8 +10,8 @@ use std::time::Duration;
 use tatarus_canon::{Object, Value, canonical_bytes_of};
 use tatarus_core::{
     ActionClass, AutonomyLevel, BackendName, DataZone, Effect, GroupName, KeyCustody, Namespace,
-    PersonId, ResourceUri, RouteId, ScopeName, SpiffeId, ToolName, TrustDomain, TrustTier,
-    UnixMillis, UserHandle,
+    PersonId, ResourceUri, RevocationCheck, RouteId, ScopeName, SpiffeId, ToolName, TrustDomain,
+    TrustTier, UnixMillis, UserHandle,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
@@ -156,9 +156,9 @@ pub(crate) fn approver(name: &str, seed: u8, key_index: usize) -> ApproverEntry 
 
 /// A valid Registry file. The tests that follow break it one rule at a time.
 ///
-/// Tenant `tenant-a` has a ledger server with a destructive transfer tool (with its
-/// preview and status tools), a search server of trust tier 3, and a summary server that
-/// calls a model. Two agents, one edge, three routes, four approvers (one revoked), a
+/// Tenant `tenant-a` has a ledger server that orders its revocation check with its commit,
+/// with a destructive transfer tool (with its preview and status tools), a search server
+/// of trust tier 3, and a summary server that calls a model. Two agents, one edge, three routes, four approvers (one revoked), a
 /// group of two and two rotas.
 pub(crate) fn valid_file() -> RegistryFile {
     let read = scope("ledger:read");
@@ -170,7 +170,8 @@ pub(crate) fn valid_file() -> RegistryFile {
         resource("https://mcp.eval.example/ledger"),
     )
     .with_agentic(false)
-    .with_trust_tier(TrustTier::new(1).unwrap());
+    .with_trust_tier(TrustTier::new(1).unwrap())
+    .with_revocation_check(RevocationCheck::OrderedWithCommit);
     let mut transfer = bare_tool("transfer_funds", "ledger:transfer")
         .with_effect(Effect::Destructive)
         .with_action_classes(vec![ActionClass::FinancialTransaction])
