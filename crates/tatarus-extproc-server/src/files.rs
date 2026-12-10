@@ -226,8 +226,20 @@ pub fn read_public_key(path: &Path) -> Result<PublicKey, LoadError> {
 /// # Errors
 /// Returns [`FileError`] when any check fails or the file cannot be read.
 pub fn read_seed(path: &Path) -> Result<Zeroizing<[u8; KEY_FILE_BYTES]>, FileError> {
+    read_seed_owned_by(path, rustix::process::geteuid().as_raw())
+}
+
+/// [`read_seed`], for a file that must belong to `expected_owner`.
+///
+/// The owner check matters where this process may open files it does not
+/// own, as root may: a seed that belongs to another user can be replaced by
+/// that user. A test without that privilege cannot give a file away, so it
+/// names another owner here instead.
+fn read_seed_owned_by(
+    path: &Path,
+    expected_owner: u32,
+) -> Result<Zeroizing<[u8; KEY_FILE_BYTES]>, FileError> {
     let (mut file, metadata) = open_key_file(path)?;
-    let expected_owner = rustix::process::geteuid().as_raw();
     let mode = metadata.mode() & 0o7777;
     if mode & 0o077 != 0 || metadata.uid() != expected_owner {
         return Err(FileError::Exposed {
@@ -720,4 +732,66 @@ pub fn check_node_identity(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    use super::*;
+
+    /// A seed file of this process's user that only it can read.
+    fn private_seed(dir: &Path) -> PathBuf {
+        let path = dir.join("seed");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(&[7_u8; KEY_FILE_BYTES]).unwrap();
+        path
+    }
+
+    /// Mode 0600 and one name are not enough: the seed must also belong to
+    /// this process's user. Where the test may give the file away (as
+    /// root), it does, and `read_seed` itself refuses the file.
+    #[test]
+    fn a_seed_that_belongs_to_another_user_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private_seed(dir.path());
+        let me = rustix::process::geteuid().as_raw();
+        assert!(read_seed_owned_by(&path, me).is_ok());
+
+        let other = me.wrapping_add(1);
+        let refused = read_seed_owned_by(&path, other).err();
+        assert!(
+            matches!(
+                refused,
+                Some(FileError::Exposed { mode: 0o600, owner, expected_owner, .. })
+                    if owner == me && expected_owner == other
+            ),
+            "{refused:?}"
+        );
+
+        if me == 0 {
+            std::os::unix::fs::chown(&path, Some(65_534), None).unwrap();
+            let refused = read_seed(&path).err();
+            assert!(
+                matches!(
+                    refused,
+                    Some(FileError::Exposed {
+                        mode: 0o600,
+                        owner: 65_534,
+                        expected_owner: 0,
+                        ..
+                    })
+                ),
+                "{refused:?}"
+            );
+        }
+    }
 }
