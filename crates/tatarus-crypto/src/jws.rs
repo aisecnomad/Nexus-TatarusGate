@@ -109,9 +109,17 @@ pub enum JwsError {
 /// caller must make its `alg` member name the signer's algorithm (`ES256`, or
 /// for Ed25519 the name the consumer of the token expects).
 ///
+/// An ES256 token leaves this function in the low-S spelling, whichever
+/// [`Signer`] made the signature. ECDSA lets a signer return either of
+/// `(r, s)` and `(r, n - s)`, and a key manager or a hardware module returns
+/// whichever it computed, so the rule is applied here, where every token the
+/// product mints passes, and not in one signer. [`verify_compact_pinned_low_s`]
+/// refuses the other spelling, and can only do so because of this.
+///
 /// # Errors
 /// Returns [`JwsError::EmptySegment`] when the header or the payload is
-/// empty, and [`JwsError::Sign`] when the signer fails.
+/// empty, and [`JwsError::Sign`] when the signer fails or returns a signature
+/// that is not the 64 bytes its algorithm defines.
 pub fn sign_compact(
     header_json: &[u8],
     payload: &[u8],
@@ -123,9 +131,15 @@ pub fn sign_compact(
     let mut token = b64url_encode(header_json);
     token.push('.');
     token.push_str(&b64url_encode(payload));
-    let signature = signer.sign(token.as_bytes())?;
-    if signature.is_empty() {
+    let mut signature = signer.sign(token.as_bytes())?;
+    // Both algorithms sign to 64 bytes (`Signer::sign`). Anything else, a DER
+    // signature from a key manager for one, is a token no verifier accepts:
+    // refuse it here, as the signer's failure, and not at its first use.
+    let Ok(fixed) = <&mut [u8; 64]>::try_from(signature.as_mut_slice()) else {
         return Err(JwsError::Sign(SignError::Failed));
+    };
+    if signer.algorithm() == SignatureAlgorithm::Es256 {
+        crate::sig::low_s::normalize_s_low_p256(fixed);
     }
     token.push('.');
     token.push_str(&b64url_encode(&signature));
@@ -375,10 +389,11 @@ pub fn verify_compact_pinned<'a>(
 /// Like [`verify_compact_pinned`], but rejects ES256 signatures whose S
 /// component exceeds half the curve order.
 ///
-/// Product tokens are always signed with the low-S spelling, so a high-S
-/// signature is a second spelling an observer forged. Use this for tokens
-/// this product issued; use [`verify_compact_pinned`] for third-party tokens
-/// that may carry either spelling.
+/// [`sign_compact`] writes every ES256 token in the low-S spelling, whatever
+/// signer it is given, so a high-S signature on a token this product issued
+/// is a second spelling that an observer computed. Use this for tokens this
+/// product issued; use [`verify_compact_pinned`] for tokens that another
+/// party signed, which may carry either spelling.
 ///
 /// # Errors
 /// The same as [`verify_compact_pinned`], plus [`JwsError::Signature`] with
@@ -530,7 +545,7 @@ mod tests {
 
     use super::*;
     use crate::mac::{HmacKey, hmac_sha256};
-    use crate::sig::{SignatureAlgorithm, SigningKey};
+    use crate::sig::SigningKey;
 
     const MAX: usize = 4096;
     const ES256_HEADER: &[u8] = br#"{"alg":"ES256","typ":"JWT"}"#;
@@ -1273,6 +1288,83 @@ mod tests {
             let token = sign_compact(header, br#"{"sub":"agent"}"#, &key).unwrap();
             let parts = split_compact(&token, MAX).unwrap();
             verify_compact_pinned_low_s(&parts, &key.public_key()).unwrap();
+        }
+    }
+
+    /// A signer that returns what `make` turns the key's own signature into,
+    /// standing in for a key manager or hardware module.
+    struct Reshaped<'a, F>(&'a SigningKey, F);
+
+    impl<F: Fn(Vec<u8>) -> Vec<u8> + Send + Sync> Signer for Reshaped<'_, F> {
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0.algorithm()
+        }
+
+        fn key_id(&self) -> KeyId {
+            self.0.key_id()
+        }
+
+        fn public_key(&self) -> PublicKey {
+            self.0.public_key()
+        }
+
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+            self.0.sign(message).map(&self.1)
+        }
+    }
+
+    fn high_spelling(mut signature: Vec<u8>) -> Vec<u8> {
+        let fixed = <&mut [u8; 64]>::try_from(signature.as_mut_slice()).unwrap();
+        // `SigningKey` returns the low spelling, so its negation is the high one.
+        crate::sig::low_s::negate_s_p256(fixed);
+        signature
+    }
+
+    // T-001: the low-S rule is applied where every token passes, and not in
+    // one signer, so the strict verifier accepts what any signer minted.
+    #[test]
+    fn an_es256_token_is_written_low_s_whatever_the_signer_returns() {
+        let key = es256();
+        let signer = Reshaped(&key, high_spelling);
+        // The signer does return the high spelling.
+        let raw = signer.sign(b"message").unwrap();
+        assert_eq!(
+            signer.public_key().verify_low_s(b"message", &raw),
+            Err(SignatureError::HighS)
+        );
+        for _ in 0..8 {
+            let token = sign_compact(ES256_HEADER, br#"{"sub":"agent"}"#, &signer).unwrap();
+            let parts = split_compact(&token, MAX).unwrap();
+            verify_compact_pinned_low_s(&parts, &signer.public_key()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_ed25519_signature_is_written_as_the_signer_returned_it() {
+        let key = ed25519();
+        let token = sign_compact(EDDSA_HEADER, b"payload", &key).unwrap();
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        // Ed25519 is deterministic, so signing again gives the bytes to expect.
+        assert_eq!(
+            signature,
+            b64url_encode(&key.sign(signed.as_bytes()).unwrap())
+        );
+    }
+
+    #[test]
+    fn signing_refuses_a_signature_that_is_not_64_bytes() {
+        for (key, header) in [(es256(), ES256_HEADER), (ed25519(), EDDSA_HEADER)] {
+            for len in [0usize, 1, 63, 65, 72] {
+                let signer = Reshaped(&key, move |mut signature: Vec<u8>| {
+                    signature.resize(len, 0x30);
+                    signature
+                });
+                assert_eq!(
+                    sign_compact(header, b"payload", &signer).unwrap_err(),
+                    JwsError::Sign(SignError::Failed),
+                    "{len}"
+                );
+            }
         }
     }
 

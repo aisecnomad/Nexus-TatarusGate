@@ -48,13 +48,19 @@ pub(super) fn is_high_s_p256(signature: &[u8; 64]) -> bool {
 ///
 /// After this call, [`is_high_s_p256`] returns `false` and the signature
 /// still verifies for the same message and key.
-pub(super) fn normalize_s_low_p256(signature: &mut [u8; 64]) {
-    if !is_high_s_p256(signature) {
-        return;
+pub(crate) fn normalize_s_low_p256(signature: &mut [u8; 64]) {
+    if is_high_s_p256(signature) {
+        negate_s_p256(signature);
     }
-    // n − s, written into the last 32 bytes. Because s > n/2 and s < n,
-    // the result is in [1, (n − 1) / 2], and no borrow propagates past
-    // the most significant byte.
+}
+
+/// Replaces S with n − S in place, whichever of the two it is: the other
+/// spelling of the same signature.
+///
+/// For S in [1, n − 1] the result is in the same range and no borrow
+/// propagates past the most significant byte. An S outside that range is not
+/// a signature, and what this leaves in its place does not verify either.
+pub(crate) fn negate_s_p256(signature: &mut [u8; 64]) {
     let mut borrow: u16 = 0;
     for (n_byte, s_byte) in P256_ORDER.iter().rev().zip(signature.iter_mut().rev()) {
         let n = u16::from(*n_byte);

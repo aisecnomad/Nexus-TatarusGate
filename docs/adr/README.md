@@ -26,7 +26,7 @@ that supersedes the old one and link the two.
 | [0013](0013-mcp-mediation.md) | MCP is mediated in two eras that are never translated, tools only | Accepted; item 7 superseded in part by 0019 |
 | [0014](0014-argument-schema-validation.md) | An in-house validator for a strict subset of JSON Schema | Accepted, deviation |
 | [0015](0015-internal-apis.md) | Internal APIs are JSON over HTTP on mutual TLS | Accepted, deviation |
-| [0016](0016-licence.md) | The licence is MIT | Accepted, pending confirmation |
+| [0016](0016-licence.md) | The licence is MIT | Accepted |
 | [0017](0017-trust-service-state.md) | Trust services keep their state in a local journal, one instance each | Accepted, deviation |
 | [0018](0018-the-decision-path-is-a-library.md) | The decision path is a library, and proxies call it | Accepted, deviation |
 | [0019](0019-unsupported-tool-members.md) | A tool definition with a member the pin does not cover is refused | Accepted |
