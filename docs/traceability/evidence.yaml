@@ -4991,6 +4991,12 @@ evidence:
   - tatarus-extproc::wal_intent::an_intent_that_becomes_durable_after_the_port_gave_up_is_closed_not_sent
   - tatarus-extproc::wal_intent::a_call_the_recorder_policy_would_leave_unrecorded_is_not_forwarded
   - tatarus-extproc::wal_intent::a_close_that_lost_its_quorum_is_handed_over_whole_with_the_refusal
+  - tatarus-extproc::wal_intent::a_committed_action_whose_response_gate_8_withholds_is_recorded_as_both
+  - tatarus-extproc::wal_intent::a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry
+  - tatarus-extproc::wal_intent::a_reply_that_never_reached_envoy_is_recorded_not_sent
+  - tatarus-extproc::wal_intent::a_response_is_delivered_when_the_wal_is_lost_and_the_outcome_is_kept_to_retry
+  - tatarus-extproc::wal_intent::a_sent_call_that_is_dropped_leaves_its_intent_for_reconciliation_to_report
+  - tatarus-extproc::wal_intent::an_outcome_the_node_key_will_not_sign_is_reported_and_is_not_retryable
   shows: 'The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent`
     (binding the forward''s operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is
     acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including
@@ -5009,12 +5015,24 @@ evidence:
     after the port stopped waiting, gets a signed `not_sent` outcome. On that path a call the recorder''s
     policy would leave unrecorded (a harmless read under `StateChangingOrHighImpact`) is refused with
     nothing written and no exchange asked, with the replicas down or up; and a `not_sent` close that
-    lost its quorum is handed to the caller whole, and a retry makes it durable.
+    lost its quorum is handed to the caller whole, and a retry makes it durable. The response half of
+    that path ends a sent call once: a committed call whose response gate 8 releases is recorded
+    `committed` before the response is handed back; one whose response gate 8 withholds is recorded
+    `committed` with `response_withheld`; no answer is recorded `unknown` and the caller is told
+    `outcome_unknown`; a reply that never reached Envoy is recorded `not_sent`; when the WAL is lost
+    after the backend acted the response is still delivered, the signed outcome is returned to retry and
+    reconciliation reports the intent until it is durable; when the node key is no longer in force the
+    response is delivered and the outcome is returned unsigned and not retryable; a sent call that is
+    dropped is reported by reconciliation.
 
     '
   not_shown: 'A deployed gateway process wiring `DispatchRecorder` into agentgateway or Envoy live
     traffic (the Envoy path is exercised in process, with scripted replicas, Engine and Token Service),
-    three-zone physical WAL deployment, or continuous production reconciliation.
+    three-zone physical WAL deployment, or continuous production reconciliation. On the Envoy path
+    only the intent and the outcome are written: no mint record, approval-use record or receipt, so
+    reconciliation of a committed high-impact call there reports those three as missing. What the
+    backend did is the adapter''s reading of the response and nothing checks it. Nothing retries an
+    unrecorded outcome on its own.
 
     '
 - requirement: RMP-036
