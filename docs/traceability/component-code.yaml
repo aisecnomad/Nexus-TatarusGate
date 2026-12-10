@@ -222,11 +222,15 @@ components:
   sidecar:
     level: none
   memory-guard:
-    level: none
+    level: library
+    crate: tatarus-memory-guard
+    modules: [entry, guard, partition, scope, tombstone]
   discovery-scanner:
     level: none
   agentbom-compiler:
-    level: none
+    level: library
+    crate: tatarus-agentbom
+    modules: [component, envelope, field, manifest]
   console:
     level: none
   release-pipeline:

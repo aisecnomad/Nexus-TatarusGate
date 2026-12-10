@@ -2280,6 +2280,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-agentbom"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-approval"
 version = "0.1.0"
 dependencies = [
@@ -2391,6 +2403,16 @@ dependencies = [
  "thiserror",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tatarus-discovery"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
 ]
 
 [[package]]
