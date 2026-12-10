@@ -78,10 +78,16 @@ primitive that stops it. This record says what the grant is, who may issue one, 
    puts its clauses into `DecisionInput.context` under a new `DIGEST_FORMAT` name
    (`crates/tatarus-policy/src/input.rs`); the Cedar schema exposes them. A floor rule, which team
    policy cannot weaken ([0008](0008-policy-evaluation.md)), **holds for approval** a call in any of
-   three cases: its argument falls outside a clause that names its backend and tool or its class; it
+   four cases: its argument falls outside a clause that names its backend and tool or its class; it
    is a writing call (the Registry's effect for the tool is not read-only) to a tool or class the grant
-   names in no clause and no `unbounded` clause covers; or it is a writing call made with no grant.
-   The second case is what makes the grant a grant: a grant that bounds `issue_refund` says nothing
+   names in no clause and no `unbounded` clause covers; it is a writing call to a tool that operates on
+   records (one the Engine runs the record-level check for today) and no clause of the grant bounds the
+   record identifier for that tool or class; or it is a writing call made with no grant. The third case
+   is its own case because a clause on another argument of the same tool does not stand in for it: an
+   amount-only grant on `issue_refund` names the tool, so the second case is silent, and bounds no
+   record, so the first case is silent too, yet a refund against any order the standing grants allow is
+   the confusable-record attack this record exists to stop. A grant that means to leave the record open
+   says so with an `unbounded` clause on the record identifier, and the lint warns on it. The second case is what makes the grant a grant: a grant that bounds `issue_refund` says nothing
    about `transfer`, and a task that was asked for a refund did not ask for a transfer, so a call the
    grant does not name is outside it, not beside it. A read needs no grant, because a grant records what
    the task may change. Held, not denied: an argument outside the grant is new authority, and a person
@@ -94,9 +100,11 @@ primitive that stops it. This record says what the grant is, who may issue one, 
    clause on the record identifier, so it is signed and recorded like every other bound, and the
    relationship check stays where it is, in the Engine against the relationship store. The value is the
    conjunction: a grant that names the record does not waive a relationship the user does not have, and
-   a relationship does not admit a record the grant does not name. An amount-only grant leaves the
-   record clause absent, and a writing call that carries a record identifier is then held under the
-   second case above.
+   a relationship does not admit a record the grant does not name. When the grant has no record clause
+   for the tool, the membership half is `false`, not absent: `record_in_task_scope` is `false`, the
+   conjunction cannot be satisfied by the relationship alone, and the call is held under the third case
+   above. The only way a record-bearing write is permitted is a grant that names the record and a user
+   who is related to it.
 
 5. **A grant narrows, as every grant does.** It is a per-task grant inside the standing typed grants of
    [0007](0007-typed-grants.md): a clause can only bound what policy and the agent's Registry grants
