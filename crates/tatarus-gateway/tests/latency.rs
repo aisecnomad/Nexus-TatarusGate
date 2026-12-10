@@ -8,7 +8,8 @@
 //!   request headers and the buffered body, gates 1 to 7, the dispatch
 //!   intent and the exchange. The ports are the scripted, in-memory ones of
 //!   `support`, so this is the gateway's own cost (framing, TLS, HTTP/2,
-//!   protobuf, the handle, `tatarus-envoy` and `tatarus-pep`), not the
+//!   protobuf, the handle, `tatarus-envoy` and `tatarus-pep`, and verifying
+//!   the caller's forwarded certificate chain at both filters), not the
 //!   Engine's, the Token Service's or the WAL's.
 //! - **WAL intent append**: one signed dispatch intent through `WalClient`
 //!   to a local replica that `fdatasync`s it before it acknowledges, as the

@@ -8,16 +8,24 @@
 //! thread, and every method answers with [`Port`] so a backend that is down,
 //! late or gives an unusable answer is refused by the gate that asked, never
 //! guessed around.
+//!
+//! The caller is the exception: gate 1 names it only from a certificate
+//! chain `tatarus-net` verified ([`CallerVerifier`]), and the
+//! [`PeerIdentity`] that results is the one value every later gate reads the
+//! caller from: the token's `cnf` at gate 2, the revocation selectors at
+//! gates 2 and 7, and the actor the Token Service is told of at gate 7.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustls::pki_types::CertificateDer;
 use tatarus_core::{
     BackendName, Namespace, OperationId, Outcome, Refusal, ResourceUri, RouteId, ScopeName,
     Sha256Digest, ToolName, TraceId,
 };
 use tatarus_envoy::{ExchangedCredential, TokenExchangeRequest};
+use tatarus_net::PeerIdentity;
 use tatarus_pep::{
     AdmissionAnswer, Caller, IntentSeq, Pending, Port, Reservation, Target, TokenAnswer, TokenFacts,
 };
@@ -82,11 +90,25 @@ pub enum TokenCheck {
     Refused(TokenAnswer),
 }
 
+/// Gate 1: who the caller is, from the client certificate chain Envoy
+/// forwarded ([`crate::forwarded`]).
+///
+/// The answer is a [`PeerIdentity`], which only `tatarus-net` can make, and
+/// only for a chain it verified itself: Envoy's word is never the caller's
+/// identity. It is asked on every `ext_authz` check and again on every
+/// `ext_proc` body, so a certificate that expires or is put on the deny
+/// list between the two is refused at the second.
+pub trait CallerVerifier: Send + Sync {
+    /// The workload `chain` (leaf first) proves now, with its pod instance,
+    /// or `None` when it proves none.
+    fn verify(&self, chain: &[CertificateDer<'_>]) -> Option<PeerIdentity>;
+}
+
 /// Gate 2: verifies the delegation token a caller presented.
 pub trait TokenVerifier: Send + Sync {
     /// Verifies `presented` (a compact token, never logged) for `caller`,
-    /// whose client certificate Envoy forwarded with SHA-256 thumbprint
-    /// `certificate`.
+    /// whose verified leaf certificate (the one [`CallerVerifier`] named the
+    /// caller by) has SHA-256 thumbprint `certificate`.
     fn verify(
         &self,
         presented: &str,
@@ -193,6 +215,9 @@ pub trait IntentLog: Send + Sync {
 pub struct ExchangeContext<'a> {
     /// The binding fields `tatarus-envoy` asks the Token Service for.
     pub request: &'a TokenExchangeRequest<'a>,
+    /// The caller's verified identity, the one gate 1 named
+    /// `request.caller` from: the actor the exchange is made for.
+    pub actor: Option<&'a PeerIdentity>,
     /// The route the call arrived on.
     pub route: &'a RouteFacts,
     /// The tool called.
@@ -276,6 +301,8 @@ impl Drop for AdmissionSlot {
 /// Everything the gateway's decisions are made with.
 #[derive(Clone)]
 pub struct Backends {
+    /// Gate 1 caller verification.
+    pub callers: Arc<dyn CallerVerifier>,
     /// The Registry.
     pub catalog: Arc<dyn Catalog>,
     /// Gate 2 token verification.

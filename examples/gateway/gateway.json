@@ -9,6 +9,7 @@
   "envoy": {
     "spiffe_id": "spiffe://corp.example/ns/edge/sa/envoy",
     "egress_certificate_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "forward_client_cert_details": "sanitize_set",
     "runtime": {
       "version": { "major": 1, "minor": 40, "patch": 2 },
       "ext_authz": {

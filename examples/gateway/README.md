@@ -6,8 +6,8 @@ holds one governed MCP route:
 
 | File | What it is |
 | --- | --- |
-| `envoy.yaml` | Envoy 1.40.2: a mutual-TLS listener, `ext_authz` (gates 1 to 3), Envoy's own header strip, `ext_proc` with both bodies `BUFFERED` (gates 1 to 8), the router. Both filters fail closed with 503. One route, `/mcp`, names `tatarus_route: payments-mcp`; every other path is refused by `ext_authz`. |
-| `gateway.json` | The gateway's configuration. `envoy.runtime` declares the Envoy configuration above in `tatarus-envoy`'s model; the gateway audits it at start-up and derives the `ext_proc` stream settings it enforces from it. The paths, the digests and the egress thumbprint are placeholders to fill in. |
+| `envoy.yaml` | Envoy 1.40.2: a mutual-TLS listener, `ext_authz` (gates 1 to 3), Envoy's own header strip, `ext_proc` with both bodies `BUFFERED` (gates 1 to 8), the router. Both filters fail closed with 503. One route, `/mcp`, names `tatarus_route: payments-mcp`; every other path is refused by `ext_authz`. The caller's client certificate reaches `ext_authz` twice: the leaf in `source.certificate` (`include_peer_certificate`) and the chain the caller presented in `x-forwarded-client-cert`, which the connection manager writes itself (`forward_client_cert_details: SANITIZE_SET`, `set_current_client_cert_details: { chain: true }`) in place of any value the caller sent. |
+| `gateway.json` | The gateway's configuration. `envoy.runtime` declares the Envoy configuration above in `tatarus-envoy`'s model; the gateway audits it at start-up and derives the `ext_proc` stream settings it enforces from it. `envoy.forward_client_cert_details` declares what `envoy.yaml` does with `x-forwarded-client-cert` (`sanitize_set`, or `sanitize`, in which case the gateway reads the leaf alone and refuses a check that carries the header); no other mode is accepted. The paths, the digests and the egress thumbprint are placeholders to fill in. |
 
 ## What is checked, and how
 
@@ -19,13 +19,25 @@ cargo test -p tatarus-gateway --test example
 # Envoy itself accepts the file (paths pointed at real certificate files).
 envoy --mode validate -c envoy.yaml
 
-# Stock Envoy 1.40.2 in front of the gateway, on loopback: an allowed
-# tools/call reaches the backend with the exact bytes the gateway bound and
-# only the exchanged credential; a policy denial is a 403 with the JSON-RPC
-# refusal (-31080); no token is a 401 with a challenge; a path with no
-# governed route is a 403 from ext_authz; the gateway down is a 503. Nothing
-# refused reaches the backend. The test points envoy.yaml at its own
-# certificates and ports; the gateway's ports are scripted (see below).
+# The allowed path through the in-process Token Service, on loopback with a
+# client playing Envoy: the backend's credential is the Token Service's child
+# token, bound to the gateway's certificate, for the caller's pod; a token
+# bound to another certificate than the one forwarded, a caller certificate
+# on the gateway's deny list, and forwarded details that do not name one
+# caller are refused.
+cargo test -p tatarus-gateway --test exchange
+
+# Stock Envoy 1.40.2 in front of the gateway, on loopback, with the
+# in-process Token Service behind gates 2 and 7: an allowed tools/call
+# reaches the backend with the exact bytes the gateway bound and only the
+# child token, bound to the certificate Envoy presented the backend; the
+# gateway reads the chain the caller presented, leaf first, and an
+# x-forwarded-client-cert the caller sets is replaced by Envoy; a policy
+# denial is a 403 with the JSON-RPC refusal (-31080); no token, or a caller
+# certificate on the gateway's deny list, is a 401; a path with no governed
+# route is a 403 from ext_authz; the gateway down is a 503. Nothing refused
+# reaches the backend. The test points envoy.yaml at its own certificates
+# and ports; the catalog, revocation copy, Engine and WAL are scripted.
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
   --output envoy-1.40.2 \
   https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
@@ -59,7 +71,7 @@ line naming the part (never a path or a value) and exits with status 1:
 | `a configuration value is not valid` | a SPIFFE ID, digest, URI, tier or limit; the decision deadline not below Envoy's `message_timeout`; Envoy outside the trust domains |
 | `the declared Envoy configuration is not conformant` | `envoy.runtime` fails `audit_envoy_config` or `audit_stream_settings` |
 | `the pinned trust roots could not be loaded` | the file does not match `trust_roots.sha256` |
-| `the gateway TLS identity could not be loaded` | the SVID, key or bundle; or the gateway cannot complete mutual TLS with itself |
+| `the gateway TLS identity could not be loaded` | the SVID, key or bundle; the gateway cannot complete mutual TLS with itself; its SVID names no pod instance; or `envoy.egress_certificate_sha256` is not the SHA-256 of its SVID |
 | `the policy bundle did not verify` | signatures (two policy signers in the trust roots), rollback guard, floor monotonicity |
 | `the registry did not verify` | signatures (two Registry reviewers), rollback guard, a tool input schema that does not compile |
 | `the dispatch-intent WAL could not be opened` | the WAL directory, the audit key, or its node chain |
@@ -80,16 +92,43 @@ reviewers (`tatarus_registry::sign_registry`), the entry catalog from
 `tatarusctl init-key`, and the X.509-SVIDs from SPIRE. No single command in
 this repository produces the whole set yet.
 
+## Caller identity and the exchanged credential
+
+Envoy terminates the caller's mutual TLS. The gateway names the caller only
+by the chain Envoy forwards, which it verifies itself on every `ext_authz`
+check and again when `ext_proc` brings the body
+(`tatarus_net::IdentitySource::verify_forwarded_peer`): against the anchors
+of its own trust domain only, at the current time, against its certificate
+deny list, and with a pod instance required. That one verified leaf is the
+gate 1 caller (SPIFFE ID and pod), the certificate gate 2 holds the token's
+`cnf` to, and the actor gate 7 asks the Token Service to exchange the token
+for. When Envoy also names the caller (`source.principal`), it must be the
+chain's SPIFFE ID.
+
+The Token Service binds the credential it mints to the forwarder's
+certificate, the gateway's own X.509-SVID, and the gateway releases a
+credential only for the egress certificate it is configured with. So
+Envoy's egress certificate (`egress.pem`, `egress-key.pem`) must be the
+gateway's X.509-SVID, `envoy.egress_certificate_sha256` its SHA-256, and the
+SVID must name a pod instance; start-up refuses anything else.
+
 ## What the binary cannot do yet
 
-**It denies every call that would be allowed.** Gate 7 asks the in-process
-Token Service for the exchanged credential with `ExchangeCaller::Gateway`,
-which names the calling workload by a `tatarus_net::PeerIdentity`. Only a TLS
-handshake that `tatarus-net` performs can make one, and the caller's
-handshake was Envoy's: the gateway sees the caller's certificate only as
-Envoy forwards it (`source.certificate`). The binary therefore wires
-`NoActorIdentities`, and the exchange fails closed (503). Denials, the 401
-challenge, revocation and the WAL work end to end; the allowed path is
-proven against stock Envoy with scripted ports (`tests/envoy.rs`) and with
-the real revocation replica and WAL behind the gateway (`tests/adapters.rs`).
-The missing piece is named in `docs/kernel/known-limits.md` (`GW-1`).
+See `docs/kernel/known-limits.md` (`GW-1`, `GW-12`). In short:
+
+- **Rotation.** The gateway's own identity, as the forwarder the Token
+  Service binds credentials to, and the egress thumbprint are fixed at
+  start-up. Once that SVID expires the Token Service refuses every exchange
+  (503); once Envoy presents a renewed one, the credentials are bound to a
+  certificate Envoy no longer presents. The gateway must be restarted with
+  the renewed SVID and its thumbprint.
+- **The certificate deny list is empty.** The gateway checks every forwarded
+  chain against it, but nothing in the binary fills it; a caller is cut off
+  by a revocation of its workload or pod instead.
+- **The gateway vouches for the caller.** A forwarded chain proves the
+  certificate, not that the caller holds its key: Envoy's handshake did. The
+  Token Service accepts the gateway's word (`EndpointVouched`) only for a
+  parent token with no earlier actor, outside high-assurance trees, and
+  within the tree's 15-minute renewal window, and refuses the exchange
+  otherwise (503). The gateway has no way yet to carry the caller's own
+  proof (`ExchangeCaller::GatewayWithProof`).

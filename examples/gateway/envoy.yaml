@@ -10,6 +10,16 @@
 # backend. Every other path gets a 404 from Envoy and never reaches a
 # backend.
 #
+# The caller's identity: Envoy terminates the caller's mutual TLS and
+# forwards the caller's certificate to ext_authz twice, the leaf in
+# source.certificate (include_peer_certificate) and the chain the caller
+# presented in x-forwarded-client-cert, which the connection manager sets
+# itself (SANITIZE_SET with chain: true) and so never passes on a value the
+# caller sent. The gateway verifies that chain itself, against its own trust
+# bundle and certificate deny list, and names the caller (SPIFFE ID and pod)
+# only by it. Envoy's own header strip removes x-forwarded-client-cert after
+# ext_authz has read it, so it does not reach the backend.
+#
 # crates/tatarus-gateway/tests/example.rs reads this file, builds the
 # tatarus_envoy::EnvoyRuntimeConfig it describes, runs audit_envoy_config on
 # it, and checks it equals the declaration in gateway.json, which the
@@ -47,7 +57,9 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: governed_mcp
-                forward_client_cert_details: SANITIZE
+                forward_client_cert_details: SANITIZE_SET
+                set_current_client_cert_details:
+                  chain: true
                 route_config:
                   name: governed_mcp
                   virtual_hosts:

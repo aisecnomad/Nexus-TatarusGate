@@ -13,6 +13,10 @@
 //!   client pins the server it expects.
 //! - [`peer`] is the result: a [`PeerIdentity`] that exists only for a
 //!   verified certificate.
+//! - [`forwarded`] verifies a client chain that arrives outside a handshake,
+//!   forwarded by the proxy that terminated the client's TLS or carried in a
+//!   token exchange, with the checks a handshake applies, the certificate
+//!   deny list included.
 //! - [`server`] and [`client`] carry HTTP/1.1 and HTTP/2 over those
 //!   connections, with a limit on everything the other side controls: how
 //!   many connections one identity may hold, how long a connection may sit
@@ -57,6 +61,7 @@ pub use client::{
 pub use egress::{
     Cidr, CidrError, EgressPolicy, EgressPolicyError, EgressRefused, MAX_ALLOWED_RANGES,
 };
+pub use forwarded::{ForwardedPeerError, ForwardedSvid, ForwardedSvidError};
 pub use headers::strip_untrusted_headers;
 pub use identity::{IdentityError, IdentityPart, IdentityPaths, IdentitySource, WorkloadIdentity};
 pub use peer::{PeerIdentity, PeerIdentityError};

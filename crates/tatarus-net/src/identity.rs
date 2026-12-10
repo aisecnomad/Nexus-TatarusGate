@@ -202,6 +202,13 @@ struct DomainTrust {
 /// A value exists only when the certificate chain parsed, the private key
 /// matches the leaf, the leaf is a well-formed X.509-SVID and the trust bundle
 /// holds at least one usable anchor.
+///
+/// A generation installed in an [`IdentitySource`] shares that source's
+/// certificate deny list ([`IdentitySource::revoked_serials`]), so a chain it
+/// verifies outside a handshake
+/// ([`WorkloadIdentity::verify_forwarded_svid`]) is held to the same list as
+/// one the source's TLS configurations verify. A generation that no source
+/// installed has an empty list of its own.
 pub struct WorkloadIdentity {
     certified_key: Arc<CertifiedKey>,
     roots: Arc<RootCertStore>,
@@ -210,6 +217,7 @@ pub struct WorkloadIdentity {
     bundle: Vec<CertificateDer<'static>>,
     bundle_digest: Sha256Digest,
     own: PeerIdentity,
+    revoked: RevokedSerials,
 }
 
 impl WorkloadIdentity {
@@ -387,7 +395,22 @@ impl WorkloadIdentity {
             bundle,
             bundle_digest,
             own,
+            revoked: RevokedSerials::new(),
         })
+    }
+
+    /// This generation, holding `list` as its deny list. Every source
+    /// installs a generation through this, so the generation and the source
+    /// share one list.
+    fn sharing(mut self, list: &RevokedSerials) -> Self {
+        self.revoked = list.clone();
+        self
+    }
+
+    /// The deny list this generation verifies forwarded chains against: its
+    /// source's, once a source installed it.
+    pub(crate) fn revoked_serials(&self) -> &RevokedSerials {
+        &self.revoked
     }
 
     /// Reads and parses an identity from three PEM files.
@@ -604,8 +627,12 @@ impl fmt::Debug for WorkloadIdentity {
 /// on the next connection without a restart.
 ///
 /// The source also holds the certificate deny list those configurations
-/// consult ([`IdentitySource::revoked_serials`]). It starts empty, and the
-/// embedder replaces it; the identity's own reloads never touch it.
+/// consult ([`IdentitySource::revoked_serials`]), and so do the checks of a
+/// chain that arrives forwarded instead of in a handshake
+/// ([`IdentitySource::verify_forwarded_peer`], and
+/// [`WorkloadIdentity::verify_forwarded_svid`] on every generation the source
+/// installs). It starts empty, and the embedder replaces it; the identity's
+/// own reloads never touch it.
 pub struct IdentitySource {
     current: watch::Sender<Arc<WorkloadIdentity>>,
     paths: Option<IdentityPaths>,
@@ -622,7 +649,8 @@ impl IdentitySource {
     /// builds a new source for each.
     #[must_use]
     pub fn fixed(identity: WorkloadIdentity, clock: Arc<dyn Clock>) -> Arc<Self> {
-        let (current, _) = watch::channel(Arc::new(identity));
+        let revoked = RevokedSerials::new();
+        let (current, _) = watch::channel(Arc::new(identity.sharing(&revoked)));
         Arc::new(Self {
             current,
             paths: None,
@@ -630,7 +658,7 @@ impl IdentitySource {
             pin: None,
             withdrawn: AtomicBool::new(false),
             workload_task: OnceLock::new(),
-            revoked: RevokedSerials::new(),
+            revoked,
         })
     }
 
@@ -677,7 +705,8 @@ impl IdentitySource {
         } else {
             None
         };
-        let (current, _) = watch::channel(Arc::new(identity));
+        let revoked = RevokedSerials::new();
+        let (current, _) = watch::channel(Arc::new(identity.sharing(&revoked)));
         Ok(Arc::new(Self {
             current,
             paths: Some(paths),
@@ -685,7 +714,7 @@ impl IdentitySource {
             pin,
             withdrawn: AtomicBool::new(false),
             workload_task: OnceLock::new(),
-            revoked: RevokedSerials::new(),
+            revoked,
         }))
     }
 
@@ -749,7 +778,8 @@ impl IdentitySource {
         if self.current().pod_uid() != identity.pod_uid() {
             return Err(IdentityError::PodUidChanged);
         }
-        self.current.send_replace(Arc::new(identity));
+        self.current
+            .send_replace(Arc::new(identity.sharing(&self.revoked)));
         self.withdrawn.store(false, Ordering::Release);
         Ok(())
     }
@@ -794,7 +824,9 @@ impl IdentitySource {
 
     /// The certificate deny list every TLS configuration built from this
     /// source consults, at each handshake and, on the server side, at each
-    /// request of a connection already open.
+    /// request of a connection already open. Every forwarded chain checked
+    /// against this source, or against a generation it installed, is held to
+    /// it as well.
     ///
     /// The embedder clones the handle and calls [`RevokedSerials::replace`]
     /// whenever it learns of a revocation; a clone shares the list. A
@@ -863,7 +895,7 @@ impl IdentitySource {
         // of this source is the one the certificate will be presented under.
         ensure_not_expired(&identity, self.clock.as_ref())?;
         ensure_started(&identity, self.clock.as_ref())?;
-        let identity = Arc::new(identity);
+        let identity = Arc::new(identity.sharing(&self.revoked));
         tracing::info!(
             spiffe_id = %identity.spiffe_id(),
             certificate_thumbprint = %identity.certificate_thumbprint(),

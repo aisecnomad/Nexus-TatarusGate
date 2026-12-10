@@ -68,15 +68,25 @@ impl From<X509Error> for PeerIdentityError {
     }
 }
 
-/// The identity a peer proved in a mutual TLS handshake.
+/// The identity a peer proved in a mutual TLS handshake, or that a client
+/// certificate chain forwarded by a trusted proxy proves.
 ///
-/// A value of this type exists only for a certificate whose chain and
-/// handshake signature this crate verified against the trust bundle, and whose
-/// names passed the extraction rules. The fields are private and there is no
-/// public constructor, so code that holds a `PeerIdentity` cannot have skipped
-/// either step. It comes from the TLS session and from nothing else: never
-/// from a header, a DNS name or a network address (Architecture
+/// A value of this type exists only for a certificate whose chain this crate
+/// verified against the trust bundle, and whose names passed the extraction
+/// rules. The fields are private and there is no public constructor, so code
+/// that holds a `PeerIdentity` cannot have skipped either step. It comes from
+/// a certificate chain this crate verified and from nothing else: never from
+/// a name a header asserts, a DNS name or a network address (Architecture
 /// specification, "Identity and trust", identity rule 4).
+///
+/// There are two such chains. One is the chain of this crate's own TLS
+/// session, whose handshake signature this crate also verified. The other is
+/// a chain a proxy terminated and forwarded, which
+/// [`IdentitySource::verify_forwarded_peer`](crate::IdentitySource::verify_forwarded_peer)
+/// verifies with the checks of a handshake: only the anchors of the local
+/// trust domain, the certificate deny list, the validity period. For that
+/// one this crate saw no signature: possession of the key is what the proxy
+/// verified, and the identity is as good as the proxy that forwarded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerIdentity {
     spiffe_id: SpiffeId,

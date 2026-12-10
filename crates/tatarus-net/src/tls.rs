@@ -391,6 +391,14 @@ impl fmt::Debug for RevokedSerial {
 ///   removed. A client's pooled connections are judged at their handshake
 ///   only.
 ///
+/// So do the two checks of a chain that arrives forwarded instead of in a
+/// handshake, at the same point, after the chain verifies and before its
+/// names are read: [`IdentitySource::verify_forwarded_peer`], and
+/// [`WorkloadIdentity::verify_forwarded_svid`] on a generation the source
+/// installed, which shares the source's list.
+///
+/// [`WorkloadIdentity::verify_forwarded_svid`]: crate::identity::WorkloadIdentity::verify_forwarded_svid
+///
 /// The leaf is matched, and so is every intermediate the peer sent that can
 /// be read; an intermediate that cannot be read cannot have been on the path
 /// that verified, because the chain verifier skips it too. A listed
@@ -527,7 +535,7 @@ impl TimeProvider for ClockTime {
 
 /// `now` as the TLS library reads time. A moment before 1970 has none, which
 /// fails whatever is being judged.
-fn unix_time(now: UnixMillis) -> Option<UnixTime> {
+pub(crate) fn unix_time(now: UnixMillis) -> Option<UnixTime> {
     let seconds = u64::try_from(now.as_secs()).ok()?;
     Some(UnixTime::since_unix_epoch(Duration::from_secs(seconds)))
 }

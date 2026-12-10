@@ -1,7 +1,9 @@
 //! `examples/gateway` is a governed-route deployment: the Envoy
 //! configuration it ships passes `tatarus-envoy`'s conformance audit, the
 //! declaration in `gateway.json` (which the gateway audits again at
-//! start-up) says the same as `envoy.yaml`, and the configuration file
+//! start-up) says the same as `envoy.yaml`, Envoy sets the
+//! `x-forwarded-client-cert` chain the gateway verifies callers by and the
+//! configuration file declares that it does, and the configuration file
 //! parses with every member known.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -13,6 +15,7 @@ use tatarus_envoy::{
     EnvoyRuntimeConfig, EnvoyVersion, ExtAuthzConfig, ExtProcBodyMode, ExtProcConfig,
     audit_envoy_config, audit_stream_settings,
 };
+use tatarus_gateway::ForwardClientCert;
 use tatarus_gateway::config::{GatewayConfig, StartupError};
 
 const ENVOY_YAML: &str = include_str!("../../../examples/gateway/envoy.yaml");
@@ -76,6 +79,37 @@ fn status_on_error(block: &[&'static str]) -> Option<u16> {
         "{code: ServiceUnavailable}" => 503,
         other => panic!("unexpected status_on_error: {other}"),
     })
+}
+
+/// What `envoy.yaml` has Envoy do with `x-forwarded-client-cert`, in the
+/// configuration file's terms. `SANITIZE_SET` counts only with the chain
+/// set, which is what the gateway reads.
+fn forward_client_cert_of_yaml() -> ForwardClientCert {
+    let manager = filter_block("envoy.filters.network.http_connection_manager");
+    let details: Vec<&str> = {
+        let mut lines = manager.iter();
+        match lines
+            .by_ref()
+            .find(|l| l.trim() == "set_current_client_cert_details:")
+        {
+            Some(start) => {
+                let depth = indent(start);
+                lines
+                    .take_while(|l| indent(l) > depth)
+                    .map(|l| l.trim())
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    };
+    match value(&manager, "forward_client_cert_details") {
+        Some("SANITIZE") => ForwardClientCert::Sanitize,
+        Some("SANITIZE_SET") => {
+            assert_eq!(details, ["chain: true"], "the chain, and only the chain");
+            ForwardClientCert::SanitizeSet
+        }
+        other => panic!("x-forwarded-client-cert must not pass a caller's value on: {other:?}"),
+    }
 }
 
 fn duration(text: &str) -> Duration {
@@ -160,6 +194,17 @@ fn the_example_envoy_configuration_passes_the_conformance_audit() {
         ),
         Some("true")
     );
+    // The connection manager sets the caller's chain for `ext_authz`, and
+    // Envoy's own strip, after `ext_authz`, keeps it from the backend.
+    assert_eq!(
+        forward_client_cert_of_yaml(),
+        ForwardClientCert::SanitizeSet
+    );
+    assert!(
+        filter_block("envoy.filters.http.header_mutation")
+            .iter()
+            .any(|l| l.trim() == "- remove: x-forwarded-client-cert")
+    );
     // Filter order: ext_authz, Envoy's own strip, ext_proc, then the router.
     let order: Vec<usize> = [
         "envoy.filters.http.ext_authz",
@@ -181,6 +226,11 @@ fn the_declared_configuration_is_the_shipped_one_and_parses() {
         runtime_of_yaml(),
         "gateway.json declares envoy.yaml"
     );
+    assert_eq!(
+        config.envoy.forward_client_cert_details,
+        forward_client_cert_of_yaml(),
+        "gateway.json declares what envoy.yaml does with x-forwarded-client-cert"
+    );
     audit_envoy_config(&config.envoy.runtime).unwrap();
     audit_stream_settings(&config.envoy.stream_settings()).unwrap();
     // The gateway's decision deadline sits below Envoy's message timeout,
@@ -201,6 +251,34 @@ fn an_unknown_member_or_a_bad_value_is_a_fixed_startup_error() {
 
     let mut value: serde_json::Value = serde_json::from_str(GATEWAY_JSON).unwrap();
     value["limits"]["max_handels"] = serde_json::json!(1);
+    let bytes = serde_json::to_vec(&value).unwrap();
+    assert_eq!(
+        GatewayConfig::parse(&bytes).unwrap_err(),
+        StartupError::Config
+    );
+
+    // Only the two modes that never pass a caller's header on can be
+    // declared, and one must be.
+    for mode in [
+        "forward_only",
+        "append_forward",
+        "always_forward_only",
+        "SANITIZE_SET",
+    ] {
+        let mut value: serde_json::Value = serde_json::from_str(GATEWAY_JSON).unwrap();
+        value["envoy"]["forward_client_cert_details"] = serde_json::json!(mode);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert_eq!(
+            GatewayConfig::parse(&bytes).unwrap_err(),
+            StartupError::Config,
+            "{mode}"
+        );
+    }
+    let mut value: serde_json::Value = serde_json::from_str(GATEWAY_JSON).unwrap();
+    value["envoy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("forward_client_cert_details");
     let bytes = serde_json::to_vec(&value).unwrap();
     assert_eq!(
         GatewayConfig::parse(&bytes).unwrap_err(),

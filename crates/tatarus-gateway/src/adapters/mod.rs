@@ -2,6 +2,7 @@
 //! crates. The binary wires these; tests may wire scripted backends in
 //! their place.
 
+pub mod caller;
 pub mod engine;
 pub mod registry;
 pub mod revocation;

@@ -10,7 +10,9 @@
 //!    stream settings derived from it pass `audit_stream_settings`;
 //! 3. the trust roots match their pinned digest;
 //! 4. the gateway's own X.509-SVID loads and a mutual-TLS handshake with
-//!    itself yields its verified [`PeerIdentity`];
+//!    itself yields its verified [`PeerIdentity`], which names a pod
+//!    instance and is the egress certificate the configuration declares:
+//!    the Token Service binds exchanged credentials to it;
 //! 5. the platform policy bundle verifies (two policy signers, rollback
 //!    guard, floor monotonicity);
 //! 6. the Registry verifies (two reviewers, rollback guard) and every tool's
@@ -20,6 +22,10 @@
 //!    high-impact tool;
 //! 8. the revocation authority's entry and freshness keys load;
 //! 9. the Token Service starts from its key store and signed entry catalog.
+//!
+//! The caller of each request is verified against the same identity source
+//! as the gateway's own listener ([`ForwardedChainVerifier`]): its trust
+//! bundle, its certificate deny list and its clock.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -45,10 +51,11 @@ use tatarus_trust::{NodeChain, TrustRoots, VersionGuard};
 use tatarus_wal::client::ReplicaSpec;
 use tatarus_wal::{NodeSigner, Replication, WalClient};
 
+use crate::adapters::caller::ForwardedChainVerifier;
 use crate::adapters::engine::{BundleError, EnginePolicy, PrincipalDefaults, load_bundle};
 use crate::adapters::registry::RegistryCatalog;
 use crate::adapters::revocation::ReplicaRevocation;
-use crate::adapters::token::{NoActorIdentities, TokenServiceAdapter};
+use crate::adapters::token::TokenServiceAdapter;
 use crate::adapters::tree::ReplicaTreeState;
 use crate::adapters::wal::{IntentDefaults, LocalReplica, WalIntentLog};
 use crate::config::{GatewayConfig, StartupError};
@@ -266,6 +273,14 @@ pub async fn assemble(config: &GatewayConfig) -> Result<Assembled, StartupError>
     )
     .map_err(|_| StartupError::Identity)?;
     let gateway_peer = own_identity(&tls, Arc::clone(&source)).await?;
+    // The Token Service admits a forwarder only with a pod instance, and
+    // binds what it mints to the forwarder's certificate, which Envoy must
+    // present upstream: anything else refuses every exchange, so it refuses
+    // here instead.
+    if gateway_peer.pod_uid().is_none() || gateway_peer.certificate_thumbprint() != &values.egress {
+        return Err(StartupError::Identity);
+    }
+    let callers = Arc::new(ForwardedChainVerifier::new(Arc::clone(&source)));
 
     // 5. The policy bundle.
     let now = clock.now();
@@ -407,12 +422,12 @@ pub async fn assemble(config: &GatewayConfig) -> Result<Assembled, StartupError>
         values.issuer,
         values.token_service,
         gateway_peer,
-        Arc::new(NoActorIdentities),
         Arc::clone(&clock),
     ));
 
     let limits = &config.limits;
     let backends = Backends {
+        callers,
         catalog,
         tokens: tokens.clone(),
         revocation: Arc::new(revocation.clone()),
@@ -431,6 +446,7 @@ pub async fn assemble(config: &GatewayConfig) -> Result<Assembled, StartupError>
             max_handles: limits.max_handles,
             stream,
             sender_cnf_thumbprint: values.egress,
+            forward_client_cert: config.envoy.forward_client_cert_details,
         },
     );
     Ok(Assembled {

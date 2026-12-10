@@ -1285,7 +1285,7 @@ mod tests {
         use crate::egress::Cidr;
 
         let loopback: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let public: SocketAddr = "203.0.113.1:443".parse().unwrap();
+        let public: SocketAddr = "203.0.114.1:443".parse().unwrap();
         let private: SocketAddr = "10.0.0.1:443".parse().unwrap();
         let mapped: SocketAddr = "[::ffff:169.254.169.254]:443".parse().unwrap();
         let v6_loopback: SocketAddr = "[::1]:443".parse().unwrap();

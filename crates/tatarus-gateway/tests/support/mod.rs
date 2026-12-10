@@ -1,6 +1,10 @@
 //! Shared harness for the gateway's loopback tests: a development PKI, the
 //! gateway on a loopback listener, a gRPC client over `hyper` HTTP/2 and
 //! `tokio-rustls` that plays Envoy, and scripted backends.
+//!
+//! The caller is always verified: every check names it by a certificate
+//! Envoy would forward, and the scripted backends verify that certificate
+//! with the gateway's own adapter, against the authority of [`callers`].
 
 #![allow(
     dead_code,
@@ -17,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -27,19 +31,20 @@ use hyper::body::{Frame, Incoming};
 use hyper::client::conn::http2::SendRequest;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tatarus_core::{
-    ActionClass, ActionClasses, BackendName, Effect, Namespace, OperationId, Outcome, Reason,
-    Refusal, ResourceUri, RouteId, ScopeName, Sha256Digest, SpiffeId, Stage, Subject, SystemClock,
-    ToolName, TrustDomain, Txn, UnixMillis,
+    ActionClass, ActionClasses, BackendName, Effect, Namespace, OperationId, Outcome, PodUid,
+    Reason, Refusal, ResourceUri, RouteId, ScopeName, Sha256Digest, SpiffeId, Stage, Subject,
+    SystemClock, ToolName, TrustDomain, Txn, UnixMillis,
 };
 use tatarus_crypto::sha256;
 use tatarus_envoy::{ExchangedCredential, StreamSettings, config::ProcessingMode};
+use tatarus_gateway::adapters::caller::ForwardedChainVerifier;
 use tatarus_gateway::grpc::{self, Decoder, GrpcBody};
 use tatarus_gateway::proto;
 use tatarus_gateway::{
     Admission, Backends, Catalog, CredentialExchange, Decision, DecisionRequest, ExchangeContext,
-    Gateway, GatewaySettings, IntentLog, IntentRecord, PolicyEngine, RevocationQuery,
-    RevocationSource, RouteFacts, ServeCounters, ServeOptions, TokenCheck, TokenVerifier,
-    ToolFacts, VerifiedToken,
+    ForwardClientCert, Gateway, GatewaySettings, IntentLog, IntentRecord, PolicyEngine,
+    RevocationQuery, RevocationSource, RouteFacts, ServeCounters, ServeOptions, TokenCheck,
+    TokenVerifier, ToolFacts, VerifiedToken,
 };
 use tatarus_net::{
     ExpectedServer, IdentitySource, ServerTlsPolicy, WorkloadIdentity, client_config, server_config,
@@ -49,6 +54,7 @@ use tatarus_revocation::{Freshness, RevocationView};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+pub mod tokens;
 pub mod wal;
 pub mod world;
 
@@ -85,6 +91,16 @@ pub fn caller_id() -> SpiffeId {
     spiffe("ns/finance/sa/billing-agent")
 }
 
+/// The pod the caller runs in.
+pub fn caller_pod() -> PodUid {
+    PodUid::parse("8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c01").unwrap()
+}
+
+/// The pod the gateway runs in.
+pub fn gateway_pod() -> PodUid {
+    PodUid::parse("8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c02").unwrap()
+}
+
 /// A development certificate authority for the test's trust domain.
 pub struct Pki {
     pub ca: tatarus_devpki::DevCa,
@@ -97,16 +113,20 @@ impl Pki {
         }
     }
 
-    pub fn source(&self, id: &SpiffeId) -> Arc<IdentitySource> {
-        let issued = self
-            .ca
+    /// A certificate for `id`, on `pod` when given, valid for an hour.
+    pub fn issue(&self, id: &SpiffeId, pod: Option<&PodUid>) -> tatarus_devpki::IssuedIdentity {
+        self.ca
             .issue_workload(
                 id,
-                None,
+                pod,
                 Duration::from_secs(3_600),
                 now().minus(Duration::from_secs(60)),
             )
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The identity source of a workload holding `issued`.
+    pub fn source_of(&self, issued: &tatarus_devpki::IssuedIdentity) -> Arc<IdentitySource> {
         let identity = WorkloadIdentity::from_pem(
             issued.cert_chain_pem().as_bytes(),
             issued.private_key_pem().as_bytes(),
@@ -115,6 +135,59 @@ impl Pki {
         .unwrap();
         IdentitySource::fixed(identity, Arc::new(SystemClock))
     }
+
+    pub fn source(&self, id: &SpiffeId) -> Arc<IdentitySource> {
+        self.source_of(&self.issue(id, None))
+    }
+}
+
+/// The caller every scripted test sends, and what verifies it.
+pub struct Callers {
+    /// The authority that issued the caller's certificate.
+    pub pki: Pki,
+    /// The caller's certificate: `caller_id()` on `caller_pod()`.
+    pub leaf: tatarus_devpki::IssuedIdentity,
+    /// The identity source the scripted backends verify callers against:
+    /// a gateway identity from the same authority.
+    pub source: Arc<IdentitySource>,
+}
+
+/// One caller fixture for the whole test binary. Nothing may put its
+/// certificate on the deny list: a test that does builds its own source.
+pub fn callers() -> &'static Callers {
+    static CALLERS: OnceLock<Callers> = OnceLock::new();
+    CALLERS.get_or_init(|| {
+        let pki = Pki::new();
+        let leaf = pki.issue(&caller_id(), Some(&caller_pod()));
+        let source = pki.source_of(&pki.issue(&gateway_id(), Some(&gateway_pod())));
+        Callers { pki, leaf, source }
+    })
+}
+
+/// URL-encodes `text` as Envoy does for `source.certificate` and the XFCC
+/// `Cert` and `Chain` values: every byte but the unreserved ones.
+pub fn url_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The `x-forwarded-client-cert` element Envoy 1.40 writes under
+/// `SANITIZE_SET` with `chain: true` for a caller whose leaf is `leaf` and
+/// whose presented chain is `chain_pem`.
+pub fn xfcc_element(leaf: &tatarus_devpki::IssuedIdentity, chain_pem: &str) -> String {
+    format!(
+        "By={};Hash={};Chain=\"{}\"",
+        spiffe("ns/tatarus-system/sa/envoy").as_str(),
+        sha256(leaf.certificate_der()).to_hex(),
+        url_encode(chain_pem)
+    )
 }
 
 /// Backends whose answers the test controls.
@@ -263,6 +336,7 @@ impl CredentialExchange for Scripted {
 
 pub fn scripted_backends(scripted: &Arc<Scripted>) -> Backends {
     Backends {
+        callers: Arc::new(ForwardedChainVerifier::new(callers().source.clone())),
         catalog: scripted.clone(),
         tokens: scripted.clone(),
         revocation: scripted.clone(),
@@ -300,6 +374,7 @@ pub fn settings() -> GatewaySettings {
         max_handles: 1_024,
         stream: stream_settings(),
         sender_cnf_thumbprint: sender_cnf(),
+        forward_client_cert: ForwardClientCert::Sanitize,
     }
 }
 
@@ -323,8 +398,20 @@ impl Harness {
         settings: GatewaySettings,
         pki: Arc<Pki>,
     ) -> Self {
+        let source = pki.source(&gateway_id());
+        Self::start_with_source(backends, settings, pki, source).await
+    }
+
+    /// The gateway serving with `source`, its own identity, whose
+    /// authority is `pki`'s.
+    pub async fn start_with_source(
+        backends: Backends,
+        settings: GatewaySettings,
+        pki: Arc<Pki>,
+        source: Arc<IdentitySource>,
+    ) -> Self {
         let tls = server_config(
-            pki.source(&gateway_id()),
+            source,
             ServerTlsPolicy {
                 allowed_trust_domains: BTreeSet::from([TrustDomain::parse(DOMAIN).unwrap()]),
                 require_pod_uid: false,
@@ -475,8 +562,24 @@ pub async fn check(
     (status, response)
 }
 
+/// A check for the [`callers`] caller, as Envoy configured with
+/// `SANITIZE` sends it.
 pub fn check_request(token: Option<&str>, route: &str) -> proto::CheckRequest {
+    check_request_from(token, route, callers().leaf.cert_chain_pem(), None)
+}
+
+/// A check for the caller whose leaf certificate is `leaf_pem`, with
+/// `x-forwarded-client-cert: xfcc` when given.
+pub fn check_request_from(
+    token: Option<&str>,
+    route: &str,
+    leaf_pem: &str,
+    xfcc: Option<&str>,
+) -> proto::CheckRequest {
     let mut headers = BTreeMap::new();
+    if let Some(xfcc) = xfcc {
+        headers.insert("x-forwarded-client-cert".to_owned(), xfcc.to_owned());
+    }
     headers.insert(":method".to_owned(), "POST".to_owned());
     headers.insert(":path".to_owned(), "/mcp".to_owned());
     headers.insert(":authority".to_owned(), "payments.internal".to_owned());
@@ -500,7 +603,7 @@ pub fn check_request(token: Option<&str>, route: &str) -> proto::CheckRequest {
             source: Some(proto::Peer {
                 service: String::new(),
                 principal: caller_id().as_str().to_owned(),
-                certificate: String::new(),
+                certificate: url_encode(leaf_pem),
             }),
             destination: None,
             request: Some(proto::AttributeRequest {

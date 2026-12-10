@@ -3,6 +3,10 @@
 //! the `tatarus-revocation-api` distribution client from a real authority
 //! over mutual TLS, and dispatch intents go through a `tatarus-wal` client
 //! to a replica that syncs each record before it acknowledges.
+//!
+//! The copy is asked about the caller by the workload and the pod instance
+//! the gateway verified in the certificate Envoy forwarded, so a kill of
+//! the caller's pod denies it (`GW-12`).
 
 #![allow(
     clippy::unwrap_used,
@@ -98,10 +102,14 @@ impl RevocationRig {
     }
 
     fn kill_tree(&self) {
+        self.kill(Kind::Transaction, TXN);
+    }
+
+    fn kill(&self, kind: Kind, value: &str) {
         let selector = Selector {
             tenant: TENANT.to_owned(),
-            kind: Kind::Transaction,
-            value: TXN.to_owned(),
+            kind,
+            value: value.to_owned(),
         };
         self.authority
             .lock()
@@ -178,6 +186,35 @@ async fn the_revocation_replica_fed_over_mtls_governs_both_filters() {
         .await
         .expect("allowed before the kill");
     rig.kill_tree();
+    assert!(!pull_once(&revocation, &rig.client, Duration::from_secs(5)).await);
+    let reply = decide_body(&harness, &handle).await;
+    let immediate = immediate(&reply).expect("refused after the kill");
+    assert_eq!(immediate.details, "revoked");
+    assert!(
+        allowed_check(&harness).await.is_none(),
+        "ext_authz denies it too"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_killed_at_the_authority_denies_the_caller_it_verified_on_that_pod() {
+    let scripted = Arc::new(Scripted::default());
+    let (rig, revocation) = RevocationRig::start(&Pki::new()).await;
+    let mut backends = scripted_backends(&scripted);
+    backends.revocation = Arc::new(revocation.clone());
+    let harness = Harness::start(backends, settings()).await;
+    assert!(!pull_once(&revocation, &rig.client, Duration::from_secs(5)).await);
+
+    // Another pod of the caller's workload is killed: this call is not.
+    rig.kill(Kind::Instance, "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c99");
+    assert!(!pull_once(&revocation, &rig.client, Duration::from_secs(5)).await);
+    let handle = allowed_check(&harness)
+        .await
+        .expect("another pod's kill does not match");
+
+    // The caller's own pod, as its certificate names it: both filters deny.
+    rig.kill(Kind::Instance, caller_pod().as_str());
     assert!(!pull_once(&revocation, &rig.client, Duration::from_secs(5)).await);
     let reply = decide_body(&harness, &handle).await;
     let immediate = immediate(&reply).expect("refused after the kill");

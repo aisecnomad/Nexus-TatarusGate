@@ -1,11 +1,13 @@
 //! Start-up refuses what does not verify, with a fixed error naming the
 //! part: a policy bundle whose payload was changed after signing, or that
 //! people outside the trust roots signed; trust roots that do not match
-//! their pin; a declared Envoy configuration that fails the audit; and a
-//! node chain without the custody attestation enrolment issued it with,
-//! when the Registry lists a high-impact tool (`CR-23`). A genuine part
-//! passes its step and start-up stops at the next one, which shows each
-//! refusal is that part's.
+//! their pin; a declared Envoy configuration that fails the audit; a
+//! gateway X.509-SVID that names no pod instance or is not the egress
+//! certificate the configuration declares, either of which would refuse
+//! every token exchange; and a node chain without the custody attestation
+//! enrolment issued it with, when the Registry lists a high-impact tool
+//! (`CR-23`). A genuine part passes its step and start-up stops at the next
+//! one, which shows each refusal is that part's.
 
 #![allow(
     clippy::unwrap_used,
@@ -20,10 +22,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use support::DOMAIN;
 use support::world::{Keys, bundle, gateway_id, keys, keys_with, registry};
+use support::{DOMAIN, gateway_pod};
 use tatarus_canon::canonical_bytes_of;
-use tatarus_core::TrustDomain;
+use tatarus_core::{PodUid, Sha256Digest, TrustDomain};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{SignatureAlgorithm, Signer, SigningKey, sha256};
 use tatarus_gateway::config::{GatewayConfig, StartupError};
@@ -31,22 +33,14 @@ use tatarus_gateway::startup::assemble;
 
 const GATEWAY_JSON: &str = include_str!("../../../examples/gateway/gateway.json");
 
-/// A configuration whose files, up to the policy bundle, are real, and the
-/// Registry and the node audit key and chain too when `registry` is given.
-/// The revocation keys are absent, so a start that passes the WAL stops at
-/// the revocation step.
-fn config_for(
-    dir: &Path,
-    keys: &Keys,
-    envelope: &Envelope,
-    registry: Option<&Envelope>,
-) -> GatewayConfig {
+/// Writes the gateway's X.509-SVID, on `pod` when given, its key and its
+/// trust bundle into `dir`, and returns the certificate's thumbprint.
+fn write_identity(dir: &Path, pod: Option<&PodUid>) -> Sha256Digest {
     let ca = tatarus_devpki::DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
-    let gateway = gateway_id();
     let issued = ca
         .issue_workload(
-            &gateway,
-            None,
+            &gateway_id(),
+            pod,
             Duration::from_secs(3_600),
             support::now().minus(Duration::from_secs(60)),
         )
@@ -56,6 +50,21 @@ fn config_for(
     std::fs::write(&key, issued.private_key_pem()).unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(dir.join("bundle.pem"), ca.bundle_pem()).unwrap();
+    sha256(issued.certificate_der())
+}
+
+/// A configuration whose files, up to the policy bundle, are real, and the
+/// Registry and the node audit key and chain too when `registry` is given.
+/// The gateway's SVID names its pod and is the declared egress certificate.
+/// The revocation keys are absent, so a start that passes the WAL stops at
+/// the revocation step.
+fn config_for(
+    dir: &Path,
+    keys: &Keys,
+    envelope: &Envelope,
+    registry: Option<&Envelope>,
+) -> GatewayConfig {
+    let egress = write_identity(dir, Some(&gateway_pod()));
     std::fs::write(dir.join("roots.json"), &keys.pki.roots_bytes).unwrap();
     std::fs::write(
         dir.join("policy.json"),
@@ -69,6 +78,7 @@ fn config_for(
     value["tls"]["certificate_chain"] = path("svid.pem");
     value["tls"]["private_key"] = path("svid-key.pem");
     value["tls"]["trust_bundle"] = path("bundle.pem");
+    value["envoy"]["egress_certificate_sha256"] = serde_json::json!(egress.to_hex());
     value["trust_roots"]["path"] = path("roots.json");
     value["trust_roots"]["sha256"] = serde_json::json!(sha256(&keys.pki.roots_bytes).to_hex());
     value["policy_bundle"]["path"] = path("policy.json");
@@ -160,6 +170,32 @@ async fn trust_roots_that_miss_their_pin_or_a_failing_envoy_declaration_refuse_t
     let mut config = config_for(dir.path(), &keys, &genuine, None);
     config.limits.decision_deadline_ms = 5_000;
     assert_eq!(assemble(&config).await.unwrap_err(), StartupError::Value);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_svid_without_a_pod_or_not_the_egress_certificate_refuses_to_start() {
+    let keys = keys();
+    let genuine = bundle(&keys, &[&keys.alice, &keys.bob]);
+
+    // No pod instance: the Token Service admits no forwarder without one.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_for(dir.path(), &keys, &genuine, None);
+    let podless = write_identity(dir.path(), None);
+    config.envoy.egress_certificate_sha256 = podless.to_hex();
+    assert_eq!(assemble(&config).await.unwrap_err(), StartupError::Identity);
+
+    // A pod instance, and an egress certificate that is another one: every
+    // credential would be bound to a certificate Envoy does not present.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_for(dir.path(), &keys, &genuine, None);
+    config.envoy.egress_certificate_sha256 = "ab".repeat(32);
+    assert_eq!(assemble(&config).await.unwrap_err(), StartupError::Identity);
+
+    // Both right: start-up passes the identity and stops at the absent
+    // Registry.
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_for(dir.path(), &keys, &genuine, None);
+    assert_eq!(assemble(&config).await.unwrap_err(), StartupError::Registry);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

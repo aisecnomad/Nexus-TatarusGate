@@ -17,6 +17,7 @@
 //!   "envoy": {
 //!     "spiffe_id": "spiffe://corp.example/ns/edge/sa/envoy",
 //!     "egress_certificate_sha256": "3f1c…64 hex digits",
+//!     "forward_client_cert_details": "sanitize_set",
 //!     "runtime": { "version": { "major": 1, "minor": 40, "patch": 2 }, "ext_authz": {…}, "ext_proc": {…} }
 //!   },
 //!   "trust_roots": { "path": "/etc/tatarus/roots.json", "sha256": "…" },
@@ -53,6 +54,8 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use tatarus_core::AutonomyLevel;
 use tatarus_envoy::{EnvoyRuntimeConfig, StreamSettings};
+
+use crate::forwarded::ForwardClientCert;
 
 /// The whole file.
 #[derive(Debug, Clone, Deserialize)]
@@ -105,7 +108,17 @@ pub struct EnvoyPeer {
     pub spiffe_id: String,
     /// SHA-256 thumbprint (64 hex digits) of the client certificate Envoy
     /// presents to backends, bound into exchanged credentials as `cnf`.
+    /// The Token Service binds them to the gateway's own X.509-SVID (the
+    /// forwarder), so this must be that certificate's thumbprint, and Envoy
+    /// must present that certificate upstream; the gateway does not start
+    /// otherwise ([`StartupError::Identity`]).
     pub egress_certificate_sha256: String,
+    /// The `forward_client_cert_details` of Envoy's HTTP connection
+    /// manager: `"sanitize"` (the caller's leaf alone, from
+    /// `source.certificate`) or `"sanitize_set"` with
+    /// `set_current_client_cert_details: { chain: true }` (the chain Envoy
+    /// writes into `x-forwarded-client-cert`). See [`crate::forwarded`].
+    pub forward_client_cert_details: ForwardClientCert,
     /// The Envoy configuration as deployed, in `tatarus-envoy`'s model. The
     /// gateway audits it with `audit_envoy_config` and refuses to start on
     /// any violation; the `ext_proc` stream settings it enforces on every
@@ -291,7 +304,10 @@ pub enum StartupError {
     /// A value in the configuration file is out of range or malformed.
     #[error("a configuration value is not valid")]
     Value,
-    /// The gateway's TLS identity could not be loaded.
+    /// The gateway's TLS identity could not be loaded, cannot complete
+    /// mutual TLS with itself, names no pod instance (the Token Service
+    /// admits a forwarder only with one), or is not the egress certificate
+    /// the configuration declares (`envoy.egress_certificate_sha256`).
     #[error("the gateway TLS identity could not be loaded")]
     Identity,
     /// The trust roots did not match their pin or did not load.

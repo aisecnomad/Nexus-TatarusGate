@@ -1,9 +1,13 @@
 //! The two gRPC methods Envoy calls, over [`crate::flow`].
 //!
 //! - `/envoy.service.auth.v3.Authorization/Check` (unary): gates 1 to 3 on
-//!   the request headers. An allowed call is answered with a one-time
-//!   handle in the `ext_authz` dynamic metadata; the presented token and the
-//!   caller stay in the gateway, under that handle.
+//!   the request headers. The caller is named by the client certificate
+//!   chain Envoy forwards (`source.certificate`, and the
+//!   `x-forwarded-client-cert` header Envoy sets: [`crate::forwarded`]),
+//!   which the gateway verifies itself. An allowed call is answered with a
+//!   one-time handle in the `ext_authz` dynamic metadata; the presented
+//!   token and the forwarded chain stay in the gateway, under that handle,
+//!   and the chain is verified again when the body arrives.
 //! - `/envoy.service.ext_proc.v3.ExternalProcessor/Process` (bidirectional):
 //!   takes the handle from the metadata Envoy forwards from `ext_authz`,
 //!   runs gates 1 to 7 on the buffered body, answers the request body with
@@ -21,17 +25,18 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming};
-use tatarus_core::{Reason, RouteId, Sha256Digest, SpiffeId, Stage, TraceId};
+use tatarus_core::{Reason, RouteId, Sha256Digest, Stage, TraceId};
 use tatarus_crypto::sha256;
 use tatarus_envoy::{ExtProcBodyMode, HeaderMutation, StreamSettings};
 use tatarus_mcp::RequestId;
-use tatarus_pep::{Caller, Dispatched};
+use tatarus_pep::Dispatched;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::flow::{
     self, AuthzVerdict, BodyInput, BodyVerdict, CallInput, Immediate, Release, ResponseFacts,
 };
+use crate::forwarded::{self, ForwardClientCert, XFCC_HEADER};
 use crate::grpc::{self, Decoder, GrpcBody, Status};
 use crate::ports::{AdmissionSlot, Backends};
 use crate::proto;
@@ -70,6 +75,9 @@ pub struct GatewaySettings {
     /// Thumbprint of the Envoy egress identity exchanged credentials are
     /// bound to (`cnf`).
     pub sender_cnf_thumbprint: Sha256Digest,
+    /// What the deployed Envoy does with `x-forwarded-client-cert`, and so
+    /// where the caller's certificate chain is read from.
+    pub forward_client_cert: ForwardClientCert,
 }
 
 /// One `ext_authz` handle waiting for its `ext_proc` stream.
@@ -182,28 +190,27 @@ impl Gateway {
                 &trace_id,
             ));
         };
-        let caller = attributes
+        // The caller is whoever this chain proves, once verified; Envoy's
+        // `principal` must agree with it and names nothing on its own.
+        let principal = attributes
             .source
             .as_ref()
             .filter(|peer| !peer.principal.is_empty())
-            .map(|peer| SpiffeId::parse(&peer.principal));
-        let caller = match caller {
-            Some(Ok(id)) => Some(Caller::Workload { id, instance: None }),
-            Some(Err(_)) => {
-                return denied(&Immediate::refuse(
-                    None,
-                    Reason::Unauthenticated,
-                    Stage::Authenticate,
-                    &trace_id,
-                ));
-            }
-            None => None,
-        };
+            .map(|peer| peer.principal.clone());
+        let xfcc: Vec<&str> = headers
+            .iter()
+            .filter(|(name, _)| name == XFCC_HEADER)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        let client_chain = forwarded::client_chain(
+            self.settings.forward_client_cert,
+            attributes
+                .source
+                .as_ref()
+                .map_or("", |peer| peer.certificate.as_str()),
+            &xfcc,
+        );
         let token = bearer(&headers);
-        let certificate = attributes
-            .source
-            .as_ref()
-            .and_then(|peer| certificate_thumbprint(&peer.certificate));
         let mut names: Vec<String> = headers.iter().map(|(n, _)| n.clone()).collect();
         for pseudo in [":method", ":path"] {
             if !names.iter().any(|n| n == pseudo) {
@@ -213,9 +220,9 @@ impl Gateway {
         let input = CallInput {
             trace_id,
             route,
-            caller,
+            client_chain,
+            principal,
             token,
-            certificate,
         };
         let gateway = Arc::clone(self);
         let joined = tokio::task::spawn_blocking(move || {
@@ -1015,42 +1022,6 @@ fn check_headers(http_request: &proto::AttributeHttpRequest) -> Vec<(String, Str
         headers.push((":path".to_owned(), http_request.path.clone()));
     }
     headers
-}
-
-/// The SHA-256 thumbprint of the leaf certificate in Envoy's
-/// URL-encoded PEM `source.certificate`, if it holds one.
-fn certificate_thumbprint(encoded: &str) -> Option<Sha256Digest> {
-    use rustls::pki_types::CertificateDer;
-    use rustls::pki_types::pem::PemObject;
-    if encoded.is_empty() {
-        return None;
-    }
-    let pem = percent_decode(encoded)?;
-    let der = CertificateDer::from_pem_slice(&pem).ok()?;
-    Some(sha256(der.as_ref()))
-}
-
-/// Decodes `%XX` escapes; any other `%` is malformed.
-fn percent_decode(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut rest = bytes;
-    while let Some((&first, tail)) = rest.split_first() {
-        if first == b'%' {
-            let (&[hi, lo], tail) = tail.split_first_chunk::<2>()?;
-            let digit = |c: u8| {
-                char::from(c)
-                    .to_digit(16)
-                    .and_then(|d| u8::try_from(d).ok())
-            };
-            out.push(digit(hi)?.checked_mul(16)?.checked_add(digit(lo)?)?);
-            rest = tail;
-        } else {
-            out.push(first);
-            rest = tail;
-        }
-    }
-    Some(out)
 }
 
 /// The bearer token in `authorization`, if the caller presented one.

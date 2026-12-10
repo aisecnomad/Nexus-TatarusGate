@@ -4,9 +4,16 @@
 //! This module is synchronous. The gRPC handlers run it on a blocking thread
 //! so a backend that does I/O (the WAL's `fdatasync`, the Token Service's
 //! journal) cannot stall the connection tasks.
+//!
+//! Each pass names the caller afresh from the chain Envoy forwarded
+//! ([`Backends::callers`]): `ext_authz` and `ext_proc` both verify it, and
+//! the one [`PeerIdentity`] that results is the gate 1 caller (SPIFFE ID and
+//! pod instance), the certificate gate 2 holds the token's `cnf` to, and the
+//! actor gate 7 exchanges the token for.
 
 use bytes::Bytes;
 use http::HeaderMap;
+use rustls::pki_types::CertificateDer;
 use tatarus_core::{Outcome, Reason, Refusal, RouteId, Sha256Digest, Stage, TraceId};
 use tatarus_crypto::sha256;
 use tatarus_envoy::{
@@ -16,6 +23,7 @@ use tatarus_envoy::{
     check_ext_authz, process_ext_proc_request,
 };
 use tatarus_mcp::{Request, RequestId};
+use tatarus_net::PeerIdentity;
 use tatarus_pep::{
     Admitted, Allowed, Binding, Call, Caller, Completion, Dispatched, EchoedTag, EngineAnswer,
     EngineReply, IntentSeq, Orphan, Port, PortFailure, Ports, PresentedToken, Refused,
@@ -29,19 +37,26 @@ use crate::ports::{
     RevocationQuery, RouteFacts, TokenCheck, ToolFacts, VerifiedToken,
 };
 
-/// Who called and on which route, as `ext_authz` established it.
+/// What `ext_authz` was told of a call: the route, the caller's
+/// certificate chain as Envoy forwarded it, and the token.
+///
+/// Nothing in it is verified. The caller is named from `client_chain` by
+/// [`Backends::callers`] on each pass, never from `principal`.
 pub struct CallInput {
     /// The call's trace.
     pub trace_id: TraceId,
     /// The route, from the Envoy route's `context_extensions`.
     pub route: RouteId,
-    /// The caller Envoy's downstream mutual TLS proved.
-    pub caller: Option<Caller>,
+    /// The caller's client certificate chain, leaf first, as Envoy forwarded
+    /// it ([`crate::forwarded::client_chain`]). Empty when Envoy forwarded
+    /// none that could be read, which names no caller.
+    pub client_chain: Vec<CertificateDer<'static>>,
+    /// The SPIFFE ID Envoy names the caller by (`source.principal`), when it
+    /// names one. It is never the identity the gates use; a chain whose
+    /// SPIFFE ID is not this one names no caller.
+    pub principal: Option<String>,
     /// The delegation token the caller presented, wiped on drop.
     pub token: Option<Zeroizing<String>>,
-    /// The SHA-256 thumbprint of the client certificate Envoy forwarded
-    /// for the caller (`include_peer_certificate`).
-    pub certificate: Option<Sha256Digest>,
 }
 
 impl std::fmt::Debug for CallInput {
@@ -49,10 +64,33 @@ impl std::fmt::Debug for CallInput {
         f.debug_struct("CallInput")
             .field("trace_id", &self.trace_id)
             .field("route", &self.route)
-            .field("caller", &self.caller)
+            .field("client_chain_certificates", &self.client_chain.len())
+            .field("principal", &self.principal)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .field("certificate", &self.certificate)
             .finish()
+    }
+}
+
+/// The caller `input`'s forwarded chain proves now, or `None`: no chain, a
+/// chain that does not verify, or one whose SPIFFE ID is not the one Envoy
+/// names the caller by.
+fn identify(backends: &Backends, input: &CallInput) -> Option<PeerIdentity> {
+    let peer = backends.callers.verify(&input.client_chain)?;
+    if input
+        .principal
+        .as_deref()
+        .is_some_and(|named| named != peer.spiffe_id().as_str())
+    {
+        return None;
+    }
+    Some(peer)
+}
+
+/// The gate 1 caller a verified identity names: its workload and pod.
+fn caller_of(peer: &PeerIdentity) -> Caller {
+    Caller::Workload {
+        id: peer.spiffe_id().clone(),
+        instance: peer.pod_uid().cloned(),
     }
 }
 
@@ -291,12 +329,14 @@ struct ExchangePorts<'a> {
     backends: &'a Backends,
     route: &'a RouteFacts,
     call: &'a ToolCall,
+    actor: Option<&'a PeerIdentity>,
 }
 
 impl TokenExchangePort for ExchangePorts<'_> {
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential> {
         self.backends.exchange.exchange(&ExchangeContext {
             request,
+            actor: self.actor,
             route: self.route,
             tool: &self.call.tool,
         })
@@ -333,10 +373,11 @@ pub fn authorize(backends: &Backends, input: &CallInput, header_names: &[String]
         ));
     };
     let route = backends.catalog.route(&input.route);
+    let peer = identify(backends, input);
     let call = Call {
         trace_id: input.trace_id.clone(),
         route: input.route.clone(),
-        caller: input.caller.clone(),
+        caller: peer.as_ref().map(caller_of),
         token: input
             .token
             .as_deref()
@@ -345,7 +386,7 @@ pub fn authorize(backends: &Backends, input: &CallInput, header_names: &[String]
     };
     let mut ports = GatePorts {
         backends,
-        certificate: input.certificate.as_ref(),
+        certificate: peer.as_ref().map(PeerIdentity::certificate_thumbprint),
         route: route.as_ref(),
         call: None,
         verified: None,
@@ -465,10 +506,13 @@ pub fn decide(backends: &Backends, input: &CallInput, body_input: BodyInput<'_>)
         body: body_input.body,
         digest,
     };
+    // Verified again: the certificate may have expired or been put on the
+    // deny list since `ext_authz`.
+    let peer = identify(backends, input);
     let call = Call {
         trace_id: trace.clone(),
         route: input.route.clone(),
-        caller: input.caller.clone(),
+        caller: peer.as_ref().map(caller_of),
         token: input
             .token
             .as_deref()
@@ -477,7 +521,7 @@ pub fn decide(backends: &Backends, input: &CallInput, body_input: BodyInput<'_>)
     };
     let mut ports = GatePorts {
         backends,
-        certificate: input.certificate.as_ref(),
+        certificate: peer.as_ref().map(PeerIdentity::certificate_thumbprint),
         route: Some(&route),
         call: Some(&tool_call),
         verified: None,
@@ -511,6 +555,7 @@ pub fn decide(backends: &Backends, input: &CallInput, body_input: BodyInput<'_>)
         backends,
         route: &route,
         call: &tool_call,
+        actor: peer.as_ref(),
     };
     let outcome = process_ext_proc_request(
         &call,
