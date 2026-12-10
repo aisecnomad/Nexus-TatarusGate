@@ -1384,6 +1384,28 @@ evidence:
     an HTTP server would pass, and no request crosses a network.
 
     '
+- requirement: IDN-048
+  covers: partial
+  tests:
+  - tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer
+  - tatarus-connector::connector_path::the_read_returns_the_record_to_the_gateway_with_a_read_credential
+  shows: 'The first-party connector (`tatarus-connector`) is an OAuth resource server pinned to its own resource URI from the entry catalog. A credential the Token Service minted for the connector, exchanged at the forwarding gateway and presented by that gateway, is accepted and the record is read. The agent''s own root, whose audience is the agent, is refused by the connector with `invalid_token`, as is a request without any bearer (`unauthenticated`), and nothing reaches the backend.
+
+    '
+  not_shown: 'A token minted for another backend in the same catalog: the fixture catalog holds one backend. The connector running as the deployed service on a path with Envoy in front: the tests call the handler in process and over a loopback listener.
+
+    '
+- requirement: IDN-049
+  covers: partial
+  tests:
+  - tatarus-connector::mtls_path::the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential
+  - tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer
+  shows: 'Over a real mutual-TLS listener the connector accepts the gateway''s workload certificate and the credential bound to it, and reads the record. The agent, with a valid certificate in the same trust domain, completes the handshake and is refused when it presents the gateway''s credential, because `cnf` names the gateway''s certificate thumbprint. A workload of another trust domain does not complete the handshake. The connector adds no gateway marker and reads none: the two conditions are the whole check.
+
+    '
+  not_shown: 'The claim that these two conditions are sufficient is a design claim; the tests show the connector enforces exactly them and nothing else. A deployed network in which the backend is reachable only from the connector is not shown.
+
+    '
 - requirement: IDN-099
   covers: partial
   tests:
@@ -1915,10 +1937,12 @@ evidence:
   - tatarus-token::token_profile::absent_claims_are_left_out_and_the_rest_round_trip
   - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
   - tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration
+  - tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer
+  - tatarus-connector::mtls_path::the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential
   shows: '`cnf` is written as `{"x5t#S256":…}` for an SVID thumbprint (RFC 8705) and `{"jkt":…}` for a
     DPoP key (RFC 9449), each 32 bytes in unpadded base64url, and decodes back to the same method and
     bytes. A payload with no `cnf`, with both methods, with neither, with a padded value or with 31 bytes
-    is refused. The Phase 0 corpus''s `x5t#S256` is the SHA-256 of its peer certificate''s DER.
+    is refused. The Phase 0 corpus''s `x5t#S256` is the SHA-256 of its peer certificate''s DER. The first-party connector proves the `cnf` thumbprint against the live mutual-TLS peer: the gateway''s credential presented by the agent, or by the gateway in another pod, is refused.
 
     '
   not_shown: 'That the presenter must prove the key: comparing `cnf` with the connection''s certificate
@@ -1952,6 +1976,17 @@ evidence:
     '
   not_shown: '"A tenant is a namespace": resolving the tenant from the verified route and actor namespaces
     is the enforcement point''s (DEL-035 to DEL-037) and is not built here.
+
+    '
+- requirement: DEL-037
+  covers: partial
+  tests:
+  - tatarus-connector::connector_path::a_credential_is_refused_unless_minted_for_this_connector_and_this_peer
+  - tatarus-connector::connector_path::the_write_is_made_once_and_the_retry_of_the_same_dispatch_is_the_same_write
+  shows: 'At the connector a credential is good for one audience and one key: presented by the agent, or by the gateway''s identity in another pod with another certificate, it is refused. The connector also spends each credential once per body: the gateway''s one retry with the same bytes is answered with the same note and no second write, and the same credential on other bytes is refused as `invalid_token` with nothing written.
+
+    '
+  not_shown: 'Exchange by an enforcement point for a namespace not assigned to it: that rule is the Token Service''s and is covered under its own tests.
 
     '
 - requirement: DEL-038
@@ -2307,13 +2342,14 @@ evidence:
   - tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound
   - tatarus-token::exchange_rules::a_scope_string_grants_nothing_at_another_audience
   - tatarus-token::exchange_rules::scope_must_be_asked_for_and_well_formed
+  - tatarus-connector::connector_path::a_credential_without_the_tools_scope_is_refused_with_insufficient_scope
   shows: 'When the requested audience is not the parent''s, the parent''s scope plays no part: the oracle
     property mints exactly when the request is within the ceiling and the policy maximum at the requested
     audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the
     partner hook, where the tree''s ceiling lacks it. Scope is never copied from the parent: a request
     with no scope is refused (`MalformedScope`). A scope is compared only with scopes held at the same
     audience: the ceiling and the policy maximum there, and the scope an earlier token of the lineage
-    held there, never a token''s scope at another audience.
+    held there, never a token''s scope at another audience. The first-party connector requires the tool''s scope (`records:read` for the read, `records:write` for the write) under its own audience, and refuses a credential that carries only the other scope with `insufficient_scope` before the backend is touched.
 
     '
   not_shown: 'The typed grants that rule 12 checks narrowing on (DEL-071). The comparison here is between
