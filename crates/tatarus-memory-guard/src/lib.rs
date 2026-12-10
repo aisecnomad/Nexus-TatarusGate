@@ -21,11 +21,16 @@
 //!    a tombstone that persists until all replicas confirm deletion.
 
 mod entry;
+mod guard;
 mod partition;
 mod scope;
 mod tombstone;
 
 pub use entry::{MemoryEntry, MemoryEntryError, Provenance};
+pub use guard::{
+    check_read, check_write, ReadContext, ReadDeny, ReadVerdict, WriteContext, WriteDeny,
+    WriteVerdict, DEFAULT_SCRATCHPAD_TTL_MS, MIN_TTL_MS,
+};
 pub use partition::{Partition, PartitionPolicy, CURATED_POLICY, SCRATCHPAD_POLICY};
 pub use scope::{check_read_access, MemoryScope, ReadGrant};
 pub use tombstone::{ErasureRecord, ErasureState, Tombstone};

@@ -230,7 +230,9 @@ components:
     crate: tatarus-memory-guard
     modules: [entry, guard, partition, scope, tombstone]
   discovery-scanner:
-    level: none
+    level: library
+    crate: tatarus-discovery
+    modules: [budget, finding, hold, response]
   agentbom-compiler:
     level: library
     crate: tatarus-agentbom
@@ -264,7 +266,9 @@ components:
       and cross-data-plane differential replay (`tatarus-dataplane-diff`) against tatarus-pep. gRPC wire
       server glue and live upstream Envoy 1.40 deployment are separate.
   sdk:
-    level: none
+    level: library
+    crate: tatarus-sdk
+    modules: [agent, error, request]
   behaviour-detector:
     level: library
     crates: [tatarus-behaviour-detector]

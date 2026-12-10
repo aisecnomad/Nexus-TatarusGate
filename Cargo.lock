@@ -2824,6 +2824,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-sdk"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-shim"
 version = "0.1.0"
 dependencies = [

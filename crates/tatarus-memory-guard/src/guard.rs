@@ -261,11 +261,11 @@ mod tests {
     use super::*;
 
     fn alice() -> Subject {
-        Subject::parse("user:alice@example.com").expect("valid")
+        Subject::parse("usr_000000000000aa01").expect("valid")
     }
 
     fn bob() -> Subject {
-        Subject::parse("user:bob@example.com").expect("valid")
+        Subject::parse("usr_000000000000bb02").expect("valid")
     }
 
     fn tree() -> SpiffeId {
@@ -599,10 +599,6 @@ mod property_tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn arb_partition() -> impl Strategy<Value = Partition> {
-        prop_oneof![Just(Partition::Curated), Just(Partition::Scratchpad)]
-    }
-
     fn arb_zone() -> impl Strategy<Value = DataZone> {
         prop_oneof![
             Just(DataZone::Zone1),
@@ -625,7 +621,7 @@ mod property_tests {
             zone in arb_zone(),
         ) {
             let ctx = WriteContext {
-                author: Subject::parse("user:prop@example.com").unwrap(),
+                author: Subject::parse("usr_0000000000001101").unwrap(),
                 tree_id: SpiffeId::parse("spiffe://prop.example/tree/p1").unwrap(),
                 tree_taint: taint,
                 source_zone: zone,
@@ -654,7 +650,7 @@ mod property_tests {
             zone in arb_zone().prop_filter("not zone 1", |z| *z != DataZone::Zone1),
         ) {
             let ctx = WriteContext {
-                author: Subject::parse("user:prop@example.com").unwrap(),
+                author: Subject::parse("usr_0000000000002202").unwrap(),
                 tree_id: SpiffeId::parse("spiffe://prop.example/tree/p1").unwrap(),
                 tree_taint: TaintFlags::CLEAN,
                 source_zone: zone,
@@ -685,12 +681,12 @@ mod property_tests {
         ) {
             let _ = partition;
             let prov = Provenance::new(
-                Subject::parse("user:prop@example.com").unwrap(),
+                Subject::parse("usr_0000000000003303").unwrap(),
                 SpiffeId::parse("spiffe://prop.example/tree/p1").unwrap(),
                 zone,
                 UnixMillis(50_000),
             );
-            let owner = Subject::parse("user:prop@example.com").unwrap();
+            let owner = Subject::parse("usr_0000000000003303").unwrap();
             let entry = MemoryEntry::new(
                 Sha256Digest::from_bytes([9; 32]),
                 Partition::Scratchpad,
