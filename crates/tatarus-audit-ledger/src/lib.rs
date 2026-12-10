@@ -44,6 +44,7 @@
 //!   tampered spool recoveries leave the ledger's stored chain and gap state untouched.
 
 pub mod chain;
+pub mod coverage;
 pub mod enrolment;
 pub mod integrity;
 pub mod merkle;
@@ -58,6 +59,7 @@ pub use chain::{
     QuarantinedCheckpoint, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload, ReplicaLimits,
     SignedCheckpoint, SignedReceipt,
 };
+pub use coverage::{CoverageError, CoverageGap, CoverageMode, CoverageReport, CoverageScope};
 pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,
     enrol_node_audit_key, sign_enrolment_request,
