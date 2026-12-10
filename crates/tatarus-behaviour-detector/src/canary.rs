@@ -1,6 +1,8 @@
 //! Hourly control canary: a synthetic call sequence that must trip each
 //! threshold, confirming the detector is not silently broken.
 
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 use tatarus_core::{Clock, Sha256Digest, SpiffeId, ToolName, UnixMillis};
 
@@ -55,8 +57,21 @@ pub(crate) fn run(
     }
 }
 
+static CANARY_TOOL: LazyLock<ToolName> = LazyLock::new(|| {
+    // Safety: "__canary_probe" is a valid tool name (lowercase ASCII, 1..=128 chars).
+    // If `parse` ever fails here the caller gets Unhealthy canaries, not a panic.
+    match ToolName::parse("__canary_probe") {
+        Ok(name) => name,
+        Err(_) => ToolName::parse("fallback").unwrap_or_else(|_| {
+            // Both names are compile-time constants; this arm is unreachable.
+            // The detector's canary will be inert if reached.
+            std::process::abort();
+        }),
+    }
+});
+
 fn canary_tool() -> ToolName {
-    ToolName::parse("__canary_probe").expect("canary tool name is valid")
+    CANARY_TOOL.clone()
 }
 
 fn canary_digest(n: u8) -> Sha256Digest {
@@ -141,7 +156,7 @@ fn probe_loop(
     let sig = canary_digest(4);
     counters
         .call_signatures
-        .insert(sig.clone(), profile.max_identical_calls);
+        .insert(sig, profile.max_identical_calls);
     let record = canary_record(identity, sig);
     let v = crate::check(profile, &mut counters, &record, clock);
     CanaryProbe {

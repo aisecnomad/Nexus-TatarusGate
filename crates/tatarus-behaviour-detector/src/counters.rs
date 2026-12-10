@@ -55,10 +55,12 @@ impl TreeCounters {
 
     /// How many calls fall within the last `window_ms` milliseconds.
     pub(crate) fn calls_in_window(&mut self, now: UnixMillis, window_ms: u64) -> u64 {
-        let cutoff = now.as_millis().saturating_sub(window_ms as i64);
+        let cutoff = now.as_millis().saturating_sub(
+            i64::try_from(window_ms).unwrap_or(i64::MAX),
+        );
         self.recent_timestamps
             .retain(|ts| ts.as_millis() >= cutoff);
-        self.recent_timestamps.len() as u64
+        u64::try_from(self.recent_timestamps.len()).unwrap_or(u64::MAX)
     }
 
     /// Records a tool call and returns the consecutive-repetition count.
@@ -77,7 +79,7 @@ impl TreeCounters {
 
     /// Records a call signature and returns how many times it has been seen.
     pub(crate) fn record_call_signature(&mut self, signature: &Sha256Digest) -> u64 {
-        let count = self.call_signatures.entry(signature.clone()).or_insert(0);
+        let count = self.call_signatures.entry(*signature).or_insert(0);
         *count = count.saturating_add(1);
         *count
     }

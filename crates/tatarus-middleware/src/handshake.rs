@@ -164,7 +164,7 @@ impl HandshakeState {
                 session_token: *ack.session_token(),
                 expires_at: ack.expires_at(),
             },
-            other => other,
+            other @ (Self::Unregistered | Self::Active { .. } | Self::Expired) => other,
         }
     }
 
@@ -175,7 +175,7 @@ impl HandshakeState {
             Self::Active { expires_at, .. } if now.as_millis() >= expires_at.as_millis() => {
                 Self::Expired
             }
-            other => other,
+            other @ (Self::Unregistered | Self::Pending { .. } | Self::Active { .. } | Self::Expired) => other,
         }
     }
 }
