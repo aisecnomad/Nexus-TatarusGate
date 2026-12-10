@@ -64,6 +64,9 @@
 pub mod code;
 pub mod digest;
 pub mod display;
+pub mod drill;
+pub mod page;
+pub mod payment;
 pub mod semantic;
 pub mod throughput;
 pub mod ticket;
@@ -79,6 +82,19 @@ pub use display::{
     IndependentNoticeView, MAX_DISPLAY_ARGUMENTS, MAX_DISPLAY_FIELD_CHARS, NoticeCode,
     PreviewBanner, SanitizedText, SigningPageCode, SigningPageView, render_views,
     sanitize_display_text,
+};
+pub use drill::{
+    DrillError, DrillLedger, DrillMismatch, DrillOutcome, DrillResponse, DrillTicket, DrillViews,
+    GroupReport, LedgerError, RateReport,
+};
+pub use page::{
+    AssertionSubmission, CeremonyKind, CeremonyRequest, PageError, PageResponse, RouteRefusal,
+    SECURITY_HEADERS, SubmissionError, VerifierRoute, content_security_policy, escape_html,
+    parse_submission, refusal_response, render_signing_page, route,
+};
+pub use payment::{
+    AmountMember, PaymentAmount, PaymentInstrument, PaymentMembers, PaymentTerms,
+    PaymentTermsError, verify_payment_assertion,
 };
 pub use tatarus_policy::{ApproverCount, Approvers, CodeMode, Hold, VerifiedApprovals};
 pub use throughput::{

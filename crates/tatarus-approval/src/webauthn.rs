@@ -18,7 +18,7 @@
 //!   non-zero) is checked **after** cryptographic signature verification so
 //!   only a genuine key holder can trigger a cloned-authenticator error.
 
-use tatarus_canon::{Limits, Value, parse};
+use tatarus_canon::{Limits, Object, Value, parse};
 use tatarus_core::{KeyId, PersonId, RuleId, Sha256Digest, UserHandle};
 use tatarus_crypto::{SignatureAlgorithm, b64url_encode, constant_time_eq, sha256};
 use tatarus_registry::{ApproverEntry, Credential, CredentialId};
@@ -171,6 +171,7 @@ pub struct VerifiedAssertion {
     rule_id: RuleId,
     sign_count: u32,
     backed_up: bool,
+    payment_confirmed: bool,
 }
 
 impl VerifiedAssertion {
@@ -227,6 +228,15 @@ impl VerifiedAssertion {
     pub const fn backed_up(&self) -> bool {
         self.backed_up
     }
+
+    /// Whether the signed client data was a payment confirmation whose payee and
+    /// amount were checked against the ticket's
+    /// ([`crate::payment::verify_payment_assertion`], `APR-070`). `false` for an
+    /// assertion from the standard ceremony.
+    #[must_use]
+    pub const fn payment_confirmed(&self) -> bool {
+        self.payment_confirmed
+    }
 }
 
 /// Reasons a WebAuthn assertion failed verification.
@@ -248,8 +258,10 @@ pub enum AssertionError {
     /// `clientDataJSON` failed size or strict JSON parsing checks.
     #[error("malformed clientDataJSON: {0}")]
     ClientData(&'static str),
-    /// `clientDataJSON.type` is not `"webauthn.get"`.
-    #[error("clientDataJSON type is not webauthn.get")]
+    /// `clientDataJSON.type` is not the ceremony this verifier was asked to check:
+    /// `"webauthn.get"` for [`verify_assertion`], `"payment.get"` for
+    /// [`crate::payment::verify_payment_assertion`]. Neither accepts the other's.
+    #[error("clientDataJSON type is not the expected ceremony type")]
     WrongCeremonyType,
     /// `clientDataJSON.challenge` does not match `SHA-256(domain || 0x00 || random || H)`.
     #[error("clientDataJSON challenge mismatch")]
@@ -278,6 +290,26 @@ pub enum AssertionError {
     /// Post-signature `signCount` did not advance (`sign_count <= stored_sign_count`).
     #[error("authenticator signature counter did not advance (possible cloned key)")]
     ClonedAuthenticator,
+    /// The `payment` member of a payment confirmation's client data is missing or
+    /// is not the shape a browser writes.
+    #[error("malformed payment data in clientDataJSON: {0}")]
+    PaymentData(&'static str),
+    /// The payment data names another relying party or another top-level origin
+    /// than the Approval Verifier's.
+    #[error("payment data names another relying party or top-level origin")]
+    PaymentRelyingPartyMismatch,
+    /// The payee the browser showed is not the ticket's payee (`APR-070`). Raised
+    /// only for a validly signed assertion, so it is evidence of a lying page.
+    #[error("the payee the browser showed is not the ticket's payee")]
+    PayeeMismatch,
+    /// The amount or currency the browser showed is not the ticket's (`APR-070`).
+    /// Raised only for a validly signed assertion.
+    #[error("the amount the browser showed is not the ticket's amount")]
+    AmountMismatch,
+    /// The instrument name or icon the browser showed is not the one this
+    /// deployment passes. Raised only for a validly signed assertion.
+    #[error("the instrument the browser showed is not the deployment's")]
+    InstrumentMismatch,
 }
 
 /// Derives the 32-byte WebAuthn challenge `SHA-256(domain || 0x00 || challenge_id || H)` (`ADR 0012`).
@@ -297,6 +329,9 @@ pub fn encoded_webauthn_challenge(challenge_id: &ChallengeId, h: &Sha256Digest) 
     b64url_encode(derive_webauthn_challenge(challenge_id, h).as_bytes())
 }
 
+/// `clientDataJSON.type` of the standard assertion ceremony.
+const ASSERTION_CEREMONY_TYPE: &str = "webauthn.get";
+
 /// Verifies a WebAuthn Level 2 assertion against a Registry [`ApproverEntry`] and [`Credential`].
 ///
 /// # Errors
@@ -308,6 +343,37 @@ pub fn verify_assertion(
     stored_sign_count: u32,
     ceremony: &Ceremony<'_>,
     response: &AssertionResponse<'_>,
+) -> Result<VerifiedAssertion, AssertionError> {
+    verify_signed(
+        rp,
+        approver,
+        credential,
+        stored_sign_count,
+        ceremony,
+        response,
+        ASSERTION_CEREMONY_TYPE,
+        |_| Ok(false),
+    )
+}
+
+/// The verification both ceremonies share. `ceremony_type` is the one value
+/// `clientDataJSON.type` may have. `after_signature` sees the parsed client data
+/// only once the signature and the counter have been checked, so what it
+/// reports is about a response a registered key really signed; its answer
+/// becomes [`VerifiedAssertion::payment_confirmed`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate server-held fact; a struct would only rename them"
+)]
+pub(crate) fn verify_signed(
+    rp: &RelyingParty,
+    approver: &ApproverEntry,
+    credential: &Credential,
+    stored_sign_count: u32,
+    ceremony: &Ceremony<'_>,
+    response: &AssertionResponse<'_>,
+    ceremony_type: &'static str,
+    after_signature: impl FnOnce(&Object) -> Result<bool, AssertionError>,
 ) -> Result<VerifiedAssertion, AssertionError> {
     if !constant_time_eq(
         response.credential_id.as_bytes(),
@@ -325,7 +391,7 @@ pub fn verify_assertion(
         return Err(AssertionError::UnknownCredential);
     }
 
-    verify_client_data(rp, ceremony, response.client_data_json)?;
+    let client_data = verify_client_data(rp, ceremony, response.client_data_json, ceremony_type)?;
     let (flags, sign_count) = verify_authenticator_data(rp, response.authenticator_data)?;
 
     let client_hash = sha256(response.client_data_json);
@@ -367,6 +433,7 @@ pub fn verify_assertion(
     if (stored_sign_count != 0 || sign_count != 0) && sign_count <= stored_sign_count {
         return Err(AssertionError::ClonedAuthenticator);
     }
+    let payment_confirmed = after_signature(&client_data)?;
 
     Ok(VerifiedAssertion {
         person: approver.person.clone(),
@@ -378,6 +445,7 @@ pub fn verify_assertion(
         rule_id: ceremony.rule_id.clone(),
         sign_count,
         backed_up: (flags & FLAG_BS) != 0,
+        payment_confirmed,
     })
 }
 
@@ -385,7 +453,8 @@ fn verify_client_data(
     rp: &RelyingParty,
     ceremony: &Ceremony<'_>,
     client_data_json: &[u8],
-) -> Result<(), AssertionError> {
+    ceremony_type: &str,
+) -> Result<Object, AssertionError> {
     if client_data_json.is_empty() || client_data_json.len() > MAX_CLIENT_DATA_BYTES {
         return Err(AssertionError::ClientData("empty or exceeds 4096 bytes"));
     }
@@ -409,7 +478,7 @@ fn verify_client_data(
             | Value::Object(_) => None,
         }
     };
-    if str_field("type") != Some("webauthn.get") {
+    if str_field("type") != Some(ceremony_type) {
         return Err(AssertionError::WrongCeremonyType);
     }
     let expected_challenge = encoded_webauthn_challenge(&ceremony.challenge_id, ceremony.h);
@@ -432,7 +501,7 @@ fn verify_client_data(
     if cross_origin || obj.get("topOrigin").is_some() {
         return Err(AssertionError::CrossOriginFramed);
     }
-    Ok(())
+    Ok(obj)
 }
 
 fn verify_authenticator_data(

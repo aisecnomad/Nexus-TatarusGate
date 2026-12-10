@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 383 of 3,889 requirements have an entry (341 of 2,757 security-critical): 4 full and 379 partial, over 723 named tests.
+Branch `main`. 389 of 3,889 requirements have an entry (346 of 2,757 security-critical): 4 full and 385 partial, over 762 named tests.
 
 ## By section
 
@@ -23,7 +23,7 @@ Branch `main`. 383 of 3,889 requirements have an entry (341 of 2,757 security-cr
 | Identity and trust | IDN | 152 | 0 | 21 |
 | Delegation | DEL | 124 | 3 | 45 |
 | Authorization and policy | POL | 142 | 0 | 40 |
-| Human approval | APR | 129 | 1 | 20 |
+| Human approval | APR | 129 | 1 | 25 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 8 |
 | Inspection | INS | 248 | 0 | 12 |
 | Data protection | DAT | 172 | 0 | 0 |
@@ -38,7 +38,7 @@ Branch `main`. 383 of 3,889 requirements have an entry (341 of 2,757 security-cr
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 39 |
+| Roadmap | RMP | 171 | 0 | 40 |
 
 ## The entries
 
@@ -2354,17 +2354,45 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
 
+### APR-011: The Approval Verifier serves the only page on the relying-party origin and runs the ceremony
+
+Partial; security-critical; components at level library.
+
+**Shows.** `route` is the whole routing table of the Verifier: `GET /t/<ticket id>` is the signing page and `POST /t/<ticket id>/assertion` is the ceremony result. Every other method on those two paths, and every other path, is refused, as is any spelling of them with a query, a fragment, a trailing slash, an encoded character, an empty segment, an upper-case or otherwise non-canonical ticket id. Over 2,048 generated requests, one is answered only if it is exactly one of the two with the method that path takes.
+
+**Does not show.** `tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service path hands it a ticket, and nothing here has run in a cluster. That whatever process hosts the Verifier serves no other path (a health check, a static file, a debug page): this is the table a handler would call, not the handler. That the page reads its ticket from the Token Service.
+
+Tests:
+- `tatarus-approval::verifier_page::the_verifier_answers_two_requests_and_names_the_ticket_in_each`
+- `tatarus-approval::verifier_page::each_page_has_one_address_and_each_path_one_method`
+- `tatarus-approval::verifier_page::nothing_else_is_ever_answered`
+
+### APR-016: The Approval Verifier is one static template and one ceremony, with its own identity and origin
+
+Partial; security-critical; components at level library.
+
+**Shows.** The signing page is one function over a ticket's view, one fixed template with one script: for tickets with different values the page differs only in the text of its cells and the values of its attributes, never in an element, an attribute name or the script, and no value, hostile or not, adds an element or an attribute to it.
+
+**Does not show.** `tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service path hands it a ticket, and nothing here has run in a cluster. That the Verifier has its own workload identity and origin, or that it completes a ceremony with the Approval Broker stopped: this module takes no input from the Broker, and that is all the tests can say about it.
+
+Tests:
+- `tatarus-approval::verifier_page::every_ticket_gets_the_same_template`
+- `tatarus-approval::verifier_page::a_hostile_value_is_text_and_never_markup`
+
 ### APR-026: The signing page shows tool, target and arguments in a fixed template with real values and sources
 
 Partial; security-critical; components at level library.
 
-**Shows.** `render_views` builds `SigningPageView` from the stored ticket in a fixed struct layout with the sanitised backend, raw tool name, target URI and canonical JSON arguments in deterministic member order, recording each argument's referenced record name, provenance source label and sorted, deduplicated `DataZone` list (defaulting unattributed arguments to `Zone3`), while replacing control, zero-width and Unicode bidirectional-override characters with `U+FFFD`.
+**Shows.** `render_views` builds `SigningPageView` from the stored ticket in a fixed struct layout with the sanitised backend, raw tool name, target URI and canonical JSON arguments in deterministic member order, recording each argument's referenced record name, provenance source label and sorted, deduplicated `DataZone` list (defaulting unattributed arguments to `Zone3`), while replacing control, zero-width and Unicode bidirectional-override characters with `U+FFFD`. `render_signing_page` writes those values into one fixed HTML template: a value is element text or a quoted attribute through one escaping function, so a value written as markup is shown as text, and the same template serves every ticket.
 
-**Does not show.** An HTTP server or HTML template rendering `SigningPageView` in a browser, or the upstream Engine populating `DisplayInput.argument_metadata` from live Gate 6 provenance records.
+**Does not show.** A browser laying the page out: no one has looked at the page's appearance, and the only browser run on it exercised its script, not its table. A deployed server for it, or the upstream Engine populating `DisplayInput.argument_metadata` from live Gate 6 provenance records.
 
 Tests:
 - `tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels`
 - `tatarus-approval::display_and_throughput::sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely`
+- `tatarus-approval::verifier_page::every_ticket_gets_the_same_template`
+- `tatarus-approval::verifier_page::a_hostile_value_is_text_and_never_markup`
+- `tatarus-approval::verifier_page::a_plain_page_holds_what_the_view_holds`
 
 ### APR-027: The signing page marks pasted or unattested values and shows the tree's taint flags
 
@@ -2477,13 +2505,46 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `SigningPageCode` has no variant capable of holding `EntryCode`; in entry mode `render_views` sets `SigningPageCode::PromptForEntryCode` on `SigningPageView` and places `EntryCode` only inside `IndependentNoticeView`, with `Debug` output redacted on both `EntryCode` and `IndependentNoticeView`.
+**Shows.** `SigningPageCode` has no variant capable of holding `EntryCode`; in entry mode `render_views` sets `SigningPageCode::PromptForEntryCode` on `SigningPageView` and places `EntryCode` only inside `IndependentNoticeView`, with `Debug` output redacted on both `EntryCode` and `IndependentNoticeView`. The whole response of `render_signing_page` for an entry-mode ticket, body and every header, does not contain the code in any of its spellings, and holds an empty box to type it into.
 
-**Does not show.** The HTTP handler and HTML response served by a deployed Approval Verifier process.
+**Does not show.** A deployed Verifier process serving that response, and the script's behaviour in any browser but one run by hand in Chromium.
 
 Tests:
 - `tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels`
 - `tatarus-approval::digest_and_codes::entry_codes_and_compare_codes_are_domain_separated_redacted_and_normalized`
+- `tatarus-approval::verifier_page::the_entry_code_is_nowhere_in_the_response`
+
+### APR-069: For a payment the browser's confirmation dialog shows payee and amount and the client data carries them
+
+Partial; security-critical; components at level library.
+
+**Shows.** `verify_payment_assertion` accepts a response only if its signed client data is of type `payment.get` and carries a payment member that names this relying party and this origin, a payee, a total and an instrument; the standard verifier refuses a payment response, and this one refuses a standard assertion. The signature is checked before the payment member is read.
+
+**Does not show.** `tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service path hands it a ticket, and nothing here has run in a cluster. That any browser shows a native dialog with the payee and the amount: no browser was run for this, and the browser used for the page check has no virtual authenticator for Secure Payment Confirmation. The wire format (member names, value spelling) was written from memory of the W3C Secure Payment Confirmation specification, which could not be fetched from this environment, and no client data captured from a browser has been checked against it. Where the format differs, a real response is refused, not accepted.
+
+Tests:
+- `tatarus-approval::payment_confirmation::a_confirmation_that_shows_the_tickets_payee_and_amount_is_accepted`
+- `tatarus-approval::payment_confirmation::neither_ceremony_accepts_the_others_response`
+- `tatarus-approval::payment_confirmation::the_payment_must_name_this_relying_party_and_this_page_as_the_top_one`
+- `tatarus-approval::payment_confirmation::payment_data_that_is_missing_malformed_or_carries_logos_is_refused`
+
+### APR-070: The Token Service checks the payee and amount in the signed client data against the ticket
+
+Partial; security-critical; components at level library.
+
+**Shows.** The payee and the amount the browser signed are compared with the ticket's own arguments: another payee, a payee origin, another amount (compared as numbers, never as text), another currency, another instrument and logos are each refused, and a confirmation that shows the ticket's terms is accepted (512 generated amounts, accepted exactly when equal). The terms are read from the ticket or not made at all. A mismatch is reported only for a response a registered key signed, and a payment confirmation does not stand in for the ticket's code.
+
+**Does not show.** `tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service path hands it a ticket, and nothing here has run in a cluster. Which members of a route's arguments state the payee and the amount: the caller names them, and no route configuration does. The same wire-format caveat as `APR-069`.
+
+Tests:
+- `tatarus-approval::payment_confirmation::a_confirmation_that_showed_another_payee_is_refused`
+- `tatarus-approval::payment_confirmation::a_confirmation_that_showed_another_amount_or_currency_is_refused`
+- `tatarus-approval::payment_confirmation::a_mismatch_is_reported_only_for_a_response_a_registered_key_signed`
+- `tatarus-approval::payment_confirmation::the_instrument_shown_must_be_the_one_this_deployment_passes`
+- `tatarus-approval::payment_confirmation::a_payment_confirmation_does_not_stand_in_for_the_tickets_code`
+- `tatarus-approval::payment_confirmation::the_terms_are_read_from_the_tickets_own_arguments_or_not_at_all`
+- `tatarus-approval::payment_confirmation::an_amount_is_exact_or_it_is_not_an_amount`
+- `tatarus-approval::payment_confirmation::a_confirmation_is_accepted_exactly_when_it_shows_the_tickets_terms`
 
 ### APR-079: A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false
 
@@ -2606,6 +2667,32 @@ Partial; not security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding`
+
+### APR-124: Drill tickets with a mismatching page and notice measure each group's false-accept rate
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** A drill ticket is a real ticket for the deployment's drill backend whose notice shows one argument, the target or the tool differently from the page, with the ticket's own code, so a careless approver can complete it. It cannot approve anything: it gives no access to its ticket and is voided by its first answer. A signature with the code is a false accept, a denial is a rejection, a wrong code is neither, and a second answer is refused. The ledger keeps a tally per group, reports the false-accept rate in basis points and the median time to decide, flags a rate above 5% (a proposal: the specification gives no threshold), counts drills nobody answered apart, counts each drill once, and reports no rate for a group of fewer than five people or ten decisions, so that no person is ranked.
+
+**Does not show.** `tatarus-approval` is a library that nothing calls: no Verifier process listens, no Token Service path hands it a ticket, and nothing here has run in a cluster. A schedule, a sender, or any approver: no drill was delivered to a person, and the rates here come from test fixtures. That a drill backend with no effect exists in a deployment. That the notice an approver would receive is the notice built here: the Token Service sends it.
+
+Tests:
+- `tatarus-approval::drill_tickets::a_drill_must_name_the_drill_backend_and_hold_for_a_group`
+- `tatarus-approval::drill_tickets::the_notice_shows_one_value_the_page_does_not_and_the_tickets_own_code`
+- `tatarus-approval::drill_tickets::a_target_or_a_tool_can_be_the_thing_that_differs`
+- `tatarus-approval::drill_tickets::a_mismatch_that_changes_nothing_or_names_nothing_is_refused_at_registration`
+- `tatarus-approval::drill_tickets::an_approver_who_signs_and_types_the_code_has_made_a_false_accept_and_nothing_is_approved`
+- `tatarus-approval::drill_tickets::a_wrong_code_is_not_an_answer_and_the_drill_stays_open`
+- `tatarus-approval::drill_tickets::a_rejection_closes_the_drill_and_a_person_who_may_not_answer_does_not_count`
+- `tatarus-approval::drill_tickets::one_drill_cycle_ends_in_a_report_per_group`
+- `tatarus-approval::lib::drill::tests::the_rate_is_false_accepts_over_decisions_in_basis_points_rounded_down`
+- `tatarus-approval::lib::drill::tests::the_median_is_the_middle_time_and_of_an_even_number_the_lower_one`
+- `tatarus-approval::lib::drill::tests::no_rate_is_reported_for_a_few_decisions_or_a_few_people`
+- `tatarus-approval::lib::drill::tests::a_drill_nobody_answered_is_shown_and_is_not_a_decision`
+- `tatarus-approval::lib::drill::tests::a_drill_counts_once_whether_it_is_replayed_as_an_answer_or_as_silence`
+- `tatarus-approval::lib::drill::tests::each_group_is_counted_apart`
+- `tatarus-approval::lib::drill::tests::the_ledger_remembers_a_bounded_number_of_drills`
+- `tatarus-approval::lib::drill::tests::the_ledger_refuses_what_it_cannot_keep_and_does_not_count_it`
 
 ### MED-026: A temporary exception is quarantined immediately when its review date expires
 
@@ -5019,6 +5106,26 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
+
+### RMP-078: Phase 3a exit: the approval display, flood and phishing tests pass
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Library-level tests exist for the three things the gate names: what the approver is shown (hostile characters neutralised, padding and truncation surfaced, every value escaped into one template, the code absent from the page), what a flood can do (caps, lanes, suppression, attribution of the dominant source) and what a phisher can do (a code guessed after an intercepted assertion, a drill whose displays disagree).
+
+**Does not show.** That the gate is met. It asks for named, passing tests for approval display integrity, approval flooding and approval phishing, run on the Release 1a candidate with none skipped. No candidate exists, none of these tests is named for the gate, no test ran against a deployed Verifier or Broker, no approver took part, and the Release 1a path does not call this crate. The gate stays open.
+
+Tests:
+- `tatarus-approval::display_and_throughput::sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely`
+- `tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels`
+- `tatarus-approval::display_and_throughput::wysiwys_argument_padding_is_rejected_and_metadata_truncation_is_surfaced`
+- `tatarus-approval::verifier_page::a_hostile_value_is_text_and_never_markup`
+- `tatarus-approval::verifier_page::the_entry_code_is_nowhere_in_the_response`
+- `tatarus-approval::display_and_throughput::throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_pressure_alerts`
+- `tatarus-approval::display_and_throughput::denial_flood_never_evicts_suspended_trees_and_global_cap_sheds_batch_for_emergency`
+- `tatarus-approval::display_and_throughput::group_pressure_alerts_attribute_dominant_flooder_not_bystander_cca_034`
+- `tatarus-approval::drill_tickets::an_approver_who_signs_and_types_the_code_has_made_a_false_accept_and_nothing_is_approved`
+- `tatarus-approval::adversarial_properties::intercepted_assertion_after_wrong_entry_code_cannot_be_replayed_with_guessed_code`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

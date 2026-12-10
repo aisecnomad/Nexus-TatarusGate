@@ -59,8 +59,13 @@ components:
     - tatarus-trust
     - tatarus-crypto
     note: WebAuthn Level 2 assertion verification, challenge derivation, single-use tickets, signing-page
-      view rendering and bidirectional/control-character sanitisation exist as a library. No HTTP server
-      or browser HTML frontend is built.
+      view rendering and bidirectional/control-character sanitisation exist as a library. So do the page
+      contract (two routes, one fixed HTML template and script, response headers, and a content security
+      policy that names the script by hash), a Secure Payment Confirmation check that compares the payee
+      and amount with the ticket's arguments, and drill tickets with a per-group ledger of false accepts.
+      No HTTP server is built. The page's script was run by hand once in Chromium (standard ceremony
+      only, no CI run) and the payment dialog was run in no browser. The payment wire format was written
+      from memory of the W3C text and has not been compared with a browser's output.
   revocation:
     level: library
     crates:
